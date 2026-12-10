@@ -20,6 +20,26 @@ $stamp = Join-Path $OutputDirectory 'build.signature'
 $runtimeFiles = @('VNotch.Translation.dll', 'ctranslate2.dll', 'libiomp5md.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 if ((Test-Path -LiteralPath $stamp) -and (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $signature -and
     @($runtimeFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $OutputDirectory $_)) }).Count -eq 0) { return }
+
+# Resolve native build tools before downloading dependencies.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+    $vswhereCommand = Get-Command vswhere.exe -CommandType Application -ErrorAction SilentlyContinue
+    if (!$vswhereCommand) {
+        throw 'Translation runtime requires Visual Studio 2022 Build Tools with Desktop development with C++, the Windows SDK, and C++ CMake tools for Windows. vswhere.exe was not found in the Visual Studio Installer directory or PATH.'
+    }
+    $vswhere = $vswhereCommand.Source
+}
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Visual Studio C++ x64 build tools are required. Install the Desktop development with C++ workload.' }
+$vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+if (!(Test-Path -LiteralPath $vcvars -PathType Leaf)) { throw "Visual Studio C++ toolchain is incomplete: $vcvars" }
+$cmake = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
+if (!(Test-Path -LiteralPath $cmake -PathType Leaf)) {
+    $cmakeCommand = Get-Command cmake.exe -CommandType Application -ErrorAction SilentlyContinue
+    if (!$cmakeCommand) { throw 'CMake is required. Install C++ CMake tools for Windows through Visual Studio Installer, or add cmake.exe to PATH.' }
+    $cmake = $cmakeCommand.Source
+}
 New-Item -ItemType Directory -Force -Path $cache,$OutputDirectory | Out-Null
 
 # Use the published C++ DLL from the official wheel; Python and its extension are not shipped.
@@ -53,12 +73,6 @@ $sourceDirectory = Join-Path $cache $spmKey
 Get-PinnedArchive "sentencepiece-$version.zip" "https://github.com/google/sentencepiece/archive/refs/tags/v$version.zip" $pin.sha256 $sourceDirectory
 Write-Host "SentencePiece $version ($($pin.sha256)) from $sourceDirectory"
 
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if (!$vs) { throw 'Visual Studio C++ x64 build tools are required.' }
-$vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
-$cmake = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
-if (!(Test-Path -LiteralPath $cmake)) { $cmake = (Get-Command cmake -ErrorAction Stop).Source }
 $ct2 = Join-Path $cache 'ct2/CTranslate2-4.9.0'
 $spm = Join-Path $sourceDirectory "sentencepiece-$version"
 $dll = Join-Path $cache 'wheel/ctranslate2/ctranslate2.dll'

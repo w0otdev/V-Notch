@@ -311,7 +311,7 @@ if (-not (Test-Path "installers")) {
 $nsisArguments = @('/V2', '/INPUTCHARSET', 'UTF8', "/DAPP_VERSION_FULL=$installerVersion", "/DAPP_VERSION=$ReleaseVersion")
 if ($SelfContained) { $nsisArguments += '/DSELF_CONTAINED' }
 
-# The BCJ2 filter and solid LZMA2 compress the native code with a 16 MiB
+# The BCJ2 filter and solid LZMA2 compress the native code with a 64 MiB
 # dictionary. The console extraction module also works on offline Windows 10.
 $programFilesRoot = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
 $sevenZipDir = Join-Path $programFilesRoot '7-Zip'
@@ -325,7 +325,7 @@ try {
         Copy-Item -LiteralPath $license -Destination (Join-Path $publishDir 'licenses/7-Zip.txt')
         Push-Location $publishDir
         try {
-            & $sevenZip a -t7z "-sfx$extractor" -mx=9 -mf=BCJ2 -m0=LZMA2:d=16m -ms=on -mmt=2 -bso0 $packedPayload '.\*'
+            & $sevenZip a -t7z "-sfx$extractor" -mx=9 -mf=BCJ2 -m0=LZMA2:d=64m -ms=on -mmt=2 -bso0 $packedPayload '.\*'
             if ($LASTEXITCODE -ne 0) { throw '7-Zip payload compression failed.' }
         } finally {
             Pop-Location
