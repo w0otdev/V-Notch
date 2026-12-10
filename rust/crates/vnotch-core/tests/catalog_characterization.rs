@@ -26,20 +26,20 @@ struct CatalogCase {
 }
 
 #[test]
-fn catalog_matches_captured_selections_and_errors() {
-    assert_captured_cases("catalog-characterization.json", 188);
+fn catalog_matches_captured_selections_and_errors() -> Result<(), Box<dyn std::error::Error>> {
+    assert_captured_cases("catalog-characterization.json", 188)
 }
 
 #[test]
-fn pathfinder_matches_captured_selections_and_errors() {
-    assert_captured_cases("pathfinder-characterization.json", 40);
+fn pathfinder_matches_captured_selections_and_errors() -> Result<(), Box<dyn std::error::Error>> {
+    assert_captured_cases("pathfinder-characterization.json", 40)
 }
 
-fn assert_captured_cases(file: &str, count: usize) {
+fn assert_captured_cases(file: &str, count: usize) -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../Tests/golden/m01-foundation")
         .join(file);
-    let cases: Vec<CatalogCase> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let cases: Vec<CatalogCase> = serde_json::from_slice(&fs::read(path)?)?;
     assert_eq!(cases.len(), count);
     for case in cases {
         let query = CatalogQuery {
@@ -52,7 +52,7 @@ fn assert_captured_cases(file: &str, count: usize) {
         };
         let result = catalog_select(
             case.json.as_bytes(),
-            CatalogKind::try_from(case.kind).unwrap(),
+            CatalogKind::try_from(case.kind)?,
             &query,
         );
         let actual = match result {
@@ -61,6 +61,7 @@ fn assert_captured_cases(file: &str, count: usize) {
         };
         assert_eq!(actual, case.expected, "{}", case.name);
     }
+    Ok(())
 }
 
 #[test]
