@@ -428,11 +428,7 @@ fn classify_spotify_key(key: &str, depth: usize) -> SpotifyKeyMatch {
 
 fn classify_spotify_key_short_relaxed(key: &str, depth: usize) -> SpotifyKeyMatch {
     match key.len() {
-        2 if key.eq_ignore_ascii_case("id") => SpotifyKeyMatch::Id(key_rank(10, key == "id")),
-        3 if key.eq_ignore_ascii_case("uri") => SpotifyKeyMatch::Id(key_rank(2, key == "uri")),
-        3 if key.eq_ignore_ascii_case("url") => SpotifyKeyMatch::Id(key_rank(3, key == "url")),
-        4 if depth == 0 && key.eq_ignore_ascii_case("code") => SpotifyKeyMatch::Code,
-        4 if key.eq_ignore_ascii_case("name") => SpotifyKeyMatch::Title(key_rank(3, key == "name")),
+        2..=4 => classify_spotify_key_2_to_4(key, depth),
         5 if key.eq_ignore_ascii_case("title") => {
             SpotifyKeyMatch::Title(key_rank(2, key == "title"))
         }
@@ -460,6 +456,17 @@ fn classify_spotify_key_short_relaxed(key: &str, depth: usize) -> SpotifyKeyMatc
         8 if key.eq_ignore_ascii_case("duration") => {
             SpotifyKeyMatch::Duration(key_rank(4, key == "duration"), "duration")
         }
+        _ => SpotifyKeyMatch::Other,
+    }
+}
+
+fn classify_spotify_key_2_to_4(key: &str, depth: usize) -> SpotifyKeyMatch {
+    match key.len() {
+        2 if key.eq_ignore_ascii_case("id") => SpotifyKeyMatch::Id(key_rank(10, key == "id")),
+        3 if key.eq_ignore_ascii_case("uri") => SpotifyKeyMatch::Id(key_rank(2, key == "uri")),
+        3 if key.eq_ignore_ascii_case("url") => SpotifyKeyMatch::Id(key_rank(3, key == "url")),
+        4 if depth == 0 && key.eq_ignore_ascii_case("code") => SpotifyKeyMatch::Code,
+        4 if key.eq_ignore_ascii_case("name") => SpotifyKeyMatch::Title(key_rank(3, key == "name")),
         _ => SpotifyKeyMatch::Other,
     }
 }
