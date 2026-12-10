@@ -39,8 +39,21 @@ public sealed class MediaPlaybackViewTests
                     try
                     {
                         row.UpdateLayout();
+                        Assert.Equal((double)width, row.ActualWidth);
+                        // Capture viewport coordinates without the row's offset in its parent layout.
+                        var viewport = new Rect(row.RenderSize);
+                        var visual = new DrawingVisual();
+                        using (var context = visual.RenderOpen())
+                        {
+                            context.DrawRectangle(new VisualBrush(row)
+                            {
+                                Viewbox = viewport,
+                                ViewboxUnits = BrushMappingMode.Absolute,
+                                Stretch = Stretch.Fill
+                            }, null, viewport);
+                        }
                         var bitmap = new RenderTargetBitmap(width, (int)row.ActualHeight, 96, 96, PixelFormats.Pbgra32);
-                        bitmap.Render(row);
+                        bitmap.Render(visual);
                         var pixels = new byte[width * 4];
                         bitmap.CopyPixels(new Int32Rect(0, 0, width, 1), pixels, width * 4, 0);
                         Assert.True(pixels[(width - 25) * 4 + 3] > 240, "Ink before the fade stays opaque.");

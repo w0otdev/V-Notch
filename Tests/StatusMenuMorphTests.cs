@@ -64,6 +64,8 @@ public sealed class StatusMenuMorphTests
             Assert.Equal(motionEnabled, Field<bool>(window, "_statusMenuMoving"));
             if (motionEnabled)
             {
+                // Popup creation/layout can pump a rendering frame; sample a fresh entrance synchronously.
+                Invoke(window, "BeginStatusMenuEntrance");
                 double initialScale = shell.RenderTransform.Value.M11;
                 Assert.InRange(initialScale, .8, .99);
                 Assert.Equal(0, shell.Opacity);

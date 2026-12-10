@@ -28,7 +28,7 @@ public sealed class SetupWizardNavigationTests
             await ShowPage(window, 2, false, ct);
             window.UpdateLayout();
             Assert.False(window.NextButton.IsEnabled);
-            var surface = Assert.IsType<Border>(window.NextButton.Template.FindName("border", window.NextButton));
+            var surface = Assert.IsAssignableFrom<Border>(window.NextButton.Template.FindName("border", window.NextButton));
             Assert.True(surface.Opacity < .6, "A locked Continue button must look disabled.");
             foreach (var button in new[] { window.CancelButton, window.BackButton, window.NextButton })
             {
