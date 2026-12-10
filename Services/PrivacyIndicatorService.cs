@@ -16,10 +16,11 @@ public sealed class PrivacyIndicatorService : IDisposable
     };
 
     private readonly Dispatcher _dispatcher;
-    private readonly M05SessionChannel _session = new();
+    private readonly M05SessionChannel _session;
+    private readonly bool _ownsSession;
     private readonly PrivacyMonitorHandle _handle;
-    private readonly IDisposable _subscription;
     private readonly object _lifecycleLock = new();
+    private IDisposable? _subscription;
     private PrivacyIndicatorState _currentState = PrivacyIndicatorState.Empty;
     private bool _started;
     private bool _disposed;
@@ -28,9 +29,11 @@ public sealed class PrivacyIndicatorService : IDisposable
     public PrivacyIndicatorService(TimeSpan? pollInterval = null)
     {
         _dispatcher = Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+        bool useShared = Application.Current is not null;
+        _session = useShared ? M05SessionChannel.Shared : new M05SessionChannel();
+        _ownsSession = !useShared;
         uint pollMs = (uint)Math.Clamp((pollInterval ?? TimeSpan.FromSeconds(1)).TotalMilliseconds, 250, 10_000);
         _handle = PrivacyMonitorHandle.Create(_session.SessionId, pollMs);
-        _subscription = _session.Subscribe(OnNativeEvent);
     }
 
     public event EventHandler<PrivacyIndicatorState>? StateChanged;
@@ -53,6 +56,7 @@ public sealed class PrivacyIndicatorService : IDisposable
             }
 
             _started = true;
+            _subscription ??= _session.Subscribe(OnNativeEvent);
             CurrentState = PrivacyIndicatorState.Empty;
         }
 
@@ -61,6 +65,7 @@ public sealed class PrivacyIndicatorService : IDisposable
 
     public void Stop()
     {
+        IDisposable? sub;
         lock (_lifecycleLock)
         {
             if (!_started)
@@ -70,8 +75,11 @@ public sealed class PrivacyIndicatorService : IDisposable
 
             _started = false;
             _ignoreNativeEventsForTests = false;
+            sub = _subscription;
+            _subscription = null;
         }
 
+        sub?.Dispose();
         if (!_disposed)
         {
             _handle.SetEnabled(false);
@@ -105,6 +113,7 @@ public sealed class PrivacyIndicatorService : IDisposable
 
     public void Dispose()
     {
+        IDisposable? sub;
         lock (_lifecycleLock)
         {
             if (_disposed)
@@ -115,11 +124,16 @@ public sealed class PrivacyIndicatorService : IDisposable
             _disposed = true;
             _started = false;
             _ignoreNativeEventsForTests = false;
+            sub = _subscription;
+            _subscription = null;
         }
 
-        _subscription.Dispose();
+        sub?.Dispose();
         _handle.Dispose();
-        _session.Dispose();
+        if (_ownsSession)
+        {
+            _session.Dispose();
+        }
     }
 
     private void OnNativeEvent(string kind, JsonElement ev)

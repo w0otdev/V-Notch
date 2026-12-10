@@ -73,6 +73,7 @@ public partial class SettingsWindow
         IsVisibleChanged += NavHoverVisibilityChanged;
         _navPanels[NavSectionSearching] = PanelSearching;
         _navPanels[NavSectionAppearance] = PanelAppearance;
+        _navPanels[NavSectionControlCenter] = PanelControlCenter;
         _navPanels[NavSectionSkins] = PanelSkins;
         _navPanels[NavSectionBehavior] = PanelBehavior;
         _navPanels[NavSectionDevices] = PanelDevices;
@@ -89,6 +90,7 @@ public partial class SettingsWindow
 
         _navButtons[NavSectionSearching] = NavSearching;
         _navButtons[NavSectionAppearance] = NavAppearance;
+        _navButtons[NavSectionControlCenter] = NavControlCenter;
         _navButtons[NavSectionSkins] = NavSkins;
         _navButtons[NavSectionBehavior] = NavBehavior;
         _navButtons[NavSectionDevices] = NavDevices;
@@ -159,6 +161,15 @@ public partial class SettingsWindow
         {
             AnimateNavActiveIndicator(activeBtn, animate);
         }
+    }
+
+    private void NavItemsStack_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!IsLoaded || _isClosing)
+            return;
+
+        SyncNavIndicators(animate: _navPill is { IsMoving: true });
+        RefreshNavHoverIndicator();
     }
 
     private void AnimateNavActiveIndicator(Border targetBtn, bool animate)
@@ -241,8 +252,8 @@ public partial class SettingsWindow
 
     private static readonly string[] _navOrder =
     {
-        NavSectionSearching, NavSectionAppearance, NavSectionSkins, NavSectionBehavior, NavSectionDevices,
-        NavSectionSystem, NavSectionPrivacy, NavSectionSpotlight, NavSectionAiUsage, "Translation", NavSectionFileTray, NavSectionAdvanced, NavSectionPerformance, NavSectionDonating, NavSectionUpdates
+        NavSectionSearching, NavSectionAppearance, NavSectionControlCenter, NavSectionSkins, NavSectionBehavior, NavSectionDevices,
+        NavSectionSystem, NavSectionPrivacy, NavSectionSpotlight, NavSectionAiUsage, "Translation", NavSectionFileTray, NavSectionAdvanced, NavSectionPerformance, NavSectionUpdates, NavSectionDonating
     };
 
     private void UpdateNavButtonVisual(Border btn, bool isActive, bool animate = true)
@@ -250,11 +261,11 @@ public partial class SettingsWindow
         btn.Background = _transparentBrush;
         btn.BorderBrush = _transparentBrush;
 
-        if (btn.Child is not StackPanel stack || stack.Children.Count < 2) return;
+        if (btn.Child is not Panel panel || panel.Children.Count < 2) return;
 
         var targetBrush = isActive ? (Brush)FindResource("AccentForegroundBrush")
             : btn.Tag as string == _hoveredNav ? _navHoverTextBrush : _navInactiveBrush;
-        if (!isActive && stack.Children[1] is TextBlock label && label.Foreground is SolidColorBrush from && targetBrush is SolidColorBrush to &&
+        if (!isActive && panel.Children[1] is TextBlock label && label.Foreground is SolidColorBrush from && targetBrush is SolidColorBrush to &&
             animate && IsVisible && !AnimationConfig.ReduceMotion && SystemParameters.ClientAreaAnimation && from.Color != to.Color)
         {
             // Give each fading row its own ink; shared resource brushes can be frozen.
@@ -270,9 +281,9 @@ public partial class SettingsWindow
             clock.Controller!.SeekAlignedToLastTick(TimeSpan.Zero, TimeSeekOrigin.BeginTime);
             targetBrush = ink;
         }
-        ApplyNavIconBrush(stack.Children[0], targetBrush, useAccent: isActive);
+        ApplyNavIconBrush(panel.Children[0], targetBrush, useAccent: isActive);
 
-        if (stack.Children[1] is TextBlock text)
+        if (panel.Children[1] is TextBlock text)
         {
             if (isActive) text.SetResourceReference(TextBlock.ForegroundProperty, "AccentForegroundBrush");
             else text.Foreground = targetBrush;
@@ -342,9 +353,18 @@ public partial class SettingsWindow
         if (_navPanels.TryGetValue(section, out var newPanel))
             newPanel.Visibility = Visibility.Visible;
 
+        if (section is NavSectionPerformance or NavSectionDevices or "Translation")
+            EnsureBackgroundInitializationStarted();
+        if (section == NavSectionDevices)
+            EnsureVisualizerAudioDevicesLoaded();
+        if (section == "Translation" && _translationDownload == null)
+            RefreshTranslationModelStatus();
+
         StopSmoothScroll();
         SettingsScrollViewer.ScrollToTop();
-        AnimateActivePanel(section);
+        UpdateViewportFadeBars();
+        int revealDelayMs = !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation ? 60 : 0;
+        AnimateActivePanel(section, baseDelayMs: revealDelayMs);
     }
 
     private (FrameworkElement? Card, TranslateTransform? Translate) GetSectionCardParts(string section)
@@ -352,6 +372,7 @@ public partial class SettingsWindow
         FrameworkElement? card = section switch
         {
             NavSectionAppearance => AppearanceCard,
+            NavSectionControlCenter => ControlCenterCard,
             NavSectionSearching => SearchingCard,
             NavSectionBehavior => BehaviorCard,
             NavSectionDevices => DisplayCard,
@@ -372,6 +393,7 @@ public partial class SettingsWindow
         TranslateTransform? translate = section switch
         {
             NavSectionAppearance => AppearanceCardTranslate,
+            NavSectionControlCenter => ControlCenterCardTranslate,
             NavSectionSearching => SearchingCardTranslate,
             NavSectionBehavior => BehaviorCardTranslate,
             NavSectionDevices => DisplayCardTranslate,

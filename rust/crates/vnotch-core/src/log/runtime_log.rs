@@ -513,6 +513,9 @@ fn flush_batch_to_disk(path: &Path, batch: &mut String, shared: &SharedState) {
         let _ = writer.flush();
     }
     batch.clear();
+    if batch.capacity() > 16_384 {
+        batch.shrink_to(8_192);
+    }
 }
 
 fn best_effort_clear_files(log_path: &Path, crash_path: Option<&Path>) {

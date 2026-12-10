@@ -56,7 +56,6 @@ public partial class SettingsWindow
         foreach (RadioButton choice in AccentColorChoices.Children)
         {
             string label = Loc.Get("settings.accentColor." + (string)choice.Tag);
-            choice.ToolTip = label;
             AutomationProperties.SetName(choice, label);
         }
     }

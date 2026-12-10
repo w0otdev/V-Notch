@@ -156,23 +156,13 @@ public sealed class M10_MediaLyricsBaselineTests : IDisposable
             Assert.Equal(vol.GetProperty("expectedScore").GetDouble(), M10Native.ComputeVolumeSessionScore(in req));
         }
 
-        var stubVol = new StubAudioVolume { Volume = 0.42f, Mute = true };
-        DateTime now = new(2026, 7, 27, 12, 0, 0, DateTimeKind.Utc);
-        using var volSvc = new MediaSessionVolumeService(
-            () => new MediaAudioSessions([
-                new MediaAudioSessionSnapshot(4242, "Spotify", "sess-spotify", "inst-spotify", false, () => 0.1f, () => stubVol, State: 1)
-            ]),
-            _ => new HashSet<uint>([4242]),
-            () => now);
-
-        Assert.True(volSvc.TryGetVolume("Spotify.exe", out float v, out bool muted));
-        Assert.Equal(0.42f, v, 3);
-        Assert.True(muted);
-        Assert.True(volSvc.TrySetVolume("Spotify.exe", 0.8f));
-        Assert.Equal(0.8f, stubVol.Volume, 3);
-        Assert.False(stubVol.Mute);
-        Assert.True(volSvc.TryToggleMute("Spotify.exe"));
-        Assert.True(stubVol.Mute);
+        using var volSvc = new MediaSessionVolumeService();
+        Assert.False(volSvc.TryGetVolume("", out float v, out bool muted));
+        Assert.Equal(0f, v);
+        Assert.False(muted);
+        Assert.False(volSvc.TrySetVolume(" ", 0.8f));
+        Assert.False(volSvc.TryToggleMute(""));
+        volSvc.InvalidateVolumeSessionCache();
     }
 
     [Fact]

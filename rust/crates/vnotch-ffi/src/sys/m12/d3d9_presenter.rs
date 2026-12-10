@@ -13,9 +13,7 @@ use windows::Win32::Graphics::Direct3D9::{
 };
 use windows::core::Interface;
 
-use super::gpu_glass::{
-    GpuDiagnosticsData, GpuFrame, GpuGlass, find_d3d9_adapter, find_preferred_d3d9_adapter,
-};
+use super::gpu_glass::{GpuDiagnosticsData, GpuFrame, GpuGlass, find_d3d9_adapter};
 use crate::handles::ImmortalRegistry;
 
 /// Presenter creation flag enabling discrete/high-performance GPU preference.
@@ -25,7 +23,7 @@ pub const FLAG_IS_WEBCAM: u32 = 1 << 1;
 
 #[derive(Clone, Copy)]
 enum PresenterKind {
-    Desktop { ultimate_gpu: bool },
+    Desktop,
     Webcam { ultimate_gpu: bool },
 }
 
@@ -35,7 +33,7 @@ impl PresenterKind {
         if (flags & FLAG_IS_WEBCAM) != 0 {
             Self::Webcam { ultimate_gpu }
         } else {
-            Self::Desktop { ultimate_gpu }
+            Self::Desktop
         }
     }
 }
@@ -122,12 +120,18 @@ impl D3D9Presenter {
         &self.adapter_name
     }
 
-    /// Checks D3D9Ex device health (`true` when `S_OK`, `false` when lost/hung/reset needed).
+    /// Checks D3D9Ex device health (`true` when operational/occluded, `false` when lost or mode-changed).
     #[must_use]
     pub fn check_device(&self, hwnd: isize) -> bool {
+        const S_PRESENT_MODE_CHANGED: windows::core::HRESULT = windows::core::HRESULT(0x0876_0877);
         let hwnd_w = HWND(hwnd as *mut c_void);
-        // SAFETY: `CheckDeviceState` returns `Ok(())` (`S_OK`) when device is healthy and ready to present.
-        unsafe { self.device9.CheckDeviceState(hwnd_w).is_ok() }
+        // SAFETY: `CheckDeviceState` returns `S_OK` when healthy, `S_PRESENT_OCCLUDED` when the
+        // target window is hidden/occluded (device still valid), `S_PRESENT_MODE_CHANGED` when the
+        // display mode changed (requires recreate), or an error HRESULT when lost/hung/removed.
+        let hr = unsafe {
+            (Interface::vtable(&self.device9).CheckDeviceState)(self.device9.as_raw(), hwnd_w)
+        };
+        hr.is_ok() && hr != S_PRESENT_MODE_CHANGED
     }
 
     /// Resets cached capture and blur targets without releasing the D3D9 device.
@@ -242,16 +246,10 @@ fn create_device9(
     hwnd: HWND,
     kind: PresenterKind,
 ) -> windows::core::Result<(IDirect3DDevice9Ex, LUID)> {
-    let mut render_luid = LUID::default();
+    // Desktop glass stays on the monitor's display adapter (NotchSettings.UseUltimateGpu contract)
+    // to avoid waking a muxless discrete GPU and allocating cross-adapter system-RAM staging.
     let preferred = match kind {
-        PresenterKind::Desktop { ultimate_gpu: true } => {
-            let (ord, luid) = find_preferred_d3d9_adapter(Some(direct9), hwnd);
-            render_luid = luid;
-            ord
-        }
-        PresenterKind::Desktop {
-            ultimate_gpu: false,
-        } => find_d3d9_adapter(Some(direct9), hwnd),
+        PresenterKind::Desktop => find_d3d9_adapter(Some(direct9), hwnd),
         PresenterKind::Webcam { ultimate_gpu: true } => select_best_hardware_adapter(direct9),
         PresenterKind::Webcam {
             ultimate_gpu: false,
@@ -261,10 +259,10 @@ fn create_device9(
     if preferred != 0
         && let Ok(dev) = try_create_device_ex(direct9, preferred, hwnd, &mut pp)
     {
-        return Ok((dev, render_luid));
+        return Ok((dev, LUID::default()));
     }
     let dev = try_create_device_ex(direct9, 0, hwnd, &mut pp)?;
-    Ok((dev, render_luid))
+    Ok((dev, LUID::default()))
 }
 
 fn create_webcam_surfaces(

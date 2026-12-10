@@ -26,13 +26,14 @@ public partial class MainWindow
             NotchShadowScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
             NotchShadowScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
 
+            double restX = CompactRestScaleX;
             var peakTime = TimeSpan.FromMilliseconds(100);
             var endTime = TimeSpan.FromMilliseconds(500);
 
             var bounceX = new DoubleAnimationUsingKeyFrames();
-            bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(1.06,
+            bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX + 0.06,
                 KeyTime.FromTimeSpan(peakTime), _easeQuadOut));
-            bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(1.0,
+            bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX,
                 KeyTime.FromTimeSpan(endTime), _easeSoftSpring));
             Timeline.SetDesiredFrameRate(bounceX, VNotch.Services.AnimationConfig.TargetFps);
 

@@ -52,8 +52,15 @@ try {
         }
     } finally { $oldKey.Dispose(); $newKey.Dispose() }
 
+    $currentPathMap = @{
+        UpdateService = 'Services/UpdateService.cs'
+        IUpdateService = 'Models/IUpdateService.cs'
+        SignedUpdateManifest = 'Interop/SignedUpdateManifest.cs'
+        UpdateSecurityPolicy = 'Interop/UpdateSecurityPolicy.cs'
+        AppIntegrityService = 'Services/AppIntegrityService.cs'
+    }
     foreach ($name in 'UpdateService', 'IUpdateService', 'SignedUpdateManifest', 'UpdateSecurityPolicy', 'AppIntegrityService') {
-        $source = if ($useCurrentUpdater) { [IO.File]::ReadAllText((Join-Path $repository "Services/$name.cs")) } else { Read-Legacy "Services/$name.cs" }
+        $source = if ($useCurrentUpdater) { [IO.File]::ReadAllText((Join-Path $repository $currentPathMap[$name])) } else { Read-Legacy "Services/$name.cs" }
         [IO.File]::WriteAllText((Join-Path $temporary "$name.cs"), $source)
     }
     if ($ClientRef) {
@@ -86,8 +93,8 @@ try {
         }
     }
     if ($useCurrentUpdater) {
-        Copy-Item -LiteralPath (Join-Path $repository 'Services/AppVersion.cs') -Destination $temporary
-        foreach ($interop in 'NativeAbi', 'NativeStatus', 'VNotchSafeHandle', 'VnOwnedBytes', 'Sha256SafeHandle', 'SecurityNative', 'UpdaterSafeHandle') {
+        Copy-Item -LiteralPath (Join-Path $repository 'Interop/AppVersion.cs') -Destination $temporary
+        foreach ($interop in 'NativeAbi', 'NativeStatus', 'VNotchSafeHandle', 'VnOwnedBytes', 'Sha256SafeHandle', 'SecurityNative', 'UpdaterSafeHandle', 'SetupUtilitiesNative', 'DesktopMaintenanceNative') {
             Copy-Item -LiteralPath (Join-Path $repository "Interop/$interop.cs") -Destination $temporary
         }
         $rustDllCandidates = @(

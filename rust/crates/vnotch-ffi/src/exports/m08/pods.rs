@@ -124,7 +124,7 @@ pub struct VnClipboardSearchReq {
     pub offset: i32,
     /// Maximum items in page (`0` = default 120).
     pub count: i32,
-    /// Explicit alignment padding.
+    /// Search flags since ABI 2.3: bit 0 includes archived public entries.
     #[allow(
         clippy::pub_underscore_fields,
         reason = "Explicit natural-alignment padding field matching C ABI POD layout"

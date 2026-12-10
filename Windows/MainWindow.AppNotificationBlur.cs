@@ -38,6 +38,8 @@ public partial class MainWindow
                 96 * dpi.DpiScaleX, 96 * dpi.DpiScaleY, PixelFormats.Pbgra32);
             snapshot.Render(AppNotificationContent);
             snapshot.Freeze();
+            AppNotificationBlurCover.Width = width;
+            AppNotificationBlurCover.Height = height;
             AppNotificationBlurCover.Source = snapshot;
             AppNotificationBlurCover.Visibility = Visibility.Visible;
             return true;

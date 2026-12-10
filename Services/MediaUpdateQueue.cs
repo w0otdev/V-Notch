@@ -30,52 +30,7 @@ internal sealed class MediaUpdateQueue(Action<Action> schedule, Action<MediaInfo
         Schedule();
     }
 
-    internal static bool SameTrack(MediaInfo left, MediaInfo right)
-    {
-        if (!string.Equals(left.CurrentTrack, right.CurrentTrack, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(left.SessionInstanceKey) &&
-            !string.IsNullOrEmpty(right.SessionInstanceKey) &&
-            !string.Equals(left.SessionInstanceKey, right.SessionInstanceKey, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        return ArtistsMatch(left.CurrentArtist, right.CurrentArtist) &&
-               SourcesMatch(left.MediaSource, right.MediaSource);
-    }
-
-    private static bool ArtistsMatch(string? leftArtist, string? rightArtist) =>
-        string.Equals(leftArtist, rightArtist, StringComparison.OrdinalIgnoreCase) ||
-        IsCommaPrefixArtist(leftArtist, rightArtist) ||
-        IsCommaPrefixArtist(rightArtist, leftArtist) ||
-        IsGenericSourceOrArtist(leftArtist) ||
-        IsGenericSourceOrArtist(rightArtist);
-
-    private static bool IsCommaPrefixArtist(string? full, string? prefix) =>
-        !string.IsNullOrEmpty(full) &&
-        !string.IsNullOrEmpty(prefix) &&
-        full.Length > prefix.Length + 2 &&
-        full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
-        full[prefix.Length] == ',' &&
-        full[prefix.Length + 1] == ' ';
-
-    private static bool IsGenericSourceOrArtist(string? value) =>
-        string.IsNullOrEmpty(value) ||
-        string.Equals(value, "Browser", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(value, "YouTube", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(value, "SoundCloud", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(value, "Unknown Artist", StringComparison.OrdinalIgnoreCase);
-
-    private static bool SourcesMatch(string? leftSource, string? rightSource) =>
-        string.Equals(leftSource, rightSource, StringComparison.OrdinalIgnoreCase) ||
-        string.IsNullOrEmpty(leftSource) ||
-        string.IsNullOrEmpty(rightSource) ||
-        string.Equals(leftSource, "Browser", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(rightSource, "Browser", StringComparison.OrdinalIgnoreCase);
+    internal static bool SameTrack(MediaInfo left, MediaInfo right) => VNotch.Interop.MediaIdentityNative.SameTrack(left, right);
 
     private void Schedule()
     {

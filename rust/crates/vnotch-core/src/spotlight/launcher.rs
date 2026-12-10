@@ -1,6 +1,56 @@
 //! Target validation and system action classification for Spotlight launcher.
 
+use super::catalog::{SpotlightResultKind, is_known_system_target, requires_system_confirmation};
 use super::visibility::starts_with_icase;
+
+/// Filesystem facts supplied by the platform adapter.
+#[derive(Clone, Copy, Default)]
+pub struct TargetFacts {
+    /// Target is an existing regular file.
+    pub file: bool,
+    /// Target is an existing directory.
+    pub directory: bool,
+}
+
+/// Launcher capability bits: valid, reveal, elevate, copy and confirmation required.
+#[must_use]
+pub fn target_capabilities(kind: SpotlightResultKind, target: &str, facts: TargetFacts) -> u32 {
+    let TargetFacts { file, directory } = facts;
+    if kind == SpotlightResultKind::Calculation {
+        return if target.trim().is_empty() { 0 } else { 8 };
+    }
+    if !is_target_string_safe(target) || super::visibility::is_unc_path(target) {
+        return 0;
+    }
+    let valid = match kind {
+        SpotlightResultKind::Application => is_apps_folder_target(target) || file || directory,
+        SpotlightResultKind::File => file,
+        SpotlightResultKind::Folder => directory,
+        SpotlightResultKind::Settings | SpotlightResultKind::SystemAction => {
+            is_known_system_target(kind, target)
+        }
+        SpotlightResultKind::Calculation => false,
+    };
+    if !valid {
+        return 0;
+    }
+    let reveal = matches!(
+        kind,
+        SpotlightResultKind::File | SpotlightResultKind::Folder
+    ) || kind == SpotlightResultKind::Application && file;
+    let elevate = file
+        && matches!(
+            kind,
+            SpotlightResultKind::Application | SpotlightResultKind::File
+        );
+    1 | if reveal { 2 | 8 } else { 0 }
+        | if elevate { 4 } else { 0 }
+        | if requires_system_confirmation(kind, target) {
+            16
+        } else {
+            0
+        }
+}
 
 /// Built-in Spotlight system actions (`SpotlightLauncher.cpp`).
 #[repr(i32)]

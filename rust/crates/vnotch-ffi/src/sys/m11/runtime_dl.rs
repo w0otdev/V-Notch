@@ -5,9 +5,11 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::redirect::Policy;
@@ -126,6 +128,8 @@ pub struct CurrencyConversionResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomModelProfile {
+    /// Display title bounded to the persisted metadata limit.
+    pub display_name: String,
     /// Derived model identifier (`"custom-<slug>"`).
     pub model_id: String,
     /// Prompt format family (`"general"`, `"translategemma"`, `"hunyuan"`).
@@ -527,19 +531,7 @@ pub fn import_custom_gguf(
     models_root: &Path,
     prompt_kind: PromptKind,
 ) -> Result<CustomModelProfile, VnCoreError> {
-    let is_gguf = source_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
-    let orig_name = source_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or(VnCoreError::InvalidArg("invalid GGUF file name"))?;
-    if !is_gguf || is_split_gguf_file_name(orig_name) {
-        return Err(VnCoreError::InvalidArg(
-            "custom model must be a single .gguf file",
-        ));
-    }
+    let orig_name = custom_gguf_name(source_path)?;
     let (sha256, size_bytes) = hash_and_verify_gguf(source_path, None)?;
     let model_id = format!("custom-{}", &sha256[..32]);
     if !is_valid_custom_model_id(&model_id) {
@@ -555,12 +547,35 @@ pub fn import_custom_gguf(
             .map_err(|e| VnCoreError::Failure(format!("copy GGUF failed: {e}")))?;
     }
     Ok(CustomModelProfile {
+        display_name: vnotch_core::translation::custom_manifest::display_name(
+            source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(orig_name),
+        ),
         model_id,
         prompt_kind: prompt_kind_label(prompt_kind).to_owned(),
         file_name,
         sha256,
         size_bytes,
     })
+}
+
+fn custom_gguf_name(source_path: &Path) -> Result<&str, VnCoreError> {
+    let is_gguf = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+    let orig_name = source_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(VnCoreError::InvalidArg("invalid GGUF file name"))?;
+    if !is_gguf || is_split_gguf_file_name(orig_name) {
+        return Err(VnCoreError::InvalidArg(
+            "custom model must be a single .gguf file",
+        ));
+    }
+    Ok(orig_name)
 }
 
 const fn prompt_kind_label(kind: PromptKind) -> &'static str {
@@ -736,18 +751,104 @@ async fn download_to_part(
     stream_response_to_part(resp, spec, mode, on_progress).await
 }
 
+/// Asset descriptor inside [`ModelStoreFsRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStoreAssetSpec {
+    /// Local filename or absolute custom path.
+    pub name: String,
+    /// Relative path inside the remote `HuggingFace` repository.
+    #[serde(default)]
+    pub remote_path: String,
+    /// Expected exact byte size.
+    pub size: u64,
+    /// Expected 64-hex SHA-256 digest.
+    pub sha256: String,
+}
+
+/// Filesystem/download specification for `TranslationModelStore` operations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStoreFsRequest {
+    /// Local model directory root (or direct file path for single-asset verification).
+    pub root: String,
+    /// `HuggingFace` repository (`"owner/repo"`).
+    #[serde(default)]
+    pub repository: String,
+    /// Pinned git commit revision.
+    #[serde(default)]
+    pub revision: String,
+    /// `true` for user-imported custom GGUF profiles.
+    #[serde(default)]
+    pub is_custom: bool,
+    /// Source folder when importing pinned assets offline.
+    #[serde(default)]
+    pub source_folder: Option<String>,
+    /// Assets belonging to this profile.
+    pub assets: Vec<ModelStoreAssetSpec>,
+}
+
 struct BuiltinAssetPlan {
     url: String,
     dest: PathBuf,
     part: PathBuf,
     size_bytes: u64,
-    sha256_hex: &'static str,
+    sha256_hex: String,
+}
+
+fn build_verified_asset_plan(
+    repo: &str,
+    revision: &str,
+    dest_dir: &Path,
+    asset: &ModelStoreAssetSpec,
+) -> Result<BuiltinAssetPlan, VnCoreError> {
+    let url = format!(
+        "https://huggingface.co/{repo}/resolve/{revision}/{}",
+        asset.remote_path
+    );
+    let parsed =
+        reqwest::Url::parse(&url).map_err(|_| VnCoreError::InvalidArg("invalid model URL"))?;
+    let (scheme, user_len, default_port, host) = url_uri_parts(&parsed);
+    if !is_allowed_model_download_uri(scheme, user_len, default_port, host) {
+        return Err(VnCoreError::Unauthorized("disallowed model download URI"));
+    }
+    Ok(BuiltinAssetPlan {
+        url,
+        dest: dest_dir.join(&asset.name),
+        part: dest_dir.join(format!("{}.part", asset.name)),
+        size_bytes: asset.size,
+        sha256_hex: asset.sha256.clone(),
+    })
+}
+
+fn plan_manifest_json_assets(
+    raw_json: &str,
+) -> Result<(String, PathBuf, Vec<BuiltinAssetPlan>), VnCoreError> {
+    let spec: ModelStoreFsRequest = serde_json::from_str(raw_json)
+        .map_err(|_| VnCoreError::InvalidArg("invalid model manifest JSON"))?;
+    if spec.is_custom || spec.assets.is_empty() {
+        return Err(VnCoreError::InvalidArg("invalid manifest download assets"));
+    }
+    let dest_dir = PathBuf::from(&spec.root);
+    let mut plans = Vec::with_capacity(spec.assets.len());
+    for asset in &spec.assets {
+        plans.push(build_verified_asset_plan(
+            &spec.repository,
+            &spec.revision,
+            &dest_dir,
+            asset,
+        )?);
+    }
+    Ok((spec.revision, dest_dir.join("verified.txt"), plans))
 }
 
 fn plan_builtin_assets(
     models_root: &Path,
     model_id: &str,
-) -> Result<(&'static str, Vec<BuiltinAssetPlan>), VnCoreError> {
+) -> Result<(String, PathBuf, Vec<BuiltinAssetPlan>), VnCoreError> {
+    if model_id.trim_start().starts_with('{') {
+        return plan_manifest_json_assets(model_id);
+    }
     let profile = BUILTIN_GGUF_CATALOG
         .iter()
         .find(|p| p.id == model_id)
@@ -758,25 +859,24 @@ fn plan_builtin_assets(
     let dest_dir = models_root.join(profile.id);
     let mut plans = Vec::with_capacity(profile.assets.len());
     for asset in profile.assets {
-        let url = format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
-            profile.repo_id, profile.revision, asset.repo_path
-        );
-        let parsed =
-            reqwest::Url::parse(&url).map_err(|_| VnCoreError::InvalidArg("invalid model URL"))?;
-        let (scheme, user_len, default_port, host) = url_uri_parts(&parsed);
-        if !is_allowed_model_download_uri(scheme, user_len, default_port, host) {
-            return Err(VnCoreError::Unauthorized("disallowed model download URI"));
-        }
-        plans.push(BuiltinAssetPlan {
-            url,
-            dest: dest_dir.join(asset.name),
-            part: dest_dir.join(format!("{}.part", asset.name)),
-            size_bytes: asset.size_bytes,
-            sha256_hex: asset.sha256_hex,
-        });
+        let spec = ModelStoreAssetSpec {
+            name: asset.name.to_owned(),
+            remote_path: asset.repo_path.to_owned(),
+            size: asset.size_bytes,
+            sha256: asset.sha256_hex.to_owned(),
+        };
+        plans.push(build_verified_asset_plan(
+            profile.repo_id,
+            profile.revision,
+            &dest_dir,
+            &spec,
+        )?);
     }
-    Ok((profile.revision, plans))
+    Ok((
+        profile.revision.to_owned(),
+        dest_dir.join("verified.txt"),
+        plans,
+    ))
 }
 
 /// Request parameters for [`download_builtin_model_with_progress`].
@@ -801,7 +901,7 @@ fn is_existing_valid_asset(plan: &BuiltinAssetPlan) -> bool {
     if !plan.dest.is_file() {
         return false;
     }
-    if verify_file_sha256_exact(&plan.dest, plan.size_bytes, plan.sha256_hex).is_ok() {
+    if verify_file_sha256_exact(&plan.dest, plan.size_bytes, &plan.sha256_hex).is_ok() {
         return true;
     }
     let _ = fs::remove_file(&plan.dest);
@@ -809,7 +909,7 @@ fn is_existing_valid_asset(plan: &BuiltinAssetPlan) -> bool {
 }
 
 fn finalize_verified_part(plan: &BuiltinAssetPlan) -> Result<(), VnCoreError> {
-    if let Err(err) = verify_file_sha256_exact(&plan.part, plan.size_bytes, plan.sha256_hex) {
+    if let Err(err) = verify_file_sha256_exact(&plan.part, plan.size_bytes, &plan.sha256_hex) {
         let _ = fs::remove_file(&plan.part);
         return Err(err);
     }
@@ -855,9 +955,11 @@ pub async fn download_builtin_model_with_progress(
     req: BuiltinModelDownloadReq<'_>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, VnCoreError> {
-    let (revision, plans) = plan_builtin_assets(req.models_root, req.model_id)?;
+    let (revision, verified_marker, plans) = plan_builtin_assets(req.models_root, req.model_id)?;
+    if let Some(parent) = verified_marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let total_bytes: u64 = plans.iter().map(|p| p.size_bytes).sum();
-    let verified_marker = req.models_root.join(req.model_id).join("verified.txt");
     let _ = fs::remove_file(&verified_marker);
 
     let mut completed = 0_u64;
@@ -879,12 +981,226 @@ pub async fn download_builtin_model_with_progress(
     Ok(plans[0].dest.clone())
 }
 
+fn resolve_store_asset_path(root: &Path, asset_name: &str) -> PathBuf {
+    let p = Path::new(asset_name);
+    if p.is_absolute() || asset_name.as_bytes().get(1) == Some(&b':') {
+        p.to_path_buf()
+    } else {
+        root.join(asset_name)
+    }
+}
+
+/// Executes a synchronous `TranslationModelStore` filesystem operation (`0=IsInstalled, 1=VerifyAll, 2=ImportFolder, 3=Remove, 4=VerifySingle`).
+///
+/// # Errors
+/// Returns `TranslationError::ModelInvalid` on hash/size mismatch, `Unauthorized` on read-only permission denial, or `Failure` on I/O errors.
+pub fn run_model_store_fs_op(op: u32, req: &ModelStoreFsRequest) -> Result<bool, VnCoreError> {
+    match op {
+        0 => Ok(is_model_store_installed(req)),
+        1 => verify_model_store_assets(req).map(|()| true),
+        2 => import_model_store_folder(req).map(|()| true),
+        3 => remove_model_store_assets(req).map(|()| true),
+        4 => {
+            let asset = req
+                .assets
+                .first()
+                .ok_or(VnCoreError::InvalidArg("missing single asset spec"))?;
+            verify_file_sha256_exact(Path::new(&req.root), asset.size, &asset.sha256)?;
+            Ok(true)
+        }
+        _ => Err(VnCoreError::InvalidArg("unknown model store fs op")),
+    }
+}
+
+fn is_model_store_installed(req: &ModelStoreFsRequest) -> bool {
+    let root = Path::new(&req.root);
+    if !root.join("verified.txt").is_file() {
+        return false;
+    }
+    req.assets.iter().all(|a| {
+        fs::metadata(resolve_store_asset_path(root, &a.name))
+            .is_ok_and(|m| m.is_file() && m.len() == a.size)
+    })
+}
+
+fn read_store_stamps(
+    root: &Path,
+    assets: &[ModelStoreAssetSpec],
+) -> Vec<(u64, Option<SystemTime>)> {
+    assets
+        .iter()
+        .map(|a| {
+            fs::metadata(resolve_store_asset_path(root, &a.name))
+                .map_or((0, None), |m| (m.len(), m.modified().ok()))
+        })
+        .collect()
+}
+
+type VerifiedStampMap = HashMap<PathBuf, (u64, SystemTime, String)>;
+
+static VERIFIED_ASSET_STAMPS: OnceLock<Mutex<VerifiedStampMap>> = OnceLock::new();
+
+fn verified_stamp_cache() -> &'static Mutex<VerifiedStampMap> {
+    VERIFIED_ASSET_STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_cached_verified_asset(
+    path: &Path,
+    size: u64,
+    sha256: &str,
+    stamp: (u64, Option<SystemTime>),
+) -> bool {
+    let (actual_len, Some(mtime)) = stamp else {
+        return false;
+    };
+    actual_len == size
+        && verified_stamp_cache()
+            .lock()
+            .get(path)
+            .is_some_and(|(s, t, h)| *s == size && *t == mtime && h.eq_ignore_ascii_case(sha256))
+}
+
+fn record_verified_asset(path: PathBuf, size: u64, mtime: Option<SystemTime>, sha256: &str) {
+    if let Some(t) = mtime {
+        let mut cache = verified_stamp_cache().lock();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(path, (size, t, sha256.to_owned()));
+    }
+}
+
+fn verify_model_store_assets(req: &ModelStoreFsRequest) -> Result<(), VnCoreError> {
+    let root = Path::new(&req.root);
+    let before = read_store_stamps(root, &req.assets);
+    for (asset, &stamp) in req.assets.iter().zip(&before) {
+        let path = resolve_store_asset_path(root, &asset.name);
+        if !is_cached_verified_asset(&path, asset.size, &asset.sha256, stamp)
+            && let Err(err) = verify_file_sha256_exact(&path, asset.size, &asset.sha256)
+        {
+            verified_stamp_cache().lock().remove(&path);
+            return Err(err);
+        }
+    }
+    if before != read_store_stamps(root, &req.assets) {
+        return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
+            "asset modified during verification".to_owned(),
+        )));
+    }
+    for (asset, &stamp) in req.assets.iter().zip(&before) {
+        let path = resolve_store_asset_path(root, &asset.name);
+        record_verified_asset(path, asset.size, stamp.1, &asset.sha256);
+    }
+    Ok(())
+}
+
+struct StagedImportCleanup {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for StagedImportCleanup {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn map_fs_write_err(err: &std::io::Error) -> VnCoreError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        VnCoreError::Unauthorized("permission denied writing model asset")
+    } else {
+        VnCoreError::Failure(err.to_string())
+    }
+}
+
+fn stage_import_assets(
+    root: &Path,
+    folder: &Path,
+    assets: &[ModelStoreAssetSpec],
+    cleanup: &mut StagedImportCleanup,
+) -> Result<Vec<(PathBuf, PathBuf)>, VnCoreError> {
+    let mut staged = Vec::new();
+    for asset in assets {
+        let src = folder.join(&asset.name);
+        let dst = resolve_store_asset_path(root, &asset.name);
+        if src
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&dst.to_string_lossy())
+        {
+            verify_file_sha256_exact(&src, asset.size, &asset.sha256)?;
+            continue;
+        }
+        let meta = fs::metadata(&src).map_err(|_| {
+            VnCoreError::Translation(TranslationError::ModelInvalid("missing source".to_owned()))
+        })?;
+        if !meta.is_file() || meta.len() != asset.size {
+            return Err(VnCoreError::Translation(TranslationError::ModelInvalid(
+                "source asset size mismatch".to_owned(),
+            )));
+        }
+        let tmp = PathBuf::from(format!("{}.install.part", dst.to_string_lossy()));
+        cleanup.paths.push(tmp.clone());
+        fs::copy(&src, &tmp).map_err(|e| map_fs_write_err(&e))?;
+        verify_file_sha256_exact(&tmp, asset.size, &asset.sha256)?;
+        staged.push((tmp, dst));
+    }
+    Ok(staged)
+}
+
+fn import_model_store_folder(req: &ModelStoreFsRequest) -> Result<(), VnCoreError> {
+    let folder = Path::new(
+        req.source_folder
+            .as_deref()
+            .ok_or(VnCoreError::InvalidArg("missing source_folder"))?,
+    );
+    if is_model_store_installed(req) && verify_model_store_assets(req).is_ok() {
+        for asset in &req.assets {
+            verify_file_sha256_exact(&folder.join(&asset.name), asset.size, &asset.sha256)?;
+        }
+        return Ok(());
+    }
+    let root = Path::new(&req.root);
+    fs::create_dir_all(root).map_err(|e| map_fs_write_err(&e))?;
+    let marker = root.join("verified.txt");
+    let staged_marker = root.join("verified.txt.install.part");
+    let mut cleanup = StagedImportCleanup {
+        paths: vec![staged_marker.clone()],
+    };
+    let staged = stage_import_assets(root, folder, &req.assets, &mut cleanup)?;
+    fs::write(&staged_marker, &req.revision).map_err(|e| map_fs_write_err(&e))?;
+    let _ = fs::remove_file(&marker);
+    for (tmp, dst) in &staged {
+        fs::rename(tmp, dst).map_err(|e| map_fs_write_err(&e))?;
+    }
+    fs::rename(&staged_marker, &marker).map_err(|e| map_fs_write_err(&e))
+}
+
+fn remove_model_store_assets(req: &ModelStoreFsRequest) -> Result<(), VnCoreError> {
+    let root = Path::new(&req.root);
+    if root.is_dir() {
+        let _ = fs::remove_file(root.join("verified.txt"));
+        for asset in &req.assets {
+            let p = Path::new(&asset.name);
+            if p.is_absolute() || asset.name.as_bytes().get(1) == Some(&b':') {
+                continue;
+            }
+            let target = root.join(&asset.name);
+            verified_stamp_cache().lock().remove(&target);
+            let _ = fs::remove_file(&target);
+            let _ = fs::remove_file(root.join(format!("{}.part", asset.name)));
+            let _ = fs::remove_file(root.join(format!("{}.install.part", asset.name)));
+        }
+    }
+    if req.is_custom && root.is_dir() {
+        let _ = fs::remove_file(root.join("custom.json"));
+        fs::remove_dir_all(root).map_err(|e| map_fs_write_err(&e))?;
+    }
+    Ok(())
+}
+
 fn validate_runtime_asset_name(name: &str) -> Result<(), VnCoreError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', ':', '\0'])
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
         return Err(VnCoreError::InvalidArg("invalid runtime asset filename"));
     }
     Ok(())
@@ -900,12 +1216,16 @@ fn write_asset_atomic(runtime_dir: &Path, name: &str, bytes: &[u8]) -> Result<()
     if let Err(e) = out.write_all(bytes).and_then(|()| out.sync_all()) {
         drop(out);
         let _ = fs::remove_file(&tmp);
-        return Err(VnCoreError::Failure(format!("write runtime asset failed: {e}")));
+        return Err(VnCoreError::Failure(format!(
+            "write runtime asset failed: {e}"
+        )));
     }
     drop(out);
     if let Err(e) = fs::rename(&tmp, &dst) {
         let _ = fs::remove_file(&tmp);
-        return Err(VnCoreError::Failure(format!("rename runtime asset failed: {e}")));
+        return Err(VnCoreError::Failure(format!(
+            "rename runtime asset failed: {e}"
+        )));
     }
     Ok(())
 }
@@ -1046,12 +1366,12 @@ mod tests {
         let root = Path::new(r"C:\models");
         let qwen_res = plan_builtin_assets(root, "qwen25-14b");
         assert!(qwen_res.is_ok());
-        if let Ok((_, qwen_parts)) = qwen_res {
+        if let Ok((_, _, qwen_parts)) = qwen_res {
             assert_eq!(qwen_parts.len(), 3);
         }
         let g31_res = plan_builtin_assets(root, "gemma4-31b");
         assert!(g31_res.is_ok());
-        if let Ok((_, g31)) = g31_res {
+        if let Ok((_, _, g31)) = g31_res {
             assert_eq!(g31.len(), 1);
             assert!(g31[0].size_bytes > 16 * 1024 * 1024 * 1024);
         }

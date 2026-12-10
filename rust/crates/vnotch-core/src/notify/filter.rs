@@ -503,6 +503,12 @@ impl SeenNotificationRing {
         self.seeded_watermark_ms = 0;
     }
 
+    /// Returns `true` when `notification_id` is already recorded in the deduplication ring.
+    #[must_use]
+    pub fn contains_id(&self, notification_id: u32) -> bool {
+        notification_id != 0 && self.ids[..self.count].contains(&notification_id)
+    }
+
     /// Seeds an existing OS notification ID so startup does not replay old toasts.
     pub fn seed_existing_id(&mut self, notification_id: u32, creation_unix_ms: i64) {
         if creation_unix_ms > self.seeded_watermark_ms {

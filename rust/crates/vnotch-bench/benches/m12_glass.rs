@@ -12,8 +12,8 @@ use vnotch_core::glass::{
     BackdropSampleRect, DynamicFresnelInput, GlassInteractionState, GlassMapParams,
     HorizontalBlurRegion, RefractGatherConfig, RefractionLutParams, UploadDeltaRequest,
     VerticalBlurRegion, box_blur_horizontal, build_refraction_lut, build_refraction_rows,
-    compute_cpu_rim_opacities, copy_changed_rows, frame_fingerprint_fnv1a, sample_backdrop_optics,
-    step_dynamic_fresnel,
+    compute_cpu_rim_opacities, copy_changed_rows, frame_fingerprint_fnv1a,
+    generate_micro_grain_pbgra32, sample_backdrop_optics, step_dynamic_fresnel,
 };
 use vnotch_rust::simd::glass::{box_blur_vertical_fast, frame_hash_128_fast, refract_gather_fast};
 
@@ -228,6 +228,16 @@ fn bench_upload_delta(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
 }
 
+fn bench_grain(group: &mut BenchmarkGroup<'_, WallTime>) {
+    let mut tile = vec![0u32; 256 * 256];
+    group.bench_function("m12_generate_micro_grain_256x256", |b| {
+        b.iter(|| {
+            generate_micro_grain_pbgra32(&mut tile, black_box(1337));
+            black_box(tile[1024])
+        });
+    });
+}
+
 fn m12_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("m12_glass");
     bench_hashing(&mut group);
@@ -235,6 +245,7 @@ fn m12_benches(c: &mut Criterion) {
     bench_refraction(&mut group);
     bench_optics_and_interaction(&mut group);
     bench_upload_delta(&mut group);
+    bench_grain(&mut group);
     group.finish();
 }
 

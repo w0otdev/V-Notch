@@ -13,6 +13,7 @@ public sealed class ChatHistoryList : ListBox
     {
         VirtualizingPanel.SetIsVirtualizing(this, true);
         VirtualizingPanel.SetVirtualizationMode(this, VirtualizationMode.Recycling);
+        VirtualizingPanel.SetScrollUnit(this, ScrollUnit.Pixel);
         ScrollViewer.SetCanContentScroll(this, true);
         ScrollViewer.SetHorizontalScrollBarVisibility(this, ScrollBarVisibility.Disabled);
         HorizontalContentAlignment = HorizontalAlignment.Stretch;

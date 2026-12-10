@@ -36,9 +36,7 @@ public partial class SpotlightWindow
         string name = SpotlightAiModelName.Format(model, provider);
         string description = string.IsNullOrWhiteSpace(model) ? provider : provider + " · " + model.Trim();
         AiModeLabel.Text = name;
-        AiModelPill.ToolTip = Loc.Get("spotlight.ai.switchProvider") + "\n" + description;
         AutomationProperties.SetName(AiModelPill, description);
-        AiProviderButton.ToolTip = AiModelPill.ToolTip;
         AutomationProperties.SetName(AiProviderButton, Loc.Get("spotlight.ai.switchProvider") + " · " + description);
         AiProviderLogo.Source = AiProviderBrand.For(provider);
         AiWelcomeLogo.Source = AiProviderBrand.For(provider);

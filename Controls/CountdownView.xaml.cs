@@ -15,6 +15,7 @@ public sealed partial class CountdownView : UserControl, IDisposable
     private VNotch.ViewModels.TimerViewModel _viewModel = null!;
     private CountdownController? _controller;
     private CountdownPresenter? _presenter;
+    private readonly TranslateTransform _progressEdgeTranslate = new();
     private bool _disposed;
     private CountdownController CountdownController => Controller;
     private CountdownPresenter CountdownPresenter => _presenter!;
@@ -25,6 +26,8 @@ public sealed partial class CountdownView : UserControl, IDisposable
     public CountdownView()
     {
         InitializeComponent();
+        DetachProgressEdgeFromScaledFill();
+        CountdownProgressTrack.SizeChanged += (_, _) => SetCountdownProgress(false);
         IsVisibleChanged += (_, _) =>
         {
             if (!IsVisible)
@@ -37,6 +40,22 @@ public sealed partial class CountdownView : UserControl, IDisposable
                 SetCountdownProgress(false);
             }
         };
+    }
+
+    private void DetachProgressEdgeFromScaledFill()
+    {
+        if (ReferenceEquals(CountdownProgressFill.Child, CountdownProgressEdge))
+        {
+            CountdownProgressFill.Child = null;
+            CountdownProgressEdge.HorizontalAlignment = HorizontalAlignment.Left;
+            CountdownProgressEdge.Margin = new Thickness(-2.5, -1, 0, -1);
+            CountdownProgressEdge.RenderTransform = _progressEdgeTranslate;
+            CountdownProgressTrack.Children.Add(CountdownProgressEdge);
+        }
+
+        CountdownProgressFill.HorizontalAlignment = HorizontalAlignment.Left;
+        CountdownProgressFill.Width = 0;
+        CountdownProgressScale.ScaleX = 1.0;
     }
 
     public void Attach(VNotch.ViewModels.TimerViewModel viewModel)
@@ -117,6 +136,10 @@ public sealed partial class CountdownView : UserControl, IDisposable
 
     internal static void AnimateTimerButtonScale(Border button, double targetScale)
     {
+        ButtonFeedback.InvalidatePressVersion(button);
+        if (targetScale > 1.005)
+            ButtonFeedback.SetHoverScale(button, targetScale);
+
         var scale = button.RenderTransform as ScaleTransform ?? new ScaleTransform(1, 1);
         button.RenderTransform = scale;
         button.RenderTransformOrigin = new Point(0.5, 0.5);
@@ -300,16 +323,23 @@ public sealed partial class CountdownView : UserControl, IDisposable
         if (_disposed || _viewModel == null || !IsVisible)
             return;
 
-        if (CountdownProgressScale == null || CountdownProgressEdge == null)
+        if (CountdownProgressFill == null || CountdownProgressEdge == null || CountdownProgressTrack == null)
             return;
 
         double progress = Math.Clamp(_viewModel.Progress, 0, 1);
+        double trackWidth = CountdownProgressTrack.ActualWidth;
+        double targetWidth = trackWidth > 0 ? trackWidth * progress : 0;
         double edgeOpacity = ComputeCountdownEdgeOpacity(progress);
 
-        if (animate)
+        if (animate && !AnimationConfig.ReduceMotion)
         {
-            var scaleAnim = MakeAnim(progress, new Duration(TimeSpan.FromMilliseconds(340)), _easeExpOut6);
-            CountdownProgressScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim);
+            var dur = new Duration(TimeSpan.FromMilliseconds(340));
+            double currentWidth = double.IsNaN(CountdownProgressFill.Width) ? 0 : CountdownProgressFill.Width;
+            var widthAnim = MakeAnim(currentWidth, targetWidth, dur, _easeExpOut6);
+            CountdownProgressFill.BeginAnimation(WidthProperty, widthAnim);
+
+            var edgeXAnim = MakeAnim(_progressEdgeTranslate.X, targetWidth, dur, _easeExpOut6);
+            _progressEdgeTranslate.BeginAnimation(TranslateTransform.XProperty, edgeXAnim);
 
             if (Math.Abs(CountdownProgressEdge.Opacity - edgeOpacity) > 0.001)
             {
@@ -319,8 +349,10 @@ public sealed partial class CountdownView : UserControl, IDisposable
         }
         else
         {
-            CountdownProgressScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            CountdownProgressScale.ScaleX = progress;
+            CountdownProgressFill.BeginAnimation(WidthProperty, null);
+            CountdownProgressFill.Width = targetWidth;
+            _progressEdgeTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+            _progressEdgeTranslate.X = targetWidth;
 
             if (Math.Abs(CountdownProgressEdge.Opacity - edgeOpacity) > 0.001)
             {

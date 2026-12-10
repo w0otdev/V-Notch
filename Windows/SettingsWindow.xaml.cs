@@ -30,7 +30,7 @@ public partial class SettingsWindow : Window
     private static readonly SolidColorBrush DragHandleHoverBrush = CreateSettingsBrush(Color.FromArgb(40, 255, 255, 255));
     private static readonly SolidColorBrush DraggingBackgroundBrush = CreateSettingsBrush(Color.FromArgb(50, 255, 255, 255));
     private static readonly SolidColorBrush BackupSuccessBrush = CreateSettingsBrush(Color.FromRgb(48, 209, 88));
-    private static readonly SolidColorBrush StatusMutedBrush = CreateSettingsBrush(Color.FromRgb(107, 114, 128));
+    private static readonly SolidColorBrush StatusMutedBrush = CreateSettingsBrush(Color.FromRgb(152, 161, 171));
     private static readonly SolidColorBrush StatusErrorBrush = CreateSettingsBrush(Color.FromRgb(239, 68, 68));
     private static readonly SolidColorBrush StatusSuccessBrush = CreateSettingsBrush(Color.FromRgb(74, 222, 128));
     private static readonly SolidColorBrush StatusWarningBrush = CreateSettingsBrush(Color.FromRgb(234, 179, 8));
@@ -58,6 +58,7 @@ public partial class SettingsWindow : Window
 
     // Navigation sections
     private const string NavSectionAppearance = "Appearance";
+    private const string NavSectionControlCenter = "ControlCenter";
     private const string NavSectionSearching = "Searching";
     private const string NavSectionSkins = "Skins";
     private const string NavSectionBehavior = "Behavior";
@@ -100,6 +101,23 @@ public partial class SettingsWindow : Window
     public event EventHandler<NotchSettings>? SettingsChanged;
     public event EventHandler<UpdateInfo?>? UpdateDetected;
 
+    private static ResourceDictionary? _cachedInputStyles;
+    private static ResourceDictionary? _cachedComboBoxStyles;
+
+    private static void AttachCachedControlStyles(ResourceDictionary resources)
+    {
+        _cachedInputStyles ??= new ResourceDictionary
+        {
+            Source = new Uri("/V-Notch;component/Controls/SettingsInputStyles.xaml", UriKind.Relative)
+        };
+        _cachedComboBoxStyles ??= new ResourceDictionary
+        {
+            Source = new Uri("/V-Notch;component/Controls/SettingsComboBoxStyles.xaml", UriKind.Relative)
+        };
+        resources.MergedDictionaries.Add(_cachedInputStyles);
+        resources.MergedDictionaries.Add(_cachedComboBoxStyles);
+    }
+
     public SettingsWindow(
         NotchSettings settings,
         ISettingsApplicationService settingsAppService,
@@ -114,6 +132,7 @@ public partial class SettingsWindow : Window
         _firstShowState = prepareForFirstShow ? FirstShowState.StandbyPrewarm : FirstShowState.ReadyForRealShow;
         IsVisibleChanged += OnFirstShowVisibilityChanged;
         AccentTheme.Apply(settings.AccentColor);
+        AttachCachedControlStyles(Resources);
         InitializeComponent();
         Changelog.RevealRequested += RevealSettingsContent;
         ContentHost.AddHandler(Expander.ExpandedEvent, new RoutedEventHandler(SettingsGroup_Expanded));
@@ -142,7 +161,6 @@ public partial class SettingsWindow : Window
         _editSession.Preview(ReadSettingsFromUi());
         _settings = _editSession.Applied;
         SettingsSearchBox.GotKeyboardFocus += (_, _) => Loc.PrewarmTranslationIndex();
-        EnsureBackgroundInitializationStarted();
     }
 
     public SettingsWindow(
@@ -162,6 +180,7 @@ public partial class SettingsWindow : Window
     {
         CompleteFirstRealShow();
         UpdateAnimatedStarStoryboard();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, UpdateViewportFadeBars);
     }
 
     private void TitleBar_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -192,7 +211,7 @@ public partial class SettingsWindow : Window
         int maxDepth = 64;
         while (source != null && maxDepth-- > 0)
         {
-            if (source is ButtonBase or Slider or Thumb or ComboBox or ComboBoxItem or ListBox or ListBoxItem or CheckBox or ScrollBar or TextBox or PasswordBox)
+            if (source is ButtonBase or Slider or Thumb or ComboBox or ComboBoxItem or ListBox or ListBoxItem or CheckBox or ScrollBar or TextBox or PasswordBox or System.Windows.Documents.Hyperlink)
             {
                 return true;
             }
@@ -234,9 +253,6 @@ public partial class SettingsWindow : Window
     {
         _isLoadingSettings = true;
         LoadAccentColor();
-
-        // Apply tooltips to UI elements
-        ApplyTooltips();
 
         WidthSlider.Value = _settings.Width;
         DynamicIslandWidthSlider.Value = _settings.DynamicIslandWidth;
@@ -291,8 +307,6 @@ public partial class SettingsWindow : Window
 
         RefreshMonitorChoices(preserveSelection: false);
 
-        if (!IsDeferringBackgroundInitialization)
-            LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
         SetVisualizerAudioDevicePlaceholder();
 
         AutoStartCheck.IsChecked = _settingsAppService.IsAutoStartEnabled();
@@ -321,7 +335,13 @@ public partial class SettingsWindow : Window
         EnableDebugModeCheck.IsChecked = _settings.EnableDebugMode;
         UpdateSpotlightHotkeyWarning();
         ShowBatteryCheck.IsChecked = _settings.ShowBatteryIndicator;
+        ShowNetworkCheck.IsChecked = _settings.ShowNetworkIndicator;
+        ShowDisplayCheck.IsChecked = _settings.ShowDisplayIndicator;
+        ShowSettingsButtonCheck.IsChecked = _settings.ShowSettingsButton;
+        ShowBatteryPercentageCheck.IsChecked = _settings.ShowBatteryPercentage;
+        LoadControlCenterOrder();
         PopulateBatterySources(preserveSelection: false);
+        UpdateControlCenterOptions();
         HideCameraCheck.Content = Loc.Get("settings.hideCamera");
         HideCameraHint.Text = Loc.Get("settings.hideCamera.hint");
         ClipboardHotkeyLabel.Text = Loc.Get("settings.clipboardHotkey");
@@ -361,7 +381,6 @@ public partial class SettingsWindow : Window
         _settings.ProcessPriority = ProcessPriorityPolicy.Normalize(_settings.ProcessPriority);
         ProcessPriorityCombo.SelectedItem = ProcessPriorityCombo.Items.OfType<System.Windows.Controls.ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == _settings.ProcessPriority) ?? ProcessPriorityCombo.Items[0];
         GpuPreferenceCombo.SelectedItem = GpuPreferenceCombo.Items.OfType<System.Windows.Controls.ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == _settings.GpuPreference.ToString()) ?? GpuPreferenceCombo.Items[0];
-        LoadPerformancePresetsUi();
 
         LocalOnlyModeCheck.IsChecked = _settings.EnableLocalOnlyMode;
         AutoCheckUpdatesCheck.IsChecked = _settings.AutoCheckUpdates;
@@ -377,124 +396,36 @@ public partial class SettingsWindow : Window
 
         ApplyLiquidGlassSkin();
         _isLoadingSettings = false;
-        ApplyLocalization();
+        ApplyLocalizationCore(fromLoad: true);
     }
 
     private static string GetAppVersion() => AppVersion.Current;
 
-    private void ApplyTooltips()
-    {
-        // Header tooltips
-        TooltipHelper.SetLocalizedTooltip(SocialWebsite, "tooltip.website");
-        TooltipHelper.SetLocalizedTooltip(SocialGitHub, "tooltip.github");
-        TooltipHelper.SetLocalizedTooltip(SocialFacebook, "tooltip.facebook");
-        TooltipHelper.SetLocalizedTooltip(SocialDiscord, "tooltip.discord");
+    internal void ApplyLocalization() => ApplyLocalizationCore(fromLoad: false);
 
-        // Navigation tooltips
-        TooltipHelper.SetLocalizedTooltip(NavAppearance, "tooltip.nav.appearance");
-        TooltipHelper.SetLocalizedTooltip(NavSkins, "tooltip.nav.skins");
-        TooltipHelper.SetLocalizedTooltip(NavBehavior, "tooltip.nav.behavior");
-        TooltipHelper.SetLocalizedTooltip(NavDevices, "tooltip.nav.devices");
-        TooltipHelper.SetLocalizedTooltip(NavSystem, "tooltip.nav.system");
-        TooltipHelper.SetLocalizedTooltip(NavPrivacy, "tooltip.nav.privacy");
-        TooltipHelper.SetLocalizedTooltip(NavSpotlight, "tooltip.nav.spotlight");
-        TooltipHelper.SetLocalizedTooltip(NavAdvanced, "tooltip.nav.advanced");
-        TooltipHelper.SetLocalizedTooltip(NavPerformance, "tooltip.nav.performance");
-        TooltipHelper.SetLocalizedTooltip(NavUpdates, "tooltip.nav.updates");
-        TooltipHelper.SetLocalizedTooltip(NavDonating, "tooltip.nav.donating");
-
-        // Button tooltips
-        TooltipHelper.SetLocalizedTooltip(CheckUpdateButton, "tooltip.checkUpdates");
-        TooltipHelper.SetLocalizedTooltip(DownloadUpdateButton, "tooltip.downloadUpdate");
-        TooltipHelper.SetLocalizedTooltip(ViewChangelogButton, "tooltip.viewChangelog");
-        TooltipHelper.SetLocalizedTooltip(ChangelogBackButton, "setup.btn.back");
-        TooltipHelper.SetLocalizedTooltip(ReportBugButton, "tooltip.reportBug");
-        TooltipHelper.SetLocalizedTooltip(RequestFeatureButton, "tooltip.requestFeature");
-        TooltipHelper.SetLocalizedTooltip(DiscussionButton, "tooltip.discussions");
-        TooltipHelper.SetLocalizedTooltip(ClearCacheButton, "tooltip.clearCache");
-        TooltipHelper.SetLocalizedTooltip(ToggleKeyVisibilityButton, "tooltip.showHideKey");
-        TooltipHelper.SetLocalizedTooltip(CloseSettingsButton, "tooltip.close");
-        TooltipHelper.SetLocalizedTooltip(ResetButton, "tooltip.resetSettings");
-        TooltipHelper.SetLocalizedTooltip(ApplyButton, "tooltip.applySettings");
-        TooltipHelper.SetLocalizedTooltip(SaveButton, "tooltip.saveSettings");
-        TooltipHelper.SetLocalizedTooltip(ExportSettingsButton, "tooltip.exportSettings");
-        TooltipHelper.SetLocalizedTooltip(ImportSettingsButton, "tooltip.importSettings");
-
-        // Checkbox tooltips
-        TooltipHelper.SetLocalizedTooltip(AutoStartCheck, "tooltip.autoStart");
-        TooltipHelper.SetLocalizedTooltip(EnableBlurEffectsCheck, "tooltip.blurEffects");
-        TooltipHelper.SetLocalizedTooltip(MediaArtBackgroundCheck, "tooltip.mediaArtBackground");
-        TooltipHelper.SetLocalizedTooltip(EnableSubjectBlurCheck, "tooltip.subjectBlur");
-        TooltipHelper.SetLocalizedTooltip(EnableSmartCropCheck, "tooltip.smartCrop");
-        TooltipHelper.SetLocalizedTooltip(DynamicIslandModeCheck, "tooltip.dynamicIsland");
-        TooltipHelper.SetLocalizedTooltip(EnableShadowCheck, "tooltip.notchShadow");
-        TooltipHelper.SetLocalizedTooltip(HoverExpandCheck, "tooltip.hoverExpand");
-        TooltipHelper.SetLocalizedTooltip(DisableMouseLeaveAutoCloseCheck, "tooltip.disableAutoClose");
-        TooltipHelper.SetLocalizedTooltip(ReopenLastViewCheck, "tooltip.reopenLastView");
-        TooltipHelper.SetLocalizedTooltip(IdleAutoHideCheck, "tooltip.idleAutoHide");
-        TooltipHelper.SetLocalizedTooltip(EnableSpotifyLyricsCheck, "tooltip.spotifyLyrics");
-        TooltipHelper.SetLocalizedTooltip(EnableYouTubeSubtitlesCheck, "tooltip.youtubeSubtitles");
-        TooltipHelper.SetLocalizedTooltip(IgnoreYouTubeAutoSubtitlesCheck, "settings.ignoreYouTubeAutoSubtitles.hint");
-        TooltipHelper.SetLocalizedTooltip(YouTubeApiCheck, "tooltip.youtubeApi");
-        TooltipHelper.SetLocalizedTooltip(HideOnExclusiveFullscreenCheck, "tooltip.hideExclusiveFs");
-        TooltipHelper.SetLocalizedTooltip(HideOnWindowedFullscreenCheck, "tooltip.hideWindowedFs");
-        TooltipHelper.SetLocalizedTooltip(MusicNotifyCheck, "tooltip.musicNotify");
-        TooltipHelper.SetLocalizedTooltip(SystemNotifyCheck, "tooltip.systemNotify");
-        TooltipHelper.SetLocalizedTooltip(AutoDismissNotifyCheck, "tooltip.autoDismissNotify");
-        TooltipHelper.SetLocalizedTooltip(ShowBatteryCheck, "tooltip.showBattery");
-        TooltipHelper.SetLocalizedTooltip(HelloGreetingCheck, "tooltip.helloGreeting");
-        TooltipHelper.SetLocalizedTooltip(EnableSpotlightCheck, "settings.enableSpotlight.hint");
-        TooltipHelper.SetLocalizedTooltip(EnableWeatherCheck, "tooltip.enableWeather");
-        TooltipHelper.SetLocalizedTooltip(GpuRefractionCheck, "tooltip.gpuRefraction");
-        if (UltimateGpuCheck != null) TooltipHelper.SetLocalizedTooltip(UltimateGpuCheck, "tooltip.ultimateGpu");
-        TooltipHelper.SetLocalizedTooltip(EnableSpotifyCanvasCheck, "tooltip.spotifyCanvas");
-        TooltipHelper.SetLocalizedTooltip(LocalOnlyModeCheck, "tooltip.privacy.localOnly");
-        TooltipHelper.SetLocalizedTooltip(AutoCheckUpdatesCheck, "tooltip.privacy.autoUpdates");
-        TooltipHelper.SetLocalizedTooltip(EnableOnlineArtworkCheck, "tooltip.privacy.onlineArtwork");
-        TooltipHelper.SetLocalizedTooltip(EnableOnlineLyricsCheck, "tooltip.privacy.onlineLyrics");
-        TooltipHelper.SetLocalizedTooltip(EnablePrivacyIndicatorsCheck, "tooltip.privacy.indicators");
-        TooltipHelper.SetLocalizedTooltip(EnableBrowserUrlInspectionCheck, "tooltip.privacy.browserUrl");
-        TooltipHelper.SetLocalizedTooltip(EnableDiagnosticLoggingCheck, "tooltip.privacy.logging");
-        TooltipHelper.SetLocalizedTooltip(EnableSpotlightHistoryCheck, "tooltip.privacy.spotlightHistory");
-        TooltipHelper.SetLocalizedTooltip(ClearSpotlightHistoryButton, "tooltip.privacy.clearSpotlight");
-        TooltipHelper.SetLocalizedTooltip(ClearLogButton, "tooltip.privacy.clearLog");
-
-        // Combo box tooltips
-        TooltipHelper.SetLocalizedTooltip(WidgetCombo, "tooltip.widgetCombo");
-        TooltipHelper.SetLocalizedTooltip(MonitorCombo, "tooltip.monitorCombo");
-        TooltipHelper.SetLocalizedTooltip(CameraCombo, "tooltip.cameraCombo");
-        TooltipHelper.SetLocalizedTooltip(VisualizerAudioCombo, "tooltip.visualizerAudioCombo");
-        TooltipHelper.SetLocalizedTooltip(LanguageCombo, "tooltip.languageCombo");
-        TooltipHelper.SetLocalizedTooltip(SkinCombo, "tooltip.skinCombo");
-        TooltipHelper.SetLocalizedTooltip(GlassPresetCombo, "tooltip.glassPresetCombo");
-    }
-
-    internal void ApplyLocalization()
+    private void ApplyLocalizationCore(bool fromLoad)
     {
         InvalidateSearchIndex();
-        PopulateBatterySources();
+        if (!fromLoad) PopulateBatterySources();
         LocalizeAccentColor();
         LocalizeTrayAdvanced();
         LocalizedPresentation.Apply(this);
-        ApplySupplementalLocalization();
 
-        ApplyLocalizationHeadersAndNav();
+        ApplyLocalizationHeadersAndNav(fromLoad);
         ApplyLocalizationPrivacySection();
-        ApplyLocalizationAppearanceAndMediaSection();
-        ApplyLocalizationBehaviorUpdatesAndDevicesSection();
+        ApplyLocalizationAppearanceAndMediaSection(fromLoad);
+        ApplyLocalizationBehaviorUpdatesAndDevicesSection(fromLoad);
         ApplyLocalizationSystemPerformanceAndDonatingSection();
 
-        ApplySupplementalLocalization();
+        ApplySupplementalLocalization(fromLoad);
     }
 
-    private void ApplyLocalizationHeadersAndNav()
+    private void ApplyLocalizationHeadersAndNav(bool fromLoad)
     {
         HideCameraCheck.Content = Loc.Get("settings.hideCamera");
         HideCameraHint.Text = Loc.Get("settings.hideCamera.hint");
         ClipboardHotkeyLabel.Text = Loc.Get("settings.clipboardHotkey");
         ClipboardHotkeyHint.Text = _clipboardHotkeyError?.Invoke() ?? Loc.Get("settings.clipboardHotkey.hint");
-        string appVersion = GetAppVersion();
-        if (SidebarBuildVersionText != null) SidebarBuildVersionText.Text = Loc.Get("settings.buildVersion", appVersion);
         SearchPlaceholder.Text = Loc.Get("settings.searchPlaceholder");
 
         AppearanceHeader.Text = Loc.Get("settings.appearance");
@@ -509,7 +440,7 @@ public partial class SettingsWindow : Window
         EnableSpotlightHint.Text = Loc.Get("settings.enableSpotlight.hint");
         LocalizeSpotlightAiSettings();
         LocalizeAiUsageSettings();
-        LocalizeTranslationSettings();
+        LocalizeTranslationSettings(fromLoad);
         if (TranslationModelProgress != null)
         {
             System.Windows.Automation.AutomationProperties.SetName(
@@ -524,6 +455,7 @@ public partial class SettingsWindow : Window
 
         NavSearchingText.Text = Loc.Get(LocKeySearching);
         NavAppearanceText.Text = Loc.Get("settings.nav.appearance");
+        NavControlCenterText.Text = Loc.Get("settings.nav.controlCenter");
         NavSkinsText.Text = Loc.Get("settings.nav.skins");
         NavBehaviorText.Text = Loc.Get("settings.nav.behavior");
         NavDevicesText.Text = Loc.Get("settings.nav.devices");
@@ -566,7 +498,7 @@ public partial class SettingsWindow : Window
         ClearLogButton.Content = Loc.Get("settings.privacy.clearLog");
     }
 
-    private void ApplyLocalizationAppearanceAndMediaSection()
+    private void ApplyLocalizationAppearanceAndMediaSection(bool fromLoad)
     {
         NavTabsLabel.Text = Loc.Get("settings.navTabs");
         NavTabsHint.Text = Loc.Get("settings.navTabs.hint");
@@ -575,9 +507,12 @@ public partial class SettingsWindow : Window
         ExpandedWidgetHint.Text = Loc.Get("settings.expandedWidget.hint");
         ClockPageStyleLabel.Text = Loc.Get("settings.clockPageStyle");
         ClockPageStyleHint.Text = Loc.Get("settings.clockPageStyle.hint");
-        RepopulateWidgetComboPreservingSelection();
-        RepopulateClockPageStyleComboPreservingSelection();
-        PopulateNavTabsSettings();
+        if (!fromLoad)
+        {
+            RepopulateWidgetComboPreservingSelection();
+            RepopulateClockPageStyleComboPreservingSelection();
+            PopulateNavTabsSettings();
+        }
         WidthLabel.Text = Loc.Get(LocKeyWidth);
         WidthSlider.Label = Loc.Get(LocKeyWidth);
         WidthSlider.Description = Loc.Get("settings.width.hint");
@@ -615,8 +550,6 @@ public partial class SettingsWindow : Window
         LyricsProviderTextPanel.Tag = Loc.Get("settings.lyrics.provider.qqmusic.desc");
         LyricsProviderPanel.Tag = Loc.Get("settings.lyrics.provider.lrcmux.desc");
         LyricsProviderList.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, LyricsProviderLabel.Text);
-        LyricsProviderUp.ToolTip = Loc.Get("settings.tab.moveUp");
-        LyricsProviderDown.ToolTip = Loc.Get("settings.tab.moveDown");
         LyricsProviderUp.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, Loc.Get("settings.tab.moveUp"));
         LyricsProviderDown.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, Loc.Get("settings.tab.moveDown"));
         BrightenDarkLyricsBackgroundCheck.Content = Loc.Get("settings.brightenDarkLyricsBackground");
@@ -629,7 +562,7 @@ public partial class SettingsWindow : Window
         SpotifyCanvasAccountHint.Text = Loc.Get("settings.spotifyCanvasAccount.hint");
         SpotifyConnectButton.Content = Loc.Get("settings.spotifyCanvas.connect");
         SpotifyDisconnectButton.Content = Loc.Get("settings.spotifyCanvas.disconnect");
-        UpdateSpotifyCanvasConnectionStatus();
+        if (!fromLoad) UpdateSpotifyCanvasConnectionStatus();
         EnableYouTubeSubtitlesLabel.Text = Loc.Get("settings.enableYouTubeSubtitles");
         if (YouTubeSubtitlesExperimentalBadge != null) YouTubeSubtitlesExperimentalBadge.Text = Loc.Get(LocKeyBadgeExperimental);
         EnableYouTubeSubtitlesHint.Text = Loc.Get("settings.enableYouTubeSubtitles.hint");
@@ -638,7 +571,7 @@ public partial class SettingsWindow : Window
 
         SubtitlePriorityLabel.Text = Loc.Get("settings.subtitlePriority");
         SubtitlePriorityHint.Text = Loc.Get("settings.subtitlePriority.hint");
-        LoadSubtitlePriority();
+        if (!fromLoad) LoadSubtitlePriority();
 
         DynamicIslandModeCheck.Content = Loc.Get("settings.dynamicIslandMode");
         DynamicIslandModeHint.Text = Loc.Get("settings.dynamicIslandMode.hint");
@@ -646,7 +579,7 @@ public partial class SettingsWindow : Window
         EnableShadowHint.Text = Loc.Get("settings.enableShadow.hint");
     }
 
-    private void ApplyLocalizationBehaviorUpdatesAndDevicesSection()
+    private void ApplyLocalizationBehaviorUpdatesAndDevicesSection(bool fromLoad)
     {
         HoverExpandCheck.Content = Loc.Get("settings.hoverExpand");
         HoverExpandHint.Text = Loc.Get("settings.hoverExpand.hint");
@@ -684,7 +617,7 @@ public partial class SettingsWindow : Window
 
         MonitorLabel.Text = Loc.Get("settings.activeMonitor");
         MonitorHint.Text = Loc.Get("settings.activeMonitor.hint");
-        RefreshMonitorChoices();
+        if (!fromLoad) RefreshMonitorChoices();
 
         CameraLabel.Text = Loc.Get("settings.camera");
         CameraHint.Text = Loc.Get("settings.camera.hint");
@@ -692,7 +625,7 @@ public partial class SettingsWindow : Window
         VisualizerAudioHint.Text = Loc.Get("settings.visualizerAudio.hint");
         if (IsLoaded)
             Dispatcher.BeginInvoke(new Action(() => LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-VIS-AUDIO")), DispatcherPriority.Background);
-        else
+        else if (!fromLoad)
             SetVisualizerAudioDevicePlaceholder();
 
         ResetButton.Content = Loc.Get("settings.btn.reset");
@@ -727,7 +660,15 @@ public partial class SettingsWindow : Window
         NotificationDurationSlider.Label = Loc.Get("settings.notificationDuration");
         NotificationDurationSlider.Description = Loc.Get("settings.notificationDuration.hint");
         ShowBatteryCheck.Content = Loc.Get("settings.showBattery");
-        ShowBatteryHint.Text = Loc.Get("settings.showBattery.hint");
+        ControlCenterHeader.Text = Loc.Get("settings.nav.controlCenter");
+        ControlCenterHint.Text = Loc.Get("settings.controlCenter.hint");
+        ControlCenterReorderHint.Text = Loc.Get("settings.controlCenter.reorder.hint");
+        ControlCenterBluetoothText.Text = Loc.Get("spotlight.system.bluetooth");
+        ShowBatteryPercentageCheck.Content = Loc.Get("settings.controlCenter.showBatteryPercentage");
+        ShowNetworkCheck.Content = Loc.Get("settings.controlCenter.showNetwork");
+        ShowDisplayCheck.Content = Loc.Get("settings.controlCenter.showDisplay");
+        ShowSettingsButtonCheck.Content = Loc.Get("settings.controlCenter.showSettings");
+        RefreshControlCenterReorderControls();
         LanguageLabel.Text = Loc.Get("settings.language");
         LanguageHint.Text = Loc.Get("settings.language.hint");
         AdvancedHeader.Text = Loc.Get("settings.advanced");
@@ -758,6 +699,11 @@ public partial class SettingsWindow : Window
         StarRepoTitle.Text = Loc.Get("settings.donating.star.title");
         StarRepoDescription.Text = Loc.Get("settings.donating.star.description");
         StarRepoButtonText.Text = Loc.Get("settings.donating.star.button");
+        DiscordBannerTitle.Text = Loc.Get("settings.discordBanner.title");
+        DiscordBannerMessage.Text = Loc.Get("settings.discordBanner.message");
+        DiscordBannerDismissButton.Content = Loc.Get("settings.discordBanner.dismiss");
+        DiscordBannerJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
+        SidebarDiscordJoinButtonText.Text = Loc.Get("settings.discordBanner.join");
         OtherProjectsHeader.Text = Loc.Get("settings.donating.otherProjects.title");
         OtherProjectsSubtext.Text = Loc.Get("settings.donating.otherProjects.subtitle");
         ProjectVertexDesc.Text = Loc.Get("settings.donating.otherProjects.vertex.desc");
@@ -945,6 +891,26 @@ public partial class SettingsWindow : Window
         if (animate && !_isLoadingSettings && !AnimationConfig.ReduceMotion)
         {
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var scale = element.LayoutTransform as ScaleTransform ?? new ScaleTransform(1.0, 0.0);
+            if (!ReferenceEquals(element.LayoutTransform, scale))
+                element.LayoutTransform = scale;
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            double fromScale = Math.Clamp(scale.ScaleY, 0.0, 1.0);
+            if (fromScale >= 0.99) fromScale = 0.0;
+            scale.ScaleY = 1.0;
+            var expandAnim = new DoubleAnimation(fromScale, 1.0, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = ease,
+                FillBehavior = FillBehavior.Stop
+            };
+            expandAnim.Completed += (_, _) =>
+            {
+                if (element.IsEnabled)
+                    element.LayoutTransform = Transform.Identity;
+            };
+            Timeline.SetDesiredFrameRate(expandAnim, AnimationConfig.TargetFps);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, expandAnim);
+
             if (element.RenderTransform is TranslateTransform tt)
             {
                 tt.BeginAnimation(TranslateTransform.YProperty, null);
@@ -957,6 +923,7 @@ public partial class SettingsWindow : Window
         }
         else
         {
+            element.LayoutTransform = Transform.Identity;
             if (element.RenderTransform is TranslateTransform tt)
             {
                 tt.BeginAnimation(TranslateTransform.YProperty, null);
@@ -976,6 +943,20 @@ public partial class SettingsWindow : Window
         if (animate && !_isLoadingSettings && !AnimationConfig.ReduceMotion && element.Visibility == Visibility.Visible)
         {
             var ease = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+            var scale = element.LayoutTransform as ScaleTransform ?? new ScaleTransform(1.0, 1.0);
+            if (!ReferenceEquals(element.LayoutTransform, scale))
+                element.LayoutTransform = scale;
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            double fromScale = Math.Clamp(scale.ScaleY, 0.0, 1.0);
+            scale.ScaleY = 0.0;
+            var collapseAnim = new DoubleAnimation(fromScale, 0.0, TimeSpan.FromMilliseconds(180))
+            {
+                EasingFunction = ease,
+                FillBehavior = FillBehavior.Stop
+            };
+            Timeline.SetDesiredFrameRate(collapseAnim, AnimationConfig.TargetFps);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, collapseAnim);
+
             var fadeOut = new DoubleAnimation(from, 0.0, TimeSpan.FromMilliseconds(180))
             {
                 EasingFunction = ease,
@@ -984,13 +965,17 @@ public partial class SettingsWindow : Window
             fadeOut.Completed += (_, _) =>
             {
                 if (!element.IsEnabled)
+                {
                     element.Visibility = Visibility.Collapsed;
+                    element.LayoutTransform = Transform.Identity;
+                }
             };
             Timeline.SetDesiredFrameRate(fadeOut, AnimationConfig.TargetFps);
             element.BeginAnimation(OpacityProperty, fadeOut);
         }
         else
         {
+            element.LayoutTransform = Transform.Identity;
             element.Visibility = Visibility.Collapsed;
         }
     }
@@ -1155,11 +1140,9 @@ public partial class SettingsWindow : Window
         button.BeginAnimation(OpacityProperty, fadeOut);
     }
 
-    private void ApplySupplementalLocalization()
+    private void ApplySupplementalLocalization(bool fromLoad)
     {
-        Language = System.Windows.Markup.XmlLanguage.GetLanguage(Loc.GetCulture().IetfLanguageTag);
         Title = Loc.Get("settings.windowTitle");
-        ApplyTooltips();
 
         EnableWeatherCheck.Content = Loc.Get("settings.enableWeather");
         EnableWeatherHint.Text = Loc.Get("settings.enableWeather.hint");
@@ -1176,7 +1159,7 @@ public partial class SettingsWindow : Window
         ApplyBackupSectionLocalization();
         ApplyRestartBannerLocalization();
 
-        UpdateYouTubeApiKeyStatus();
+        if (!fromLoad) UpdateYouTubeApiKeyStatus();
     }
 
     private void ApplyGpuAndProcessLocalization()
@@ -1240,6 +1223,7 @@ public partial class SettingsWindow : Window
         ResetProgressiveBlurElements(isMenuList: false);
         SettingsScrollViewer.Visibility = Visibility.Collapsed;
         ChangelogPage.Visibility = Visibility.Visible;
+        UpdateViewportFadeBars();
         ChangelogBackButton.Focus();
         _updatePresenter.LoadChangelogAsync(Changelog.LoadAsync).SafeFireAndForget("CHANGELOG-LOAD");
     }
@@ -1257,7 +1241,8 @@ public partial class SettingsWindow : Window
         ResetProgressiveBlurElements(isMenuList: false);
         ChangelogPage.Visibility = Visibility.Collapsed;
         SettingsScrollViewer.Visibility = Visibility.Visible;
-        if (turnBack) AnimateActivePanel(_activeNav);
+        UpdateViewportFadeBars();
+        if (turnBack) AnimateActivePanel(_activeNav, baseDelayMs: !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation ? 60 : 0);
     }
 
     private void PanelDonating_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -1265,19 +1250,11 @@ public partial class SettingsWindow : Window
 
     internal void UpdateAnimatedStarStoryboard()
     {
-        if (AnimatedStarPath?.Resources["StarPulseStoryboard"] is not Storyboard storyboard)
-        {
-            return;
-        }
-
+        if (AnimatedStarPath?.Resources["StarPulseStoryboard"] is not Storyboard starStoryboard) return;
         if (!AnimationConfig.ReduceMotion && PanelDonating.Visibility == Visibility.Visible)
-        {
-            storyboard.Begin(this, isControllable: true);
-        }
+            starStoryboard.Begin(this, isControllable: true);
         else
-        {
-            storyboard.Stop(this);
-        }
+            starStoryboard.Stop(this);
     }
 
 }

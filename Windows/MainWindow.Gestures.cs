@@ -146,7 +146,7 @@ public partial class MainWindow
         _isDraggingNotch = true;
         _hasActuallyDragged = false;
         _notchDragStartMouse = screenPoint;
-        _notchDragStartFixedX = _fixedX;
+        _notchDragStartFixedX = _fixedX + _windowWidth / 2;
         _notchDragStartFixedY = _fixedY;
     }
 
@@ -156,7 +156,8 @@ public partial class MainWindow
         int dy = (int)Math.Round(screenPoint.Y - _notchDragStartMouse.Y);
         if (!_hasActuallyDragged && Math.Abs(dx) <= 3 && Math.Abs(dy) <= 3) return;
         _hasActuallyDragged = true;
-        _overlayWindow.MoveFixedPosition(_notchDragStartFixedX + dx, _notchDragStartFixedY + dy);
+        int targetX = _notchDragStartFixedX + dx - _windowWidth / 2;
+        _overlayWindow.MoveFixedPosition(targetX, _notchDragStartFixedY + dy);
         _notchManager.RefreshAnchor();
         _liquidGlass?.SetLiveRegion(GetGlassCaptureRegion());
     }
@@ -476,19 +477,29 @@ public partial class MainWindow
         _gestureTranslate!.BeginAnimation(TranslateTransform.XProperty, flick);
         _gestureShadowTranslate!.BeginAnimation(TranslateTransform.XProperty, flick);
 
-        var pulse = new DoubleAnimationUsingKeyFrames();
-        pulse.KeyFrames.Add(new EasingDoubleKeyFrame(0.96,
+        double restX = CompactRestScaleX;
+        var pulseX = new DoubleAnimationUsingKeyFrames();
+        pulseX.KeyFrames.Add(new EasingDoubleKeyFrame(restX * 0.96,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(80)),
             _easeQuadOut));
-        pulse.KeyFrames.Add(new EasingDoubleKeyFrame(1.0,
+        pulseX.KeyFrames.Add(new EasingDoubleKeyFrame(restX,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(350)),
             _easeSoftSpring));
-        Timeline.SetDesiredFrameRate(pulse, VNotch.Services.AnimationConfig.TargetFps);
+        Timeline.SetDesiredFrameRate(pulseX, VNotch.Services.AnimationConfig.TargetFps);
 
-        NotchScale.BeginAnimation(ScaleTransform.ScaleXProperty, pulse);
-        NotchScale.BeginAnimation(ScaleTransform.ScaleYProperty, pulse);
-        NotchShadowScale.BeginAnimation(ScaleTransform.ScaleXProperty, pulse);
-        NotchShadowScale.BeginAnimation(ScaleTransform.ScaleYProperty, pulse);
+        var pulseY = new DoubleAnimationUsingKeyFrames();
+        pulseY.KeyFrames.Add(new EasingDoubleKeyFrame(0.96,
+            KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(80)),
+            _easeQuadOut));
+        pulseY.KeyFrames.Add(new EasingDoubleKeyFrame(1.0,
+            KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(350)),
+            _easeSoftSpring));
+        Timeline.SetDesiredFrameRate(pulseY, VNotch.Services.AnimationConfig.TargetFps);
+
+        NotchScale.BeginAnimation(ScaleTransform.ScaleXProperty, pulseX);
+        NotchScale.BeginAnimation(ScaleTransform.ScaleYProperty, pulseY);
+        NotchShadowScale.BeginAnimation(ScaleTransform.ScaleXProperty, pulseX);
+        NotchShadowScale.BeginAnimation(ScaleTransform.ScaleYProperty, pulseY);
     }
 
     private void PlayGestureSwipeDownFeedback()
@@ -508,22 +519,35 @@ public partial class MainWindow
 
     private void PlayGestureDoubleTapFeedback()
     {
-        var bounce = new DoubleAnimationUsingKeyFrames();
-        bounce.KeyFrames.Add(new EasingDoubleKeyFrame(0.92,
+        double restX = CompactRestScaleX;
+        var bounceX = new DoubleAnimationUsingKeyFrames();
+        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX * 0.92,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(80)),
             _easeQuadIn));
-        bounce.KeyFrames.Add(new EasingDoubleKeyFrame(1.06,
+        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX * 1.06,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(200)),
             _easeQuadOut));
-        bounce.KeyFrames.Add(new EasingDoubleKeyFrame(1.0,
+        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(450)),
             _easeSoftSpring));
-        Timeline.SetDesiredFrameRate(bounce, VNotch.Services.AnimationConfig.TargetFps);
+        Timeline.SetDesiredFrameRate(bounceX, VNotch.Services.AnimationConfig.TargetFps);
 
-        NotchScale.BeginAnimation(ScaleTransform.ScaleXProperty, bounce);
-        NotchScale.BeginAnimation(ScaleTransform.ScaleYProperty, bounce);
-        NotchShadowScale.BeginAnimation(ScaleTransform.ScaleXProperty, bounce);
-        NotchShadowScale.BeginAnimation(ScaleTransform.ScaleYProperty, bounce);
+        var bounceY = new DoubleAnimationUsingKeyFrames();
+        bounceY.KeyFrames.Add(new EasingDoubleKeyFrame(0.92,
+            KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(80)),
+            _easeQuadIn));
+        bounceY.KeyFrames.Add(new EasingDoubleKeyFrame(1.06,
+            KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(200)),
+            _easeQuadOut));
+        bounceY.KeyFrames.Add(new EasingDoubleKeyFrame(1.0,
+            KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(450)),
+            _easeSoftSpring));
+        Timeline.SetDesiredFrameRate(bounceY, VNotch.Services.AnimationConfig.TargetFps);
+
+        NotchScale.BeginAnimation(ScaleTransform.ScaleXProperty, bounceX);
+        NotchScale.BeginAnimation(ScaleTransform.ScaleYProperty, bounceY);
+        NotchShadowScale.BeginAnimation(ScaleTransform.ScaleXProperty, bounceX);
+        NotchShadowScale.BeginAnimation(ScaleTransform.ScaleYProperty, bounceY);
     }
 
     private void PlayGestureMiddleClickFeedback()
@@ -531,6 +555,7 @@ public partial class MainWindow
         // Physics-based Squash & Stretch:
         // Height (ScaleY) compresses crisply, Width (ScaleX) expands organically (conservation of volume),
         // followed by a lively spring rebound and smooth settling. Highly satisfying Dynamic Island feel.
+        double restX = CompactRestScaleX;
         var scaleY = new DoubleAnimationUsingKeyFrames();
         scaleY.KeyFrames.Add(new EasingDoubleKeyFrame(0.94,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(75)),
@@ -544,13 +569,13 @@ public partial class MainWindow
         Timeline.SetDesiredFrameRate(scaleY, VNotch.Services.AnimationConfig.TargetFps);
 
         var scaleX = new DoubleAnimationUsingKeyFrames();
-        scaleX.KeyFrames.Add(new EasingDoubleKeyFrame(1.022,
+        scaleX.KeyFrames.Add(new EasingDoubleKeyFrame(restX * 1.022,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(75)),
             _easeQuadOut));
-        scaleX.KeyFrames.Add(new EasingDoubleKeyFrame(0.988,
+        scaleX.KeyFrames.Add(new EasingDoubleKeyFrame(restX * 0.988,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(190)),
             _easeQuadOut));
-        scaleX.KeyFrames.Add(new EasingDoubleKeyFrame(1.0,
+        scaleX.KeyFrames.Add(new EasingDoubleKeyFrame(restX,
             KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(380)),
             _easeSoftSpring));
         Timeline.SetDesiredFrameRate(scaleX, VNotch.Services.AnimationConfig.TargetFps);

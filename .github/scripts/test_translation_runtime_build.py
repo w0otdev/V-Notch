@@ -26,6 +26,18 @@ RUNTIME_FILES = (
 )
 
 
+class InstallerRuntimeTests(unittest.TestCase):
+    def test_local_and_artifact_installer_builds_stage_and_verify_translation(self):
+        script = (ROOT / "scripts/b.ps1").read_text(encoding="utf-8")
+        before_publish, _, after_publish = script.rpartition("& dotnet publish ")
+        self.assertRegex(before_publish, r"(?m)^& \(Join-Path \$scriptDir 'Build-TranslationRuntime\.ps1'\) -Root \$repoRoot$")
+        before_signing = after_publish.split("if ($CertificateThumbprint)", 1)[0]
+        self.assertIn('Join-Path $publishDir "translation/$name"', before_signing)
+        for name in RUNTIME_FILES:
+            with self.subTest(name=name):
+                self.assertIn("'" + name + "'", before_signing)
+
+
 @unittest.skipUnless(sys.platform == "win32" and WINDOWS_POWERSHELL and POWERSHELL_CORE,
                      "Windows PowerShell and PowerShell Core are required")
 class TranslationRuntimeBuildTests(unittest.TestCase):

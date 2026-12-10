@@ -16,6 +16,15 @@ public partial class SettingsWindow
 
     private void InvalidateSearchIndex() => _dirtySearchRows.UnionWith(_searchRows);
 
+    private void RefreshSearchRowOrder(StackPanel parent)
+    {
+        foreach (var entry in _searchRows)
+            if (ReferenceEquals(entry.OriginalParent, parent) && ReferenceEquals(entry.Row.Parent, parent))
+                entry.OriginalIndex = parent.Children.IndexOf(entry.Row);
+        _rowsByParent = _searchRows.GroupBy(entry => entry.OriginalParent)
+            .Select(group => group.OrderBy(entry => entry.OriginalIndex).ToArray()).ToArray();
+    }
+
     private void ObserveSearchInputs(FrameworkElement root, SearchRowEntry? row)
     {
         if (!_searchObservers.TryGetValue(root, out var observer))
@@ -146,6 +155,58 @@ public partial class SettingsWindow
         }
     }
 
+    private bool IsRowHiddenByInactiveAncestor(SearchRowEntry entry)
+    {
+        _navPanels.TryGetValue(entry.Section, out var sectionPanel);
+        DependencyObject? current = entry.OriginalParent;
+        while (current != null && !ReferenceEquals(current, sectionPanel))
+        {
+            if (current is UIElement ui && ui.Visibility != Visibility.Visible)
+                return true;
+            current = current is Visual ? VisualTreeHelper.GetParent(current) : LogicalTreeHelper.GetParent(current);
+        }
+        return false;
+    }
+
+    private (bool Disabled, double DimOpacity) ResolveAncestorDisabledState(SearchRowEntry entry)
+    {
+        _navPanels.TryGetValue(entry.Section, out var sectionPanel);
+        bool disabled = false;
+        double opacity = 1.0;
+        DependencyObject? current = entry.OriginalParent;
+        while (current != null && !ReferenceEquals(current, sectionPanel))
+        {
+            if (current is UIElement ui)
+            {
+                if (!ui.IsEnabled)
+                {
+                    disabled = true;
+                    opacity = Math.Min(opacity, ui.Opacity < 0.99 ? ui.Opacity : 0.45);
+                }
+            }
+            current = current is Visual ? VisualTreeHelper.GetParent(current) : LogicalTreeHelper.GetParent(current);
+        }
+        return (disabled, disabled ? Math.Clamp(opacity, 0.35, 0.55) : 1.0);
+    }
+
+    private static void RestoreSearchRowDisabledState(SearchRowEntry row)
+    {
+        if (!row.HasSearchDisabledState) return;
+        row.HasSearchDisabledState = false;
+        if (ReferenceEquals(row.SavedLocalIsEnabled, DependencyProperty.UnsetValue))
+            row.Row.ClearValue(IsEnabledProperty);
+        else if (row.SavedLocalIsEnabled is bool b)
+            row.Row.IsEnabled = b;
+
+        if (ReferenceEquals(row.SavedLocalOpacity, DependencyProperty.UnsetValue))
+            row.Row.ClearValue(OpacityProperty);
+        else if (row.SavedLocalOpacity is double d)
+            row.Row.Opacity = d;
+
+        row.SavedLocalIsEnabled = null;
+        row.SavedLocalOpacity = null;
+    }
+
     private void RestoreRowsExcept(HashSet<Border>? desired)
     {
         foreach (var siblings in _rowsByParent)
@@ -158,15 +219,23 @@ public partial class SettingsWindow
                 if (row.Row.Parent is Panel parent) parent.Children.Remove(row.Row);
                 row.OriginalParent.Children.Insert(Math.Clamp(row.OriginalIndex - vacant, 0, row.OriginalParent.Children.Count), row.Row);
                 row.Row.Visibility = row.OriginalVisibility;
+                RestoreSearchRowDisabledState(row);
             }
         }
     }
 
-    private void ApplySearchResultDiff(ReadOnlySpan<VNotch.Interop.SettingsStoreSafeHandle.VnSettingsSearchMatchResult> matches)
+    private int ApplySearchResultDiff(ReadOnlySpan<VNotch.Interop.SettingsStoreSafeHandle.VnSettingsSearchMatchResult> matches)
     {
         var desired = new HashSet<Border>();
+        var visibleEntries = new List<SearchRowEntry>(matches.Length);
         foreach (var match in matches)
-            if ((uint)match.RowIndex < (uint)_searchRows.Count) desired.Add(_searchRows[match.RowIndex].Row);
+        {
+            if ((uint)match.RowIndex >= (uint)_searchRows.Count) continue;
+            var entry = _searchRows[match.RowIndex];
+            if (IsRowHiddenByInactiveAncestor(entry)) continue;
+            if (desired.Add(entry.Row))
+                visibleEntries.Add(entry);
+        }
 
         _updatingSearchPresentation = true;
         try
@@ -174,18 +243,35 @@ public partial class SettingsWindow
             RestoreRowsExcept(desired);
 
             int index = 0;
-            foreach (var match in matches)
+            foreach (var row in visibleEntries)
             {
-                if ((uint)match.RowIndex >= (uint)_searchRows.Count) continue;
-                var row = _searchRows[match.RowIndex];
                 if (index >= SearchResultsStack.Children.Count || !ReferenceEquals(SearchResultsStack.Children[index], row.Row))
                 {
                     if (row.Row.Parent is Panel parent) parent.Children.Remove(row.Row);
                     SearchResultsStack.Children.Insert(index, row.Row);
                 }
                 row.Row.Visibility = Visibility.Visible;
+
+                var (ancestorDisabled, dimOpacity) = ResolveAncestorDisabledState(row);
+                if (ancestorDisabled)
+                {
+                    if (!row.HasSearchDisabledState)
+                    {
+                        row.SavedLocalIsEnabled = row.Row.ReadLocalValue(IsEnabledProperty);
+                        row.SavedLocalOpacity = row.Row.ReadLocalValue(OpacityProperty);
+                        row.HasSearchDisabledState = true;
+                    }
+                    row.Row.IsEnabled = false;
+                    row.Row.Opacity = dimOpacity;
+                }
+                else
+                {
+                    RestoreSearchRowDisabledState(row);
+                }
+
                 index++;
             }
+            return index;
         }
         finally { _updatingSearchPresentation = false; }
     }

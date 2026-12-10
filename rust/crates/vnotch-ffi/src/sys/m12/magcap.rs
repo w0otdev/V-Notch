@@ -995,6 +995,10 @@ filterVer={}/{} (applied={}) ageMs={} zeroCrop={} frame={}x{}@({},{}) req=({},{}
         true
     }
 
+    fn rects_overlap(a: CaptureRect, b: CaptureRect) -> bool {
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+    }
+
     fn update_active_box(&self, windows: (HWND, HWND), st: &mut PumpLoopState, req: CaptureRect) {
         let now = u64::try_from(now_tick_ms()).unwrap_or(0);
         if st.last_request != req {
@@ -1008,7 +1012,9 @@ filterVer={}/{} (applied={}) ageMs={} zeroCrop={} frame={}x{}@({},{}) req=({},{}
             inside && now.saturating_sub(st.last_change_ms) >= SETTLE_MS && st.active != exact;
         if !inside || settle {
             let mut f = self.frame.lock();
-            f.has_completed = false;
+            if f.has_completed && !Self::rects_overlap(f.completed_rect, req) {
+                f.has_completed = false;
+            }
             st.active = if settle {
                 exact
             } else {

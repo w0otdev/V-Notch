@@ -13,7 +13,6 @@ public partial class SpotlightWindow
     private string? _usageIdentity;
     private string? _balanceIdentity;
     private string? _balanceText;
-    private DateTimeOffset _balanceUpdated;
     private bool _balanceLoading;
 
     private static string UsageIdentity(NotchSettings settings, string? provider = null, string? conversationModel = null)
@@ -22,7 +21,12 @@ public partial class SpotlightWindow
         var (key, model) = SpotlightAiService.Configuration(settings, provider);
         model = conversationModel ?? model;
         byte[] bytes = Encoding.UTF8.GetBytes(key);
-        try { return provider + ":" + model + ":" + Convert.ToHexString(SHA256.HashData(bytes)); }
+        try
+        {
+            using var hash = VNotch.Interop.Sha256SafeHandle.Create();
+            hash.Update(bytes);
+            return provider + ":" + model + ":" + hash.FinishHex();
+        }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
@@ -51,10 +55,6 @@ public partial class SpotlightWindow
             }
             ScheduleContentResize();
         }
-        AiUsageText.ToolTip = Loc.Get("spotlight.ai.usage.scope") +
-            (usage?.Updated is { } updated ? $"\n{updated:HH:mm:ss} · {provider}" : "") +
-            (usage?.Reset is { } reset ? "\n" + Loc.Get("spotlight.ai.usage.reset", reset) : "") +
-            (identity == _balanceIdentity ? "\n" + Loc.Get("spotlight.ai.usage.balanceUpdated", _balanceUpdated.ToString("T", Loc.GetCulture())) : "");
         if (usage is { Remaining: long remainingTokens, Limit: > 0 and long limitTokens })
         {
             AiQuotaBar.Visibility = Visibility.Visible;
@@ -67,7 +67,6 @@ public partial class SpotlightWindow
         }
         AiUsageRefresh.Visibility = provider == "DeepSeek" ? Visibility.Visible : Visibility.Collapsed;
         AiUsageRefresh.IsEnabled = !_balanceLoading;
-        AiUsageRefresh.ToolTip = Loc.Get("spotlight.ai.usage.refresh");
     }
 
     private void AiUsageRefresh_Click(object sender, RoutedEventArgs e) =>
@@ -87,14 +86,12 @@ public partial class SpotlightWindow
             string result = await _aiService.GetBalanceAsync(settings, timeout.Token);
             _balanceIdentity = identity;
             _balanceText = result;
-            _balanceUpdated = DateTimeOffset.Now;
         }
         catch (Exception ex)
         {
             RuntimeLog.Warn("SPOTLIGHT-AI", $"DeepSeek balance refresh failed: {ex.GetType().Name}");
             _balanceIdentity = identity;
             _balanceText = null;
-            _balanceUpdated = DateTimeOffset.Now;
         }
         finally { _balanceLoading = false; UpdateAiUsage(); }
     }

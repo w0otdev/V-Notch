@@ -88,7 +88,6 @@ public partial class MainWindow
         SuppressPrivacyDot();
         SuspendSpotifyCanvasLifecycle();
         _lastViewSwitchUtc = DateTime.UtcNow;
-        _isScrollSessionLocked = true;
 
         if (fromSecondary)
         {
@@ -204,7 +203,6 @@ public partial class MainWindow
         AudioContent.ReleaseSessionCache();
         _isAnimating = true;
         _lastViewSwitchUtc = DateTime.UtcNow;
-        _isScrollSessionLocked = true;
 
         UpdateNavIconsActiveState();
         NavIconsBackground.BeginAnimation(OpacityProperty, null);
@@ -259,7 +257,6 @@ public partial class MainWindow
         _isTimerView = true;
         _isAnimating = true;
         _lastViewSwitchUtc = DateTime.UtcNow;
-        _isScrollSessionLocked = true;
 
         UpdateTimerNavIconsState();
 
@@ -389,7 +386,6 @@ public partial class MainWindow
                 if (activeGen != _viewTransitionGeneration) return;
                 // activeGen checked above.
                 _isAnimating = false;
-                _isScrollSessionLocked = false;
                 NotchBorder.IsHitTestVisible = true;
                 incoming.Opacity = 1;
                 incoming.BeginAnimation(OpacityProperty, null);
@@ -436,7 +432,6 @@ public partial class MainWindow
                 if (activeGen != _viewTransitionGeneration) return;
                 // activeGen checked above.
                 _isAnimating = false;
-                _isScrollSessionLocked = false;
                 NotchBorder.IsHitTestVisible = true;
                 incoming.Opacity = 1;
                 incoming.BeginAnimation(OpacityProperty, null);
@@ -482,6 +477,7 @@ public partial class MainWindow
         }
 
         int generation = ++_audioNotchHeightGeneration;
+        int viewGeneration = _viewTransitionGeneration;
         int fps = AnimationConfig.TargetFps;
         bool growing = target > current;
         if (growing) ResizeHostWindowHeight(target);
@@ -500,10 +496,8 @@ public partial class MainWindow
 
         notchAnim.Completed += (_, _) =>
         {
-            if (generation != _audioNotchHeightGeneration) return;
+            if (generation != _audioNotchHeightGeneration || viewGeneration != _viewTransitionGeneration || !_isAudioView) return;
             _isAnimating = false;
-            if (generation != _audioNotchHeightGeneration || !_isAudioView)
-                return;
 
             NotchBorder.BeginAnimation(HeightProperty, null);
             NotchBorder.Height = target;

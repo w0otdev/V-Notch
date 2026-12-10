@@ -4,13 +4,12 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::runtime::{Builder as TokioBuilder, Runtime};
+use tokio::runtime::Runtime;
 use vnotch_core::VnCoreError;
-use vnotch_core::notify::NotificationEvalResult;
 use vnotch_core::power::{
     BatterySnapshot, BluetoothBatteryDevice, CountdownTickPod, WeatherForecast,
 };
@@ -24,13 +23,20 @@ use crate::events::{EventQueue, WM_VNOTCH_WAKE};
 
 pub mod ai_usage;
 pub mod countdown;
+pub mod display_brightness;
+pub mod display_settings;
+pub mod network;
+pub mod network_pnp;
+pub mod network_wlan;
 pub mod notifications;
 pub mod power;
 pub mod privacy;
 pub mod weather;
+pub mod wireless_battery;
 
 pub use ai_usage::*;
 pub use countdown::*;
+pub use network::*;
 pub use notifications::*;
 pub use power::*;
 pub use privacy::*;
@@ -54,6 +60,18 @@ pub enum M05Event {
         /// Optional AEP device identifier.
         id: String,
     },
+    /// Connected AEP Bluetooth device arrived or disconnected (`BluetoothMonitorService` replacement).
+    #[serde(rename_all = "camelCase")]
+    BtDeviceConnection {
+        /// `true` when connected (`DeviceConnected`), `false` when disconnected (`DeviceDisconnected`).
+        connected: bool,
+        /// AEP device identifier.
+        id: String,
+        /// Friendly display name.
+        name: String,
+        /// Classified `BluetoothDeviceType` discriminant (`0..=6`).
+        device_type: i32,
+    },
     /// Bluetooth notification banner show request.
     BtNotificationShow {
         /// Monotonic notification generation ID.
@@ -69,7 +87,7 @@ pub enum M05Event {
     /// Privacy capability or screen-recorder state transition.
     PrivacyChanged(PrivacyStateSnapshot),
     /// Newly accepted and normalized OS toast notification.
-    AppNotificationReceived(NotificationEvalResult),
+    AppNotificationReceived(AppNotificationEventPayload),
     /// Updated AI usage (`Codex` / `Claude`) and threshold alerts.
     AiUsageUpdated(AiUsageCombinedSnapshot),
     /// Updated Open-Meteo weather forecast (or cleared when disabled).
@@ -166,19 +184,7 @@ pub fn drain_m05_session_events(session: i64, out: &mut Vec<M05Event>, max_items
 /// # Errors
 /// Returns [`VnCoreError::Failure`] if OS thread/runtime initialization fails.
 pub fn shared_runtime() -> Result<&'static Runtime, VnCoreError> {
-    static RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    let res = RT.get_or_init(|| {
-        TokioBuilder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("vnotch-m05-rt")
-            .enable_all()
-            .build()
-            .map_err(|e| format!("tokio runtime init failed: {e}"))
-    });
-    match res {
-        Ok(rt) => Ok(rt),
-        Err(msg) => Err(VnCoreError::Failure(msg.clone())),
-    }
+    crate::sys::runtime::shared_tokio_runtime()
 }
 
 /// Encodes a UTF-8 `&str` as a NUL-terminated UTF-16 `Vec<u16>`.
@@ -330,3 +336,5 @@ impl ActorCancel {
         Arc::clone(&self.notify)
     }
 }
+
+pub(crate) mod bluetooth_menu;

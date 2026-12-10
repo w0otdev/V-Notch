@@ -1,5 +1,7 @@
 //! ABI 2.2 coarse-grained `AiUsageMonitorHandle` exports.
 
+use std::path::Path;
+
 use vnotch_core::ai_usage::{
     AiUsageWindowEntry, CardSummaryInput, ClaudeSetupStateInput, WindowVisualInput,
     build_claude_bridge_command_utf8, compute_card_summary, compute_window_visual,
@@ -8,14 +10,16 @@ use vnotch_core::ai_usage::{
 
 use super::pods::{
     VnAiCardSummaryPod, VnAiCardSummaryRequest, VnAiWindowEntryPod, VnAiWindowVisualPod,
-    VnAiWindowVisualRequest, map_core_err, read_aligned_pod, read_utf8_slice, write_aligned_pod,
-    write_owned_json, write_owned_string, write_u8_flag,
+    VnAiWindowVisualRequest, VnNotifyActivateRequest, map_core_err, read_aligned_pod,
+    read_utf8_slice, write_aligned_pod, write_owned_json, write_owned_string, write_u8_flag,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 use crate::sys::m05::{
-    AiUsageMonitorHost, AiUsageMonitorSettings, find_codex_executable, register_ai_preview_hwnd_v2,
-    send_ai_quota_preview, unregister_ai_preview_hwnd,
+    AiUsageMonitorHost, AiUsageMonitorSettings, check_ai_usage_path, find_codex_executable,
+    inspect_claude_bridge_at, install_claude_bridge_at, read_ai_usage_file,
+    register_ai_preview_hwnd_v2, remove_claude_bridge_at, send_ai_quota_preview,
+    unregister_ai_preview_hwnd, write_ai_usage_file_atomic,
 };
 
 static AI_USAGE_HOSTS: HandleRegistry<AiUsageMonitorHost> = HandleRegistry::new();
@@ -365,5 +369,81 @@ pub extern "system" fn vn_claude_bridge_build_command_v2(
         let cmd = build_claude_bridge_command_utf8(script);
         // SAFETY: `write_owned_string` validates non-null and natural alignment on `out_utf8`.
         unsafe { write_owned_string(out_utf8, cmd) }
+    })
+}
+
+/// Runs a Claude bridge operation (`0=Inspect, 1=Install, 2=Remove`) on explicit `(data_dir, settings_path)` (`vn_claude_bridge_custom_op_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned request and VnOwnedBytes output inside ffi_guard"
+)]
+pub extern "system" fn vn_claude_bridge_custom_op_v2(
+    op: u32,
+    paths: *const VnNotifyActivateRequest,
+    out_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        if out_json.is_null() || !out_json.is_aligned() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_aligned_pod` validates non-null and alignment.
+        let r = unsafe { read_aligned_pod(paths) }?;
+        // SAFETY: `read_utf8_slice` validates UTF-8 slice bounds.
+        let data_dir = Path::new(unsafe { read_utf8_slice(r.app_id_utf8, r.id_len) }?);
+        // SAFETY: `read_utf8_slice` validates UTF-8 slice bounds.
+        let settings_path = Path::new(unsafe { read_utf8_slice(r.app_name_utf8, r.name_len) }?);
+        let value = match op {
+            0 => serde_json::to_value(inspect_claude_bridge_at(data_dir, settings_path))
+                .map_err(|_| VnStatus::Fail)?,
+            1 => {
+                let res = install_claude_bridge_at(data_dir, settings_path)
+                    .map_err(|e| map_core_err(&e))?;
+                serde_json::to_value(res).map_err(|_| VnStatus::Fail)?
+            }
+            2 => {
+                let removed = remove_claude_bridge_at(data_dir, settings_path)
+                    .map_err(|e| map_core_err(&e))?;
+                serde_json::json!({ "removed": removed })
+            }
+            _ => return Err(VnStatus::InvalidArg),
+        };
+        // SAFETY: `write_owned_json` validates non-null and alignment.
+        unsafe { write_owned_json(out_json, &value) }
+    })
+}
+
+/// Performs a reparse-guarded AI usage file operation (`0=CheckPath, 1=Read, 2=WriteAtomic`) (`vn_ai_usage_file_op_v2`).
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI entry validates aligned request and optional VnOwnedBytes output inside ffi_guard"
+)]
+pub extern "system" fn vn_ai_usage_file_op_v2(
+    op: u32,
+    req: *const VnNotifyActivateRequest,
+    max_bytes: u32,
+    out_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        // SAFETY: `read_aligned_pod` validates non-null and alignment.
+        let r = unsafe { read_aligned_pod(req) }?;
+        // SAFETY: `read_utf8_slice` validates UTF-8 slice bounds.
+        let path = Path::new(unsafe { read_utf8_slice(r.app_id_utf8, r.id_len) }?);
+        match op {
+            0 => check_ai_usage_path(path).map_err(|e| map_core_err(&e)),
+            1 => {
+                let text =
+                    read_ai_usage_file(path, max_bytes as usize).map_err(|e| map_core_err(&e))?;
+                // SAFETY: `write_owned_string` validates non-null and alignment.
+                unsafe { write_owned_string(out_utf8, text) }
+            }
+            2 => {
+                // SAFETY: `read_utf8_slice` validates UTF-8 slice bounds.
+                let content = unsafe { read_utf8_slice(r.app_name_utf8, r.name_len) }?;
+                write_ai_usage_file_atomic(path, content).map_err(|e| map_core_err(&e))
+            }
+            _ => Err(VnStatus::InvalidArg),
+        }
     })
 }

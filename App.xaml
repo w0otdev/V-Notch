@@ -31,9 +31,6 @@
         <Style TargetType="MenuItem">
             <Setter Property="FontFamily" Value="{StaticResource SFProDisplay}"/>
         </Style>
-        <Style TargetType="ToolTip">
-            <Setter Property="FontFamily" Value="{StaticResource SFProDisplay}"/>
-        </Style>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

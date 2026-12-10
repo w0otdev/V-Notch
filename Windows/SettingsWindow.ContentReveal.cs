@@ -105,7 +105,14 @@ public partial class SettingsWindow
                     CollectVisibleComponents(container, viewport);
             return;
         }
-        // Reveal framed images as one visual so the background and the image share a clock.
+        // Reveal framed images, filled sub-card Borders (e.g. Local-Only, Spotify Account, badges),
+        // and small multi-layer icon Grids (e.g. Donate star) as atomic units so backgrounds/glows move with content.
+        if (IsAtomicRevealContainer(element))
+        {
+            _revealedComponents.Add(element);
+            _visibleRevealBatch.Add(element);
+            return;
+        }
         if (element is Panel and not Canvas or Border { Child: not null and not Image } or ContentPresenter or ListBoxItem)
         {
             int count = VisualTreeHelper.GetChildrenCount(element);
@@ -117,5 +124,52 @@ public partial class SettingsWindow
 
         _revealedComponents.Add(element);
         _visibleRevealBatch.Add(element);
+    }
+
+    private Style? _cachedCardBorderStyle;
+    private Style? _cachedSettingRowBorderStyle;
+
+    private bool IsAtomicRevealContainer(FrameworkElement element)
+    {
+        if (element is Border border && border.Child != null && border.Child is not Image)
+        {
+            _cachedCardBorderStyle ??= TryFindResource("CardBorderStyle") as Style;
+            _cachedSettingRowBorderStyle ??= TryFindResource("SettingRowBorder") as Style;
+            if (!ReferenceEquals(border.Style, _cachedCardBorderStyle) &&
+                !ReferenceEquals(border.Style, _cachedSettingRowBorderStyle) &&
+                HasVisibleBackground(border.Background) &&
+                border.RenderSize.Height <= 260)
+            {
+                return true;
+            }
+        }
+        else if (element is Grid grid && grid.RenderSize.Width <= 64 && grid.RenderSize.Height <= 64 && IsPureIconVisual(grid))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private static bool HasVisibleBackground(Brush? brush) => brush switch
+    {
+        SolidColorBrush solid => solid.Color.A > 0,
+        GradientBrush => true,
+        _ => false
+    };
+
+    private static bool IsPureIconVisual(DependencyObject root)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        if (count == 0) return false;
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is System.Windows.Shapes.Shape or Viewbox or Canvas or Image)
+                continue;
+            if (child is Border b && b.Child != null && IsPureIconVisual(b))
+                continue;
+            return false;
+        }
+        return true;
     }
 }

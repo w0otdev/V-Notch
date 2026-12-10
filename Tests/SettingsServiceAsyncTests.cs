@@ -138,30 +138,38 @@ public sealed class SettingsServiceAsyncTests : IDisposable
     }
 
     [Fact]
-    public async Task BoundedChannel_HandlesBurstAboveCapacity_AppliesBackpressureAndPersists()
+    public async Task SaveAsync_WaitsForQueueCapacity_AndPersistsLastSubmittedSnapshot()
     {
-        var tempFile = Path.Combine(Path.GetTempPath(), $"vnotch_burst_{Guid.NewGuid():N}.json");
-        var service = new SettingsService(tempFile);
-
+        using var directory = new TempFolder();
+        string path = Path.Combine(directory.Path, "settings.json");
+        using var service = new SettingsService(path);
+        using var started = new ManualResetEventSlim();
+        using var mutex = new Mutex(true, SettingsService.CreateMutexName(path));
+        var accepted = new Task[33];
+        Task<Task> admission;
         try
         {
-            // Enqueue 40 operations (above channel capacity of 32)
-            var tasks = new Task[40];
-            for (int i = 0; i < 40; i++)
+            // Hold the disk writer in its first save and fill all 32 waiting slots.
+            for (int i = 0; i < accepted.Length; i++)
+                accepted[i] = service.SaveAsync(new NotchSettings { Width = 300 + i });
+
+            admission = Task.Factory.StartNew(() =>
             {
-                tasks[i] = service.SaveAsync(new NotchSettings { Width = 300 + i });
-            }
-
-            await Task.WhenAll(tasks);
-            await service.DisposeAsync();
-
-            Assert.True(File.Exists(tempFile));
-            var raw = await File.ReadAllTextAsync(tempFile);
-            Assert.NotNull(raw);
+                var last = new NotchSettings { Width = 500 };
+                started.Set();
+                Task save = service.SaveAsync(last);
+                last.Width = 600;
+                return save;
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(((IAsyncResult)admission).AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(200)));
         }
         finally
         {
-            if (File.Exists(tempFile)) File.Delete(tempFile);
+            mutex.ReleaseMutex();
         }
+
+        await Task.WhenAll(accepted.Append(admission.Unwrap())).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(500, service.Load().Width);
     }
 }

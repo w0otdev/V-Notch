@@ -13,7 +13,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
 {
     private const int ResultLimit = 10;
 
-    private const int MaxIconConcurrency = 2;
+    private const int MaxIconConcurrency = 4;
     // Shared across query generations: cancellation cannot interrupt a native
     // shell icon call that has already started.
     private static readonly SemaphoreSlim IconSlots = new(MaxIconConcurrency, MaxIconConcurrency);
@@ -35,6 +35,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
     public event EventHandler? ResultsPublished;
 
     [ObservableProperty] private string _query = string.Empty;
+    [ObservableProperty] private string _publishedQuery = string.Empty;
     [ObservableProperty] private SpotlightSearchItem? _selectedResult;
     [ObservableProperty] private bool _isSearching;
     [ObservableProperty] private bool _hasNoResults;
@@ -55,6 +56,8 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
         _usage = usage;
         _dispatcher = dispatcher ?? Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
     }
+
+    internal void StartWarmupInBackground() => _search.StartWarmupInBackground();
 
     public async Task SearchAsync(string query)
     {
@@ -79,7 +82,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
             {
                 var pinned = await Task.Run(() => _search.GetPinnedApps(ResultLimit), cancellationToken);
                 if (_disposed || generation != Interlocked.Read(ref _queryGeneration)) return;
-                Publish(TakeUpTo(pinned, ResultLimit), markNoResults: false);
+                Publish(TakeUpTo(pinned, ResultLimit), string.Empty, markNoResults: false);
                 StartIconHydration(Results, generation);
             }
             catch (OperationCanceledException) { /* Expected when query changes. */ }
@@ -104,7 +107,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
                 if (update.Results.Count == 0 && !update.IsImmediateComplete && !update.IsComplete) continue;
                 IsFileSearchPartial = update.FileCompleteness == SearchCompleteness.Partial;
                 IsWindowsSearchUnavailable = update.FileCompleteness == SearchCompleteness.Unavailable || !_search.IsWindowsSearchAvailable;
-                Publish(update.Results, markNoResults: update.IsComplete);
+                Publish(update.Results, query, markNoResults: update.IsComplete);
                 StartIconHydration(update.Results, generation);
             }
         }
@@ -170,7 +173,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
         return buffer;
     }
 
-    private void Publish(IReadOnlyList<SpotlightSearchItem> results, bool markNoResults = true)
+    private void Publish(IReadOnlyList<SpotlightSearchItem> results, string publishedQuery, bool markNoResults = true)
     {
         // Keep the personalized rank order, including when file results arrive
         // after apps. Explicit keyboard/mouse selection still wins over reranking.
@@ -182,6 +185,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
         {
             SelectedResult = null;
             Results.Clear();
+            PublishedQuery = publishedQuery;
             if (markNoResults) HasNoResults = true;
             ResultsPublished?.Invoke(this, EventArgs.Empty);
             return;
@@ -194,6 +198,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
         try
         {
             ApplyDiff(ordered);
+            PublishedQuery = publishedQuery;
             var fallbackResult = Results.Count == 0 ? null : Results[Math.Clamp(selectedIndex, 0, Results.Count - 1)];
             SelectedResult = selectedId == null
                 ? (Results.Count > 0 ? Results[0] : null)
@@ -285,6 +290,7 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
     {
         CancelPendingSearch();
         Query = string.Empty;
+        PublishedQuery = string.Empty;
         Results.Clear();
         SelectedResult = null;
         HasNoResults = false;

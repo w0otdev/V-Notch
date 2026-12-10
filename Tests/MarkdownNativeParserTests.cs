@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -53,6 +54,28 @@ public class MarkdownNativeParserTests
             Assert.True(renderer.Advance(text, int.MaxValue, 0));
             return new WeakReference(text);
         }
+    });
+
+    [Fact]
+    public void CoalesceSpanRunsMergesAdjacentNonFadingRunsWithoutEnumerationCrash() => SharedStaTestRunner.Run(() =>
+    {
+        var span = new Span();
+        span.Inlines.Add(new Run("a"));
+        span.Inlines.Add(new Run("b"));
+        span.Inlines.Add(new Run("c") { Tag = "fading" });
+        span.Inlines.Add(new Run("d"));
+        span.Inlines.Add(new Run("e"));
+
+        typeof(AiMarkdown.StreamRenderer)
+            .GetMethod("CoalesceSpanRuns", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [span]);
+
+        var runs = span.Inlines.Cast<Run>().ToArray();
+        Assert.Equal(3, runs.Length);
+        Assert.Equal("ab", runs[0].Text);
+        Assert.Equal("c", runs[1].Text);
+        Assert.Equal("fading", runs[1].Tag);
+        Assert.Equal("de", runs[2].Text);
     });
 
     private static void RunOnSta(Action action)

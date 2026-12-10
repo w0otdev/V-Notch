@@ -270,21 +270,23 @@ fn decode_utf16_slice(
     let end = start.checked_add(byte_len)?;
     let raw = bytes.get(start..end)?;
     let (pairs, _) = raw.as_chunks::<2>();
-    let mut ascii = Vec::with_capacity(units);
+    let mut out = String::with_capacity(units);
     for (idx, pair) in pairs.iter().enumerate() {
         if pair[1] == 0 && pair[0] < 0x80 {
-            ascii.push(pair[0]);
+            out.push(pair[0] as char);
         } else {
             scratch.clear();
-            scratch.reserve(units);
-            scratch.extend(ascii.iter().map(|&b| u16::from(b)));
+            scratch.reserve(units - idx);
             for rem in &pairs[idx..] {
                 scratch.push(u16::from_le_bytes(*rem));
             }
-            return Some(String::from_utf16_lossy(scratch));
+            for ch in char::decode_utf16(scratch.iter().copied()) {
+                out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            return Some(out);
         }
     }
-    String::from_utf8(ascii).ok()
+    Some(out)
 }
 
 #[cfg(test)]

@@ -679,6 +679,27 @@ impl PerfMonitorCore {
         }
     }
 
+    /// Category code for the newest recognized diagnostic alert. FPS (0) is the fallback.
+    #[must_use]
+    pub fn latest_health_alert(&self) -> u8 {
+        self.diagnostic_logs
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| {
+                Some(match entry.category.as_str() {
+                    "BOTTLENECK-FPS" => 0,
+                    "BOTTLENECK-UI" => 1,
+                    "BOTTLENECK-GC" => 2,
+                    "BOTTLENECK-RAM" => 3,
+                    "BOTTLENECK-CPU" => 4,
+                    "BOTTLENECK-SYS" => 5,
+                    _ => return None,
+                })
+            })
+            .unwrap_or(0)
+    }
+
     /// Returns a cloned snapshot of diagnostic (`false`) or service (`true`) log entries.
     #[must_use]
     pub fn get_logs(&self, is_service: bool) -> Vec<DiagnosticLogEntry> {

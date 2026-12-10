@@ -37,9 +37,9 @@ public sealed partial class ClipboardTray
         CancelSearch();
         _searchTimer.Stop();
         _entranceWorkTimer ??= CreateEntranceWorkTimer();
-        // With no cards on screen only the header is animating (40 + 320 ms).
-        // A populated tray also waits for the final card's stagger to finish.
-        _entranceWorkTimer.Interval = TimeSpan.FromMilliseconds(_cards.Count == 0 ? 360 : 740);
+        // Wait until the 320-400ms shell expansion / cross-fade settles before spawning
+        // bitmap decodes, Win32 shell icon extraction, or dirty store reconciliation.
+        _entranceWorkTimer.Interval = TimeSpan.FromMilliseconds(_cards.Count == 0 ? 340 : 420);
         _entranceWorkTimer.Start();
     }
 
@@ -58,13 +58,35 @@ public sealed partial class ClipboardTray
 
     private void StopEntranceWork() => _entranceWorkTimer?.Stop();
 
-    private bool IsCardInViewport(FrameworkElement element)
+    private const double ViewportHysteresisMargin = 230.0;
+
+    private bool IsCardInViewport(FrameworkElement element) => IsCardInViewportWithMargin(element, 0);
+
+    private bool IsCardInViewportWithMargin(FrameworkElement element, double horizontalMargin)
     {
         if (_disposed || _trayLeaving || !element.IsLoaded || !element.IsVisible ||
             !Cards.IsLoaded || !Cards.IsVisible || element.ActualWidth <= 0 || element.ActualHeight <= 0)
             return false;
         if (!TryGetPositionInCards(element, out var origin)) return false;
-        return new Rect(origin, element.RenderSize).IntersectsWith(new Rect(Cards.RenderSize));
+        var viewport = new Rect(Cards.RenderSize);
+        if (horizontalMargin > 0)
+        {
+            viewport = new Rect(
+                viewport.X - horizontalMargin,
+                viewport.Y,
+                viewport.Width + horizontalMargin * 2,
+                viewport.Height);
+        }
+        return new Rect(origin, element.RenderSize).IntersectsWith(viewport);
+    }
+
+    private void RefreshRealizedCardViewportVisibility()
+    {
+        if (_disposed || _trayLeaving || !IsLoaded || !IsVisible) return;
+        foreach (var element in _realizedCardElements)
+        {
+            RefreshCardViewportVisibility(element, IsCardInViewport(element));
+        }
     }
 
     private void QueueCardContentRefresh()
@@ -82,7 +104,8 @@ public sealed partial class ClipboardTray
                 RefreshCardViewportVisibility(element, visible);
                 if (visible && element.DataContext is ClipboardCardViewModel card && NeedsCardContent(element, card))
                     _ = SafeAsync(() => LoadCardContentAsync(element));
-                else if (!visible) CancelThumbnailLoad(element);
+                else if (!visible && !IsCardInViewportWithMargin(element, ViewportHysteresisMargin))
+                    CancelThumbnailLoad(element);
             }
         }));
     }
@@ -105,6 +128,37 @@ public sealed partial class ClipboardTray
         (card.Entry.Kind == ClipboardKind.File && card.PreferredFileIcon == null && card.FileIcon == null) ||
         (card.PreferredSourceIcon == null && card.SourceIcon == null && card.Entry.SourceExecutable.Length != 0);
 
+    private static (bool NeedsSourceIcon, bool NeedsFileIcon) TrySatisfyCachedIcons(ClipboardCardViewModel card)
+    {
+        bool needsSource = false;
+        if (card.PreferredSourceIcon == null && card.SourceIcon == null && card.Entry.SourceExecutable.Length != 0)
+        {
+            if (FileIconProvider.TryGetCachedAppIcon(card.Entry.SourceExecutable, small: true, out var cachedSource))
+            {
+                if (cachedSource != null) card.SourceIcon = cachedSource;
+            }
+            else
+            {
+                needsSource = true;
+            }
+        }
+
+        bool needsFile = false;
+        if (card.Entry.Kind == ClipboardKind.File && card.PreferredFileIcon == null && card.FileIcon == null && !string.IsNullOrEmpty(card.FileExtension))
+        {
+            if (FileIconProvider.TryGetCachedExtensionIcon(card.FileExtension, small: false, out var cachedFile))
+            {
+                if (cachedFile != null) card.FileIcon = cachedFile;
+            }
+            else
+            {
+                needsFile = true;
+            }
+        }
+
+        return (needsSource, needsFile);
+    }
+
     private Task LoadCardContentAsync(FrameworkElement element)
     {
         if (_disposed || _trayLeaving || IsEntranceWorkDeferred) return Task.CompletedTask;
@@ -116,6 +170,13 @@ public sealed partial class ClipboardTray
         if (_completedContentLoads.TryGetValue(element, out var completed) && ReferenceEquals(completed, card) &&
             (card.Entry.Kind != ClipboardKind.Image || card.PreviewTarget == CardPixelTarget(element)))
             return Task.CompletedTask;
+        var (needsSourceIcon, needsFileIcon) = TrySatisfyCachedIcons(card);
+        bool needsImageDecode = card.Entry.Kind == ClipboardKind.Image && (card.Image == null || card.PreviewTarget != CardPixelTarget(element));
+        if (!card.NeedsMaskedPreviewSize && !needsImageDecode && !needsSourceIcon && !needsFileIcon)
+        {
+            _completedContentLoads[element] = card;
+            return Task.CompletedTask;
+        }
         if (_thumbnailLoads.TryGetValue(element, out var existing) && ReferenceEquals(existing.Card, card)) return existing.Completion;
         CancelThumbnailLoad(element);
         CancellationTokenSource linkedCts;
@@ -143,13 +204,14 @@ public sealed partial class ClipboardTray
             if (!IsCurrent()) return;
             await card.PrepareMaskedPreviewAsync(controller.Store, cancellation);
             if (!IsCurrent()) return;
-            if (card.PreferredSourceIcon == null && card.SourceIcon == null && card.Entry.SourceExecutable.Length != 0)
+            var (needsSourceIcon, needsFileIcon) = TrySatisfyCachedIcons(card);
+            if (needsSourceIcon)
             {
                 var icon = await Task.Run(() => FileIconProvider.GetAppIcon(card.Entry.SourceExecutable), cancellation);
                 if (!IsCurrent()) return;
-                card.SourceIcon = icon;
+                if (icon != null) card.SourceIcon = icon;
             }
-            if (card.Entry.Kind == ClipboardKind.File && card.PreferredFileIcon == null && card.FileIcon == null && !string.IsNullOrEmpty(card.FileExtension))
+            if (needsFileIcon)
             {
                 var icon = await Task.Run(() => FileIconProvider.GetExtensionIcon(card.FileExtension, small: false), cancellation);
                 if (!IsCurrent()) return;
@@ -189,7 +251,7 @@ public sealed partial class ClipboardTray
     internal static BitmapSource CreateBitmap(byte[] bytes)
     {
         const int MaxPreviewEdge = 420;
-        using var stream = new System.IO.MemoryStream(bytes, writable: false);
+        using var stream = new ReleasingImageStream(bytes, bytes.Length);
         var probe = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
         int decodeWidth = 0;
         int decodeHeight = 0;

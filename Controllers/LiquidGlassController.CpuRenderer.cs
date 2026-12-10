@@ -2,6 +2,7 @@
 
 using System;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Controls;
 using VNotch.Interop;
@@ -127,7 +128,7 @@ public sealed partial class LiquidGlassController : IDisposable
         return radii;
     }
 
-    private unsafe byte[] BlurCapturedSource(int w, int h, int[] passRadii)
+    private unsafe byte[]? BlurCapturedSource(int w, int h, int[] passRadii)
     {
         int pixels = checked(w * h);
         int bytes = checked(pixels * 4);
@@ -136,38 +137,13 @@ public sealed partial class LiquidGlassController : IDisposable
         if (_sourceBlurTmp.Length < bytes)
             _sourceBlurTmp = new byte[_sourceBlurBuffer.Length];
 
-        byte[] a = _sourceBlurBuffer, b = _sourceBlurTmp;
-        int maximumRadius = Math.Max(1, Math.Min(w, h) / 2);
-        bool blurred = false;
-
-        for (int pass = 0; pass < passRadii.Length; pass++)
+        fixed (byte* destination = _sourceBlurBuffer, scratch = _sourceBlurTmp)
+        fixed (int* radii = passRadii)
         {
-            int r = Math.Clamp(passRadii[pass], 0, maximumRadius);
-            if (r < 1) continue;
-
-            // src and dst must stay disjoint across every pass: (_dibBits/a) -> b -> a.
-            if (!blurred)
-            {
-                GlassBoxBlur.Horizontal(_dibBits, b, w, h, r);
-                blurred = true;
-            }
-            else
-            {
-                GlassBoxBlur.Horizontal(a, b, w, h, r);
-            }
-
-            GlassBoxBlur.Vertical(b, a, w, h, r);
+            int status = M12Native.BlurCapturedFrame(
+                (byte*)_dibBits, destination, scratch, w, h, radii, passRadii.Length);
+            return status == 0 ? _sourceBlurBuffer : null;
         }
-
-        if (!blurred)
-        {
-            fixed (byte* dst = a)
-            {
-                Buffer.MemoryCopy((void*)_dibBits, dst, a.Length, bytes);
-            }
-        }
-
-        return a;
     }
 
     internal readonly record struct MapDimensions(
@@ -181,6 +157,15 @@ public sealed partial class LiquidGlassController : IDisposable
     private const int RefractionLutSize = 512;
     private readonly double[] _refractLut = new double[RefractionLutSize];
 
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static unsafe partial int vn_glass_build_refraction_map_v3(
+        M12Native.VnGlassMapParamsV2* paramsV2,
+        double powerFactor,
+        byte anchorTopCenter,
+        double* lut,
+        int lutLen,
+        int* outMap);
+
     private unsafe bool EnsureMaps(GlassParams p, MapDimensions d)
     {
         p.TopCornerRadius = Math.Round(p.TopCornerRadius * 2.0) / 2.0;
@@ -192,6 +177,9 @@ public sealed partial class LiquidGlassController : IDisposable
         UpdateMapCacheState(p, d);
         EnsureMapBuffers(d.OutW, d.OutH);
 
+        double scaledB = ScaleRefractionB(p);
+        double scaledD = ScaleRefractionD(p);
+
         var nativeParams = new M12Native.VnGlassMapParamsV2
         {
             OutScale = _outScale,
@@ -202,9 +190,9 @@ public sealed partial class LiquidGlassController : IDisposable
             Distortion = p.Distortion,
             FPower = p.FPower,
             RefractionA = p.RefractionA,
-            RefractionB = p.RefractionB,
+            RefractionB = scaledB,
             RefractionC = p.RefractionC,
-            RefractionD = p.RefractionD,
+            RefractionD = scaledD,
             Refraction = p.Refraction,
             ZRadius = p.ZRadius,
             OutW = d.OutW,
@@ -225,9 +213,17 @@ public sealed partial class LiquidGlassController : IDisposable
         fixed (int* mapPtr = _refractMap)
         {
             M12Native.BuildRefractionLut(
-                p.FPower, p.RefractionA, p.RefractionB, p.RefractionC, p.RefractionD,
+                p.FPower, p.RefractionA, scaledB, p.RefractionC, scaledD,
                 lutPtr, RefractionLutSize);
-            M12Native.BuildRefractionMap(in nativeParams, lutPtr, RefractionLutSize, mapPtr);
+            try
+            {
+                _ = vn_glass_build_refraction_map_v3(
+                    &nativeParams, p.PowerFactor, 1, lutPtr, RefractionLutSize, mapPtr);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                M12Native.BuildRefractionMap(in nativeParams, lutPtr, RefractionLutSize, mapPtr);
+            }
         }
 
         return true;

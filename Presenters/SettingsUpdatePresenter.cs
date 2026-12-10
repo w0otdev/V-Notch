@@ -16,7 +16,7 @@ public sealed class SettingsUpdatePresenter : IDisposable
     private SettingsUpdateViewRefs? _refs;
     private UpdateInfo? _availableUpdate;
     private bool _checking;
-    private string _checkStatusKey = "tooltip.checkUpdates";
+    private string _checkStatusKey = "settings.checkUpdatesStatus";
     private bool _downloading;
     private readonly CancellationTokenSource _lifetime = new();
     private UpdateDownloadWindow? _progressWindow;
@@ -99,7 +99,7 @@ public sealed class SettingsUpdatePresenter : IDisposable
     public Task RefreshUpdateChannelAsync()
     {
         _availableUpdate = null;
-        _checkStatusKey = "tooltip.checkUpdates";
+        _checkStatusKey = "settings.checkUpdatesStatus";
         if (_refs != null)
         {
             _refs.Download.Visibility = Visibility.Collapsed;

@@ -14,6 +14,69 @@ namespace VNotch.Tests;
 public sealed class ChangelogBlurWaveTests
 {
     [Theory]
+    [InlineData(280, 300)]
+    [InlineData(160, 140)]
+    public void ResizedCapturePreservesTheDisplayedWaveAndSurfaceBackdrop(double width, double height) => SharedStaTestRunner.Run(() =>
+    {
+        bool oldMotion = AnimationConfig.ReduceMotion;
+        var oldSystem = AnimationConfig.ClientAreaAnimationOverride;
+        var page = new Border { Background = Brushes.Red };
+        var wave = new ChangelogBlurWave
+        {
+            Width = 220, Height = 220,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
+        };
+        var host = new Grid { Width = 220, Height = 220, Children = { page, wave } };
+        var window = new BackgroundWindow { Content = host, SizeToContent = SizeToContent.WidthAndHeight };
+        try
+        {
+            AnimationConfig.SetReduceMotion(false);
+            AnimationConfig.ClientAreaAnimationOverride = true;
+            window.Show();
+            window.UpdateLayout();
+            wave.Capture(host, Orientation.Vertical, true);
+            page.Background = Brushes.Blue;
+            var clock = (AnimationClock)typeof(ChangelogBlurWave)
+                .GetField("_clock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(wave)!;
+            clock.Controller!.SeekAlignedToLastTick(TimeSpan.FromMilliseconds(175), TimeSeekOrigin.BeginTime);
+            byte[] Pixels(FrameworkElement element, int w, int h)
+            {
+                var bitmap = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+                bitmap.Render(element);
+                var pixels = new byte[w * h * 4];
+                bitmap.CopyPixels(pixels, w * 4, 0);
+                return pixels;
+            }
+            var before = Pixels(host, 220, 220);
+            wave.Capture(host, Orientation.Vertical, false, skipRapidRequests: false,
+                snapshotSize: new Size(width, height), backdrop: Brushes.Black);
+            clock = (AnimationClock)typeof(ChangelogBlurWave)
+                .GetField("_clock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(wave)!;
+            clock.Controller!.SeekAlignedToLastTick(TimeSpan.Zero, TimeSeekOrigin.BeginTime);
+            window.UpdateLayout();
+            Assert.True(wave.IsVisible);
+            Assert.Equal(new Size(width, height), wave.RenderSize);
+            var after = Pixels(wave, (int)width, (int)height);
+            for (int y = 10; y < Math.Min(210, height); y += 20)
+                for (int x = 10; x < Math.Min(210, width); x += 20)
+                    for (int channel = 0; channel < 4; channel++)
+                        Assert.InRange(Math.Abs(before[(y * 220 + x) * 4 + channel]
+                            - after[(y * (int)width + x) * 4 + channel]), 0, 2);
+            if (width > 220 && height > 220)
+            {
+                int corner = (((int)height - 2) * (int)width + (int)width - 2) * 4;
+                Assert.Equal(new byte[] { 0, 0, 0, 255 }, after[corner..(corner + 4)]);
+            }
+        }
+        finally
+        {
+            window.Close();
+            AnimationConfig.ClientAreaAnimationOverride = oldSystem;
+            AnimationConfig.SetReduceMotion(oldMotion);
+        }
+    });
+
+    [Theory]
     [InlineData(Orientation.Horizontal, true, 1.0)]
     [InlineData(Orientation.Horizontal, false, 1.0)]
     [InlineData(Orientation.Vertical, true, 1.0)]
@@ -76,6 +139,10 @@ public sealed class ChangelogBlurWaveTests
             wave.Capture(host, axis, !forward);
             wave.Capture(host, axis, forward);
             Assert.False(wave.IsVisible);
+            wave.Capture(host, axis, !forward, skipRapidRequests: false);
+            Assert.True(wave.IsVisible);
+            wave.Capture(host, axis, forward, skipRapidRequests: false);
+            Assert.True(wave.IsVisible);
         }
         finally
         {

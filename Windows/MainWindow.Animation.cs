@@ -446,9 +446,9 @@ public partial class MainWindow
             DismissCountdownCompletion();
         }
 
-        if (_isVolumeIndicatorActive)
+        if (_isVolumeIndicatorActive || _isVolumeIndicatorExiting)
         {
-            DismissVolumeIndicatorImmediate(animateExit: true);
+            DismissVolumeIndicatorImmediate();
         }
 
         DismissTransientCompactNotifications();
@@ -561,6 +561,7 @@ public partial class MainWindow
             MediaRightColumn.Visibility = IsNoWidgetMode && !_isLyricsActive ? Visibility.Collapsed : Visibility.Visible;
         ExpandedContent.Width = _expandedWidth - ExpandedContentHorizontalInset;
         ExpandedContent.Height = _expandedHeight - ExpandedContentVerticalInset;
+        RestoreExpandedContentOpacity();
         PrepareExpandedContentLayoutForReveal();
     }
 
@@ -742,6 +743,8 @@ public partial class MainWindow
         if (ReferenceEquals(LyricsBlurImage.Source, newThumbnail))
         {
             // Reversing a toggle mid-transition must also cancel the other layer.
+            LyricsBlurImage.BeginAnimation(OpacityProperty, null);
+            LyricsBlurImage.Opacity = 1.0;
             if (LyricsBlurImageNext != null)
             {
                 LyricsBlurImageNext.BeginAnimation(OpacityProperty, null);
@@ -758,28 +761,39 @@ public partial class MainWindow
 
         if (LyricsBlurImageNext != null)
         {
+            LyricsBlurImage.BeginAnimation(OpacityProperty, null);
             LyricsBlurImageNext.BeginAnimation(OpacityProperty, null);
             if (LyricsBlurImageNext.Opacity > 0.5 && LyricsBlurImageNext.Source != null)
             {
                 LyricsBlurImage.Source = LyricsBlurImageNext.Source;
             }
+            LyricsBlurImage.Opacity = 1.0;
             LyricsBlurImageNext.Opacity = 0;
             LyricsBlurImageNext.Source = newThumbnail;
+            var ease = new ExponentialEase { Exponent = 4, EasingMode = EasingMode.EaseOut };
             var fadeIn = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(400))
             {
-                EasingFunction = new ExponentialEase { Exponent = 4, EasingMode = EasingMode.EaseOut }
+                EasingFunction = ease
+            };
+            var fadeOut = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(400))
+            {
+                EasingFunction = ease
             };
             fadeIn.Completed += (s, e) =>
             {
                 if (ReferenceEquals(LyricsBlurImageNext.Source, newThumbnail))
                 {
+                    LyricsBlurImage.BeginAnimation(OpacityProperty, null);
                     LyricsBlurImage.Source = newThumbnail;
+                    LyricsBlurImage.Opacity = 1.0;
                     LyricsBlurImageNext.BeginAnimation(OpacityProperty, null);
                     LyricsBlurImageNext.Opacity = 0;
                     LyricsBlurImageNext.Source = null;
                 }
             };
             Timeline.SetDesiredFrameRate(fadeIn, VNotch.Services.AnimationConfig.TargetFps);
+            Timeline.SetDesiredFrameRate(fadeOut, VNotch.Services.AnimationConfig.TargetFps);
+            LyricsBlurImage.BeginAnimation(OpacityProperty, fadeOut);
             LyricsBlurImageNext.BeginAnimation(OpacityProperty, fadeIn);
         }
         else
@@ -972,12 +986,18 @@ public partial class MainWindow
             RestoreExpandedWindowSize();
         }
 
+        if (effectiveTarget != VNotch.Models.NotchView.Secondary)
+        {
+            ScheduleClipboardTrayIdlePrewarm();
+        }
+
         if (_pendingCameraPreviewVisualTeardown)
         {
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, FinalizePendingCameraPreviewTeardown);
         }
 
         _transitionCoordinator.CompleteTransition(generation);
+        RefreshAmbientAnimations();
         UpdateSpotifyCanvasPresentationContext();
         UpdateNavIconsActiveState();
 
@@ -1189,6 +1209,8 @@ public partial class MainWindow
         }
         CancelThumbnailSwitchForExpand();
 
+        // A queued compact-width completion must not detach the expansion clock.
+        ++_compactWidthAnimationVersion;
         var (currentWidth, currentHeight) = FreezeShellGeometry();
 
         DismissStateBeforeExpand();
@@ -1224,9 +1246,10 @@ public partial class MainWindow
             AnimateThumbnailExpandOverlay(compactThumbnailRestOffset);
         }
 
+        bool returningFromAiUsage = fromView == NotchView.AiUsage && effectiveTarget == NotchView.Media;
         var motion = new VNotch.Models.TransitionMotionConfig(
-            Duration: _dur500,
-            Easing: _easeAppleOut,
+            Duration: returningFromAiUsage ? _dur400 : _dur500,
+            Easing: returningFromAiUsage ? _easeAppleInOut : _easeAppleOut,
             TargetFps: animFps,
             ReduceMotion: AnimationConfig.ReduceMotion
         );
@@ -1837,7 +1860,7 @@ public partial class MainWindow
             if (allowCompactChrome && !deferCompactThumbnailReveal && !_isThumbnailCollapseAnimating)
             {
                 ResetCompactThumbnailRestingState();
-            CompactThumbnailBorder.BeginAnimation(OpacityProperty, null);
+                CompactThumbnailBorder.BeginAnimation(OpacityProperty, null);
                 CompactThumbnailBorder.Visibility = Visibility.Visible;
                 CompactThumbnailBorder.Opacity = 1;
             }
@@ -1880,6 +1903,8 @@ public partial class MainWindow
         _isAnimating = false;
         NotchBorder.IsHitTestVisible = true;
         _transitionCoordinator.CompleteTransition(generation);
+        HideCollapsedControlCenter();
+        RefreshAmbientAnimations();
         UpdateSpotifyCanvasPresentationContext();
         NotchBorder.BeginAnimation(WidthProperty, null);
         NotchBorder.BeginAnimation(HeightProperty, null);
@@ -1978,13 +2003,6 @@ public partial class MainWindow
 
         AnimateExpandedContentFadeOut();
         AnimateStatusBarReveal(false);
-
-        NavIconsBackground.BeginAnimation(OpacityProperty, null);
-        NavIconsBackground.Opacity = 0;
-        NavIconsBackground.Visibility = Visibility.Collapsed;
-        NavIconsPanel.BeginAnimation(OpacityProperty, null);
-        NavIconsPanel.Opacity = 0;
-        NavIconsPanel.Visibility = Visibility.Collapsed;
     }
 
     private void OnExpandedContentFadeOutCompleted(int generation, bool wasSecondary, bool wasTimer)
@@ -2100,7 +2118,9 @@ public partial class MainWindow
         contentToShow.RenderTransform = showGroup;
         contentToShow.RenderTransformOrigin = new Point(0.5, 0.5);
 
-        var fadeInAnim = MakeAnim(1, _dur400, _easePowerOut3);
+        var fadeInAnim = _isMusicCompactMode
+            ? MakeAnim(0, 1, new Duration(TimeSpan.FromMilliseconds(220)), _easePowerOut3, TimeSpan.FromMilliseconds(180))
+            : MakeAnim(1, _dur400, _easePowerOut3);
         var springShow = MakeAnim(initialScale, 1, _dur400, _easeMenuSpring);
 
         var glowAnim = MakeAnim(0, _dur150);
@@ -2144,6 +2164,8 @@ public partial class MainWindow
         expandedTranslate.BeginAnimation(TranslateTransform.YProperty, slideOutAnim);
         ExpandedContentBlur.Radius = 0;
 
+        if (_isMusicCompactMode)
+            contentToShow.Opacity = 0;
         contentToShow.Visibility = Visibility.Visible;
         contentToShow.BeginAnimation(OpacityProperty, fadeInAnim);
         showScale.BeginAnimation(ScaleTransform.ScaleXProperty, springShow);
@@ -2343,7 +2365,8 @@ public partial class MainWindow
         switch (effectiveTarget)
         {
             case NotchView.Secondary:
-                ClipboardTrayView.BeginEntrance();
+                if (switchingExpandedViews) ClipboardTrayView.PrepareForViewSwitchEntrance();
+                else ClipboardTrayView.BeginEntrance();
                 break;
             case NotchView.Timer:
                 if (switchingExpandedViews) ResetClockViewUnfoldIn();
@@ -2422,6 +2445,7 @@ public partial class MainWindow
                 LastExpandedView.Secondary => VNotch.Models.NotchView.Secondary,
                 LastExpandedView.Audio => VNotch.Models.NotchView.AudioMixer,
                 LastExpandedView.Camera => VNotch.Models.NotchView.Camera,
+                LastExpandedView.AiUsage => VNotch.Models.NotchView.AiUsage,
                 _ => VNotch.Models.NotchView.Media
             },
             TargetView: VNotch.Models.NotchView.Compact,

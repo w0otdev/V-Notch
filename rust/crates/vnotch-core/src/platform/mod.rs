@@ -2,6 +2,7 @@
 
 pub mod arbiter;
 pub mod geometry;
+pub mod icon_cache;
 pub mod input_policies;
 pub mod nav_tabs;
 pub mod rules;
@@ -22,6 +23,9 @@ pub use geometry::{
     compute_screen_position, compute_translation_drag_position, compute_translation_popup_limits,
     compute_translation_viewport_height, is_effectively_notch_visible,
     notch_position_ratio_from_anchor, round_to_i32_ties_even,
+};
+pub use icon_cache::{
+    IconSlotCache, MAX_ICON_CACHE_SLOTS, NEGATIVE_ICON_TTL_MS, is_safe_msc_xml_text,
 };
 pub use input_policies::{
     DragReleaseInput, DragReleaseOutput, DragStepInput, DragStepOutput, GestureEndInput,

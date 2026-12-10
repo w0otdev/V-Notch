@@ -25,8 +25,9 @@ public sealed partial class LiquidGlassController : IDisposable
         if (!_isActive) return;
         int w = _outW, h = _outH;
         byte[] buffer = _outBuffer;
-        double presentDpi = _bitmapDpi < 1.0 ? 96.0 : _bitmapDpi;
-        double dpiScale = _bitmapDpi > 0 ? _bitmapDpi / 96.0 : 1.0;
+        double bitmapDpi = Volatile.Read(ref _bitmapDpi);
+        double presentDpi = bitmapDpi < 1.0 ? 96.0 : bitmapDpi;
+        double dpiScale = bitmapDpi > 0 ? bitmapDpi / 96.0 : 1.0;
         // Canvas does not honor child alignment. Position the lens origin
         // explicitly, removing CPU overscan as well as the subpixel offset.
         double txDip = -(_mapNotchOffX + _presentSubX) / dpiScale;

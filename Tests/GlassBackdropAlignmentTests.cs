@@ -42,6 +42,23 @@ public sealed class GlassBackdropAlignmentTests
         }
     });
 
+    [Theory]
+    [InlineData(1, -50, 30, true, 12.5, 1.25)]
+    [InlineData(1.5, -50, int.MinValue, true, 62.5, 11.25)]
+    [InlineData(2, int.MinValue, 30, false, 0, 0)]
+    public void ShaderFrameUsesDpiAndACompleteCaptureOrigin(double dpi, int originX, int originY,
+        bool hasPrevious, double offX, double offY) => SharedStaTestRunner.Run(() =>
+    {
+        var fx = new LiquidGlassRefractionEffect();
+        LiquidGlassController.GpuGeometry? previous = hasPrevious
+            ? new LiquidGlassController.GpuGeometry { CaptureOriginX = -100, CaptureOriginY = 20 } : null;
+        fx.UpdateFrameGeometry(new(600, 300), new(180, 40), new(-37.5, 31.25),
+            originX, originY, previous, new(4, 0, 0, 8), dpi);
+        Assert.Equal((offX, offY), (fx.OffX, fx.OffY));
+        Assert.Equal((4 * dpi, 8 * dpi), (fx.TopCornerR, fx.BottomCornerR));
+        Assert.Equal((180d, 40d), (fx.NotchW, fx.NotchH));
+    });
+
     [Fact]
     public void MissingFirstCaptureDoesNotPresentAPlaceholder() => SharedStaTestRunner.Run(() =>
     {

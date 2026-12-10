@@ -2,8 +2,8 @@
 
 use std::sync::LazyLock;
 
-use super::oklab::{NUM_HUE_BUCKETS, hue_bucket_36};
 use super::PaletteResult;
+use super::oklab::{NUM_HUE_BUCKETS, hue_bucket_36};
 
 const MAX_IMAGE_DIM: i32 = 16_384;
 

@@ -119,10 +119,20 @@ pub fn detect_kind(capture: &ClipboardCapture) -> ClipboardKind {
     if try_extract_hex_color(text).is_some() {
         return ClipboardKind::Color;
     }
-    if looks_like_code(text) {
+    if looks_like_code(bounded_text_prefix(text)) {
         return ClipboardKind::Code;
     }
     ClipboardKind::Text
+}
+
+const MAX_CLASSIFY_SCAN_BYTES: usize = 65_536;
+
+fn bounded_text_prefix(text: &str) -> &str {
+    if text.len() <= MAX_CLASSIFY_SCAN_BYTES {
+        text
+    } else {
+        &text[..text.floor_char_boundary(MAX_CLASSIFY_SCAN_BYTES)]
+    }
 }
 
 fn is_http_or_mailto_link(trimmed: &str) -> bool {
@@ -475,10 +485,11 @@ fn pick_hex_match_len(text: &str, hash_idx: usize, hex_len: usize) -> Option<usi
 /// Computes the 6-bit auto-group mask (`Work`, `Ideas`, `Email`, `Shopping`, `Receipts`, `Important`).
 #[must_use]
 pub fn classify_groups(text: &str) -> u32 {
-    if text.trim().is_empty() {
+    let prefix = bounded_text_prefix(text);
+    if prefix.trim().is_empty() {
         return 0;
     }
-    let lowered = text.to_lowercase();
+    let lowered = prefix.to_lowercase();
     let mut mask = 0u32;
     if matches_group_rule(&lowered, &WORK_STRONG, &WORK_CTX) {
         mask |= 1 << 0;
@@ -519,17 +530,18 @@ pub fn is_screenshot_source_app(source_app: &str) -> bool {
 /// Returns ordered group names matching `ClipboardClassifier.Classify`.
 #[must_use]
 pub fn classify_group_names(text: &str) -> Vec<&'static str> {
-    if text.trim().is_empty() {
+    let prefix = bounded_text_prefix(text);
+    if prefix.trim().is_empty() {
         return Vec::new();
     }
-    let mask = classify_groups(text);
+    let mask = classify_groups(prefix);
     let mut out = Vec::with_capacity(2);
     for (idx, &name) in GROUP_NAMES.iter().enumerate() {
         if (mask & (1u32 << idx)) != 0 {
             out.push(name);
         }
     }
-    if text.contains('@') && contains_email(text) && !out.contains(&"Email") {
+    if prefix.contains('@') && contains_email(prefix) && !out.contains(&"Email") {
         out.push("Email");
     }
     out
@@ -585,16 +597,20 @@ fn contains_phrase_lowered(lowered: &str, phrase: &str) -> bool {
 /// Returns `true` if `text` contains an email address token.
 #[must_use]
 pub fn contains_email(text: &str) -> bool {
-    if !text.contains('@') {
-        return false;
-    }
-    for (pos, ch) in text.char_indices() {
-        if !(is_regex_word_char(ch) || matches!(ch, '.' | '+' | '-'))
-            || !is_word_boundary(text, pos)
-        {
+    let scan = bounded_text_prefix(text);
+    for at_pos in memchr::memchr_iter(b'@', scan.as_bytes()) {
+        if at_pos == 0 {
             continue;
         }
-        if email_matches_at(text, pos) {
+        let mut start = at_pos;
+        for (idx, ch) in scan[..at_pos].char_indices().rev() {
+            if is_regex_word_char(ch) || matches!(ch, '.' | '+' | '-') {
+                start = idx;
+            } else {
+                break;
+            }
+        }
+        if start < at_pos && is_word_boundary(scan, start) && email_matches_at(scan, start) {
             return true;
         }
     }
@@ -735,19 +751,19 @@ fn matches_sql_select(p: &str) -> bool {
     let Some(first_ch) = line.chars().next() else {
         return false;
     };
-    let mut i = first_ch.len_utf8();
-    while i < line.len() {
-        let slice = &line[i..];
-        let ch = slice.chars().next().unwrap_or('\0');
-        if ch.is_whitespace() {
-            let trimmed = slice.trim_start();
-            if let Some(tail) = strip_ascii_prefix_icase(trimmed, "from")
-                && is_word_boundary(trimmed, trimmed.len() - tail.len())
-            {
-                return true;
-            }
+    let mut rest = &line[first_ch.len_utf8()..];
+    while let Some(ws_idx) = rest.find(char::is_whitespace) {
+        let trimmed = rest[ws_idx..].trim_start();
+        if trimmed.is_empty() {
+            break;
         }
-        i += ch.len_utf8();
+        if let Some(tail) = strip_ascii_prefix_icase(trimmed, "from")
+            && is_word_boundary(trimmed, trimmed.len() - tail.len())
+        {
+            return true;
+        }
+        let skip = trimmed.chars().next().map_or(1, char::len_utf8);
+        rest = &trimmed[skip..];
     }
     false
 }

@@ -35,10 +35,10 @@ internal sealed unsafe partial class ChatRepoHandle : VNotchSafeHandle
         VnOwnedBytes* outPagePostcard);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_chat_repo_load(
+    private static partial int vn_chat_repo_load_json(
         long handle,
         M09Native.VnChatRepoLoadReq* req,
-        VnOwnedBytes* outChatPostcard);
+        VnOwnedBytes* outChatJson);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_chat_repo_latest(
@@ -47,11 +47,10 @@ internal sealed unsafe partial class ChatRepoHandle : VNotchSafeHandle
         VnOwnedBytes* outSummaryJson);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static partial int vn_chat_repo_save(
+    private static partial int vn_chat_repo_save_sync(
         long handle,
         byte* chatJsonUtf8,
-        uint jsonLen,
-        out byte outQueued);
+        uint jsonLen);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_chat_repo_delete(
@@ -130,7 +129,7 @@ internal sealed unsafe partial class ChatRepoHandle : VNotchSafeHandle
                             Before = before,
                             Count = count,
                         };
-                        status = vn_chat_repo_load(rawHandle, &req, &owned);
+                        status = vn_chat_repo_load_json(rawHandle, &req, &owned);
                     }
 
                     try
@@ -193,22 +192,16 @@ internal sealed unsafe partial class ChatRepoHandle : VNotchSafeHandle
         return rc;
     }
 
-    internal int TrySave(string chatJson, out bool queued)
-    {
-        byte localQueued = 0;
-        int rc = WithHandle(rawHandle =>
+    internal int TrySave(string chatJson) => WithHandle(rawHandle =>
             M05Native.WithUtf8(
                 chatJson,
                 utf8 =>
                 {
                     fixed (byte* p = utf8)
                     {
-                        return vn_chat_repo_save(rawHandle, p, (uint)utf8.Length, out localQueued);
+                        return vn_chat_repo_save_sync(rawHandle, p, (uint)utf8.Length);
                     }
                 }));
-        queued = localQueued != 0;
-        return rc;
-    }
 
     internal int TryDelete(string chatId) =>
         WithHandle(rawHandle =>
@@ -259,37 +252,22 @@ internal sealed unsafe partial class ChatRepoHandle : VNotchSafeHandle
         return new ChatPage(items, totalCount) { RecoveryIssues = issues };
     }
 
+    private sealed record LoadedChat(string Id, string Provider, string Model, string Draft,
+        long UpdatedUtcTicks, List<SpotlightAiMessage> Messages, int MessageOffset, int TotalMessages);
+
     private static SpotlightSavedChat DecodeSavedChat(ReadOnlySpan<byte> data)
     {
-        var reader = new PostcardReader(data);
-        string id = reader.ReadString();
-        string provider = reader.ReadString();
-        string model = reader.ReadString();
-        string draft = reader.ReadString();
-        long utcTicks = reader.ReadZigZagInt64();
-        int msgCount = reader.ReadCount();
-        var messages = new List<SpotlightAiMessage>(msgCount);
-        for (int i = 0; i < msgCount; i++)
-        {
-            string role = reader.ReadString();
-            string content = reader.ReadString();
-            bool isIncomplete = reader.ReadBool();
-            messages.Add(new SpotlightAiMessage(role, content) { IsIncomplete = isIncomplete });
-        }
-
-        int offset = reader.ReadCount();
-        int totalMessages = reader.ReadCount();
-        reader.EnsureEnd();
+        var chat = JsonSerializer.Deserialize<LoadedChat>(data) ?? throw new JsonException("Missing chat payload.");
         return new SpotlightSavedChat
         {
-            Id = id,
-            Provider = provider,
-            Model = model,
-            Draft = draft,
-            UpdatedUtc = TicksToUtc(utcTicks),
-            Messages = messages,
-            MessageOffset = offset,
-            TotalMessages = totalMessages,
+            Id = chat.Id,
+            Provider = chat.Provider,
+            Model = chat.Model,
+            Draft = chat.Draft,
+            UpdatedUtc = TicksToUtc(chat.UpdatedUtcTicks),
+            Messages = chat.Messages,
+            MessageOffset = chat.MessageOffset,
+            TotalMessages = chat.TotalMessages,
         };
     }
 

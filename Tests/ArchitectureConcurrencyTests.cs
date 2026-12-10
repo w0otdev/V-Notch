@@ -90,7 +90,7 @@ public sealed class ArchitectureConcurrencyTests
         using var module = new WeatherModule(new NoWeather(), new FakeSettingsService(new NotchSettings()), scheduler, () => .5);
         module.Start();
         Assert.True(scheduler.Timer.Running);
-        Assert.Equal(TimeSpan.FromSeconds(30.5), scheduler.Timer.Interval);
+        Assert.Equal(TimeSpan.FromMilliseconds(750), scheduler.Timer.Interval);
         scheduler.Timer.Fire();
         Assert.Equal(TimeSpan.FromMinutes(16.5), scheduler.Timer.Interval);
         module.Stop();

@@ -15,14 +15,25 @@ internal sealed partial class AiUsageMotion
     // from the centre. Rows and meters follow through on separate timelines.
     private static int ViewDelay(int milliseconds) => (int)Math.Round(milliseconds * (0.65 + 0.35 * Strength));
 
+    internal static bool? BlurEffectsEnabledOverride { get; set; }
+
+    private bool IsBlurEffectsEnabled()
+    {
+        if (BlurEffectsEnabledOverride is bool overrideValue) return overrideValue;
+        if (Window.GetWindow(_owner) is VNotch.Presenters.IClockWidgetHost host)
+            return host.Settings.EnableBlurEffects;
+        return true;
+    }
+
     internal void RevealViewPane(FrameworkElement pane, int index, int count)
     {
         if (!_reveal || !CanAnimate) return;
         double inward = count > 1 ? (index == 0 ? 1 : -1) * (8 + 12 * Strength) : 0;
         double scale = 1 - 0.04 * Strength;
+        double blurRadius = IsBlurEffectsEnabled() ? 3 + 7 * Strength : 0;
         RevealViewLayer(pane, inward, 10 + 10 * Strength, scale,
             scale, ViewDelay(40 + index * 65), ScaleDuration(560),
-            fade: false, blurRadius: 3 + 7 * Strength);
+            fade: false, blurRadius: blurRadius);
     }
 
     internal void RevealViewSection(FrameworkElement element, int providerIndex, int sectionIndex)

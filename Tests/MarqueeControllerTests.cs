@@ -21,8 +21,9 @@ public class MarqueeControllerTests
             var targets = new MarqueeTestTargets("Đình - Có Thực Đến Mùa Cây", "Artist");
             targets.TitleA.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double viewportWidth = targets.TitleA.DesiredSize.Width + spareWidth;
-            using var controller = targets.CreateController(viewportWidth);
-            var row = new Grid { Width = viewportWidth, Height = 35, ClipToBounds = true };
+            var mask = new SolidColorBrush(Colors.Black);
+            var row = new Grid { Width = viewportWidth, Height = 35, Background = Brushes.Transparent, ClipToBounds = true };
+            using var controller = targets.CreateController(viewportWidth, row, mask);
             targets.TitleLayerA.Children.Add(targets.TitleA);
             targets.TitleLayerA.RenderTransform = targets.TitleMarqueeA;
             row.Children.Add(targets.TitleLayerA);
@@ -35,9 +36,11 @@ public class MarqueeControllerTests
                 {
                     Assert.False(targets.TitleMarqueeA.HasAnimatedProperties);
                     Assert.Equal(0, targets.TitleMarqueeA.X);
+                    Assert.Null(row.OpacityMask);
                 }
                 else
                 {
+                    Assert.Same(mask, row.OpacityMask);
                     await WpfFrameWaiter.UntilAsync(() => targets.TitleMarqueeA.X < 0,
                         "overflowing title begins scrolling", ct);
                     Assert.True(targets.TitleMarqueeA.X < 0, "A title wider than the viewport must still scroll.");
@@ -147,11 +150,13 @@ public class MarqueeControllerTests
             ArtistA = new TextBlock { Text = artist };
         }
 
-        public MarqueeController CreateController(double visibleWidth = 340) =>
+        public MarqueeController CreateController(double visibleWidth = 340, UIElement? titleMaskTarget = null, Brush? overflowMask = null) =>
             new(
                 title: new MarqueeTargets(
                     A: new MarqueeLayer(TitleLayerA, TitleA, _titleMarqueeA, _titleMorphA),
-                    B: new MarqueeLayer(TitleLayerB, TitleB, _titleMarqueeB, _titleMorphB)),
+                    B: new MarqueeLayer(TitleLayerB, TitleB, _titleMarqueeB, _titleMorphB),
+                    MaskTarget: titleMaskTarget,
+                    OverflowMask: overflowMask),
                 artist: new MarqueeTargets(
                     A: new MarqueeLayer(ArtistLayerA, ArtistA, _artistMarqueeA, _artistMorphA),
                     B: new MarqueeLayer(ArtistLayerB, ArtistB, _artistMarqueeB, _artistMorphB)),

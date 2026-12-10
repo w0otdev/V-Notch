@@ -49,7 +49,7 @@ fn read_aligned_pod<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
     Ok(unsafe { ptr::read(ptr) })
 }
 
-fn write_aligned_pod<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
+pub(super) fn write_aligned_pod<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
     if ptr.is_null() || !ptr.is_aligned() {
         return Err(VnStatus::InvalidArg);
     }
@@ -69,7 +69,7 @@ fn borrow_bytes<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], VnStatus> {
     Ok(unsafe { slice::from_raw_parts(ptr, len as usize) })
 }
 
-fn borrow_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
+pub(super) fn borrow_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
     let bytes = borrow_bytes(ptr, len)?;
     std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
 }
@@ -97,7 +97,7 @@ fn borrow_ids(ptr: *const u8, count: u32) -> Result<Vec<EntryId>, VnStatus> {
     Ok(chunks.iter().copied().map(EntryId).collect())
 }
 
-fn write_owned(out: *mut VnOwnedBytes, bytes: Vec<u8>) -> Result<(), VnStatus> {
+pub(super) fn write_owned(out: *mut VnOwnedBytes, bytes: Vec<u8>) -> Result<(), VnStatus> {
     if out.is_null() || !out.is_aligned() {
         return Err(VnStatus::InvalidArg);
     }
@@ -229,13 +229,14 @@ pub extern "system" fn vn_clipboard_store_search(
         let pod = read_aligned_pod(req)?;
         let query = borrow_utf8(pod.query_utf8, pod.query_len)?.to_owned();
         let category = borrow_utf8(pod.category_utf8, pod.category_len)?.to_owned();
+        let VnClipboardSearchReq { _pad1: flags, .. } = pod;
         let page_req = SearchPageRequest {
             category,
             query,
             offset: pod.offset,
             limit: pod.count,
             now_ticks: pod.now_utc_ticks,
-            include_archived: false,
+            include_archived: flags & 1 != 0,
         };
         let (qid, page) = host.search(&page_req).map_err(|e| VnStatus::from(&e))?;
         let encoded = postcard::to_allocvec(&page).map_err(|_| VnStatus::Fail)?;

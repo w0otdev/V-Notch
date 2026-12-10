@@ -19,7 +19,6 @@ public partial class MainWindow
 
     private Color _lastDominantColor = Colors.Transparent;
     private string? _lastTrackId = null;
-    private bool _isFadingTrack = false;
     private int _mediaBackgroundAnimationVersion = 0;
     private int _mediaBackgroundRecoveryVersion = 0;
     private UiScheduledTimer? _mediaBackgroundRecoveryTimer;
@@ -56,13 +55,6 @@ public partial class MainWindow
         string currentTrackId = $"{info.CurrentTrack}|{info.CurrentArtist}";
         bool isNewTrack = _lastTrackId != null && _lastTrackId != currentTrackId;
         _lastTrackId = currentTrackId;
-
-        if (isNewTrack && !forceRefresh && !_isFadingTrack && _isExpanded && !suppressBackdrop)
-        {
-            _isFadingTrack = true;
-            FadeToBlackThenUpdate(info);
-            return;
-        }
 
         if (!forceRefresh && _hasVolumeHudMediaTint && dominantColor == _lastDominantColor && !isNewTrack &&
             ReferenceEquals(info.Thumbnail, _lastBackgroundThumbnail) &&
@@ -244,6 +236,13 @@ public partial class MainWindow
 
     private static Color LiftDarkColor(Color c)
     {
+        int maxC = Math.Max(c.R, Math.Max(c.G, c.B));
+        int minC = Math.Min(c.R, Math.Min(c.G, c.B));
+        if (maxC - minC <= 12 && maxC < 240)
+        {
+            return Color.FromRgb(240, 240, 245);
+        }
+
         double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
         double v = Math.Max(r, Math.Max(g, b));
 
@@ -257,47 +256,6 @@ public partial class MainWindow
         byte newB = (byte)Math.Clamp(c.B * scale, 0, 255);
 
         return Color.FromRgb(newR, newG, newB);
-    }
-
-    private void FadeToBlackThenUpdate(MediaInfo info)
-    {
-        _suppressNextBlurDissolve = false;
-
-        int version = ++_blurCrossfadeVersion;
-        var activeImg = _blurBackIsActive ? MediaBackgroundImageBack : MediaBackgroundImage;
-        var activeImg2 = _blurBackIsActive ? MediaBackgroundImageBack2 : MediaBackgroundImage2;
-
-        double currentOpacity = activeImg.Opacity;
-        activeImg.BeginAnimation(OpacityProperty, null);
-        activeImg2.BeginAnimation(OpacityProperty, null);
-        activeImg.Opacity = currentOpacity;
-        activeImg2.Opacity = currentOpacity;
-
-        var fadeOut = new DoubleAnimation
-        {
-            From = currentOpacity,
-            To = 0.0,
-            Duration = TimeSpan.FromMilliseconds(400),
-            EasingFunction = BlurTrackFadeOutEase
-        };
-        Timeline.SetDesiredFrameRate(fadeOut, VNotch.Services.AnimationConfig.TargetFps);
-
-        fadeOut.Completed += (_, _) =>
-        {
-            _isFadingTrack = false;
-            if (version != _blurCrossfadeVersion) return;
-            activeImg.BeginAnimation(OpacityProperty, null);
-            activeImg2.BeginAnimation(OpacityProperty, null);
-            activeImg.Opacity = 0.0;
-            activeImg2.Opacity = 0.0;
-            activeImg.Source = null;
-            activeImg2.Source = null;
-            _lastBlurThumbnailRef = null;
-            UpdateMediaBackground(info, forceRefresh: true);
-        };
-
-        activeImg.BeginAnimation(OpacityProperty, fadeOut);
-        activeImg2.BeginAnimation(OpacityProperty, fadeOut);
     }
 
     private void HideMediaBackground()
@@ -670,13 +628,27 @@ public partial class MainWindow
 
         RuntimeLog.Log(BlurCrossfadeLogTag, $"RESULT taskVer={req.Version} blurSize={blurredImage.PixelWidth}x{blurredImage.PixelHeight} suppress={_suppressNextBlurDissolve} frontNull={MediaBackgroundImage.Source == null} backNull={MediaBackgroundImageBack.Source == null}");
 
-        if (_suppressNextBlurDissolve || !_isExpanded || (MediaBackgroundImage.Source == null && MediaBackgroundImageBack.Source == null))
+        if (!_isExpanded || AnimationConfig.ReduceMotion)
         {
             _suppressNextBlurDissolve = false;
             _pendingBlurResult = null;
             _blurDissolveDebounce?.Stop();
             RuntimeLog.Log(BlurCrossfadeLogTag, $"APPLY-IMMEDIATE taskVer={req.Version}");
             ApplyBlurredBackgroundImmediate(blurredImage);
+            return;
+        }
+
+        if (_suppressNextBlurDissolve || (MediaBackgroundImage.Source == null && MediaBackgroundImageBack.Source == null))
+        {
+            _suppressNextBlurDissolve = false;
+            _pendingBlurResult = null;
+            _blurDissolveDebounce?.Stop();
+            if (MediaBackgroundImage.Source == null && MediaBackgroundImageBack.Source == null)
+            {
+                _blurBackIsActive = true;
+            }
+            RuntimeLog.Log(BlurCrossfadeLogTag, $"FADE-IN-EXPANDED taskVer={req.Version}");
+            CrossfadeBlurredBackground(blurredImage);
             return;
         }
 
@@ -797,7 +769,7 @@ public partial class MainWindow
         targetImg2.Source = blurred;
 
         bool oldAlreadyGone = activeOpacity < 0.05 || activeImg.Source == null;
-        var dur = oldAlreadyGone ? TimeSpan.FromMilliseconds(380) : TimeSpan.FromMilliseconds(550);
+        var dur = oldAlreadyGone ? TimeSpan.FromMilliseconds(350) : TimeSpan.FromMilliseconds(550);
         var ease = new CubicEase { EasingMode = oldAlreadyGone ? EasingMode.EaseOut : EasingMode.EaseInOut };
 
         var fadeIn = new DoubleAnimation { From = 0.0, To = 1.0, Duration = dur, EasingFunction = ease };
@@ -828,8 +800,11 @@ public partial class MainWindow
 
         targetImg.BeginAnimation(OpacityProperty, fadeIn);
         targetImg2.BeginAnimation(OpacityProperty, fadeIn);
-        activeImg.BeginAnimation(OpacityProperty, fadeOut);
-        activeImg2.BeginAnimation(OpacityProperty, fadeOut);
+        if (!oldAlreadyGone)
+        {
+            activeImg.BeginAnimation(OpacityProperty, fadeOut);
+            activeImg2.BeginAnimation(OpacityProperty, fadeOut);
+        }
     }
 
     #endregion

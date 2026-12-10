@@ -63,6 +63,104 @@ public sealed class ArchitecturePersistenceTests : IDisposable
     }
 
     [Fact]
+    public async Task GeminiPartsAndIncompleteFlagsRoundTripAfterReopen()
+    {
+        var chat = Chat(0);
+        chat.Provider = "Gemini";
+        chat.Messages =
+        [
+            new("user", "question"),
+            new("assistant", "partial") { IsIncomplete = true, GeminiParts =
+                JsonSerializer.Deserialize<JsonElement[]>("""[{"text":"回答","thoughtSignature":"sig"},{"nested":[1,true]}]""") },
+            new("assistant", "continued") { GeminiParts = [] },
+        ];
+        using (var writer = Store())
+        {
+            await writer.SaveChatAsync(chat);
+            await writer.FlushAsync();
+        }
+
+        using var reader = Store();
+        var loaded = (await reader.LoadAsync(chat.Id))!;
+        Assert.Equal(3, loaded.TotalMessages);
+        Assert.Equal(chat.Messages[0], loaded.Messages[0]);
+        Assert.True(loaded.Messages[1].IsIncomplete);
+        Assert.Equal("回答", loaded.Messages[1].GeminiParts![0].GetProperty("text").GetString());
+        Assert.Equal("sig", loaded.Messages[1].GeminiParts![0].GetProperty("thoughtSignature").GetString());
+        Assert.True(loaded.Messages[1].GeminiParts![1].GetProperty("nested")[1].GetBoolean());
+        Assert.Empty(loaded.Messages[2].GeminiParts!);
+        Assert.False(loaded.Messages[2].IsIncomplete);
+    }
+
+    [Fact]
+    public async Task LegacyHistoryWithoutGeminiFieldsLoadsAsCompleteText()
+    {
+        string id = Guid.NewGuid().ToString("N");
+        string json = $$"""[{"Id":"{{id}}","Messages":[{"Role":"user","Content":"older turn"}]}]""";
+        Directory.CreateDirectory(_root);
+        File.WriteAllText(Path.Combine(_root, "chats.enc"), DataProtection.Protect(json));
+        using var reader = Store();
+        var loaded = (await reader.LoadAsync(id))!;
+        Assert.Equal(new SpotlightAiMessage("user", "older turn"), Assert.Single(loaded.Messages));
+    }
+
+    [Fact]
+    public async Task ChatSavesFinishWhileUiEventDispatchIsBlocked()
+    {
+        using var channel = new SpotlightSessionChannel();
+        using var repository = new SpotlightChatStore(channel, Path.Combine(_root, "chats.enc"));
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blockedDispatch = Task.Run(() => channel.SubmitSerialized(() =>
+        {
+            entered.SetResult();
+            return release.Wait(TimeSpan.FromSeconds(30));
+        }));
+        var chat = Chat(1);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await repository.SaveChatAsync(chat).WaitAsync(TimeSpan.FromSeconds(10));
+            chat.Draft = "second draft";
+            await repository.SaveChatAsync(chat).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("second draft", (await repository.LoadAsync(chat.Id))!.Draft);
+        }
+        finally
+        {
+            release.Set();
+            await blockedDispatch;
+        }
+    }
+
+    [Fact]
+    public async Task SaveAndDeleteReleaseConversationIdsBeforeStoreDisposal()
+    {
+        using var repository = Store();
+        var ids = new List<WeakReference>();
+        for (int i = 0; i < 12; i++)
+        {
+            ids.Add(await SaveAndDeleteChat(repository));
+        }
+
+        await Task.Yield();
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            GC.Collect();
+            return ids.All(id => !id.IsAlive);
+        }, TimeSpan.FromSeconds(2)));
+        GC.KeepAlive(repository);
+    }
+
+    private static async Task<WeakReference> SaveAndDeleteChat(SpotlightChatStore repository)
+    {
+        var chat = Chat(1);
+        var id = new WeakReference(chat.Id);
+        await repository.SaveChatAsync(chat);
+        await repository.DeleteAsync(chat.Id);
+        return id;
+    }
+
+    [Fact]
     public async Task IdleRepositoryReleasesLastLoadedConversation()
     {
         var original = Chat(4);

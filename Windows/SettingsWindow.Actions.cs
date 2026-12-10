@@ -162,7 +162,11 @@ public partial class SettingsWindow
     private void SocialLink_Website_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "v-notch.vercel.app/"));
     private void SocialLink_GitHub_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "github.com/w0otdev/V-Notch"));
     private void SocialLink_Facebook_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "www.facebook.com/rain.107/"));
-    private void SocialLink_Discord_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "discord.com/users/298304189535092737"));
+    private void SocialLink_Discord_Click(object sender, RoutedEventArgs e)
+    {
+        HideDiscordInviteBanner(markSeen: true);
+        SafeLauncher.TryOpenUrl(DiscordInviteUrl);
+    }
     private void DonatePaypal_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "www.paypal.com/paypalme/PhuocLe678"));
     private void StarRepoButton_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "github.com/w0otdev/V-Notch"));
     private void ProjectVertex_Click(object sender, RoutedEventArgs e) => SafeLauncher.TryOpenUrl(string.Concat("https://", "github.com/w0otdev/Vertex"));
@@ -209,80 +213,11 @@ public partial class SettingsWindow
         }
     }
 
-    internal static int DeleteCacheDirectories(string appData)
-    {
-        int count = 0;
-        var cacheDirs = new[]
-        {
-            Path.Combine(appData, "cache"),
-            Path.Combine(appData, "canvas_cache"),
-            Path.Combine(appData, "lyrics_cache"),
-            Path.Combine(appData, "thumbnails"),
-            Path.Combine(appData, "temp"),
-        };
+    internal static int DeleteCacheDirectories(string appData) =>
+        VNotch.Interop.DesktopMaintenanceNative.Execute<int>(new { operation = "clearCacheDirectories", path = appData });
 
-        foreach (var dir in cacheDirs)
-        {
-            try
-            {
-                if (!Directory.Exists(dir)) continue;
-
-                SafeFileDeletion.ValidatePath(dir);
-                var files = Directory.EnumerateFiles(dir, "*", new EnumerationOptions
-                {
-                    RecurseSubdirectories = true,
-                    AttributesToSkip = FileAttributes.ReparsePoint,
-                    IgnoreInaccessible = true
-                });
-                foreach (var f in files)
-                {
-                    try
-                    {
-                        SafeFileDeletion.DeleteFile(f);
-                        count++;
-                    }
-                    catch (Exception)
-                    {
-                        // In-use or locked cache files are safely ignored
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                // Inaccessible directory is safely skipped
-            }
-        }
-
-        return count;
-    }
-
-    internal static int DeleteExplicitCacheFiles(string appData, string baseDir)
-    {
-        int count = 0;
-        var filesToDelete = new[]
-        {
-            Path.Combine(appData, "source_cache.json"),
-            Path.Combine(baseDir, "vnotch-debug.log.old"),
-        };
-
-        foreach (var file in filesToDelete)
-        {
-            try
-            {
-                if (File.Exists(file))
-                {
-                    SafeFileDeletion.DeleteFile(file);
-                    count++;
-                }
-            }
-            catch (Exception)
-            {
-                // In-use or locked file is safely ignored
-            }
-        }
-
-        return count;
-    }
+    internal static int DeleteExplicitCacheFiles(string appData, string baseDir) =>
+        VNotch.Interop.DesktopMaintenanceNative.Execute<int>(new { operation = "clearCacheFiles", path = appData, @base = baseDir });
 
     internal void Apply_Click(object sender, RoutedEventArgs e)
         => ApplyWithoutClosingAsync().SafeFireAndForget("SETTINGS-APPLY");
@@ -330,7 +265,7 @@ public partial class SettingsWindow
 
         var easeIn = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 6 };
         var easeInStrong = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 7 };
-        int fps = VNotch.Services.AnimationConfig.TargetFps;
+        int fps = Math.Min(60, VNotch.Services.AnimationConfig.TargetFps);
 
         var totalDur = TimeSpan.FromMilliseconds(520);
 
@@ -375,7 +310,12 @@ public partial class SettingsWindow
         MainShell.RenderTransformOrigin = new Point(0.5, 0.0);
 
         MainShell.Effect = null;
-        if (MainShellShadow != null) MainShellShadow.Effect = null;
+        if (MainShellShadow != null)
+        {
+            MainShellShadow.BeginAnimation(OpacityProperty, null);
+            MainShellShadow.Effect = null;
+            MainShellShadow.Visibility = Visibility.Collapsed;
+        }
 
         MainShell.SnapsToDevicePixels = false;
         MainShell.UseLayoutRounding = false;
@@ -462,10 +402,21 @@ public partial class SettingsWindow
         // Fade-out order: top → bottom (Header → Card → Nav → Footer)
         AnimateExitItem(SettingsHeader, HeaderTranslate, 0);
 
+        if (ChangelogPage is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(ChangelogPage, 40);
         if (activeCard != null && activeTranslate != null)
             AnimateExitItem(activeCard, activeTranslate, 60);
         if (_activeNav == NavSectionSystem && BackupCard != null && BackupCardTranslate != null)
             AnimateExitItem(BackupCard, BackupCardTranslate, 80);
+
+        if (RepoAnnouncementBanner is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(RepoAnnouncementBanner, 40);
+        if (DiscordInviteBanner is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(DiscordInviteBanner, 40);
+        if (Cpp26PromptBanner is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(Cpp26PromptBanner, 40);
+        if (RestartPromptBanner is { Visibility: Visibility.Visible })
+            AnimateExitOpacity(RestartPromptBanner, 40);
 
         AnimateExitItem(NavPanel, NavPanelTranslate, 120);
         AnimateExitItem(FooterBar, FooterTranslate, 160);
@@ -474,6 +425,18 @@ public partial class SettingsWindow
         ShellScale.BeginAnimation(ScaleTransform.ScaleYProperty, shrinkY);
         this.BeginAnimation(ShellCornerRadiusProperty, cornerAnim);
         this.BeginAnimation(TopProperty, flyUpWindow);
+
+        void AnimateExitOpacity(UIElement element, int delayMs)
+        {
+            double startOpacity = Math.Max(0.0, Math.Min(1.0, element.Opacity));
+            var fade = new DoubleAnimation(startOpacity, 0, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = easeIn,
+                BeginTime = TimeSpan.FromMilliseconds(delayMs)
+            };
+            Timeline.SetDesiredFrameRate(fade, fps);
+            element.BeginAnimation(OpacityProperty, fade);
+        }
 
         void AnimateExitItem(UIElement element, TranslateTransform translate, int delayMs)
         {
@@ -590,6 +553,11 @@ public partial class SettingsWindow
         snapshot.AutoDismissNotifications = AutoDismissNotifyCheck.IsChecked ?? true;
         snapshot.NotificationDuration = Math.Clamp((int)Math.Round(NotificationDurationSlider.Value * 1000), 1500, 15000);
         snapshot.ShowBatteryIndicator = ShowBatteryCheck.IsChecked ?? true;
+        snapshot.ShowBatteryPercentage = ShowBatteryPercentageCheck.IsChecked ?? false;
+        snapshot.ControlCenterOrder = _controlCenterOrder;
+        snapshot.ShowNetworkIndicator = ShowNetworkCheck.IsChecked ?? true;
+        snapshot.ShowDisplayIndicator = ShowDisplayCheck.IsChecked ?? true;
+        snapshot.ShowSettingsButton = ShowSettingsButtonCheck.IsChecked ?? true;
         snapshot.BatteryDeviceId = BatteryDeviceCombo.SelectedValue as string ?? _settings.BatteryDeviceId;
         snapshot.HideCamera = HideCameraCheck.IsChecked ?? false;
         snapshot.ClipboardHotkey = ClipboardHotkeyBox.Text.Trim();

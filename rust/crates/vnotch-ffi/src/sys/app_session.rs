@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use vnotch_core::VnCoreError;
 use vnotch_core::i18n::LocaleService;
@@ -31,9 +30,7 @@ use super::setup_reg::{configure_startup, register_uninstall};
 use super::setup_shell::{create_shortcuts, stop_running_vnotch_instances};
 
 const EVENT_QUEUE_CAPACITY: usize = 4096;
-const SHUTDOWN_TIMEOUT_MS: u64 = 2000;
 const PREWARM_DELAY_MS: u64 = 1200;
-const WORKER_THREADS: usize = 2;
 
 /// Optional JSON configuration passed to `vn_session_create`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -86,7 +83,6 @@ pub enum AppSessionEvent {
 
 /// Root runtime session managed by [`ImmortalRegistry`] to avoid `DLL_PROCESS_DETACH` loader-lock hangs.
 pub struct AppSession {
-    runtime: Option<Runtime>,
     queue: Arc<EventQueue<AppSessionEvent>>,
     shutdown_tx: watch::Sender<bool>,
     stop_flag: Arc<AtomicBool>,
@@ -100,14 +96,6 @@ impl Drop for AppSession {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
-        if let Some(rt) = self.runtime.take() {
-            let timeout = Duration::from_millis(SHUTDOWN_TIMEOUT_MS);
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let _ = std::thread::spawn(move || rt.shutdown_timeout(timeout));
-            } else {
-                rt.shutdown_timeout(timeout);
-            }
-        }
     }
 }
 
@@ -135,7 +123,7 @@ impl AppSession {
             notify_hwnd,
             resolved_wake,
         ));
-        let runtime = build_session_runtime()?;
+        let runtime = crate::sys::runtime::shared_tokio_runtime()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let locale_service = Arc::new(LocaleService::new(&[]));
         if let Some(lang) = cfg.language.as_deref() {
@@ -149,14 +137,13 @@ impl AppSession {
         );
 
         APP_SESSIONS.insert(Self {
-            runtime: Some(runtime),
             queue,
             shutdown_tx,
             stop_flag: Arc::new(AtomicBool::new(false)),
             install_jobs: Arc::new(Mutex::new(HashMap::new())),
             next_job_id: AtomicU64::new(1),
             locale_service,
-            app_version: cfg.app_version.unwrap_or_else(|| "2.5.1".to_owned()),
+            app_version: cfg.app_version.unwrap_or_else(|| "2.6.0".to_owned()),
         })
     }
 
@@ -198,11 +185,7 @@ impl AppSession {
         if self.stop_flag.load(Ordering::Acquire) {
             return Err(VnCoreError::Cancelled);
         }
-        let Some(rt) = &self.runtime else {
-            return Err(VnCoreError::Failure(
-                "session runtime unavailable".to_owned(),
-            ));
-        };
+        let rt = crate::sys::runtime::shared_tokio_runtime()?;
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.install_jobs.lock().insert(job_id, Arc::clone(&cancel));
@@ -244,15 +227,6 @@ fn parse_session_init(init_json: Option<&str>) -> Result<SessionInitConfig, VnCo
             .map_err(|_| VnCoreError::InvalidArg("invalid session init json")),
         _ => Ok(SessionInitConfig::default()),
     }
-}
-
-fn build_session_runtime() -> Result<Runtime, VnCoreError> {
-    Builder::new_multi_thread()
-        .worker_threads(WORKER_THREADS)
-        .thread_name("vnotch-session")
-        .enable_time()
-        .build()
-        .map_err(|e| VnCoreError::Failure(format!("tokio runtime init failed: {e}")))
 }
 
 fn spawn_prewarm_task(
@@ -301,6 +275,7 @@ fn allocate_unique_recovery_dir(temp_root: &Path, job_id: u64) -> PathBuf {
 fn run_install_job_blocking(run: &InstallJobRun<'_>) {
     let folders = query_known_setup_folders();
     let recovery_dir = allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id);
+    let _lease = super::app_file_cleanup::CleanupLease::acquire(&recovery_dir);
     let combined_cancel = AtomicBool::new(
         run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire),
     );

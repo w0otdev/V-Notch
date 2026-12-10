@@ -21,7 +21,8 @@ use vnotch_core::clipboard::model::{
     ClipboardContent, ClipboardEntry, ClipboardKind, EntryId, UtcTicks,
 };
 use vnotch_core::clipboard::preview::{
-    BgraImageDims, PREVIEW_EDGE, PreviewDecodeOptions, decode_preview_bgra, encode_bgra32_to_png,
+    BgraImageDims, PREVIEW_EDGE, PreviewDecodeOptions, decode_card_thumbnail_frame,
+    decode_preview_bgra, encode_bgra32_to_png,
 };
 use vnotch_core::clipboard::record_log::{RecordLog, RecordReadStatus};
 use vnotch_core::clipboard::sensitive::analyze;
@@ -299,6 +300,14 @@ fn bench_image_preview_and_reencode(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
     group.bench_function("drop_png_reencode_1080p", |b| {
         b.iter(|| black_box(encode_bgra32_to_png(black_box(&fx.bgra), fx.dims, fx.max_out).ok()));
+    });
+    let card_opts = PreviewDecodeOptions {
+        target_width: 96,
+        target_height: 96,
+        is_personal: false,
+    };
+    group.bench_function("card_thumb_crop_prefilter_1080p_png_96px", |b| {
+        b.iter(|| black_box(decode_card_thumbnail_frame(black_box(&fx.png_bytes), card_opts).ok()));
     });
 }
 

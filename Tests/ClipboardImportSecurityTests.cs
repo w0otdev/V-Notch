@@ -60,6 +60,36 @@ public sealed class ClipboardImportSecurityTests
         Assert.Equal(modified, File.GetLastWriteTime(Path.Combine(export, "599.txt")));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecopyAfterSameLengthEditExportsTheNewBytes(bool directory)
+    {
+        using var fixture = new Fixture();
+        string folder = Directory.CreateDirectory(Path.Combine(fixture.Root, "source")).FullName;
+        string file = Path.Combine(folder, "note.bin");
+        var capture = new ClipboardCapture { FilePaths = [directory ? folder : file] };
+        using var store = new ClipboardHistoryStore(fixture.History);
+        await store.InitializeAsync();
+        await File.WriteAllBytesAsync(file, [1, 2, 3]);
+        var first = (await store.ImportAsync(capture)).Entry!;
+        var timestamp = File.GetLastWriteTimeUtc(file);
+        await File.WriteAllBytesAsync(file, [4, 5, 6]);
+        File.SetLastWriteTimeUtc(file, timestamp);
+        var second = (await store.ImportAsync(capture)).Entry!;
+        Assert.NotEqual(first.Id, second.Id);
+        string export = Assert.Single(await store.ExportFilesAsync(second.Id));
+        Assert.Equal(new byte[] { 4, 5, 6 }, await File.ReadAllBytesAsync(directory ? Path.Combine(export, "note.bin") : export));
+        Assert.Equal(second.Id, (await store.ImportAsync(capture)).Entry!.Id);
+        if (directory)
+        {
+            File.Move(file, Path.Combine(folder, "renamed.bin"));
+            var renamed = (await store.ImportAsync(capture)).Entry!;
+            export = Assert.Single(await store.ExportFilesAsync(renamed.Id));
+            Assert.Equal("renamed.bin", Path.GetFileName(Assert.Single(Directory.GetFiles(export))));
+        }
+    }
+
     [Fact]
     public async Task ImportingAParentFolderExcludesHistoryAndItsGrowingStagingArea()
     {

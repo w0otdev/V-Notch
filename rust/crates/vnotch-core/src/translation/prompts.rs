@@ -562,7 +562,9 @@ pub fn format_translation_preview(
         raw.to_owned()
     };
     for (key, value) in literals {
-        text = text.replace(key, value);
+        if text.contains(key.as_str()) {
+            text = text.replace(key, value);
+        }
     }
     if let Some(marker) = text.find("__VNT_") {
         text.truncate(marker);

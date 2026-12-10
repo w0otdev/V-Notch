@@ -44,6 +44,7 @@
     <StackPanel x:Name="WeatherActualContent"
                 Orientation="Vertical"
                 HorizontalAlignment="Left"
+                VerticalAlignment="Center"
                 Opacity="0"
                 Visibility="Collapsed">
         <StackPanel.RenderTransform>
@@ -62,7 +63,7 @@
                        MaxWidth="118"
                        TextOptions.TextRenderingMode="Grayscale"
                        TextOptions.TextHintingMode="Animated"/>
-            <Viewbox Width="10" Height="10" Margin="5,1,0,0" VerticalAlignment="Center">
+            <Viewbox x:Name="WeatherLocationArrow" Width="10" Height="10" Margin="5,1,0,0" VerticalAlignment="Center">
                 <Canvas Width="24" Height="24">
                     <Path Fill="#F2FFFFFF"
                           Data="M21 3L3 10.53v.98l6.84 2.65L12.48 21h.98L21 3z"/>

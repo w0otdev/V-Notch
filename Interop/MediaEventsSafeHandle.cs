@@ -93,12 +93,13 @@ internal sealed unsafe partial class MediaEventsSafeHandle : VNotchSafeHandle
 
     private static List<(string Kind, JsonElement Root)> ParseEvents(ReadOnlySpan<byte> utf8)
     {
-        if (utf8.IsEmpty)
+        if (utf8.IsEmpty || utf8.SequenceEqual("[]"u8))
         {
             return [];
         }
 
-        using JsonDocument doc = JsonDocument.Parse(utf8.ToArray());
+        var reader = new Utf8JsonReader(utf8);
+        using JsonDocument doc = JsonDocument.ParseValue(ref reader);
         if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
         {
             return [];

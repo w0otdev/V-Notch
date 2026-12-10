@@ -28,8 +28,10 @@ public partial class TranslationWindow
         PopupSurface.RenderTransformOrigin = new Point(0, 0);
         _expansionScale = new ScaleTransform(1, 1);
         PopupSurface.RenderTransform = new TransformGroup { Children = { _expansionScale, PopupOffset } };
-        // Prepare before changing the layout; the loaded callback measures the final size before rendering.
-        _expansionScale.ScaleX = _expansionStartSize.Width / Math.Max(1, 536 - 52);
+        // Prepare before changing the layout; keep uniform aspect ratio so text,
+        // corners, and the activity orb never squash 2:1 while revealing.
+        double previewScale = Math.Clamp(_expansionStartSize.Width / Math.Max(1, 536 - 52), 0.32, 0.85);
+        _expansionScale.ScaleX = _expansionScale.ScaleY = previewScale;
     }
 
     private void AnimatePopupExpansion()
@@ -38,6 +40,7 @@ public partial class TranslationWindow
         if (_expansionScale == null) return;
         double x = _expansionStartSize.Width / Math.Max(1, PopupSurface.ActualWidth);
         double y = _expansionStartSize.Height / Math.Max(1, PopupSurface.ActualHeight);
+        double uniformStart = Math.Clamp(Math.Max(x, y), 0.32, 0.85);
         _expansionScale.ScaleX = _expansionScale.ScaleY = 1;
         if (AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation)
         {
@@ -47,14 +50,14 @@ public partial class TranslationWindow
             return;
         }
         int version = _motionVersion;
-        // The shared physical step response starts at rest, accelerates, then settles with restrained overshoot.
-        var width = Motion(x, 1, 400, AnimationPrimitives._easeSpring);
-        var height = Motion(y, 1, 400, AnimationPrimitives._easeSpring);
-        width.FillBehavior = height.FillBehavior = FillBehavior.Stop;
-        height.Completed += (_, _) => CompletePopupMotion(version);
-        _expansionScale.BeginAnimation(ScaleTransform.ScaleXProperty, width);
-        _expansionScale.BeginAnimation(ScaleTransform.ScaleYProperty, height);
-        var slide = Motion(PopupOffset.X, 0, 400, AnimationPrimitives._easeSpring);
+        // Uniform aspect-preserving spring reveal avoids distorting typography and radii.
+        var scaleX = Motion(uniformStart, 1, 360, AnimationPrimitives._easeSpring);
+        var scaleY = Motion(uniformStart, 1, 360, AnimationPrimitives._easeSpring);
+        scaleX.FillBehavior = scaleY.FillBehavior = FillBehavior.Stop;
+        scaleY.Completed += (_, _) => CompletePopupMotion(version);
+        _expansionScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleX);
+        _expansionScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleY);
+        var slide = Motion(PopupOffset.X, 0, 360, AnimationPrimitives._easeSpring);
         slide.FillBehavior = FillBehavior.Stop;
         PopupOffset.X = 0;
         PopupOffset.BeginAnimation(TranslateTransform.XProperty, slide);

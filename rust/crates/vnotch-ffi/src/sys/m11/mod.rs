@@ -33,3 +33,5 @@ pub fn detect_system_ram_gib() -> f64 {
         (mem.ullTotalPhys as f64) / 1_073_741_824.0
     }
 }
+
+pub(crate) mod custom_registry;

@@ -103,7 +103,8 @@ public sealed partial class LiquidGlassController : IDisposable
         _host.Stretch = Stretch.Fill;
         _host.HorizontalAlignment = HorizontalAlignment.Left;
         _host.VerticalAlignment = VerticalAlignment.Top;
-        double dpi = _bitmapDpi > 0 ? _bitmapDpi / 96.0 : 1.0;
+        double bitmapDpi = Volatile.Read(ref _bitmapDpi);
+        double dpi = bitmapDpi > 0 ? bitmapDpi / 96.0 : 1.0;
         _host.Width = SurfaceWidth / dpi;
         _host.Height = SurfaceHeight / dpi;
         _host.RenderTransform = null;
@@ -111,6 +112,29 @@ public sealed partial class LiquidGlassController : IDisposable
         // texels as HighQuality without WPF's Fant/mipmap work on every D3DImage update.
         RenderOptions.SetBitmapScalingMode(_host, BitmapScalingMode.Linear);
         // Do not expose the D3DImage until its first captured frame has been
+    }
+
+    private void UpdateGpuHostSizeForDpi(double dpi)
+    {
+        if (dpi <= 0) return;
+        double scale = dpi / 96.0;
+        void Apply()
+        {
+            if (!_gpuMode) return;
+            _host.Width = SurfaceWidth / scale;
+            _host.Height = SurfaceHeight / scale;
+        }
+        try
+        {
+            if (_dispatcher.CheckAccess())
+                Apply();
+            else if (!_dispatcher.HasShutdownStarted)
+                _dispatcher.BeginInvoke(DispatcherPriority.Render, (Action)Apply);
+        }
+        catch
+        {
+            // Best-effort host resize during shutdown.
+        }
     }
 
     private void DisposeGpuPresenter()

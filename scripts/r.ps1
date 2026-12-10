@@ -205,6 +205,7 @@ $assetsPath          = Join-Path $repoRoot "obj\project.assets.json"
 $lockFilePath        = Join-Path $repoRoot "packages.lock.json"
 $rustRoot            = Join-Path $repoRoot "rust"
 $rustProfile         = if ($ReleaseRust) { "release" } else { "dev-fast" }
+& (Join-Path $PSScriptRoot 'Trim-RustTarget.ps1') -PreferredProfile $rustProfile
 $outNativeDllPath    = Join-Path $rustRoot "target\$rustProfile\vnotch_rust.dll"
 $tripleNativeDllPath = Join-Path $rustRoot "target\x86_64-pc-windows-msvc\$rustProfile\vnotch_rust.dll"
 $binManagedDllPath   = Join-Path $binPath "V-Notch.dll"
@@ -245,6 +246,10 @@ function Test-RustBuildNeeded {
             $stack.Push([IO.DirectoryInfo]::new($crateDir))
         }
     }
+    $localesDir = Join-Path $repoRoot "Locales"
+    if ([IO.Directory]::Exists($localesDir)) {
+        $stack.Push([IO.DirectoryInfo]::new($localesDir))
+    }
 
     while ($stack.Count -gt 0) {
         $cur = $stack.Pop()
@@ -280,7 +285,10 @@ function Get-DevBuildScope {
     $dllTicks = [IO.File]::GetLastWriteTimeUtc($binManagedDllPath).Ticks
     $binTicks = [Math]::Min($exeTicks, $dllTicks)
 
-    $managedChanged = $false
+    $compiledDll = [IO.FileInfo]::new((Join-Path $objPath 'V-Notch.dll'))
+    $managedChanged = -not $compiledDll.Exists -or
+        $compiledDll.Length -ne ([IO.FileInfo]::new($binManagedDllPath)).Length -or
+        $compiledDll.LastWriteTimeUtc.Ticks -gt $dllTicks
 
     $csprojTicks = [IO.File]::GetLastWriteTimeUtc($csprojPath).Ticks
     if ($csprojTicks -gt $binTicks) { $managedChanged = $true }
@@ -456,13 +464,13 @@ if (-not $buildScope.Managed) {
 }
 
 # --- 4. Launch --------------------------------------------------------------
-if (-not ("VNotchDesktopLauncher" -as [type])) {
+if (-not ("VNotchDevProcessLauncher" -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
-public static class VNotchDesktopLauncher
+public static class VNotchDevProcessLauncher
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct STARTUPINFO
@@ -512,7 +520,7 @@ public static class VNotchDesktopLauncher
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
-    public static int StartOnDefaultDesktop(string exePath, string workingDir)
+    public static System.Diagnostics.Process StartOnDefaultDesktop(string exePath, string workingDir)
     {
         STARTUPINFO si = new STARTUPINFO();
         si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
@@ -528,8 +536,12 @@ public static class VNotchDesktopLauncher
         }
 
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return (int)pi.dwProcessId;
+        try {
+            var process = System.Diagnostics.Process.GetProcessById((int)pi.dwProcessId);
+            // Keep a process handle even when startup fails before the runner starts waiting.
+            var handle = process.Handle;
+            return process;
+        } finally { CloseHandle(pi.hProcess); }
     }
 }
 '@ -ErrorAction SilentlyContinue
@@ -539,18 +551,21 @@ Write-TreeSpacer
 Write-TreeStep (Next-StepTag) "Launch Application"
 $sessionSw = [System.Diagnostics.Stopwatch]::StartNew()
 $procId = $null
+$appProcess = $null
+$appExitCode = $null
 try {
     if (Test-Path $exePath) {
         $relExe = $exePath.Substring($repoRoot.Length + 1)
         $workDir = Split-Path $exePath -Parent
         try {
-            $procId = [VNotchDesktopLauncher]::StartOnDefaultDesktop($exePath, $workDir)
+            $appProcess = [VNotchDevProcessLauncher]::StartOnDefaultDesktop($exePath, $workDir)
         } catch {
             $psi = [System.Diagnostics.ProcessStartInfo]::new($exePath)
             $psi.UseShellExecute = $false
             $psi.WorkingDirectory = $workDir
-            $procId = ([System.Diagnostics.Process]::Start($psi)).Id
+            $appProcess = [System.Diagnostics.Process]::Start($psi)
         }
+        $procId = $appProcess.Id
         Write-TreeItem "Binary  : $relExe" -State Info
         Write-TreeItem "Process : PID $procId (WinSta0\Default)" -State Success
         Write-TreeSpacer
@@ -561,20 +576,27 @@ try {
         Write-Host "Ctrl+C" -ForegroundColor Yellow -NoNewline
         Write-Host " to stop." -ForegroundColor Gray
         Write-Host ""
-        Wait-Process -Id $procId
+        Wait-Process -InputObject $appProcess
+        $appExitCode = $appProcess.ExitCode
     } else {
         Write-TreeItem "Executable missing, running via 'dotnet run --no-build'..." -State Warn
         Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
         dotnet run --project $csprojPath --no-build
+        $appExitCode = $LASTEXITCODE
     }
 }
 finally {
     $sessionSw.Stop()
-    if ($procId) {
-        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+    if ($appProcess) {
+        if (-not $appProcess.HasExited) { $appProcess.Kill() }
+        $appProcess.Dispose()
     }
-    Write-Host "     " -NoNewline
-    Write-Host "$gCheck STOPPED " -ForegroundColor DarkGray -NoNewline
-    Write-Host ("Session ended cleanly ({0:mm\:ss})." -f $sessionSw.Elapsed) -ForegroundColor DarkGray
-    Write-Host ""
+    if ($null -eq $appExitCode) {
+        Write-TreeItem "Session stopped." -State Info
+    } elseif ($appExitCode -ne 0) {
+        Write-TreeItem "V-Notch exited with code $appExitCode." -State Error
+    } else {
+        Write-TreeItem ("Session ended cleanly ({0:mm\:ss})." -f $sessionSw.Elapsed) -State Success
+    }
 }
+if ($null -ne $appExitCode) { exit $appExitCode }

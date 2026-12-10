@@ -48,36 +48,10 @@ public static class SafeLauncher
             return false;
         }
 
-        if (!string.Equals(uri.OriginalString, uri.OriginalString.Trim(), StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        return SecurityNative.ValidateLauncherUrl(uri.AbsoluteUri, out _);
+        return SecurityNative.ValidateLauncherUrl(uri.OriginalString, out _);
     }
 
-    private static bool LaunchValidatedUri(Uri uri)
-    {
-        if (!uri.Scheme.Equals("ms-settings", StringComparison.OrdinalIgnoreCase) &&
-            !NetworkPrivacy.Current.IsAllowed(NetworkFeature.ExternalLinks))
-        {
-            return false;
-        }
+    private static bool LaunchValidatedUri(Uri uri) =>
+        LauncherNative.TryOpenUrl(uri.AbsoluteUri, NetworkPrivacy.Current.IsAllowed(NetworkFeature.ExternalLinks));
 
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = uri.AbsoluteUri,
-                UseShellExecute = true
-            };
-            using Process? process = Process.Start(psi);
-            return psi.UseShellExecute || process is not null;
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Error(LogCategory, ex, $"Failed to launch URL: {uri}");
-            return false;
-        }
-    }
 }

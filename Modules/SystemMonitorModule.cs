@@ -1,5 +1,8 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Threading;
 using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
@@ -61,12 +64,22 @@ public sealed partial class SystemMonitorModule : NotchModuleBase
     private VnSystemMonitorStateV2 _cpuState;
     private VnSystemMonitorStateV2 _netState;
 
+    private const int WarmupTickDelayMs = 250;
+
     private int _isNetworkSampling = 0;
     private double _latestDownBytesPerSec = 0;
     private double _latestUpBytesPerSec = 0;
     private readonly object _netStatsLock = new();
     private int _networkGeneration;
     private int _sampledNetworkGeneration = -1;
+    private int _samplesInNetworkGeneration;
+    private bool _publishedFirstNetworkDelta;
+    private double _lastCpuPercent;
+    private ulong _lastRamUsedBytes;
+    private double _lastRamPercent;
+
+    private Dispatcher? _dispatcher;
+    private UiScheduledTimer? _warmupTimer;
 
     private ulong _usablePhysicalBytes;
     private ulong _installedPhysicalBytes;
@@ -75,6 +88,13 @@ public sealed partial class SystemMonitorModule : NotchModuleBase
 
     protected override void OnInitialize()
     {
+        _dispatcher = Dispatcher.CurrentDispatcher;
+        _warmupTimer = new UiScheduledTimer(DispatcherPriority.Normal, _dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(WarmupTickDelayMs)
+        };
+        _warmupTimer.Tick += OnWarmupTick;
+
         if (NativeReadMemory(1, out var memory) == 0)
         {
             _usablePhysicalBytes = memory.TotalPhysical;
@@ -94,7 +114,41 @@ public sealed partial class SystemMonitorModule : NotchModuleBase
             _networkGeneration++;
             _latestDownBytesPerSec = 0;
             _latestUpBytesPerSec = 0;
+            _publishedFirstNetworkDelta = false;
         }
+
+        if (_warmupTimer != null)
+        {
+            _warmupTimer.Stop();
+            _warmupTimer.Start();
+        }
+    }
+
+    protected override void OnStop()
+    {
+        _warmupTimer?.Stop();
+        lock (_netStatsLock)
+        {
+            _networkGeneration++;
+        }
+        base.OnStop();
+    }
+
+    protected override void OnDispose()
+    {
+        if (_warmupTimer != null)
+        {
+            _warmupTimer.Tick -= OnWarmupTick;
+            _warmupTimer.Dispose();
+            _warmupTimer = null;
+        }
+        base.OnDispose();
+    }
+
+    private void OnWarmupTick(object? sender, EventArgs e)
+    {
+        _warmupTimer?.Stop();
+        if (IsRunning) Tick();
     }
 
     protected override void OnTick()
@@ -119,6 +173,9 @@ public sealed partial class SystemMonitorModule : NotchModuleBase
         double netDown, netUp;
         lock (_netStatsLock)
         {
+            _lastCpuPercent = cpu;
+            _lastRamUsedBytes = used;
+            _lastRamPercent = ramPercent;
             netDown = _latestDownBytesPerSec;
             netUp = _latestUpBytesPerSec;
         }
@@ -141,6 +198,7 @@ public sealed partial class SystemMonitorModule : NotchModuleBase
     {
         int generation;
         lock (_netStatsLock) generation = _networkGeneration;
+        SystemMonitorInfo? firstDeltaSnapshot = null;
         try
         {
             // Only this serialized worker accesses _netState. A restart can
@@ -149,14 +207,29 @@ public sealed partial class SystemMonitorModule : NotchModuleBase
             {
                 NativeReset(ref _netState);
                 _sampledNetworkGeneration = generation;
+                _samplesInNetworkGeneration = 0;
             }
             int status = NativeSampleNetwork(ref _netState, out double down, out double up);
+            if (status == 0) _samplesInNetworkGeneration++;
             lock (_netStatsLock)
             {
                 if (generation == _networkGeneration)
                 {
                     _latestDownBytesPerSec = down;
                     _latestUpBytesPerSec = up;
+                    if (status == 0 && _samplesInNetworkGeneration == 2 && !_publishedFirstNetworkDelta && IsRunning)
+                    {
+                        _publishedFirstNetworkDelta = true;
+                        firstDeltaSnapshot = new SystemMonitorInfo
+                        {
+                            CpuPercent = _lastCpuPercent,
+                            RamUsedBytes = _lastRamUsedBytes,
+                            RamTotalBytes = _installedPhysicalBytes > 0 ? _installedPhysicalBytes : _usablePhysicalBytes,
+                            RamPercent = _lastRamPercent,
+                            NetDownBytesPerSec = down,
+                            NetUpBytesPerSec = up
+                        };
+                    }
                 }
             }
             if (status != 0) RuntimeLog.Log("SYSTEM-MONITOR-NET", $"native network sampling failed ({status})");
@@ -176,6 +249,23 @@ public sealed partial class SystemMonitorModule : NotchModuleBase
         finally
         {
             Interlocked.Exchange(ref _isNetworkSampling, 0);
+        }
+
+        if (firstDeltaSnapshot != null)
+        {
+            var dispatcher = _dispatcher;
+            if (dispatcher != null && !dispatcher.HasShutdownStarted)
+            {
+                dispatcher.BeginInvoke(() =>
+                {
+                    if (!IsRunning) return;
+                    lock (_netStatsLock)
+                    {
+                        if (generation != _networkGeneration) return;
+                    }
+                    StatsUpdated?.Invoke(this, firstDeltaSnapshot);
+                });
+            }
         }
     }
 }

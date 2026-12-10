@@ -32,7 +32,8 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
         string Text,
         string Source,
         string Target,
-        TranslationLanguageAnalysis? Language = null);
+        TranslationLanguageAnalysis? Language = null,
+        Action<string>? Preview = null);
 
     internal Task<TranslationResult> TranslateAsync(string text, string source, string target, CancellationToken ct) =>
         TranslateCoreAsync(new TranslationRequest(text, source, target), sameLanguageChecked: false, ct);
@@ -169,7 +170,7 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
             return unchanged with { InputTruncated = truncated };
         }
 
-        var effective = new TranslationRequest(prepared, request.Source, request.Target, language);
+        var effective = new TranslationRequest(prepared, request.Source, request.Target, language, request.Preview);
         return await ExecuteTranslationAsync(effective, truncated, ct).ConfigureAwait(false);
     }
 
@@ -185,7 +186,7 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
             if (engine is RustTranslationEngine rustEngine)
             {
                 var rustOptions = new RustTranslationEngine.TranslateCallOptions(
-                    request.Source, request.Target, Language: request.Language);
+                    request.Source, request.Target, Preview: request.Preview, Language: request.Language);
                 TranslationResult rustResult = await rustEngine.TranslateResultAsync(
                     request.Text, rustOptions, ct).ConfigureAwait(false);
                 return rustResult with { InputTruncated = truncated };

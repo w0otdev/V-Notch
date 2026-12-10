@@ -27,7 +27,7 @@ public sealed class TranslationInteractionTests
             await window.WaitForEntranceAsync(ct);
             var button = window.CopyButton;
             button.ApplyTemplate();
-            var surface = Assert.IsType<System.Windows.Controls.Border>(button.Template.FindName("Surface", button));
+            var surface = Assert.IsAssignableFrom<System.Windows.Controls.Border>(button.Template.FindName("Surface", button));
             button.IsEnabled = false;
             button.RaiseEvent(new System.Windows.Input.MouseEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0)
             { RoutedEvent = System.Windows.Input.Mouse.MouseLeaveEvent });

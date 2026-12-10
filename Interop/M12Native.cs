@@ -484,6 +484,10 @@ internal static unsafe partial class M12Native
         byte* src,
         byte* dst);
 
+    [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_glass_blur_frame_v2")]
+    internal static partial int BlurCapturedFrame(
+        byte* source, byte* destination, byte* scratch, int width, int height, int* radii, int passes);
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_glass_frame_hash_128_v2(
         byte* data,
@@ -562,6 +566,12 @@ internal static unsafe partial class M12Native
     private static partial int vn_glass_refraction_amplitude_v2(
         VnGlassRefractionAmpReq* req,
         double* outAmp);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_glass_generate_grain_pbgra32_v2(
+        uint* outPixels,
+        uint pixelCount,
+        ulong seed);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_glass_edge_bend_gain_v2(
@@ -1027,5 +1037,15 @@ internal static unsafe partial class M12Native
         VnLiquidGlassScalarsV2 left = a;
         VnLiquidGlassScalarsV2 right = b;
         return vn_liquid_glass_config_equals_v2(&left, &right, &equal) == (int)NativeStatus.Ok && equal != 0;
+    }
+
+    internal static void GenerateGrainPbgra32(uint* outPixels, uint pixelCount, ulong seed = 1337UL)
+    {
+        if (outPixels != null && pixelCount > 0)
+        {
+            NativeResult.RequireSuccess(
+                vn_glass_generate_grain_pbgra32_v2(outPixels, pixelCount, seed),
+                nameof(vn_glass_generate_grain_pbgra32_v2));
+        }
     }
 }

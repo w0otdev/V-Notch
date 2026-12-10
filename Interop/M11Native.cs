@@ -68,6 +68,15 @@ internal static unsafe partial class M11Native
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct VnUtf8PairReq
+    {
+        internal nint FirstUtf8;
+        internal nint SecondUtf8;
+        internal uint FirstLen;
+        internal uint SecondLen;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnUtf8QuadReq
     {
         internal nint S0Utf8;
@@ -354,6 +363,19 @@ internal static unsafe partial class M11Native
         VnOwnedBytes* outUtf8);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_translation_structured_classify_v2(
+        byte* textUtf8,
+        uint textLen,
+        uint mode,
+        byte* outFlag);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_translation_structured_eval_pair_v2(
+        VnUtf8PairReq* req,
+        uint mode,
+        byte* outFlag);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_translation_lang_detect_v2(
         byte* textUtf8,
         uint textLen,
@@ -370,6 +392,13 @@ internal static unsafe partial class M11Native
         byte* textUtf8,
         uint textLen,
         VnOwnedBytes* outJsonUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_translation_model_store_fs_op_v2(
+        uint op,
+        byte* reqJsonUtf8,
+        uint reqLen,
+        byte* outFlag);
 
     internal delegate T Utf8Func<out T>(ReadOnlySpan<byte> utf8);
 
@@ -473,4 +502,17 @@ internal static unsafe partial class M11Native
             ArrayPool<byte>.Shared.Return(rented);
         }
     }
+
+    internal static (int Status, bool Flag) RunModelStoreFsOp(uint op, string requestJson) =>
+        WithUtf8(requestJson, utf8 =>
+        {
+            byte flag = 0;
+            int rc;
+            fixed (byte* p = utf8)
+            {
+                rc = vn_translation_model_store_fs_op_v2(op, p, (uint)utf8.Length, &flag);
+            }
+
+            return (rc, flag != 0);
+        });
 }

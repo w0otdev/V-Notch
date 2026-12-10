@@ -902,11 +902,10 @@ impl LlamaSession {
 
     fn run_prefill_and_decode(
         &self,
-        req: &LlamaGenerateReq<'_>,
+        (req, mut tokens): (&LlamaGenerateReq<'_>, Vec<LlamaToken>),
         cfg: &PrefillDecodeCfg<'_>,
         on_preview: &mut impl FnMut(&str),
     ) -> Result<String, VnCoreError> {
-        let mut tokens = self.tokenize(req.prompt, true)?;
         let prompt_len = i32::try_from(tokens.len()).unwrap_or(i32::MAX);
         // Always reset KV memory before decoding a fresh prompt on a reused context.
         self.api.clear_kv_cache(self.context);
@@ -935,7 +934,8 @@ impl LlamaSession {
         cancel: &AtomicBool,
         mut on_preview: impl FnMut(&str),
     ) -> Result<String, VnCoreError> {
-        let prompt_len = i32::try_from(self.tokenize(req.prompt, true)?.len()).unwrap_or(i32::MAX);
+        let tokens = self.tokenize(req.prompt, true)?;
+        let prompt_len = i32::try_from(tokens.len()).unwrap_or(i32::MAX);
         let max_out = compute_output_budget(OutputBudgetInput {
             context_size: self.ctx_size,
             used_tokens: prompt_len,
@@ -957,7 +957,7 @@ impl LlamaSession {
             mode,
             cancel,
         };
-        self.run_prefill_and_decode(req, &cfg, &mut on_preview)
+        self.run_prefill_and_decode((req, tokens), &cfg, &mut on_preview)
     }
 
     /// Runs a single-pass summary decode with `SummaryGrammar` (`QwenTranslationEngine.Summarization`).
@@ -967,6 +967,7 @@ impl LlamaSession {
         output_budget: i32,
         cancel: &AtomicBool,
     ) -> Result<String, VnCoreError> {
+        let tokens = self.tokenize(prompt, true)?;
         let req = LlamaGenerateReq {
             prompt,
             prompt_kind: PromptKind::General,
@@ -982,7 +983,7 @@ impl LlamaSession {
             mode: DecodeMode::SummaryJson,
             cancel,
         };
-        self.run_prefill_and_decode(&req, &cfg, &mut |_| {})
+        self.run_prefill_and_decode((&req, tokens), &cfg, &mut |_| {})
     }
 
     fn decode_single_token(&self, tok: i32) -> Result<(), VnCoreError> {

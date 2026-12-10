@@ -24,8 +24,7 @@ pub const SYSTEM_BATTERY_DEVICE_ID: &str = "";
 /// Auto Bluetooth battery identifier (`NotchSettings.AutoBluetoothBatteryDeviceId`).
 pub const AUTO_BLUETOOTH_BATTERY_DEVICE_ID: &str = "__auto_bluetooth__";
 /// Default lyrics provider priority list (`LyricsProviderOrder.Default`).
-pub const DEFAULT_LYRICS_PROVIDER_PRIORITY: &str =
-    "AMLL TTML DB,NetEase,Kugou,QQ Music,LRCLIB,lrc mux";
+pub const DEFAULT_LYRICS_PROVIDER_PRIORITY: &str = "BiniLyrics,BetterLyrics,BetterLyrics Portato,PaxSenix,PaxSenix: Spotify,PaxSenix: Musixmatch,LyricsPlus,SimpMusic,Unison,YouTube captions,YouTube Music,Megalobiz,KuGou,LRCLIB,Musixmatch,Genius";
 /// Default AI Codex accent color.
 pub const DEFAULT_CODEX_COLOR: &str = "#00D491";
 /// Default AI Claude accent color.
@@ -434,6 +433,17 @@ pub struct NotchSettings {
     pub auto_dismiss_notifications: bool,
     /// Show battery pill indicator.
     pub show_battery_indicator: bool,
+    /// Show percentage text beside the battery icon.
+    pub show_battery_percentage: bool,
+    /// Show the network control in the expanded status bar.
+    pub show_network_indicator: bool,
+    /// Show the display control in the expanded status bar.
+    pub show_display_indicator: bool,
+    /// Show the Settings shortcut in expanded views.
+    pub show_settings_button: bool,
+    /// Comma-separated order of the battery, network, display, and Settings controls.
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub control_center_order: String,
     /// Notification toast duration in ms `[1000, 30000]`.
     pub notification_duration: i32,
     /// AI Smart Crop artwork framing toggle.
@@ -699,6 +709,11 @@ impl Default for NotchSettings {
             show_system_notifications: true,
             auto_dismiss_notifications: true,
             show_battery_indicator: true,
+            show_battery_percentage: false,
+            show_network_indicator: true,
+            show_display_indicator: true,
+            show_settings_button: true,
+            control_center_order: "bluetooth,battery,network,display,settings".to_owned(),
             notification_duration: 5000,
             enable_smart_crop: true,
             enable_subject_blur: true,
@@ -959,6 +974,10 @@ impl NotchSettings {
             && self.show_system_notifications == o.show_system_notifications
             && self.auto_dismiss_notifications == o.auto_dismiss_notifications
             && self.show_battery_indicator == o.show_battery_indicator
+            && self.show_battery_percentage == o.show_battery_percentage
+            && self.show_network_indicator == o.show_network_indicator
+            && self.show_display_indicator == o.show_display_indicator
+            && self.show_settings_button == o.show_settings_button
             && self.notification_duration == o.notification_duration
     }
 
@@ -1077,6 +1096,7 @@ impl NotchSettings {
 
     fn nav_ai_strings_eq(&self, o: &Self) -> bool {
         str_bytes_eq(&self.codex_usage_executable, &o.codex_usage_executable)
+            && str_bytes_eq(&self.control_center_order, &o.control_center_order)
             && str_bytes_eq(&self.nav_tab_order, &o.nav_tab_order)
             && str_bytes_eq(&self.visible_nav_tabs, &o.visible_nav_tabs)
             && str_bytes_eq(&self.clock_page_style, &o.clock_page_style)
@@ -1446,6 +1466,81 @@ mod tests {
         .unwrap();
         assert_eq!(empty.you_tube_api_key, None);
         assert_eq!(empty.spotify_sp_dc.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn control_center_flags_use_expected_defaults_and_roundtrip_independently() {
+        let defaults = NotchSettings::from_plain_json_str("{}").unwrap();
+        assert!(defaults.show_network_indicator);
+        assert!(defaults.show_display_indicator);
+        assert!(defaults.show_settings_button);
+        assert!(!defaults.show_battery_percentage);
+        for (field, enabled) in [
+            ("ShowNetworkIndicator", false),
+            ("ShowDisplayIndicator", false),
+            ("ShowSettingsButton", false),
+            ("ShowBatteryPercentage", true),
+        ] {
+            let changed =
+                NotchSettings::from_plain_json_str(&format!(r#"{{"{field}":{enabled}}}"#)).unwrap();
+            assert!(!defaults.value_equals(&changed), "{field}");
+            let json = serde_json::to_string(&changed).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value[field], enabled, "{field}");
+            let restored = NotchSettings::from_plain_json_str(&json).unwrap();
+            assert!(changed.value_equals(&restored), "{field}");
+        }
+    }
+
+    #[test]
+    fn control_center_order_normalizes_and_roundtrips() {
+        let defaults = NotchSettings::default();
+        assert_eq!(
+            defaults.control_center_order,
+            "bluetooth,battery,network,display,settings"
+        );
+        let mut changed = NotchSettings::from_plain_json_str(
+            r#"{"ControlCenterOrder":" Display,unknown,DISPLAY,battery ","ShowBatteryPercentage":false}"#,
+        ).unwrap();
+        super::super::normalize::normalize_settings(&mut changed);
+        assert_eq!(
+            changed.control_center_order,
+            "display,bluetooth,battery,network,settings"
+        );
+        assert!(!changed.show_battery_percentage);
+        assert!(!defaults.value_equals(&changed));
+        let round =
+            NotchSettings::from_plain_json_str(&serde_json::to_string(&changed).unwrap()).unwrap();
+        assert!(changed.value_equals(&round));
+        let mut order_only = defaults.clone();
+        order_only.control_center_order = "settings,display,network,battery".to_owned();
+        assert!(!defaults.value_equals(&order_only));
+    }
+
+    #[test]
+    fn control_center_legacy_order_and_independent_bluetooth_slot_roundtrip() {
+        for (value, expected) in [
+            (
+                "settings,display,network,battery",
+                "settings,display,network,bluetooth,battery",
+            ),
+            (
+                "battery,network,bluetooth,display,settings",
+                "battery,network,bluetooth,display,settings",
+            ),
+        ] {
+            let mut settings = NotchSettings {
+                control_center_order: value.to_owned(),
+                ..NotchSettings::default()
+            };
+            super::super::normalize::normalize_settings(&mut settings);
+            assert_eq!(settings.control_center_order, expected);
+            let mut restored =
+                NotchSettings::from_plain_json_str(&serde_json::to_string(&settings).unwrap())
+                    .unwrap();
+            super::super::normalize::normalize_settings(&mut restored);
+            assert_eq!(restored.control_center_order, expected);
+        }
     }
 
     #[test]

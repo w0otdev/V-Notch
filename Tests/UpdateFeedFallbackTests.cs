@@ -176,7 +176,7 @@ public sealed class UpdateFeedFallbackTests
         var refs = new SettingsUpdateViewRefs(new Window(), new TextBlock(), new Button(), new Button());
         using var presenter = new SettingsUpdatePresenter(service, refs, () => true);
         presenter.RefreshCheckStatus(false);
-        Assert.Equal(Loc.Get("tooltip.checkUpdates"), refs.Status.Text);
+        Assert.Equal(Loc.Get("settings.checkUpdatesStatus"), refs.Status.Text);
         await presenter.CheckForUpdatesAsync(forceRefresh: true);
         presenter.RefreshCheckStatus(false);
         Assert.Equal(Loc.Get("update.releaseUnavailable"), refs.Status.Text);

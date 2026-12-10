@@ -1,8 +1,10 @@
 from pathlib import Path
 import io
 import json
+import re
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -39,6 +41,14 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual("2.0.0", result["version"])
         self.assertEqual("2.0.0.0", result["windows_version"])
         self.assertEqual("false", result["prerelease"])
+
+    def test_checkout_contains_release_notes_for_project_version(self):
+        root = Path(__file__).resolve().parents[2]
+        import xml.etree.ElementTree as ET
+        version = ET.parse(root / "V-Notch.csproj").findtext("./PropertyGroup/Version")
+        notes = changelog_notes(root / "CHANGELOG.md", version)
+        self.assertTrue(notes.strip())
+        self.assertEqual(notes, changelog_notes(root / "CHANGELOG.md", version + "-beta.1.1"))
 
     def test_notes_select_only_the_requested_version_and_keep_subheadings(self):
         changelog = Path(self.temporary.name) / "CHANGELOG.md"
@@ -100,6 +110,21 @@ class ReleaseVersionTests(unittest.TestCase):
                        {"number": "65535"}, {"attempt": "65535"}):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.identity(**values)
+
+
+class ReleaseDocumentationTests(unittest.TestCase):
+    def test_readme_release_refs_match_the_release_identity(self):
+        root = Path(__file__).resolve().parents[2]
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        instructions = readme.split("Build with GitHub Actions", 1)[1].split("</details>", 1)[0]
+        stable = re.search(r"(?i)stable tag[^\n]*?`(v<version>)`", instructions)
+        self.assertIsNotNone(stable, "Document the stable release tag and its version placeholder")
+        project = root / "V-Notch.csproj"
+        version = ET.parse(project).findtext("./PropertyGroup/Version")
+        tag = re.sub(r"<version>", version, stable[1], flags=re.IGNORECASE)
+        identity = release_identity(project, tag, "10", "1", "100", "a" * 40, None)
+        self.assertEqual((tag, "false"), (identity["tag"], identity["prerelease"]))
+        self.assertRegex(instructions, r"(?i)pushes to `main` or `master`[^.]*beta release tag")
 
 
 if __name__ == "__main__":

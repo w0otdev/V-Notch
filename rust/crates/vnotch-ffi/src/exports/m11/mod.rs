@@ -4,6 +4,7 @@ mod currency_abi;
 mod engine_abi;
 mod pods;
 mod policy_abi;
+mod rates_abi;
 mod selection_abi;
 mod text_abi;
 
@@ -16,6 +17,7 @@ pub use pods::{
     VnUtf8QuadReq,
 };
 pub use policy_abi::*;
+pub use rates_abi::*;
 pub use selection_abi::*;
 pub use text_abi::*;
 
@@ -382,3 +384,9 @@ mod tests {
         );
     }
 }
+
+mod custom_registry_abi;
+pub use custom_registry_abi::*;
+
+mod errors_abi;
+pub use errors_abi::*;

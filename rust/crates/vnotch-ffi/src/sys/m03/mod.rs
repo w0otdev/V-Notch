@@ -3,6 +3,7 @@
 pub mod announcements;
 pub(crate) mod hook_slot;
 pub mod perf;
+pub mod settings_transfer;
 pub mod updater;
 pub mod win32;
 

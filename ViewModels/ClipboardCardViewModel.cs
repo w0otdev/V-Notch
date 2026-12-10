@@ -29,6 +29,7 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
     private string? _fileTypeTag;
     private string? _size;
     private Size? _maskedPreviewSize;
+    private Size? _estimatedMaskedPreviewSize;
     private bool _isRevealed;
     private string? _revealedText;
     private int _revealVersion;
@@ -67,6 +68,7 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
         Entry = entry;
         _isMasked = isMasked;
         _presentation = presentation;
+        _estimatedMaskedPreviewSize = EstimateMaskedPreviewSize(entry, isMasked ?? entry.IsSensitive);
         if (presentation.HasValue)
         {
             ApplyAgeFromValues(presentation.Value.AgeBucket, presentation.Value.AgeValue);
@@ -93,7 +95,7 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
             OnPropertyChanged(nameof(BlurRadius));
             OnPropertyChanged(nameof(MaskedTextOpacity));
             OnPropertyChanged(nameof(RevealIconKind));
-            OnPropertyChanged(nameof(RevealTooltip));
+            OnPropertyChanged(nameof(RevealLabel));
         }
     }
 
@@ -113,11 +115,11 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
 
     public string DisplayPreview => Preview;
     internal bool NeedsMaskedPreviewSize => IsMasked && _maskedPreviewSize == null && Entry.Kind is not (ClipboardKind.File or ClipboardKind.Image);
-    public double MaskedPreviewWidth => IsMasked && !IsRevealed ? _maskedPreviewSize?.Width ?? double.NaN : double.NaN;
-    public double MaskedPreviewHeight => IsMasked && !IsRevealed ? _maskedPreviewSize?.Height ?? double.NaN : double.NaN;
+    public double MaskedPreviewWidth => IsMasked && !IsRevealed ? (_maskedPreviewSize ?? _estimatedMaskedPreviewSize)?.Width ?? double.NaN : double.NaN;
+    public double MaskedPreviewHeight => IsMasked && !IsRevealed ? (_maskedPreviewSize ?? _estimatedMaskedPreviewSize)?.Height ?? double.NaN : double.NaN;
     public Visibility MaskActionVisibility => IsMasked ? Visibility.Visible : Visibility.Collapsed;
     public TrayIconKind RevealIconKind => IsRevealed ? TrayIconKind.Lock : TrayIconKind.Unlock;
-    public string RevealTooltip => IsRevealed ? Loc.Get("clipboard.hidePassword") : Loc.Get("clipboard.revealPassword");
+    public string RevealLabel => IsRevealed ? Loc.Get("clipboard.hidePassword") : Loc.Get("clipboard.revealPassword");
 
     public string Title
     {
@@ -198,6 +200,7 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
         _isMasked = isMasked ?? GetCachedMasking(entry);
         _presentation = presentation;
         Entry = entry;
+        _estimatedMaskedPreviewSize = EstimateMaskedPreviewSize(entry, IsMasked);
         _cardBrush = null;
         _fileTypeTag = null;
         _size = null;
@@ -225,12 +228,15 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
             LineHeight = 19,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            Padding = new Thickness(0, 2, 0, 2),
             TextWrapping = TextWrapping.Wrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxHeight = 96
+            MaxHeight = 99
         };
-        text.Measure(new Size(182, 96));
+        text.Measure(new Size(182, 99));
         _maskedPreviewSize = text.DesiredSize;
+        _estimatedMaskedPreviewSize = null;
         text.Text = string.Empty;
         OnPropertyChanged(nameof(MaskedPreviewWidth));
         OnPropertyChanged(nameof(MaskedPreviewHeight));
@@ -238,10 +244,32 @@ public sealed partial class ClipboardCardViewModel : ObservableObject
 
     internal void ReleaseMaskedPreviewSize()
     {
-        if (_maskedPreviewSize == null) return;
+        if (_maskedPreviewSize == null && _estimatedMaskedPreviewSize == null) return;
         _maskedPreviewSize = null;
+        _estimatedMaskedPreviewSize = null;
         OnPropertyChanged(nameof(MaskedPreviewWidth));
         OnPropertyChanged(nameof(MaskedPreviewHeight));
+    }
+
+    private static Size? EstimateMaskedPreviewSize(ClipboardEntry entry, bool isMasked)
+    {
+        if (!isMasked || entry.Kind is ClipboardKind.File or ClipboardKind.Image || entry.ByteSize <= 0)
+            return null;
+
+        double approxChars = Math.Clamp(entry.ByteSize, 6, 140);
+        const double maxWidth = 182.0;
+        const double avgCharWidth = 8.2;
+        const double lineHeight = 19.0;
+        const double verticalPadding = 4.0;
+        const int charsPerLine = 22;
+
+        if (approxChars <= charsPerLine)
+        {
+            return new Size(Math.Clamp(approxChars * avgCharWidth, 48.0, maxWidth), lineHeight + verticalPadding);
+        }
+
+        int lines = Math.Clamp((int)Math.Ceiling(approxChars / charsPerLine), 2, 5);
+        return new Size(maxWidth, Math.Min(99.0, lines * lineHeight + verticalPadding));
     }
 
     public async Task RevealAsync(ClipboardHistoryStore store)

@@ -113,6 +113,24 @@ pub fn detect_content_bounds(input: ArtworkBoundsInput<'_>) -> ArtworkBounds {
         .unwrap_or_else(|_| full_bounds(input.width.max(0), input.height.max(0)))
 }
 
+/// Detects Spotify Desktop's `300x300` SMTC logo card and returns clean inner cover bounds.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] if dimensions, stride, buffer size, or scale factors are invalid.
+pub fn detect_spotify_smtc_cover_bounds(
+    input: ArtworkBoundsInput<'_>,
+) -> Result<Option<ArtworkBounds>, VnCoreError> {
+    let dims = ValidDims::parse(input)?;
+    let aspect = f64::from(dims.width) / f64::from(dims.height);
+    if dims.width < 64 || dims.height < 64 || !(0.95..=1.05).contains(&aspect) {
+        return Ok(None);
+    }
+    if !has_spotify_smtc_card_signature(input.pixels, dims) {
+        return Ok(None);
+    }
+    Ok(Some(compute_spotify_cover_bounds(dims)))
+}
+
 /// Computes centered square crop metrics (`zoom = 1.0` for `aspect in [0.9, 1.1]`, else `0.97`).
 #[must_use]
 pub fn compute_square_crop_metrics(width: i32, height: i32) -> SquareCropMetrics {
@@ -209,54 +227,232 @@ impl ValidDims {
     clippy::cast_precision_loss,
     reason = "Sample pixel counts in artwork rows are small (< 1e6)"
 )]
-fn is_row_dark(pixels: &[u8], row_offset: usize, start_x: i32, end_x: i32) -> bool {
-    let total = end_x - start_x;
+fn row_dark_ratio(
+    pixels: &[u8],
+    row_offset: usize,
+    x_span: (i32, i32),
+    max_rgb_inclusive: u8,
+) -> f64 {
+    let total = x_span.1 - x_span.0;
     if total <= 0 {
-        return false;
+        return 0.0;
     }
-    let sx_u = usize::try_from(start_x).unwrap_or(0);
-    let ex_u = usize::try_from(end_x).unwrap_or(0);
+    let sx_u = usize::try_from(x_span.0).unwrap_or(0);
+    let ex_u = usize::try_from(x_span.1).unwrap_or(0);
     let Some(row) =
         pixels.get(row_offset + sx_u * BYTES_PER_PIXEL..row_offset + ex_u * BYTES_PER_PIXEL)
     else {
-        return false;
+        return 0.0;
     };
-    let mut dark = 0i32;
-    for px in row.as_chunks::<BYTES_PER_PIXEL>().0 {
-        if px[0].max(px[1]).max(px[2]) < BLACK_THRESHOLD {
-            dark += 1;
-        }
-    }
-    (f64::from(dark) / f64::from(total)) > 0.85
+    let dark = row
+        .as_chunks::<BYTES_PER_PIXEL>()
+        .0
+        .iter()
+        .filter(|px| px[0].max(px[1]).max(px[2]) <= max_rgb_inclusive)
+        .count();
+    let dark_i32 = i32::try_from(dark).unwrap_or(i32::MAX);
+    f64::from(dark_i32) / f64::from(total)
+}
+
+fn is_row_dark(pixels: &[u8], row_offset: usize, start_x: i32, end_x: i32) -> bool {
+    row_dark_ratio(pixels, row_offset, (start_x, end_x), BLACK_THRESHOLD - 1) > 0.85
 }
 
 #[allow(
     clippy::cast_precision_loss,
     reason = "Sample pixel counts in artwork columns are small (< 1e6)"
 )]
-fn is_col_dark(pixels: &[u8], col_x: i32, stride: usize, y_span: (i32, i32)) -> bool {
+fn col_dark_ratio(
+    pixels: &[u8],
+    (col_x, stride): (i32, usize),
+    y_span: (i32, i32),
+    max_rgb_inclusive: u8,
+) -> f64 {
     let (start_y, end_y) = y_span;
     let total = end_y - start_y;
     if total <= 0 {
-        return false;
+        return 0.0;
     }
     let col_off = usize::try_from(col_x).unwrap_or(0) * BYTES_PER_PIXEL;
     let row_start = usize::try_from(start_y).unwrap_or(0) * stride;
     let row_end = usize::try_from(end_y).unwrap_or(0) * stride;
     if col_off + 3 > stride {
-        return false;
+        return 0.0;
     }
     let Some(span) = pixels.get(row_start..row_end) else {
-        return false;
+        return 0.0;
     };
-    let mut dark = 0i32;
-    for row in span.chunks_exact(stride) {
-        let px = &row[col_off..col_off + 3];
-        if px[0].max(px[1]).max(px[2]) < BLACK_THRESHOLD {
-            dark += 1;
+    let dark = span
+        .chunks_exact(stride)
+        .filter(|row| {
+            let px = &row[col_off..col_off + 3];
+            px[0].max(px[1]).max(px[2]) <= max_rgb_inclusive
+        })
+        .count();
+    let dark_i32 = i32::try_from(dark).unwrap_or(i32::MAX);
+    f64::from(dark_i32) / f64::from(total)
+}
+
+fn is_col_dark(pixels: &[u8], col_x: i32, stride: usize, y_span: (i32, i32)) -> bool {
+    col_dark_ratio(pixels, (col_x, stride), y_span, BLACK_THRESHOLD - 1) > 0.85
+}
+
+const fn pct_dim(dim: i32, num: i32) -> i32 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Percentage <= 100 of positive i32 dim fits in i32"
+    )]
+    {
+        ((dim as i64 * num as i64 + 50) / 100) as i32
+    }
+}
+
+fn rgb_at(pixels: &[u8], dims: ValidDims, x: i32, y: i32) -> Option<[u8; 3]> {
+    let xu = usize::try_from(x).ok()?;
+    let yu = usize::try_from(y).ok()?;
+    let off = yu
+        .checked_mul(dims.stride)?
+        .checked_add(xu * BYTES_PER_PIXEL)?;
+    let px = pixels.get(off..off + 3)?;
+    Some([px[0], px[1], px[2]])
+}
+
+fn l1_rgb_diff(a: [u8; 3], b: [u8; 3]) -> i32 {
+    (i32::from(a[0]) - i32::from(b[0])).abs()
+        + (i32::from(a[1]) - i32::from(b[1])).abs()
+        + (i32::from(a[2]) - i32::from(b[2])).abs()
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Sample rect pixel counts are small (< 1e6)"
+)]
+fn region_luma_and_smoothness(
+    pixels: &[u8],
+    dims: ValidDims,
+    x_span: (i32, i32),
+    y_span: (i32, i32),
+) -> (f64, f64) {
+    let (sx, ex) = (x_span.0.max(0), x_span.1.min(dims.sw));
+    let (sy, ey) = (y_span.0.max(0), y_span.1.min(dims.sh));
+    let (mut luma_sum, mut count, mut adj_sum, mut adj_cnt) = (0i64, 0i64, 0i64, 0i64);
+    for y in sy..ey {
+        for x in sx..ex {
+            let Some(px) = rgb_at(pixels, dims, x, y) else {
+                continue;
+            };
+            luma_sum += i64::from(px[0]) + i64::from(px[1]) + i64::from(px[2]);
+            count += 1;
+            if x + 1 < ex
+                && let Some(r) = rgb_at(pixels, dims, x + 1, y)
+            {
+                adj_sum += i64::from(l1_rgb_diff(px, r));
+                adj_cnt += 1;
+            }
+            if y + 1 < ey
+                && let Some(d) = rgb_at(pixels, dims, x, y + 1)
+            {
+                adj_sum += i64::from(l1_rgb_diff(px, d));
+                adj_cnt += 1;
+            }
         }
     }
-    (f64::from(dark) / f64::from(total)) > 0.85
+    let luma = if count > 0 {
+        (luma_sum as f64) / (3.0 * count as f64)
+    } else {
+        0.0
+    };
+    let adj = if adj_cnt > 0 {
+        (adj_sum as f64) / (3.0 * adj_cnt as f64)
+    } else {
+        0.0
+    };
+    (luma, adj)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Sample rect pixel counts are small (< 1e6)"
+)]
+fn bottom_logo_fractions(pixels: &[u8], dims: ValidDims, corner_mean_luma: f64) -> (f64, f64) {
+    let (sx, ex) = (pct_dim(dims.sw, 18), pct_dim(dims.sw, 82));
+    let (sy, ey) = (pct_dim(dims.sh, 78), pct_dim(dims.sh, 97));
+    let bright_thresh = (corner_mean_luma + 35.0).max(95.0);
+    let backdrop_ceil = corner_mean_luma + 45.0;
+    let (mut total, mut logo, mut backdrop) = (0i32, 0i32, 0i32);
+    for y in sy..ey {
+        for x in sx..ex {
+            let Some(px) = rgb_at(pixels, dims, x, y) else {
+                continue;
+            };
+            total += 1;
+            let max_c = px[0].max(px[1]).max(px[2]);
+            let min_c = px[0].min(px[1]).min(px[2]);
+            let luma = f64::from(i32::from(px[0]) + i32::from(px[1]) + i32::from(px[2])) / 3.0;
+            if f64::from(max_c) >= bright_thresh && (max_c - min_c) <= 42 {
+                logo += 1;
+            }
+            if luma <= backdrop_ceil {
+                backdrop += 1;
+            }
+        }
+    }
+    if total <= 0 {
+        return (0.0, 0.0);
+    }
+    (
+        f64::from(logo) / f64::from(total),
+        f64::from(backdrop) / f64::from(total),
+    )
+}
+
+fn has_spotify_smtc_card_signature(pixels: &[u8], dims: ValidDims) -> bool {
+    let y_upper = (pct_dim(dims.sh, 6), pct_dim(dims.sh, 74));
+    let y_bot = (pct_dim(dims.sh, 78), pct_dim(dims.sh, 97));
+    let (_, l_diff) = region_luma_and_smoothness(pixels, dims, (0, pct_dim(dims.sw, 13)), y_upper);
+    let (_, r_diff) =
+        region_luma_and_smoothness(pixels, dims, (pct_dim(dims.sw, 87), dims.sw), y_upper);
+    let (_, t_diff) = region_luma_and_smoothness(
+        pixels,
+        dims,
+        (pct_dim(dims.sw, 16), pct_dim(dims.sw, 84)),
+        (0, pct_dim(dims.sh, 7)),
+    );
+    let (left_bot_luma, left_bot_diff) =
+        region_luma_and_smoothness(pixels, dims, (0, pct_dim(dims.sw, 14)), y_bot);
+    let (right_bot_luma, right_bot_diff) =
+        region_luma_and_smoothness(pixels, dims, (pct_dim(dims.sw, 86), dims.sw), y_bot);
+    if l_diff
+        .max(r_diff)
+        .max(t_diff)
+        .max(left_bot_diff)
+        .max(right_bot_diff)
+        > 18.0
+    {
+        return false;
+    }
+    let corner_luma = f64::midpoint(left_bot_luma, right_bot_luma);
+    if corner_luma > 185.0 {
+        return false;
+    }
+    let (logo_frac, backdrop_frac) = bottom_logo_fractions(pixels, dims, corner_luma);
+    (0.02..=0.55).contains(&logo_frac) && backdrop_frac >= 0.30
+}
+
+fn compute_spotify_cover_bounds(dims: ValidDims) -> ArtworkBounds {
+    let x = pct_dim(dims.width, 17).clamp(0, dims.width - 1);
+    let y = pct_dim(dims.height, 10).clamp(0, dims.height - 1);
+    let size = pct_dim(dims.width.min(dims.height), 66)
+        .max(1)
+        .min(dims.width - x)
+        .min(dims.height - y);
+    ArtworkBounds {
+        x,
+        y,
+        width: size,
+        height: size,
+        has_letterbox: true,
+    }
 }
 
 fn scan_top_bar(pixels: &[u8], dims: ValidDims) -> i32 {
@@ -351,5 +547,97 @@ mod tests {
     fn invalid_or_empty_buffer_returns_invalid_arg() {
         let res = detect_content_bounds_checked(ArtworkBoundsInput::unscaled(&[], 100, 100, 400));
         assert!(res.is_err());
+    }
+
+    fn make_spotify_smtc_sample(backdrop_rgba: [u8; 4], cover_rgba: [u8; 4]) -> Vec<u8> {
+        let (sw, stride) = (64usize, 64 * 4usize);
+        let mut buf = vec![0u8; sw * stride];
+        for px in buf.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&backdrop_rgba);
+        }
+        for y in 6..49 {
+            for x in 10..54 {
+                let off = y * stride + x * 4;
+                buf[off..off + 4].copy_from_slice(&cover_rgba);
+            }
+        }
+        for y in 52..59 {
+            for x in 17..47 {
+                let off = y * stride + x * 4;
+                buf[off..off + 4].copy_from_slice(&[245, 245, 245, 255]);
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn detects_spotify_smtc_card_with_blurred_halo_and_dark_backdrop() {
+        let halo_card = make_spotify_smtc_sample([96, 88, 92, 255], [20, 20, 210, 255]);
+        let input = ArtworkBoundsInput {
+            pixels: &halo_card,
+            stride: 64 * 4,
+            sw: 64,
+            sh: 64,
+            width: 300,
+            height: 300,
+            scale_x: 64.0 / 300.0,
+            scale_y: 64.0 / 300.0,
+        };
+        let bounds = detect_spotify_smtc_cover_bounds(input).ok().flatten();
+        assert_eq!(
+            bounds,
+            Some(ArtworkBounds {
+                x: 51,
+                y: 30,
+                width: 198,
+                height: 198,
+                has_letterbox: true,
+            })
+        );
+
+        let dark_card = make_spotify_smtc_sample([8, 8, 8, 255], [18, 18, 18, 255]);
+        let dark_in = ArtworkBoundsInput {
+            pixels: &dark_card,
+            ..input
+        };
+        assert_eq!(
+            detect_spotify_smtc_cover_bounds(dark_in).ok().flatten(),
+            bounds
+        );
+    }
+
+    #[test]
+    fn skips_spotify_cover_crop_for_clean_squares_and_widescreen() {
+        let mut clean = vec![0u8; 64 * 64 * 4];
+        for px in clean.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[40, 120, 200, 255]);
+        }
+        let clean_in = ArtworkBoundsInput {
+            pixels: &clean,
+            stride: 64 * 4,
+            sw: 64,
+            sh: 64,
+            width: 300,
+            height: 300,
+            scale_x: 64.0 / 300.0,
+            scale_y: 64.0 / 300.0,
+        };
+        assert_eq!(detect_spotify_smtc_cover_bounds(clean_in).ok(), Some(None));
+
+        let all_black = vec![0u8; 64 * 64 * 4];
+        let black_in = ArtworkBoundsInput {
+            pixels: &all_black,
+            ..clean_in
+        };
+        assert_eq!(detect_spotify_smtc_cover_bounds(black_in).ok(), Some(None));
+
+        let wide_in = ArtworkBoundsInput {
+            width: 1280,
+            height: 720,
+            scale_x: 64.0 / 1280.0,
+            scale_y: 64.0 / 720.0,
+            ..clean_in
+        };
+        assert_eq!(detect_spotify_smtc_cover_bounds(wide_in).ok(), Some(None));
     }
 }

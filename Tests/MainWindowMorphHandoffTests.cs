@@ -43,8 +43,10 @@ public sealed class MainWindowMorphHandoffTests
             Assert.False(window.NotchWrapper.IsHitTestVisible);
             if (!reducedMotion && milliseconds > 0)
             {
-                Assert.Null(window.SpotlightReturnContentHost.Effect);
-                await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.SpotlightReturnContentHost.Opacity - 1) < 1e-6, "Spotlight return content fading in", ct);
+                Assert.IsType<BlurEffect>(window.SpotlightReturnContentHost.Effect);
+                await WpfFrameWaiter.UntilAsync(
+                    () => Math.Abs(window.SpotlightReturnContentHost.Opacity - 1) < 1e-6 && window.SpotlightReturnContentHost.Effect == null,
+                    "Spotlight return content fading and sharpening in", ct);
             }
             window.SetSpotlightMorphActive(false);
             window.SetSpotlightMorphSessionActive(false);
@@ -118,7 +120,9 @@ public sealed class MainWindowMorphHandoffTests
         Invoke(window, "AnimateStatusBarReveal", true);
         Invoke(window, "SettingsButton_MouseEnter", window, mouse);
         Invoke(window, "AnimateBatteryHover", true);
-        await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.SettingsRotate.Angle - 132) < .00001 && Math.Abs(window.BatterySectionScale.ScaleX - 1.1) < .00001, "settings and battery hover", ct);
+        // Battery hover stays at unit scale when Windows or reduced motion disables it.
+        double batteryHoverScale = AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation ? 1 : 1.1;
+        await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.SettingsRotate.Angle - 132) < .00001 && Math.Abs(window.BatterySectionScale.ScaleX - batteryHoverScale) < .00001, "settings and battery hover", ct);
         Assert.Null(window.SettingsButton.CacheMode);
         Invoke(window, "SettingsButton_MouseLeave", window, mouse);
         Invoke(window, "AnimateBatteryHover", false);

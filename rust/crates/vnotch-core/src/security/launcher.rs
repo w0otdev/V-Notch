@@ -8,7 +8,7 @@ use std::net::Ipv6Addr;
 pub enum UrlPrefixClass {
     /// Empty, whitespace, or disallowed `ms-settings:` page.
     Reject = 0,
-    /// Exact allowlisted `ms-settings:batterysaver` URI.
+    /// Exact allowlisted Windows settings URI.
     AllowedMsSettings = 1,
     /// Non-`ms-settings:` URL requiring standard scheme + syntax validation.
     CheckStandardScheme = 2,
@@ -21,7 +21,16 @@ pub fn classify_url_prefix(url: &str) -> UrlPrefixClass {
         return UrlPrefixClass::Reject;
     }
     if url.len() >= 12 && url.as_bytes()[..12].eq_ignore_ascii_case(b"ms-settings:") {
-        if url.eq_ignore_ascii_case("ms-settings:batterysaver") {
+        if [
+            "ms-settings:batterysaver",
+            "ms-settings:bluetooth",
+            "ms-settings:display",
+            "ms-settings:nightlight",
+            "ms-settings:colors",
+        ]
+        .iter()
+        .any(|allowed| url.eq_ignore_ascii_case(allowed))
+        {
             return UrlPrefixClass::AllowedMsSettings;
         }
         return UrlPrefixClass::Reject;

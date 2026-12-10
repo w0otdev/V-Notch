@@ -90,6 +90,28 @@ pub extern "system" fn vn_chat_repo_load(
     })
 }
 
+/// Loads provider-specific message parts as JSON, with an empty buffer for a missing chat.
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_chat_repo_load_json(
+    handle: i64,
+    req: *const VnChatRepoLoadReq,
+    out_json: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_json)?;
+        let actor = CHAT_REPOS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
+        let cmd = read_req(req)?;
+        let id = read_utf8_slice(cmd.chat_id_utf8, cmd.id_len, false)?;
+        let chat = actor.load(id, cmd.before, cmd.count).map_err(to_status)?;
+        let bytes = match chat {
+            Some(chat) => serde_json::to_vec(&chat).map_err(|_| VnStatus::Fail)?,
+            None => Vec::new(),
+        };
+        write_out(out_json, VnOwnedBytes::from_vec(bytes).map_err(to_status)?)
+    })
+}
+
 /// Returns the latest non-empty conversation summary JSON for `(provider, model)`.
 #[cfg(feature = "ffi-exports")]
 #[unsafe(no_mangle)]
@@ -125,6 +147,18 @@ pub extern "system" fn vn_chat_repo_save(
         let json = read_utf8_slice(chat_json_utf8, json_len, false)?;
         let queued = actor.enqueue_save_json(json).map_err(to_status)?;
         write_out_bool(out_queued, queued)
+    })
+}
+
+/// Blocks the calling worker until the actor returns the result for this snapshot.
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_chat_repo_save_sync(handle: i64, json_utf8: *const u8, len: u32) -> i32 {
+    ffi_guard(|| {
+        let actor = CHAT_REPOS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
+        actor
+            .save_json(read_utf8_slice(json_utf8, len, false)?)
+            .map_err(to_status)
     })
 }
 

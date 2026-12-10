@@ -212,6 +212,7 @@ fn stop_wave_out(wave_out: &mut SendWaveOut, slots: &mut [VoiceSlot]) {
             }
             *slot.header = WAVEHDR::default();
             slot.pcm.clear();
+            slot.pcm.shrink_to_fit();
         }
         let _ = waveOutClose(wave_out.0);
     }
@@ -551,15 +552,11 @@ fn play_spotlight_on(engine: &SfxEngine, volume: f32) -> Result<(), VnCoreError>
     let sr = st.sample_rate;
     ensure_wave_out_open(&mut st.wave_out, ch, sr)?;
     let hwo = st.wave_out.0;
-    if st
-        .slots
-        .iter()
-        .any(|s| {
-            // SAFETY: Heap-pinned `WAVEHDR`; volatile read observes WinMM's asynchronous `WHDR_DONE`.
-            let flags = unsafe { std::ptr::read_volatile(&raw const s.header.dwFlags) };
-            s.prepared && (flags & WHDR_DONE_FLAG) == 0
-        })
-    {
+    if st.slots.iter().any(|s| {
+        // SAFETY: Heap-pinned `WAVEHDR`; volatile read observes WinMM's asynchronous `WHDR_DONE`.
+        let flags = unsafe { std::ptr::read_volatile(&raw const s.header.dwFlags) };
+        s.prepared && (flags & WHDR_DONE_FLAG) == 0
+    }) {
         // SAFETY: SpotlightSfx replaces any active voice immediately on replay.
         unsafe {
             let _ = waveOutReset(hwo);

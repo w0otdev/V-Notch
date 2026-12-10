@@ -9,14 +9,17 @@ use parking_lot::Mutex;
 use tokio::task::AbortHandle;
 use vnotch_core::VnCoreError;
 use vnotch_core::power::{
-    BatterySnapshot, BluetoothBatteryDevice, BluetoothNotificationState, BtNotifyShowContext,
-    MAX_BT_CONSECUTIVE_RESTARTS, NtBatteryStateInput, RawBtBatteryCandidate,
-    SystemPowerStatusInput, apply_nt_battery_state, apply_system_power_status,
-    compute_bt_restart_delay_ms, dedup_merge_bt_devices, select_battery_source,
+    BatterySnapshot, BluetoothBatteryDevice, BluetoothNotificationState, BluetoothWatcherTracker,
+    BtNotifyShowContext, ConnectedBtDevice, MAX_BT_CONSECUTIVE_RESTARTS, NtBatteryStateInput,
+    RawBtBatteryCandidate, SystemPowerStatusInput, apply_nt_battery_state,
+    apply_system_power_status, compute_bt_restart_delay_ms, dedup_merge_bt_devices,
+    select_battery_source,
 };
-use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationUpdate, DeviceWatcher};
-use windows::Foundation::TypedEventHandler;
-use windows::core::{HSTRING, IInspectable, Ref};
+use windows::Devices::Enumeration::{
+    DeviceInformation, DeviceInformationKind, DeviceInformationUpdate, DeviceWatcher,
+};
+use windows::Foundation::{IPropertyValue, TypedEventHandler};
+use windows::core::{HSTRING, IInspectable, Interface, Ref};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW,
     CM_Get_DevNode_Status, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW,
@@ -99,6 +102,36 @@ fn query_cm_device_ids(enumerator: &str, present_only: bool) -> Vec<String> {
         return Vec::new();
     }
     parse_multi_sz(&buf)
+}
+
+/// Some peripherals expose the same USB serial under separate wired and receiver PIDs.
+pub(super) fn usb_sibling_name(vendor: u16, product: u16, serial: &str) -> Option<String> {
+    if serial.trim().is_empty() || serial.contains('&') {
+        return None;
+    }
+    let prefix = format!("USB\\VID_{vendor:04X}&PID_");
+    let mut sibling = None;
+    for id in query_cm_device_ids("USB", false) {
+        let upper = id.to_ascii_uppercase();
+        let Some((pid, instance)) = upper.strip_prefix(&prefix).and_then(|s| s.split_once('\\'))
+        else {
+            continue;
+        };
+        if pid.len() == 4
+            && instance.eq_ignore_ascii_case(serial)
+            && u16::from_str_radix(pid, 16).is_ok_and(|p| p != product)
+        {
+            if sibling.is_some() {
+                return None;
+            }
+            sibling = Some(id);
+        }
+    }
+    let (node, _) = locate_devnode(&sibling?)?;
+    read_devnode_string_prop(
+        node,
+        &windows_sys::Win32::Devices::Properties::DEVPKEY_Device_BusReportedDeviceDesc,
+    )
 }
 
 fn parse_multi_sz(buf: &[u16]) -> Vec<String> {
@@ -389,6 +422,8 @@ struct PowerBtInner {
     provider: Arc<dyn BluetoothPnPProvider>,
     cache: Mutex<CachedBtDevices>,
     notify_state: Mutex<BtNotifyTracker>,
+    bt_tracker: Mutex<BluetoothWatcherTracker>,
+    watcher_enabled: AtomicBool,
     restart_attempts: Mutex<u32>,
     single_flight: Arc<SingleFlightPnP>,
     events: Arc<EventQueue<M05Event>>,
@@ -447,6 +482,8 @@ impl PowerBtMonitorHost {
                     fetched_at: None,
                 }),
                 notify_state: Mutex::new(BtNotifyTracker::default()),
+                bt_tracker: Mutex::new(BluetoothWatcherTracker::new()),
+                watcher_enabled: AtomicBool::new(false),
                 restart_attempts: Mutex::new(0),
                 single_flight: Arc::new(SingleFlightPnP::default()),
                 events: acquire_m05_session_queue(session),
@@ -536,6 +573,7 @@ impl PowerBtMonitorHost {
 
     /// Schedules a cancel-safe exponential-backoff WinRT `DeviceWatcher` restart + watcher loop.
     pub fn try_schedule_restart(&self) {
+        self.inner.watcher_enabled.store(true, Ordering::Release);
         let mut guard = self.watcher_abort.lock();
         if guard.is_some() || self.cancel.is_cancelled() {
             return;
@@ -550,6 +588,85 @@ impl PowerBtMonitorHost {
             run_bt_watcher_actor(inner, cancel, abort_slot).await;
         });
         *guard = Some(handle.abort_handle());
+    }
+
+    /// Executes a Bluetooth watcher control or synthetic test command (`0..=6`).
+    pub fn watcher_command(&self, op: u32, id: &str, name: &str) -> i64 {
+        match op {
+            0 => self.stop_watcher(),
+            1 => self.start_os_watcher(),
+            2 => self.start_synthetic_watcher(),
+            3 => self.complete_watcher_enum(),
+            4 => self.record_watcher_added(id, name),
+            5 => self.record_watcher_removed(id),
+            6 => self
+                .inner
+                .bt_tracker
+                .lock()
+                .next_restart_delay_ms()
+                .and_then(|ms| i64::try_from(ms).ok())
+                .unwrap_or(-1),
+            _ => i64::from(
+                self.inner
+                    .bt_tracker
+                    .lock()
+                    .is_initial_enumeration_complete(),
+            ),
+        }
+    }
+
+    fn stop_watcher(&self) -> i64 {
+        self.inner.watcher_enabled.store(false, Ordering::Release);
+        if let Some(abort) = self.watcher_abort.lock().take() {
+            abort.abort();
+        }
+        self.inner.bt_tracker.lock().reset(true);
+        *self.inner.restart_attempts.lock() = 0;
+        0
+    }
+
+    fn start_os_watcher(&self) -> i64 {
+        self.inner.bt_tracker.lock().reset(false);
+        self.try_schedule_restart();
+        0
+    }
+
+    fn start_synthetic_watcher(&self) -> i64 {
+        if let Some(abort) = self.watcher_abort.lock().take() {
+            abort.abort();
+        }
+        self.inner.watcher_enabled.store(true, Ordering::Release);
+        self.inner.bt_tracker.lock().reset(true);
+        0
+    }
+
+    fn complete_watcher_enum(&self) -> i64 {
+        if !self.inner.watcher_enabled.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.inner.bt_tracker.lock().on_enumeration_completed();
+        *self.inner.restart_attempts.lock() = 0;
+        1
+    }
+
+    fn record_watcher_added(&self, id: &str, name: &str) -> i64 {
+        let mut tracker = self.inner.bt_tracker.lock();
+        if self.inner.watcher_enabled.load(Ordering::Acquire)
+            && let Some(dev) = tracker.on_added(id, name)
+        {
+            emit_bt_connection(&self.inner.events, true, dev);
+        }
+        i64::from(tracker.is_initial_enumeration_complete())
+    }
+
+    fn record_watcher_removed(&self, id: &str) -> i64 {
+        let mut tracker = self.inner.bt_tracker.lock();
+        if self.inner.watcher_enabled.load(Ordering::Acquire)
+            && let Some(dev) = tracker.on_removed(id)
+        {
+            emit_bt_connection(&self.inner.events, false, dev);
+        }
+        i64::from(tracker.is_initial_enumeration_complete())
     }
 
     /// Applies one notification state machine command (`0 = TryShow`, `1 = MarkDismissed`, `2 = SetAutoDismissMs`).
@@ -709,9 +826,10 @@ async fn run_bt_watcher_actor(
     let _reset = WatcherAbortReset(abort_slot);
     let notifier = cancel.notifier();
     tokio::task::yield_now().await;
-    while !cancel.is_cancelled() {
+    while !cancel.is_cancelled() && inner.watcher_enabled.load(Ordering::Acquire) {
+        inner.bt_tracker.lock().reset(false);
         let stopped_notify = Arc::new(tokio::sync::Notify::new());
-        if let Some(watcher_guard) = start_bt_device_watcher(&inner.events, &stopped_notify) {
+        if let Some(watcher_guard) = start_bt_device_watcher(&inner, &stopped_notify) {
             let started_at = Instant::now();
             tokio::select! {
                 () = notifier.notified() => {
@@ -723,6 +841,9 @@ async fn run_bt_watcher_actor(
                     reset_attempts_if_healthy(&inner.restart_attempts, started_at, BT_HEALTHY_UPTIME_RESET);
                 }
             }
+        }
+        if !inner.watcher_enabled.load(Ordering::Acquire) {
+            break;
         }
         let Some(delay) = next_bt_restart_delay(&inner.restart_attempts) else {
             break;
@@ -736,16 +857,43 @@ async fn run_bt_watcher_actor(
 
 struct WatcherGuard {
     watcher: DeviceWatcher,
-    added_tok: i64,
-    removed_tok: i64,
-    stopped_tok: i64,
+    added_tok: Option<i64>,
+    updated_tok: Option<i64>,
+    removed_tok: Option<i64>,
+    enum_tok: Option<i64>,
+    stopped_tok: Option<i64>,
+}
+
+impl WatcherGuard {
+    const fn new(watcher: DeviceWatcher) -> Self {
+        Self {
+            watcher,
+            added_tok: None,
+            updated_tok: None,
+            removed_tok: None,
+            enum_tok: None,
+            stopped_tok: None,
+        }
+    }
 }
 
 impl Drop for WatcherGuard {
     fn drop(&mut self) {
-        let _ = self.watcher.RemoveAdded(self.added_tok);
-        let _ = self.watcher.RemoveRemoved(self.removed_tok);
-        let _ = self.watcher.RemoveStopped(self.stopped_tok);
+        if let Some(tok) = self.added_tok {
+            let _ = self.watcher.RemoveAdded(tok);
+        }
+        if let Some(tok) = self.updated_tok {
+            let _ = self.watcher.RemoveUpdated(tok);
+        }
+        if let Some(tok) = self.removed_tok {
+            let _ = self.watcher.RemoveRemoved(tok);
+        }
+        if let Some(tok) = self.enum_tok {
+            let _ = self.watcher.RemoveEnumerationCompleted(tok);
+        }
+        if let Some(tok) = self.stopped_tok {
+            let _ = self.watcher.RemoveStopped(tok);
+        }
         let _ = self.watcher.Stop();
     }
 }
@@ -763,42 +911,49 @@ pub struct BtNotifyCommandInput<'a> {
     pub device_json: &'a str,
 }
 
-fn start_bt_device_watcher(
-    events: &Arc<EventQueue<M05Event>>,
-    stopped_notify: &Arc<tokio::sync::Notify>,
-) -> Option<WatcherGuard> {
-    let aqs =
-        HSTRING::from("System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\"");
-    let watcher = DeviceInformation::CreateWatcherAqsFilter(&aqs).ok()?;
-    let added_tok = attach_watcher_added(&watcher, events)?;
-    let Some(removed_tok) = attach_watcher_removed(&watcher, events) else {
-        let _ = watcher.RemoveAdded(added_tok);
-        return None;
-    };
-    let Some(stopped_tok) = attach_watcher_stopped(&watcher, events, stopped_notify) else {
-        let _ = watcher.RemoveAdded(added_tok);
-        let _ = watcher.RemoveRemoved(removed_tok);
-        return None;
-    };
-    if watcher.Start().is_err() {
-        let _ = watcher.RemoveAdded(added_tok);
-        let _ = watcher.RemoveRemoved(removed_tok);
-        let _ = watcher.RemoveStopped(stopped_tok);
-        return None;
-    }
-    Some(WatcherGuard {
-        watcher,
-        added_tok,
-        removed_tok,
-        stopped_tok,
-    })
+fn emit_bt_connection(events: &EventQueue<M05Event>, connected: bool, dev: ConnectedBtDevice) {
+    let _ = events.push(M05Event::BtDeviceConnection {
+        connected,
+        id: dev.id,
+        name: dev.name,
+        device_type: dev.device_type as i32,
+    });
 }
 
-fn attach_watcher_added(
-    watcher: &DeviceWatcher,
-    events: &Arc<EventQueue<M05Event>>,
-) -> Option<i64> {
-    let ev = Arc::clone(events);
+fn create_connected_aep_bt_watcher() -> Option<DeviceWatcher> {
+    let aqs = HSTRING::from(
+        "System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\" \
+         AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True",
+    );
+    DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
+        &aqs,
+        None,
+        DeviceInformationKind::AssociationEndpoint,
+    )
+    .ok()
+}
+
+fn start_bt_device_watcher(
+    inner: &Arc<PowerBtInner>,
+    stopped_notify: &Arc<tokio::sync::Notify>,
+) -> Option<WatcherGuard> {
+    let watcher = create_connected_aep_bt_watcher()?;
+    let mut guard = WatcherGuard::new(watcher);
+    guard.added_tok = Some(attach_watcher_added(&guard.watcher, inner)?);
+    guard.updated_tok = Some(attach_watcher_updated(&guard.watcher, inner)?);
+    guard.removed_tok = Some(attach_watcher_removed(&guard.watcher, inner)?);
+    guard.enum_tok = Some(attach_watcher_enum_completed(&guard.watcher, inner)?);
+    guard.stopped_tok = Some(attach_watcher_stopped(
+        &guard.watcher,
+        &inner.events,
+        stopped_notify,
+    )?);
+    guard.watcher.Start().ok()?;
+    Some(guard)
+}
+
+fn attach_watcher_added(watcher: &DeviceWatcher, inner: &Arc<PowerBtInner>) -> Option<i64> {
+    let st = Arc::clone(inner);
     watcher
         .Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
             move |_, info: Ref<'_, DeviceInformation>| {
@@ -806,18 +961,71 @@ fn attach_watcher_added(
                     .as_ref()
                     .and_then(|d| d.Id().ok())
                     .map_or_else(String::new, |s| s.to_string_lossy());
-                let _ = ev.push(M05Event::BtWatcherEvent { event: "added", id });
+                let name = info
+                    .as_ref()
+                    .and_then(|d| d.Name().ok())
+                    .map_or_else(String::new, |s| s.to_string_lossy());
+                let _ = st.events.push(M05Event::BtWatcherEvent {
+                    event: "added",
+                    id: id.clone(),
+                });
+                if st.watcher_enabled.load(Ordering::Acquire)
+                    && let Some(dev) = st.bt_tracker.lock().on_added(&id, &name)
+                {
+                    emit_bt_connection(&st.events, true, dev);
+                }
                 Ok(())
             },
         ))
         .ok()
 }
 
-fn attach_watcher_removed(
-    watcher: &DeviceWatcher,
-    events: &Arc<EventQueue<M05Event>>,
-) -> Option<i64> {
-    let ev = Arc::clone(events);
+fn read_update_bool(upd: &DeviceInformationUpdate, key: &str) -> Option<bool> {
+    let val = upd.Properties().ok()?.Lookup(&HSTRING::from(key)).ok()?;
+    val.cast::<IPropertyValue>().ok()?.GetBoolean().ok()
+}
+
+fn read_update_string(upd: &DeviceInformationUpdate, key: &str) -> Option<String> {
+    let val = upd.Properties().ok()?.Lookup(&HSTRING::from(key)).ok()?;
+    val.cast::<IPropertyValue>()
+        .ok()?
+        .GetString()
+        .ok()
+        .map(|s| s.to_string_lossy())
+}
+
+fn attach_watcher_updated(watcher: &DeviceWatcher, inner: &Arc<PowerBtInner>) -> Option<i64> {
+    let st = Arc::clone(inner);
+    watcher
+        .Updated(
+            &TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(
+                move |_, upd: Ref<'_, DeviceInformationUpdate>| {
+                    let Some(d) = upd.as_ref() else {
+                        return Ok(());
+                    };
+                    let id = d
+                        .Id()
+                        .ok()
+                        .map_or_else(String::new, |s| s.to_string_lossy());
+                    let is_conn = read_update_bool(d, "System.Devices.Aep.IsConnected");
+                    let disp = read_update_string(d, "System.ItemNameDisplay");
+                    if st.watcher_enabled.load(Ordering::Acquire)
+                        && let Some((conn, dev)) =
+                            st.bt_tracker
+                                .lock()
+                                .on_updated(&id, is_conn, disp.as_deref())
+                    {
+                        emit_bt_connection(&st.events, conn, dev);
+                    }
+                    Ok(())
+                },
+            ),
+        )
+        .ok()
+}
+
+fn attach_watcher_removed(watcher: &DeviceWatcher, inner: &Arc<PowerBtInner>) -> Option<i64> {
+    let st = Arc::clone(inner);
     watcher
         .Removed(
             &TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(
@@ -826,14 +1034,37 @@ fn attach_watcher_removed(
                         .as_ref()
                         .and_then(|d| d.Id().ok())
                         .map_or_else(String::new, |s| s.to_string_lossy());
-                    let _ = ev.push(M05Event::BtWatcherEvent {
+                    let _ = st.events.push(M05Event::BtWatcherEvent {
                         event: "removed",
-                        id,
+                        id: id.clone(),
                     });
+                    if st.watcher_enabled.load(Ordering::Acquire)
+                        && let Some(dev) = st.bt_tracker.lock().on_removed(&id)
+                    {
+                        emit_bt_connection(&st.events, false, dev);
+                    }
                     Ok(())
                 },
             ),
         )
+        .ok()
+}
+
+fn attach_watcher_enum_completed(
+    watcher: &DeviceWatcher,
+    inner: &Arc<PowerBtInner>,
+) -> Option<i64> {
+    let st = Arc::clone(inner);
+    watcher
+        .EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(
+            move |_, _| {
+                if st.watcher_enabled.load(Ordering::Acquire) {
+                    st.bt_tracker.lock().on_enumeration_completed();
+                    *st.restart_attempts.lock() = 0;
+                }
+                Ok(())
+            },
+        ))
         .ok()
 }
 

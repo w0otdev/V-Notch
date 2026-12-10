@@ -21,7 +21,7 @@ public partial class SettingsWindow
         string selected = TranslationModelCatalog.Normalize(_settings.TranslationModelId);
         PopulateTranslationModelChoices(selected);
         SelectTranslationStore(selected);
-        RefreshTranslationModelDetails();
+        RefreshTranslationModelDetailsCore(refreshChoices: false);
         if (!_translationHardwareStarted && !IsDeferringBackgroundInitialization)
         {
             _translationHardwareStarted = true;
@@ -35,7 +35,7 @@ public partial class SettingsWindow
         catch { _translationHardware = new(0, 0, Environment.ProcessorCount, ""); }
         if (_translationWindowClosed || Dispatcher.HasShutdownStarted) return;
         PopulateTranslationModelChoices(_translationStore.Profile.Id);
-        RefreshTranslationModelDetails();
+        RefreshTranslationModelDetailsCore(refreshChoices: false);
     }
 
     private void PopulateTranslationModelChoices(string selected)
@@ -74,7 +74,9 @@ public partial class SettingsWindow
         PushLivePreview();
     }
 
-    internal void RefreshTranslationModelDetails()
+    internal void RefreshTranslationModelDetails() => RefreshTranslationModelDetailsCore(refreshChoices: true);
+
+    private void RefreshTranslationModelDetailsCore(bool refreshChoices)
     {
         var model = _translationStore.Profile;
         TranslationModelTitle.Text = Loc.Get("translation.modelTitle");
@@ -103,7 +105,8 @@ public partial class SettingsWindow
             TranslationModelHint.Text = model.DisplayName + " · " + FormatTranslationBytes(_translationStore.TotalBytes);
             TranslationModelFitHint.Text = "";
         }
-        if (TranslationModelCombo.ItemsSource != null) PopulateTranslationModelChoices(model.Id);
+        if (refreshChoices && TranslationModelCombo.ItemsSource != null)
+            PopulateTranslationModelChoices(model.Id);
     }
 
     private void TranslationModelDetails_Click(object sender, RoutedEventArgs e) =>

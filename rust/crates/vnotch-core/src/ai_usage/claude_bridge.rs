@@ -40,6 +40,9 @@ pub struct ClaudeBridgeSetupStatus {
     pub matches_bridge_command: bool,
     /// Whether custom API key/token/URL overrides are present.
     pub has_custom_api_endpoint: bool,
+    /// Whether the owned bridge script is missing, unreadable, or differs from this version.
+    #[serde(default)]
+    pub needs_repair: bool,
 }
 
 #[derive(Default)]
@@ -304,10 +307,10 @@ fn parse_settings_object(
     };
     let clean = strip_jsonc_comments_and_trailing_commas(raw);
     let val: serde_json::Value = serde_json::from_str(&clean)
-        .map_err(|_| VnCoreError::Failure("Invalid Claude settings.".to_owned()))?;
+        .map_err(|_| VnCoreError::InvalidArg("Invalid Claude settings."))?;
     match val {
         serde_json::Value::Object(map) => Ok(map),
-        _ => Err(VnCoreError::Failure("Invalid Claude settings.".to_owned())),
+        _ => Err(VnCoreError::InvalidArg("Invalid Claude settings.")),
     }
 }
 
@@ -383,6 +386,7 @@ pub fn inspect_claude_settings_json(
         has_status_line,
         matches_bridge_command: matches_bridge,
         has_custom_api_endpoint: has_custom_endpoint(&settings),
+        needs_repair: false,
     }
 }
 

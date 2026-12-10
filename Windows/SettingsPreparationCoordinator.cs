@@ -80,7 +80,11 @@ internal sealed class SettingsPreparationCoordinator(Dispatcher dispatcher, Func
         var prepared = _preparedSettingsWindow;
         _preparedSettingsWindow = null;
         _preparedSettingsSnapshot = null;
-        prepared?.Close();
+        if (prepared != null)
+        {
+            prepared.Close();
+            ServicePrewarmer.ScheduleWorkingSetTrim();
+        }
     }
 
     private async Task<bool> WaitForSettingsPreparationIdleAsync(int generation)

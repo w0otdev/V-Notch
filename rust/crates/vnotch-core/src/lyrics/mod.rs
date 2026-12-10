@@ -6,6 +6,9 @@ pub mod krc;
 pub mod matching;
 pub mod parser;
 pub mod provider;
+pub mod provider_formats;
+pub mod provider_scrapers;
+pub mod timeline;
 
 pub use brightness::apply_brightness_bgra;
 pub use cache::BoundedLruCache;
@@ -21,5 +24,20 @@ pub use parser::{
     parse_lrc_mux_response, parse_lyrics, try_parse_lrc_line,
 };
 pub use provider::{
-    LyricsProvider, generate_search_candidates, normalize_provider_order, parse_provider_order,
+    LYRICS_PROVIDER_COUNT, LyricsProvider, LyricsRaceArbiter, LyricsSyncTier, classify_sync_tier,
+    generate_search_candidates, normalize_provider_order, parse_provider_order,
+};
+pub use provider_formats::{
+    ProviderPayloadResult, parse_musixmatch_richsync_str, parse_structured_lyrics_payload,
+};
+pub use provider_scrapers::{
+    LyricsLookupMeta, MusixmatchMacroResult, extract_genius_lyrics_html, extract_genius_song_url,
+    extract_megalobiz_href, extract_megalobiz_lrc, extract_ytm_lyrics_browse_id,
+    extract_ytm_search_video_id, lyrics_candidate_matches, lyrics_payload_matches,
+    parse_musixmatch_macro_payload, parse_musixmatch_richsync_envelope, parse_plain_lyrics_lines,
+    parse_simpmusic_payload, parse_ytm_browse_lyrics, select_catalog_track_id,
+};
+pub use timeline::{
+    LYRIC_TIMELINE_FLAG_PLAYING, LYRIC_TIMELINE_FLAG_WORD_KARAOKE, LyricTimelineEval,
+    eval_lyric_timeline, find_active_lyric_index,
 };

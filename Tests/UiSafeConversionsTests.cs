@@ -41,10 +41,28 @@ public sealed class UiSafeConversionsTests
             Assert.False(string.IsNullOrWhiteSpace(lateNight));
             Assert.StartsWith(prefix + "\n", midnight, StringComparison.Ordinal);
 
-            if (lang is "en" or "zh" or "ko" or "ru")
+            if (lang == "en")
             {
                 Assert.Equal($"{prefix}\nTwelve\n{oclock}", midnight);
                 Assert.Equal($"{prefix}\nEleven\nFifty Nine", lateNight);
+            }
+            else if (lang == "zh")
+            {
+                string zhOclock = string.IsNullOrEmpty(oclock) ? "点整" : oclock;
+                Assert.Equal($"{prefix}\n十二{zhOclock}", midnight);
+                Assert.Equal($"{prefix}\n十一点\n五十九分", lateNight);
+            }
+            else if (lang == "ko")
+            {
+                string koMidnight = string.IsNullOrEmpty(oclock) ? $"{prefix}\n열두시" : $"{prefix}\n열두시\n{oclock}";
+                Assert.Equal(koMidnight, midnight);
+                Assert.Equal($"{prefix}\n열한시\n오십구분", lateNight);
+            }
+            else if (lang == "ru")
+            {
+                string ruMidnight = string.IsNullOrEmpty(oclock) ? $"{prefix}\nдвенадцать часов" : $"{prefix}\nдвенадцать часов\n{oclock}";
+                Assert.Equal(ruMidnight, midnight);
+                Assert.Equal($"{prefix}\nодиннадцать часов\nпятьдесят девять", lateNight);
             }
         }
         finally

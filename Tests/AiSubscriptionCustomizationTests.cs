@@ -69,7 +69,7 @@ public sealed class AiSubscriptionCustomizationTests
         {
             AiUsageShowCodex = false, AiUsageClaudeFirst = true, AiUsageCompact = true,
             AiUsageShowUsedPercent = true, AiUsageShowWeekly = false, AiUsageShowResets = false,
-            AiUsageShowPlan = false, AiUsageShowLogos = false, AiUsageShowAccount = false,
+            AiUsageShowPlan = false, AiUsageShowLogos = false,
             AiUsageStatusColors = false, AiUsageCodexColor = "#abcdef", AiUsageClaudeColor = "#326BFF",
             AiUsageBarHeight = 9, AiUsageMotionIntensity = 35
         };
@@ -97,7 +97,7 @@ public sealed class AiSubscriptionCustomizationTests
             {
                 AiUsageShowCodex = false, AiUsageClaudeFirst = true, AiUsageShowUsedPercent = true,
                 AiUsageShowWeekly = false, AiUsageShowResets = false, AiUsageShowLogos = false,
-                AiUsageShowAccount = false, AiUsageShowPlan = false, AiUsageStatusColors = false,
+                AiUsageShowPlan = false, AiUsageStatusColors = false,
                 AiUsageClaudeColor = "#326BFF", AiUsageBarHeight = 9, AiUsageMotionIntensity = 0
             });
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -121,10 +121,7 @@ public sealed class AiSubscriptionCustomizationTests
                 0, 1 / VisualTreeHelper.GetDpi(fill).DpiScaleX);
             Assert.Equal(Color.FromRgb(0x32, 0x6B, 0xFF), Assert.IsType<SolidColorBrush>(fill.Background).Color);
             Assert.Equal("5h", AiUsageWidgetTestUi.Text(block, "SubscriptionPlan"));
-            string tooltip = Assert.IsType<string>(block.ToolTip);
-            Assert.DoesNotContain("private-", tooltip);
-            Assert.DoesNotContain("Resets", tooltip);
-            Assert.DoesNotContain("7 days", tooltip);
+            Assert.Null(block.ToolTip);
 
             var details = new AiUsageNotchView();
             details.Present(new("Codex", AiUsageState.Ready), claude, now);

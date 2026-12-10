@@ -55,11 +55,18 @@ public sealed class AiUsagePageTransitionTests
                     "incoming view shown by the transition dispatcher", ct);
                 Assert.Equal(Visibility.Visible, incoming.Visibility);
                 Assert.False(incoming.IsHitTestVisible);
-                Assert.InRange(incoming.RenderTransform.Value.M11, 0.969, 0.999);
+                if (target == NotchView.Media)
+                    Assert.Equal(1, incoming.RenderTransform.Value.M11, 8);
+                else
+                    Assert.InRange(incoming.RenderTransform.Value.M11, 0.969, 0.999);
                 Assert.Equal(Visibility.Visible, outgoing.Visibility);
                 var elapsed = Stopwatch.StartNew();
-                await WpfFrameWaiter.UntilAsync(() => elapsed.ElapsedMilliseconds >= 100, "transition frame", ct);
-                Capture(window, island, $"{target}-transition");
+                foreach (int milliseconds in new[] { 100, 200, 300 })
+                {
+                    await WpfFrameWaiter.UntilAsync(() => elapsed.ElapsedMilliseconds >= milliseconds, "transition frame", ct);
+                    if (target == NotchView.Media) Assert.Equal(1, incoming.RenderTransform.Value.M11, 8);
+                    Capture(window, island, $"{target}-transition-{milliseconds}");
+                }
                 await WpfFrameWaiter.UntilAsync(() => !coordinator.IsTransitionActive, "view settled", ct);
                 Assert.Equal(target, coordinator.CurrentView);
                 Assert.Equal(1, incoming.Opacity);

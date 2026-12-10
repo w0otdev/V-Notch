@@ -1,6 +1,4 @@
 using System.IO;
-using System.Net;
-using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
 using VNotch.Services;
@@ -32,101 +30,51 @@ public sealed class TranslationStoreAndIntegrityTests
         }
         finally
         {
-            if (Directory.Exists(store.Root)) Directory.Delete(store.Root, recursive: true);
+            if (Directory.Exists(store.Root))
+            {
+                Directory.Delete(store.Root, recursive: true);
+            }
         }
     }
 
     [Fact]
-    public async Task TranslationModelStore_DownloadAsync_ProtectsRootWhileDownloadInProgress()
+    public async Task TranslationModelStore_ImportVerifyAndProtectionLease_WorkThroughNativeBackend()
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), "V-Notch-Tests", Guid.NewGuid().ToString("N"));
+        string stageRoot = Path.Combine(Path.GetTempPath(), "V-Notch-Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stageRoot);
         byte[] payload = "test-model-bytes"u8.ToArray();
         string sha256 = Convert.ToHexString(SHA256.HashData(payload));
         var asset = new TranslationModelStore.Asset("test.gguf", "test.gguf", payload.Length, sha256);
-        var profile = CloneProfileWithAssets(TranslationModelProfile.QwenInstruct, asset);
-
-        var enteredDownload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseDownload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        using var handler = new ControlledHttpMessageHandler(async ct =>
-        {
-            enteredDownload.TrySetResult();
-            await releaseDownload.Task.WaitAsync(ct);
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new ByteArrayContent(payload)
-            };
-        });
-        using var client = new HttpClient(handler);
-        var privacy = CreatePermissivePrivacy();
-        var store = new TranslationModelStore(root: tempRoot, client: client, profile: profile, privacy: privacy);
+        var profile = new TranslationModelProfile("test-native-store", "owner/repo", "rev1", [asset]) { IsLite = true };
+        var store = new TranslationModelStore(root: tempRoot, profile: profile);
 
         try
         {
             Assert.False(IsProtectedPath(store.Root));
-
-            Task downloadTask = store.DownloadAsync(progress: null, CancellationToken.None);
-            await enteredDownload.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
-            Assert.True(IsProtectedPath(store.Root));
-
-            releaseDownload.TrySetResult();
-            await downloadTask;
-
-            Assert.False(IsProtectedPath(store.Root));
-        }
-        finally
-        {
-            releaseDownload.TrySetResult();
-            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
-        }
-    }
-
-    [Fact]
-    public async Task TranslationModelStore_DownloadAsync_ReportsCompletedOnlyAfterPostDownloadWork()
-    {
-        string tempRoot = Path.Combine(Path.GetTempPath(), "V-Notch-Tests", Guid.NewGuid().ToString("N"));
-        byte[] payload = "stage-ordering-model-bytes"u8.ToArray();
-        string sha256 = Convert.ToHexString(SHA256.HashData(payload));
-        var asset = new TranslationModelStore.Asset("test.gguf", "test.gguf", payload.Length, sha256);
-        var profile = CloneProfileWithAssets(TranslationModelProfile.QwenInstruct, asset);
-
-        using var handler = new ControlledHttpMessageHandler(_ =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            using (AppFileCleanupService.Protect(store.Root))
             {
-                Content = new ByteArrayContent(payload),
-            }));
-        using var client = new HttpClient(handler);
-        var store = new TranslationModelStore(root: tempRoot, client: client, profile: profile, privacy: CreatePermissivePrivacy());
-
-        var stages = new List<TranslationDownloadStage>();
-        bool? installedWhenCompletedReported = null;
-        var details = new SyncProgress<TranslationDownloadProgress>(p =>
-        {
-            stages.Add(p.Stage);
-            if (p.Stage == TranslationDownloadStage.Completed)
-            {
-                installedWhenCompletedReported = store.IsInstalled;
+                Assert.True(IsProtectedPath(store.Root));
             }
-        });
 
-        try
-        {
-            await store.DownloadAsync(progress: null, CancellationToken.None, details);
+            Assert.False(IsProtectedPath(store.Root));
+            await File.WriteAllBytesAsync(Path.Combine(stageRoot, "test.gguf"), payload);
+            await store.ImportAsync(stageRoot, CancellationToken.None);
             Assert.True(store.IsInstalled);
-            Assert.Equal(TranslationDownloadStage.Completed, stages[^1]);
-            Assert.Equal(1, stages.Count(s => s == TranslationDownloadStage.Completed));
-            Assert.True(installedWhenCompletedReported);
+            await store.VerifyAsync(CancellationToken.None);
         }
         finally
         {
-            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
-        }
-    }
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
 
-    private sealed class SyncProgress<T>(Action<T> handler) : IProgress<T>
-    {
-        public void Report(T value) => handler(value);
+            if (Directory.Exists(stageRoot))
+            {
+                Directory.Delete(stageRoot, recursive: true);
+            }
+        }
     }
 
     private static bool IsProtectedPath(string path)
@@ -178,49 +126,9 @@ public sealed class TranslationStoreAndIntegrityTests
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             isCustomProp?.GetSetMethod(nonPublic: true)?.Invoke(profile, [true]);
         }
+
         Assert.Equal(id, profile.Id);
         Assert.True(profile.IsCustom);
         return profile;
-    }
-
-    private static TranslationModelProfile CloneProfileWithAssets(TranslationModelProfile baseProfile, params TranslationModelStore.Asset[] assets)
-    {
-        var ctor = typeof(TranslationModelProfile)
-            .GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-            .OrderByDescending(c => c.GetParameters().Length)
-            .First();
-
-        var parameters = ctor.GetParameters();
-        var args = new object?[parameters.Length];
-        for (int i = 0; i < parameters.Length; i++)
-        {
-            var param = parameters[i];
-            if (param.ParameterType == typeof(TranslationModelStore.Asset[]))
-            {
-                args[i] = assets;
-            }
-            else
-            {
-                var prop = typeof(TranslationModelProfile).GetProperty(
-                    param.Name!,
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.IgnoreCase);
-                args[i] = prop != null ? prop.GetValue(baseProfile) : (param.HasDefaultValue ? param.DefaultValue : null);
-            }
-        }
-
-        return (TranslationModelProfile)ctor.Invoke(args);
-    }
-
-    private static NetworkPrivacy CreatePermissivePrivacy()
-    {
-        var privacy = new NetworkPrivacy();
-        privacy.Apply(new VNotch.Models.NotchSettings { EnableLocalOnlyMode = false });
-        return privacy;
-    }
-
-    private sealed class ControlledHttpMessageHandler(Func<CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            responder(cancellationToken);
     }
 }

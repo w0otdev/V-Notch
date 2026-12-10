@@ -58,6 +58,7 @@ public partial class SettingsWindow
     private double _scrollTarget;
     internal bool IsScrollAnimating => _isScrollAnimating;
     private bool _isScrollAnimating;
+    private double _lastSmoothScrollOffset = double.NaN;
     private long _lastScrollTickTimestamp;
     private const double ScrollFriction = 0.82;
     private const double ScrollSensitivity = 1.2;
@@ -85,11 +86,36 @@ public partial class SettingsWindow
 
     private void SettingsScrollViewer_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
+        if (e.OriginalSource == SettingsScrollViewer && _isScrollAnimating && Math.Abs(e.VerticalChange) > 0.01)
+        {
+            if (double.IsNaN(_lastSmoothScrollOffset) || Math.Abs(e.VerticalOffset - _lastSmoothScrollOffset) > 1.5)
+            {
+                StopSmoothScroll();
+            }
+        }
+        UpdateViewportFadeBars();
         UpdateAiUsageStickyPreview();
         if (e.OriginalSource == SettingsScrollViewer &&
             (e.ViewportHeightChange != 0 || e.ViewportWidthChange != 0 || e.ExtentHeightChange != 0 ||
              e.VerticalOffset >= _nextRevealBelow || e.VerticalOffset <= _nextRevealAbove))
             RevealVisibleComponents();
+    }
+
+    internal void UpdateViewportFadeBars()
+    {
+        if (ViewportTopFade == null || ViewportBottomFade == null || SettingsScrollViewer == null)
+            return;
+        if (ChangelogPage?.Visibility == Visibility.Visible || SettingsScrollViewer.Visibility != Visibility.Visible)
+        {
+            ViewportTopFade.Opacity = 0;
+            ViewportBottomFade.Opacity = 0;
+            return;
+        }
+
+        double offset = SettingsScrollViewer.VerticalOffset;
+        double scrollable = SettingsScrollViewer.ScrollableHeight;
+        ViewportTopFade.Opacity = scrollable > 1 ? Math.Clamp(offset / 24.0, 0.0, 1.0) : 0.0;
+        ViewportBottomFade.Opacity = scrollable > 1 ? Math.Clamp((scrollable - offset) / 24.0, 0.0, 1.0) : 0.0;
     }
 
     internal void SettingsScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -138,6 +164,7 @@ public partial class SettingsWindow
     {
         _scrollVelocity = 0;
         _scrollTarget = 0;
+        _lastSmoothScrollOffset = double.NaN;
         if (!_isScrollAnimating) return;
         _isScrollAnimating = false;
         CompositionTarget.Rendering -= SmoothScroll_Tick;
@@ -196,6 +223,7 @@ public partial class SettingsWindow
         _ = vn_ui_smooth_scroll_step_v2(in req, out var step);
 
         _scrollVelocity = step.NextVelocity;
+        _lastSmoothScrollOffset = step.NextOffset;
         SettingsScrollViewer.ScrollToVerticalOffset(step.NextOffset);
 
         if (step.Settled != 0)

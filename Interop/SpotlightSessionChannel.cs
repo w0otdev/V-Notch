@@ -14,6 +14,7 @@ internal sealed class SpotlightSessionChannel : IDisposable
     private readonly object _dispatchGate = new();
     private readonly object _gate = new();
     private readonly List<Action<string, JsonElement>> _handlers = [];
+    private Action<string, JsonElement>[] _handlerSnapshot = [];
     private readonly SpotlightEventSessionHandle _session;
     private CancellationTokenSource? _pumpCts;
     private int _activeWorkCount;
@@ -42,6 +43,7 @@ internal sealed class SpotlightSessionChannel : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _handlers.Add(handler);
+            _handlerSnapshot = [.. _handlers];
         }
 
         return new Subscription(this, handler);
@@ -74,19 +76,25 @@ internal sealed class SpotlightSessionChannel : IDisposable
         lock (_dispatchGate)
         {
             Action<string, JsonElement>[] snapshot;
-            string json;
+            JsonDocument? doc;
             lock (_gate)
             {
-                if (_disposed || _handlers.Count == 0)
+                if (_disposed || _handlerSnapshot.Length == 0)
                 {
                     return;
                 }
 
-                snapshot = [.. _handlers];
-                json = _session.PollEventsJson(DefaultMaxBatch);
+                snapshot = _handlerSnapshot;
+                doc = _session.PollEventsDoc(DefaultMaxBatch);
             }
 
-            DispatchEvents(json, snapshot);
+            using (doc)
+            {
+                if (doc is not null)
+                {
+                    DispatchDoc(doc, snapshot);
+                }
+            }
         }
     }
 
@@ -97,12 +105,12 @@ internal sealed class SpotlightSessionChannel : IDisposable
             Action<string, JsonElement>[] snapshot;
             lock (_gate)
             {
-                if (_disposed || _handlers.Count == 0)
+                if (_disposed || _handlerSnapshot.Length == 0)
                 {
                     return;
                 }
 
-                snapshot = [.. _handlers];
+                snapshot = _handlerSnapshot;
             }
 
             DispatchEvents(json, snapshot);
@@ -121,6 +129,7 @@ internal sealed class SpotlightSessionChannel : IDisposable
 
             _disposed = true;
             _handlers.Clear();
+            _handlerSnapshot = [];
             _activeWorkCount = 0;
             cts = _pumpCts;
             _pumpCts = null;
@@ -138,6 +147,11 @@ internal sealed class SpotlightSessionChannel : IDisposable
         }
 
         using var doc = JsonDocument.Parse(json);
+        DispatchDoc(doc, snapshot);
+    }
+
+    private static void DispatchDoc(JsonDocument doc, Action<string, JsonElement>[] snapshot)
+    {
         if (doc.RootElement.ValueKind != JsonValueKind.Array)
         {
             return;
@@ -192,6 +206,7 @@ internal sealed class SpotlightSessionChannel : IDisposable
         lock (_gate)
         {
             _handlers.Remove(handler);
+            _handlerSnapshot = _handlers.Count == 0 ? [] : [.. _handlers];
         }
     }
 

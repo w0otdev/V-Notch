@@ -62,6 +62,12 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: python .github/scripts/release_version.py
 
+      - name: Verify release notes before packaging
+        if: steps.validation.outputs.eligible == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.identity.outputs.version }}
+        run: python .github/scripts/release_version.py --notes "$RELEASE_VERSION" > /dev/null
+
   build-installer:
     needs: verify-validation
     if: needs.verify-validation.outputs.eligible == 'true'

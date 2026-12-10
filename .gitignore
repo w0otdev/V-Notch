@@ -79,6 +79,7 @@ update_loc.py
 update_settings.ps1
 *.md
 !/README.md
+!/CHANGELOG.md
 /docs
 !/docs/
 /docs/*
@@ -119,6 +120,8 @@ update_settings.ps1
 !/Tools/UpdateCompatibility/
 !/Tools/TranslationRuntime/
 !/Tools/MemoryProbe/
+!/Tools/WirelessBatteryBench/
+!/docs/WIRELESS_BATTERY.md
 !/docs/TRANSLATION_LITE.md
 /changes
 build-installer.ps1

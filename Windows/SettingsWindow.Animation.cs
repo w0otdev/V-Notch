@@ -99,6 +99,12 @@ public partial class SettingsWindow
         MainShell.Opacity = 1.0;
         MainShell.RenderTransformOrigin = new Point(0.5, 0.0);
         MainShell.Effect = null;
+        if (MainShellShadow != null)
+        {
+            MainShellShadow.BeginAnimation(OpacityProperty, null);
+            MainShellShadow.Effect = null;
+            MainShellShadow.Visibility = Visibility.Collapsed;
+        }
         MainShell.SnapsToDevicePixels = false;
         MainShell.UseLayoutRounding = false;
         this.SnapsToDevicePixels = false;
@@ -110,15 +116,20 @@ public partial class SettingsWindow
         double finalTop = Top;
 
         double targetStartLeft = notchLeft + notchW / 2.0 - ActualWidth / 2.0;
-        double startOffsetX = Math.Abs(targetStartLeft - finalLeft) >= 0.5 ? targetStartLeft - finalLeft : 0;
-        double startOffsetY = notchTop - finalTop;
+        // Keep the initial shell transform inside the HWND shadow margin so the top edge
+        // is never guillotined by the layered window bounds during the entrance spring.
+        double maxOffsetY = Math.Max(18.0, MainShell.Margin.Top);
+        double maxOffsetX = Math.Max(18.0, MainShell.Margin.Left);
+        double rawOffsetX = Math.Abs(targetStartLeft - finalLeft) >= 0.5 ? targetStartLeft - finalLeft : 0;
+        double startOffsetX = Math.Clamp(rawOffsetX, -maxOffsetX, maxOffsetX);
+        double startOffsetY = Math.Clamp(notchTop - finalTop, -maxOffsetY, maxOffsetY);
 
         ShellScale.ScaleX = startScaleX;
         ShellScale.ScaleY = startScaleY;
         ShellTranslate.X = startOffsetX;
         ShellTranslate.Y = startOffsetY;
-        MainShell.CornerRadius = new CornerRadius(startRadius);
-        FooterBar.CornerRadius = new CornerRadius(0, 0, startRadius, startRadius);
+        MainShell.CornerRadius = new CornerRadius(24);
+        FooterBar.CornerRadius = new CornerRadius(0, 0, 24, 24);
 
         var expandX = new DoubleAnimation(startScaleX, 1.0, totalDur)
         {
@@ -131,12 +142,6 @@ public partial class SettingsWindow
             EasingFunction = easeOutStrong
         };
         Timeline.SetDesiredFrameRate(expandY, fps);
-
-        var cornerAnim = new DoubleAnimation(startRadius, 24, totalDur)
-        {
-            EasingFunction = easeOut
-        };
-        Timeline.SetDesiredFrameRate(cornerAnim, fps);
 
         var moveY = new DoubleAnimation(startOffsetY, 0.0, totalDur)
         {
@@ -175,11 +180,11 @@ public partial class SettingsWindow
             if (_isClosing) return;
 
             Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => AttachEntranceShadow(fps)));
+            SchedulePostEntranceWork();
         };
 
         ShellScale.BeginAnimation(ScaleTransform.ScaleXProperty, expandX);
         ShellScale.BeginAnimation(ScaleTransform.ScaleYProperty, expandY);
-        this.BeginAnimation(ShellCornerRadiusProperty, cornerAnim);
         ShellTranslate.BeginAnimation(TranslateTransform.YProperty, moveY);
 
         AnimateEntranceContent(fps);
@@ -191,7 +196,12 @@ public partial class SettingsWindow
         MainShell.Effect = null;
         if (!(EnableShadowCheck?.IsChecked ?? _settings.EnableShadow))
         {
-            if (MainShellShadow != null) MainShellShadow.Effect = null;
+            if (MainShellShadow != null)
+            {
+                MainShellShadow.BeginAnimation(OpacityProperty, null);
+                MainShellShadow.Effect = null;
+                MainShellShadow.Visibility = Visibility.Collapsed;
+            }
             return;
         }
         if (_isClosing) return;
@@ -201,23 +211,27 @@ public partial class SettingsWindow
             return;
         }
 
-        var shadow = new System.Windows.Media.Effects.DropShadowEffect
-        {
-            Color = System.Windows.Media.Colors.Black,
-            BlurRadius = 30,
-            ShadowDepth = 0,
-            Opacity = 0.0
-        };
         if (MainShellShadow != null)
-            MainShellShadow.Effect = shadow;
-
-        var shadowFade = new DoubleAnimation(0.0, 0.42, TimeSpan.FromMilliseconds(180))
         {
-            EasingFunction = EntranceEaseOut
-        };
-        Timeline.SetDesiredFrameRate(shadowFade, fps);
+            var shadow = new System.Windows.Media.Effects.DropShadowEffect
+            {
+                Color = System.Windows.Media.Colors.Black,
+                BlurRadius = 30,
+                ShadowDepth = 0,
+                Opacity = 0.42
+            };
+            shadow.Freeze();
+            MainShellShadow.Effect = shadow;
+            MainShellShadow.Visibility = Visibility.Visible;
 
-        shadow.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, shadowFade);
+            var shadowFade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(180))
+            {
+                EasingFunction = EntranceEaseOut,
+                FillBehavior = FillBehavior.Stop
+            };
+            Timeline.SetDesiredFrameRate(shadowFade, fps);
+            MainShellShadow.BeginAnimation(OpacityProperty, shadowFade);
+        }
     }
 
     private void OnMouseReleasedBeforeShadow(object sender, MouseButtonEventArgs args)
@@ -237,18 +251,23 @@ public partial class SettingsWindow
         if (MainShellShadow == null) return;
         if (!enabled)
         {
+            MainShellShadow.BeginAnimation(OpacityProperty, null);
             MainShellShadow.Effect = null;
+            MainShellShadow.Visibility = Visibility.Collapsed;
             return;
         }
         if (IsLoaded && !_isClosing && MainShellShadow.Effect is not System.Windows.Media.Effects.DropShadowEffect)
         {
-            MainShellShadow.Effect = new System.Windows.Media.Effects.DropShadowEffect
+            var shadow = new System.Windows.Media.Effects.DropShadowEffect
             {
                 Color = System.Windows.Media.Colors.Black,
                 BlurRadius = 30,
                 ShadowDepth = 0,
                 Opacity = 0.42
             };
+            shadow.Freeze();
+            MainShellShadow.Effect = shadow;
+            MainShellShadow.Visibility = Visibility.Visible;
         }
     }
 
@@ -512,7 +531,11 @@ public partial class SettingsWindow
         AnimateSidebarMenuProgressiveBlur(contentDelay + 55, fps);
 
         if (SettingsScrollViewer.IsVisible && _revealingPage == null)
-            AnimateActivePanel(_activeNav, baseDelayMs: 200);
+        {
+            var (activeCard, activeTranslate) = GetSectionCardParts(_activeNav);
+            if (activeCard != null && activeTranslate != null)
+                AnimateEntranceItem(activeCard, activeTranslate, contentDelay + 80, applyBlur: false);
+        }
 
         AnimateEntranceItem(FooterBar, FooterTranslate, contentDelay + 120, applyBlur: true);
 

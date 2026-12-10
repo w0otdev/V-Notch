@@ -1,5 +1,6 @@
 //! O(1) bounded LRU slab cache for lyrics, Canvas URIs, Spotify artists, and video IDs.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -48,7 +49,11 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
     }
 
     /// Looks up `key` and moves it to the most-recently-used position.
-    pub fn get(&mut self, key: &K) -> Option<&V> {
+    pub fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let idx = *self.index.get(key)?;
         self.move_to_front(idx);
         self.slots[idx].as_ref().map(|s| &s.value)
@@ -95,7 +100,11 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
     }
 
     /// Removes `key` if present, returning its value.
-    pub fn remove(&mut self, key: &K) -> Option<V> {
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let idx = self.index.remove(key)?;
         self.detach(idx);
         let slot = self.slots[idx].take()?;
@@ -112,19 +121,15 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
         self.tail = None;
     }
 
-    /// Iterates live `(key, value)` pairs from most-recent to least-recent.
+    /// Iterates live `(key, value)` pairs from most-recent to least-recent without allocating.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        let mut items = Vec::with_capacity(self.index.len());
         let mut cursor = self.head;
-        while let Some(idx) = cursor {
-            if let Some(slot) = &self.slots[idx] {
-                items.push((&slot.key, &slot.value));
-                cursor = slot.next;
-            } else {
-                break;
-            }
-        }
-        items.into_iter()
+        std::iter::from_fn(move || {
+            let idx = cursor?;
+            let slot = self.slots.get(idx)?.as_ref()?;
+            cursor = slot.next;
+            Some((&slot.key, &slot.value))
+        })
     }
 
     fn move_to_front(&mut self, idx: usize) {

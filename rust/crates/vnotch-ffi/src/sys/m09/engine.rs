@@ -16,9 +16,9 @@ use vnotch_core::seam::Clock as _;
 use vnotch_core::settings::normalize;
 use vnotch_core::spotlight::{
     AppSearchIndex, HistoryFilterContext, LocaleNumberFormat, PreparedSpotlightQuery,
-    SYSTEM_CATALOG_ENTRIES, SearchCompleteness, SpotlightPreferencesModel, SpotlightResultKind,
-    SpotlightSearchItem, SpotlightUsageModel, VisibilityFlags, build_everything_query,
-    build_windows_scope, classify_everything_item_kind, compute_everything_final_score,
+    SYSTEM_CATALOG_ENTRIES, SpotlightPreferencesModel, SpotlightResultKind, SpotlightSearchItem,
+    SpotlightUsageModel, VisibilityFlags, build_everything_query, build_windows_scope,
+    classify_everything_item_kind, compute_everything_final_score,
     compute_everything_search_params, compute_preference_score, get_extension, get_file_name,
     is_explicit_path, is_unc_path, merge_provider_batches_with_cmp, normalize_wsearch_result_path,
     score_system_command_entry, should_include, should_search, try_evaluate_calculator,
@@ -62,6 +62,8 @@ pub struct EngineConfigDto {
     /// Optional inline preferences JSON object (`apps`, `excludedFolders`).
     #[serde(default)]
     pub preferences: Option<serde_json::Value>,
+    /// False skips persisted state when recovering from invalid saved data.
+    pub load_persisted_state: Option<bool>,
     /// Optional inline usage JSON object.
     #[serde(default)]
     pub usage: Option<serde_json::Value>,
@@ -149,7 +151,7 @@ impl SpotlightSearchEngine {
         prefs_json: &str,
     ) -> Result<Self, VnCoreError> {
         let everything = Arc::new(EverythingIpcClient::new()?);
-        let parsed = build_initial_state(prefs_json)?;
+        let parsed = build_initial_state(prefs_json, true)?;
         Ok(Self {
             queue,
             everything,
@@ -176,7 +178,7 @@ impl SpotlightSearchEngine {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] on malformed JSON.
     pub fn update_prefs(&self, prefs_json: &str) -> Result<(), VnCoreError> {
-        let parsed = build_initial_state(prefs_json)?;
+        let parsed = build_initial_state(prefs_json, false)?;
         let mut guard = self.state.write();
         guard.locale = parsed.state.locale;
         if parsed.state.prefs_path.is_some() {
@@ -215,7 +217,16 @@ impl SpotlightSearchEngine {
         match op {
             0 => {}
             1 => guard.usage.enabled = enabled,
-            2 => guard.usage.clear(),
+            2 => {
+                if let Some(path) = &guard.usage_path {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(VnCoreError::Failure(format!("clear usage: {e}"))),
+                    }
+                }
+                guard.usage.clear();
+            }
             3 => {
                 if let Some(path) = &guard.usage_path {
                     guard.usage.save_to_path(path, &Win32FileReplacer)?;
@@ -337,16 +348,14 @@ impl SpotlightSearchEngine {
             () = sleep => {}
             _ = params.watch_rx.changed() => { return; }
         }
-        if params.cancel_flag.load(Ordering::Acquire)
-            || self.generation.load(Ordering::Acquire) != params.generation
-        {
+        if self.is_stale_deferred(&params) {
             return;
         }
         let hidden = self.state.read().hidden_roots.clone();
-        let file_items = self.query_file_providers(&params, &hidden).await;
-        if params.cancel_flag.load(Ordering::Acquire)
-            || self.generation.load(Ordering::Acquire) != params.generation
-        {
+        let file_items = self
+            .query_file_providers_progressive(&params, &hidden)
+            .await;
+        if self.is_stale_deferred(&params) {
             return;
         }
         let merged = self.apply_boosts_and_merge(
@@ -354,63 +363,64 @@ impl SpotlightSearchEngine {
             &params.norm_query,
             params.cap,
         );
-        let _ = self.queue.push(SpotlightEvent::SpotlightUpdate {
-            generation: params.generation,
-            is_final: true,
-            items: merged,
-        });
+        self.emit_update(params.generation, true, merged);
     }
 
-    async fn query_file_providers(
+    fn is_stale_deferred(&self, params: &DeferredParams) -> bool {
+        params.cancel_flag.load(Ordering::Acquire)
+            || self.generation.load(Ordering::Acquire) != params.generation
+    }
+
+    fn emit_partial_everything(&self, params: &DeferredParams, ev_items: &[SpotlightSearchItem]) {
+        if ev_items.is_empty() || self.is_stale_deferred(params) {
+            return;
+        }
+        let partial = self.apply_boosts_and_merge(
+            vec![params.immediate.clone(), ev_items.to_vec()],
+            &params.norm_query,
+            params.cap,
+        );
+        self.emit_update(params.generation, false, partial);
+    }
+
+    async fn query_file_providers_progressive(
         &self,
         params: &DeferredParams,
         hidden_roots: &[String],
     ) -> Vec<SpotlightSearchItem> {
-        let (mut combined, ev_completeness) = self
-            .query_everything_and_wsearch(params, hidden_roots)
-            .await;
-        if ev_completeness != SearchCompleteness::Complete
-            && !params.cancel_flag.load(Ordering::Acquire)
-        {
-            let fallback = run_local_walk_fallback(
-                &params.raw_query,
-                hidden_roots,
-                params.cap,
-                &params.cancel_flag,
-            )
-            .await;
-            combined.extend(fallback);
-        }
-        combined
-    }
-
-    async fn query_everything_and_wsearch(
-        &self,
-        params: &DeferredParams,
-        hidden_roots: &[String],
-    ) -> (Vec<SpotlightSearchItem>, SearchCompleteness) {
         let query = params.raw_query.as_str();
         let (max_results, search_flags) =
             compute_everything_search_params(query, i32::try_from(params.cap).unwrap_or(20));
         let ev_query = build_everything_query(query, hidden_roots);
         let scope = build_windows_scope(query, hidden_roots);
         let fetch = i32::try_from((params.cap * 4).clamp(20, 200)).unwrap_or(40);
-        let ws_req = super::wsearch_oledb::WSearchQueryParams {
+        let ole_params = super::wsearch_oledb::WSearchQueryParams {
             query,
             scope_clause: &scope,
             is_explicit_path: is_explicit_path(query),
             fetch_limit: fetch,
         };
-        let (ev_res, wsearch_res) = tokio::join!(
-            self.everything
-                .query_default(&ev_query, search_flags, max_results),
-            self.wsearch
-                .search(&ws_req, Arc::clone(&params.cancel_flag))
-        );
-        if params.cancel_flag.load(Ordering::Acquire) {
-            return (Vec::new(), SearchCompleteness::Complete);
+        let wsearch_fut = self
+            .wsearch
+            .search(&ole_params, Arc::clone(&params.cancel_flag));
+        tokio::pin!(wsearch_fut);
+        let ev_res = self
+            .everything
+            .query_default(&ev_query, search_flags, max_results)
+            .await;
+        if self.is_stale_deferred(params) {
+            return Vec::new();
         }
-        merge_provider_results(ev_res, wsearch_res, query, hidden_roots)
+        if let Ok(rows) = ev_res {
+            let mut combined = Vec::new();
+            collect_everything_items(rows, query, hidden_roots, &mut combined);
+            self.emit_partial_everything(params, &combined);
+            if let Ok(ws_rows) = wsearch_fut.await {
+                collect_wsearch_items(ws_rows, query, hidden_roots, &mut combined);
+            }
+            return combined;
+        }
+        collect_fallback_files(params, hidden_roots, wsearch_fut).await
     }
 
     fn run_immediate_providers(
@@ -482,6 +492,27 @@ impl SpotlightSearchEngine {
     }
 }
 
+async fn collect_fallback_files<F>(
+    params: &DeferredParams,
+    hidden_roots: &[String],
+    wsearch_fut: F,
+) -> Vec<SpotlightSearchItem>
+where
+    F: std::future::Future<Output = Result<Vec<super::wsearch_oledb::WSearchRawRow>, VnCoreError>>,
+{
+    let query = params.raw_query.as_str();
+    let (wsearch_outcome, walk_items) = tokio::join!(
+        wsearch_fut,
+        run_local_walk_fallback(query, hidden_roots, params.cap, &params.cancel_flag)
+    );
+    let mut combined = Vec::new();
+    if let Ok(rows) = wsearch_outcome {
+        collect_wsearch_items(rows, query, hidden_roots, &mut combined);
+    }
+    combined.extend(walk_items);
+    combined
+}
+
 async fn run_local_walk_fallback(
     query: &str,
     hidden_roots: &[String],
@@ -517,33 +548,28 @@ struct DeferredParams {
     watch_rx: watch::Receiver<bool>,
 }
 
-fn merge_provider_results(
-    ev_res: Result<Vec<vnotch_core::spotlight::EverythingReplyRow>, VnCoreError>,
-    wsearch_res: Result<Vec<super::wsearch_oledb::WSearchRawRow>, VnCoreError>,
-    query: &str,
-    hidden_roots: &[String],
-) -> (Vec<SpotlightSearchItem>, SearchCompleteness) {
-    let mut combined = Vec::new();
-    let ev_completeness = match ev_res {
-        Ok(rows) => {
-            collect_everything_items(rows, query, hidden_roots, &mut combined);
-            SearchCompleteness::Complete
-        }
-        Err(_) => SearchCompleteness::Unavailable,
-    };
-    if let Ok(rows) = wsearch_res {
-        collect_wsearch_items(rows, query, hidden_roots, &mut combined);
-    }
-    (combined, ev_completeness)
-}
-
-fn build_initial_state(prefs_json: &str) -> Result<ParsedEngineConfig, VnCoreError> {
-    let dto: EngineConfigDto = if prefs_json.trim().is_empty() {
+fn build_initial_state(
+    prefs_json: &str,
+    load_files: bool,
+) -> Result<ParsedEngineConfig, VnCoreError> {
+    let mut dto: EngineConfigDto = if prefs_json.trim().is_empty() {
         EngineConfigDto::default()
     } else {
         serde_json::from_str(prefs_json)
             .map_err(|_| VnCoreError::InvalidArg("malformed engine config JSON"))?
     };
+    if load_files && dto.load_persisted_state != Some(false) {
+        if dto.preferences.is_none() {
+            dto.preferences = read_config_file(dto.prefs_path.as_deref());
+        }
+        if dto.usage.is_none() {
+            dto.usage = read_config_file(dto.usage_path.as_deref());
+        }
+    }
+    state_from_config(dto)
+}
+
+fn state_from_config(dto: EngineConfigDto) -> Result<ParsedEngineConfig, VnCoreError> {
     let env_lookup = |k: &str| std::env::var(k).ok();
     let prefs = dto.preferences.as_ref().map_or_else(
         || Ok(SpotlightPreferencesModel::new()),
@@ -574,6 +600,20 @@ fn build_initial_state(prefs_json: &str) -> Result<ParsedEngineConfig, VnCoreErr
     })
 }
 
+fn read_config_file(path: Option<&str>) -> Option<serde_json::Value> {
+    use std::io::Read as _;
+    const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+    let file = std::fs::File::open(path?).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return None;
+    }
+    serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).ok()
+}
+
 fn merge_hidden_roots(extra_roots: Vec<String>) -> Vec<String> {
     let mut hidden_roots = default_hidden_roots();
     for extra in extra_roots {
@@ -586,15 +626,20 @@ fn merge_hidden_roots(extra_roots: Vec<String>) -> Vec<String> {
 }
 
 fn default_hidden_roots() -> Vec<String> {
-    let mut out = Vec::new();
-    for key in ["SystemRoot", "ProgramData"] {
-        if let Ok(val) = std::env::var(key)
-            && !val.trim().is_empty()
-        {
-            out.push(val);
-        }
-    }
-    out
+    let folders = crate::sys::setup_fs::query_known_setup_folders();
+    let mut seen = HashSet::new();
+    [
+        folders.windows,
+        folders.program_files,
+        folders.program_files_x86,
+        folders.program_data,
+        folders.local_app_data,
+        folders.roaming_app_data,
+    ]
+    .into_iter()
+    .map(|path| path.trim_end_matches(['\\', '/']).to_owned())
+    .filter(|path| !path.trim().is_empty() && seen.insert(path.to_lowercase()))
+    .collect()
 }
 
 fn resolve_system_targets() -> Vec<String> {

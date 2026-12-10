@@ -202,6 +202,32 @@ pub fn reveal_in_explorer_u16(wide_null: &[u16]) -> Result<(), VnCoreError> {
     })
 }
 
+fn cached_path_exists(target: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_secs(5);
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    let map_lock = CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::with_capacity(64)));
+    let now = Instant::now();
+    if let Some(&(exists, ts)) = map_lock.lock().get(target)
+        && now.saturating_duration_since(ts) < TTL
+    {
+        return exists;
+    }
+    let exists = Path::new(target).exists();
+    let mut map = map_lock.lock();
+    if map.len() >= 256 {
+        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < TTL);
+        if map.len() >= 256 {
+            map.clear();
+        }
+    }
+    map.insert(target.to_owned(), (exists, now));
+    exists
+}
+
 /// Returns `true` when a non-action Spotlight target satisfies the launcher allowlist (`SpotlightLauncher.cs:176-199`).
 #[must_use]
 pub(crate) fn is_allowed_launcher_target(target: &str) -> bool {
@@ -209,7 +235,7 @@ pub(crate) fn is_allowed_launcher_target(target: &str) -> bool {
         && !is_unc_path(target)
         && (is_apps_folder_target(target)
             || is_known_system_target(SpotlightResultKind::Settings, target)
-            || Path::new(target).exists())
+            || cached_path_exists(target))
 }
 
 /// Executes a Spotlight target string or reveals it in Explorer, returning the classified [`SystemActionKind`].
@@ -260,9 +286,35 @@ fn execute_non_reveal_target(target: &str) -> Result<SystemActionKind, VnCoreErr
     }
 }
 
-fn shell_execute_open(target: &str) -> Result<(), VnCoreError> {
+pub(crate) fn shell_execute_open(target: &str) -> Result<(), VnCoreError> {
+    shell_execute_verb(target, "open").map(|_| ())
+}
+
+pub(crate) fn target_capabilities(kind: SpotlightResultKind, target: &str) -> u32 {
+    if !is_target_string_safe(target)
+        || is_unc_path(target)
+        || kind == SpotlightResultKind::Calculation
+    {
+        return vnotch_core::spotlight::launcher::target_capabilities(
+            kind,
+            target,
+            vnotch_core::spotlight::launcher::TargetFacts::default(),
+        );
+    }
+    let metadata = std::fs::metadata(target).ok();
+    vnotch_core::spotlight::launcher::target_capabilities(
+        kind,
+        target,
+        vnotch_core::spotlight::launcher::TargetFacts {
+            file: metadata.as_ref().is_some_and(std::fs::Metadata::is_file),
+            directory: metadata.as_ref().is_some_and(std::fs::Metadata::is_dir),
+        },
+    )
+}
+
+pub(crate) fn shell_execute_verb(target: &str, verb: &str) -> Result<bool, VnCoreError> {
     let target_w = to_wide_null(target)?;
-    let verb_w = to_wide_null("open")?;
+    let verb_w = to_wide_null(verb)?;
     let mut info = SHELLEXECUTEINFOW {
         cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(112),
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -283,9 +335,16 @@ fn shell_execute_open(target: &str) -> Result<(), VnCoreError> {
     // SAFETY: `info` is valid for the duration of `ShellExecuteExW` with NUL-terminated wide buffers.
     let ok = unsafe { ShellExecuteExW(&raw mut info) };
     if ok == 0 {
-        Err(VnCoreError::Failure("ShellExecuteExW failed".to_owned()))
+        // SAFETY: Read the thread-local error immediately after ShellExecuteExW failed.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if verb == "runas" && error == 1223 {
+            return Ok(true);
+        }
+        Err(VnCoreError::Failure(format!(
+            "ShellExecuteExW failed: {error}"
+        )))
     } else {
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -722,6 +781,9 @@ mod tests {
         );
         let long_a = format!("{}a", "x".repeat(140));
         let long_b = format!("{}B", "X".repeat(140));
-        assert_eq!(compare_strings_linguistic_icase(&long_a, &long_b), Ordering::Less);
+        assert_eq!(
+            compare_strings_linguistic_icase(&long_a, &long_b),
+            Ordering::Less
+        );
     }
 }

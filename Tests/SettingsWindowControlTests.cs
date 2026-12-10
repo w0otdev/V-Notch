@@ -16,6 +16,117 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class SettingsWindowControlTests
 {
+    [Fact]
+    public void RestartNoticeDoesNotMoveOrResizeSettingsViewport() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.Show();
+        window.UpdateLayout();
+        var viewport = window.SettingsScrollViewer;
+        Point before = viewport.TranslatePoint(new Point(), window.SettingsPane);
+        Size beforeSize = viewport.RenderSize;
+        double beforeOffset = viewport.VerticalOffset;
+        Assert.True(beforeSize.Width > 0 && beforeSize.Height > 0);
+
+        window.ShowRestartBanner();
+        window.UpdateLayout();
+
+        Assert.Equal(Visibility.Visible, window.RestartPromptBanner.Visibility);
+        Assert.Equal(before, viewport.TranslatePoint(new Point(), window.SettingsPane));
+        Assert.Equal(beforeSize, viewport.RenderSize);
+        Assert.Equal(beforeOffset, viewport.VerticalOffset);
+        Assert.Equal(VerticalAlignment.Bottom, window.RestartPromptBanner.VerticalAlignment);
+        Assert.Same(window.SettingsPane, VisualTreeHelper.GetParent(window.RestartPromptBanner));
+        Assert.True(Panel.GetZIndex(window.RestartPromptBanner) > Panel.GetZIndex(viewport));
+    });
+
+    [Fact]
+    public void ControlCenterOwnsBatterySettingsAndCapturesIconVisibility() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        var panel = window.NavigationPanels["ControlCenter"];
+        foreach (string name in new[] { "ShowBatteryCheck", "BatteryDeviceCombo", "ShowNetworkCheck", "ShowDisplayCheck", "ShowSettingsButtonCheck" })
+            Assert.True(Assert.IsAssignableFrom<FrameworkElement>(window.FindName(name)).IsDescendantOf(panel), name);
+        window.ShowBatteryCheck.IsChecked = false;
+        window.ShowNetworkCheck.IsChecked = false;
+        window.ShowDisplayCheck.IsChecked = false;
+        window.ShowSettingsButtonCheck.IsChecked = false;
+        Assert.False(window.BatteryDeviceCombo.IsEnabled);
+        var snapshot = window.ReadSettingsFromUi();
+        Assert.False(snapshot.ShowBatteryIndicator);
+        Assert.False(snapshot.ShowNetworkIndicator);
+        Assert.False(snapshot.ShowDisplayIndicator);
+        Assert.False(snapshot.ShowSettingsButton);
+        window.ShowBatteryCheck.IsChecked = true;
+        Assert.True(window.BatteryDeviceCombo.IsEnabled);
+    });
+
+    [Fact]
+    public void ControlCenterReorderSurvivesSearchAndKeepsBatteryPercentagePreference() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.MoveControlCenterIcon("settings", 0);
+        window.MoveControlCenterIcon("display", 1);
+        window.ShowBatteryPercentageCheck.IsChecked = false;
+        Assert.Equal("settings,display,bluetooth,battery,network", window.ReadSettingsFromUi().ControlCenterOrder);
+        Assert.False(window.ReadSettingsFromUi().ShowBatteryPercentage);
+        window.ExecuteSearch("battery");
+        window.ExitSearchMode();
+        Assert.Equal(new[] { "settings", "display", "bluetooth", "battery", "network" },
+            window.ControlCenterItems.Children.OfType<Border>().Select(row => (string)row.Tag));
+        window.ShowBatteryCheck.IsChecked = false;
+        Assert.False(window.ShowBatteryPercentageCheck.IsEnabled);
+        window.ShowBatteryCheck.IsChecked = true;
+        Assert.True(window.ShowBatteryPercentageCheck.IsEnabled);
+        Assert.False(window.ShowBatteryPercentageCheck.IsChecked);
+    });
+
+    [Fact]
+    public void ControlCenterRowsSettleIntoSeparateSlotsAndClearOffsetsWhenHidden() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool previousMotion = AnimationConfig.ReduceMotion;
+        bool? previousClientAnimation = AnimationConfig.ClientAreaAnimationOverride;
+        try
+        {
+            AnimationConfig.SetReduceMotion(true);
+            AnimationConfig.ClientAreaAnimationOverride = true;
+            using var fixture = new Fixture();
+            var window = fixture.Window;
+            window.Show();
+            window.NavigateToSection("ControlCenter");
+            await WpfFrameWaiter.UntilAsync(() => window.ControlCenterItems.IsVisible, "control center rows visible", ct);
+            window.UpdateLayout();
+            AnimationConfig.SetReduceMotion(false);
+            var rows = window.ControlCenterItems.Children.OfType<Border>().ToArray();
+            foreach (string key in new[] { "settings", "display", "network", "battery" })
+            {
+                var before = rows.ToDictionary(row => row, row => row.TranslatePoint(new Point(), window.ControlCenterItems).Y);
+                window.MoveControlCenterIcon(key, 0);
+                foreach (var row in rows)
+                    Assert.InRange(Math.Abs(before[row] - row.TranslatePoint(new Point(), window.ControlCenterItems).Y), 0, 0.25);
+            }
+            await WpfFrameWaiter.UntilAsync(() => rows.All(row => Math.Abs(row.RenderTransform.Value.OffsetY) < 0.01), "row reorder settles", ct);
+            var ordered = window.ControlCenterItems.Children.OfType<Border>().ToArray();
+            for (int i = 1; i < ordered.Length; i++)
+            {
+                var previous = ordered[i - 1];
+                double previousBottom = previous.TranslatePoint(new Point(0, previous.ActualHeight), window.ControlCenterItems).Y;
+                Assert.True(ordered[i].TranslatePoint(new Point(), window.ControlCenterItems).Y >= previousBottom);
+            }
+            window.MoveControlCenterIcon("settings", 0);
+            window.Hide();
+            Assert.All(rows, row => Assert.Equal(0, row.RenderTransform.Value.OffsetY));
+        }
+        finally
+        {
+            AnimationConfig.SetReduceMotion(previousMotion);
+            AnimationConfig.ClientAreaAnimationOverride = previousClientAnimation;
+        }
+    });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -68,6 +179,43 @@ public sealed class SettingsWindowControlTests
         finally
         {
             host.Close();
+            AnimationConfig.SetReduceMotion(previousMotion);
+        }
+    });
+
+    [Fact]
+    public void PerformancePresetSelectionIndicatorTracksWrappedRowAfterBackupInsertion() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool previousMotion = AnimationConfig.ReduceMotion;
+        AnimationConfig.SetReduceMotion(true);
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        try
+        {
+            window.Width = 760;
+            window.Show();
+            window.NavigateToSection("Performance");
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+            Assert.True(await window.SelectPerformancePresetItemAsync(PerformancePresetCatalog.PresetEco, ct));
+            window.Width = 680;
+            window.UpdateLayout();
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+            Button ecoButton = window.PerformancePresetListPanel.Children
+                .OfType<Button>()
+                .Single(b => b.Tag is int id && id == PerformancePresetCatalog.PresetEco);
+
+            Assert.True(SettingsWindow.TryResolveSettingsRowSlot(
+                ecoButton,
+                window.PerformancePresetListPanel,
+                out double expectedY,
+                out double expectedHeight));
+            Assert.Equal(expectedY, window.PerformancePresetSelectionTranslate.Y, 1);
+            Assert.Equal(expectedHeight, window.PerformancePresetSelectionIndicator.Height, 1);
+        }
+        finally
+        {
             AnimationConfig.SetReduceMotion(previousMotion);
         }
     });
@@ -148,7 +296,7 @@ public sealed class SettingsWindowControlTests
         {
             using var fixture = new Fixture();
             var window = fixture.Window;
-            foreach (string name in new[] { "AiUsageShowCodexCheck", "AiUsageWeeklyCheck", "AiUsageResetsCheck", "AiUsagePlanCheck", "AiUsageLogosCheck", "AiUsageAccountCheck" })
+            foreach (string name in new[] { "AiUsageShowCodexCheck", "AiUsageWeeklyCheck", "AiUsageResetsCheck", "AiUsagePlanCheck", "AiUsageLogosCheck" })
                 Assert.IsType<CheckBox>(window.FindName(name)).IsChecked = false;
             foreach (string name in new[] { "AiUsageClaudeFirstChoice", "AiUsageCompactChoice", "AiUsageUsedChoice", "AiUsageCustomColorsChoice" })
                 Assert.IsType<RadioButton>(window.FindName(name)).IsChecked = true;
@@ -473,7 +621,9 @@ public sealed class SettingsWindowControlTests
         window.LyricsProviderUp.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Assert.Equal(0, window.LyricsProviderList.SelectedIndex);
         window.LyricsProviderDown.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.Equal("NetEase,AMLL TTML DB,Kugou,QQ Music,LRCLIB,lrc mux", window.ReadSettingsFromUi().LyricsProviderPriority);
+        Assert.Equal(
+            "BetterLyrics,BiniLyrics,BetterLyrics Portato,PaxSenix,PaxSenix: Spotify,PaxSenix: Musixmatch,LyricsPlus,SimpMusic,Unison,YouTube captions,YouTube Music,Megalobiz,KuGou,LRCLIB,Musixmatch,Genius,Qobuzify",
+            window.ReadSettingsFromUi().LyricsProviderPriority);
         Assert.Equal(1, window.LyricsProviderList.SelectedIndex);
         Assert.Equal(1.0, window.LyricsProviderUp.Opacity, 2);
         Assert.Equal(1.0, window.LyricsProviderDown.Opacity, 2);

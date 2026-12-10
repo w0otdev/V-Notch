@@ -20,7 +20,14 @@ public partial class MainWindow
     private ProgressEngine _progressEngine => MediaPlayback.Progress;
     private void StartProgressCatchUpAnimation() => MediaPlayback.StartProgressCatchUpAnimation();
     private void RenderProgressBar() => MediaPlayback.RenderProgressBar();
-    private void UpdateProgressTracking(MediaInfo info) => MediaPlayback.UpdateProgressTracking(info);
+    private void UpdateProgressTracking(MediaInfo info)
+    {
+        MediaPlayback.UpdateProgressTracking(info);
+        if (_isExpanded && !_isMusicExpanded && _isLyricsActive)
+        {
+            UpdateLyricsDisplay();
+        }
+    }
 
     private void LyricsTimer_Tick(object? sender, EventArgs e)
     {
@@ -75,7 +82,19 @@ public partial class MainWindow
     {
         if (IsScreenCaptureActive) return;
         var pt = click.Point;
-        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || _clipboardTrayView?.ContainsMenuPoint(new Point(pt.x, pt.y)) == true) return;
+        var screenPt = new Point(pt.x, pt.y);
+        if (ContainsMenuVisualPoint(NetworkStatusButton, screenPt) || ContainsMenuVisualPoint(DisplayStatusButton, screenPt)
+            || ContainsMenuVisualPoint(BatterySection, screenPt)
+            || (_wirelessDevicesButton != null && ContainsMenuVisualPoint(_wirelessDevicesButton, screenPt))) return;
+        if (_clipboardHistory?.IsDragging == true ||
+            _clipboardTrayView?.IsContextMenuOpen == true ||
+            _clipboardTrayView?.ContainsMenuPoint(screenPt) == true ||
+            ContainsStatusMenuPoint(screenPt) || ContainsNetworkMenuPoint(screenPt) || ContainsDisplayMenuPoint(screenPt) || ContainsBatteryMenuPoint(screenPt) || ContainsBluetoothMenuPoint(screenPt)) return;
+        if (_batteryPopup?.PlacementTarget is FrameworkElement batteryAnchor
+            && !ContainsMenuVisualPoint(batteryAnchor, screenPt)) CloseBatteryMenu();
+        if (_bluetoothPopup?.PlacementTarget is FrameworkElement bluetoothAnchor
+            && !ContainsMenuVisualPoint(bluetoothAnchor, screenPt)) CloseBluetoothMenu();
+        if (!ContainsMenuVisualPoint(DisplayStatusButton, screenPt)) CloseDisplayConfigMenu();
         // Clicks inside Spotlight window must not collapse MainWindow's hidden
         // state while Spotlight temporarily owns the notch surface.
         if (_spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility) return;
@@ -101,6 +120,7 @@ public partial class MainWindow
                     $"isExpanded={_isExpanded} isMusicExpanded={_isMusicExpanded} isSecondary={_isSecondaryView} " +
                     $"isAnimating={_isAnimating}");
 
+                CloseNetworkConfigMenu();
                 CollapseAll();
             }
         }
@@ -153,6 +173,10 @@ public partial class MainWindow
         bool shouldRunVolumeSync = _isExpanded && _isMusicExpanded;
 
         MediaPlayback.UpdateProgressTimerState();
+        if (shouldRunLyrics && !_lyricsTimer.IsEnabled)
+        {
+            _lyricsTimer.Interval = TimeSpan.FromMilliseconds(33);
+        }
         SetTimerEnabled(_lyricsTimer, shouldRunLyrics);
         if (!shouldRunLyrics) _lyricWords.Suspend();
         SetTimerEnabled(_volumeSyncTimer, shouldRunVolumeSync);

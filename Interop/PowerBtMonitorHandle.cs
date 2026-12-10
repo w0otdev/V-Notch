@@ -36,10 +36,19 @@ internal sealed unsafe partial class PowerBtMonitorHandle : VNotchSafeHandle
     private static partial int vn_power_bt_snapshot_devices(long handle, VnOwnedBytes* outJson);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_power_wireless_snapshot_devices(long handle, VnOwnedBytes* outJson);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_power_bt_notification_command(
         long handle,
         M05Native.VnBtNotifyCommandRequest* req,
         out byte outShown);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_power_bt_watcher_command(
+        long handle,
+        M05Native.VnBtWatcherCommandRequest* req,
+        out long outValue);
 
     internal static int DestroyRaw(long handle) => vn_power_bt_destroy(handle);
 
@@ -111,7 +120,7 @@ internal sealed unsafe partial class PowerBtMonitorHandle : VNotchSafeHandle
         }
     }
 
-    internal string SnapshotDevicesJson()
+    internal string SnapshotDevicesJson(bool includeWirelessReceivers = false)
     {
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
         bool addedRef = false;
@@ -119,9 +128,11 @@ internal sealed unsafe partial class PowerBtMonitorHandle : VNotchSafeHandle
         {
             DangerousAddRef(ref addedRef);
             VnOwnedBytes owned = default;
-            NativeResult.RequireSuccess(
-                vn_power_bt_snapshot_devices((long)DangerousGetHandle(), &owned),
-                nameof(vn_power_bt_snapshot_devices));
+            long rawHandle = (long)DangerousGetHandle();
+            if (includeWirelessReceivers)
+                NativeResult.RequireSuccess(vn_power_wireless_snapshot_devices(rawHandle, &owned), nameof(vn_power_wireless_snapshot_devices));
+            else
+                NativeResult.RequireSuccess(vn_power_bt_snapshot_devices(rawHandle, &owned), nameof(vn_power_bt_snapshot_devices));
             return M05Native.CopyOwnedUtf8AndFree(ref owned);
         }
         finally
@@ -175,4 +186,46 @@ internal sealed unsafe partial class PowerBtMonitorHandle : VNotchSafeHandle
 
     protected override bool ReleaseHandle() =>
         vn_power_bt_destroy((long)handle) == (int)NativeStatus.Ok;
+
+    internal long WatcherCommand(uint op, string? id = null, string? name = null)
+    {
+        ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
+        bool addedRef = false;
+        try
+        {
+            DangerousAddRef(ref addedRef);
+            long rawHandle = (long)DangerousGetHandle();
+            return M05Native.WithUtf8Pair(
+                id,
+                name,
+                (idUtf8, nameUtf8) =>
+                {
+                    long outVal = 0;
+                    fixed (byte* pId = idUtf8)
+                    fixed (byte* pName = nameUtf8)
+                    {
+                        var req = new M05Native.VnBtWatcherCommandRequest
+                        {
+                            IdUtf8 = (nint)pId,
+                            NameUtf8 = (nint)pName,
+                            IdLen = (uint)idUtf8.Length,
+                            NameLen = (uint)nameUtf8.Length,
+                            Op = op,
+                        };
+                        NativeResult.RequireSuccess(
+                            vn_power_bt_watcher_command(rawHandle, &req, out outVal),
+                            nameof(vn_power_bt_watcher_command));
+                    }
+
+                    return outVal;
+                });
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                DangerousRelease();
+            }
+        }
+    }
 }

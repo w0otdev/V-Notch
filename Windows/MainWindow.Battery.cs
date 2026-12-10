@@ -12,24 +12,18 @@ namespace VNotch;
 
 public partial class MainWindow
 {
-    private Storyboard? _chargingPulseStoryboard;
-    private bool _chargingPulseWanted;
     private bool? _wasPluggedIn = null;
     private bool _isChargingNotificationVisible = false;
     private int _chargingGlanceToken = 0;
+    private int _chargingGlancePresentationVersion = 0;
     private UiScheduledTimer? _chargingNotificationDismissTimer;
 
     private bool AmbientAnimationsAllowed =>
-        !AnimationConfig.ReduceMotion && _isNotchVisible && !_isHiddenByFullscreen;
+        !AnimationConfig.ReduceMotion && _isNotchVisible && !_isHiddenByFullscreen && _isExpanded;
 
     private void RefreshAmbientAnimations()
     {
-        bool allowed = AmbientAnimationsAllowed;
-
-        if (_chargingPulseWanted && allowed) StartChargingPulse();
-        else StopChargingPulseInternal();
-
-        if (_shimmerWanted && allowed) StartTitleShimmer();
+        if (_shimmerWanted && AmbientAnimationsAllowed) StartTitleShimmer();
         else StopTitleShimmerInternal();
     }
 
@@ -50,69 +44,53 @@ public partial class MainWindow
     private void HandleBatteryUpdate(BatteryInfo battery)
     {
         _displayedBattery = battery;
+        _refreshBatteryMenuSummary?.Invoke();
         RefreshBatteryAccessibleName();
         LinkedDeviceBatteryIconView.Visibility = string.IsNullOrEmpty(battery.DeviceId) ? Visibility.Collapsed : Visibility.Visible;
-        if (_lastBatteryDeviceId != battery.DeviceId)
+        bool deviceChanged = _lastBatteryDeviceId != battery.DeviceId;
+        if (deviceChanged)
         {
             _wasPluggedIn = null;
             _lastBatteryDeviceId = battery.DeviceId;
         }
         AnimationConfig.SetReduceMotion(battery.IsBatterySaver);
 
-        var scaleAnimation = new DoubleAnimation
+        if (deviceChanged || AnimationConfig.ReduceMotion)
         {
-            To = battery.FillRatio,
-            Duration = TimeSpan.FromMilliseconds(300),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut }
-        };
-        System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(scaleAnimation, VNotch.Services.AnimationConfig.TargetFps);
-        BatteryFillScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnimation);
-
-        SolidColorBrush fillBrush;
-        SolidColorBrush percentBrush;
-        bool showLightning;
-
-        if (battery.HasBattery && battery.Percentage >= 0 && battery.Percentage <= 20 && !battery.IsPowerConnected)
-        {
-            fillBrush = _brushLowBattery;
-            percentBrush = _brushLowBattery;
-            showLightning = false;
-        }
-        else if (battery.IsPowerConnected)
-        {
-            fillBrush = _brushCharging;
-            percentBrush = VNotch.Services.UiPalette.PrimaryBrush;
-            showLightning = true;
+            BatteryFillScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            BatteryFillScale.ScaleX = battery.FillRatio;
         }
         else
         {
-            fillBrush = _brushWhite;
-            percentBrush = VNotch.Services.UiPalette.PrimaryBrush;
-            showLightning = false;
+            var scaleAnimation = new DoubleAnimation
+            {
+                To = battery.FillRatio,
+                Duration = TimeSpan.FromMilliseconds(300),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut }
+            };
+            System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(scaleAnimation, VNotch.Services.AnimationConfig.TargetFps);
+            BatteryFillScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnimation);
         }
 
-        AnimateBrushTransition(BatteryFill, fillBrush);
-        AnimateBrushTransition(BatteryPercent, percentBrush);
-        AnimateChargingBolt(showLightning);
-
-        if (battery.IsCharging)
-        {
-            StartChargingPulse();
-        }
-        else
-        {
-            StopChargingPulse();
-        }
+        bool lowBattery = battery.HasBattery && battery.Percentage is >= 0 and <= 20 && !battery.IsPowerConnected;
+        bool charging = battery.HasBattery && battery.IsCharging && !battery.IsFullyCharged;
+        bool externalPower = battery.IsPowerConnected && !charging;
+        UpdateBatteryGlyphOpacity();
+        AnimateBrushTransition(BatteryPercent, lowBattery ? _brushLowBattery : UiPalette.PrimaryBrush);
+        AnimateChargingBolt(charging);
+        BatteryPlug.Visibility = externalPower ? Visibility.Visible : Visibility.Collapsed;
+        BatteryUnknownMark.Visibility = !battery.IsPowerConnected && (!battery.HasBattery || battery.Percentage < 0)
+            ? Visibility.Visible : Visibility.Collapsed;
 
         if (battery.IsPowerConnected && _wasPluggedIn == false)
         {
             ShowChargingGlance(battery, ChargingGlanceKind.PluggedIn);
         }
-        else if (_wasPluggedIn == true && !battery.IsPowerConnected)
+        else if (battery.HasBattery && _wasPluggedIn == true && !battery.IsPowerConnected)
         {
             ShowChargingGlance(battery, ChargingGlanceKind.Unplugged);
         }
-        _wasPluggedIn = battery.IsPowerConnected;
+        _wasPluggedIn = battery.HasBattery ? battery.IsPowerConnected : null;
     }
 
     private BatteryInfo? _displayedBattery;
@@ -126,7 +104,11 @@ public partial class MainWindow
             : battery.HasBattery ? battery.DeviceName : Loc.Get("settings.batteryDevice.unavailable", battery.DeviceName);
         string description = battery == null ? name : $"{name}, {battery.GetPercentageText()}";
         System.Windows.Automation.AutomationProperties.SetName(BatterySection, description);
-        BatterySection.ToolTip = description;
+        string? powerStatus = battery?.IsCharging == true && !battery.IsFullyCharged ? "battery.charging"
+            : battery?.IsPluggedIn == true ? "battery.menu.ac"
+            : null;
+        string help = powerStatus == null ? description : $"{description} · {Loc.Get(powerStatus)}";
+        System.Windows.Automation.AutomationProperties.SetHelpText(BatterySection, help);
     }
 
     private enum ChargingGlanceKind
@@ -140,11 +122,22 @@ public partial class MainWindow
         if (_isExpanded || _isAnimating || _isGreetingActive)
             return;
 
-        if (!TryAcquireCompactSlot(VNotch.Controllers.CompactPillSlot.Charging, out int token))
-            return;
+        bool updateInPlace = _isChargingNotificationVisible &&
+            _chargingGlanceToken != 0 &&
+            _compactPillArbiter.IsActive(VNotch.Controllers.CompactPillSlot.Charging) &&
+            _compactPillArbiter.IsTokenCurrent(_chargingGlanceToken);
 
-        _chargingGlanceToken = token;
-        _isChargingNotificationVisible = true;
+        int token = _chargingGlanceToken;
+        if (!updateInPlace)
+        {
+            if (!TryAcquireCompactSlot(VNotch.Controllers.CompactPillSlot.Charging, out token))
+                return;
+            _chargingGlanceToken = token;
+            _isChargingNotificationVisible = true;
+        }
+
+        int presentationVersion = ++_chargingGlancePresentationVersion;
+        SuppressPrivacyDot();
 
         ChargingPercentText.Text = battery.GetPercentageText();
 
@@ -152,16 +145,9 @@ public partial class MainWindow
         string statusKey;
         if (kind == ChargingGlanceKind.PluggedIn)
         {
-            if (battery.IsFullyCharged)
-            {
-                statusKey = "battery.fullyCharged";
-                accent = Color.FromRgb(0x30, 0xD1, 0x58);
-            }
-            else
-            {
-                statusKey = "battery.charging";
-                accent = Color.FromRgb(0x30, 0xD1, 0x58);
-            }
+            statusKey = battery.IsFullyCharged ? "battery.fullyCharged"
+                : battery.IsCharging ? "battery.charging" : "battery.menu.ac";
+            accent = Color.FromRgb(0x30, 0xD1, 0x58);
         }
         else
         {
@@ -198,19 +184,32 @@ public partial class MainWindow
         MusicCompactContent.Visibility = Visibility.Collapsed;
 
         ChargingNotification.Visibility = Visibility.Visible;
-        ChargingNotification.Opacity = 0;
+        if (updateInPlace)
+        {
+            ChargingNotification.BeginAnimation(OpacityProperty, null);
+            ChargingNotification.Opacity = 1;
+            ChargingNotificationTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            ChargingNotificationTranslate.Y = 0;
+        }
+        else
+        {
+            ChargingNotification.Opacity = 0;
+        }
 
         PlayChargingBounce();
 
-        var fadeIn = MakeCompactNotificationEntrance(0, 1);
-        ChargingNotification.BeginAnimation(OpacityProperty, fadeIn);
+        if (!updateInPlace)
+        {
+            var fadeIn = MakeCompactNotificationEntrance(0, 1);
+            ChargingNotification.BeginAnimation(OpacityProperty, fadeIn);
 
-        var slideUp = MakeCompactNotificationEntrance(6, 0);
-        ChargingNotificationTranslate.BeginAnimation(TranslateTransform.YProperty, slideUp);
+            var slideUp = MakeCompactNotificationEntrance(6, 0);
+            ChargingNotificationTranslate.BeginAnimation(TranslateTransform.YProperty, slideUp);
 
-        var iconScale = MakeAnim(0.6d, 1d, _dur400, _easeSpring, TimeSpan.FromMilliseconds(150));
-        ChargingIconScale.BeginAnimation(ScaleTransform.ScaleXProperty, iconScale);
-        ChargingIconScale.BeginAnimation(ScaleTransform.ScaleYProperty, iconScale);
+            var iconScale = MakeAnim(0.6d, 1d, _dur400, _easeSpring, TimeSpan.FromMilliseconds(150));
+            ChargingIconScale.BeginAnimation(ScaleTransform.ScaleXProperty, iconScale);
+            ChargingIconScale.BeginAnimation(ScaleTransform.ScaleYProperty, iconScale);
+        }
 
         StopChargingNotificationDismissTimer();
 
@@ -225,7 +224,8 @@ public partial class MainWindow
             dismissTimer.Stop();
             dismissTimer.Dispose();
             if (!ReferenceEquals(_chargingNotificationDismissTimer, dismissTimer) ||
-                dismissToken != _chargingGlanceToken)
+                dismissToken != _chargingGlanceToken ||
+                presentationVersion != _chargingGlancePresentationVersion)
             {
                 return;
             }
@@ -241,13 +241,14 @@ public partial class MainWindow
         if (!_isChargingNotificationVisible) return;
 
         int token = _chargingGlanceToken;
+        int presentationVersion = _chargingGlancePresentationVersion;
 
         AnimateCompactWidth(_collapsedWidth, TimeSpan.FromMilliseconds(400), _easeExpOut6, token);
 
         var fadeOut = MakeCompactNotificationExit(1, 0);
         fadeOut.Completed += (s, e) =>
         {
-            if (token != _chargingGlanceToken) return;
+            if (token != _chargingGlanceToken || presentationVersion != _chargingGlancePresentationVersion) return;
             if (IsCompactSlotStale(token)) return;
 
             ChargingNotification.Visibility = Visibility.Collapsed;
@@ -255,6 +256,7 @@ public partial class MainWindow
             _compactPillArbiter.Release(token);
             RestoreCompactMediaPresentation();
             _chargingGlanceToken = 0;
+            RestorePrivacyDotVisibility();
 
             if (_isMusicCompactMode && _currentMediaInfo != null)
             {
@@ -283,6 +285,7 @@ public partial class MainWindow
         if (!_isChargingNotificationVisible) return;
 
         StopChargingNotificationDismissTimer();
+        ++_chargingGlancePresentationVersion;
         _isChargingNotificationVisible = false;
         _chargingGlanceToken = 0;
 
@@ -290,6 +293,7 @@ public partial class MainWindow
         ChargingNotificationTranslate.BeginAnimation(TranslateTransform.YProperty, null);
         ChargingNotification.Opacity = 0;
         ChargingNotification.Visibility = Visibility.Collapsed;
+        SyncPrivacyDotVisibilityForCurrentView();
     }
 
     private void StopChargingNotificationDismissTimer()
@@ -305,17 +309,21 @@ public partial class MainWindow
         if (_isExpanded || _isAnimating) return;
 
         int fps = VNotch.Services.AnimationConfig.TargetFps;
+        double restX = CompactRestScaleX;
 
         double extra = ChargingWattText.Visibility == Visibility.Visible ? 56 : 28;
-        double targetWidth = _collapsedWidth + extra;
+        ChargingNotification.Measure(new Size(double.PositiveInfinity, _collapsedHeight));
+        double measuredMin = Math.Ceiling(ChargingNotification.DesiredSize.Width) + 32;
+        double maxWidth = Math.Max(_collapsedWidth + 96, 320);
+        double targetWidth = Math.Clamp(Math.Max(_collapsedWidth + extra, measuredMin), _collapsedWidth, maxWidth);
         AnimateCompactWidth(targetWidth, TimeSpan.FromMilliseconds(500), _easeSoftSpring, _chargingGlanceToken);
 
         var durPeak = TimeSpan.FromMilliseconds(140);
         var durEnd = TimeSpan.FromMilliseconds(700);
 
         var bounceX = new DoubleAnimationUsingKeyFrames();
-        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(1.06, KeyTime.FromTimeSpan(durPeak), _easeQuadOut));
-        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(durEnd), _easeSoftSpring));
+        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX + 0.06, KeyTime.FromTimeSpan(durPeak), _easeQuadOut));
+        bounceX.KeyFrames.Add(new EasingDoubleKeyFrame(restX, KeyTime.FromTimeSpan(durEnd), _easeSoftSpring));
         Timeline.SetDesiredFrameRate(bounceX, fps);
 
         var bounceY = new DoubleAnimationUsingKeyFrames();
@@ -338,7 +346,7 @@ public partial class MainWindow
             _ => null
         };
 
-        if (currentBrush == null || currentBrush.Color == targetBrush.Color)
+        if (AnimationConfig.ReduceMotion || currentBrush == null || currentBrush.Color == targetBrush.Color)
         {
             if (element is TextBlock textBlock)
                 textBlock.Foreground = targetBrush;
@@ -364,8 +372,23 @@ public partial class MainWindow
         animatedBrush.BeginAnimation(SolidColorBrush.ColorProperty, colorAnimation);
     }
 
+    private void UpdateBatteryGlyphOpacity()
+    {
+        AnimateIconOpacity(BatteryGlyph, 1, animate: true);
+    }
+
     private void AnimateChargingBolt(bool show)
     {
+        if (AnimationConfig.ReduceMotion)
+        {
+            ChargingBolt.BeginAnimation(OpacityProperty, null);
+            ChargingBoltScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            ChargingBoltScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            ChargingBolt.Opacity = show ? 1.0 : 0.0;
+            ChargingBoltScale.ScaleX = ChargingBoltScale.ScaleY = show ? 1.0 : 0.95;
+            return;
+        }
+
         var opacityAnimation = new DoubleAnimation
         {
             To = show ? 1.0 : 0.0,
@@ -386,57 +409,4 @@ public partial class MainWindow
         ChargingBoltScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnimation);
         ChargingBoltScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnimation);
     }
-
-    private void StartChargingPulse()
-    {
-        _chargingPulseWanted = true;
-        if (!AmbientAnimationsAllowed) return;
-        if (_chargingPulseStoryboard != null) return;
-
-        _chargingPulseStoryboard = new Storyboard
-        {
-            RepeatBehavior = RepeatBehavior.Forever
-        };
-        Timeline.SetDesiredFrameRate(_chargingPulseStoryboard, VNotch.Services.AnimationConfig.TargetFps);
-
-        var pulseAnimation = new DoubleAnimation
-        {
-            From = 1.0,
-            To = 0.85,
-            Duration = TimeSpan.FromMilliseconds(1000),
-            AutoReverse = true,
-            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-        };
-
-        Storyboard.SetTarget(pulseAnimation, BatteryFill);
-        Storyboard.SetTargetProperty(pulseAnimation, new PropertyPath("Opacity", Array.Empty<object>()));
-        System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(pulseAnimation, VNotch.Services.AnimationConfig.TargetFps);
-        _chargingPulseStoryboard.Children.Add(pulseAnimation);
-
-        _chargingPulseStoryboard.Begin();
-    }
-
-    private void StopChargingPulse()
-    {
-        _chargingPulseWanted = false;
-        StopChargingPulseInternal();
-    }
-
-    private void StopChargingPulseInternal()
-    {
-        if (_chargingPulseStoryboard == null) return;
-
-        _chargingPulseStoryboard.Stop();
-        _chargingPulseStoryboard = null;
-
-        var resetAnimation = new DoubleAnimation
-        {
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(200),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        };
-        System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(resetAnimation, VNotch.Services.AnimationConfig.TargetFps);
-        BatteryFill.BeginAnimation(OpacityProperty, resetAnimation);
-    }
-
 }

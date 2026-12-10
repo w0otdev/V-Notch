@@ -15,7 +15,8 @@ use crate::error::VnCoreError;
 use crate::seam::{Clock, FileReparseInspector, FileReplacer, SecretProtector};
 
 use super::archive::{
-    ScannedEntry, extract_archive_directory, metadata_modified_unix_secs, pack_directory_entries,
+    HashingWriter, ScannedEntry, extract_archive_directory, metadata_modified_unix_secs,
+    pack_directory_entries,
 };
 use super::blob::{
     PublicBlobReader, copy_file_to_public_blob, copy_public_blob_to_plain_file,
@@ -89,6 +90,27 @@ enum ApprovalMode {
     Approved,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneMode {
+    Immediate,
+    Deferred,
+}
+
+/// Batch mutation payload applied atomically across multiple entries (`op == 10`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BatchEntryUpdate {
+    /// Target entry IDs.
+    pub ids: Vec<EntryId>,
+    /// Optional pin state override.
+    pub pinned: Option<bool>,
+    /// Optional archive state override.
+    pub archived: Option<bool>,
+    /// Optional full group replacement list.
+    pub replace_groups: Option<Vec<String>>,
+    /// Optional single group/label ID to add.
+    pub add_group: Option<String>,
+}
+
 struct SearchContext<'a> {
     category: &'a str,
     filter: CategoryFilter,
@@ -101,6 +123,7 @@ struct ValidatedSingle<'a> {
     paths: &'a [&'a str],
     byte_size: i64,
     to_personal: bool,
+    prune_mode: PruneMode,
 }
 
 struct PendingEntry<'a> {
@@ -112,6 +135,7 @@ struct PendingEntry<'a> {
     fingerprint: &'a str,
     to_personal: bool,
     now_ticks: i64,
+    prune_mode: PruneMode,
 }
 
 struct DedupQuery<'a> {
@@ -159,6 +183,7 @@ struct PersistedEntryOutcome {
 
 enum WrittenEntryOutcome {
     Persisted(Box<PersistedEntryOutcome>),
+    Duplicate(Box<ClipboardImportResult>),
     AllAttachmentsFailed { failed_count: i32 },
 }
 
@@ -247,6 +272,14 @@ impl PreviewLruCache {
         self.evict_until(max_items, max_bytes);
     }
 
+    fn evict_to(&mut self, keep_items: usize, keep_bytes: usize) {
+        self.evict_until(keep_items, keep_bytes);
+        if self.entries.len() <= 4 {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+    }
+
     fn evict_until(&mut self, max_items: usize, max_bytes: usize) {
         while (self.entries.len() > max_items || self.current_bytes > max_bytes)
             && let Some((id, personal)) = self.order.front().copied()
@@ -265,6 +298,7 @@ pub struct ClipboardStore {
     reparse: Option<Arc<dyn FileReparseInspector>>,
     record_log: RecordLog,
     vault: ClipboardVault,
+    public_blob_cipher: parking_lot::Mutex<Option<Aes256Gcm>>,
     index: ClipboardIndex,
     search_cache: SearchTextCache,
     preview_cache: PreviewLruCache,
@@ -291,6 +325,7 @@ impl ClipboardStore {
             reparse: deps.reparse,
             record_log,
             vault,
+            public_blob_cipher: parking_lot::Mutex::new(None),
             index: ClipboardIndex::new(),
             search_cache: SearchTextCache::default(),
             preview_cache: PreviewLruCache::new(
@@ -405,6 +440,55 @@ impl ClipboardStore {
         fs::create_dir_all(&personal)
             .map_err(|e| VnCoreError::Failure(format!("recreate personal dir: {e}")))?;
         Ok(())
+    }
+
+    /// Current counts maintained by the clipboard index.
+    pub fn category_counts(&self) -> Vec<(String, i32)> {
+        self.index.category_counts()
+    }
+
+    /// Metadata-only snapshot. Preserve the legacy per-category limits and
+    /// prefer active entries on timestamp ties, as the managed stable sort did.
+    pub fn snapshot_entries(&self, personal: bool) -> Vec<&ClipboardEntry> {
+        const LIMIT: usize = 100_000;
+        if personal {
+            if !self.is_vault_unlocked() {
+                return Vec::new();
+            }
+            return self
+                .index
+                .iter_ordered()
+                .filter(|e| e.is_personal)
+                .take(LIMIT)
+                .collect();
+        }
+        let public = || self.index.iter_ordered().filter(|e| !e.is_personal);
+        let mut active = public().filter(|e| !e.is_archived).take(LIMIT).peekable();
+        let mut archived = public().filter(|e| e.is_archived).take(LIMIT).peekable();
+        std::iter::from_fn(|| match (active.peek(), archived.peek()) {
+            (Some(a), Some(b)) if a.copied_utc < b.copied_utc => archived.next(),
+            (Some(_), _) => active.next(),
+            _ => archived.next(),
+        })
+        .collect()
+    }
+
+    /// IDs presented in an empty-tray confirmation, in public history order.
+    pub fn empty_tray_ids(&self, active_limit: usize) -> Vec<EntryId> {
+        self.index
+            .iter_ordered()
+            .filter(|e| !e.is_personal && !e.is_archived)
+            .take(active_limit)
+            .filter(|e| !e.is_pinned)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Rechecks protection while the writer owns the store.
+    pub fn can_empty_tray_entry(&self, id: EntryId) -> bool {
+        self.index
+            .get(id)
+            .is_some_and(|e| !e.is_personal && !e.is_archived && !e.is_pinned)
     }
 
     /// Executes a filtered, tokenized, paginated search and returns precomputed presentation cards.
@@ -527,7 +611,11 @@ impl ClipboardStore {
             });
             matched_idx += 1;
         }
-        let next_offset = if has_more { (offset + cards.len()) as i32 } else { -1 };
+        let next_offset = if has_more {
+            (offset + cards.len()) as i32
+        } else {
+            -1
+        };
         Ok((cards, has_more, next_offset))
     }
 
@@ -636,7 +724,7 @@ impl ClipboardStore {
         } else {
             ApprovalMode::Pending
         };
-        self.import_single(capture, approval, to_personal)
+        self.import_single(capture, (approval, to_personal, PruneMode::Immediate))
     }
 
     fn import_separated_files(
@@ -654,13 +742,19 @@ impl ClipboardStore {
             };
             return Ok((res, Vec::new()));
         }
-        let (mut combined, mut evicted) = (ClipboardImportResult::default(), Vec::new());
+        let to_personal = capture
+            .target_category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("Personal"));
+        let mut combined = ClipboardImportResult::default();
         for path in paths {
             let mut single = capture.clone();
             single.file_paths = vec![path.to_owned()];
             single.separate_files = false;
-            let (one, one_evicted) = self.import_with_evictions(&single, true)?;
-            evicted.extend(one_evicted);
+            let (one, _) = self.import_single(
+                &single,
+                (ApprovalMode::Approved, to_personal, PruneMode::Deferred),
+            )?;
             combined.byte_size += one.byte_size;
             combined.imported_count += one.imported_count;
             combined.failed_count += one.failed_count;
@@ -669,14 +763,14 @@ impl ClipboardStore {
                 combined.entries.push(entry);
             }
         }
+        let evicted = self.purge_expired()?;
         Ok((combined, evicted))
     }
 
     fn import_single(
         &mut self,
         capture: &ClipboardCapture,
-        approval: ApprovalMode,
-        to_personal: bool,
+        (approval, to_personal, prune_mode): (ApprovalMode, bool, PruneMode),
     ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let paths: Vec<&str> = capture.file_paths.iter().map(String::as_str).collect();
         let byte_size = self.estimate_capture_size(capture, &paths)?;
@@ -698,6 +792,7 @@ impl ClipboardStore {
             paths: &paths,
             byte_size,
             to_personal,
+            prune_mode,
         })
     }
 
@@ -717,17 +812,12 @@ impl ClipboardStore {
             now_ticks,
         };
         if let Some(existing) = self.find_dedup_match(&dedup, req.paths) {
-            let updated = self.commit_duplicate_import(existing, &dedup)?;
-            return Ok((
-                ClipboardImportResult {
-                    entry: Some(updated.clone()),
-                    byte_size: updated.byte_size,
-                    imported_count: i32::from(!req.paths.is_empty()),
-                    entries: vec![updated],
-                    ..ClipboardImportResult::default()
-                },
-                Vec::new(),
-            ));
+            let result = self.commit_duplicate_import(
+                existing,
+                &dedup,
+                (i32::from(!req.paths.is_empty()), 0),
+            )?;
+            return Ok((result, Vec::new()));
         }
         self.persist_new_entry(&PendingEntry {
             id: EntryId::new_random()?,
@@ -738,6 +828,7 @@ impl ClipboardStore {
             fingerprint: &fingerprint,
             to_personal: req.to_personal,
             now_ticks,
+            prune_mode: req.prune_mode,
         })
     }
 
@@ -757,6 +848,12 @@ impl ClipboardStore {
         };
         let persisted = match outcome {
             WrittenEntryOutcome::Persisted(p) => *p,
+            WrittenEntryOutcome::Duplicate(result) => {
+                fs::remove_dir_all(&entry_dir).map_err(|e| {
+                    VnCoreError::Failure(format!("discard duplicate attachments: {e}"))
+                })?;
+                return Ok((*result, Vec::new()));
+            }
             WrittenEntryOutcome::AllAttachmentsFailed { failed_count } => {
                 let _ = fs::remove_dir_all(&entry_dir);
                 return Ok((
@@ -781,7 +878,11 @@ impl ClipboardStore {
             self.search_cache.set(pending.id, &pending.capture.text);
         }
         self.index.put(entry.clone());
-        let evicted = self.purge_expired()?;
+        let evicted = if pending.prune_mode == PruneMode::Immediate {
+            self.purge_expired()?
+        } else {
+            Vec::new()
+        };
         Ok((
             ClipboardImportResult {
                 entry: Some(entry.clone()),
@@ -806,6 +907,18 @@ impl ClipboardStore {
                 failed_count: att.failed_count,
             });
         }
+        let fingerprint = if att.files.is_empty() {
+            pending.fingerprint.to_owned()
+        } else {
+            self.attachment_fingerprint(entry_dir, pending, &att)?
+        };
+        let pending = &PendingEntry {
+            fingerprint: &fingerprint,
+            ..*pending
+        };
+        if let Some(result) = self.commit_attachment_duplicate(pending, &att)? {
+            return Ok(WrittenEntryOutcome::Duplicate(Box::new(result)));
+        }
         let preview_png = self.resolve_preview_png(
             pending.capture,
             &att.files,
@@ -824,6 +937,71 @@ impl ClipboardStore {
         )))
     }
 
+    fn commit_attachment_duplicate(
+        &mut self,
+        pending: &PendingEntry<'_>,
+        att: &StoredAttachments<'_>,
+    ) -> Result<Option<ClipboardImportResult>, VnCoreError> {
+        if att.files.is_empty() {
+            return Ok(None);
+        }
+        let Some(existing) = self
+            .index
+            .find_duplicate(pending.fingerprint, pending.to_personal)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let query = DedupQuery {
+            capture: pending.capture,
+            kind: pending.kind,
+            fingerprint: pending.fingerprint,
+            paths: pending.paths,
+            to_personal: pending.to_personal,
+            now_ticks: pending.now_ticks,
+        };
+        self.commit_duplicate_import(existing, &query, (att.imported_count, att.failed_count))
+            .map(Some)
+    }
+
+    fn attachment_fingerprint(
+        &self,
+        entry_dir: &Path,
+        pending: &PendingEntry<'_>,
+        att: &StoredAttachments<'_>,
+    ) -> Result<String, VnCoreError> {
+        let mut hash = Sha256::new();
+        hash.update(compute_fingerprint(
+            pending.capture,
+            ClipboardKind::File,
+            &att.imported_paths,
+            att.total_bytes,
+        ));
+        hash.update(Sha256::digest(pending.capture.rtf.as_bytes()));
+        if let Some(png) = &pending.capture.image_png {
+            hash.update(Sha256::digest(png));
+        }
+        // Read the encrypted snapshot through the same readers as export. A source can change during import.
+        for file in &att.files {
+            hash.update([u8::from(file.is_directory)]);
+            let mut sink = std::io::sink();
+            let mut content = HashingWriter::new(&mut sink);
+            if pending.to_personal {
+                let path = entry_dir.join(format!("{}.enc", file.stored_name));
+                copy_zeroized_stream(&mut self.vault.open_attachment_read(&path)?, &mut content)?;
+            } else {
+                let key = self.optional_public_blob_key()?;
+                let path = entry_dir.join(&file.stored_name);
+                copy_zeroized_stream(
+                    &mut PublicBlobReader::open(&path, key.as_deref())?,
+                    &mut content,
+                )?;
+            }
+            hash.update(content.finalize_hash());
+        }
+        Ok(format!("files-v2:{}", hex_upper(&hash.finalize())))
+    }
+
     fn finalize_entry_write(
         &mut self,
         entry_dir: &Path,
@@ -840,21 +1018,7 @@ impl ClipboardStore {
         } else {
             pending.byte_size
         };
-        let fp = if att.failed_count > 0 {
-            compute_fingerprint(pending.capture, kind, &att.imported_paths, total_bytes)
-        } else {
-            pending.fingerprint.to_owned()
-        };
-        let effective_pending = PendingEntry {
-            id: pending.id,
-            capture: pending.capture,
-            kind,
-            paths: pending.paths,
-            byte_size: pending.byte_size,
-            fingerprint: &fp,
-            to_personal: pending.to_personal,
-            now_ticks: pending.now_ticks,
-        };
+        let effective_pending = PendingEntry { kind, ..*pending };
         let entry = build_entry_metadata(&effective_pending, &att.files, total_bytes);
         self.write_entry_records(entry_dir, &entry, pending.capture, &att.files)?;
         if let Some(png) = preview_png {
@@ -1006,9 +1170,14 @@ impl ClipboardStore {
     }
 
     fn public_blob_cipher(&self, allow_create: bool) -> Result<Aes256Gcm, VnCoreError> {
+        if let Some(cached) = self.public_blob_cipher.lock().clone() {
+            return Ok(cached);
+        }
         let key = load_or_create_public_blob_key(&self.root, &*self.protector, allow_create)?;
-        Aes256Gcm::new_from_slice(key.as_slice())
-            .map_err(|_| VnCoreError::Failure("invalid public blob key".to_owned()))
+        let cipher = Aes256Gcm::new_from_slice(key.as_slice())
+            .map_err(|_| VnCoreError::Failure("invalid public blob key".to_owned()))?;
+        *self.public_blob_cipher.lock() = Some(cipher.clone());
+        Ok(cipher)
     }
 
     fn optional_public_blob_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VnCoreError> {
@@ -1046,13 +1215,22 @@ impl ClipboardStore {
         capture: &ClipboardCapture,
         files: &[ClipboardFile],
     ) -> Result<(), VnCoreError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct ClipboardContentRef<'a> {
+            entry: &'a ClipboardEntry,
+            text: &'a str,
+            html: &'a str,
+            rtf: &'a str,
+            files: &'a [ClipboardFile],
+        }
         self.write_entry_doc(entry_dir, entry)?;
-        let content = ClipboardContent {
-            entry: entry.clone(),
-            text: capture.text.clone(),
-            html: capture.html.clone(),
-            rtf: capture.rtf.clone(),
-            files: files.to_vec(),
+        let content = ClipboardContentRef {
+            entry,
+            text: &capture.text,
+            html: &capture.html,
+            rtf: &capture.rtf,
+            files,
         };
         let content_json = Zeroizing::new(
             serde_json::to_vec(&content)
@@ -1097,7 +1275,9 @@ impl ClipboardStore {
     }
 
     fn find_dedup_match(&self, q: &DedupQuery<'_>, paths: &[&str]) -> Option<ClipboardEntry> {
-        if let Some(dup) = self.index.find_duplicate(q.fingerprint, q.to_personal) {
+        if paths.is_empty()
+            && let Some(dup) = self.index.find_duplicate(q.fingerprint, q.to_personal)
+        {
             return Some(dup.clone());
         }
         if q.kind == ClipboardKind::Image && !q.to_personal && paths.len() <= 1 {
@@ -1133,7 +1313,7 @@ impl ClipboardStore {
             return None;
         }
         let content = self.read_content(recent.id).ok()?;
-        if content.files.len() > 1 {
+        if content.files.len() > 1 || (!paths.is_empty() && !content.files.is_empty()) {
             return None;
         }
         let incoming = resolve_incoming_image_fingerprint(q)?;
@@ -1169,7 +1349,8 @@ impl ClipboardStore {
         &mut self,
         mut entry: ClipboardEntry,
         q: &DedupQuery<'_>,
-    ) -> Result<ClipboardEntry, VnCoreError> {
+        counts: (i32, i32),
+    ) -> Result<ClipboardImportResult, VnCoreError> {
         if entry.is_personal && !self.is_vault_unlocked() {
             return Err(VnCoreError::Unauthorized("Personal vault is locked"));
         }
@@ -1203,7 +1384,7 @@ impl ClipboardStore {
         }
         entry.sensitivity_version = DETECTOR_VERSION;
         self.save_updated_entry(&entry)?;
-        Ok(entry)
+        Ok(duplicate_import_result(entry, counts))
     }
 
     /// Toggles pin state and persists `entry.json` + `.sensitive.utc`.
@@ -1299,17 +1480,115 @@ impl ClipboardStore {
     /// # Errors
     /// Returns [`VnCoreError`] if directory deletion fails.
     pub fn delete_entry(&mut self, id: EntryId) -> Result<bool, VnCoreError> {
-        let Some(removed) = self.index.remove(id) else {
+        let pending_name = format!("delete-{}", id.to_n_string());
+        if let Some(personal) = self.index.get(id).map(|entry| entry.is_personal) {
+            let dir = self.entry_dir(id, personal);
+            let pending = dir.with_file_name(&pending_name);
+            match fs::rename(&dir, &pending) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(VnCoreError::Failure(format!(
+                        "stage entry for deletion: {e}"
+                    )));
+                }
+            }
+            let _ = self.index.remove(id);
+            self.search_cache.remove(id);
+            self.preview_cache.remove(id, personal);
+            remove_pending_delete(&pending)?;
+            return Ok(true);
+        }
+        for base in [self.public_dir(), self.personal_dir()] {
+            if remove_pending_delete(&base.join(&pending_name))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Deletes multiple entries in one pass and returns the IDs that were removed.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] if directory deletion fails.
+    pub fn delete_entries(&mut self, ids: &[EntryId]) -> Result<Vec<EntryId>, VnCoreError> {
+        let mut deleted = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if self.delete_entry(id)? {
+                deleted.push(id);
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes selected tray entries while preserving pinned, archived and personal entries.
+    /// # Errors
+    /// Returns a persistence failure from the same serialized write transaction.
+    pub fn delete_unprotected_entries(
+        &mut self,
+        ids: &[EntryId],
+    ) -> Result<Vec<EntryId>, VnCoreError> {
+        let allowed: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.index.get(*id).is_none() || self.can_empty_tray_entry(*id))
+            .collect();
+        self.delete_entries(&allowed)
+    }
+
+    /// Applies pin, archive, group replacement, and/or group addition across `req.ids` in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] on persistence failure or locked personal entry group edit.
+    pub fn update_entries_batch(&mut self, req: &BatchEntryUpdate) -> Result<u32, VnCoreError> {
+        let filtered_groups = req
+            .replace_groups
+            .as_deref()
+            .map(|g| self.filter_valid_groups(g));
+        let mut mutated = 0u32;
+        for &id in &req.ids {
+            if self.apply_single_batch_item(id, req, filtered_groups.as_deref())? {
+                mutated = mutated.saturating_add(1);
+            }
+        }
+        Ok(mutated)
+    }
+
+    fn apply_single_batch_item(
+        &mut self,
+        id: EntryId,
+        req: &BatchEntryUpdate,
+        filtered_groups: Option<&[String]>,
+    ) -> Result<bool, VnCoreError> {
+        let Some(mut entry) = self.index.get(id).cloned() else {
             return Ok(false);
         };
-        self.search_cache.remove(id);
-        self.preview_cache.remove(id, removed.is_personal);
-        let dir = self.entry_dir(id, removed.is_personal);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)
-                .map_err(|e| VnCoreError::Failure(format!("delete entry dir: {e}")))?;
+        if filtered_groups.is_some() && entry.is_personal && !self.is_vault_unlocked() {
+            return Err(VnCoreError::Unauthorized("Personal vault is locked"));
         }
-        Ok(true)
+        let mut dirty = false;
+        if let Some(p) = req.pinned.filter(|&p| entry.is_pinned != p) {
+            entry.is_pinned = p;
+            dirty = true;
+        }
+        if let Some(a) = req.archived.filter(|&a| entry.is_archived != a) {
+            entry.is_archived = a;
+            dirty = true;
+        }
+        if let Some(groups) = filtered_groups.filter(|&g| entry.groups != g) {
+            entry.groups = groups.to_vec();
+            dirty = true;
+        }
+        if let Some(label) = req.add_group.as_deref().filter(|l| !l.is_empty())
+            && !entry.groups.iter().any(|g| g.eq_ignore_ascii_case(label))
+        {
+            entry.groups.push(label.to_owned());
+            dirty = true;
+        }
+        if dirty {
+            self.save_updated_entry(&entry)?;
+        }
+        Ok(dirty)
     }
 
     /// Deletes all unpinned, non-archived public entries and returns deleted IDs.
@@ -1317,20 +1596,17 @@ impl ClipboardStore {
     /// # Errors
     /// Returns [`VnCoreError`] on deletion failure.
     pub fn clear_unpinned_public_ids(&mut self) -> Result<Vec<EntryId>, VnCoreError> {
-        let ids: Vec<EntryId> = self
-            .index
-            .snapshot(false)
-            .into_iter()
-            .filter(|e| !e.is_pinned && !e.is_archived)
-            .map(|e| e.id)
-            .collect();
-        let mut deleted = Vec::with_capacity(ids.len());
-        for id in ids {
-            if self.delete_entry(id)? {
-                deleted.push(id);
+        let mut ids = self.empty_tray_ids(usize::MAX);
+        let entries = fs::read_dir(self.public_dir())
+            .map_err(|e| VnCoreError::Failure(format!("list pending clipboard deletions: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| VnCoreError::Failure(format!("list clipboard entry: {e}")))?;
+            if let Some(id) = pending_delete_id(&entry.path()) {
+                ids.push(id);
             }
         }
-        Ok(deleted)
+        self.delete_entries(&ids)
     }
 
     /// Moves a public entry into the unlocked Personal encrypted vault (`VNC1` + `image.png.enc`).
@@ -1601,9 +1877,27 @@ impl ClipboardStore {
         }
     }
 
-    /// Trims the preview image cache (e.g., on hide/memory pressure).
+    /// Trims the preview image cache policy limits.
     pub fn trim_preview_cache(&mut self, max_items: usize, max_bytes: usize) {
         self.preview_cache.trim(max_items, max_bytes);
+    }
+
+    /// Evicts preview and search-text caches down to a compact warm tail without lowering future capacity.
+    pub fn trim_memory_caches(&mut self) {
+        self.preview_cache.evict_to(4, 512 * 1024);
+        self.search_cache.trim(64 * 1024, 64);
+    }
+
+    /// Populates `preview_cache` for `id` if the entry still exists in the matching unlocked scope.
+    pub fn absorb_preview_cache(&mut self, id: EntryId, personal: bool, bytes: Vec<u8>) {
+        let unlocked = self.is_vault_unlocked();
+        if self
+            .index
+            .get(id)
+            .is_some_and(|e| e.is_personal == personal && (!personal || unlocked))
+        {
+            self.preview_cache.insert(id, personal, bytes);
+        }
     }
 
     /// Materializes a stored file or zipped directory attachment to `dest_path`.
@@ -1675,13 +1969,13 @@ impl ClipboardStore {
         if self.policy.auto_delete_sensitive {
             let ttl_ticks = i64::from(self.policy.sensitive_ttl_seconds.max(0)) * TICKS_PER_SECOND;
             let cutoff = now_ticks.saturating_sub(ttl_ticks);
-            let public_ids: Vec<EntryId> = self
+            let sensitive_ids: Vec<EntryId> = self
                 .index
-                .snapshot(false)
-                .into_iter()
+                .iter_ordered()
+                .filter(|e| !e.is_personal && e.is_sensitive)
                 .map(|e| e.id)
                 .collect();
-            for id in public_ids {
+            for id in sensitive_ids {
                 if self.should_expire_sensitive(id, cutoff) && self.delete_entry(id)? {
                     deleted.push(id);
                 }
@@ -1696,8 +1990,7 @@ impl ClipboardStore {
         now_ticks: i64,
         deleted: &mut Vec<EntryId>,
     ) -> Result<(), VnCoreError> {
-        let snapshot = self.index.snapshot(false);
-        let candidates = build_prune_candidates(&snapshot);
+        let (id_sizes, candidates) = self.collect_public_prune_candidates();
         let cutoff_ticks =
             now_ticks.saturating_sub(i64::from(self.policy.retention_days.max(0)) * TICKS_PER_DAY);
         let plan = plan_prune(
@@ -1708,23 +2001,48 @@ impl ClipboardStore {
         );
         for idx in plan.expired_indices {
             if let Ok(i) = usize::try_from(idx)
-                && let Some(entry) = snapshot.get(i)
-                && self.delete_entry(entry.id)?
+                && let Some(&(id, _)) = id_sizes.get(i)
+                && self.delete_entry(id)?
             {
-                deleted.push(entry.id);
+                deleted.push(id);
             }
         }
         let mut active_bytes = plan.total_active_bytes;
         self.evict_excess_candidates(
-            &snapshot,
+            &id_sizes,
             &plan.evict_candidate_indices,
             (&mut active_bytes, deleted),
         )
     }
 
+    fn collect_public_prune_candidates(&self) -> (Vec<(EntryId, i64)>, Vec<PruneCandidate>) {
+        let mut id_sizes = Vec::with_capacity(self.index.len());
+        let mut candidates = Vec::with_capacity(self.index.len());
+        for (idx, e) in self
+            .index
+            .iter_ordered()
+            .filter(|e| !e.is_personal)
+            .enumerate()
+        {
+            let Ok(entry_index) = i32::try_from(idx) else {
+                break;
+            };
+            id_sizes.push((e.id, e.byte_size));
+            candidates.push(PruneCandidate {
+                entry_index,
+                is_personal: false,
+                is_pinned: e.is_pinned,
+                is_archived: e.is_archived,
+                copied_utc_ticks: e.copied_utc.0,
+                byte_size: e.byte_size,
+            });
+        }
+        (id_sizes, candidates)
+    }
+
     fn evict_excess_candidates(
         &mut self,
-        snapshot: &[ClipboardEntry],
+        id_sizes: &[(EntryId, i64)],
         evict_indices: &[i32],
         state: (&mut i64, &mut Vec<EntryId>),
     ) -> Result<(), VnCoreError> {
@@ -1737,12 +2055,12 @@ impl ClipboardStore {
                 break;
             }
             if let Ok(i) = usize::try_from(idx)
-                && let Some(entry) = snapshot.get(i)
-                && self.delete_entry(entry.id)?
+                && let Some(&(id, byte_size)) = id_sizes.get(i)
+                && self.delete_entry(id)?
             {
                 active_count = active_count.saturating_sub(1);
-                *active_bytes = active_bytes.saturating_sub(entry.byte_size.max(0));
-                deleted.push(entry.id);
+                *active_bytes = active_bytes.saturating_sub(byte_size.max(0));
+                deleted.push(id);
             }
         }
         Ok(())
@@ -1925,7 +2243,10 @@ impl ClipboardStore {
             };
             for item in iter.flatten() {
                 let path = item.path();
-                if path.is_dir() && path.join(".moving").exists() {
+                if pending_delete_id(&path).is_some() {
+                    // A sharing violation leaves the tombstone for the next retry.
+                    let _ = remove_pending_delete(&path);
+                } else if path.is_dir() && path.join(".moving").exists() {
                     let _ = fs::remove_dir_all(&path);
                 }
             }
@@ -2172,23 +2493,6 @@ fn compute_fingerprint(
     hex_upper(&h.finalize())
 }
 
-fn build_prune_candidates(snapshot: &[ClipboardEntry]) -> Vec<PruneCandidate> {
-    snapshot
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, e)| {
-            Some(PruneCandidate {
-                entry_index: i32::try_from(idx).ok()?,
-                is_personal: e.is_personal,
-                is_pinned: e.is_pinned,
-                is_archived: e.is_archived,
-                copied_utc_ticks: e.copied_utc.0,
-                byte_size: e.byte_size,
-            })
-        })
-        .collect()
-}
-
 fn is_capture_sensitive(capture: &ClipboardCapture, files: &[ClipboardFile]) -> bool {
     files.iter().any(|f| is_sensitive_file_name(&f.name))
         || [&capture.text, &capture.html, &capture.rtf]
@@ -2219,7 +2523,7 @@ fn build_entry_metadata(
         fingerprint: pending.fingerprint.to_owned(),
         source_app: capture.source_app.clone(),
         source_executable: capture.source_executable.clone(),
-        groups: collect_entry_group_names(&capture.text, &resolved_title),
+        groups: collect_entry_group_names(&capture.text, &resolved_title, !files.is_empty()),
         copied_utc: UtcTicks(pending.now_ticks),
         byte_size,
         is_sensitive,
@@ -2241,19 +2545,23 @@ fn primary_file_ext(files: &[ClipboardFile]) -> String {
     }
 }
 
-fn resolve_import_title(files: &[ClipboardFile], kind: ClipboardKind, text: &str) -> String {
+fn resolve_import_title<'a>(
+    files: &'a [ClipboardFile],
+    kind: ClipboardKind,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
     if files.is_empty() {
         return if kind == ClipboardKind::Image {
-            "Image".to_owned()
+            std::borrow::Cow::Borrowed("Image")
         } else {
-            text.trim().to_owned()
+            std::borrow::Cow::Borrowed(text.trim())
         };
     }
     if files.len() == 1 {
         return if is_screenshot_file_name(&files[0].name) {
-            "Screenshot".to_owned()
+            std::borrow::Cow::Borrowed("Screenshot")
         } else {
-            files[0].name.clone()
+            std::borrow::Cow::Borrowed(files[0].name.as_str())
         };
     }
     let mut joined = String::new();
@@ -2263,7 +2571,7 @@ fn resolve_import_title(files: &[ClipboardFile], kind: ClipboardKind, text: &str
         }
         joined.push_str(&f.name);
     }
-    joined
+    std::borrow::Cow::Owned(joined)
 }
 
 fn resolve_entry_display(
@@ -2286,12 +2594,22 @@ fn resolve_entry_display(
     (display_title, preview, String::new())
 }
 
-fn collect_entry_group_names(text: &str, title: &str) -> Vec<String> {
-    let combined = format!("{text} {title}");
-    classify_group_names(&combined)
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+fn collect_entry_group_names(text: &str, title: &str, include_title: bool) -> Vec<String> {
+    let names = if include_title {
+        let mut combined = String::with_capacity(text.len().min(65_536) + 1 + title.len());
+        let prefix = if text.len() <= 65_536 {
+            text
+        } else {
+            &text[..text.floor_char_boundary(65_536)]
+        };
+        combined.push_str(prefix);
+        combined.push(' ');
+        combined.push_str(title);
+        classify_group_names(&combined)
+    } else {
+        classify_group_names(text)
+    };
+    names.into_iter().map(str::to_owned).collect()
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
@@ -2314,6 +2632,31 @@ fn hex_upper(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
+}
+
+fn duplicate_import_result(entry: ClipboardEntry, counts: (i32, i32)) -> ClipboardImportResult {
+    ClipboardImportResult {
+        byte_size: entry.byte_size,
+        entry: Some(entry.clone()),
+        entries: vec![entry],
+        imported_count: counts.0,
+        failed_count: counts.1,
+        ..ClipboardImportResult::default()
+    }
+}
+
+fn pending_delete_id(path: &Path) -> Option<EntryId> {
+    EntryId::parse_str(path.file_name()?.to_str()?.strip_prefix("delete-")?)
+}
+
+fn remove_pending_delete(path: &Path) -> Result<bool, VnCoreError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(VnCoreError::Failure(format!(
+            "delete staged clipboard entry: {e}"
+        ))),
+    }
 }
 
 fn resolve_staging_trash_pair(
@@ -3205,6 +3548,62 @@ mod tests {
         assert_eq!(cleared, vec![pub_unpinned.id]);
         assert!(store.get_entry(pub_unpinned.id).is_none());
         assert!(store.get_entry(pub_pinned.id).is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn selected_tray_clear_keeps_protected_entries() {
+        let root = temp_store_root("selected_tray_clear");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let public = import_text_entry(&mut store, "clear me", None);
+        let pinned = import_text_entry(&mut store, "keep pinned", None);
+        let archived = import_text_entry(&mut store, "keep archived", None);
+        let personal = import_text_entry(&mut store, "keep personal", Some("Personal"));
+        store.set_pinned(pinned.id, true).unwrap();
+        store.set_archived(archived.id, true).unwrap();
+        let removed = store
+            .delete_unprotected_entries(&[
+                public.id,
+                pinned.id,
+                archived.id,
+                personal.id,
+                public.id,
+            ])
+            .unwrap();
+        assert_eq!(removed, vec![public.id]);
+        assert!(store.get_entry(pinned.id).is_some());
+        assert!(store.get_entry(archived.id).is_some());
+        assert!(store.get_entry(personal.id).is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn batch_update_delete_and_memory_trim_preserve_capacity() {
+        let root = temp_store_root("batch_ops_trim");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let lbl = store.create_label("Sprint").unwrap();
+        let e1 = import_text_entry(&mut store, "alpha", None);
+        let e2 = import_text_entry(&mut store, "beta", None);
+        let mutated = store
+            .update_entries_batch(&BatchEntryUpdate {
+                ids: vec![e1.id, e2.id],
+                pinned: Some(true),
+                archived: None,
+                replace_groups: None,
+                add_group: Some(lbl.id.clone()),
+            })
+            .unwrap();
+        assert_eq!(mutated, 2);
+        assert!(store.get_entry(e1.id).unwrap().is_pinned);
+        assert_eq!(store.get_entry(e2.id).unwrap().groups, vec![lbl.id]);
+        store.trim_memory_caches();
+        assert_eq!(store.preview_cache.max_items, DEFAULT_PREVIEW_CACHE_ITEMS);
+        let deleted = store.delete_entries(&[e1.id, e2.id]).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(store.index.len(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -17,7 +17,7 @@
   <x:Static x:Key="{x:Static SystemParameters.MenuPopupAnimationKey}" Member="primitives:PopupAnimation.None"/>
   <SolidColorBrush x:Key="TraySurfaceOverlay" Color="{x:Static models:ClipboardTrayTokens.SurfaceOverlay}"/>
   <SolidColorBrush x:Key="TrayDestructive" Color="#FF453A"/>
-  <SolidColorBrush x:Key="TrayMutedForeground" Color="#8E8E93"/>
+  <SolidColorBrush x:Key="TrayMutedForeground" Color="#A8A8B0"/>
   <CornerRadius x:Key="TrayRadiusSmall">8</CornerRadius>
   <CornerRadius x:Key="TrayRadiusMedium">12</CornerRadius>
   <CornerRadius x:Key="TrayRadiusLarge">12</CornerRadius>
@@ -108,19 +108,10 @@
     </Setter.Value>
    </Setter>
   </Style>
-  <Style TargetType="ToolTip">
-   <Setter Property="FontFamily" Value="{StaticResource SFProDisplay}"/>
-   <Setter Property="FontWeight" Value="Bold"/>
-   <Setter Property="FontSize" Value="12"/>
-   <Setter Property="Foreground" Value="#F2F2F7"/>
-   <Setter Property="Background" Value="#F2161620"/>
-   <Setter Property="BorderBrush" Value="#25FFFFFF"/>
-   <Setter Property="BorderThickness" Value="1"/>
-   <Setter Property="Padding" Value="8,4"/>
-  </Style>
 
   <!-- Base Glass Button -->
   <Style x:Key="TrayButton" TargetType="Button">
+            <Setter Property="flow:GlassButtonChrome.IsGlassEnabled" Value="True"/>
    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
    <Setter Property="FontFamily" Value="{StaticResource SFProDisplay}"/>
    <Setter Property="FontWeight" Value="Bold"/>
@@ -139,10 +130,10 @@
    <Setter Property="Cursor" Value="Hand"/>
    <Setter Property="Focusable" Value="True"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-    <Border x:Name="Surface" local:TrayMotion.Background="{Binding Background, RelativeSource={RelativeSource TemplatedParent}}" CornerRadius="{StaticResource TrayRadiusMedium}"
+    <flow:GlassButtonChrome x:Name="Surface" local:TrayMotion.Background="{Binding Background, RelativeSource={RelativeSource TemplatedParent}}" CornerRadius="{StaticResource TrayRadiusMedium}"
      local:TrayMotion.BorderBrush="#18FFFFFF" BorderThickness="1" Padding="{TemplateBinding Padding}">
      <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
-    </Border>
+    </flow:GlassButtonChrome>
     <ControlTemplate.Triggers>
      <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="local:TrayMotion.Opacity" Value="0.7"/></Trigger>
      <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="local:TrayMotion.Background" Value="#28FFFFFF"/></Trigger>
@@ -327,7 +318,6 @@
    <Setter Property="BorderThickness" Value="0"/>
    <Setter Property="Cursor" Value="Hand"/>
    <Setter Property="Focusable" Value="True"/>
-   <Setter Property="AutomationProperties.Name" Value="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
    <Setter Property="Template">
     <Setter.Value>
      <ControlTemplate TargetType="Button">
@@ -422,7 +412,6 @@
    <Setter Property="Focusable" Value="True"/>
    <Setter Property="AutomationProperties.Name" Value="{Binding Label}"/>
    <Setter Property="AutomationProperties.HelpText" Value="{Binding ReorderHint}"/>
-   <Setter Property="ToolTip" Value="{Binding ReorderHint}"/>
    <EventSetter Event="PreviewKeyDown" Handler="CategoryReorder_KeyDown"/>
    <EventSetter Event="Click" Handler="Category_Click"/>
    <EventSetter Event="DragEnter" Handler="Category_DragEnter"/><EventSetter Event="DragOver" Handler="Category_DragOver"/>
@@ -584,7 +573,7 @@
   <ControlTemplate x:Key="TrayCardImageContent" TargetType="Control">
    <Grid>
      <!-- WIC already filters these thumbnails to the viewport's pixel size. -->
-     <Image Source="{Binding Image, NotifyOnTargetUpdated=True}" TargetUpdated="CardPreview_TargetUpdated" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="Linear" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+     <Image FlowDirection="LeftToRight" Source="{Binding Image, NotifyOnTargetUpdated=True}" TargetUpdated="CardPreview_TargetUpdated" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="Linear" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
     <Border CornerRadius="{StaticResource TrayRadiusLarge}" IsHitTestVisible="False">
      <Border.Background>
       <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
@@ -603,21 +592,25 @@
      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
      <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
       <Grid x:Name="FileHeroIcon" Width="24" Height="24" VerticalAlignment="Center" Margin="0,0,7,0">
-       <Image Source="{Binding FilePreviewIcon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+       <Image FlowDirection="LeftToRight" Source="{Binding FilePreviewIcon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
       </Grid>
       <Border CornerRadius="4" Background="{Binding FileBadgeBackgroundBrush}" Padding="6,1.5" VerticalAlignment="Center">
        <TextBlock x:Name="FileTypeTagText" Text="{Binding FileTypeTag}" FontSize="11" FontWeight="Bold" FontFamily="{StaticResource SFProDisplay}" Foreground="{x:Static svc:UiPalette.PrimaryBrush}"/>
       </Border>
      </StackPanel>
-     <TextBlock x:Name="FileHeroName" Grid.Row="1" Text="{Binding Title}" ToolTip="{Binding Title}" FontFamily="{StaticResource SFProDisplay}" FontSize="11" LineHeight="14" Foreground="{x:Static svc:UiPalette.PrimaryBrush}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" TextAlignment="Center" VerticalAlignment="Center" MaxHeight="28" Margin="0,4,0,0"/>
+     <TextBlock x:Name="FileHeroName" Grid.Row="1" Text="{Binding Title}" FontFamily="{StaticResource SFProDisplay}" FontSize="11" LineHeight="14" Foreground="{x:Static svc:UiPalette.PrimaryBrush}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" TextAlignment="Center" VerticalAlignment="Center" MaxHeight="28" Margin="0,4,0,0"/>
     </Grid>
    </Border>
   </ControlTemplate>
   <ControlTemplate x:Key="TrayCardTextContent" TargetType="Control">
-   <Grid x:Name="CardPreviewViewport" Margin="14,13,14,48" VerticalAlignment="Top" MaxHeight="96" ClipToBounds="True">
-    <Grid HorizontalAlignment="Left" VerticalAlignment="Top" Width="{Binding MaskedPreviewWidth}" Height="{Binding MaskedPreviewHeight}">
-     <TextBlock x:Name="CardPreviewText" Text="{Binding DisplayPreview}" Opacity="{Binding MaskedTextOpacity}" FontFamily="{StaticResource SFProDisplay}" FontSize="14" FontWeight="SemiBold" LineHeight="19" LineStackingStrategy="BlockLineHeight" MaxHeight="95" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Foreground="{x:Static svc:UiPalette.PrimaryBrush}">
-      <TextBlock.Effect><BlurEffect Radius="{Binding BlurRadius}" RenderingBias="Performance"/></TextBlock.Effect>
+   <Grid x:Name="CardPreviewViewport" Margin="14,13,14,48" VerticalAlignment="Top" MaxHeight="100" ClipToBounds="True">
+    <Grid x:Name="MaskedHost" HorizontalAlignment="Left" VerticalAlignment="Top" Width="{Binding MaskedPreviewWidth}" Height="{Binding MaskedPreviewHeight}">
+     <TextBlock x:Name="CardPreviewText" Text="{Binding DisplayPreview}" Opacity="{Binding MaskedTextOpacity}" FontFamily="{StaticResource SFProDisplay}" FontSize="14" FontWeight="SemiBold" LineHeight="19" LineStackingStrategy="BlockLineHeight" MaxHeight="99" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Foreground="{x:Static svc:UiPalette.PrimaryBrush}">
+      <TextBlock.Style>
+       <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+        <Setter Property="Padding" Value="0,2,0,2"/>
+       </Style>
+      </TextBlock.Style>
      </TextBlock>
      <local:DustParticleOverlay x:Name="DustOverlay" IsActive="{Binding IsMasked}" IsDissolved="{Binding IsRevealed}" DissolveRequested="DustOverlay_DissolveRequested" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
     </Grid>
@@ -628,8 +621,21 @@
      <Setter TargetName="CardPreviewText" Property="Padding" Value="6,3"/>
      <Setter TargetName="CardPreviewText" Property="HorizontalAlignment" Value="Left"/>
     </DataTrigger>
-    <DataTrigger Binding="{Binding Kind}" Value="File"><Setter TargetName="CardPreviewText" Property="Visibility" Value="Collapsed"/></DataTrigger>
-    <DataTrigger Binding="{Binding Kind}" Value="Image"><Setter TargetName="CardPreviewText" Property="Visibility" Value="Collapsed"/></DataTrigger>
+    <DataTrigger Binding="{Binding Kind}" Value="File">
+     <Setter TargetName="CardPreviewText" Property="Visibility" Value="Collapsed"/>
+     <Setter TargetName="CardPreviewViewport" Property="VerticalAlignment" Value="Stretch"/>
+     <Setter TargetName="CardPreviewViewport" Property="MaxHeight" Value="200"/>
+     <Setter TargetName="MaskedHost" Property="HorizontalAlignment" Value="Stretch"/>
+     <Setter TargetName="MaskedHost" Property="VerticalAlignment" Value="Stretch"/>
+    </DataTrigger>
+    <DataTrigger Binding="{Binding Kind}" Value="Image">
+     <Setter TargetName="CardPreviewText" Property="Visibility" Value="Collapsed"/>
+     <Setter TargetName="CardPreviewViewport" Property="Margin" Value="0,0,0,48"/>
+     <Setter TargetName="CardPreviewViewport" Property="VerticalAlignment" Value="Stretch"/>
+     <Setter TargetName="CardPreviewViewport" Property="MaxHeight" Value="200"/>
+     <Setter TargetName="MaskedHost" Property="HorizontalAlignment" Value="Stretch"/>
+     <Setter TargetName="MaskedHost" Property="VerticalAlignment" Value="Stretch"/>
+    </DataTrigger>
    </ControlTemplate.Triggers>
   </ControlTemplate>
  </UserControl.Resources>
@@ -707,7 +713,7 @@
          </ControlTemplate>
         </TextBox.Template>
        </TextBox>
-       <TextBlock x:Name="SearchHint" IsHitTestVisible="False" VerticalAlignment="Center" FontSize="12.5" FontFamily="{StaticResource SFProDisplay}" FontWeight="SemiBold" Foreground="#B4FFFFFF">
+       <TextBlock x:Name="SearchHint" IsHitTestVisible="False" VerticalAlignment="Center" FontSize="12.5" FontFamily="{StaticResource SFProDisplay}" FontWeight="SemiBold" Foreground="#CCFFFFFF">
         <TextBlock.Style>
          <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
           <Setter Property="local:TrayMotion.Opacity" Value="0"/>
@@ -723,24 +729,6 @@
          </Style>
         </TextBlock.Style>
        </TextBlock>
-       <!-- Left Edge Black Fade -->
-       <Border x:Name="SearchFadeLeft" Width="20" HorizontalAlignment="Left" IsHitTestVisible="False" Opacity="0">
-        <Border.Background>
-         <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-          <GradientStop Color="#E608080C" Offset="0"/>
-          <GradientStop Color="#0008080C" Offset="1"/>
-         </LinearGradientBrush>
-        </Border.Background>
-       </Border>
-       <!-- Right Edge Black Fade -->
-       <Border x:Name="SearchFadeRight" Width="20" HorizontalAlignment="Right" IsHitTestVisible="False" Opacity="0">
-        <Border.Background>
-         <LinearGradientBrush StartPoint="1,0" EndPoint="0,0">
-          <GradientStop Color="#E608080C" Offset="0"/>
-          <GradientStop Color="#0008080C" Offset="1"/>
-         </LinearGradientBrush>
-        </Border.Background>
-       </Border>
       </Grid>
       <Button x:Name="ClearSearchButton" AutomationProperties.Name="Clear search" Style="{StaticResource HeaderIconButton}" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Center"
        Margin="2,0,4,0" Foreground="{DynamicResource AccentBrush}" Click="ClearSearch_Click">
@@ -912,7 +900,7 @@
           </Style.Triggers>
          </Style>
         </Grid.Style>
-        <Control Focusable="False" IsTabStop="False">
+        <Control x:Name="CardImageHost" Focusable="False" IsTabStop="False">
          <Control.Style>
           <Style TargetType="Control">
            <Setter Property="Visibility" Value="Collapsed"/>
@@ -941,7 +929,7 @@
         <Rectangle x:Name="HoverFeedback" RadiusX="12" RadiusY="12" Fill="#0CFFFFFF" Opacity="0" IsHitTestVisible="False" Panel.ZIndex="3"/>
         <Rectangle x:Name="SelectedFeedback" RadiusX="12" RadiusY="12" Fill="#18FFFFFF" Opacity="0" IsHitTestVisible="False" Panel.ZIndex="4"/>
 
-        <Control Focusable="False" IsTabStop="False" IsHitTestVisible="False">
+        <Control x:Name="CardFileHost" Focusable="False" IsTabStop="False" IsHitTestVisible="False">
          <Control.Style>
           <Style TargetType="Control">
            <Setter Property="Visibility" Value="Collapsed"/>
@@ -997,9 +985,9 @@
            <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           
-          <Image Width="20" Height="20" Source="{Binding DisplaySourceIcon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" ToolTip="{Binding Source}"/>
+          <Image FlowDirection="LeftToRight" Width="20" Height="20" Source="{Binding DisplaySourceIcon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
 
-          <TextBlock x:Name="CardFooterSource" Grid.Column="1" Text="{Binding FooterSource}" ToolTip="{Binding Age}" FontFamily="{StaticResource SFProDisplay}" FontSize="11.5" FontWeight="SemiBold" Foreground="{x:Static svc:UiPalette.PrimaryBrush}" Margin="5,0,6,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="CardFooterSource" Grid.Column="1" Text="{Binding FooterSource}" FontFamily="{StaticResource SFProDisplay}" FontSize="11.5" FontWeight="SemiBold" Foreground="{x:Static svc:UiPalette.PrimaryBrush}" Margin="5,0,6,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
           <flow:NumberFlowText x:Name="CardFooterSize" Grid.Column="2" Text="{Binding Size}" FontSize="11" FontFamily="{StaticResource SFProDisplay}" FontWeight="Medium" Foreground="{x:Static svc:UiPalette.SecondaryBrush}" VerticalAlignment="Center"><flow:NumberFlowText.Style><Style TargetType="TextBlock"><Style.Triggers><DataTrigger Binding="{Binding Size}" Value="0 bytes"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></flow:NumberFlowText.Style></flow:NumberFlowText>
          </Grid>
         </Border>
@@ -1024,10 +1012,10 @@
          </Border>
          <Border Background="#A6181818" CornerRadius="6" IsHitTestVisible="False"/>
         <StackPanel Orientation="Horizontal">
-         <Button Tag="pin" Style="{StaticResource PinActionButton}" ToolTip="{Binding PinLabel}" Click="CardAction_Click">
+         <Button Tag="pin" Style="{StaticResource PinActionButton}" AutomationProperties.Name="{Binding PinLabel}" Click="CardAction_Click">
           <local:TrayIcon Kind="Pin" Width="14.5" Height="14.5" VerticalAlignment="Center" HorizontalAlignment="Center"/>
          </Button>
-         <Button Tag="more" Style="{StaticResource MoreActionButton}" ToolTip="{Binding MoreLabel}" PreviewMouseDown="MoreActions_PointerDown" Click="MoreActions_Click">
+         <Button Tag="more" Style="{StaticResource MoreActionButton}" AutomationProperties.Name="{Binding MoreLabel}" PreviewMouseDown="MoreActions_PointerDown" Click="MoreActions_Click">
           <local:TrayIcon Kind="More" Width="13" Height="13" VerticalAlignment="Center" HorizontalAlignment="Center"/>
          </Button>
         </StackPanel>
@@ -1191,7 +1179,7 @@
                 FontWeight="Bold" MaxWidth="380" LineHeight="20" Visibility="Collapsed"/>
      <TextBlock x:Name="EmptyDropHint" Text="Kéo thả tệp hoặc ảnh vào đây để ghim nhanh"
                 TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,0"
-                Foreground="#A4FFFFFF" FontSize="12" FontFamily="{StaticResource SFProDisplay}"
+                Foreground="#C4FFFFFF" FontSize="12" FontFamily="{StaticResource SFProDisplay}"
                 FontWeight="Medium" MaxWidth="360"/>
     </StackPanel>
    </Grid>
@@ -1244,7 +1232,7 @@
                      BorderThickness="0" Padding="0" KeyDown="Passcode_KeyDown"/>
        </Grid>
       </Border>
-      <Button x:Name="UnlockButton" Grid.Column="2" Width="36" Height="36" Margin="8,0,0,0" Style="{StaticResource UnlockButtonStyle}" Padding="0" Click="Unlock_Click">
+      <Button x:Name="UnlockButton" flow:GlassButtonChrome.IsGlassEnabled="False" Grid.Column="2" Width="36" Height="36" Margin="8,0,0,0" Style="{StaticResource UnlockButtonStyle}" Padding="0" Click="Unlock_Click">
        <local:TrayIcon Kind="Arrow" Width="16" Height="16" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
       </Button>
      </Grid>
@@ -1307,7 +1295,7 @@
        </DataTemplate></ItemsControl.ItemTemplate>
        </ItemsControl>
       </ScrollViewer>
-      <Image x:Name="DetailImage" Visibility="Collapsed" Stretch="Uniform"/>
+      <Image x:Name="DetailImage" FlowDirection="LeftToRight" Visibility="Collapsed" Stretch="Uniform"/>
       <ScrollViewer x:Name="DetailTextScroll" VerticalScrollBarVisibility="Auto">
        <TextBox x:Name="DetailText" IsReadOnly="True" TextWrapping="Wrap" Background="Transparent" Foreground="#F0F0F5" BorderThickness="0" FontSize="13" FontFamily="{StaticResource SFProDisplay}" FontWeight="Bold"/>
       </ScrollViewer>
@@ -1324,7 +1312,7 @@
        <Border Grid.Row="2" CornerRadius="{StaticResource TrayRadiusSmall}" Background="#12FFFFFF" BorderBrush="#25FFFFFF" BorderThickness="1" Height="30" Margin="0,0,0,6">
         <Grid Margin="12,0">
          <TextBox x:Name="ResetConfirmationBox" MaxLength="6" TextChanged="ResetConfirmation_Changed" Background="Transparent" BorderThickness="0" Foreground="White" CaretBrush="White" FontSize="12.5" FontFamily="{StaticResource SFProDisplay}" FontWeight="Bold" VerticalContentAlignment="Center"/>
-         <TextBlock Text="DELETE" IsHitTestVisible="False" VerticalAlignment="Center" FontSize="12.5" FontFamily="{StaticResource SFProDisplay}" FontWeight="Bold" Foreground="#8AFFFFFF">
+         <TextBlock Text="DELETE" IsHitTestVisible="False" VerticalAlignment="Center" FontSize="12.5" FontFamily="{StaticResource SFProDisplay}" FontWeight="Bold" Foreground="#B8FFFFFF">
           <TextBlock.Style>
            <Style TargetType="TextBlock">
             <Setter Property="Visibility" Value="Collapsed"/>

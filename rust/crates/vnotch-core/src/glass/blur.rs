@@ -16,6 +16,7 @@ pub const MAX_RADIUS: i32 = 1 << 20;
 /// Maximum supported image dimension (`2^24`).
 pub const MAX_DIMENSION: i32 = 1 << 24;
 const HORIZ_PAR_THRESHOLD_ROWS: usize = 64;
+const HORIZ_PAR_THRESHOLD_PIXELS: usize = 65_536;
 const HORIZ_PAR_STRIPE_ROWS: usize = 16;
 
 /// Horizontal blur region parameters (`[y0, y1)` rows across width `w` BGRA8 frame).
@@ -250,7 +251,9 @@ pub fn box_blur_horizontal_parallel(
         return Ok(());
     }
     #[cfg(not(miri))]
-    if rows >= HORIZ_PAR_THRESHOLD_ROWS {
+    if rows >= HORIZ_PAR_THRESHOLD_ROWS
+        && rows.saturating_mul(bounds.width) >= HORIZ_PAR_THRESHOLD_PIXELS
+    {
         let start_byte = bounds.y_start * bounds.row_bytes;
         let end_byte = bounds.y_end * bounds.row_bytes;
         let stripe_bytes = HORIZ_PAR_STRIPE_ROWS * bounds.row_bytes;
@@ -269,7 +272,11 @@ pub fn box_blur_horizontal_parallel(
             });
         return Ok(());
     }
-    let _ = (HORIZ_PAR_THRESHOLD_ROWS, HORIZ_PAR_STRIPE_ROWS);
+    let _ = (
+        HORIZ_PAR_THRESHOLD_ROWS,
+        HORIZ_PAR_THRESHOLD_PIXELS,
+        HORIZ_PAR_STRIPE_ROWS,
+    );
     box_blur_horizontal(src, dst, region)
 }
 
@@ -332,20 +339,20 @@ pub fn box_blur_vertical(
     region: VerticalBlurRegion,
 ) -> Result<(), VnCoreError> {
     let b = validate_vert_args(src.len(), dst.len(), region)?;
-    let col_len = b.col_end - b.col_start;
-    if col_len == 0 {
-        return Ok(());
-    }
     let mut stack_buf = [0i32; VERT_STACK_SUMS];
-    let mut heap_buf = Vec::new();
-    let col_sums = if col_len <= VERT_STACK_SUMS {
-        &mut stack_buf[..col_len]
-    } else {
-        heap_buf.resize(col_len, 0);
-        &mut heap_buf[..]
-    };
-    init_vert_col_sums(src, &b, col_sums);
-    run_vert_rows(src, dst, &b, col_sums);
+    let mut strip_start = b.col_start;
+    while strip_start < b.col_end {
+        let strip_end = (strip_start + VERT_STACK_SUMS).min(b.col_end);
+        let strip_b = ValidVertBounds {
+            col_start: strip_start,
+            col_end: strip_end,
+            ..b
+        };
+        let col_sums = &mut stack_buf[..strip_end - strip_start];
+        init_vert_col_sums(src, &strip_b, col_sums);
+        run_vert_rows(src, dst, &strip_b, col_sums);
+        strip_start = strip_end;
+    }
     Ok(())
 }
 
@@ -364,7 +371,8 @@ fn init_vert_col_sums(src: &[u8], b: &ValidVertBounds, col_sums: &mut [i32]) {
     }
     if rad >= b.height {
         let bottom_weight = i32::try_from(rad - (b.height - 1)).unwrap_or(MAX_RADIUS);
-        let last = &src[(b.height - 1) * b.stride + b.col_start..(b.height - 1) * b.stride + b.col_end];
+        let last =
+            &src[(b.height - 1) * b.stride + b.col_start..(b.height - 1) * b.stride + b.col_end];
         for (sum, &px) in col_sums.iter_mut().zip(last) {
             *sum += i32::from(px) * bottom_weight;
         }

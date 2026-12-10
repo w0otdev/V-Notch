@@ -154,9 +154,74 @@ pub fn smoother01(x: f64) -> f64 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
+/// Extended optical options for [`build_refraction_rows_with_ext`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassMapOpticsExt {
+    /// Superellipse corner exponent (`2.0` = circular, `3.0` = squircle).
+    pub power_factor: f64,
+    /// Anchor distortion noise vertically to the top edge so resize does not swim ripples.
+    pub anchor_top_center_distortion: bool,
+}
+
+impl Default for GlassMapOpticsExt {
+    fn default() -> Self {
+        Self {
+            power_factor: 2.0,
+            anchor_top_center_distortion: false,
+        }
+    }
+}
+
 /// Evaluates signed distance and inward normal to a rounded rectangle centered at `(0, 0)`.
 #[must_use]
 pub fn rounded_rect_edge(q: RoundedRectQuery) -> GlassEdge {
+    rounded_rect_edge_superellipse(q, 2.0)
+}
+
+#[inline]
+fn normalize_power_factor(power_factor: f64) -> f64 {
+    if power_factor.is_finite() && power_factor > 0.1 {
+        power_factor
+    } else {
+        2.0
+    }
+}
+
+#[inline]
+fn superellipse_corner_edge(
+    r: f64,
+    (qx, qy): (f64, f64),
+    (nx, ny): (f64, f64),
+    power_factor: f64,
+) -> GlassEdge {
+    let n = normalize_power_factor(power_factor);
+    if (n - 2.0).abs() < 0.01 {
+        let length = (qx * qx + qy * qy).sqrt();
+        return GlassEdge {
+            inside: r - length,
+            inward_x: nx * qx / length,
+            inward_y: ny * qy / length,
+        };
+    }
+    let (len_n, dx, dy) = if (n - 3.0).abs() < 0.01 {
+        let len3 = (qx * qx * qx + qy * qy * qy).max(1e-4).cbrt();
+        (len3, qx * qx, qy * qy)
+    } else {
+        let (clamped_x, clamped_y) = (qx.max(1e-4), qy.max(1e-4));
+        let len_p = (clamped_x.powf(n) + clamped_y.powf(n)).powf(1.0 / n);
+        (len_p, clamped_x.powf(n - 1.0), clamped_y.powf(n - 1.0))
+    };
+    let d_len = (dx * dx + dy * dy).sqrt().max(1e-9);
+    GlassEdge {
+        inside: r - len_n,
+        inward_x: nx * dx / d_len,
+        inward_y: ny * dy / d_len,
+    }
+}
+
+/// Evaluates signed distance and inward normal to a superellipse rounded rectangle centered at `(0, 0)`.
+#[must_use]
+pub fn rounded_rect_edge_superellipse(q: RoundedRectQuery, power_factor: f64) -> GlassEdge {
     let r = if q.py < 0.0 {
         q.top_radius
     } else {
@@ -167,12 +232,7 @@ pub fn rounded_rect_edge(q: RoundedRectQuery) -> GlassEdge {
     let nx = if q.px < 0.0 { 1.0 } else { -1.0 };
     let ny = if q.py < 0.0 { 1.0 } else { -1.0 };
     if qx > 0.0 && qy > 0.0 {
-        let length = (qx * qx + qy * qy).sqrt();
-        GlassEdge {
-            inside: r - length,
-            inward_x: nx * qx / length,
-            inward_y: ny * qy / length,
-        }
+        superellipse_corner_edge(r, (qx, qy), (nx, ny), power_factor)
     } else if qx > qy {
         GlassEdge {
             inside: r - qx,
@@ -445,6 +505,8 @@ struct RowBuildCtx {
     inv_half_x: f64,
     inv_half_y: f64,
     lut_scale: f64,
+    power_factor: f64,
+    anchor_top_center_distortion: bool,
 }
 
 impl RowBuildCtx {
@@ -462,7 +524,7 @@ impl RowBuildCtx {
         (rim, dome_pull, lever)
     }
 
-    fn from_params(p: &GlassMapParams, lut_len: usize) -> Self {
+    fn from_params(p: &GlassMapParams, lut_len: usize, ext: GlassMapOpticsExt) -> Self {
         let (half_x, half_y) = (f64::from(p.notch_w) * 0.5, f64::from(p.notch_h) * 0.5);
         let min_half = half_x.min(half_y).max(0.0);
         let top_r = (p.top_corner_radius * p.out_scale).clamp(0.0, min_half);
@@ -493,6 +555,8 @@ impl RowBuildCtx {
             inv_half_x: 1.0 / half_x.max(0.5),
             inv_half_y: 1.0 / half_y.max(0.5),
             lut_scale,
+            power_factor: normalize_power_factor(ext.power_factor),
+            anchor_top_center_distortion: ext.anchor_top_center_distortion,
         }
     }
 
@@ -514,14 +578,17 @@ impl RowBuildCtx {
         let (x, ly, row_base_y) = pos_xy;
         let lx = f64::from(x) - self.cx;
         let base_x = f64::from(x) + self.margin - self.shift_x;
-        let edge = rounded_rect_edge(RoundedRectQuery {
-            px: lx,
-            py: ly + self.lift,
-            bx: self.half_x,
-            by: self.half_y + self.lift,
-            top_radius: self.top_r,
-            bottom_radius: self.bottom_r,
-        });
+        let edge = rounded_rect_edge_superellipse(
+            RoundedRectQuery {
+                px: lx,
+                py: ly + self.lift,
+                bx: self.half_x,
+                by: self.half_y + self.lift,
+                top_radius: self.top_r,
+                bottom_radius: self.bottom_r,
+            },
+            self.power_factor,
+        );
         if ly < -self.half_y || edge.inside <= 0.0 || edge.inside >= self.rim {
             let ix = base_x.clamp(0.0, f64::from(self.max_x)) as i32;
             let iy = row_base_y.clamp(0.0, f64::from(self.max_y)) as i32;
@@ -580,8 +647,13 @@ impl RowBuildCtx {
         let mut sx = base.0 + axis.0 * travel;
         let mut sy = base.1 + axis.1 * travel;
         if self.distort > 0.0 {
-            let nx = value_noise(local.0 * 0.055, local.1 * 0.055) * 2.0 - 1.0;
-            let ny = value_noise(local.0 * 0.055 + 19.7, local.1 * 0.055 + 43.1) * 2.0 - 1.0;
+            let noise_y = if self.anchor_top_center_distortion {
+                local.1 + self.half_y
+            } else {
+                local.1
+            };
+            let nx = value_noise(local.0 * 0.055, noise_y * 0.055) * 2.0 - 1.0;
+            let ny = value_noise(local.0 * 0.055 + 19.7, noise_y * 0.055 + 43.1) * 2.0 - 1.0;
             let ds = self.distort * 5.0 * grazing;
             sx += nx * ds;
             sy += ny * ds;
@@ -631,10 +703,28 @@ pub fn build_refraction_rows(
     y_range: (i32, i32),
     out_map: &mut [i32],
 ) -> Result<(), VnCoreError> {
+    build_refraction_rows_with_ext(
+        (params, GlassMapOpticsExt::default()),
+        lut,
+        y_range,
+        out_map,
+    )
+}
+
+/// Computes refraction map rows `[y_start, y_end)` with superellipse power and top-center distortion anchoring.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on invalid dimensions, non-finite floats, or short slices.
+pub fn build_refraction_rows_with_ext(
+    (params, ext): (&GlassMapParams, GlassMapOpticsExt),
+    lut: &[f64],
+    y_range: (i32, i32),
+    out_map: &mut [i32],
+) -> Result<(), VnCoreError> {
     validate_map_params(params, lut.len(), out_map.len())?;
     let y0 = y_range.0.clamp(0, params.out_h);
     let y1 = y_range.1.clamp(y0, params.out_h);
-    let ctx = RowBuildCtx::from_params(params, lut.len());
+    let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
     let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
 
     for y in y0..y1 {
@@ -659,10 +749,23 @@ pub fn build_refraction_rows_parallel(
     lut: &[f64],
     out_map: &mut [i32],
 ) -> Result<(), VnCoreError> {
+    build_refraction_rows_parallel_with_ext(params, GlassMapOpticsExt::default(), lut, out_map)
+}
+
+/// Computes all refraction map rows with superellipse power and top-center distortion anchoring.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on invalid dimensions, non-finite floats, or short slices.
+pub fn build_refraction_rows_parallel_with_ext(
+    params: &GlassMapParams,
+    ext: GlassMapOpticsExt,
+    lut: &[f64],
+    out_map: &mut [i32],
+) -> Result<(), VnCoreError> {
     validate_map_params(params, lut.len(), out_map.len())?;
     #[cfg(not(miri))]
     if params.out_h >= MAP_PAR_THRESHOLD_ROWS {
-        let ctx = RowBuildCtx::from_params(params, lut.len());
+        let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
         let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
         let total_ints = usize::try_from(params.out_h).unwrap_or(0) * row_ints;
         out_map[..total_ints]
@@ -686,7 +789,7 @@ pub fn build_refraction_rows_parallel(
         return Ok(());
     }
     let _ = (MAP_PAR_THRESHOLD_ROWS, MAP_PAR_STRIPE_ROWS);
-    build_refraction_rows(params, lut, (0, params.out_h), out_map)
+    build_refraction_rows_with_ext((params, ext), lut, (0, params.out_h), out_map)
 }
 
 #[inline]
@@ -985,6 +1088,24 @@ mod tests {
 
     use super::*;
     use crate::glass::miri_safe_proptest_config;
+
+    #[test]
+    fn superellipse_corner_extends_beyond_circular_arc() {
+        let q = RoundedRectQuery {
+            px: 45.0,
+            py: 45.0,
+            bx: 50.0,
+            by: 50.0,
+            top_radius: 20.0,
+            bottom_radius: 20.0,
+        };
+        let circle = rounded_rect_edge_superellipse(q, 2.0);
+        let squircle = rounded_rect_edge_superellipse(q, 3.0);
+        // At corner diagonal (qx=15, qy=15), L2 = 21.21 (>20, outside circle),
+        // while L3 = 15 * 2^(1/3) = 18.90 (<20, inside squircle!).
+        assert!(circle.inside < 0.0);
+        assert!(squircle.inside > 0.0);
+    }
 
     #[test]
     fn pack_sample_coord_handles_non_finite_and_edges() {

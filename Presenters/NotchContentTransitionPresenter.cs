@@ -93,17 +93,25 @@ public sealed class NotchContentTransitionPresenter : IDisposable
         // Cross-fade animation
         int fps = plan.Motion.TargetFps > 0 ? plan.Motion.TargetFps : AnimationConfig.TargetFps;
         bool switchingExpandedView = plan.FromView != NotchView.Compact;
-        bool aiDetailTransition = IsAiDetailTransition(plan);
-        var enterDuration = switchingExpandedView
+        bool returningFromAiUsage = plan.FromView == NotchView.AiUsage && plan.TargetView == NotchView.Media;
+        bool aiDetailTransition = IsAiDetailTransition(plan) && !returningFromAiUsage;
+        // Keep the returning page's motion on the shell's clock, at native text scale.
+        var enterDuration = switchingExpandedView && !returningFromAiUsage
             ? new Duration(TimeSpan.FromMilliseconds(Math.Min(aiDetailTransition ? 280 : 320, plan.Motion.Duration.TimeSpan.TotalMilliseconds)))
             : plan.Motion.Duration;
         var exitDuration = switchingExpandedView
-            ? new Duration(TimeSpan.FromMilliseconds(Math.Min(aiDetailTransition ? 160 : 190, plan.Motion.Duration.TimeSpan.TotalMilliseconds)))
+            ? new Duration(TimeSpan.FromMilliseconds(Math.Min(returningFromAiUsage ? AnimationPrimitives._dur150.TimeSpan.TotalMilliseconds
+                : aiDetailTransition ? 160 : 190, plan.Motion.Duration.TimeSpan.TotalMilliseconds)))
             : plan.Motion.Duration;
 
-        // Chuẩn bị target element theo Rule D3: Lấy opacity hiện tại TRƯỚC KHI dừng animation clock
+        // Chuẩn bị target element theo Rule D3: Lấy opacity hiện tại TRƯỚC KHI dừng animation clock.
+        // Khi mở trực tiếp File Tray từ Compact, ClipboardTray.BeginEntrance tự fade từng lớp con nên giữ
+        // SecondaryContent ở Opacity = 1.0 để tránh tạo thêm offscreen push-opacity RenderTarget 904x260.
+        bool targetOwnsChildEntrance = !switchingExpandedView && plan.TargetView == NotchView.Secondary;
         bool targetWasVisible = targetElement.Visibility == Visibility.Visible && targetElement.Opacity > 0.01;
-        double targetStartOpacity = targetElement.Visibility == Visibility.Visible ? targetElement.Opacity : 0.0;
+        double targetStartOpacity = targetOwnsChildEntrance
+            ? 1.0
+            : (targetElement.Visibility == Visibility.Visible ? targetElement.Opacity : 0.0);
         targetElement.BeginAnimation(UIElement.OpacityProperty, null);
         targetElement.Visibility = Visibility.Visible;
         targetElement.Opacity = targetStartOpacity;
@@ -111,7 +119,8 @@ public sealed class NotchContentTransitionPresenter : IDisposable
         {
             targetElement.IsHitTestVisible = false;
             AnimatePageOffset(targetElement, targetWasVisible ? 0 : (aiDetailTransition ? 28 : 22) * plan.NavigationDirection,
-                0, enterDuration, fps, initialScale: aiDetailTransition && !targetWasVisible ? 0.97 : 1);
+                0, enterDuration, fps, initialScale: aiDetailTransition && !targetWasVisible ? 0.97 : 1,
+                easing: returningFromAiUsage ? plan.Motion.Easing : null);
         }
         else
         {
@@ -121,7 +130,7 @@ public sealed class NotchContentTransitionPresenter : IDisposable
 
         var fadeIn = new DoubleAnimation(targetStartOpacity, 1.0, enterDuration)
         {
-            EasingFunction = aiDetailTransition ? AnimationPrimitives._easeAppleOut
+            EasingFunction = returningFromAiUsage ? plan.Motion.Easing : aiDetailTransition ? AnimationPrimitives._easeAppleOut
                 : switchingExpandedView ? ExpandedSwitchEnterEase : plan.Motion.Easing,
             FillBehavior = FillBehavior.HoldEnd
         };
@@ -202,6 +211,8 @@ public sealed class NotchContentTransitionPresenter : IDisposable
         Duration exitDuration,
         int fps)
     {
+        bool returningFromAiUsage = plan.FromView == NotchView.AiUsage && plan.TargetView == NotchView.Media;
+        bool aiDetailTransition = IsAiDetailTransition(plan) && !returningFromAiUsage;
         foreach (var el in allElements)
         {
             if (ReferenceEquals(el, targetElement)) continue;
@@ -218,14 +229,14 @@ public sealed class NotchContentTransitionPresenter : IDisposable
             if (switchingExpandedView)
             {
                 el.IsHitTestVisible = false;
-                bool aiDetailTransition = IsAiDetailTransition(plan);
                 AnimatePageOffset(el, 0, -(aiDetailTransition ? 18 : 14) * plan.NavigationDirection,
-                    exitDuration, fps, targetScale: aiDetailTransition ? 0.97 : 1);
+                    exitDuration, fps, targetScale: aiDetailTransition ? 0.97 : 1,
+                    easing: returningFromAiUsage ? AnimationPrimitives._easeQuadOut : null);
             }
 
             var fadeOut = new DoubleAnimation(currentElOpacity, 0.0, exitDuration)
             {
-                EasingFunction = IsAiDetailTransition(plan) ? AnimationPrimitives._easeAppleOut
+                EasingFunction = returningFromAiUsage ? AnimationPrimitives._easeQuadOut : aiDetailTransition ? AnimationPrimitives._easeAppleOut
                     : switchingExpandedView ? AnimationPrimitives._easeQuadInOut : plan.Motion.Easing
             };
             Timeline.SetDesiredFrameRate(fadeOut, fps);
@@ -265,7 +276,7 @@ public sealed class NotchContentTransitionPresenter : IDisposable
         (plan.FromView == NotchView.AiUsage && plan.TargetView == NotchView.Media);
 
     private void AnimatePageOffset(FrameworkElement element, double initialX, double targetX, Duration duration, int fps,
-        double initialScale = 1, double targetScale = 1)
+        double initialScale = 1, double targetScale = 1, IEasingFunction? easing = null)
     {
         if (!_pageOffsets.TryGetValue(element, out var layer) || !ReferenceEquals(element.RenderTransform, layer.Wrapper))
         {
@@ -289,7 +300,8 @@ public sealed class NotchContentTransitionPresenter : IDisposable
         double from = layer.Offset.X;
         layer.Offset.BeginAnimation(TranslateTransform.XProperty, null);
         layer.Offset.X = from;
-        var slide = AnimationPrimitives.MakeAnim(from, targetX, duration, AnimationPrimitives._easeAppleOut, fps);
+        var motionEase = easing ?? AnimationPrimitives._easeAppleOut;
+        var slide = AnimationPrimitives.MakeAnim(from, targetX, duration, motionEase, fps);
         layer.Offset.BeginAnimation(TranslateTransform.XProperty, slide, HandoffBehavior.SnapshotAndReplace);
         // Retarget from the rendered scale, including when navigation reverses.
         double fromScaleX = layer.Scale.ScaleX, fromScaleY = layer.Scale.ScaleY;
@@ -300,9 +312,9 @@ public sealed class NotchContentTransitionPresenter : IDisposable
             layer.Scale.ScaleX = fromScaleX;
             layer.Scale.ScaleY = fromScaleY;
             layer.Scale.BeginAnimation(ScaleTransform.ScaleXProperty,
-                AnimationPrimitives.MakeAnim(fromScaleX, targetScale, duration, AnimationPrimitives._easeAppleOut, fps));
+                AnimationPrimitives.MakeAnim(fromScaleX, targetScale, duration, motionEase, fps));
             layer.Scale.BeginAnimation(ScaleTransform.ScaleYProperty,
-                AnimationPrimitives.MakeAnim(fromScaleY, targetScale, duration, AnimationPrimitives._easeAppleOut, fps));
+                AnimationPrimitives.MakeAnim(fromScaleY, targetScale, duration, motionEase, fps));
         }
     }
 

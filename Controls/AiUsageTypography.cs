@@ -45,10 +45,6 @@ internal static class AiUsageTypography
         }
         textStyle.Seal();
         root.Resources[typeof(TextBlock)] = textStyle;
-
-        var toolTipStyle = CreateStyle(root, typeof(ToolTip));
-        toolTipStyle.Seal();
-        root.Resources[typeof(ToolTip)] = toolTipStyle;
     }
 
     private static Style CreateStyle(FrameworkElement root, Type type)

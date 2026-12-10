@@ -86,7 +86,8 @@ const UIA_SCAN_BUDGET_MS: u64 = 900;
 const UIA_MAX_BFS_NODES: usize = 256;
 const UIA_MAX_TEXT_PROVIDERS: usize = 64;
 const UIA_MAX_BFS_DEPTH: usize = 24;
-const WIN_EVENT_DEBOUNCE: Duration = Duration::from_millis(300);
+const WIN_EVENT_DEBOUNCE: Duration = Duration::from_millis(120);
+const LBUTTON_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const EVENT_SYSTEM_FOREGROUND_CODE: u32 = 0x0003;
 const EVENT_OBJECT_FOCUS_CODE: u32 = 0x8005;
 const EVENT_OBJECT_TEXTSELECTIONCHANGED_CODE: u32 = 0x8014;
@@ -1827,6 +1828,8 @@ impl ShiftHookCoordinator {
 
 static SHIFT_COORDINATOR: Mutex<ShiftHookCoordinator> = Mutex::new(ShiftHookCoordinator::new());
 static SHIFT_SPAWN_GATE: Mutex<()> = Mutex::new(());
+static SHIFT_TAP_ARMED: AtomicBool = AtomicBool::new(false);
+static LAST_OTHER_KEY_EVENT: AtomicU64 = AtomicU64::new(0);
 
 fn rollback_shift_listener(id: u64) {
     let mut g = SHIFT_COORDINATOR
@@ -1843,6 +1846,7 @@ fn spawn_shift_pump(id: u64) -> Result<(), VnCoreError> {
     let (ready_tx, ready_rx) = bounded::<Result<u32, VnCoreError>>(1);
     let handle = thread::Builder::new()
         .name("vnotch-m11-shift".to_owned())
+        .stack_size(256 * 1024)
         .spawn(move || run_shift_hook_loop(&ready_tx))
         .map_err(|e| {
             rollback_shift_listener(id);
@@ -1936,15 +1940,36 @@ fn other_modifiers_held() -> bool {
     })
 }
 
-fn active_shift_listeners() -> Vec<Arc<ShiftHookContext>> {
+fn snapshot_active_shift_listeners(out: &mut [Option<Arc<ShiftHookContext>>; 4]) -> usize {
     let g = SHIFT_COORDINATOR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    g.listeners
-        .iter()
-        .filter(|(_, ctx)| ctx.hook_active.load(Ordering::Acquire))
-        .map(|(_, ctx)| Arc::clone(ctx))
-        .collect()
+    let mut n = 0;
+    for (_, ctx) in &g.listeners {
+        if ctx.hook_active.load(Ordering::Acquire) {
+            if n < out.len() {
+                out[n] = Some(Arc::clone(ctx));
+            }
+            n += 1;
+        }
+    }
+    n.min(out.len())
+}
+
+fn reset_armed_listeners_on_other_key(time: u32) {
+    let mut slots: [Option<Arc<ShiftHookContext>>; 4] = Default::default();
+    let count = snapshot_active_shift_listeners(&mut slots);
+    for ctx in slots[..count].iter().flatten() {
+        let mut st = ctx
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.last_other_event = time;
+        st.has_other_event = true;
+        st.held_key = 0;
+        st.phase = vnotch_core::translation::ShiftTapPhase::Idle;
+        st.window = 0;
+    }
 }
 
 fn trigger_shift_ctx(ctx: &Arc<ShiftHookContext>, fg: isize) {
@@ -1968,26 +1993,55 @@ fn trigger_shift_ctx(ctx: &Arc<ShiftHookContext>, fg: isize) {
     }
 }
 
+fn process_shift_on_ctx(ctx: &Arc<ShiftHookContext>, ev: ShiftKeyEvent, other_raw: u64) -> bool {
+    let mut st = ctx
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if (other_raw >> 32) != 0 && !ev.blocked && ev.window != 0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "low 32 bits store Win32 ms timestamp"
+        )]
+        let other_time = other_raw as u32;
+        st.last_other_event = other_time;
+        st.has_other_event = true;
+    }
+    let triggered = st.process(ev);
+    let armed = st.held_key != 0 || st.has_tap();
+    drop(st);
+    if triggered {
+        trigger_shift_ctx(ctx, ev.window);
+    }
+    armed
+}
+
 fn dispatch_shift_hook_event(key: u32, down: bool, time: u32) {
+    if !matches!(key, 0x10 | 0xA0 | 0xA1) {
+        LAST_OTHER_KEY_EVENT.store((1_u64 << 32) | u64::from(time), Ordering::Relaxed);
+        if SHIFT_TAP_ARMED.swap(false, Ordering::AcqRel) {
+            reset_armed_listeners_on_other_key(time);
+        }
+        return;
+    }
+    let other_raw = LAST_OTHER_KEY_EVENT.swap(0, Ordering::Relaxed);
     // SAFETY: `GetForegroundWindow` is safe inside hook callback.
     let fg = (unsafe { GetForegroundWindow() }) as isize;
     let blocked = other_modifiers_held();
-    for ctx in active_shift_listeners() {
-        let triggered = ctx
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .process(ShiftKeyEvent {
-                key,
-                down,
-                time,
-                window: fg,
-                blocked,
-            });
-        if triggered {
-            trigger_shift_ctx(&ctx, fg);
-        }
+    let ev = ShiftKeyEvent {
+        key,
+        down,
+        time,
+        window: fg,
+        blocked,
+    };
+    let mut slots: [Option<Arc<ShiftHookContext>>; 4] = Default::default();
+    let count = snapshot_active_shift_listeners(&mut slots);
+    let mut any_armed = false;
+    for ctx in slots[..count].iter().flatten() {
+        any_armed |= process_shift_on_ctx(ctx, ev, other_raw);
     }
+    SHIFT_TAP_ARMED.store(any_armed, Ordering::Release);
 }
 
 unsafe extern "system" fn ll_shift_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2139,6 +2193,7 @@ impl SelectionReaderHandle {
         let listener_id = args.listener_id;
         thread::Builder::new()
             .name("vnotch-m11-uia".to_owned())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 run_mta_worker(MtaWorkerInit {
                     events: &init_events,
@@ -2651,7 +2706,7 @@ fn process_win_event_deadline(worker: &mut MtaWorker<'_>) {
     let lbutton_down =
         (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } & 0x8000_u16.cast_signed()) != 0;
     if lbutton_down {
-        WIN_EVENT_DEADLINE.set(Some(Instant::now() + WIN_EVENT_DEBOUNCE));
+        WIN_EVENT_DEADLINE.set(Some(Instant::now() + LBUTTON_POLL_INTERVAL));
     } else {
         WIN_EVENT_DEADLINE.set(None);
         if worker.policy.automatic_watching {

@@ -64,6 +64,50 @@ internal static class M08Postcard
         return writer.ToArray();
     }
 
+    internal static byte[] EncodeBatchEntryUpdate(
+        IReadOnlyList<Guid> ids,
+        bool? pinned,
+        bool? archived,
+        IReadOnlyList<string>? replaceGroups,
+        string? addGroup)
+    {
+        var writer = new Writer();
+        writer.WriteGuidList(ids);
+        writer.WriteOptionBool(pinned);
+        writer.WriteOptionBool(archived);
+        writer.WriteOptionStringList(replaceGroups);
+        writer.WriteOptionString(addGroup);
+        return writer.ToArray();
+    }
+
+    internal static byte[] EncodeIds(IReadOnlyList<Guid> ids)
+    {
+        var writer = new Writer();
+        writer.WriteGuidList(ids);
+        return writer.ToArray();
+    }
+
+    internal static Guid[] DecodeIds(ReadOnlySpan<byte> data)
+    {
+        var reader = new Reader(data);
+        var ids = new Guid[checked((int)reader.ReadVarint32())];
+        for (int i = 0; i < ids.Length; i++) ids[i] = new Guid(reader.ReadFixedBytes(16));
+        return ids;
+    }
+
+    internal static ClipboardEntry[] DecodeEntries(ReadOnlySpan<byte> data)
+    {
+        var reader = new Reader(data);
+        return ReadEntries(ref reader);
+    }
+
+    private static ClipboardEntry[] ReadEntries(ref Reader reader)
+    {
+        var entries = new ClipboardEntry[checked((int)reader.ReadVarint32())];
+        for (int i = 0; i < entries.Length; i++) entries[i] = ReadEntry(ref reader);
+        return entries;
+    }
+
     internal static ClipboardImportResult DecodeImportResult(ReadOnlySpan<byte> data)
     {
         var reader = new Reader(data);
@@ -72,9 +116,7 @@ internal static class M08Postcard
         long byteSize = reader.ReadZigZagInt64();
         int importedCount = reader.ReadZigZagInt32();
         int failedCount = reader.ReadZigZagInt32();
-        int entriesCount = checked((int)reader.ReadVarint32());
-        var entries = new ClipboardEntry[entriesCount];
-        for (int i = 0; i < entriesCount; i++) entries[i] = ReadEntry(ref reader);
+        var entries = ReadEntries(ref reader);
         return new ClipboardImportResult(entry, needsApproval, byteSize, importedCount, failedCount)
         {
             Entries = entries
@@ -95,6 +137,17 @@ internal static class M08Postcard
 
         bool hasMore = reader.ReadBool();
         int nextOffset = reader.ReadZigZagInt32();
+        return new SearchPageResult(cards, hasMore, nextOffset, ReadCounts(ref reader));
+    }
+
+    internal static Dictionary<string, int> DecodeCounts(ReadOnlySpan<byte> data)
+    {
+        var reader = new Reader(data);
+        return ReadCounts(ref reader);
+    }
+
+    private static Dictionary<string, int> ReadCounts(ref Reader reader)
+    {
         int countEntries = checked((int)reader.ReadVarint32());
         var counts = new Dictionary<string, int>(countEntries, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < countEntries; i++)
@@ -103,7 +156,7 @@ internal static class M08Postcard
             int value = reader.ReadZigZagInt32();
             counts[key] = value;
         }
-        return new SearchPageResult(cards, hasMore, nextOffset, counts);
+        return counts;
     }
 
     internal static ClipboardContent DecodeContent(ReadOnlySpan<byte> data)
@@ -326,6 +379,44 @@ internal static class M08Postcard
             }
             WriteByte(1);
             WriteString(value);
+        }
+
+        public void WriteOptionBool(bool? value)
+        {
+            if (!value.HasValue)
+            {
+                WriteByte(0);
+                return;
+            }
+            WriteByte(1);
+            WriteBool(value.Value);
+        }
+
+        public void WriteGuidList(IReadOnlyList<Guid> ids)
+        {
+            if (ids.Count == 0)
+            {
+                WriteByte(0);
+                return;
+            }
+            WriteVarint32((uint)ids.Count);
+            var span = _buffer.GetSpan(ids.Count * 16);
+            for (int i = 0; i < ids.Count; i++)
+            {
+                ids[i].TryWriteBytes(span.Slice(i * 16, 16));
+            }
+            _buffer.Advance(ids.Count * 16);
+        }
+
+        public void WriteOptionStringList(IReadOnlyList<string>? items)
+        {
+            if (items == null)
+            {
+                WriteByte(0);
+                return;
+            }
+            WriteByte(1);
+            WriteStringList(items);
         }
 
         public void WriteOptionBytes(byte[]? value)

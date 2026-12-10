@@ -44,13 +44,14 @@ public partial class SpotlightWindow
             _glassResourceExpiry = new UiScheduledTimer(
                 System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
             {
-                Interval = TimeSpan.FromSeconds(30)
+                Interval = TimeSpan.FromSeconds(10)
             };
             _glassResourceExpiry.Tick += (_, _) =>
             {
                 _glassResourceExpiry.Stop();
                 if (IsSpotlightOpen) return;
                 _liquidGlass?.Stop(retainGpuResources: false);
+                ServicePrewarmer.ScheduleWorkingSetTrim();
             };
         }
         _glassResourceExpiry.Stop();
@@ -272,10 +273,11 @@ public partial class SpotlightWindow
 
         if (GlassGrainOverlay != null)
         {
-            double grainOpacity = Math.Clamp(cfg.Noise * 1.5, 0.0, 1.0);
+            bool showXamlGrain = !UseGpuRefraction;
+            double grainOpacity = showXamlGrain ? Math.Clamp(cfg.Noise * 1.5, 0.0, 1.0) : 0.0;
             GlassGrainOverlay.Opacity = grainOpacity;
             GlassGrainOverlay.Visibility = grainOpacity > 0.005 ? Visibility.Visible : Visibility.Collapsed;
-            GlassGrainOverlay.Background = GlassGrainBrush.Instance;
+            if (showXamlGrain) GlassGrainOverlay.Background = GlassGrainBrush.Instance;
         }
 
         ApplyOpticalRimLevels(cfg.EdgeHighlight, cfg.Specular, cfg.Fresnel, cfg.ChromaticAberration);
@@ -515,35 +517,9 @@ public partial class SpotlightWindow
         if (Math.Abs(GlassBackdropImage.Height - sourceH / dpiScale) > 0.01)
             GlassBackdropImage.Height = sourceH / dpiScale;
 
-        int captureOriginX = lg.LastPresentedCaptureOriginX;
-        int captureOriginY = lg.LastPresentedCaptureOriginY;
-        double offX, offY;
-        if (captureOriginX != int.MinValue && captureOriginY != int.MinValue)
-        {
-            offX = screenLeft - captureOriginX;
-            offY = screenTop - captureOriginY;
-        }
-        else if (_lastGpuGeometry is { } lastGeom)
-        {
-            offX = screenLeft - lastGeom.CaptureOriginX;
-            offY = screenTop - lastGeom.CaptureOriginY;
-        }
-        else
-        {
-            offX = _lastGpuGeometry?.OffX ?? 0;
-            offY = _lastGpuGeometry?.OffY ?? 0;
-        }
-
-        if (Math.Abs(fx.SrcW - sourceW) > 0.01) fx.SrcW = sourceW;
-        if (Math.Abs(fx.SrcH - sourceH) > 0.01) fx.SrcH = sourceH;
-        if (Math.Abs(fx.NotchW - exactW) > 0.01) fx.NotchW = exactW;
-        if (Math.Abs(fx.NotchH - exactH) > 0.01) fx.NotchH = exactH;
-        if (Math.Abs(fx.OffX - offX) > 1e-4) fx.OffX = offX;
-        if (Math.Abs(fx.OffY - offY) > 1e-4) fx.OffY = offY;
-        double topR = Shell.CornerRadius.TopLeft * dpiScale;
-        double bottomR = Shell.CornerRadius.BottomLeft * dpiScale;
-        if (Math.Abs(fx.TopCornerR - topR) > 0.01) fx.TopCornerR = topR;
-        if (Math.Abs(fx.BottomCornerR - bottomR) > 0.01) fx.BottomCornerR = bottomR;
+        fx.UpdateFrameGeometry(new(sourceW, sourceH), new(exactW, exactH), new(screenLeft, screenTop),
+            lg.LastPresentedCaptureOriginX, lg.LastPresentedCaptureOriginY, _lastGpuGeometry,
+            Shell.CornerRadius, dpiScale);
 
         var cfg = _settings.LiquidGlass ?? new LiquidGlassConfig();
         if (_lastGpuGeometry is { } g)

@@ -16,33 +16,28 @@ internal sealed class SpotlightAiService : IDisposable
 {
     internal static readonly string[] Providers = ["OpenAI", "Gemini", "Claude", "DeepSeek"];
 
-    private readonly SpotlightSessionChannel? _channel;
+    private readonly object _handleGate = new();
     private readonly bool _ownsChannel;
-    private readonly SpotlightAiHandle? _handle;
     private readonly Func<string, CancellationToken, Action<AiUsageSnapshot>?, IAsyncEnumerable<string>>? _streamOverride;
+    private SpotlightSessionChannel? _channel;
+    private SpotlightAiHandle? _handle;
     private int _disposed;
 
     internal SpotlightAiService()
-        : this(new SpotlightSessionChannel(), ownsChannel: true)
     {
+        _ownsChannel = true;
     }
 
     internal SpotlightAiService(SpotlightSessionChannel channel)
-        : this(channel, ownsChannel: false)
     {
+        _channel = channel ?? throw new ArgumentNullException(nameof(channel));
+        _ownsChannel = false;
     }
 
     internal SpotlightAiService(
         Func<string, CancellationToken, Action<AiUsageSnapshot>?, IAsyncEnumerable<string>> streamOverride)
     {
         _streamOverride = streamOverride ?? throw new ArgumentNullException(nameof(streamOverride));
-    }
-
-    private SpotlightAiService(SpotlightSessionChannel channel, bool ownsChannel)
-    {
-        _channel = channel ?? throw new ArgumentNullException(nameof(channel));
-        _ownsChannel = ownsChannel;
-        _handle = SpotlightAiHandle.Create(_channel.SessionId);
     }
 
     internal static bool IsConfigured(NotchSettings settings)
@@ -105,17 +100,18 @@ internal sealed class SpotlightAiService : IDisposable
             yield break;
         }
 
+        (SpotlightSessionChannel channel, SpotlightAiHandle handle) = EnsureTransport();
         var events = Channel.CreateUnbounded<StreamChunk>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
         var pendingId = new StrongBox<ulong>();
-        using IDisposable activity = _channel!.BeginActivity();
-        using IDisposable sub = _channel.Subscribe((kind, ev) =>
+        using IDisposable activity = channel.BeginActivity();
+        using IDisposable sub = channel.Subscribe((kind, ev) =>
             HandleStreamEvent(kind, ev, Volatile.Read(ref pendingId.Value), events.Writer));
 
-        int startStatus = _channel.SubmitSerialized(() =>
+        int startStatus = channel.SubmitSerialized(() =>
         {
-            int status = _handle!.TryStartStream(reqJson, out ulong startedId);
+            int status = handle.TryStartStream(reqJson, out ulong startedId);
             if (status == (int)NativeStatus.Ok)
             {
                 Volatile.Write(ref pendingId.Value, startedId);
@@ -123,8 +119,8 @@ internal sealed class SpotlightAiService : IDisposable
 
             return status;
         });
-        ThrowIfRequestRejected(startStatus, nameof(_handle.TryStartStream));
-        _channel.DrainEvents();
+        ThrowIfRequestRejected(startStatus, nameof(SpotlightAiHandle.TryStartStream));
+        channel.DrainEvents();
 
         ulong requestId = Volatile.Read(ref pendingId.Value);
         using CancellationTokenRegistration cancelReg = token.Register(() => TryCancelStream(requestId));
@@ -200,7 +196,7 @@ internal sealed class SpotlightAiService : IDisposable
         return Task.Run(() =>
         {
             token.ThrowIfCancellationRequested();
-            SpotlightAiHandle handle = _handle ?? throw new InvalidOperationException("AI transport override only supports streaming.");
+            (_, SpotlightAiHandle handle) = EnsureTransport();
             int status = handle.TrySendOnce(reqJson, out string respJson);
             ThrowIfRequestRejected(status, nameof(SpotlightAiHandle.TrySendOnce));
             using var doc = JsonDocument.Parse(respJson);
@@ -219,7 +215,7 @@ internal sealed class SpotlightAiService : IDisposable
         return Task.Run(() =>
         {
             token.ThrowIfCancellationRequested();
-            SpotlightAiHandle handle = _handle ?? throw new InvalidOperationException("AI transport override only supports streaming.");
+            (_, SpotlightAiHandle handle) = EnsureTransport();
             int status = handle.TryGetBalance(key, out string balance);
             if (status == (int)NativeStatus.Unauthorized)
             {
@@ -238,10 +234,36 @@ internal sealed class SpotlightAiService : IDisposable
             return;
         }
 
-        _handle?.Dispose();
-        if (_ownsChannel)
+        SpotlightAiHandle? handle;
+        SpotlightSessionChannel? ownedChannel;
+        lock (_handleGate)
         {
-            _channel?.Dispose();
+            handle = _handle;
+            _handle = null;
+            ownedChannel = _ownsChannel ? _channel : null;
+            if (_ownsChannel)
+            {
+                _channel = null;
+            }
+        }
+
+        handle?.Dispose();
+        ownedChannel?.Dispose();
+    }
+
+    private (SpotlightSessionChannel Channel, SpotlightAiHandle Handle) EnsureTransport()
+    {
+        if (_streamOverride is not null)
+        {
+            throw new InvalidOperationException("AI transport override only supports streaming.");
+        }
+
+        lock (_handleGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            SpotlightSessionChannel channel = _channel ??= new SpotlightSessionChannel();
+            SpotlightAiHandle handle = _handle ??= SpotlightAiHandle.Create(channel.SessionId);
+            return (channel, handle);
         }
     }
 
@@ -254,7 +276,13 @@ internal sealed class SpotlightAiService : IDisposable
 
         try
         {
-            _ = _handle?.CancelStream(requestId);
+            SpotlightAiHandle? handle;
+            lock (_handleGate)
+            {
+                handle = _handle;
+            }
+
+            _ = handle?.CancelStream(requestId);
         }
         catch (ObjectDisposedException)
         {

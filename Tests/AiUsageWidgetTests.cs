@@ -134,7 +134,7 @@ public sealed class AiUsageWidgetTests
         Assert.Equal(0, unavailableFill.ActualWidth);
         if (api)
         {
-            Assert.Contains(Loc.Get("aiUsage.claudeCustomEndpoint"), Assert.IsType<string>(claude.ToolTip));
+            Assert.Null(claude.ToolTip);
             widget.Measure(new Size(130, 110));
             widget.Arrange(new Rect(0, 0, 130, 110));
             widget.UpdateLayout();
@@ -256,15 +256,11 @@ public sealed class AiUsageWidgetTests
         Assert.Equal("Plus", AiUsageWidgetTestUi.Text(codex, "SubscriptionPlan"));
         Assert.Equal("15 min", AiUsageWidgetTestUi.Text(codex, "PrimaryWindowLabel"));
         Assert.Equal("—", AiUsageWidgetTestUi.Text(codex, "WeeklyAllowance"));
-        string tooltip = Assert.IsType<string>(codex.ToolTip);
-        Assert.Contains("user@example.test", tooltip);
-        Assert.Contains("47% Used", tooltip);
-        Assert.Contains("Updated", tooltip);
-        Assert.Contains("Resets", tooltip);
+        Assert.Null(codex.ToolTip);
     });
 
     [Fact]
-    public void StatWidgetExpiredTooltipDoesNotInventZeroUsageOrFullAllowance() => SharedStaTestRunner.Run(() =>
+    public void StatWidgetExpiredUsageShowsNoAllowanceOrHoverHint() => SharedStaTestRunner.Run(() =>
     {
         Loc.SetLanguage("en");
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -273,10 +269,8 @@ public sealed class AiUsageWidgetTests
             [new("aiUsage.primary", 73, 300, now.AddSeconds(-1))]), new("Claude", AiUsageState.Waiting), now);
         var root = Assert.IsType<StackPanel>(widget.Content);
         var codex = Assert.IsType<StackPanel>(root.Children[0]);
-        string tooltip = Assert.IsType<string>(codex.ToolTip);
-        Assert.Contains(Loc.Get("aiUsage.expired"), tooltip);
-        Assert.DoesNotContain("0% Used", tooltip);
-        Assert.DoesNotContain("100% left", tooltip);
+        Assert.Null(codex.ToolTip);
+        Assert.Equal("—", AiUsageWidgetTestUi.Text(codex, "PrimaryAllowance"));
     });
 
     [Fact]
@@ -395,7 +389,7 @@ public sealed class AiUsageWidgetTests
         Assert.Equal(Visibility.Collapsed, calendarStrip.Visibility);
         Assert.Equal(Visibility.Collapsed, greeting.Visibility);
         aiusageView.Measure(new Size(130, double.PositiveInfinity));
-        Assert.False(string.IsNullOrWhiteSpace(((FrameworkElement)((StackPanel)aiusageView.Content).Children[0]).ToolTip?.ToString()));
+        Assert.Null(((FrameworkElement)((StackPanel)aiusageView.Content).Children[0]).ToolTip);
     });
 
     private sealed class Host : IClockWidgetHost

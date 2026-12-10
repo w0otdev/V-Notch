@@ -8,6 +8,7 @@
 pub mod ai_usage;
 pub mod audio;
 pub mod clipboard;
+pub mod display;
 pub mod error;
 pub mod foundation;
 pub mod glass;
@@ -16,6 +17,7 @@ pub mod imaging;
 pub mod log;
 pub mod lyrics;
 pub mod media;
+pub mod network;
 pub mod notify;
 pub mod perf;
 pub mod platform;

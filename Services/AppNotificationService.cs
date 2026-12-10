@@ -1,14 +1,15 @@
-using System.IO;
 using System.Text.Json;
+using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using VNotch.Interop;
 using VNotch.Models;
-using Windows.UI.Notifications;
-using Windows.UI.Notifications.Management;
 
 namespace VNotch.Services;
 
+/// <summary>
+/// Thin WPF facade over native Rust M05 <see cref="NotificationMonitorHandle"/> WinRT toast listener and AUMID icon loader.
+/// </summary>
 public sealed partial class AppNotificationService : IDisposable
 {
     private const string LogTag = "APP-NOTIFY";
@@ -24,16 +25,20 @@ public sealed partial class AppNotificationService : IDisposable
 
     private readonly Func<bool> _isEnabledCheck;
     private readonly object _listenerGate = new();
-    private CancellationToken _listenerToken;
-    private CancellationTokenSource? _cts;
-    private UserNotificationListener? _listener;
-    private bool _notificationChangedSubscribed;
-    private int _pollGate;
+    private readonly M05SessionChannel _session;
+    private readonly bool _ownsSession;
+    private readonly NotificationMonitorHandle _handle;
+    private IDisposable? _subscription;
+    private bool _started;
     private volatile bool _disposed;
 
     public AppNotificationService(Func<bool>? isEnabledCheck = null)
     {
         _isEnabledCheck = isEnabledCheck ?? (() => true);
+        bool useShared = Application.Current is not null;
+        _session = useShared ? M05SessionChannel.Shared : new M05SessionChannel();
+        _ownsSession = !useShared;
+        _handle = NotificationMonitorHandle.Create(_session.SessionId, enabled: false);
     }
 
     public event Action<AppNotificationInfo>? NotificationReceived;
@@ -142,6 +147,38 @@ public sealed partial class AppNotificationService : IDisposable
         return string.IsNullOrEmpty(resolvedPath) ? null : TryLoadAppIconSource(resolvedPath);
     }
 
+    internal static ImageSource? TryLoadAppLogoByAumid(string? aumid)
+    {
+        if (string.IsNullOrWhiteSpace(aumid))
+        {
+            return null;
+        }
+
+        try
+        {
+            byte[] bytes = M05Native.LoadNotifyAumidLogoBytes(aumid);
+            if (bytes.Length == 0)
+            {
+                return null;
+            }
+
+            using var ms = new ReleasingImageStream(bytes, bytes.Length);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.DecodePixelWidth = AppIconDecodeSize;
+            bmp.StreamSource = ms;
+            bmp.EndInit();
+            bmp.Freeze();
+            return NormalizeAppIcon(bmp);
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Warn(LogTag, $"Failed to decode native notification logo: {ex.Message}");
+            return null;
+        }
+    }
+
     public static string ExtractInitials(string? title, string? appName)
     {
         string initials = M05Native.ExtractNotifyInitials(title, appName);
@@ -194,263 +231,86 @@ public sealed partial class AppNotificationService : IDisposable
     {
         lock (_listenerGate)
         {
-            if (_disposed || _cts != null) return;
-            var cts = new CancellationTokenSource();
-            _cts = cts;
-            _listenerToken = cts.Token;
-            RunListenerLoopAsync(cts).SafeFireAndForget(LogTag);
-        }
-    }
-
-    private async Task RunListenerLoopAsync(CancellationTokenSource cts)
-    {
-        CancellationToken ct = cts.Token;
-        try
-        {
-            var listener = UserNotificationListener.Current;
-            // Keep the WinRT apartment/UI context through NotificationChanged subscription;
-            // resuming inline on the WinRT async completion callback crashes CsWinRT EventSource.
-            var access = await listener.RequestAccessAsync();
-            if (access != UserNotificationListenerAccessStatus.Allowed || ct.IsCancellationRequested || _disposed)
-            {
-                RuntimeLog.Log(LogTag, $"UserNotificationListener access status: {access}");
-                return;
-            }
-
-            await SeedInitialNotificationsAsync(listener, ct);
-            if (ct.IsCancellationRequested || _disposed)
+            if (_disposed || _started)
             {
                 return;
             }
 
-            try
-            {
-                lock (_listenerGate)
-                {
-                    if (_disposed || ct.IsCancellationRequested) return;
-                    listener.NotificationChanged += OnListenerNotificationChanged;
-                    _listener = listener;
-                    _notificationChangedSubscribed = true;
-                }
-            }
-            catch
-            {
-                // Unpackaged desktop sessions may not support COM push subscription; polling loop handles it.
-            }
-
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(1100));
-            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
-            {
-                if (!_isEnabledCheck()) continue;
-                await PollNotificationsAsync(listener, ct).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // Expected on shutdown.
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Warn(LogTag, $"Notification listener stopped: {ex.Message}");
-        }
-        finally
-        {
-            lock (_listenerGate)
-            {
-                if (ReferenceEquals(_cts, cts))
-                    _cts = null;
-            }
-            cts.Dispose();
+            _started = true;
+            _subscription ??= _session.Subscribe(OnSessionEvent);
+            _handle.SetEnabled(true);
         }
     }
 
-    private void OnListenerNotificationChanged(UserNotificationListener sender, UserNotificationChangedEventArgs args)
+    private void OnSessionEvent(string kind, JsonElement ev)
     {
-        if (_disposed || args.ChangeKind != UserNotificationChangedKind.Added || !_isEnabledCheck())
+        if (_disposed || !string.Equals(kind, "appNotificationReceived", StringComparison.Ordinal) || !_isEnabledCheck())
         {
             return;
         }
 
-        var token = _listenerToken;
-        PollNotificationsAsync(sender, token).SafeFireAndForget(LogTag);
-    }
+        uint id = ev.TryGetProperty("notificationId", out JsonElement idProp) && idProp.TryGetUInt32(out uint parsedId)
+            ? parsedId
+            : 0;
+        long creationMs = ev.TryGetProperty("creationUnixMs", out JsonElement cProp) && cProp.TryGetInt64(out long parsedMs)
+            ? parsedMs
+            : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string appId = ev.TryGetProperty("appId", out JsonElement aProp) ? aProp.GetString() ?? string.Empty : string.Empty;
+        string normApp = ev.TryGetProperty("normalizedApp", out JsonElement nApp) ? nApp.GetString() ?? string.Empty : string.Empty;
+        string normTitle = ev.TryGetProperty("normalizedTitle", out JsonElement nTitle) ? nTitle.GetString() ?? string.Empty : string.Empty;
+        string normBody = ev.TryGetProperty("normalizedBody", out JsonElement nBody) ? nBody.GetString() ?? string.Empty : string.Empty;
 
-    private static async Task SeedInitialNotificationsAsync(UserNotificationListener listener, CancellationToken ct)
-    {
-        try
+        ThreadPool.QueueUserWorkItem(_ =>
         {
-            var existing = await listener.GetNotificationsAsync(NotificationKinds.Toast);
-            if (existing == null || ct.IsCancellationRequested) return;
-
-            for (int i = 0; i < existing.Count; i++)
+            if (_disposed || !_isEnabledCheck())
             {
-                var item = existing[i];
-                SeedExistingId(item.Id, item.CreationTime.ToUnixTimeMilliseconds());
+                return;
             }
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Warn(LogTag, $"Initial notification seed failed: {ex.Message}");
-        }
-    }
 
-    private async Task PollNotificationsAsync(UserNotificationListener listener, CancellationToken ct)
-    {
-        if (Interlocked.Exchange(ref _pollGate, 1) != 0) return;
-        try
-        {
-            var list = await listener.GetNotificationsAsync(NotificationKinds.Toast);
-            if (list == null || list.Count == 0 || ct.IsCancellationRequested) return;
-
-            long nowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            for (int i = 0; i < list.Count; i++)
+            ImageSource? icon = ResolveCachedAppIcon(appId, normApp);
+            if (_disposed || !_isEnabledCheck())
             {
-                if (ct.IsCancellationRequested) break;
-                var userNotif = list[i];
-                var info = await TryExtractNotificationAsync(userNotif, nowUnixMs).ConfigureAwait(false);
-                if (info != null)
-                {
-                    NotificationReceived?.Invoke(info);
-                }
+                return;
             }
-        }
-        catch
-        {
-            // Transient WinRT notification center error; ignore and retry next tick.
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _pollGate, 0);
-        }
-    }
 
-    private static async Task<AppNotificationInfo?> TryExtractNotificationAsync(UserNotification userNotif, long nowUnixMs)
-    {
-        uint id = userNotif.Id;
-        long creationMs = userNotif.CreationTime.ToUnixTimeMilliseconds();
-
-        string appId = string.Empty;
-        string appName = string.Empty;
-        global::Windows.ApplicationModel.AppDisplayInfo? displayInfo = null;
-        try
-        {
-            var appInfo = userNotif.AppInfo;
-            appId = appInfo?.AppUserModelId ?? string.Empty;
-            displayInfo = appInfo?.DisplayInfo;
-            appName = displayInfo?.DisplayName ?? string.Empty;
-        }
-        catch
-        {
-            // Some system toast sources omit AppInfo metadata.
-        }
-
-        string rawTitle = string.Empty;
-        string rawBody = string.Empty;
-        try
-        {
-            var binding = userNotif.Notification?.Visual?.GetBinding(KnownNotificationBindings.ToastGeneric);
-            if (binding != null)
+            NotificationReceived?.Invoke(new AppNotificationInfo
             {
-                var texts = binding.GetTextElements();
-                if (texts != null && texts.Count > 0)
-                {
-                    rawTitle = texts[0]?.Text ?? string.Empty;
-                    if (texts.Count == 2)
-                    {
-                        rawBody = texts[1]?.Text ?? string.Empty;
-                    }
-                    else if (texts.Count > 2)
-                    {
-                        string line1 = texts[1]?.Text ?? string.Empty;
-                        string line2 = texts[2]?.Text ?? string.Empty;
-                        rawBody = string.IsNullOrEmpty(line1) ? line2 : (string.IsNullOrEmpty(line2) ? line1 : string.Concat(line1, "\n", line2));
-                    }
-                }
-            }
-        }
-        catch
-        {
-            return null;
-        }
-
-        if (!TryEvaluateAndFormat(
-                id,
-                creationMs,
-                nowUnixMs,
-                appId,
-                appName,
-                rawTitle,
-                rawBody,
-                out string normApp,
-                out string normTitle,
-                out string normBody))
-        {
-            return null;
-        }
-
-        ImageSource? icon = await TryLoadAppLogoAsync(displayInfo).ConfigureAwait(false)
-            ?? TryResolveAppIcon(appId, normApp);
-
-        return new AppNotificationInfo
-        {
-            Id = id,
-            AppId = appId,
-            AppName = normApp,
-            Title = normTitle,
-            Body = normBody,
-            AppIcon = icon,
-            CreationTime = userNotif.CreationTime
-        };
-    }
-
-    internal static async Task<ImageSource?> TryLoadAppLogoAsync(global::Windows.ApplicationModel.AppDisplayInfo? displayInfo)
-    {
-        try
-        {
-            if (displayInfo == null) return null;
-
-            var streamRef = displayInfo.GetLogo(new global::Windows.Foundation.Size(64, 64));
-            if (streamRef == null) return null;
-
-            using var winrtStream = await streamRef.OpenReadAsync().AsTask().ConfigureAwait(false);
-            using var netStream = winrtStream.AsStreamForRead();
-            using var ms = new MemoryStream();
-            await netStream.CopyToAsync(ms).ConfigureAwait(false);
-            ms.Position = 0;
-
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.DecodePixelWidth = AppIconDecodeSize;
-            bmp.StreamSource = ms;
-            bmp.EndInit();
-            bmp.Freeze();
-            return NormalizeAppIcon(bmp);
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Warn(LogTag, $"Failed to load notification logo: {ex.Message}");
-            return null;
-        }
+                Id = id,
+                AppId = appId,
+                AppName = normApp,
+                Title = normTitle,
+                Body = normBody,
+                AppIcon = icon,
+                CreationTime = DateTimeOffset.FromUnixTimeMilliseconds(Math.Max(0, creationMs)),
+            });
+        });
     }
 
     public void Dispose()
     {
-        CancellationTokenSource? cts;
+        IDisposable? sub;
         lock (_listenerGate)
         {
-            if (_disposed) return;
-            _disposed = true;
-            if (_listener != null && _notificationChangedSubscribed)
+            if (_disposed)
             {
-                try { _listener.NotificationChanged -= OnListenerNotificationChanged; }
-                catch (Exception ex) { RuntimeLog.Debug("APP-NOTIFY", $"Listener unsubscribe failed: {ex.Message}"); }
+                return;
             }
-            _listener = null;
-            cts = _cts;
-            _cts = null;
+
+            _disposed = true;
+            _started = false;
+            sub = _subscription;
+            _subscription = null;
+            if (!_handle.IsClosed && !_handle.IsInvalid)
+            {
+                _handle.SetEnabled(false);
+            }
         }
-        try { cts?.Cancel(); }
-        catch (ObjectDisposedException) { /* RunListenerLoopAsync disposes cts on exit. */ }
+
+        sub?.Dispose();
+        _handle.Dispose();
+        if (_ownsSession)
+        {
+            _session.Dispose();
+        }
     }
 }

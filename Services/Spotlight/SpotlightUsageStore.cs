@@ -145,11 +145,6 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
                 _pendingFlush = Task.CompletedTask;
             }
 
-            if (File.Exists(_usagePath))
-            {
-                File.Delete(_usagePath);
-            }
-
             ResolveEngine().UsageCommand(M09Native.UsageOpClearHistory);
         }
         finally
@@ -348,28 +343,10 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
         string config = JsonSerializer.Serialize(new
         {
             usagePath = _usagePath,
-            usage = TryReadJson(_usagePath),
         });
         _standaloneEngine = SpotlightEngineHandle.Create(0, config);
         _standaloneEngine.UsageCommand(M09Native.UsageOpSetEnabled, _enabled);
         return _standaloneEngine;
     }
 
-    private static JsonElement? TryReadJson(string path)
-    {
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
-        {
-            return null;
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(path));
-            return doc.RootElement.Clone();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
-        }
-    }
 }

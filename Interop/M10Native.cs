@@ -32,6 +32,15 @@ internal static unsafe partial class M10Native
     internal const uint BrowserTabActivate = 0;
     internal const uint BrowserTabNavigateBack = 1;
 
+    internal const int RenderActionApplyDirect = 0;
+    internal const int RenderActionHoldAnomaly = 1;
+    internal const int RenderActionAnimateExternalSeek = 2;
+
+    internal const uint RenderFlagIsVisible = 1u << 0;
+    internal const uint RenderFlagIsCatchUp = 1u << 1;
+    internal const uint RenderFlagIsBrowserSource = 1u << 2;
+    internal const uint RenderFlagIsBrowserPlayback = 1u << 3;
+
     private const int Utf8StackThreshold = 256;
     private const int TimeBufferCapacity = 32;
 
@@ -111,6 +120,22 @@ internal static unsafe partial class M10Native
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct VnLyricTimelineReq
+    {
+        public long* TimestampsPtr;
+        public long PositionTicks;
+        public uint Count;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnLyricTimelineEval
+    {
+        public int ActiveIndex;
+        public int NextWakeupMs;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VnVolumeSessionScoreReq
     {
         public uint Pid;
@@ -135,8 +160,71 @@ internal static unsafe partial class M10Native
         public uint SourceLen;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnProgressRenderEvalReq
+    {
+        public double DisplayRatio;
+        public double RawTargetRatio;
+        public long DurationTicks;
+        public long RenderNowTicks;
+        public long SuppressSeekUntilTicks;
+        public long AllowBackwardUntilTicks;
+        public long BlockBackwardUntilTicks;
+        public long PendingAnomalySinceTicks;
+        public int State;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnProgressRenderEvalOut
+    {
+        public double NextDisplayRatio;
+        public long NextPendingAnomalyTicks;
+        public long NextSuppressSeekUntilTicks;
+        public int Action;
+        public int Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnLogicalSessionChangeReq
+    {
+        public byte* LastAppUtf8;
+        public byte* LastKeyUtf8;
+        public byte* CurrAppUtf8;
+        public byte* CurrKeyUtf8;
+        public uint LastAppLen;
+        public uint LastKeyLen;
+        public uint CurrAppLen;
+        public uint CurrKeyLen;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnMediaVolumeCommandReq
+    {
+        public byte* SourceAppUtf8;
+        public uint* OverridePidsPtr;
+        public uint SourceAppLen;
+        public uint OverridePidCount;
+        public uint Op;
+        public float TargetVolume;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnMediaVolumeResultPod
+    {
+        public float Volume;
+        public byte IsMuted;
+        public byte Succeeded;
+        public ushort Pad0;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_media_artwork_detect_bounds(
+        VnArtworkBoundsRequest* req,
+        VnArtworkBoundsResult* outBounds);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_artwork_detect_spotify_cover(
         VnArtworkBoundsRequest* req,
         VnArtworkBoundsResult* outBounds);
 
@@ -175,6 +263,18 @@ internal static unsafe partial class M10Native
         byte* sourceAppIdUtf8,
         uint len,
         VnOwnedBytes* outJsonUtf8);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_lyrics_eval_timeline_v2(
+        VnLyricTimelineReq* req,
+        VnLyricTimelineEval* outEval);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_lyrics_normalize_provider_order_v2(
+        byte* rawUtf8,
+        uint rawLen,
+        byte isNull,
+        VnOwnedBytes* outJoinedUtf8);
 
     internal delegate T Utf8Func<out T>(ReadOnlySpan<byte> utf8);
 
@@ -232,6 +332,33 @@ internal static unsafe partial class M10Native
         int height,
         double scaleX,
         double scaleY,
+        out VnArtworkBoundsResult bounds) =>
+        TryDetectArtworkRect(isSpotifyCover: false, bgraPixels, stride, sw, sh, width, height, scaleX, scaleY, out bounds);
+
+    internal static bool TryDetectSpotifyCoverBounds(
+        ReadOnlySpan<byte> bgraPixels,
+        int stride,
+        int sw,
+        int sh,
+        int width,
+        int height,
+        double scaleX,
+        double scaleY,
+        out VnArtworkBoundsResult bounds) =>
+        TryDetectArtworkRect(isSpotifyCover: true, bgraPixels, stride, sw, sh, width, height, scaleX, scaleY, out bounds)
+        && bounds.W > 0
+        && bounds.H > 0;
+
+    private static bool TryDetectArtworkRect(
+        bool isSpotifyCover,
+        ReadOnlySpan<byte> bgraPixels,
+        int stride,
+        int sw,
+        int sh,
+        int width,
+        int height,
+        double scaleX,
+        double scaleY,
         out VnArtworkBoundsResult bounds)
     {
         bounds = default;
@@ -250,7 +377,9 @@ internal static unsafe partial class M10Native
                 Height = height,
             };
             VnArtworkBoundsResult res = default;
-            int rc = vn_media_artwork_detect_bounds(&req, &res);
+            int rc = isSpotifyCover
+                ? vn_media_artwork_detect_spotify_cover(&req, &res)
+                : vn_media_artwork_detect_bounds(&req, &res);
             if (rc != (int)NativeStatus.Ok)
             {
                 return false;
@@ -286,7 +415,21 @@ internal static unsafe partial class M10Native
 
         var lines = ReadLinePodsFromJson(lyricsElement);
         var words = ReadWordPodsFromJson(lyricsElement);
-        return BuildLyricLines(lines, words, Encoding.UTF8.GetBytes(text));
+        if (text.Length == 0)
+        {
+            return BuildLyricLines(lines, words, []);
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetMaxByteCount(text.Length));
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(text, rented);
+            return BuildLyricLines(lines, words, rented.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     private static VnLyricLinePod[] ReadLinePodsFromJson(JsonElement root)
@@ -554,5 +697,172 @@ internal static unsafe partial class M10Native
                 owned.Free();
             }
         });
+    }
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_progress_eval_render_v2(
+        VnProgressRenderEvalReq* req,
+        VnProgressRenderEvalOut* outEval);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_progress_clamp_seek_v2(
+        long targetTicks,
+        long durationTicks,
+        long* outClampedTicks);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_is_browser_progress_source_v2(
+        int platformAndYtFlag,
+        byte* appIdUtf8,
+        uint appIdLen,
+        byte* outIsBrowser);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_has_logical_session_changed_v2(
+        VnLogicalSessionChangeReq* req,
+        byte* outChanged);
+
+    internal static VnProgressRenderEvalOut EvalProgressRender(in VnProgressRenderEvalReq req)
+    {
+        VnProgressRenderEvalReq localReq = req;
+        VnProgressRenderEvalOut outEval = default;
+        NativeResult.RequireSuccess(
+            vn_media_progress_eval_render_v2(&localReq, &outEval),
+            nameof(vn_media_progress_eval_render_v2));
+        return outEval;
+    }
+
+    internal static long ClampUserSeekTargetTicks(long targetTicks, long durationTicks)
+    {
+        long clamped = 0;
+        NativeResult.RequireSuccess(
+            vn_media_progress_clamp_seek_v2(targetTicks, durationTicks, &clamped),
+            nameof(vn_media_progress_clamp_seek_v2));
+        return clamped;
+    }
+
+    internal static bool IsBrowserProgressSource(int platform, bool hasYouTubeId, string? sourceAppId)
+    {
+        int packed = (platform & 0xFFFF) | (hasYouTubeId ? (1 << 16) : 0);
+        byte[]? rented = null;
+        try
+        {
+            Span<byte> utf8 = AllocateUtf8Buf(sourceAppId, ref rented, stackalloc byte[Utf8StackThreshold]);
+            byte isBrowser = 0;
+            byte dummy = 0;
+            fixed (byte* pApp = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_media_is_browser_progress_source_v2(
+                        packed,
+                        utf8.IsEmpty ? &dummy : pApp,
+                        (uint)utf8.Length,
+                        &isBrowser),
+                    nameof(vn_media_is_browser_progress_source_v2));
+            }
+
+            return isBrowser != 0;
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    internal static bool HasLogicalSessionChanged(
+        string? lastSourceAppId,
+        string? lastSessionInstanceKey,
+        string? currentSourceAppId,
+        string? currentSessionInstanceKey)
+    {
+        byte[]? rLa = null, rLk = null, rCa = null, rCk = null;
+        try
+        {
+            Span<byte> la = AllocateUtf8Buf(lastSourceAppId, ref rLa, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> lk = AllocateUtf8Buf(lastSessionInstanceKey, ref rLk, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> ca = AllocateUtf8Buf(currentSourceAppId, ref rCa, stackalloc byte[Utf8StackThreshold]);
+            Span<byte> ck = AllocateUtf8Buf(currentSessionInstanceKey, ref rCk, stackalloc byte[Utf8StackThreshold]);
+            byte changed = 0;
+            byte dummy = 0;
+            fixed (byte* pLa = la, pLk = lk, pCa = ca, pCk = ck)
+            {
+                var req = new VnLogicalSessionChangeReq
+                {
+                    LastAppUtf8 = la.IsEmpty ? &dummy : pLa,
+                    LastKeyUtf8 = lk.IsEmpty ? &dummy : pLk,
+                    CurrAppUtf8 = ca.IsEmpty ? &dummy : pCa,
+                    CurrKeyUtf8 = ck.IsEmpty ? &dummy : pCk,
+                    LastAppLen = (uint)la.Length,
+                    LastKeyLen = (uint)lk.Length,
+                    CurrAppLen = (uint)ca.Length,
+                    CurrKeyLen = (uint)ck.Length,
+                };
+                NativeResult.RequireSuccess(
+                    vn_media_has_logical_session_changed_v2(&req, &changed),
+                    nameof(vn_media_has_logical_session_changed_v2));
+            }
+
+            return changed != 0;
+        }
+        finally
+        {
+            ReturnRented(rLa);
+            ReturnRented(rLk);
+            ReturnRented(rCa);
+            ReturnRented(rCk);
+        }
+    }
+
+    internal static VnLyricTimelineEval EvalLyricTimeline(
+        ReadOnlySpan<long> timestampsTicks,
+        long positionTicks,
+        bool playing,
+        bool hasWordKaraoke)
+    {
+        uint flags = (playing ? 1u : 0u) | (hasWordKaraoke ? 2u : 0u);
+        long dummy = 0;
+        VnLyricTimelineEval eval = default;
+        fixed (long* pTs = timestampsTicks)
+        {
+            var req = new VnLyricTimelineReq
+            {
+                TimestampsPtr = timestampsTicks.IsEmpty ? &dummy : pTs,
+                PositionTicks = positionTicks,
+                Count = (uint)timestampsTicks.Length,
+                Flags = flags,
+            };
+            NativeResult.RequireSuccess(
+                vn_lyrics_eval_timeline_v2(&req, &eval),
+                nameof(vn_lyrics_eval_timeline_v2));
+        }
+
+        return eval;
+    }
+
+    internal static string[] NormalizeLyricsProviderOrder(string? order)
+    {
+        string joined = WithUtf8(order ?? string.Empty, utf8 =>
+        {
+            VnOwnedBytes owned = default;
+            byte dummy = 0;
+            fixed (byte* pRaw = utf8)
+            {
+                NativeResult.RequireSuccess(
+                    vn_lyrics_normalize_provider_order_v2(
+                        utf8.IsEmpty ? &dummy : pRaw,
+                        (uint)utf8.Length,
+                        order is null ? (byte)1 : (byte)0,
+                        &owned),
+                    nameof(vn_lyrics_normalize_provider_order_v2));
+            }
+
+            return CopyOwnedUtf8AndFree(ref owned);
+        });
+        return string.IsNullOrEmpty(joined)
+            ? []
+            : joined.Split('\n', System.StringSplitOptions.RemoveEmptyEntries);
     }
 }

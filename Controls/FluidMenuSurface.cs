@@ -65,8 +65,8 @@ public sealed partial class FluidMenuSurface : Grid
         in FadeStepRequest req,
         out byte settled);
 
-    private static readonly Brush NormalFill = AccentTheme.Brush(Color.FromArgb(24, 218, 220, 227));
-    private static readonly Brush DangerFill = AccentTheme.Brush(Color.FromArgb(30, 213, 139, 145));
+    private static readonly Brush NormalFill = AccentTheme.Brush(Color.FromArgb(76, 218, 220, 227));
+    private static readonly Brush DangerFill = AccentTheme.Brush(Color.FromArgb(92, 213, 139, 145));
     private readonly ScaleTransform _scale = new(1, 1);
     private readonly TranslateTransform _translate = new();
     private ShapeState _shape;
@@ -137,12 +137,44 @@ public sealed partial class FluidMenuSurface : Grid
         }
     }
 
+    protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
+    {
+        base.OnRenderSizeChanged(sizeInfo);
+        if (_visible && ActiveRow is { IsEnabled: true, ActualHeight: > 0 } row)
+        {
+            _targetY = ResolveRowTop(row);
+            _height = row.ActualHeight;
+            Highlight.Height = _height;
+            if (!IsAnimating)
+            {
+                _shape = new ShapeState { Top = _targetY, Bottom = _targetY + _height, WidthScale = 1 };
+                _translate.Y = _targetY;
+            }
+        }
+    }
+
+    private double ResolveRowTop(Border row)
+    {
+        if (VisualTreeHelper.GetParent(row) is UIElement parent)
+        {
+            try
+            {
+                Vector offset = VisualTreeHelper.GetOffset(row);
+                return parent.TranslatePoint(new Point(offset.X, offset.Y), this).Y;
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+        return row.TranslatePoint(new Point(), this).Y;
+    }
+
     internal void SelectRow(Border row)
     {
         if (!row.IsEnabled || row.ActualHeight <= 0) return;
         ++_request;
         ActiveRow = row;
-        _targetY = row.TranslatePoint(new Point(), this).Y;
+        _targetY = ResolveRowTop(row);
         _height = row.ActualHeight;
         Highlight.Height = _height;
         bool danger = row.TemplatedParent is MenuItem { Tag: "danger" };

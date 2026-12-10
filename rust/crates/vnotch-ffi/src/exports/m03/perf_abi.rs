@@ -143,6 +143,24 @@ pub extern "system" fn vn_perf_monitor_get_logs(
     })
 }
 
+/// Returns the category code used for the localized health summary.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "checked byte output in ffi_guard"
+)]
+pub extern "system" fn vn_perf_monitor_latest_health_alert(perf: i64, out: *mut u8) -> i32 {
+    ffi_guard(|| {
+        if out.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
+        // SAFETY: Caller supplies a writable byte and null was rejected.
+        unsafe { out.write(host.latest_health_alert()) };
+        Ok(())
+    })
+}
+
 /// Clears diagnostic (`0`) or service (`1`) log ring buffer (`vn_perf_monitor_clear_logs`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_perf_monitor_clear_logs(perf: i64, log_kind: u32) -> i32 {

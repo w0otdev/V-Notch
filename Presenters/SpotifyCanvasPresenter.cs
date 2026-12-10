@@ -55,7 +55,7 @@ public sealed class SpotifyCanvasPresenter : ISpotifyCanvasPresenter
 
         _loopTimer = new UiScheduledTimer(DispatcherPriority.Normal, dispatcher)
         {
-            Interval = TimeSpan.FromMilliseconds(100)
+            Interval = TimeSpan.FromMilliseconds(50)
         };
         _loopTimer.Tick += OnLoopTimerTick;
 
@@ -263,12 +263,49 @@ public sealed class SpotifyCanvasPresenter : ISpotifyCanvasPresenter
     public void Hide(bool clearSource, bool restoreFallback = true)
     {
         if (_disposed) return;
+
+        bool shouldFadeOut = clearSource &&
+            restoreFallback &&
+            !AnimationConfig.ReduceMotion &&
+            _currentUri != null &&
+            _isMediaOpen &&
+            _refs.Background.Visibility == Visibility.Visible &&
+            _refs.Background.Opacity > 0.05;
+
         _isMediaOpen = false;
         StopLoopMonitoring();
 
-        ++_sourceVersion;
-        ++_fadeGeneration;
+        long version = ++_sourceVersion;
+        int fadeGen = ++_fadeGeneration;
         _fadeInProgress = false;
+
+        if (shouldFadeOut)
+        {
+            _currentUri = null;
+            RestoreBlurFallback();
+
+            double startOpacity = _refs.Background.Opacity;
+            _refs.Background.BeginAnimation(UIElement.OpacityProperty, null);
+            _refs.Background.Opacity = startOpacity;
+
+            var fadeOut = new DoubleAnimation(startOpacity, 0.0, TimeSpan.FromMilliseconds(240))
+            {
+                EasingFunction = AnimationPrimitives._easeQuadIn
+            };
+            Timeline.SetDesiredFrameRate(fadeOut, AnimationConfig.TargetFps);
+            fadeOut.Completed += (_, _) =>
+            {
+                if (_disposed || _sourceVersion != version || _fadeGeneration != fadeGen) return;
+
+                _refs.Background.BeginAnimation(UIElement.OpacityProperty, null);
+                _refs.Background.Opacity = 0;
+                _refs.Background.Visibility = Visibility.Collapsed;
+                ReleaseVideosOnly();
+            };
+            _refs.Background.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+            return;
+        }
+
         _refs.Background.BeginAnimation(UIElement.OpacityProperty, null);
         _refs.Background.Opacity = 0;
         _refs.Background.Visibility = Visibility.Collapsed;
@@ -309,6 +346,11 @@ public sealed class SpotifyCanvasPresenter : ISpotifyCanvasPresenter
         _fadeInProgress = false;
         _currentUri = null;
 
+        ReleaseVideosOnly();
+    }
+
+    private void ReleaseVideosOnly()
+    {
         ReleaseVideo(_refs.Video);
         if (_refs.VideoAlt != null)
         {
@@ -611,13 +653,14 @@ public sealed class SpotifyCanvasPresenter : ISpotifyCanvasPresenter
         if (_disposed || !_shouldPlay || !_isMediaOpen || _isSwapping)
             return;
 
-        // Check if active video is within 300ms of the end; if so, pre-roll the standby video
+        // Check if active video is within 520ms of the end; if so, pre-roll the standby video
         // in the background so its codec produces real frames before we crossfade it in.
         if (_activeVideo.NaturalDuration.HasTimeSpan)
         {
             var duration = _activeVideo.NaturalDuration.TimeSpan;
             var pos = _activeVideo.Position;
-            if (duration > TimeSpan.FromMilliseconds(600) && pos >= duration - TimeSpan.FromMilliseconds(300))
+            var lead = TimeSpan.FromMilliseconds(Math.Min(520.0, duration.TotalMilliseconds * 0.45));
+            if (duration > TimeSpan.FromMilliseconds(600) && pos >= duration - lead)
             {
                 RuntimeLog.Debug(LogTag, $"Pre-rolling canvas loop (pos={pos.TotalSeconds:F2}s, dur={duration.TotalSeconds:F2}s)");
                 StartPreRollLoop();

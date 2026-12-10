@@ -4,6 +4,7 @@ pub mod artwork;
 pub mod blur;
 pub mod oklab;
 pub mod palette;
+pub mod pipeline;
 pub mod smartcrop;
 
 /// Naturally aligned extracted color palette (`18` bytes, matches ABI 2.2 `PaletteResult`).

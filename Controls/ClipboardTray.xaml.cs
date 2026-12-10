@@ -164,11 +164,11 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         Cards.ClearingContainer = OnClearingCardContainer;
         Cards.ItemsSource = _cards;
         CategoryPanel.ItemsSource = _categoryItems;
-        _searchTimer = new UiScheduledTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        _searchTimer = new UiScheduledTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _searchTimer.Tick += (_, _) =>
         {
             _searchTimer.Stop();
-            _searchTimer.Interval = TimeSpan.FromMilliseconds(120);
+            _searchTimer.Interval = TimeSpan.FromMilliseconds(50);
             _ = SafeAsync(RefreshAsync);
         };
         Unloaded += Tray_Unloaded;
@@ -192,7 +192,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
             {
                 CancelCacheRelease();
                 _animateResults = false;
-                if (_queryDirty)
+                if (_queryDirty && !IsEntranceWorkDeferred)
                 {
                     _searchTimer.Stop();
                     // Defer background query until entrance settles (420ms) for buttery 60/120fps opening
@@ -265,14 +265,10 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         PinBackButton.Content = Loc.Get("clipboard.pinBack");
         CloseDetailButton.Content = Loc.Get("clipboard.close");
         CopyDetailButton.Content = Loc.Get("clipboard.copy");
-        ClearSearchButton.ToolTip = Loc.Get("settings.search.clear");
-        EmptyTrayButton.ToolTip = Loc.Get("clipboard.emptyTray");
         System.Windows.Automation.AutomationProperties.SetName(EmptyTrayButton, Loc.Get("clipboard.emptyTray"));
         System.Windows.Automation.AutomationProperties.SetName(ClearSearchButton, Loc.Get("settings.search.clear"));
         ConfirmDeleteButton.Content = Loc.Get("clipboard.delete");
         CancelDeleteButton.Content = Loc.Get("clipboard.cancel");
-        KeyboardButton.ToolTip = Loc.Get("clipboard.shortcuts");
-        InfoButton.ToolTip = Loc.Get("clipboard.information");
         System.Windows.Automation.AutomationProperties.SetName(SearchBox, Loc.Get("clipboard.search"));
         System.Windows.Automation.AutomationProperties.SetName(KeyboardButton, Loc.Get("clipboard.keyboardShortcuts"));
         System.Windows.Automation.AutomationProperties.SetName(InfoButton, Loc.Get("clipboard.information"));
@@ -1468,7 +1464,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
                 if (bytes == null) return;
                 var image = await Task.Run(() =>
                 {
-                    using var stream = new MemoryStream(bytes);
+                    using var stream = new ReleasingImageStream(bytes, bytes.Length);
                     var bitmap = new BitmapImage();
                     bitmap.BeginInit();
                     bitmap.CacheOption = BitmapCacheOption.OnLoad;
@@ -1495,7 +1491,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         }
         _detailCard = card;
         RevealDetailButton.Visibility = isSensitive ? Visibility.Visible : Visibility.Collapsed;
-        RevealDetailButton.Content = card.RevealTooltip;
+        RevealDetailButton.Content = card.RevealLabel;
         CopyDetailButton.Visibility = Visibility.Visible;
         DetailPanel.Visibility = Visibility.Visible;
     }
@@ -1650,7 +1646,7 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
         {
             card.Hide();
             DetailText.Text = M08Native.SensitiveMask;
-            RevealDetailButton.Content = card.RevealTooltip;
+            RevealDetailButton.Content = card.RevealLabel;
             return;
         }
         await card.RevealAsync(controller.Store);
@@ -1748,7 +1744,6 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
     private void UpdatePauseLabel()
     {
         string label = Loc.Get(_controller?.IsPaused == true ? "clipboard.resume" : "clipboard.pause");
-        PauseButton.ToolTip = label;
         System.Windows.Automation.AutomationProperties.SetName(PauseButton, label);
     }
     internal void Keyboard_Click(object sender, RoutedEventArgs e) => ShowInfo("clipboard.shortcuts");

@@ -510,12 +510,18 @@ impl WindowCaptureCache {
         Ok(())
     }
 
-    fn ensure_entry(&mut self, hwnd: isize, pid: u32, thread: u32) -> windows::core::Result<usize> {
+    /// Releases cached WGC window capture sessions unused for over 2 seconds or whose HWND closed.
+    pub fn prune_expired(&mut self) {
         let now = now_ms();
         self.entries.retain(|e| {
             now.saturating_sub(e.used_ms) <= 2000
                 && window_thread_pid(e.hwnd) == Some((e.pid, e.thread))
         });
+    }
+
+    fn ensure_entry(&mut self, hwnd: isize, pid: u32, thread: u32) -> windows::core::Result<usize> {
+        self.prune_expired();
+        let now = now_ms();
         if let Some(pos) = self.entries.iter().position(|e| e.hwnd == hwnd) {
             self.entries[pos].used_ms = now;
             return Ok(pos);

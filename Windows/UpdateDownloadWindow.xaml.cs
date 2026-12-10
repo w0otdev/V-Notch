@@ -1,5 +1,6 @@
 using System;
 using System.Windows;
+using System.Windows.Input;
 using VNotch.Services;
 
 namespace VNotch;
@@ -13,6 +14,14 @@ public partial class UpdateDownloadWindow : Window
         Title = Loc.Get("update.installingTitle");
         TitleText.Text = Loc.Get("update.installingTitle");
         StatusText.Text = Loc.Get("update.preparingDownload");
+    }
+
+    private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.LeftButton == MouseButtonState.Pressed)
+        {
+            this.TryDragMove();
+        }
     }
 
     public void SetStatus(string text)

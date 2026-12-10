@@ -129,6 +129,28 @@ public sealed class AudioMixerSnapshot
         if (pids.Length == 0) return string.Empty;
         if (pids.Length == 1) return pids[0].ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+        if (pids.Length <= 20)
+        {
+            Span<char> stackBuf = stackalloc char[256];
+            int pos = 0;
+            bool ok = true;
+            for (int i = 0; i < pids.Length; i++)
+            {
+                if (i > 0)
+                {
+                    if (pos >= stackBuf.Length) { ok = false; break; }
+                    stackBuf[pos++] = ',';
+                }
+                if (!pids[i].TryFormat(stackBuf[pos..], out int written, default, System.Globalization.CultureInfo.InvariantCulture))
+                {
+                    ok = false;
+                    break;
+                }
+                pos += written;
+            }
+            if (ok) return new string(stackBuf[..pos]);
+        }
+
         var sb = new System.Text.StringBuilder(pids.Length * 6);
         for (int i = 0; i < pids.Length; i++)
         {

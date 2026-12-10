@@ -38,12 +38,9 @@ public partial class DebugWindow
         CopyAllLogsBtn.Content = Loc.Get(CopyAllLogsBtn.Tag is UiScheduledTimer ? "debug.copied" : "clipboard.copy");
         CopyServiceLogsBtn.Content = Loc.Get(CopyServiceLogsBtn.Tag is UiScheduledTimer ? "debug.copied" : "debug.copyAll");
         ClearLogsBtn.Content = ClearServiceLogsBtn.Content = Loc.Get("spotlight.clear");
-        CloseButton.ToolTip = Loc.Get("common.close");
         AutomationProperties.SetName(CloseButton, Loc.Get("common.close"));
         AutomationProperties.SetName(ViewStateComboBox, Loc.Get("debug.viewState"));
         AutomationProperties.SetName(ServiceCategoryFilterComboBox, Loc.Get("debug.allCategories"));
-        FpsSummaryText.ToolTip = Loc.Get("debug.fpsHint");
-        GlassSummaryText.ToolTip = Loc.Get("debug.glassHint");
 
         LocalizeChoices(ViewStateComboBox,
         [

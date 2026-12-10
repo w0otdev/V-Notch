@@ -8,12 +8,14 @@ namespace VNotch.Controls;
 
 public sealed partial class ClipboardTray
 {
-    private readonly Dictionary<FrameworkElement, (bool Left, bool Right, double Width)> _edgeFadeStates = [];
-    private bool _searchFadeLeftActive;
-    private bool _searchFadeRightActive;
+    private readonly Dictionary<FrameworkElement, (bool Left, bool Right, double Width, bool IsGlass)> _edgeFadeStates = [];
     private LinearGradientBrush? _searchMask;
     private GradientStop? _searchMaskLeftStop;
     private GradientStop? _searchMaskRightStop;
+
+    private bool IsGlassBackdropActive()
+        => Window.GetWindow(this)?.FindName("GlassBackdropHost") is FrameworkElement glass &&
+           glass.Visibility == Visibility.Visible;
 
     private void InitializeSearchEdgeFade()
     {
@@ -45,18 +47,6 @@ public sealed partial class ClipboardTray
     {
         bool left = offset > 1.0;
         bool right = scrollableWidth > 1.0 && offset < scrollableWidth - 1.0;
-
-        if (_searchFadeLeftActive != left)
-        {
-            _searchFadeLeftActive = left;
-            AnimateSearchFade(SearchFadeLeft, left);
-        }
-        if (_searchFadeRightActive != right)
-        {
-            _searchFadeRightActive = right;
-            AnimateSearchFade(SearchFadeRight, right);
-        }
-
         UpdateSearchMask(left, right);
     }
 
@@ -99,8 +89,17 @@ public sealed partial class ClipboardTray
 
     private void UpdateSearchMask(bool left, bool right)
     {
+        if (!left && !right && SearchBox.OpacityMask == null)
+        {
+            return;
+        }
+
         EnsureSearchMask();
         if (_searchMaskLeftStop == null || _searchMaskRightStop == null) return;
+        if (SearchBox.OpacityMask == null && _searchMask != null)
+        {
+            SearchBox.OpacityMask = _searchMask;
+        }
 
         if (SearchBox.ActualWidth > 0 && _searchMask != null)
         {
@@ -109,17 +108,24 @@ public sealed partial class ClipboardTray
             _searchMask.GradientStops[2].Offset = 1.0 - edge;
         }
 
-        AnimateMaskColor(_searchMaskLeftStop, left ? Colors.Transparent : Colors.Black);
-        AnimateMaskColor(_searchMaskRightStop, right ? Colors.Transparent : Colors.Black);
+        AnimateMaskColor(_searchMaskLeftStop, left ? Colors.Transparent : Colors.Black, detachWhenOpaque: !left && !right);
+        AnimateMaskColor(_searchMaskRightStop, right ? Colors.Transparent : Colors.Black, detachWhenOpaque: !left && !right);
     }
 
-    private void AnimateMaskColor(GradientStop stop, Color target)
+    private void AnimateMaskColor(GradientStop stop, Color target, bool detachWhenOpaque = false)
     {
-        if (stop.Color == target) return;
+        if (stop.Color == target)
+        {
+            if (detachWhenOpaque && _searchMaskLeftStop?.Color == Colors.Black && _searchMaskRightStop?.Color == Colors.Black)
+                SearchBox.OpacityMask = null;
+            return;
+        }
         if (AnimationConfig.ReduceMotion || !IsLoaded)
         {
             stop.BeginAnimation(GradientStop.ColorProperty, null);
             stop.Color = target;
+            if (detachWhenOpaque && _searchMaskLeftStop?.Color == Colors.Black && _searchMaskRightStop?.Color == Colors.Black)
+                SearchBox.OpacityMask = null;
             return;
         }
 
@@ -128,6 +134,14 @@ public sealed partial class ClipboardTray
             EasingFunction = TrayEase,
             FillBehavior = FillBehavior.HoldEnd
         };
+        if (detachWhenOpaque)
+        {
+            anim.Completed += (_, _) =>
+            {
+                if (_searchMaskLeftStop?.Color == Colors.Black && _searchMaskRightStop?.Color == Colors.Black)
+                    SearchBox.OpacityMask = null;
+            };
+        }
         Timeline.SetDesiredFrameRate(anim, AnimationConfig.TargetFps);
         stop.BeginAnimation(GradientStop.ColorProperty, anim);
     }
@@ -146,6 +160,7 @@ public sealed partial class ClipboardTray
         if (sender is FrameworkElement element) UpdateEdgeFade(element);
         if (ReferenceEquals(sender, Cards))
         {
+            RefreshRealizedCardViewportVisibility();
             QueueCardContentRefresh();
             if (e.HorizontalChange > 0 && e.HorizontalOffset + e.ViewportWidth >= e.ExtentWidth - 400)
                 LoadMoreResultsAsync().SafeFireAndForget("CLIPBOARD-PAGE");
@@ -155,28 +170,54 @@ public sealed partial class ClipboardTray
     private void TrayScroll_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (sender is FrameworkElement element) UpdateEdgeFade(element);
-        if (ReferenceEquals(sender, Cards)) QueueCardContentRefresh();
+        if (ReferenceEquals(sender, Cards))
+        {
+            RefreshRealizedCardViewportVisibility();
+            QueueCardContentRefresh();
+        }
     }
 
     private void UpdateEdgeFade(FrameworkElement element)
     {
         var scroll = element as ScrollViewer ?? FindScrollViewer(element);
         if (scroll == null || element.ActualWidth <= 0) return;
-        double threshold = ReferenceEquals(element, Cards) ? 6.0 : 0.5;
+        bool isCards = ReferenceEquals(element, Cards);
+        bool isGlass = isCards && IsGlassBackdropActive();
+        double threshold = isCards ? 6.0 : 0.5;
         bool left = scroll.HorizontalOffset > threshold;
         bool right = scroll.HorizontalOffset < scroll.ScrollableWidth - threshold;
-        var state = (left, right, element.ActualWidth);
+        var state = (left, right, element.ActualWidth, isGlass);
         bool hadState = _edgeFadeStates.TryGetValue(element, out var previous);
         if (hadState && previous == state) return;
         if (!hadState) element.Unloaded += EdgeFadeElement_Unloaded;
         _edgeFadeStates[element] = state;
-        if (ReferenceEquals(element, Cards))
+        if (isCards)
         {
             // Masking the entire scrolling list causes hardware-compositor
-            // seams on hover. Paint only the two edge strips instead.
+            // seams on hover. Paint only the two edge strips on opaque surfaces,
+            // and hide opaque dark strips over translucent Liquid Glass.
             element.OpacityMask = null;
-            if (!hadState || previous.Left != left) AnimateSearchFade(CardsFadeLeft, left);
-            if (!hadState || previous.Right != right) AnimateSearchFade(CardsFadeRight, right);
+            if (isGlass)
+            {
+                CardsFadeLeft.BeginAnimation(UIElement.OpacityProperty, null);
+                CardsFadeRight.BeginAnimation(UIElement.OpacityProperty, null);
+                CardsFadeLeft.Opacity = 0;
+                CardsFadeRight.Opacity = 0;
+                CardsFadeLeft.Visibility = Visibility.Collapsed;
+                CardsFadeRight.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            bool restoredFromGlass = hadState && previous.IsGlass;
+            CardsFadeLeft.Visibility = Visibility.Visible;
+            CardsFadeRight.Visibility = Visibility.Visible;
+            if (!hadState || restoredFromGlass || previous.Left != left) AnimateSearchFade(CardsFadeLeft, left);
+            if (!hadState || restoredFromGlass || previous.Right != right) AnimateSearchFade(CardsFadeRight, right);
+            return;
+        }
+        if (!left && !right)
+        {
+            element.OpacityMask = null;
             return;
         }
         double edge = Math.Min(0.12, 22 / element.ActualWidth);

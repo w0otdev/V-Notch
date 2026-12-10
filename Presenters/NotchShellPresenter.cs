@@ -62,6 +62,21 @@ public sealed class NotchShellPresenter : IDisposable
         border.Width = currentWidth;
         border.Height = currentHeight;
 
+        // ReduceMotion hoặc duration = 0: hoàn tất tức thì
+        if (plan.Motion.ReduceMotion || plan.Motion.Duration.TimeSpan <= TimeSpan.Zero)
+        {
+            border.Width = plan.TargetWidth;
+            border.Height = plan.TargetHeight;
+            if (_refs.AnimateCornerRadius != null)
+                _refs.AnimateCornerRadius(plan.TargetCornerRadius, TimeSpan.Zero);
+            if (_refs.CornerRadiusBuilder != null)
+                border.CornerRadius = _refs.CornerRadiusBuilder(plan.TargetCornerRadius);
+            else
+                border.CornerRadius = new CornerRadius(plan.TargetCornerRadius);
+            onCompleted(new TransitionExecutionResult(sessionId, TransitionExecutionStatus.Completed));
+            return;
+        }
+
         // Xử lý bo góc thông qua delegate hoặc builder
         if (_refs.AnimateCornerRadius != null)
         {
@@ -74,19 +89,6 @@ public sealed class NotchShellPresenter : IDisposable
         else
         {
             border.CornerRadius = new CornerRadius(plan.TargetCornerRadius);
-        }
-
-        // ReduceMotion hoặc duration = 0: hoàn tất tức thì
-        if (plan.Motion.ReduceMotion || plan.Motion.Duration.TimeSpan <= TimeSpan.Zero)
-        {
-            border.Width = plan.TargetWidth;
-            border.Height = plan.TargetHeight;
-            if (_refs.CornerRadiusBuilder != null)
-                border.CornerRadius = _refs.CornerRadiusBuilder(plan.TargetCornerRadius);
-            else
-                border.CornerRadius = new CornerRadius(plan.TargetCornerRadius);
-            onCompleted(new TransitionExecutionResult(sessionId, TransitionExecutionStatus.Completed));
-            return;
         }
 
         // 5. Bắt đầu animation mới từ hình ảnh hiện tại

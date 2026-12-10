@@ -14,6 +14,9 @@ use vnotch_core::imaging::blur::{
     FastBlurParams, SubjectBlurParams, fast_blur_bgra32, subject_blur_bgra32,
 };
 use vnotch_core::imaging::palette::extract_advanced_palette;
+use vnotch_core::imaging::pipeline::{
+    DownscaleBlurParams, analyze_artwork_unified_with, downscale_fast_blur_bgra32,
+};
 use vnotch_core::imaging::smartcrop::preprocess::{MODEL_TENSOR_LEN, preprocess_bgra32};
 use vnotch_core::imaging::smartcrop::saliency::compute_saliency_crop_rect;
 use vnotch_core::imaging::smartcrop::yolox::{YOLOX_ANCHORS, YOLOX_CHANNELS, parse_yolox_and_nms};
@@ -248,6 +251,42 @@ fn bench_heuristics(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_unified_pipeline(c: &mut Criterion) {
+    let mut group = c.benchmark_group("m06_unified_pipeline");
+    let px512 = seeded_opaque_bgra(512, 512);
+    group.bench_function("m06_analyze_artwork_unified_512x512_avx2", |b| {
+        b.iter(|| {
+            black_box(analyze_artwork_unified_with(
+                black_box(&px512),
+                [512, 512, 512 * 4],
+                vnotch_rust::simd::extract_palette_fast,
+            ))
+        });
+    });
+    let mut dst128 = vec![0u8; 128 * 128 * 4];
+    let params = DownscaleBlurParams {
+        dst_width: 128,
+        dst_height: 128,
+        bg_radius: 8,
+        sub_radius: 0,
+        passes: 3,
+        bg_darken: 0.96,
+        sub_brighten: 1.0,
+        subject_rect: [0.5, 0.5, 0.4, 0.4],
+    };
+    group.bench_function("m06_downscale_fast_blur_512_to_128", |b| {
+        b.iter(|| {
+            black_box(downscale_fast_blur_bgra32(
+                black_box(&px512),
+                [512, 512, 512 * 4],
+                &mut dst128,
+                &params,
+            ))
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_palette,
@@ -256,6 +295,7 @@ criterion_group!(
     bench_yolox_decode,
     bench_fast_blur,
     bench_subject_blur,
-    bench_heuristics
+    bench_heuristics,
+    bench_unified_pipeline
 );
 criterion_main!(benches);

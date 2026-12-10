@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text.Json;
 
 namespace VNotch.Interop;
 
@@ -37,6 +38,28 @@ internal sealed unsafe partial class SpotlightEventSessionHandle : VNotchSafeHan
     }
 
     internal long SessionId => IsClosed || IsInvalid ? 0 : (long)handle;
+
+    internal JsonDocument? PollEventsDoc(uint maxItems = 256)
+    {
+        ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
+        bool addedRef = false;
+        try
+        {
+            DangerousAddRef(ref addedRef);
+            VnOwnedBytes owned = default;
+            NativeResult.RequireSuccess(
+                vn_spotlight_event_session_poll((long)DangerousGetHandle(), maxItems, &owned),
+                nameof(vn_spotlight_event_session_poll));
+            return M05Native.ParseOwnedJsonDocAndFree(ref owned);
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                DangerousRelease();
+            }
+        }
+    }
 
     internal string PollEventsJson(uint maxItems = 256)
     {

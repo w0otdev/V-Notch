@@ -112,7 +112,7 @@ public partial class SetupWindow : Window
             installDirectory = validatedInstallDir;
             _isAutoUpdate = true;
         }
-        _isUpgrade = File.Exists(IOPath.Combine(installDirectory, "V-Notch.exe"));
+        _isUpgrade = VNotch.Interop.DesktopMaintenanceNative.FileExists(IOPath.Combine(installDirectory, "V-Notch.exe"));
         _wizardModel = M14Native.BuildSetupWizardModel(
             AppSessionCoordinator.Current?.SessionId ?? 0,
             _isUpgrade,
@@ -174,7 +174,6 @@ public partial class SetupWindow : Window
         Title = Loc.Get(LocKeyWindowTitle);
         SetupAssistantText.Text = Loc.Get("setup.assistant");
         SetupTaglineText.Text = Loc.Get("setup.tagline");
-        TooltipHelper.SetLocalizedTooltip(CloseSetupButton, "tooltip.close");
         HeadlineText.Text = Loc.Get("setup.welcome.headline");
 
         var stepLabels = new[]
@@ -216,7 +215,7 @@ public partial class SetupWindow : Window
         try
         {
             string normalized = InstallDirectoryCleanup.ValidateInstallDirectory(candidateInstallDirectory);
-            if (!File.Exists(IOPath.Combine(normalized, "V-Notch.exe")))
+            if (!VNotch.Interop.DesktopMaintenanceNative.FileExists(IOPath.Combine(normalized, "V-Notch.exe")))
                 return false;
             if (SafeFileDeletion.PathsOverlap(IOPath.GetFullPath(sourceDirectory), normalized))
                 return false;
@@ -1552,8 +1551,9 @@ public class DirectoryPage : UserControl, ISetupAnimatedPage
         browseButton.Click += BrowseButton_Click;
 
         var buttonTemplate = new ControlTemplate(typeof(Button));
-        var buttonBorder = new FrameworkElementFactory(typeof(Border));
+        var buttonBorder = new FrameworkElementFactory(typeof(VNotch.Controls.GlassButtonChrome));
         buttonBorder.Name = "border";
+        buttonBorder.SetValue(VNotch.Controls.GlassButtonChrome.IsGlassEnabledProperty, true);
         buttonBorder.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
         buttonBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
         buttonBorder.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
@@ -1562,6 +1562,20 @@ public class DirectoryPage : UserControl, ISetupAnimatedPage
         contentPresenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
         buttonBorder.AppendChild(contentPresenter);
         buttonTemplate.VisualTree = buttonBorder;
+
+        var hoverBrush = new SolidColorBrush(Color.FromRgb(45, 155, 255));
+        hoverBrush.Freeze();
+        var pressBrush = new SolidColorBrush(Color.FromRgb(0, 108, 214));
+        pressBrush.Freeze();
+
+        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, hoverBrush, "border"));
+        buttonTemplate.Triggers.Add(hoverTrigger);
+
+        var pressTrigger = new Trigger { Property = System.Windows.Controls.Primitives.ButtonBase.IsPressedProperty, Value = true };
+        pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, pressBrush, "border"));
+        buttonTemplate.Triggers.Add(pressTrigger);
+
         browseButton.Template = buttonTemplate;
 
         Grid.SetColumn(browseButton, 2);

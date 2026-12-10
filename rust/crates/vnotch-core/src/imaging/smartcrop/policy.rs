@@ -144,7 +144,7 @@ pub fn translate_crop_detections(
     }
 }
 
-/// Partitions `src` into person-mode (keeping `>= 50%` peak person confidence) or object-mode candidates.
+/// Partitions `src` into person-mode (a dominant portrait or similarly confident peers) or objects.
 ///
 /// # Errors
 /// Returns [`VnCoreError::BufferTooSmall`] if `out_candidates.len() < src.len()`.
@@ -198,6 +198,11 @@ fn copy_matching_class(
 }
 
 fn filter_top_persons(persons: &mut [CoreDetection]) -> usize {
+    if let Some(largest_index) = dominant_portrait_index(persons) {
+        persons[0] = persons[largest_index];
+        return 1;
+    }
+
     let mut best_confidence = persons[0].confidence;
     if !best_confidence.is_nan() {
         for p in &persons[1..] {
@@ -222,6 +227,29 @@ fn filter_top_persons(persons: &mut [CoreDetection]) -> usize {
         }
     }
     kept
+}
+
+fn dominant_portrait_index(persons: &[CoreDetection]) -> Option<usize> {
+    let area = |p: &CoreDetection| (p.x2 - p.x1).max(0.0) * (p.y2 - p.y1).max(0.0);
+    if let Some((largest_index, largest)) = persons
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| area(a).total_cmp(&area(b)))
+    {
+        let largest_area = area(largest);
+        // Collage thumbnails repeat the singer at smaller scales; keep the main portrait centered.
+        if largest_area.is_finite()
+            && largest_area > 0.0
+            && persons
+                .iter()
+                .enumerate()
+                .all(|(index, person)| index == largest_index || area(person) <= largest_area * 0.5)
+        {
+            return Some(largest_index);
+        }
+    }
+
+    None
 }
 
 /// Selects the largest face box whose scaled center falls inside `person`.
@@ -283,9 +311,11 @@ pub fn find_best_subject_bounds(
         return None;
     }
 
+    let mut candidates = vec![CoreDetection::default(); detections.len()];
+    let partition = partition_hybrid_candidates(detections, &mut candidates).ok()?;
     let mut best: Option<&CoreDetection> = None;
     let mut best_score = -f32::MAX;
-    for d in detections {
+    for d in &candidates[..partition.kept_count] {
         if let Some(score) = score_subject_detection(d, img_width, img_height, img_area)
             && score > best_score
         {
@@ -391,7 +421,11 @@ pub fn get_portrait_crop_rect(
 ///
 /// # Errors
 /// Returns [`VnCoreError::InvalidArg`] if `img_width <= 0` or `img_height <= 0`.
-#[allow(clippy::cast_precision_loss, reason = "Image dimensions fit f32")]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Bounded image dimensions and crop size"
+)]
 pub fn get_single_person_crop_rect(
     person: &CoreDetection,
     img_width: i32,
@@ -413,6 +447,7 @@ pub fn get_single_person_crop_rect(
     };
     let cx = f32::midpoint(person.x1, person.x2);
     let mut cy = f32::midpoint(person.y1, person.y2);
+    // Keep the requested framing at image edges; build_crop_rect shifts it into bounds.
     let crop_size = compute_adaptive_crop_size([pw, ph], [img_width, img_height], target_size);
     if ph > crop_size as f32 && person.y1.is_finite() {
         cy = person.y1 - crop_size as f32 * 0.08 + crop_size as f32 / 2.0;
@@ -611,5 +646,98 @@ pub(crate) fn build_crop_rect(center: [f32; 2], img_dims: [i32; 2], crop_size: i
         y: (raw_y as i32).clamp(0, h - size),
         width: size,
         height: size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person(x1: f32, x2: f32, confidence: f32) -> CoreDetection {
+        CoreDetection {
+            x1,
+            y1: 20.0,
+            x2,
+            y2: 240.0,
+            confidence,
+            class_id: 0,
+        }
+    }
+
+    #[test]
+    fn side_portrait_keeps_context_instead_of_zooming_to_stay_centered() {
+        for subject in [person(10.0, 170.0, 0.8), person(270.0, 430.0, 0.8)] {
+            let crop = get_single_person_crop_rect(&subject, 440, 248, 240).unwrap();
+            assert_eq!(crop.width, 248);
+            assert!(f64::from(crop.x) <= f64::from(subject.x1));
+            assert!(f64::from(crop.x + crop.width) >= f64::from(subject.x2));
+            assert_eq!(crop.width, crop.height);
+            assert!(f64::from(crop.y) <= f64::from(subject.y1));
+            assert!(crop.y >= 0 && crop.y + crop.height <= 248);
+        }
+    }
+
+    #[test]
+    fn small_edge_person_respects_requested_crop_size_and_minimum_context() {
+        for (x1, x2, at_left_edge) in [(0.0, 30.0, true), (410.0, 440.0, false)] {
+            let subject = CoreDetection {
+                y1: 180.0,
+                y2: 220.0,
+                ..person(x1, x2, 0.8)
+            };
+            for (target_size, expected_size) in [(240, 240), (80, 112)] {
+                let crop = get_single_person_crop_rect(&subject, 440, 248, target_size).unwrap();
+                assert_eq!(crop.width, expected_size);
+                assert_eq!(crop.height, expected_size);
+                assert_eq!(crop.x, if at_left_edge { 0 } else { 440 - expected_size });
+                assert!(crop.y >= 0 && crop.y + crop.height <= 248);
+            }
+        }
+    }
+
+    #[test]
+    fn main_portrait_wins_over_smaller_high_confidence_collage_figures() {
+        let main = person(10.0, 170.0, 0.2);
+        let inset = CoreDetection {
+            x1: 360.0,
+            y1: 120.0,
+            x2: 410.0,
+            y2: 240.0,
+            confidence: 0.95,
+            class_id: 0,
+        };
+        for detections in [[main, inset], [inset, main]] {
+            let mut candidates = [CoreDetection::default(); 2];
+            let partition = partition_hybrid_candidates(&detections, &mut candidates).unwrap();
+            assert!(partition.is_person_mode);
+            assert_eq!(partition.kept_count, 1);
+            assert_eq!(candidates[0].x1, main.x1);
+            let bounds = find_best_subject_bounds(&detections, 440, 248).unwrap();
+            assert!((bounds.center_x - 90.0 / 440.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn spotlight_prefers_a_detected_person_over_a_large_object() {
+        let subject = person(270.0, 430.0, 0.2);
+        let object = CoreDetection {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 440.0,
+            y2: 248.0,
+            confidence: 0.99,
+            class_id: 62,
+        };
+        let bounds = find_best_subject_bounds(&[object, subject], 440, 248).unwrap();
+        assert_eq!(bounds.class_id, 0);
+        assert!((bounds.center_x - 350.0 / 440.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn similar_sized_people_keep_group_framing() {
+        let people = [person(10.0, 170.0, 0.8), person(270.0, 430.0, 0.9)];
+        let mut candidates = [CoreDetection::default(); 2];
+        let partition = partition_hybrid_candidates(&people, &mut candidates).unwrap();
+        assert_eq!(partition.kept_count, 2);
     }
 }

@@ -76,13 +76,16 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
         using IDisposable sub = _channel.Subscribe((kind, ev) =>
             HandleSpotlightEvent(kind, ev, Volatile.Read(ref pendingGen.Value), updates.Writer));
 
-        _ = _channel.SubmitSerialized(() =>
+        await Task.Run(() =>
         {
-            ulong gen = engine.SubmitQuery(query ?? string.Empty, limit);
-            Volatile.Write(ref pendingGen.Value, gen);
-            return gen;
-        });
-        _channel.DrainEvents();
+            _ = _channel.SubmitSerialized(() =>
+            {
+                ulong gen = engine.SubmitQuery(query ?? string.Empty, limit);
+                Volatile.Write(ref pendingGen.Value, gen);
+                return gen;
+            });
+            _channel.DrainEvents();
+        }, cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -201,6 +204,25 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
             }
 
             return _engine;
+        }
+    }
+
+    public void StartWarmupInBackground()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _warmupTask ??= Task.Run(() =>
+            {
+                try
+                {
+                    EnsureEngine().Warmup();
+                }
+                finally
+                {
+                    ServicePrewarmer.TrimWorkingSetIfRunningApp();
+                }
+            });
         }
     }
 
@@ -332,17 +354,13 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
     private string BuildInitialConfigJson(bool includeFiles)
     {
         NumberFormatInfo nf = CultureInfo.CurrentCulture.NumberFormat;
-        JsonElement? prefsJson = includeFiles ? TryReadJsonRoot(_prefsPath) : null;
-        JsonElement? usageJson = includeFiles ? TryReadJsonRoot(_usagePath) : null;
         return JsonSerializer.Serialize(new
         {
             decimalSeparator = nf.NumberDecimalSeparator,
             negativeSign = nf.NegativeSign,
             prefsPath = _prefsPath,
             usagePath = _usagePath,
-            hiddenRoots = CollectHiddenRoots(),
-            preferences = prefsJson,
-            usage = usageJson,
+            loadPersistedState = includeFiles,
         });
     }
 
@@ -353,43 +371,7 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
         {
             decimalSeparator = nf.NumberDecimalSeparator,
             negativeSign = nf.NegativeSign,
-            hiddenRoots = CollectHiddenRoots(),
         });
     }
 
-    private static JsonElement? TryReadJsonRoot(string path)
-    {
-        try
-        {
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
-            using var doc = JsonDocument.Parse(File.ReadAllText(path));
-            return doc.RootElement.Clone();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
-        }
-    }
-
-    private static string[] CollectHiddenRoots()
-    {
-        string[] candidates =
-        [
-            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        ];
-        return candidates
-            .Where(static p => !string.IsNullOrWhiteSpace(p))
-            .Select(static p => Path.TrimEndingDirectorySeparator(p))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-    }
 }

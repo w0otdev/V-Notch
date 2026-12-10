@@ -12,7 +12,7 @@ namespace VNotch.Controls;
 // The destination underneath is live as soon as the selection changes.
 public sealed class ChangelogBlurWave : FrameworkElement
 {
-    private const int MaxSnapshotPixels = 640 * 1024;
+    private const int MaxSnapshotPixels = 256 * 1024;
     private const int BlurSampleSpacing = 7;
     private static readonly Brush Backdrop = FrozenBackdrop();
     private readonly DrawingGroup _drawing = new();
@@ -27,7 +27,7 @@ public sealed class ChangelogBlurWave : FrameworkElement
     public ChangelogBlurWave()
     {
         IsHitTestVisible = false;
-        ClipToBounds = true;
+        // The drawing clips its snapshot bounds; the old layout slot must not clip a larger resized capture.
         Visibility = Visibility.Hidden;
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.Linear);
         IsVisibleChanged += (_, _) => { if (!IsVisible) Stop(); };
@@ -35,13 +35,14 @@ public sealed class ChangelogBlurWave : FrameworkElement
         Unloaded += (_, _) => Stop();
     }
 
-    internal void Capture(FrameworkElement viewport, Orientation axis, bool forward)
+    internal void Capture(FrameworkElement viewport, Orientation axis, bool forward, bool skipRapidRequests = true,
+        Size? snapshotSize = null, Brush? backdrop = null)
     {
-        var size = RenderSize;
+        var size = snapshotSize ?? RenderSize;
         long now = Stopwatch.GetTimestamp();
         bool rapid = _lastRequest != 0 && Stopwatch.GetElapsedTime(_lastRequest, now).TotalMilliseconds < 110;
         _lastRequest = now;
-        if (rapid || !IsEnabled || !viewport.IsVisible || size.Width < 1 || size.Height < 1 ||
+        if ((skipRapidRequests && rapid) || !IsEnabled || !viewport.IsVisible || size.Width < 1 || size.Height < 1 ||
             AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation)
         {
             Stop();
@@ -54,11 +55,13 @@ public sealed class ChangelogBlurWave : FrameworkElement
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen())
         {
-            dc.DrawRectangle(Backdrop, null, bounds);
+            dc.DrawRectangle(backdrop ?? Backdrop, null, bounds);
             var viewbox = new Rect(TranslatePoint(new Point(), viewport) + VisualTreeHelper.GetOffset(viewport), size);
             dc.DrawRectangle(new VisualBrush(viewport)
             {
-                ViewboxUnits = BrushMappingMode.Absolute, Viewbox = viewbox, Stretch = Stretch.Fill,
+                ViewboxUnits = BrushMappingMode.Absolute,
+                Viewbox = viewbox,
+                Stretch = Stretch.Fill,
                 AutoLayoutContent = false
             }, null, bounds);
         }
@@ -68,6 +71,15 @@ public sealed class ChangelogBlurWave : FrameworkElement
         sharp.Freeze();
         var soft = MakeSoftSample(sharp, size);
         Stop();
+
+        // Resize only after capturing: layout cancels the displayed wave, which
+        // must remain part of the snapshot when a menu switch is interrupted.
+        if (snapshotSize.HasValue)
+        {
+            Width = size.Width;
+            Height = size.Height;
+            UpdateLayout();
+        }
 
         bool vertical = axis == Orientation.Vertical;
         double length = vertical ? size.Height : size.Width;
@@ -107,7 +119,10 @@ public sealed class ChangelogBlurWave : FrameworkElement
     {
         var mask = new LinearGradientBrush
         {
-            MappingMode = BrushMappingMode.Absolute, StartPoint = tail, EndPoint = head, Transform = _travel
+            MappingMode = BrushMappingMode.Absolute,
+            StartPoint = tail,
+            EndPoint = head,
+            Transform = _travel
         };
         mask.GradientStops.Add(new GradientStop(Colors.Transparent, from));
         mask.GradientStops.Add(new GradientStop(Colors.Black, to));
@@ -144,6 +159,8 @@ public sealed class ChangelogBlurWave : FrameworkElement
         if (AnimationConfig.ReduceMotion) Stop();
     }
     protected override void OnRender(DrawingContext dc) => dc.DrawDrawing(_drawing);
+    // Capture clips the drawing to the new snapshot, which may exceed the previous layout slot.
+    protected override Geometry? GetLayoutClip(Size layoutSlotSize) => null;
     protected override void OnRenderSizeChanged(SizeChangedInfo info)
     {
         base.OnRenderSizeChanged(info);

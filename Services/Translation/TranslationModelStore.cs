@@ -1,68 +1,72 @@
-using System.Buffers;
-using System.Diagnostics;
+using System.Collections.Concurrent;
 using System.IO;
-using System.Net;
-using System.Net.Http;
-using System.Net.Http.Headers;
-using System.Security.Cryptography;
+using System.Linq;
+using System.Text.Json;
 using VNotch.Interop;
 
 namespace VNotch.Services.Translation;
 
+/// <summary>
+/// Thin facade over native Rust M11 model download, streaming SHA-256 verification, atomic folder import, and removal.
+/// </summary>
 internal sealed class TranslationModelStore
 {
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     internal sealed record Asset(string Name, string RemotePath, long Size, string Sha256);
+
+    private sealed record AssetSpecDto(string Name, string RemotePath, ulong Size, string Sha256);
+
+    private sealed record StoreFsRequestDto(
+        string Root,
+        string Repository,
+        string Revision,
+        bool IsCustom,
+        string? SourceFolder,
+        IReadOnlyList<AssetSpecDto> Assets);
+
     internal TranslationModelProfile Profile { get; }
+
     private Asset[] Assets => Profile.Assets;
-    internal long TotalBytes => Assets.Sum(a => a.Size);
-    private static readonly HttpClient Client = new(NetworkPrivacy.Handler(NetworkFeature.TranslationModels))
-    { Timeout = Timeout.InfiniteTimeSpan };
-    // The singleton constructor captures Client; initialize the transport first.
+
+    internal long TotalBytes => Assets.Sum(static a => a.Size);
+
     internal static TranslationModelStore Shared { get; } = new(profile: TranslationModelProfile.Small100);
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, TranslationModelStore> Stores = new();
-    internal static TranslationModelStore For(string? id)
-    {
-        var profile = TranslationModelCatalog.Find(id);
-        return For(profile);
-    }
+
+    private static readonly ConcurrentDictionary<string, TranslationModelStore> Stores = new();
+
+    internal static TranslationModelStore For(string? id) => For(TranslationModelCatalog.Find(id));
+
     internal static TranslationModelStore For(TranslationModelProfile profile, string? root = null) =>
         profile.Id == Shared.Profile.Id ? Shared : Stores.GetOrAdd(profile.Id, _ => new(root: root, profile: profile));
-    private readonly HttpClient _client;
-    private readonly TimeSpan _networkTimeout;
+
     private readonly NetworkPrivacy _privacy;
+    private readonly SemaphoreSlim _verificationGate = new(1, 1);
+
     internal SemaphoreSlim Gate { get; } = new(1, 1);
+
     internal string Root { get; }
+
     internal event Action? Changed;
 
-    private string AssetPath(Asset asset) => Path.IsPathFullyQualified(asset.Name)
-        ? asset.Name
-        : Path.Combine(Root, asset.Name);
-
-    internal TranslationModelStore(string? root = null, HttpClient? client = null, TranslationModelProfile? profile = null,
-        TimeSpan? networkTimeout = null, NetworkPrivacy? privacy = null)
+    internal TranslationModelStore(
+        string? root = null,
+        TranslationModelProfile? profile = null,
+        NetworkPrivacy? privacy = null)
     {
         Profile = profile ?? TranslationModelProfile.QwenInstruct;
         Root = Path.GetFullPath(root ?? Path.Combine(AppPaths.LocalAppDataRoot, "translation-models", Profile.Id));
-        _client = client ?? Client;
-        _networkTimeout = networkTimeout ?? TimeSpan.FromSeconds(45);
         _privacy = privacy ?? NetworkPrivacy.Current;
     }
 
-    internal bool IsInstalled => File.Exists(Path.Combine(Root, "verified.txt")) && Assets.All(a =>
+    internal bool IsInstalled
     {
-        var file = new FileInfo(AssetPath(a));
-        return file.Exists && file.Length == a.Size;
-    });
-
-    private readonly SemaphoreSlim _verificationGate = new(1, 1);
-    private (long Length, DateTime Written, DateTime Created)[]? _verifiedState;
-
-    private (long Length, DateTime Written, DateTime Created)[] ReadAssetState() => Assets.Select(asset =>
-    {
-        var file = new FileInfo(AssetPath(asset));
-        return (file.Length, file.LastWriteTimeUtc, file.CreationTimeUtc);
-    }).ToArray();
+        get
+        {
+            (int rc, bool installed) = M11Native.RunModelStoreFsOp(0, BuildRequestJson());
+            return rc == (int)NativeStatus.Ok && installed;
+        }
+    }
 
     internal async Task VerifyAsync(CancellationToken ct)
     {
@@ -70,174 +74,75 @@ internal sealed class TranslationModelStore
         try
         {
             ct.ThrowIfCancellationRequested();
-            var state = ReadAssetState();
-            if (_verifiedState != null && state.SequenceEqual(_verifiedState)) return;
-            _verifiedState = null;
-            foreach (var asset in Assets)
-                await VerifyAssetAsync(AssetPath(asset), asset, ct).ConfigureAwait(false);
-            if (!state.SequenceEqual(ReadAssetState())) throw new TranslationException("translation.modelInvalid");
-            _verifiedState = state;
+            string reqJson = BuildRequestJson();
+            (int rc, _) = await Task.Run(() => M11Native.RunModelStoreFsOp(1, reqJson), ct).ConfigureAwait(false);
+            ThrowIfStoreFsError(rc);
         }
-        finally { _verificationGate.Release(); }
+        finally
+        {
+            _verificationGate.Release();
+        }
     }
 
     internal static async Task VerifyAssetAsync(string path, Asset asset, CancellationToken ct)
     {
-        if (!File.Exists(path)) throw new TranslationException("translation.modelInvalid");
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 131072, true);
-        if (stream.Length != asset.Size) throw new TranslationException("translation.modelInvalid");
-        var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false));
-        if (!hash.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase)) throw new TranslationException("translation.modelInvalid");
+        ct.ThrowIfCancellationRequested();
+        string reqJson = JsonSerializer.Serialize(
+            new StoreFsRequestDto(
+                path,
+                string.Empty,
+                string.Empty,
+                false,
+                null,
+                [new AssetSpecDto(asset.Name, asset.RemotePath, (ulong)Math.Max(0, asset.Size), asset.Sha256)]),
+            JsonOptions);
+        (int rc, _) = await Task.Run(() => M11Native.RunModelStoreFsOp(4, reqJson), ct).ConfigureAwait(false);
+        ThrowIfStoreFsError(rc);
     }
 
-    // Only the explicit Download button invokes this. Inference never constructs a request.
-    internal async Task DownloadAsync(IProgress<double>? progress, CancellationToken ct,
+    internal async Task DownloadAsync(
+        IProgress<double>? progress,
+        CancellationToken ct,
         IProgress<TranslationDownloadProgress>? details = null)
     {
-        if (Profile.IsCustom) throw new TranslationException("translation.customInvalid");
+        if (Profile.IsCustom)
+        {
+            throw new TranslationException("translation.customInvalid");
+        }
+
+        if (!_privacy.IsAllowed(NetworkFeature.TranslationModels))
+        {
+            throw new OperationCanceledException("Network access disabled by privacy settings.", ct);
+        }
+
         using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
         ct = permission.Token;
-        details?.Report(new(TranslationDownloadStage.Waiting, 0, TotalBytes));
+        details?.Report(new TranslationDownloadProgress(TranslationDownloadStage.Waiting, 0, TotalBytes));
         await Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            Directory.CreateDirectory(Root);
+            VNotch.Interop.DesktopMaintenanceNative.EnsureDirectory(Root);
             using var _ = AppFileCleanupService.Protect(Root);
-            _verifiedState = null;
-            File.Delete(Path.Combine(Root, "verified.txt"));
-            if (ReferenceEquals(_client, Client) && RustTranslationEngine.SupportsBuiltinDownload(Profile.Id))
-            {
-                await DownloadBuiltinWithRustAsync(progress, details, ct).ConfigureAwait(false);
-                return;
-            }
-            long completed = 0;
-            foreach (var asset in Assets)
-            {
-                string path = Path.Combine(Root, asset.Name);
-                if (File.Exists(path))
-                {
-                    details?.Report(new(TranslationDownloadStage.Verifying, completed + asset.Size, TotalBytes));
-                    try { await VerifyAssetAsync(path, asset, ct).ConfigureAwait(false); completed += asset.Size; continue; }
-                    catch (TranslationException)
-                    {
-                        File.Delete(path);
-                    }
-                }
-                string partial = path + ".part";
-                var partialFile = new FileInfo(partial);
-                long offset = partialFile.Exists ? partialFile.Length : 0;
-                if (offset > asset.Size) { File.Delete(partial); offset = 0; }
-                if (offset < asset.Size)
-                {
-                    details?.Report(new(TranslationDownloadStage.Connecting, completed + offset, TotalBytes));
-                    using var response = await OpenDownloadAsync(asset, offset, partial, ct).ConfigureAwait(false);
-                    bool resumed = response.StatusCode == HttpStatusCode.PartialContent;
-                    if (resumed && (response.Content.Headers.ContentRange?.From != offset || response.Content.Headers.ContentRange?.Length != asset.Size))
-                        throw new TranslationException("translation.modelInvalid");
-                    if (!resumed) offset = 0;
-                    await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                    await using var output = new FileStream(partial, resumed ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 131072, true);
-                    byte[] buffer = ArrayPool<byte>.Shared.Rent(131072);
-                    try
-                    {
-                        var clock = Stopwatch.StartNew();
-                        long received = 0;
-                        double lastReport = 0;
-                        details?.Report(new(TranslationDownloadStage.Downloading, completed + offset, TotalBytes));
-                        using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        int count;
-                        while (true)
-                        {
-                            readTimeout.CancelAfter(_networkTimeout);
-                            try { count = await input.ReadAsync(buffer.AsMemory(0, 131072), readTimeout.Token).ConfigureAwait(false); }
-                            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-                            { throw new TranslationException("translation.downloadTimeout"); }
-                            finally { readTimeout.CancelAfter(Timeout.InfiniteTimeSpan); }
-                            if (count == 0) break;
-                            offset += count;
-                            if (offset > asset.Size) throw new TranslationException("translation.modelInvalid");
-                            await output.WriteAsync(buffer.AsMemory(0, count), ct).ConfigureAwait(false);
-                            received += count;
-                            if (clock.Elapsed.TotalSeconds - lastReport >= .25 || offset == asset.Size)
-                            {
-                                progress?.Report((completed + offset) / (double)TotalBytes);
-                                details?.Report(new(TranslationDownloadStage.Downloading, completed + offset, TotalBytes,
-                                    received / Math.Max(.001, clock.Elapsed.TotalSeconds)));
-                                lastReport = clock.Elapsed.TotalSeconds;
-                            }
-                        }
-                    }
-                    finally { ArrayPool<byte>.Shared.Return(buffer); }
-                }
-                details?.Report(new(TranslationDownloadStage.Verifying, completed + offset, TotalBytes));
-                try { await VerifyAssetAsync(partial, asset, ct).ConfigureAwait(false); }
-                catch (TranslationException) { File.Delete(partial); throw; }
-                // Already verified: atomic rename avoids another multi-GB copy and hash pass.
-                ct.ThrowIfCancellationRequested();
-                File.Move(partial, path, true);
-                completed += asset.Size;
-                progress?.Report(completed / (double)TotalBytes);
-            }
-            await File.WriteAllTextAsync(Path.Combine(Root, "verified.txt"), Profile.Revision, ct).ConfigureAwait(false);
+            string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
+            string modelSelector = RustTranslationEngine.SupportsBuiltinDownload(Profile.Id)
+                ? Profile.Id
+                : BuildRequestJson();
+            var request = new RustTranslationEngine.BuiltinDownloadRequest(
+                modelsRoot,
+                modelSelector,
+                TotalBytes,
+                progress,
+                details);
+            await RustTranslationEngine.DownloadBuiltinModelAsync(request, ct).ConfigureAwait(false);
             await TryEnsureVulkanRuntimeAsync(ct).ConfigureAwait(false);
-            details?.Report(new(TranslationDownloadStage.Completed, TotalBytes, TotalBytes));
+            details?.Report(new TranslationDownloadProgress(TranslationDownloadStage.Completed, TotalBytes, TotalBytes));
             progress?.Report(1d);
         }
-        finally { Gate.Release(); Changed?.Invoke(); }
-    }
-
-    private async Task DownloadBuiltinWithRustAsync(
-        IProgress<double>? progress,
-        IProgress<TranslationDownloadProgress>? details,
-        CancellationToken ct)
-    {
-        string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
-        var request = new RustTranslationEngine.BuiltinDownloadRequest(
-            modelsRoot, Profile.Id, TotalBytes, progress, details);
-        await RustTranslationEngine.DownloadBuiltinModelAsync(request, ct).ConfigureAwait(false);
-        await File.WriteAllTextAsync(Path.Combine(Root, "verified.txt"), Profile.Revision, ct).ConfigureAwait(false);
-        await TryEnsureVulkanRuntimeAsync(ct).ConfigureAwait(false);
-        details?.Report(new(TranslationDownloadStage.Completed, TotalBytes, TotalBytes));
-        progress?.Report(1d);
-    }
-
-    private async Task<HttpResponseMessage> OpenDownloadAsync(Asset asset, long offset, string partialPath, CancellationToken ct)
-    {
-        var rootUri = new Uri($"https://huggingface.co/{Profile.Repository}/resolve/{Profile.Revision}/{asset.RemotePath}");
-        var uri = rootUri;
-        int hop = 0;
-        while (hop < 5)
+        finally
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-            if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(_networkTimeout);
-            HttpResponseMessage response;
-            try { response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            { throw new TranslationException("translation.downloadTimeout"); }
-            if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is { } location)
-            {
-                var next = location.IsAbsoluteUri ? location : new Uri(uri, location);
-                response.Dispose();
-                if (!IsAllowedDownloadUri(next)) throw new TranslationException("translation.downloadFailed");
-                uri = next;
-                hop++;
-                continue;
-            }
-            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && offset > 0)
-            {
-                response.Dispose();
-                File.Delete(partialPath);
-                offset = 0;
-                uri = rootUri;
-                hop = 0;
-                continue;
-            }
-            try { response.EnsureSuccessStatusCode(); return response; }
-            catch { response.Dispose(); throw; }
+            Gate.Release();
+            Changed?.Invoke();
         }
-        throw new TranslationException("translation.downloadFailed");
     }
 
     internal static unsafe bool IsAllowedDownloadUri(Uri uri)
@@ -269,85 +174,34 @@ internal sealed class TranslationModelStore
         try
         {
             using var cleanupLease = AppFileCleanupService.Protect(Root);
-            await ImportPinnedAssetsAsync(folder, ct).ConfigureAwait(false);
+            string reqJson = BuildRequestJson(Path.GetFullPath(folder));
+            (int rc, _) = await Task.Run(() => M11Native.RunModelStoreFsOp(2, reqJson), ct).ConfigureAwait(false);
+            ThrowIfStoreFsError(rc);
             await TryEnsureVulkanRuntimeAsync(ct).ConfigureAwait(false);
-        }
-        finally { Gate.Release(); Changed?.Invoke(); }
-    }
-
-    private async Task ImportPinnedAssetsAsync(string folder, CancellationToken ct)
-    {
-        // A working installation already contains these exact, immutable assets.
-        // Validate the user's selection without replacing files held by the engine.
-        if (IsInstalled)
-        {
-            bool verified = true;
-            try { await VerifyAsync(ct).ConfigureAwait(false); }
-            catch (TranslationException) { verified = false; }
-            if (verified)
-            {
-                foreach (var asset in Assets)
-                    await VerifyAssetAsync(Path.Combine(folder, asset.Name), asset, ct).ConfigureAwait(false);
-                return;
-            }
-        }
-
-        Directory.CreateDirectory(Root);
-        string marker = Path.Combine(Root, "verified.txt");
-        string stagedMarker = marker + ".install.part";
-        var staged = new List<(string Temporary, string Destination)>();
-        try
-        {
-            foreach (var asset in Assets)
-            {
-                string source = Path.GetFullPath(Path.Combine(folder, asset.Name));
-                string destination = AssetPath(asset);
-                if (source.Equals(destination, StringComparison.OrdinalIgnoreCase))
-                {
-                    await VerifyAssetAsync(source, asset, ct).ConfigureAwait(false);
-                    continue;
-                }
-
-                var input = new FileInfo(source);
-                if (!input.Exists || input.Length != asset.Size) throw new TranslationException("translation.modelInvalid");
-                string temporary = destination + ".install.part";
-                staged.Add((temporary, destination));
-                await CopyFileAsync(source, temporary, ct).ConfigureAwait(false);
-                await VerifyAssetAsync(temporary, asset, ct).ConfigureAwait(false);
-            }
-
-            await File.WriteAllTextAsync(stagedMarker, Profile.Revision, ct).ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
-            _verifiedState = null;
-            File.Delete(marker);
-            foreach (var file in staged)
-                File.Move(file.Temporary, file.Destination, true);
-            File.Move(stagedMarker, marker);
         }
         finally
         {
-            foreach (var file in staged) DeleteImportTemporary(file.Temporary);
-            DeleteImportTemporary(stagedMarker);
+            Gate.Release();
+            Changed?.Invoke();
         }
-    }
-
-    private static void DeleteImportTemporary(string path)
-    {
-        try { File.Delete(path); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Best-effort cleanup. */ }
     }
 
     internal async Task TryEnsureVulkanRuntimeAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (Profile.IsLite || !ReferenceEquals(_client, Client) || !_privacy.IsAllowed(NetworkFeature.TranslationModels))
+        if (Profile.IsLite || !_privacy.IsAllowed(NetworkFeature.TranslationModels))
         {
             return;
         }
 
         try
         {
-            using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
+            if (!_privacy.IsAllowed(NetworkFeature.TranslationModels))
+        {
+            throw new OperationCanceledException("Network access disabled by privacy settings.", ct);
+        }
+
+        using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
             string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
             await RustTranslationEngine.EnsureVulkanRuntimeAsync(modelsRoot, permission.Token).ConfigureAwait(false);
         }
@@ -366,38 +220,51 @@ internal sealed class TranslationModelStore
         await Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            _verifiedState = null;
-            if (Directory.Exists(Root))
-            {
-                File.Delete(Path.Combine(Root, "verified.txt"));
-                foreach (var asset in Assets)
-                {
-                    // A custom model can reference its original file when a hardlink is
-                    // unavailable. Removing the registration must never delete that file.
-                    if (Path.IsPathFullyQualified(asset.Name)) continue;
-                    File.Delete(Path.Combine(Root, asset.Name));
-                    File.Delete(Path.Combine(Root, asset.Name + ".part"));
-                    File.Delete(Path.Combine(Root, asset.Name + ".install.part"));
-                }
-            }
+            string reqJson = BuildRequestJson();
+            (int rc, _) = await Task.Run(() => M11Native.RunModelStoreFsOp(3, reqJson), ct).ConfigureAwait(false);
+            ThrowIfStoreFsError(rc);
             if (Profile.IsCustom)
             {
-                if (Directory.Exists(Root))
-                {
-                    File.Delete(Path.Combine(Root, "custom.json"));
-                    Directory.Delete(Root, recursive: true);
-                }
                 Stores.TryRemove(Profile.Id, out _);
                 CustomTranslationModels.Shared.Forget(Profile.Id);
             }
         }
-        finally { Gate.Release(); Changed?.Invoke(); }
+        finally
+        {
+            Gate.Release();
+            Changed?.Invoke();
+        }
     }
 
-    private static async Task CopyFileAsync(string source, string destination, CancellationToken ct)
+    private string BuildRequestJson(string? sourceFolder = null)
     {
-        await using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 131072, true);
-        await using var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 131072, true);
-        await input.CopyToAsync(output, ct).ConfigureAwait(false);
+        var dto = new StoreFsRequestDto(
+            Root,
+            Profile.Repository,
+            Profile.Revision,
+            Profile.IsCustom,
+            sourceFolder,
+            Assets.Select(static a => new AssetSpecDto(a.Name, a.RemotePath, (ulong)Math.Max(0, a.Size), a.Sha256)).ToArray());
+        return JsonSerializer.Serialize(dto, JsonOptions);
+    }
+
+    private static void ThrowIfStoreFsError(int rc)
+    {
+        if (rc == (int)NativeStatus.Ok)
+        {
+            return;
+        }
+
+        if (rc == (int)NativeStatus.Unauthorized)
+        {
+            throw new UnauthorizedAccessException("Permission denied modifying model store.");
+        }
+
+        if (rc is (int)NativeStatus.InvalidArgument or (int)NativeStatus.TranslationModel)
+        {
+            throw new TranslationException("translation.modelInvalid");
+        }
+
+        throw new IOException($"Native model store operation failed ({rc}).");
     }
 }

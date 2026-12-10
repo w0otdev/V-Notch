@@ -1369,3 +1369,103 @@ pub extern "system" fn vn_text_resolve_rendering_policy_v2(
         )
     })
 }
+
+/// Looks up or stores an entry in the native 256-slot `FileIconProvider` cache (`vn_file_icon_cache_op_v2`).
+///
+/// `packed_op`: `bits 0..=3 = op (0=Lookup, 1=StorePos, 2=StoreNeg)`, `bits 8..=15 = kind (0..=4)`.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_file_icon_cache_op_v2(
+    packed_op: u32,
+    raw_utf8: *const u8,
+    raw_len: u32,
+    out_slot: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_slot)?;
+        let raw = read_utf8(raw_utf8, raw_len)?;
+        let op = packed_op & 0xFF;
+        let kind = (packed_op >> 8) & 0xFF;
+        // SAFETY: `GetTickCount64` has no preconditions.
+        let now_ms = i64::try_from(unsafe {
+            windows_sys::Win32::System::SystemInformation::GetTickCount64()
+        })
+        .unwrap_or(i64::MAX);
+        let slot = crate::sys::m04::shell_icons::with_icon_slot_cache(|cache| match op {
+            0 => cache.lookup(kind, raw, now_ms),
+            1 => cache.store_positive(kind, raw, now_ms),
+            2 => cache.store_negative(kind, raw, now_ms),
+            _ => -1,
+        });
+        write_out(out_slot, slot)
+    })
+}
+
+/// Invalidates file/app icon slots for `path_utf8`, writing 3 cleared slot indices into `out_slots3` (`vn_file_icon_cache_invalidate_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_file_icon_cache_invalidate_v2(
+    path_utf8: *const u8,
+    path_len: u32,
+    out_slots3: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_slots3)?;
+        let path = read_utf8(path_utf8, path_len)?;
+        let cleared =
+            crate::sys::m04::shell_icons::with_icon_slot_cache(|cache| cache.invalidate_file(path));
+        for (i, slot) in cleared.into_iter().enumerate() {
+            // SAFETY: Caller passes a 3-element `i32` array validated aligned via `ensure_out_ptr`.
+            unsafe {
+                std::ptr::write(out_slots3.add(i), slot);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Trims the native 256-slot icon cache to `max_entries` (`<= 0` clears all), writing the 4x`u64` positive mask (`vn_file_icon_cache_trim_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_file_icon_cache_trim_v2(max_entries: i32, out_mask4: *mut u64) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_mask4)?;
+        let cap = usize::try_from(max_entries.max(0)).unwrap_or(0);
+        // SAFETY: `GetTickCount64` has no preconditions.
+        let now_ms = i64::try_from(unsafe {
+            windows_sys::Win32::System::SystemInformation::GetTickCount64()
+        })
+        .unwrap_or(i64::MAX);
+        let mask =
+            crate::sys::m04::shell_icons::with_icon_slot_cache(|cache| cache.trim(cap, now_ms));
+        for (i, word) in mask.into_iter().enumerate() {
+            // SAFETY: Caller passes a 4-element `u64` array validated aligned via `ensure_out_ptr`.
+            unsafe {
+                std::ptr::write(out_mask4.add(i), word);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Validates and resolves an `.msc` file's icon target path and index (`vn_file_icon_resolve_msc_target_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_file_icon_resolve_msc_target_v2(
+    msc_utf8: *const u8,
+    msc_len: u32,
+    out_index: *mut i32,
+    out_path_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_index)?;
+        ensure_out_ptr(out_path_utf8)?;
+        write_out(out_index, 0)?;
+        write_out(out_path_utf8, VnOwnedBytes::empty())?;
+        let msc = read_utf8(msc_utf8, msc_len)?;
+        if let Some((target_path, index)) =
+            crate::sys::m04::shell_icons::resolve_msc_icon_target(msc)
+        {
+            let owned = VnOwnedBytes::from_string(target_path).map_err(to_status)?;
+            write_out(out_index, index)?;
+            write_out(out_path_utf8, owned)?;
+        }
+        Ok(())
+    })
+}

@@ -3,6 +3,7 @@
 pub mod blur;
 pub mod capture_math;
 pub mod delta;
+pub mod grain;
 pub mod hash;
 pub mod interaction;
 pub mod optics;
@@ -20,6 +21,7 @@ pub use capture_math::{
     is_uninitialized_zero_crop, moving_pad, pad_request,
 };
 pub use delta::{ChangedRowsSpan, UploadDeltaRequest, copy_changed_rows};
+pub use grain::generate_micro_grain_pbgra32;
 pub use hash::{GlassFrameHistory, avalanche64, frame_fingerprint_fnv1a, frame_hash_128};
 pub use interaction::{
     CpuRimOpacities, DynamicFresnelInput, DynamicFresnelStep, GlassInteractionState,
@@ -38,10 +40,12 @@ pub use policy::{
     prepare_lens_constants, refraction_amplitude, score_d3d9_adapter_u16, should_submit_frame,
 };
 pub use refraction::{
-    GlassEdge, GlassMapParams, RefractGatherConfig, RefractionLutParams, RoundedRectQuery,
-    SampleCoordInput, bilerp_channel, build_refraction_lut, build_refraction_rows,
-    build_refraction_rows_parallel, compute_squircle_lut, pack_sample_coord, refract_gather,
-    refract_gather_parallel, rounded_rect_edge, smoother01, value_noise,
+    GlassEdge, GlassMapOpticsExt, GlassMapParams, RefractGatherConfig, RefractionLutParams,
+    RoundedRectQuery, SampleCoordInput, bilerp_channel, build_refraction_lut,
+    build_refraction_rows, build_refraction_rows_parallel, build_refraction_rows_parallel_with_ext,
+    build_refraction_rows_with_ext, compute_squircle_lut, pack_sample_coord, refract_gather,
+    refract_gather_parallel, rounded_rect_edge, rounded_rect_edge_superellipse, smoother01,
+    value_noise,
 };
 
 #[cfg(test)]

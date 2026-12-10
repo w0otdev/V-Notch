@@ -23,8 +23,9 @@ use vnotch_core::foundation::math::{
     volume_hud_transition, volume_overscroll_spring,
 };
 use vnotch_core::foundation::particles::{
-    DustParticle, DustRngState, DustStepInput, MAX_PARTICLES, dust_particles_dissolve_impulse,
-    dust_particles_init, dust_particles_step,
+    DustParticle, DustRasterSurface, DustRngState, DustStepInput, MAX_PARTICLES,
+    dust_particles_dissolve_impulse, dust_particles_init, dust_particles_rasterize_pbgra32,
+    dust_particles_step,
 };
 use vnotch_core::platform::{
     ProgressiveBlurCascadeInput, ProgressiveBlurStep, SmoothScrollInput,
@@ -115,6 +116,23 @@ pub struct VnDustStepRequest {
     /// Explicit tail alignment padding (`0`).
     pub reserved: u8,
 }
+
+/// Request POD for `vn_dust_rasterize_pbgra32_v2` (`size_of == 24`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnDustRasterizeRequest {
+    /// Target `WriteableBitmap.BackBuffer` (`PBGRA32` `u32` pixels).
+    pub pixel_buffer: *mut u32,
+    /// Target width in device pixels.
+    pub pixel_width: i32,
+    /// Target height in device pixels.
+    pub pixel_height: i32,
+    /// Target stride in `u32` pixels (`BackBufferStride / 4`).
+    pub stride_pixels: i32,
+    /// DPI scale factor (`device_pixels / dips`).
+    pub dpi_scale: f32,
+}
+const _: () = assert!(size_of::<VnDustRasterizeRequest>() == 24);
 
 /// Naturally aligned progress-bar spring state for ABI 2.2 (`size_of == 56`).
 #[repr(C)]
@@ -1213,6 +1231,66 @@ pub unsafe extern "system" fn vn_dust_step_frame_v2(
         unsafe { write_pod(io_req, req) }?;
         // SAFETY: `out_active` checked non-null above.
         unsafe { ptr::write(out_active, count) };
+        Ok(())
+    })
+}
+
+fn validate_dust_raster_surface(
+    r: &VnDustRasterizeRequest,
+) -> Result<(DustRasterSurface, i32), VnStatus> {
+    if r.pixel_width <= 0 || r.pixel_height <= 0 || r.stride_pixels < r.pixel_width {
+        return Err(VnStatus::InvalidArg);
+    }
+    let (Ok(pw), Ok(ph), Ok(sp)) = (
+        usize::try_from(r.pixel_width),
+        usize::try_from(r.pixel_height),
+        usize::try_from(r.stride_pixels),
+    ) else {
+        return Err(VnStatus::InvalidArg);
+    };
+    let total_px = (ph - 1)
+        .checked_mul(sp)
+        .and_then(|v| v.checked_add(pw))
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or(VnStatus::InvalidArg)?;
+    Ok((
+        DustRasterSurface {
+            pixel_width: pw,
+            pixel_height: ph,
+            stride_pixels: sp,
+            dpi_scale: r.dpi_scale,
+        },
+        total_px,
+    ))
+}
+
+/// Rasterizes active dust particles directly into a `PBGRA32` pixel buffer (`vn_dust_rasterize_pbgra32_v2`).
+///
+/// # Safety
+/// `req`, `req.pixel_buffer`, and `particles` must point to valid aligned memory for the call duration.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vn_dust_rasterize_pbgra32_v2(
+    req: *const VnDustRasterizeRequest,
+    particles: *const VnDustParticleV2,
+    count: i32,
+) -> i32 {
+    ffi_guard(|| {
+        if count < 0 {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `read_pod` checks `req` non-null and aligned.
+        let r = unsafe { read_pod(req) }?;
+        let (surf, total_px) = validate_dust_raster_surface(&r)?;
+        // SAFETY: `write_slice_mut` checks `r.pixel_buffer` non-null and aligned for `total_px` elements.
+        let out_buf = unsafe { write_slice_mut(r.pixel_buffer, total_px) }?;
+        // SAFETY: `read_slice` checks `particles` when `count > 0`.
+        let src = unsafe { read_slice(particles, count) }?;
+        let mut core_buf = [DustParticle::default(); MAX_PARTICLES];
+        let capped = src.len().min(MAX_PARTICLES);
+        for (dst_p, src_p) in core_buf[..capped].iter_mut().zip(&src[..capped]) {
+            *dst_p = to_core_particle(*src_p);
+        }
+        dust_particles_rasterize_pbgra32(&core_buf[..capped], out_buf, surf);
         Ok(())
     })
 }

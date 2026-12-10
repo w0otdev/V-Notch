@@ -7,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.ViewModels;
@@ -70,9 +71,10 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
     internal void ResetHoverBlur()
     {
+        _hoverBlurVersion++;
         _mediaControlsHoverBlur?.BeginAnimation(BlurEffect.RadiusProperty, null);
         if (_mediaControlsHoverBlur != null) _mediaControlsHoverBlur.Radius = 0;
-        MediaControls.Effect = null;
+        MediaControls.Effect = MediaControlsRestingShadow;
     }
 
     internal void CancelRewindForNavigation()
@@ -252,6 +254,8 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         StopCatchUpAnimation();
         CancelRewindForNavigation();
         StopRewindTextAnimation();
+        _rewindTextTimer?.Dispose();
+        _rewindTextTimer = null;
         IndeterminateProgress.BeginAnimation(OpacityProperty, null);
         _marqueeController?.Dispose();
         if (ProgressBarContainer.IsMouseCaptured) ProgressBarContainer.ReleaseMouseCapture();
@@ -330,17 +334,13 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             ArtistScrollContainer.Width = fadeEndX;
         }
 
+        TextFadeBrush.GradientStops[0].Offset = 0;
+        TextFadeBrush.EndPoint = new Point(fadeEndX, 0);
+        double fadeStartX = Math.Max(0, fadeEndX - 20);
+        TextFadeBrush.GradientStops[1].Offset = fadeEndX > 0 ? fadeStartX / fadeEndX : 0.8;
+        TextFadeBrush.GradientStops[2].Offset = 1;
+
         RefreshMediaMarquee();
-
-        if (TextFadeBrush != null)
-        {
-            TextFadeBrush.EndPoint = new Point(fadeEndX, 0);
-            TextFadeBrush.GradientStops[0].Offset = 0;
-            double fadeStartX = Math.Max(0, fadeEndX - 20);
-            TextFadeBrush.GradientStops[1].Offset = fadeEndX > 0 ? fadeStartX / fadeEndX : 0.8;
-            TextFadeBrush.GradientStops[2].Offset = 1;
-        }
-
         UpdateProgressSectionLayout();
     }
 
@@ -372,7 +372,25 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         return ease;
     }
 
+    private static readonly DropShadowEffect MediaControlsRestingShadow = CreateFrozenMediaControlsShadow();
+
+    private static DropShadowEffect CreateFrozenMediaControlsShadow()
+    {
+        var shadow = new DropShadowEffect
+        {
+            BlurRadius = 6,
+            ShadowDepth = 1.2,
+            Direction = 270,
+            Opacity = 0.55,
+            Color = Colors.Black,
+            RenderingBias = RenderingBias.Performance
+        };
+        shadow.Freeze();
+        return shadow;
+    }
+
     private BlurEffect? _mediaControlsHoverBlur;
+    private int _hoverBlurVersion;
     private TransformGroup? _currentTimeHoverTransform;
     private TransformGroup? _remainingTimeHoverTransform;
     private ScaleTransform? _currentTimeHoverScale;
@@ -420,16 +438,29 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         var blurAnim = CreateHoverAnimation(blurRadius, duration, easing, fps);
         var dimAnim = CreateHoverAnimation(surroundOpacity, duration, easing, fps);
 
+        int hoverVersion = ++_hoverBlurVersion;
         if (EnableBlurEffects)
         {
             _mediaControlsHoverBlur ??= new BlurEffect { Radius = 0, RenderingBias = RenderingBias.Performance };
             MediaControls.Effect = _mediaControlsHoverBlur;
+            if (!isHovered)
+            {
+                blurAnim.Completed += (_, _) =>
+                {
+                    if (_hoverBlurVersion == hoverVersion && !_isProgressBarExpanded)
+                    {
+                        _mediaControlsHoverBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                        _mediaControlsHoverBlur.Radius = 0;
+                        MediaControls.Effect = MediaControlsRestingShadow;
+                    }
+                };
+            }
             _mediaControlsHoverBlur.BeginAnimation(BlurEffect.RadiusProperty, blurAnim);
         }
         else
         {
             _mediaControlsHoverBlur?.BeginAnimation(BlurEffect.RadiusProperty, null);
-            MediaControls.Effect = null;
+            MediaControls.Effect = MediaControlsRestingShadow;
         }
         MediaControls.BeginAnimation(OpacityProperty, dimAnim);
     }
@@ -459,15 +490,33 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
     }
 
 
+    private readonly LinearGradientBrush _textFadeBrush = new()
+    {
+        // Overflowing children expand the content bounds; keep the fade at the viewport edge.
+        MappingMode = BrushMappingMode.Absolute,
+        StartPoint = new Point(0, 0),
+        EndPoint = new Point(340, 0),
+        GradientStops = new GradientStopCollection
+        {
+            new GradientStop(Colors.Black, 0),
+            new GradientStop(Colors.Black, 0.8),
+            new GradientStop(Colors.Transparent, 1),
+        }
+    };
+    internal LinearGradientBrush TextFadeBrush => _textFadeBrush;
     private MarqueeController? _marqueeController;
 
     private MarqueeController Marquee => _marqueeController ??= new MarqueeController(
         title: new MarqueeTargets(
             A: new MarqueeLayer(TrackTitleLayer, TrackTitle, TitleMarqueeTranslate, TitleMorphTranslate),
-            B: new MarqueeLayer(TrackTitleNextLayer, TrackTitleNext, TitleMarqueeTranslateNext, TitleMorphTranslateNext)),
+            B: new MarqueeLayer(TrackTitleNextLayer, TrackTitleNext, TitleMarqueeTranslateNext, TitleMorphTranslateNext),
+            MaskTarget: TitleScrollContainer,
+            OverflowMask: _textFadeBrush),
         artist: new MarqueeTargets(
             A: new MarqueeLayer(TrackArtistLayer, TrackArtist, ArtistMarqueeTranslate, ArtistMorphTranslate),
-            B: new MarqueeLayer(TrackArtistNextLayer, TrackArtistNext, ArtistMarqueeTranslateNext, ArtistMorphTranslateNext)),
+            B: new MarqueeLayer(TrackArtistNextLayer, TrackArtistNext, ArtistMarqueeTranslateNext, ArtistMorphTranslateNext),
+            MaskTarget: ArtistScrollContainer,
+            OverflowMask: _textFadeBrush),
         GetVisibleMediaTextWidth);
 
     internal void RefreshMediaMarquee() => Marquee.RefreshMediaMarquee();
@@ -507,26 +556,36 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         shouldRender: () => !_isDraggingProgress,
         getPlaybackRate: () => _currentMediaInfo?.PlaybackRate ?? 1.0);
 
-    private const string ProgressSeekLogTag = "PROGRESS-SEEK";
-    private const string ProgressRenderBackwardLogTag = "PROGRESS-RENDER-BACKWARD";
-    private const double SOURCE_SMOOTH_SECONDS = 2.0;
+    internal static TimeSpan ClampSeekTarget(TimeSpan target, TimeSpan duration) =>
+        TimeSpan.FromTicks(M10Native.ClampUserSeekTargetTicks(target.Ticks, duration.Ticks));
 
-    private static readonly TimeSpan EndSeekSafetyMargin = TimeSpan.FromMilliseconds(1500);
-
-    internal static TimeSpan ClampSeekTarget(TimeSpan target, TimeSpan duration)
+    private void ApplySettledBarRatio(double ratio)
     {
-        if (duration <= TimeSpan.Zero) return target < TimeSpan.Zero ? TimeSpan.Zero : target;
-
-        TimeSpan maxSeek = duration - EndSeekSafetyMargin;
-        if (maxSeek < TimeSpan.Zero) maxSeek = TimeSpan.Zero;
-
-        if (target > maxSeek) target = maxSeek;
-        if (target < TimeSpan.Zero) target = TimeSpan.Zero;
-        return target;
+        double clamped = Math.Clamp(ratio, 0, 1);
+        if (ProgressBarScale.HasAnimatedProperties)
+        {
+            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        }
+        ProgressBarScale.ScaleX = clamped;
+        DisplayRatio = clamped;
+        _progressTargetRatio = clamped;
+        _progressSpringTargetRatio = clamped;
+        _progressVelocity = 0;
+        _springSettleFrames = 0;
+        _isSeekSpringActive = false;
     }
 
     private void StartSpringRenderLoop()
     {
+        if (Spring.IsActive)
+        {
+            Spring.TargetRatio = _progressTargetRatio;
+            Spring.SettleFrames = 0;
+            if (!Spring.IsHooked) Spring.Hook();
+            UpdateProgressTimerState();
+            return;
+        }
+
         Spring.DisplayRatio = DisplayRatio;
         Spring.TargetRatio = _progressTargetRatio;
         Spring.SpringTargetRatio = _progressSpringTargetRatio;
@@ -574,14 +633,16 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         }
     }
 
+    private const string ProgressSeekLogTag = "PROGRESS-SEEK";
     private string _lastSessionId = "";
     private string _lastProgressSessionInstanceKey = "";
     private string _lastProgressSignature = "";
     private string _lastProgressTimelineKey = "";
     private DateTimeOffset _lastProgressTimelineUpdated = DateTimeOffset.MinValue;
     private bool _lastProgressIsPlaying;
+    private bool _hasRenderedVisibleTrackFrame;
     private long _trackChangeSequence = 0;
-    private Action? _renderProgressBarAction;
+    private long _lastDisplayedDurationSecond = long.MinValue;
 
     private static bool HasRealTrack(string? track) =>
         !string.IsNullOrWhiteSpace(track) &&
@@ -650,7 +711,9 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             _progressSnapshotSequence = 0;
             _lastProgressTimelineUpdated = DateTimeOffset.MinValue;
             _lastProgressIsPlaying = false;
+            _pendingAnomalySinceUtc = DateTime.MinValue;
             _allowProgressBackwardRenderUntil = DateTime.UtcNow.AddSeconds(3);
+            _suppressExternalSeekDetectionUntil = DateTime.UtcNow.AddSeconds(2);
             RuntimeLog.Debug("PROGRESS-SESSION", () =>
                 $"Logical session changed for same track: " +
                 $"'{_lastProgressSessionInstanceKey}' -> '{info.SessionInstanceKey}'");
@@ -664,7 +727,8 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             StopCatchUpAnimation();
             CancelRewindForNavigation();
             StopSpringRenderLoop();
-            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            ApplySettledBarRatio(0);
+            _pendingAnomalySinceUtc = DateTime.MinValue;
             _isDraggingProgress = false;
             _isClickSeekPending = false;
             if (ProgressBarContainer.IsMouseCaptured) ProgressBarContainer.ReleaseMouseCapture();
@@ -685,8 +749,8 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             _lastProgressIsPlaying &&
             info.LastUpdated.ToUniversalTime() < _lastProgressTimelineUpdated.ToUniversalTime())
         {
-            UpdateProgressTimerState();
             if (IsVisible) RenderProgressBar();
+            else UpdateProgressTimerState();
             return;
         }
 
@@ -711,12 +775,13 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _lastProgressIsPlaying = info.IsPlaying;
 
         ProgressBarContainer.Cursor = info.CanSeekTimeline ? Cursors.Hand : Cursors.Arrow;
-        UpdateProgressTimerState();
-
         if (IsVisible)
         {
             RenderProgressBar();
-            Dispatcher.BeginInvoke(_renderProgressBarAction ??= RenderProgressBar, DispatcherPriority.Render);
+        }
+        else
+        {
+            UpdateProgressTimerState();
         }
     }
 
@@ -736,38 +801,35 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _progressVelocity = 0;
         _springSettleFrames = 0;
         _isSeekSpringActive = false;
+        _pendingAnomalySinceUtc = DateTime.MinValue;
 
         LastDisplayedSecond = -1;
+        _lastDisplayedDurationSecond = long.MinValue;
         _progressSnapshotSequence = 0;
         _lastProgressTimelineUpdated = DateTimeOffset.MinValue;
         _lastProgressIsPlaying = false;
+        _hasRenderedVisibleTrackFrame = false;
         StopSpringRenderLoop();
 
         DisplayRatio = fromRatio;
         _progressTargetRatio = 0;
         _progressSpringTargetRatio = 0;
         _lastRenderedRatio = 0;
-        RemainingTimeText.Text = FormatDuration(info.Duration);
+        UpdateFormattedDurationText(info.Duration);
 
         if (isFirstEverTrack)
         {
             if (info.IsPlaying && info.Position > TimeSpan.Zero && info.HasTimeline)
             {
                 double initialRatio = Math.Clamp(info.Position.TotalSeconds / info.Duration.TotalSeconds, 0, 1);
-                DisplayRatio = initialRatio;
-                _progressTargetRatio = initialRatio;
-                _progressSpringTargetRatio = initialRatio;
+                ApplySettledBarRatio(initialRatio);
                 _lastRenderedRatio = initialRatio;
-                ProgressBarScale.ScaleX = initialRatio;
                 CurrentTimeText.Text = FormatTime(info.Position);
-                RemainingTimeText.Text = FormatDuration(info.Duration);
-                RuntimeLog.Debug("PROGRESS-BOOT", () =>
-                    $"First track init at pos={info.Position.TotalSeconds:F1}s ratio={initialRatio:F4}");
+                UpdateFormattedDurationText(info.Duration);
             }
             else
             {
-                DisplayRatio = 0;
-                ProgressBarScale.ScaleX = 0;
+                ApplySettledBarRatio(0);
                 CurrentTimeText.Text = "0:00";
             }
         }
@@ -777,8 +839,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         }
         else
         {
-            DisplayRatio = 0;
-            ProgressBarScale.ScaleX = 0;
+            ApplySettledBarRatio(0);
             CurrentTimeText.Text = "0:00";
         }
 
@@ -790,6 +851,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         UpdateProgressTimerState();
         _lastSessionId = "";
         _lastProgressSessionInstanceKey = "";
+        _pendingAnomalySinceUtc = DateTime.MinValue;
 
         IndeterminateProgress.Visibility = Visibility.Collapsed;
         IndeterminateProgress.BeginAnimation(OpacityProperty, null);
@@ -799,6 +861,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _progressEngine.Reset();
         _lastProgressTimelineKey = "";
         _lastProgressTimelineUpdated = DateTimeOffset.MinValue;
+        _hasRenderedVisibleTrackFrame = false;
 
         double fromRatio = Math.Clamp(ProgressBarScale.ScaleX, 0, 1);
         if (fromRatio <= 0.005) fromRatio = Math.Clamp(DisplayRatio, 0, 1);
@@ -882,42 +945,44 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         ProgressBarContainer.Opacity = 1;
         ProgressBarMainScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
         ProgressBarMainScale.ScaleY = 1;
-        ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-        ProgressBarScale.ScaleX = 0;
-        DisplayRatio = 0;
-        _progressTargetRatio = 0;
-        _progressSpringTargetRatio = 0;
-        _progressVelocity = 0;
-        _springSettleFrames = 0;
-        _isSeekSpringActive = false;
+        ApplySettledBarRatio(0);
         _blockBackwardAfterSeekUntil = DateTime.MinValue;
+        _pendingAnomalySinceUtc = DateTime.MinValue;
 
         LastDisplayedSecond = -1;
+        _lastDisplayedDurationSecond = long.MinValue;
         CurrentTimeText.Text = "0:00";
         RemainingTimeText.Text = "0:00";
         IndeterminateProgress.BeginAnimation(OpacityProperty, null);
         IndeterminateProgress.Visibility = Visibility.Collapsed;
     }
 
-
     private double _lastRenderedRatio = 0;
-    private DateTime _lastProgressMovementUtc = DateTime.UtcNow;
-    private double _lastProgressMovementRatio = -1;
-
     private string? _progressSourceAppId;
     private MediaPlatform _progressSourcePlatform;
+    private string? _progressSourceYtId;
     private bool _progressSourceIsBrowser;
 
     private bool IsBrowserProgressSource()
     {
         if (_currentMediaInfo == null) return false;
         if (_progressSourceAppId == _currentMediaInfo.SourceAppId &&
-            _progressSourcePlatform == _currentMediaInfo.Platform)
+            _progressSourcePlatform == _currentMediaInfo.Platform &&
+            _progressSourceYtId == _currentMediaInfo.YouTubeVideoId)
             return _progressSourceIsBrowser;
         _progressSourceAppId = _currentMediaInfo.SourceAppId;
         _progressSourcePlatform = _currentMediaInfo.Platform;
+        _progressSourceYtId = _currentMediaInfo.YouTubeVideoId;
         _progressSourceIsBrowser = MediaProgressHelpers.IsLikelyBrowserProgressSource(_currentMediaInfo);
         return _progressSourceIsBrowser;
+    }
+
+    private void UpdateFormattedDurationText(TimeSpan duration)
+    {
+        long sec = duration > TimeSpan.Zero ? duration.Ticks / TimeSpan.TicksPerSecond : -1;
+        if (sec == _lastDisplayedDurationSecond) return;
+        _lastDisplayedDurationSecond = sec;
+        RemainingTimeText.Text = FormatDuration(duration);
     }
 
     internal void RenderProgressBar()
@@ -928,14 +993,8 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         {
             CurrentTimeText.Text = "0:00";
             RemainingTimeText.Text = "0:00";
-            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            ProgressBarScale.ScaleX = 0;
-            DisplayRatio = 0;
-            _progressTargetRatio = 0;
-            _progressSpringTargetRatio = 0;
-            _progressVelocity = 0;
-            _springSettleFrames = 0;
-            _isSeekSpringActive = false;
+            _lastDisplayedDurationSecond = long.MinValue;
+            ApplySettledBarRatio(0);
             StopSpringRenderLoop();
             LastDisplayedSecond = -1;
             return;
@@ -943,13 +1002,19 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
         DateTime renderNow = DateTime.UtcNow;
         var frame = GetCurrentProgressFrame();
+        UpdateProgressTimerState(in frame);
         if (frame.ShowIndeterminate || IndeterminateProgress.Visibility == Visibility.Visible)
             PresentTimelineMode(frame.ShowIndeterminate, frame.State == ProgressState.Playing);
 
         if (frame.ShowIndeterminate || frame.Duration <= TimeSpan.Zero)
         {
-            ResetZeroTimelineBar(frame.ShowIndeterminate);
+            ResetZeroTimelineBar(frame.ShowIndeterminate, in frame);
             return;
+        }
+
+        if (IsVisible)
+        {
+            _hasRenderedVisibleTrackFrame = true;
         }
 
         double engineRatio = frame.Duration.TotalSeconds > 0
@@ -964,15 +1029,9 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         if (frame.DurationJustChanged)
         {
             ProgressBarBg.Visibility = frame.Duration.TotalSeconds > 0 ? Visibility.Visible : Visibility.Collapsed;
-            _isSeekSpringActive = false;
-            _springSettleFrames = 0;
-            _progressVelocity = 0;
             StopSpringRenderLoop();
-
-            DisplayRatio = engineRatio;
-            _progressTargetRatio = engineRatio;
-            _progressSpringTargetRatio = engineRatio;
-            ProgressBarScale.ScaleX = engineRatio;
+            ApplySettledBarRatio(engineRatio);
+            UpdateFormattedDurationText(frame.Duration);
         }
         else if (_isSeekSpringActive && TryAdvanceSeekSpringFrame(in frame, engineRatio, renderNow))
         {
@@ -991,18 +1050,16 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
                 return;
         }
 
-        UpdateStuckMovementTracking(in frame, engineRatio, renderNow);
-
         int currentSecond = (int)frame.Position.TotalSeconds;
         if (currentSecond != LastDisplayedSecond)
         {
             LastDisplayedSecond = currentSecond;
             CurrentTimeText.Text = FormatTime(frame.Position);
-            RemainingTimeText.Text = FormatDuration(frame.Duration);
+            UpdateFormattedDurationText(frame.Duration);
         }
     }
 
-    private void ResetZeroTimelineBar(bool showIndeterminate)
+    private void ResetZeroTimelineBar(bool showIndeterminate, in UiProgressFrame frame)
     {
         if (showIndeterminate)
         {
@@ -1014,18 +1071,11 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             CurrentTimeText.Text = "0:00";
             RemainingTimeText.Text = "0:00";
         }
+        _lastDisplayedDurationSecond = long.MinValue;
         StopSpringRenderLoop();
-        ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-        ProgressBarScale.ScaleX = 0;
-        DisplayRatio = 0;
-        _progressTargetRatio = 0;
-        _progressSpringTargetRatio = 0;
-        _progressVelocity = 0;
-        _springSettleFrames = 0;
-        _isSeekSpringActive = false;
-
+        ApplySettledBarRatio(0);
         LastDisplayedSecond = -1;
-        UpdateProgressTimerState();
+        UpdateProgressTimerState(in frame);
     }
 
     private bool TryAdvanceCatchUpFrame(in UiProgressFrame frame, double engineRatio, DateTime renderNow)
@@ -1082,6 +1132,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         if (!_isClickSeekPending && renderNow >= _protectSpringTargetUntil)
         {
             _progressTargetRatio = engineRatio;
+            Spring.TargetRatio = engineRatio;
         }
 
         if (_isClickSeekPending)
@@ -1096,163 +1147,70 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             {
                 LastDisplayedSecond = sec;
                 CurrentTimeText.Text = FormatTime(pos);
-                RemainingTimeText.Text = FormatDuration(frame.Duration);
+                UpdateFormattedDurationText(frame.Duration);
             }
         }
         return true;
     }
 
+    private static long ToUtcTicks(DateTime dt) =>
+        dt <= DateTime.MinValue ? 0L : (dt.Kind == DateTimeKind.Local ? dt.ToUniversalTime().Ticks : dt.Ticks);
+
+    private static DateTime FromUtcTicks(long ticks) =>
+        ticks <= 0 ? DateTime.MinValue : new DateTime(ticks, DateTimeKind.Utc);
+
     private bool TryApplyDirectProgressFrame(in UiProgressFrame frame, double rawTargetRatio, DateTime renderNow)
     {
-        bool isRealtimeProgressing = frame.State == ProgressState.Playing || frame.State == ProgressState.Seeking;
-        double rawRatioDiff = Math.Abs(rawTargetRatio - DisplayRatio);
-        double rawDiffSeconds = rawRatioDiff * frame.Duration.TotalSeconds;
+        bool isBrowser = IsBrowserProgressSource();
+        uint flags = 0;
+        if (IsVisible) flags |= M10Native.RenderFlagIsVisible;
+        if (_isCatchUpAnimating) flags |= M10Native.RenderFlagIsCatchUp;
+        if (isBrowser) flags |= M10Native.RenderFlagIsBrowserSource | M10Native.RenderFlagIsBrowserPlayback;
 
-        if (!_isCatchUpAnimating &&
-            frame.Duration.TotalSeconds > 0 &&
-            DisplayRatio > 0.005 &&
-            renderNow >= _suppressExternalSeekDetectionUntil &&
-            TryHandleExternalSeekOrAnomaly(in frame, rawTargetRatio, rawDiffSeconds, isRealtimeProgressing, renderNow))
+        var req = new M10Native.VnProgressRenderEvalReq
+        {
+            DisplayRatio = DisplayRatio,
+            RawTargetRatio = rawTargetRatio,
+            DurationTicks = frame.Duration.Ticks,
+            RenderNowTicks = ToUtcTicks(renderNow),
+            SuppressSeekUntilTicks = ToUtcTicks(_suppressExternalSeekDetectionUntil),
+            AllowBackwardUntilTicks = ToUtcTicks(_allowProgressBackwardRenderUntil),
+            BlockBackwardUntilTicks = ToUtcTicks(_blockBackwardAfterSeekUntil),
+            PendingAnomalySinceTicks = ToUtcTicks(_pendingAnomalySinceUtc),
+            State = (int)frame.State,
+            Flags = flags,
+        };
+        var eval = M10Native.EvalProgressRender(in req);
+        _pendingAnomalySinceUtc = FromUtcTicks(eval.NextPendingAnomalyTicks);
+        _suppressExternalSeekDetectionUntil = FromUtcTicks(eval.NextSuppressSeekUntilTicks);
+
+        if (eval.Action == M10Native.RenderActionHoldAnomaly)
         {
             return true;
         }
 
-        if (rawDiffSeconds >= SOURCE_SMOOTH_SECONDS)
+        if (eval.Action == M10Native.RenderActionAnimateExternalSeek)
         {
-            var snapState = frame.State;
-            double snapPosSeconds = frame.Position.TotalSeconds;
-            double snapDurSeconds = frame.Duration.TotalSeconds;
-            RuntimeLog.Debug("PROGRESS-RENDER-JUMP", () =>
-                $"*** LARGE-RENDER-SNAP: display={DisplayRatio:F4} -> target={rawTargetRatio:F4} " +
-                $"diffSec={rawDiffSeconds:F2}s direction={(rawTargetRatio < DisplayRatio ? "BACKWARD" : "forward")} " +
-                $"state={snapState} pos={snapPosSeconds:F2}s dur={snapDurSeconds:F1}s");
-            DisplayRatio = rawTargetRatio;
-            _progressTargetRatio = rawTargetRatio;
-            _progressSpringTargetRatio = rawTargetRatio;
-            _progressVelocity = 0;
-            ProgressBarScale.ScaleX = DisplayRatio;
-        }
-        else
-        {
-            _progressTargetRatio = ResolveClampedTargetRatio(in frame, rawTargetRatio, isRealtimeProgressing, renderNow);
-            DisplayRatio = _progressTargetRatio;
+            AnimateExternalSeekTo(eval.NextDisplayRatio);
+            return true;
         }
 
-        DisplayRatio = Math.Clamp(DisplayRatio, 0, 1);
+        _progressTargetRatio = eval.NextDisplayRatio;
+        DisplayRatio = eval.NextDisplayRatio;
+        if (Math.Abs(rawTargetRatio - DisplayRatio) * frame.Duration.TotalSeconds >= 2.0)
+        {
+            _progressSpringTargetRatio = DisplayRatio;
+            _progressVelocity = 0;
+        }
+        if (ProgressBarScale.HasAnimatedProperties)
+        {
+            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        }
         ProgressBarScale.ScaleX = DisplayRatio;
         return false;
     }
 
-    private bool TryHandleExternalSeekOrAnomaly(
-        in UiProgressFrame frame,
-        double rawTargetRatio,
-        double rawDiffSeconds,
-        bool playing,
-        DateTime renderNow)
-    {
-        bool forwardJump = rawTargetRatio > DisplayRatio && rawDiffSeconds >= 1.2;
-        bool backwardJump = rawTargetRatio < DisplayRatio && rawDiffSeconds >= 0.6;
-        bool isLikelyTrackSkip = DisplayRatio > 0.92 && rawTargetRatio < 0.05;
-        bool isFalseZeroReport = rawTargetRatio < 0.001 && DisplayRatio > 0.05 && playing;
-        bool isSuspiciousBackward = backwardJump && playing && rawDiffSeconds > 30.0 && DisplayRatio > 0.10;
-
-        if (rawDiffSeconds >= 0.6)
-        {
-            var state = frame.State;
-            RuntimeLog.Log(ProgressSeekLogTag,
-                $"check from={DisplayRatio:F4} to={rawTargetRatio:F4} " +
-                $"diffSec={rawDiffSeconds:F2} state={state} playing={playing} " +
-                $"forward={forwardJump} backward={backwardJump} likelySkip={isLikelyTrackSkip} " +
-                $"falseZero={isFalseZeroReport} suspiciousBack={isSuspiciousBackward}");
-        }
-
-        if (playing && (forwardJump || backwardJump) && !isLikelyTrackSkip && !isFalseZeroReport && !isSuspiciousBackward)
-        {
-            AnimateExternalSeekTo(rawTargetRatio);
-            _suppressExternalSeekDetectionUntil = renderNow.AddMilliseconds(800);
-            return true;
-        }
-
-        return isFalseZeroReport || isSuspiciousBackward;
-    }
-
-    private double ResolveClampedTargetRatio(
-        in UiProgressFrame frame,
-        double targetRatio,
-        bool isRealtimeProgressing,
-        DateTime renderNow)
-    {
-        if (targetRatio >= DisplayRatio) return targetRatio;
-
-        double backwardThreshold = _currentMediaInfo != null && IsBrowserProgressSource() ? 1.5 : 0.5;
-        bool isUserSeekWindow = frame.State == ProgressState.Seeking || renderNow < _allowProgressBackwardRenderUntil;
-        bool isPostSeekStabilization = renderNow < _blockBackwardAfterSeekUntil;
-        double backwardSeconds = (DisplayRatio - targetRatio) * frame.Duration.TotalSeconds;
-
-        if (isUserSeekWindow)
-        {
-            RuntimeLog.Debug(ProgressRenderBackwardLogTag, () =>
-                $"allowed (user-seek): display={DisplayRatio:F4} target={targetRatio:F4} backSec={backwardSeconds:F2}s");
-            return targetRatio;
-        }
-
-        if (isPostSeekStabilization)
-        {
-            return DisplayRatio;
-        }
-
-        if (isRealtimeProgressing)
-        {
-            bool isBrowserSourceForBackward = _currentMediaInfo != null &&
-                _currentMediaInfo.Platform is MediaPlatform.Browser or MediaPlatform.YouTube or MediaPlatform.SoundCloud;
-
-            double allowedBackward = isBrowserSourceForBackward ? 0.5 : 0.08;
-            if (backwardSeconds > allowedBackward)
-            {
-                RuntimeLog.Debug(ProgressRenderBackwardLogTag, () =>
-                    $"BLOCKED (playback): display={DisplayRatio:F4} target={targetRatio:F4} " +
-                    $"backSec={backwardSeconds:F2}s > allowed={allowedBackward:F2}s isBrowser={isBrowserSourceForBackward}");
-                return DisplayRatio;
-            }
-
-            RuntimeLog.Debug(ProgressRenderBackwardLogTag, () =>
-                $"allowed (small): display={DisplayRatio:F4} target={targetRatio:F4} " +
-                $"backSec={backwardSeconds:F2}s <= allowed={allowedBackward:F2}s");
-            return targetRatio;
-        }
-
-        if (backwardSeconds > backwardThreshold)
-        {
-            double maxBackwardRatioStep = 0.22 / frame.Duration.TotalSeconds;
-            double cappedTarget = Math.Max(targetRatio, DisplayRatio - maxBackwardRatioStep);
-            RuntimeLog.Debug(ProgressRenderBackwardLogTag, () =>
-                $"capped (paused): display={DisplayRatio:F4} target={targetRatio:F4} " +
-                $"backSec={backwardSeconds:F2}s capped={cappedTarget:F4}");
-            return cappedTarget;
-        }
-
-        return targetRatio;
-    }
-
-    private void UpdateStuckMovementTracking(in UiProgressFrame frame, double engineRatio, DateTime renderNow)
-    {
-        if (_isDraggingProgress || frame.Duration.TotalSeconds <= 0 || frame.State != ProgressState.Playing)
-            return;
-
-        if (_lastProgressMovementRatio < 0 || Math.Abs(DisplayRatio - _lastProgressMovementRatio) > 0.0015)
-        {
-            _lastProgressMovementRatio = DisplayRatio;
-            _lastProgressMovementUtc = renderNow;
-            return;
-        }
-
-        var stuckFor = renderNow - _lastProgressMovementUtc;
-        var visualDrift = Math.Abs(engineRatio - DisplayRatio);
-        if (stuckFor.TotalMilliseconds > 900 && visualDrift > 0.02)
-        {
-            _lastProgressMovementUtc = renderNow;
-        }
-    }
+    private DateTime _pendingAnomalySinceUtc = DateTime.MinValue;
 
     private static string FormatTime(TimeSpan time) => MediaProgressHelpers.FormatTime(time);
     private static string FormatDuration(TimeSpan duration) => duration.TotalSeconds > 0 ? FormatTime(duration) : "--:--";
@@ -1264,15 +1222,15 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         Span<Range> parts = stackalloc Range[4];
         int count = span.Split(parts, ':');
         if (count == 2 &&
-            int.TryParse(span[parts[0]], out int m) &&
-            double.TryParse(span[parts[1]], out double s))
+            int.TryParse(span[parts[0]], System.Globalization.CultureInfo.InvariantCulture, out int m) &&
+            double.TryParse(span[parts[1]], System.Globalization.CultureInfo.InvariantCulture, out double s))
         {
             return TimeSpan.FromSeconds(m * 60 + s);
         }
         if (count == 3 &&
-            int.TryParse(span[parts[0]], out int h) &&
-            int.TryParse(span[parts[1]], out int m2) &&
-            double.TryParse(span[parts[2]], out double s2))
+            int.TryParse(span[parts[0]], System.Globalization.CultureInfo.InvariantCulture, out int h) &&
+            int.TryParse(span[parts[1]], System.Globalization.CultureInfo.InvariantCulture, out int m2) &&
+            double.TryParse(span[parts[2]], System.Globalization.CultureInfo.InvariantCulture, out double s2))
         {
             return TimeSpan.FromSeconds(h * 3600 + m2 * 60 + s2);
         }
@@ -1432,6 +1390,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
     }
 
     private UiScheduledTimer? _rewindTextTimer;
+    private EventHandler? _rewindTextTickHandler;
     private bool _isRewindAnimating = false;
 
     internal void StopRewindTextAnimation()
@@ -1439,8 +1398,11 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         if (_rewindTextTimer != null)
         {
             _rewindTextTimer.Stop();
-            _rewindTextTimer.Dispose();
-            _rewindTextTimer = null;
+            if (_rewindTextTickHandler != null)
+            {
+                _rewindTextTimer.Tick -= _rewindTextTickHandler;
+                _rewindTextTickHandler = null;
+            }
         }
     }
 
@@ -1516,11 +1478,23 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
     internal void UpdateProgressTimerState()
     {
-        bool springActive = _isSeekSpringActive || (_springRenderer != null && Spring.IsActive);
         bool engineNeedsUpdates = _mediaService != null &&
-            _mediaService.TryGetProgressTick(DateTime.UtcNow, out UiProgressFrame frame)
-            ? !frame.ShowIndeterminate && frame.State is ProgressState.Playing or ProgressState.Seeking
+            _mediaService.TryGetProgressTick(DateTime.MinValue, out UiProgressFrame peekFrame)
+            ? !peekFrame.ShowIndeterminate && peekFrame.State is ProgressState.Playing or ProgressState.Seeking
             : _progressEngine.RequiresPositionUpdates;
+        ApplyProgressTimerState(engineNeedsUpdates);
+    }
+
+    private void UpdateProgressTimerState(in UiProgressFrame knownFrame)
+    {
+        bool engineNeedsUpdates = !knownFrame.ShowIndeterminate &&
+            knownFrame.State is ProgressState.Playing or ProgressState.Seeking;
+        ApplyProgressTimerState(engineNeedsUpdates);
+    }
+
+    private void ApplyProgressTimerState(bool engineNeedsUpdates)
+    {
+        bool springActive = _isSeekSpringActive || (_springRenderer != null && Spring.IsActive);
         bool shouldRender = !_disposed && IsVisible && _currentMediaInfo?.HasTimeline == true &&
             (engineNeedsUpdates || springActive || _isRewindAnimating || _isCatchUpAnimating);
         SetProgressRenderingEnabled(shouldRender);
@@ -1556,19 +1530,15 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
         double fromRatio = Math.Clamp(DisplayRatio, 0, 1);
 
-        if (Math.Abs(fromRatio - targetRatio) < 0.005)
+        if (!_hasRenderedVisibleTrackFrame || Math.Abs(fromRatio - targetRatio) < 0.005)
         {
+            _hasRenderedVisibleTrackFrame = true;
             _isCatchUpAnimating = false;
-            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            ProgressBarScale.ScaleX = targetRatio;
-            DisplayRatio = targetRatio;
-            _progressTargetRatio = targetRatio;
-            _progressSpringTargetRatio = targetRatio;
+            ApplySettledBarRatio(targetRatio);
             _lastRenderedRatio = targetRatio;
-            _progressVelocity = 0;
             CurrentTimeText.Text = FormatTime(frame.Position);
-            RemainingTimeText.Text = FormatDuration(frame.Duration);
-            UpdateProgressTimerState();
+            UpdateFormattedDurationText(frame.Duration);
+            UpdateProgressTimerState(in frame);
             return;
         }
 
@@ -1605,7 +1575,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
         ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, catchUpAnim);
         CurrentTimeText.Text = FormatTime(frame.Position);
-        RemainingTimeText.Text = FormatDuration(frame.Duration);
+        UpdateFormattedDurationText(frame.Duration);
     }
 
     internal void StopCatchUpAnimation()
@@ -1654,20 +1624,21 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         {
             if (_trackChangeSequence != seqAtStart || (!_isCatchUpAnimating && !_isRewindAnimating)) return;
 
-            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            ProgressBarScale.ScaleX = 0;
-            DisplayRatio = 0;
-            _progressTargetRatio = 0;
-            _progressSpringTargetRatio = 0;
+            ApplySettledBarRatio(0);
             _lastRenderedRatio = 0;
             LastDisplayedSecond = 0;
-            _isSeekSpringActive = false;
             _isClickSeekPending = false;
-            _progressVelocity = 0;
-            _springSettleFrames = 0;
             StopSpringRenderLoop();
             CurrentTimeText.Text = "0:00";
-            RemainingTimeText.Text = newDuration > TimeSpan.Zero ? FormatDuration(newDuration) : "0:00";
+            if (newDuration > TimeSpan.Zero)
+            {
+                UpdateFormattedDurationText(newDuration);
+            }
+            else
+            {
+                _lastDisplayedDurationSecond = long.MinValue;
+                RemainingTimeText.Text = "0:00";
+            }
             StopRewindTextAnimation();
             _isRewindAnimating = false;
 
@@ -1694,7 +1665,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
             StartRewindTextTimer(
                 seqAtStart,
                 duration,
-                eased => CurrentTimeText.Text = FormatTime(TimeSpan.FromSeconds(Math.Max(0, startSeconds * (1.0 - eased)))),
+                eased => TimeSpan.FromSeconds(Math.Max(0, startSeconds * (1.0 - eased))),
                 () => CurrentTimeText.Text = "0:00");
         }
         else
@@ -1713,15 +1684,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
         if (delta <= 0.005)
         {
-            RuntimeLog.Log(ProgressSeekLogTag, $"animate skipped (delta={delta:F4})");
-            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            ProgressBarScale.ScaleX = targetRatio;
-            DisplayRatio = targetRatio;
-            _progressTargetRatio = targetRatio;
-            _progressSpringTargetRatio = targetRatio;
-            _progressVelocity = 0;
-            _springSettleFrames = 0;
-            _isSeekSpringActive = false;
+            ApplySettledBarRatio(targetRatio);
             CurrentTimeText.Text = FormatTime(GetPositionForRatio(targetRatio));
             _lastRenderedRatio = targetRatio;
             UpdateProgressTimerState();
@@ -1737,9 +1700,6 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
 
         var duration = TimeSpan.FromMilliseconds(Math.Clamp(220 + delta * 320, 240, 420));
 
-        RuntimeLog.Log(ProgressSeekLogTag,
-            $"animate start from={fromRatio:F4} to={targetRatio:F4} delta={delta:F4} dur={duration.TotalMilliseconds:F0}ms");
-
         var anim = new DoubleAnimation(fromRatio, targetRatio, new Duration(duration))
         {
             EasingFunction = _easeExpOut6,
@@ -1753,12 +1713,7 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         {
             if (_trackChangeSequence != seqAtStart || (!_isCatchUpAnimating && !_isRewindAnimating)) return;
 
-            RuntimeLog.Log(ProgressSeekLogTag, $"animate completed -> {targetRatio:F4}");
-            ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            ProgressBarScale.ScaleX = targetRatio;
-            DisplayRatio = targetRatio;
-            _progressTargetRatio = targetRatio;
-            _progressSpringTargetRatio = targetRatio;
+            ApplySettledBarRatio(targetRatio);
             _lastRenderedRatio = targetRatio;
             var settledPos = GetPositionForRatio(targetRatio);
             LastDisplayedSecond = (int)settledPos.TotalSeconds;
@@ -1774,25 +1729,27 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         _progressSpringTargetRatio = targetRatio;
 
         ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-        ProgressBarScale.ScaleX = fromRatio;
+        ProgressBarScale.ScaleX = targetRatio;
         ProgressBarScale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
 
         StartRewindTextTimer(
             seqAtStart,
             duration,
-            eased => CurrentTimeText.Text = FormatTime(GetPositionForRatio(fromRatio + (targetRatio - fromRatio) * eased)),
+            eased => GetPositionForRatio(fromRatio + (targetRatio - fromRatio) * eased),
             () => CurrentTimeText.Text = FormatTime(GetPositionForRatio(targetRatio)));
     }
 
-    private void StartRewindTextTimer(long seqAtStart, TimeSpan duration, Action<double> applyEased, Action applyFinal)
+    private void StartRewindTextTimer(long seqAtStart, TimeSpan duration, Func<double, TimeSpan> evalPosition, Action applyFinal)
     {
+        StopRewindTextAnimation();
         var startTime = DateTime.UtcNow;
         double totalMs = duration.TotalMilliseconds;
-        _rewindTextTimer = new UiScheduledTimer(DispatcherPriority.Render)
+        long lastSec = long.MinValue;
+        _rewindTextTimer ??= new UiScheduledTimer(DispatcherPriority.Render)
         {
             Interval = TimeSpan.FromMilliseconds(16)
         };
-        _rewindTextTimer.Tick += (_, _) =>
+        _rewindTextTickHandler = (_, _) =>
         {
             if (_trackChangeSequence != seqAtStart)
             {
@@ -1806,8 +1763,15 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
                 StopRewindTextAnimation();
                 return;
             }
-            applyEased(1.0 - Math.Pow(2.0, -6.0 * t));
+            TimeSpan pos = evalPosition(1.0 - Math.Pow(2.0, -6.0 * t));
+            long sec = pos.Ticks / TimeSpan.TicksPerSecond;
+            if (sec != lastSec)
+            {
+                lastSec = sec;
+                CurrentTimeText.Text = FormatTime(pos);
+            }
         };
+        _rewindTextTimer.Tick += _rewindTextTickHandler;
         _rewindTextTimer.Start();
     }
 

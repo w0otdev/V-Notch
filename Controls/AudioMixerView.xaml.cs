@@ -46,6 +46,15 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
     public AudioMixerView()
     {
         InitializeComponent();
+        _audioScrollFadeMask = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1),
+        };
+        _audioScrollFadeMask.GradientStops.Add(_audioFadeTopStop);
+        _audioScrollFadeMask.GradientStops.Add(new GradientStop(Colors.Black, 0.06));
+        _audioScrollFadeMask.GradientStops.Add(new GradientStop(Colors.Black, 0.94));
+        _audioScrollFadeMask.GradientStops.Add(_audioFadeBottomStop);
         _pollTimer = new UiScheduledTimer(System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
         {
             Interval = TimeSpan.FromMilliseconds(500)
@@ -114,6 +123,9 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         OutputDeviceChanged = null;
     }
 
+    private readonly GradientStop _audioFadeTopStop = new(Colors.Black, 0.0);
+    private readonly GradientStop _audioFadeBottomStop = new(Colors.Black, 1.0);
+    private readonly LinearGradientBrush _audioScrollFadeMask;
     private bool _audioTopFadeShown;
     private bool _audioBottomFadeShown;
 
@@ -122,7 +134,7 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
 
     private void UpdateAudioScrollFades()
     {
-        if (AudioScrollViewer == null || AudioFadeTopStop == null || AudioFadeBottomStop == null) return;
+        if (AudioScrollViewer == null) return;
 
         double offset = AudioScrollViewer.VerticalOffset;
         double scrollable = AudioScrollViewer.ScrollableHeight;
@@ -130,15 +142,24 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         bool showTop = offset > 1.0;
         bool showBottom = scrollable > 1.0 && offset < scrollable - 1.0;
 
+        if (showTop || showBottom)
+        {
+            AudioScrollViewer.OpacityMask ??= _audioScrollFadeMask;
+        }
+        else if (!_audioTopFadeShown && !_audioBottomFadeShown && AudioScrollViewer.OpacityMask != null)
+        {
+            AudioScrollViewer.OpacityMask = null;
+        }
+
         if (showTop != _audioTopFadeShown)
         {
             _audioTopFadeShown = showTop;
-            AnimateAudioFadeStop(AudioFadeTopStop, showTop);
+            AnimateAudioFadeStop(_audioFadeTopStop, showTop);
         }
         if (showBottom != _audioBottomFadeShown)
         {
             _audioBottomFadeShown = showBottom;
-            AnimateAudioFadeStop(AudioFadeBottomStop, showBottom);
+            AnimateAudioFadeStop(_audioFadeBottomStop, showBottom);
         }
     }
 
@@ -152,6 +173,16 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
                 EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut
             }
         };
+        if (!fade)
+        {
+            anim.Completed += (_, _) =>
+            {
+                if (!_audioTopFadeShown && !_audioBottomFadeShown && AudioScrollViewer != null)
+                {
+                    AudioScrollViewer.OpacityMask = null;
+                }
+            };
+        }
         System.Windows.Media.Animation.Timeline.SetDesiredFrameRate(anim, VNotch.Services.AnimationConfig.TargetFps);
         stop.BeginAnimation(GradientStop.ColorProperty, anim);
     }
@@ -230,6 +261,9 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
     private Action<double>? _inputSetVol;
     private TextBlock? _inputDeviceLabel;
     private readonly Dictionary<uint, (Action<double> SetVol, Border IconHost, TextBlock NameLabel)> _appRows = new();
+    private readonly Dictionary<uint, float> _lastAppliedAppVols = new();
+    private float _lastAppliedMaster = float.NaN;
+    private float _lastAppliedCapture = float.NaN;
     private string _audioStructureKey = "";
 
     private AudioMixerSnapshot? _lastAudioSnapshot { get => _viewModel.Snapshot; set => _viewModel.Snapshot = value; }
@@ -612,13 +646,27 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
                 return;
             }
 
-            _outputSetVol?.Invoke(master);
-            _inputSetVol?.Invoke(capture);
+            if (!float.IsFinite(_lastAppliedMaster) || MathF.Abs(master - _lastAppliedMaster) >= 0.0005f)
+            {
+                _lastAppliedMaster = master;
+                _outputSetVol?.Invoke(master);
+            }
+            if (!float.IsFinite(_lastAppliedCapture) || MathF.Abs(capture - _lastAppliedCapture) >= 0.0005f)
+            {
+                _lastAppliedCapture = capture;
+                _inputSetVol?.Invoke(capture);
+            }
             foreach (var s in sessions)
             {
                 if (s.IsSystemSounds) continue;
-                if (_appRows.TryGetValue(s.ProcessId, out var h))
-                    h.SetVol(s.IsMuted ? 0 : s.Volume);
+                float effectiveVol = s.IsMuted ? 0f : s.Volume;
+                if (_appRows.TryGetValue(s.ProcessId, out var h) &&
+                    (!_lastAppliedAppVols.TryGetValue(s.ProcessId, out float prevVol) ||
+                     MathF.Abs(effectiveVol - prevVol) >= 0.0005f))
+                {
+                    _lastAppliedAppVols[s.ProcessId] = effectiveVol;
+                    h.SetVol(effectiveVol);
+                }
             }
 
             var lastSnapshot = _lastAudioSnapshot;
@@ -678,6 +726,8 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
 
     private void PatchInPlace(AudioMixerSnapshot snap)
     {
+        _lastAppliedMaster = snap.Master;
+        _lastAppliedCapture = snap.Capture;
         _outputSetVol?.Invoke(snap.Master);
         if (_inputSetVol != null) _inputSetVol(snap.Capture);
         string outputName = snap.GetDefaultOutputName();
@@ -692,22 +742,19 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             if (session.IsSystemSounds) continue;
             if (!_appRows.TryGetValue(session.ProcessId, out var h)) continue;
 
-            h.SetVol(session.IsMuted ? 0 : session.Volume);
+            float effectiveVol = session.IsMuted ? 0f : session.Volume;
+            _lastAppliedAppVols[session.ProcessId] = effectiveVol;
+            h.SetVol(effectiveVol);
             if (session.Icon != null)
             {
                 if (h.IconHost.Child is Image image)
                 {
+                    RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
                     if (!ReferenceEquals(image.Source, session.Icon)) image.Source = session.Icon;
                 }
                 else
                 {
-                    h.IconHost.Child = new Image
-                    {
-                        Source = session.Icon,
-                        Width = 18,
-                        Height = 18,
-                        SnapsToDevicePixels = true
-                    };
+                    h.IconHost.Child = CreateAppIconImage(session.Icon, fadeIn: true);
                 }
             }
             if (!string.IsNullOrWhiteSpace(session.DisplayName) &&
@@ -735,6 +782,9 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         {
             CloseDeviceMenu();
             _appRows.Clear();
+            _lastAppliedAppVols.Clear();
+            _lastAppliedMaster = snap.Master;
+            _lastAppliedCapture = snap.Capture;
             _outputSetVol = null;
             _inputSetVol = null;
             _outputDeviceLabel = null;
@@ -1127,7 +1177,7 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 8, 0),
             Child = session.Icon != null
-                ? new Image { Source = session.Icon, Width = 18, Height = 18, SnapsToDevicePixels = true }
+                ? CreateAppIconImage(session.Icon, fadeIn: false)
                 : new TextBlock
                 {
                     Text = "\uE71D",
@@ -1167,7 +1217,7 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
 
     private Action<double> AddVolumeColumns(Grid grid, double ratio, Action<double> onVol)
     {
-        var percent = new NumberFlowText
+        var percent = new TextBlock
         {
             // White on the liquid glass skin so the percentages stay legible over
             // the refracted backdrop; muted grey on the default skin.
@@ -1222,7 +1272,7 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         var track = new Border
         {
             Height = 4,
-            CornerRadius = new CornerRadius(4),
+            CornerRadius = new CornerRadius(2),
             Background = AudioTrack,
             VerticalAlignment = VerticalAlignment.Center,
             RenderTransform = trackScale,
@@ -1233,13 +1283,13 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         var fill = new Border
         {
             Height = 4,
-            CornerRadius = new CornerRadius(4),
+            CornerRadius = new CornerRadius(2),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Width = 0,
             RenderTransformOrigin = new Point(0, 0.5)
         };
-        var fillScale = new ScaleTransform(0, 1);
+        var fillScale = new ScaleTransform(1, 1);
         fill.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
         fill.RenderTransform = fillScale;
         area.Children.Add(fill);
@@ -1271,10 +1321,9 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             if (w <= 0) return;
             double usable = Math.Max(0, w - thumbSize);
             double clamped = Math.Clamp(r, 0, 1);
-            if (Math.Abs(fill.Width - w) > 0.1) fill.Width = w;
             double thumbX = clamped * usable;
-            double targetScaleX = w > 0 ? Math.Clamp((thumbX + thumbSize * 0.5) / w, 0, 1) : clamped;
-            if (Math.Abs(fillScale.ScaleX - targetScaleX) > 0.0005) fillScale.ScaleX = targetScaleX;
+            double targetFillWidth = Math.Clamp(thumbX + thumbSize * 0.5, 0, w);
+            if (Math.Abs(fill.Width - targetFillWidth) > 0.1) fill.Width = targetFillWidth;
             if (Math.Abs(thumbTranslate.X - thumbX) > 0.05) thumbTranslate.X = thumbX;
             string percent = ((int)Math.Round(clamped * 100)) + "%";
             if (!string.Equals(percentLabel.Text, percent, StringComparison.Ordinal))
@@ -1471,12 +1520,43 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         AudioOverlay.Visibility = Visibility.Collapsed;
     }
 
+    private static Image CreateAppIconImage(ImageSource source, bool fadeIn)
+    {
+        var image = new Image
+        {
+            Source = source,
+            Width = 18,
+            Height = 18,
+            SnapsToDevicePixels = true
+        };
+        RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+        if (fadeIn && !AnimationConfig.ReduceMotion)
+        {
+            image.Opacity = 0;
+            var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140))
+            {
+                EasingFunction = CubicOutEase
+            };
+            Timeline.SetDesiredFrameRate(anim, AnimationConfig.TargetFps);
+            image.BeginAnimation(OpacityProperty, anim);
+        }
+        return image;
+    }
+
     private void ShowDeviceMenu(Border anchor, List<AudioDeviceInfo> devices, string currentText, Action<string> onSelect)
     {
         if (AudioOverlay == null) return;
         CloseDeviceMenu();
 
+        double menuWidth = anchor.ActualWidth > 0 ? anchor.ActualWidth : 206;
         var list = new StackPanel();
+        var scroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            PanningMode = PanningMode.VerticalOnly,
+            Content = list
+        };
         var container = new Border
         {
             Background = DeviceMenuBgBrush,
@@ -1484,10 +1564,10 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(9),
             Padding = new Thickness(4),
-            Width = anchor.ActualWidth > 0 ? anchor.ActualWidth : 206,
+            Width = menuWidth,
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Top,
-            Child = list,
+            Child = scroll,
             Effect = DeviceMenuShadow
         };
         container.MouseLeftButtonDown += (_, e) => e.Handled = true;
@@ -1552,10 +1632,41 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
             list.Children.Add(item);
         }
 
+        double slideStartY = -8;
         try
         {
             var pos = anchor.TransformToVisual(this).Transform(new Point(0, 0));
-            container.Margin = new Thickness(pos.X, pos.Y + anchor.ActualHeight + 4, 0, 0);
+            double hostHeight = AudioOverlay.ActualHeight > 0 ? AudioOverlay.ActualHeight : ActualHeight;
+            double hostWidth = AudioOverlay.ActualWidth > 0 ? AudioOverlay.ActualWidth : ActualWidth;
+
+            container.Measure(new Size(menuWidth, double.PositiveInfinity));
+            double desiredHeight = container.DesiredSize.Height;
+
+            const double edgePad = 6;
+            const double gap = 4;
+            double belowTop = pos.Y + anchor.ActualHeight + gap;
+            double spaceBelow = hostHeight > 0 ? Math.Max(0, hostHeight - belowTop - edgePad) : desiredHeight;
+            double spaceAbove = Math.Max(0, pos.Y - gap - edgePad);
+
+            bool openUpward = hostHeight > 0 && desiredHeight > spaceBelow && spaceAbove > spaceBelow;
+            double availableHeight = openUpward ? spaceAbove : spaceBelow;
+            if (availableHeight > 0)
+            {
+                double maxContainerHeight = Math.Max(44, availableHeight);
+                container.MaxHeight = maxContainerHeight;
+                scroll.MaxHeight = Math.Max(34, maxContainerHeight - 10);
+            }
+
+            double clampedHeight = availableHeight > 0 ? Math.Min(desiredHeight, Math.Max(44, availableHeight)) : desiredHeight;
+            double top = openUpward
+                ? Math.Max(edgePad, pos.Y - clampedHeight - gap)
+                : belowTop;
+            double left = hostWidth > menuWidth + edgePad * 2
+                ? Math.Clamp(pos.X, edgePad, hostWidth - menuWidth - edgePad)
+                : pos.X;
+
+            slideStartY = openUpward ? 8 : -8;
+            container.Margin = new Thickness(left, top, 0, 0);
         }
         catch
         {
@@ -1567,13 +1678,13 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         AudioOverlay.MouseLeftButtonDown -= AudioOverlay_OutsideClick;
         AudioOverlay.MouseLeftButtonDown += AudioOverlay_OutsideClick;
 
-        var slide = new TranslateTransform(0, -8);
+        var slide = new TranslateTransform(0, slideStartY);
         container.RenderTransform = slide;
         int fps = AnimationConfig.TargetFps;
         var ease = CubicOutEase;
         var dur = new Duration(TimeSpan.FromMilliseconds(160));
         var fade = new DoubleAnimation(0, 1, dur) { EasingFunction = ease };
-        var drop = new DoubleAnimation(-8, 0, dur) { EasingFunction = ease };
+        var drop = new DoubleAnimation(slideStartY, 0, dur) { EasingFunction = ease };
         Timeline.SetDesiredFrameRate(fade, fps);
         Timeline.SetDesiredFrameRate(drop, fps);
         container.BeginAnimation(OpacityProperty, fade);

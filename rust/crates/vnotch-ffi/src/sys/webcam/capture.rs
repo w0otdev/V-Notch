@@ -12,7 +12,7 @@ use vnotch_core::VnCoreError;
 use vnotch_core::webcam::{
     CpuPublishRequest, DEFAULT_PREVIEW_MAX_HEIGHT, DEFAULT_PREVIEW_MAX_WIDTH, DEFAULT_TARGET_FPS,
     FrameSlotState, PlaneCopyParams, PlaneDesc, StartOutcome, WebcamFrameKind, WebcamFrameSlot,
-    WebcamLifecycleSnapshot, WebcamPixelFormat, compute_preview_dimensions, copy_validated_plane,
+    WebcamLifecycleSnapshot, WebcamPixelFormat, compute_preview_dimensions,
 };
 use windows::Foundation::{IClosable, TypedEventHandler};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
@@ -34,6 +34,7 @@ use windows::core::{IInspectable, Interface};
 
 use crate::events::{EventQueue, ShellEvent, WM_VNOTCH_WAKE};
 use crate::handles::ImmortalRegistry;
+use crate::simd::webcam::copy_validated_plane_fast;
 use crate::sys::webcam::devices::WinRtMtaGuard;
 use crate::sys::webcam::gpu::{SurfaceCopy, probe_surface_dimensions};
 use crate::sys::webcam::presenter_seam::{WebcamPresenterSeam, resolve_presenter};
@@ -344,6 +345,7 @@ impl WebcamCaptureEngine {
             self.gpu_device9_ptr.store(0, Ordering::Release);
             *copy_guard = None;
         }
+        *self.cpu_upload_scratch.lock() = Vec::new();
         if let Some(ref handles) = active {
             let _ = handles.reader.RemoveFrameArrived(handles.arrived_token);
             let _ = handles.capture.RemoveFailed(handles.failed_token);
@@ -352,8 +354,10 @@ impl WebcamCaptureEngine {
             if is_graceful {
                 let mut slot = self.slot.lock();
                 let _ = slot.end_graceful_stop(generation);
+                slot.discard_stopped_buffers();
                 self.stop_cv.notify_all();
             }
+            crate::sys::memory::trim_working_set_debounced();
             return generation;
         }
         self.enqueue_teardown_task(TeardownTask {
@@ -433,9 +437,12 @@ impl WebcamCaptureEngine {
         if task.is_graceful {
             let mut slot = self.slot.lock();
             let _ = slot.end_graceful_stop(task.generation);
+            slot.discard_stopped_buffers();
             self.stop_cv.notify_all();
         }
+        *self.cpu_upload_scratch.lock() = Vec::new();
         self.teardown.complete_seq(seq);
+        crate::sys::memory::trim_working_set_debounced();
     }
 
     /// Polls GPU readiness or acquires the front CPU frame into `presenter_handle` or `cpu_dst`.
@@ -904,18 +911,20 @@ impl WebcamCaptureEngine {
         ) else {
             return false;
         };
-        let converted = normalize_bitmap_for_slot(bitmap, raw_fmt);
-        let active_bmp = converted.as_ref().unwrap_or(bitmap);
         let req = CpuPublishRequest {
             generation,
             width,
             height,
             now_ns,
         };
-        let published = self.lock_and_publish_bitmap(active_bmp, req);
-        if let Some(conv) = converted {
-            let _ = conv.Close();
+        if self.lock_and_publish_bitmap(bitmap, req) {
+            return true;
         }
+        let Some(conv) = normalize_bitmap_for_slot(bitmap, raw_fmt) else {
+            return false;
+        };
+        let published = self.lock_and_publish_bitmap(&conv, req);
+        let _ = conv.Close();
         published
     }
 
@@ -955,7 +964,7 @@ impl WebcamCaptureEngine {
         };
         self.slot
             .lock()
-            .publish_cpu_frame(req, |dst| copy_validated_plane(src, &params, dst))
+            .publish_cpu_frame(req, |dst| copy_validated_plane_fast(src, &params, dst))
             .unwrap_or(false)
     }
 }
@@ -966,6 +975,8 @@ fn read_bitmap_format_and_alpha(bitmap: &SoftwareBitmap) -> Option<(WebcamPixelF
         BitmapPixelFormat::Bgra8 => WebcamPixelFormat::Bgra8,
         BitmapPixelFormat::Rgba8 => WebcamPixelFormat::Rgba8,
         BitmapPixelFormat::Gray8 => WebcamPixelFormat::Gray8,
+        BitmapPixelFormat::Nv12 => WebcamPixelFormat::Nv12,
+        BitmapPixelFormat::Yuy2 => WebcamPixelFormat::Yuy2,
         _ => return None,
     };
     let alpha = bitmap.BitmapAlphaMode().map_or(0, |a| a.0);

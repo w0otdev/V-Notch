@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.IO;
-using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Windows;
@@ -36,19 +35,18 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
     // owned by a media session or transition remain reusable through weak entries.
     private static BitmapImage? _recentDecodedImage;
 
-    private static readonly HttpClient _httpClient = new(NetworkPrivacy.Handler(NetworkFeature.Artwork));
-    private readonly HttpClient _client;
+    private readonly Func<string, CancellationToken, Task<byte[]>> _download;
     private readonly SmartThumbnailCropService _smartCrop;
     private bool _smartCropAvailable;
     private bool _disposed;
 
-    public MediaArtworkService() : this(_httpClient)
+    public MediaArtworkService() : this(DownloadArtworkAsync)
     {
     }
 
-    internal MediaArtworkService(HttpClient client)
+    internal MediaArtworkService(Func<string, CancellationToken, Task<byte[]>> download)
     {
-        _client = client;
+        _download = download;
         _smartCrop = new SmartThumbnailCropService();
         _smartCropAvailable = false;
     }
@@ -84,6 +82,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         ArtworkAnalysisSource.ClearCache();
         LyricsBackgroundBrightness.ClearCache();
         DynamicIslandColorExtractor.ClearCache();
+        AppNotificationService.ClearIconCache();
 
         if (compactWorkingSet)
         {
@@ -93,54 +92,19 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         }
     }
 
-    static MediaArtworkService()
+    private static async Task<byte[]> DownloadArtworkAsync(string url, CancellationToken ct)
     {
-        if (_httpClient.DefaultRequestHeaders.UserAgent.Count == 0)
-        {
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-        }
+        using var permitted = CancellationTokenSource.CreateLinkedTokenSource(ct,
+            NetworkPrivacy.Current.Acquire(NetworkFeature.Artwork));
+        return await DownloadSafeHandle.DownloadAsync(url, 4000, (int)MaxArtworkDownloadSizeBytes, permitted.Token).ConfigureAwait(false);
     }
 
     public async Task<BitmapImage?> DownloadImageAsync(string url, CancellationToken ct = default)
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(url)) return null;
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(4000));
-
-            using var response = await _client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                return null;
-            }
-
-            if (response.Content.Headers.ContentLength is { } contentLength && contentLength > MaxArtworkDownloadSizeBytes)
-            {
-                RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync rejected {url}: Content-Length {contentLength} exceeds limit of {MaxArtworkDownloadSizeBytes} bytes");
-                return null;
-            }
-
-            using var contentStream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
-            using var ms = new MemoryStream();
-            var buffer = new byte[81920];
-            long totalRead = 0;
-            int bytesRead;
-            while ((bytesRead = await contentStream.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutCts.Token).ConfigureAwait(false)) > 0)
-            {
-                totalRead += bytesRead;
-                if (totalRead > MaxArtworkDownloadSizeBytes)
-                {
-                    RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync exceeded max allowed size ({MaxArtworkDownloadSizeBytes} bytes) for {url}");
-                    return null;
-                }
-                await ms.WriteAsync(buffer.AsMemory(0, bytesRead), timeoutCts.Token).ConfigureAwait(false);
-            }
-
-            if (ms.Length == 0) return null;
-
-            return await DecodeImageAsync(ms.GetBuffer(), timeoutCts.Token, checked((int)ms.Length)).ConfigureAwait(false);
+            byte[] bytes = await _download(url, ct).ConfigureAwait(false);
+            return await DecodeImageAsync(bytes, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -183,8 +147,20 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
     {
         try
         {
-            // SoundCloud supplies finished cover art; preserve its framing and bypass crop analysis/cache.
-            if (MediaPlatformExtensions.ParsePlatform(mediaSource) == MediaPlatform.SoundCloud)
+            var platform = MediaPlatformExtensions.ParsePlatform(mediaSource);
+            if (platform == MediaPlatform.Spotify)
+            {
+                // Spotify can wrap the original cover in a branded SMTC card.
+                var coverBounds = DetectSpotifyCoverBounds(source, source.PixelWidth, source.PixelHeight);
+                if (coverBounds is not { Width: > 0, Height: > 0 } cover)
+                    return source;
+
+                var cleanCover = new CroppedBitmap(source, cover);
+                cleanCover.Freeze();
+                return DetachCrop(cleanCover);
+            }
+            if (platform is MediaPlatform.SoundCloud or
+                MediaPlatform.AppleMusic or MediaPlatform.Tidal or MediaPlatform.Deezer or MediaPlatform.Bandcamp)
                 return source;
 
             int width = source.PixelWidth;
@@ -214,6 +190,11 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             }
 
             var contentRect = artworkFrame ?? DetectContentBounds(source, width, height);
+            if (artworkFrame.HasValue)
+            {
+                RuntimeLog.Log(CropPathLogTag,
+                    $"inset-cover rect=({contentRect.X},{contentRect.Y},{contentRect.Width}x{contentRect.Height}) source={width}x{height}");
+            }
             BitmapSource workingSource = source;
 
             if (contentRect.Width < width * 0.95 || contentRect.Height < height * 0.95)
@@ -229,7 +210,8 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             double zoom = aspect is >= 0.9 and <= 1.1 ? 1.0 : 0.97;
             int squareSize = (int)(Math.Min(width, height) * zoom);
 
-            Int32Rect rect = DetermineCropRect(workingSource, width, height, squareSize, forceCenterCrop, smartCropEnabled);
+            // An inset cover already has deliberate framing; do not let detections reframe it.
+            Int32Rect rect = DetermineCropRect(workingSource, width, height, squareSize, forceCenterCrop || artworkFrame.HasValue, smartCropEnabled);
 
             if (ReferenceEquals(workingSource, source) && rect.X == 0 && rect.Y == 0 && rect.Width == width && rect.Height == height)
             {
@@ -371,7 +353,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 {
                     while (offset < requestedBytes)
                     {
-                        uint loaded = await reader.LoadAsync((uint)(requestedBytes - offset)).AsTask(ct);
+                        uint loaded = await reader.LoadAsync((uint)(requestedBytes - offset)).AsTask(ct).ConfigureAwait(false);
                         // A provider can report an estimated size. Decode only the bytes it actually returned.
                         if (loaded == 0) break;
                         reader.ReadBuffer(loaded).CopyTo(0, buffer, offset, (int)loaded);
@@ -379,7 +361,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                     }
                 }
                 finally { reader.DetachStream(); }
-                return offset == 0 ? null : await DecodeImageAsync(buffer, ct, offset);
+                return offset == 0 ? null : await DecodeImageAsync(buffer, ct, offset).ConfigureAwait(false);
             }
             finally
             {
@@ -402,7 +384,9 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             try
             {
                 ct.ThrowIfCancellationRequested();
-                string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.AsSpan(0, length ?? bytes.Length)));
+                using var hasher = Sha256SafeHandle.Create();
+                hasher.Update(bytes.AsSpan(0, length ?? bytes.Length));
+                string key = hasher.FinishHex();
                 lock (DecodeCacheLock)
                 {
                     if (DecodedImages.TryGetValue(key, out var cached) && cached.TryGetTarget(out var decoded))
@@ -456,7 +440,23 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         }, ct);
     }
 
-    private static Int32Rect DetectContentBounds(BitmapSource source, int width, int height)
+    private delegate Int32Rect? BoundsDetectorFn(
+        ReadOnlySpan<byte> pixels, int stride, int sw, int sh, int width, int height, double scaleX, double scaleY);
+
+    private static Int32Rect DetectContentBounds(BitmapSource source, int width, int height) =>
+        TrySampleBounds(source, width, height, static (pixels, stride, sw, sh, w, h, sx, sy) =>
+            M10Native.TryDetectArtworkBounds(pixels, stride, sw, sh, w, h, sx, sy, out M10Native.VnArtworkBoundsResult bounds)
+                ? new Int32Rect(bounds.X, bounds.Y, bounds.W, bounds.H)
+                : null)
+        ?? new Int32Rect(0, 0, width, height);
+
+    private static Int32Rect? DetectSpotifyCoverBounds(BitmapSource source, int width, int height) =>
+        TrySampleBounds(source, width, height, static (pixels, stride, sw, sh, w, h, sx, sy) =>
+            M10Native.TryDetectSpotifyCoverBounds(pixels, stride, sw, sh, w, h, sx, sy, out M10Native.VnArtworkBoundsResult bounds)
+                ? new Int32Rect(bounds.X, bounds.Y, bounds.W, bounds.H)
+                : null);
+
+    private static Int32Rect? TrySampleBounds(BitmapSource source, int width, int height, BoundsDetectorFn detector)
     {
         const int sampleSize = 64;
         double scaleX = (double)sampleSize / width, scaleY = (double)sampleSize / height;
@@ -464,7 +464,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
 
         int sw = small.PixelWidth;
         int sh = small.PixelHeight;
-        if (sw < 4 || sh < 4) return new Int32Rect(0, 0, width, height);
+        if (sw < 4 || sh < 4) return null;
 
         int stride = sw * 4;
         int byteLen = sh * stride;
@@ -479,15 +479,7 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 src = conv;
             }
             src.CopyPixels(pixels, stride, 0);
-
-            if (M10Native.TryDetectArtworkBounds(
-                    pixels.AsSpan(0, byteLen), stride, sw, sh, width, height, scaleX, scaleY,
-                    out M10Native.VnArtworkBoundsResult bounds))
-            {
-                return new Int32Rect(bounds.X, bounds.Y, bounds.W, bounds.H);
-            }
-
-            return new Int32Rect(0, 0, width, height);
+            return detector(pixels.AsSpan(0, byteLen), stride, sw, sh, width, height, scaleX, scaleY);
         }
         finally
         {
@@ -500,24 +492,5 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         if (_disposed) return;
         _disposed = true;
         _smartCrop.Dispose();
-    }
-
-    // BitmapImage retains StreamSource even with OnLoad. Release the encoded
-    // array when loading finishes so a cached bitmap does not retain pooled input.
-    private sealed class ReleasingImageStream(byte[] bytes, int length) : Stream
-    {
-        private MemoryStream? _stream = new(bytes, 0, length, writable: false);
-        private MemoryStream Inner => _stream ?? throw new ObjectDisposedException(nameof(ReleasingImageStream));
-        public override bool CanRead => _stream?.CanRead == true;
-        public override bool CanSeek => _stream?.CanSeek == true;
-        public override bool CanWrite => false;
-        public override long Length => Inner.Length;
-        public override long Position { get => Inner.Position; set => Inner.Position = value; }
-        public override int Read(byte[] buffer, int offset, int count) => Inner.Read(buffer, offset, count);
-        public override long Seek(long offset, SeekOrigin origin) => Inner.Seek(offset, origin);
-        public override void Flush() { }
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        protected override void Dispose(bool disposing) { _stream?.Dispose(); _stream = null; base.Dispose(disposing); }
     }
 }

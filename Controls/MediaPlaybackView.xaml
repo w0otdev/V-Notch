@@ -28,16 +28,12 @@
             <Setter Property="UseLayoutRounding" Value="False"/>
             <Setter Property="SnapsToDevicePixels" Value="False"/>
         </Style>
-<Style x:Key="ProgressTimeText" TargetType="TextBlock" BasedOn="{StaticResource SubtitleText}"><Setter Property="Foreground" Value="#B3FFFFFF"/>
+<Style x:Key="ProgressTimeText" TargetType="TextBlock" BasedOn="{StaticResource SubtitleText}">
+            <Setter Property="Foreground" Value="#CCFFFFFF"/>
             <Setter Property="FontSize" Value="10.5"/>
             <Setter Property="FontWeight" Value="ExtraBold"/>
             <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
             <Setter Property="Typography.NumeralStyle" Value="Lining"/>
-            <Setter Property="Effect">
-                <Setter.Value>
-                    <DropShadowEffect BlurRadius="4" ShadowDepth="1" Direction="270" Opacity="0.55" Color="Black" RenderingBias="Performance"/>
-                </Setter.Value>
-            </Setter>
         </Style>
  <Geometry x:Key="PauseButtonSvgIcon">M172,3605 C171.448,3605 171,3605.448 171,3606 L171,3612 C171,3612.552 
 171.448,3613 172,3613 C172.552,3613 173,3612.552 173,3612 L173,3606 C173,3605.448 172.552,3605 172,3605 M177,3606 
@@ -61,16 +57,8 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                         </Grid.RowDefinitions>
 
                                         <StackPanel Grid.Row="0" MaxWidth="340" Margin="0,0,0,0">
-                                            <StackPanel.OpacityMask>
-                                                <LinearGradientBrush x:Name="TextFadeBrush" MappingMode="RelativeToBoundingBox" StartPoint="0,0" EndPoint="1,0">
-                                                    <GradientStop Color="Black" Offset="0"/>
-                                                    <GradientStop Color="Black" Offset="0.8"/>
-                                                    <GradientStop Color="Transparent" Offset="1"/>
-                                                </LinearGradientBrush>
-                                            </StackPanel.OpacityMask>
-
                                             <!-- Leave headroom for Vietnamese accents inside the marquee clip. -->
-                                            <Canvas x:Name="TitleScrollContainer" Height="25" Width="340" ClipToBounds="True">
+                                            <Canvas x:Name="TitleScrollContainer" Height="25" Width="340" Background="Transparent" ClipToBounds="True">
                                                 <Grid x:Name="TitleMorphContainer" Canvas.Left="0" Canvas.Top="1">
 
                                                     <Grid x:Name="TrackTitleLayer" Opacity="1">
@@ -107,7 +95,7 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                                 </Grid>
                                             </Canvas>
 
-                                            <Canvas x:Name="ArtistScrollContainer" Height="20" Width="340" ClipToBounds="True" Margin="0,0,0,0">
+                                            <Canvas x:Name="ArtistScrollContainer" Height="20" Width="340" Background="Transparent" ClipToBounds="True" Margin="0,0,0,0">
                                                 <Grid x:Name="ArtistMorphContainer" Canvas.Left="0" Canvas.Top="0">
 
                                                     <Grid x:Name="TrackArtistLayer" Opacity="1">
@@ -145,6 +133,7 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
 
                                         <Grid x:Name="MediaControls"
                                               Grid.Row="2"
+                                              FlowDirection="LeftToRight"
                                               Width="{Binding ActualWidth, ElementName=ProgressSection}"
                                               VerticalAlignment="Top"
                                               HorizontalAlignment="Left"
@@ -161,6 +150,7 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                                 <ctrl:ActionBorder x:Name="PrevButton" AutomationProperties.Name="Previous Track"
                                                         Grid.Column="0"
                                                         Background="Transparent"
+                                                        CornerRadius="8"
                                                         Cursor="Hand"
                                                         Click="PrevButton_Click"
                                                         MouseEnter="MediaButton_MouseEnter"
@@ -196,6 +186,7 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                                 <ctrl:ActionBorder x:Name="PlayPauseButton" AutomationProperties.Name="Play or Pause"
                                                         Grid.Column="1"
                                                         Background="Transparent"
+                                                        CornerRadius="8"
                                                         Cursor="Hand"
                                                         Click="PlayPauseButton_Click"
                                                         MouseEnter="MediaButton_MouseEnter"
@@ -214,26 +205,26 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                                                     <ScaleTransform ScaleX="1" ScaleY="1"/>
                                                                 </Canvas.RenderTransform>
                                                                 <Path x:Name="PauseIconPath"
-                                                                      Width="48"
+                                                                      Width="46"
                                                                       Height="45.812"
                                                                       Fill="{x:Static svc:UiPalette.PrimaryBrush}"
                                                                       Stretch="Fill"
                                                                       Data="{StaticResource PauseButtonSvgIcon}"
                                                                       Canvas.Left="0"
-                                                                      Canvas.Top="1"/>
+                                                                      Canvas.Top="0"/>
                                                             </Canvas>
                                                             <Canvas x:Name="PlayIcon" Width="46" Height="46" Visibility="Collapsed" RenderTransformOrigin="0.5,0.5">
                                                                 <Canvas.RenderTransform>
                                                                     <ScaleTransform ScaleX="1" ScaleY="1"/>
                                                                 </Canvas.RenderTransform>
                                                                 <Path x:Name="PlayIconPath"
-                                                                      Width="48"
+                                                                      Width="46"
                                                                       Height="45.975"
                                                                       Fill="{x:Static svc:UiPalette.PrimaryBrush}"
                                                                       Stretch="Fill"
                                                                       Data="{StaticResource PlayButtonSvgIcon}"
                                                                       Canvas.Left="0"
-                                                                      Canvas.Top="1"/>
+                                                                      Canvas.Top="0"/>
                                                             </Canvas>
                                                         </Grid>
                                                     </Viewbox>
@@ -276,7 +267,7 @@ c1.513-0.625,3.253-0.275,4.407,0.885l17.862,17.951c2.088,2.098,2.088,5.488,0,7.5
                                                 </ctrl:ActionBorder>
                                         </Grid>
 
-                                        <Grid x:Name="ProgressSection" Grid.Row="1" Margin="0,8,0,0" Visibility="Visible">
+                                        <Grid x:Name="ProgressSection" Grid.Row="1" FlowDirection="LeftToRight" Margin="0,8,0,0" Visibility="Visible">
                                             <Grid.RowDefinitions>
                                                 <RowDefinition Height="Auto"/>
                                                 <RowDefinition Height="Auto"/>

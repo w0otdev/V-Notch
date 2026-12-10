@@ -53,9 +53,11 @@ public partial class MainWindow
             {
                 SetAvailableUpdate(update);
             }
+            SettingsPreparation.Schedule();
         };
 
         settingsWindow.Owner = this;
+        if (settingsWindow.Topmost != Topmost) settingsWindow.Topmost = Topmost;
         settingsWindow.ShowActivated = true;
         settingsWindow.Show();
         BringSettingsToFront(settingsWindow);
@@ -65,7 +67,7 @@ public partial class MainWindow
     {
         _transitionCoordinator.RequestCollapse("OpenSettings");
         if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
-        window.Topmost = Topmost;
+        if (window.Topmost != Topmost) window.Topmost = Topmost;
         window.Activate();
         window.Focus();
         window.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
@@ -220,6 +222,7 @@ public partial class MainWindow
         ApplyLayoutSettings(oldSettings, animatePulse);
         ApplyVisualSurfaceSettings(oldSettings);
         ApplySyncedTextAndMediaBackgroundSettings(oldSettings);
+        ApplyControlCenterSettings(oldSettings);
     }
 
     private void ApplyCoreBehaviorSettings(NotchSettings? oldSettings)

@@ -41,6 +41,7 @@ public sealed class ServicePrewarmerTests
         await ServicePrewarmer.Prewarm(provider);
         Assert.Equal(enabled, artwork.SmartCropEnabled);
         Assert.Null(settings.LastSaved);
+        Assert.Equal(enabled, provider.Requests.Contains(typeof(VNotch.Services.Spotlight.ISpotlightSearchBackend)));
         Assert.DoesNotContain(typeof(VNotch.Services.Spotlight.SpotlightSearchService), provider.Requests);
     }
 

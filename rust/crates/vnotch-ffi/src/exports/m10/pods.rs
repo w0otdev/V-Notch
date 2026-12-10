@@ -230,3 +230,155 @@ pub struct VnVolumeSessionMatchReq {
 }
 const _: () = assert!(size_of::<VnVolumeSessionMatchReq>() == 48);
 const _: () = assert!(align_of::<VnVolumeSessionMatchReq>() == 8);
+
+/// Naturally aligned UI progress render-step evaluation input POD (`72` bytes, `align = 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnProgressRenderEvalReq {
+    /// Current rendered bar ratio `[0.0, 1.0]`.
+    pub display_ratio: f64,
+    /// Raw engine target ratio `[0.0, 1.0]`.
+    pub raw_target_ratio: f64,
+    /// Track duration in `.NET` ticks.
+    pub duration_ticks: i64,
+    /// Current wall-clock UTC ticks.
+    pub render_now_ticks: i64,
+    /// External-seek suppression deadline in UTC ticks.
+    pub suppress_seek_until_ticks: i64,
+    /// User-seek backward-allowance deadline in UTC ticks.
+    pub allow_backward_until_ticks: i64,
+    /// Post-seek stabilization backward-block deadline in UTC ticks.
+    pub block_backward_until_ticks: i64,
+    /// Timestamp when an unconfirmed jump anomaly began (`0` when none).
+    pub pending_anomaly_since_ticks: i64,
+    /// Raw `ProgressState` (`0..=6`).
+    pub state: i32,
+    /// Packed `RENDER_FLAG_*` bitflags.
+    pub flags: u32,
+}
+const _: () = assert!(size_of::<VnProgressRenderEvalReq>() == 72);
+const _: () = assert!(align_of::<VnProgressRenderEvalReq>() == 8);
+
+/// Naturally aligned UI progress render-step evaluation output POD (`32` bytes, `align = 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VnProgressRenderEvalOut {
+    /// Next visual display ratio `[0.0, 1.0]`.
+    pub next_display_ratio: f64,
+    /// Updated `pending_anomaly_since_ticks` (`0` when cleared).
+    pub next_pending_anomaly_ticks: i64,
+    /// Updated `suppress_seek_until_ticks` deadline.
+    pub next_suppress_seek_until_ticks: i64,
+    /// Selected `RenderProgressAction` (`0 = ApplyDirect, 1 = HoldAnomaly, 2 = AnimateExternalSeek`).
+    pub action: i32,
+    /// Explicit zero padding (`0`).
+    pub reserved: i32,
+}
+const _: () = assert!(size_of::<VnProgressRenderEvalOut>() == 32);
+const _: () = assert!(align_of::<VnProgressRenderEvalOut>() == 8);
+
+/// Reads a caller `i64` slice `(ptr, count)`, allowing `count == 0`.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `count > 0` and `ptr` is null or misaligned.
+pub fn read_i64_slice<'a>(ptr: *const i64, count: u32) -> Result<&'a [i64], VnStatus> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `count > 0` and `ptr` is non-null and aligned for `i64`.
+    Ok(unsafe { slice::from_raw_parts(ptr, count as usize) })
+}
+
+/// Reads a caller `u32` slice `(ptr, count)`, allowing `count == 0`.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `count > 0` and `ptr` is null or misaligned.
+pub fn read_u32_slice<'a>(ptr: *const u32, count: u32) -> Result<&'a [u32], VnStatus> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `count > 0` and `ptr` is non-null and aligned for `u32`.
+    Ok(unsafe { slice::from_raw_parts(ptr, count as usize) })
+}
+
+/// Naturally aligned lyric timeline evaluation request POD (`24` bytes, `align = 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnLyricTimelineReq {
+    /// Sorted line timestamps in `.NET` ticks.
+    pub timestamps_ptr: *const i64,
+    /// Current playback position in `.NET` ticks.
+    pub position_ticks: i64,
+    /// Number of entries in `timestamps_ptr`.
+    pub count: u32,
+    /// Packed `LYRIC_TIMELINE_FLAG_*` bitflags.
+    pub flags: u32,
+}
+const _: () = assert!(size_of::<VnLyricTimelineReq>() == 24);
+const _: () = assert!(align_of::<VnLyricTimelineReq>() == 8);
+
+/// Naturally aligned logical media session change check request POD (`48` bytes, `align = 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnLogicalSessionChangeReq {
+    /// Previous `source_app_id` UTF-8 pointer.
+    pub last_app_utf8: *const u8,
+    /// Previous `session_instance_key` UTF-8 pointer.
+    pub last_key_utf8: *const u8,
+    /// Current `source_app_id` UTF-8 pointer.
+    pub curr_app_utf8: *const u8,
+    /// Current `session_instance_key` UTF-8 pointer.
+    pub curr_key_utf8: *const u8,
+    /// Byte length of `last_app_utf8`.
+    pub last_app_len: u32,
+    /// Byte length of `last_key_utf8`.
+    pub last_key_len: u32,
+    /// Byte length of `curr_app_utf8`.
+    pub curr_app_len: u32,
+    /// Byte length of `curr_key_utf8`.
+    pub curr_key_len: u32,
+}
+const _: () = assert!(size_of::<VnLogicalSessionChangeReq>() == 48);
+const _: () = assert!(align_of::<VnLogicalSessionChangeReq>() == 8);
+
+/// Naturally aligned per-application WASAPI volume command request POD (`32` bytes, `align = 8`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnMediaVolumeCommandReq {
+    /// UTF-8 `source_app_id` pointer (`null` when `source_app_len == 0`).
+    pub source_app_utf8: *const u8,
+    /// Optional caller-supplied override PID array (`null` when `override_pid_count == 0`).
+    pub override_pids_ptr: *const u32,
+    /// Byte length of `source_app_utf8`.
+    pub source_app_len: u32,
+    /// Number of PIDs in `override_pids_ptr`.
+    pub override_pid_count: u32,
+    /// Operation code (`0 = Get`, `1 = SetVolume`, `2 = ToggleMute`, `3 = Invalidate`).
+    pub op: u32,
+    /// Target scalar volume `[0.0, 1.0]` (`op == 1`).
+    pub target_volume: f32,
+}
+const _: () = assert!(size_of::<VnMediaVolumeCommandReq>() == 32);
+const _: () = assert!(align_of::<VnMediaVolumeCommandReq>() == 8);
+
+/// Naturally aligned per-application WASAPI volume command result POD (`8` bytes, `align = 4`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VnMediaVolumeResultPod {
+    /// Clamped scalar volume `[0.0, 1.0]`.
+    pub volume: f32,
+    /// `1` when muted, `0` otherwise.
+    pub is_muted: u8,
+    /// `1` when matching session succeeded, `0` otherwise.
+    pub succeeded: u8,
+    /// Explicit zero padding.
+    pub pad0: u16,
+}
+const _: () = assert!(size_of::<VnMediaVolumeResultPod>() == 8);
+const _: () = assert!(align_of::<VnMediaVolumeResultPod>() == 4);

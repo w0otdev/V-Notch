@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using VNotch.Interop;
 using VNotch.Services;
 
@@ -11,14 +12,14 @@ namespace VNotch.Controls;
 internal sealed partial class MenuSurfaceSpring
 {
     [StructLayout(LayoutKind.Sequential)]
-    private struct State
+    internal struct State
     {
         public double ScaleX, ScaleY, X, Y, Opacity;
         public double ScaleXVelocity, ScaleYVelocity, XVelocity, YVelocity, OpacityVelocity;
     }
 
     [LibraryImport(NativeAbi.RustLibraryName, EntryPoint = "vn_animation_step_menu_surface_v2")]
-    private static partial int Step(ref State state, double seconds, byte reduced, out byte settled);
+    internal static partial int Step(ref State state, double seconds, byte reduced, out byte settled);
 
     private static readonly ConditionalWeakTable<FrameworkElement, MenuSurfaceSpring> Motions = new();
     private readonly FrameworkElement _surface;
@@ -75,6 +76,45 @@ internal sealed partial class MenuSurfaceSpring
             surface.BeginAnimation(UIElement.OpacityProperty, null);
             surface.Opacity = 1;
             surface.RenderTransform = Transform.Identity;
+        }
+    }
+
+    internal static void Close(FrameworkElement surface, Action completed)
+    {
+        Matrix current = surface.RenderTransform.Value;
+        double opacity = surface.Opacity;
+        Point origin = surface.RenderTransformOrigin;
+        Reset(surface);
+        if (!surface.IsVisible || opacity <= .001 || AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation)
+        {
+            completed();
+            return;
+        }
+
+        // Continue from the rendered pose, even if dismissal interrupts entry.
+        var scale = new ScaleTransform(current.M11, current.M22);
+        var slide = new TranslateTransform(current.OffsetX, current.OffsetY);
+        surface.RenderTransformOrigin = origin;
+        surface.RenderTransform = new TransformGroup { Children = { scale, slide } };
+        surface.Opacity = opacity;
+        var fade = ClipboardTray.MenuAnimation(opacity, 0, 150);
+        fade.FillBehavior = FillBehavior.HoldEnd;
+        fade.Completed += (_, _) =>
+        {
+            completed();
+            Reset(surface);
+        };
+        surface.BeginAnimation(UIElement.OpacityProperty, fade);
+        Animate(scale, ScaleTransform.ScaleXProperty, current.M11, .97);
+        Animate(scale, ScaleTransform.ScaleYProperty, current.M22, .98);
+        Animate(slide, TranslateTransform.XProperty, current.OffsetX, (origin.X - .5) * 6);
+        Animate(slide, TranslateTransform.YProperty, current.OffsetY, (origin.Y - .5) * 6);
+
+        static void Animate(Animatable target, DependencyProperty property, double from, double to)
+        {
+            var animation = ClipboardTray.MenuAnimation(from, to, 150);
+            animation.FillBehavior = FillBehavior.HoldEnd;
+            target.BeginAnimation(property, animation);
         }
     }
 

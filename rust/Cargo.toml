@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.5.1"
+version = "2.6.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -37,8 +37,12 @@ allow_attributes_without_reason = "deny"
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
     "Win32_Devices_Bluetooth",
+    "Win32_Devices_Display",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_UI_Input_XboxController",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
@@ -73,12 +77,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "0.62", features = [
     "ApplicationModel",
     "Devices_Enumeration",
+    "Devices_Radios",
+    "Devices_Bluetooth",
     "Foundation",
     "Foundation_Collections",
     "Foundation_Metadata",
@@ -116,6 +123,7 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_Wmi",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
@@ -133,8 +141,8 @@ thiserror = "2.0"
 aho-corasick = "1.1"
 memchr = "2.8"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-postcard = { version = "1.2", features = ["alloc"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-normalization = "0.1"
 crossbeam-channel = "0.5"
@@ -157,6 +165,10 @@ zeroize = { version = "1.9", features = ["derive"] }
 criterion = "0.7"
 proptest = "1.12"
 
+[profile.dev]
+incremental = false
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -175,7 +187,9 @@ opt-level = 1
 debug = 0
 lto = false
 codegen-units = 256
-incremental = true
 
 [profile.dev-fast.package."*"]
 opt-level = 2
+
+[patch.crates-io]
+hidapi = { path = "vendor/hidapi" }

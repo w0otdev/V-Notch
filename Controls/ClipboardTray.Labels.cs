@@ -140,8 +140,6 @@ public sealed partial class ClipboardTray
 
     private void LocalizeLabelActions()
     {
-        AddLabelButton.ToolTip = Loc.Get("clipboard.addLabel");
-        SelectAllButton.ToolTip = Loc.Get("clipboard.selectAll");
         System.Windows.Automation.AutomationProperties.SetName(AddLabelButton, Loc.Get("clipboard.addLabel"));
         System.Windows.Automation.AutomationProperties.SetName(SelectAllButton, Loc.Get("clipboard.selectAll"));
         LabelEditorTitle.Text = Loc.Get("clipboard.addLabel");
@@ -160,7 +158,6 @@ public sealed partial class ClipboardTray
         DeleteSelectedButton.Visibility = Cards.SelectedItems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyTrayButton.Visibility = Cards.SelectedItems.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
         string label = Loc.Get("clipboard.deleteSelected", Cards.SelectedItems.Count);
-        DeleteSelectedButton.ToolTip = label;
         System.Windows.Automation.AutomationProperties.SetName(DeleteSelectedButton, label);
     }
 

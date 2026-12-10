@@ -33,11 +33,17 @@ public partial class SettingsWindow
                 return;
             }
 
-            CameraCombo.ItemsSource = cameras;
-            CameraCombo.DisplayMemberPath = "Name";
+            bool wasLoading = _isLoadingSettings;
+            _isLoadingSettings = true;
+            try
+            {
+                CameraCombo.ItemsSource = cameras;
+                CameraCombo.DisplayMemberPath = "Name";
 
-            int selectedIdx = cameras.FindIndex(c => c.Id == _settings.CameraDeviceId);
-            CameraCombo.SelectedIndex = selectedIdx >= 0 ? selectedIdx : 0;
+                int selectedIdx = cameras.FindIndex(c => c.Id == _settings.CameraDeviceId);
+                CameraCombo.SelectedIndex = selectedIdx >= 0 ? selectedIdx : 0;
+            }
+            finally { _isLoadingSettings = wasLoading; }
         }
         catch
         {
@@ -46,9 +52,15 @@ public partial class SettingsWindow
                 return;
             }
 
-            CameraCombo.ItemsSource = new[] { new CameraDeviceItem { Id = string.Empty, Name = Loc.Get("settings.camera.none") } };
-            CameraCombo.DisplayMemberPath = "Name";
-            CameraCombo.SelectedIndex = 0;
+            bool wasLoading = _isLoadingSettings;
+            _isLoadingSettings = true;
+            try
+            {
+                CameraCombo.ItemsSource = new[] { new CameraDeviceItem { Id = string.Empty, Name = Loc.Get("settings.camera.none") } };
+                CameraCombo.DisplayMemberPath = "Name";
+                CameraCombo.SelectedIndex = 0;
+            }
+            finally { _isLoadingSettings = wasLoading; }
         }
     }
 

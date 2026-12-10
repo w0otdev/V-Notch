@@ -14,6 +14,27 @@ public sealed class LiquidGlassRefractionEffect : ShaderEffect
 
     public static bool IsAvailable { get; private set; }
 
+    internal void UpdateFrameGeometry(Size source, Size surface, Point screenOrigin,
+        int captureX, int captureY, LiquidGlassController.GpuGeometry? last,
+        CornerRadius corners, double dpi)
+    {
+        Point offset = captureX != int.MinValue && captureY != int.MinValue
+            ? new Point(screenOrigin.X - captureX, screenOrigin.Y - captureY)
+            : last is { } frame
+                ? new Point(screenOrigin.X - frame.CaptureOriginX, screenOrigin.Y - frame.CaptureOriginY)
+                : default;
+        if (Math.Abs(SrcW - source.Width) > 0.01) SrcW = source.Width;
+        if (Math.Abs(SrcH - source.Height) > 0.01) SrcH = source.Height;
+        if (Math.Abs(NotchW - surface.Width) > 0.01) NotchW = surface.Width;
+        if (Math.Abs(NotchH - surface.Height) > 0.01) NotchH = surface.Height;
+        if (Math.Abs(OffX - offset.X) > 1e-4) OffX = offset.X;
+        if (Math.Abs(OffY - offset.Y) > 1e-4) OffY = offset.Y;
+        double top = corners.TopLeft * dpi;
+        double bottom = corners.BottomLeft * dpi;
+        if (Math.Abs(TopCornerR - top) > 0.01) TopCornerR = top;
+        if (Math.Abs(BottomCornerR - bottom) > 0.01) BottomCornerR = bottom;
+    }
+
     private static PixelShader LoadShader()
     {
         var ps = new PixelShader();
@@ -100,7 +121,6 @@ public sealed class LiquidGlassRefractionEffect : ShaderEffect
         UpdateShaderValue(GlowWeightProperty);
         UpdateShaderValue(GlowBiasProperty);
         UpdateShaderValue(GlowEdge0Property);
-        UpdateShaderValue(GlowEdge1Property);
         UpdateShaderValue(BlurRadiusProperty);
         UpdateShaderValue(ChromaProperty);
         UpdateShaderValue(SatFactorProperty);

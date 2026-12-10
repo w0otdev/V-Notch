@@ -364,6 +364,7 @@ fn run_install_transaction(ctx: &mut InstallContext<'_>) -> Result<(), VnCoreErr
 
     let total = u32::try_from(ctx.payload.len()).unwrap_or(u32::MAX);
     copy_payload_files(ctx, total)?;
+    check_cancelled(ctx.cancel)?;
 
     let owned_paths = write_new_manifest(
         ctx.install_dir,

@@ -424,7 +424,9 @@ fn load_cached_or_enum(dir: &str) -> Arc<Vec<CachedDirectoryEntry>> {
     let _ = DIR_CHANGE_RECONCILE_MS;
     let enumerated = enumerate_directory(dir);
     let arc = Arc::new(enumerated);
-    SHARED_DIR_CACHE.lock().publish(&ticket, (*arc).clone());
+    SHARED_DIR_CACHE
+        .lock()
+        .publish_arc(&ticket, Arc::clone(&arc));
     arc
 }
 
@@ -481,14 +483,40 @@ fn enumerate_directory(dir: &str) -> Vec<CachedDirectoryEntry> {
     entries
 }
 
+fn cmp_target_icase(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 fn dedup_and_sort_items(items: &mut Vec<SpotlightSearchItem>, cap: usize) {
     items.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
-            .then_with(|| a.target.to_lowercase().cmp(&b.target.to_lowercase()))
+            .then_with(|| cmp_target_icase(&a.target, &b.target))
     });
     let mut seen = std::collections::HashSet::with_capacity(items.len());
-    items.retain(|item| seen.insert(item.target.to_lowercase()));
+    items.retain(|item| {
+        let key = if item
+            .target
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || b >= 0x80)
+        {
+            item.target.to_lowercase()
+        } else {
+            item.target.clone()
+        };
+        seen.insert(key)
+    });
     items.truncate(cap);
 }
 

@@ -31,7 +31,10 @@ internal sealed class LyricsService : IDisposable
         string? providerOrder = null,
         string? spotifyTrackId = null,
         Action<LyricsResult>? onLyricsAvailable = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? album = null,
+        string? youtubeVideoId = null,
+        bool findWordTiming = true)
     {
         if (string.IsNullOrWhiteSpace(trackName) ||
             cancellationToken.IsCancellationRequested ||
@@ -54,11 +57,12 @@ internal sealed class LyricsService : IDisposable
                     return _handle.FetchLyricsAsync(
                         trackName,
                         artistName ?? string.Empty,
-                        album: string.Empty,
+                        album: album ?? string.Empty,
                         durationSeconds,
                         providerOrder,
                         spotifyTrackId,
-                        findWordTiming: false);
+                        findWordTiming: findWordTiming,
+                        youtubeVideoId: youtubeVideoId);
                 }
             },
             id => _pendingJobs[id] = new PendingFetch(tcs, onLyricsAvailable));
@@ -137,7 +141,9 @@ internal sealed class LyricsService : IDisposable
 
     private void OnSessionEvent(string kind, JsonElement root)
     {
-        if (!string.Equals(kind, "lyricsCompleted", StringComparison.Ordinal))
+        bool isPreview = string.Equals(kind, "lyricsPreview", StringComparison.Ordinal);
+        bool isCompleted = string.Equals(kind, "lyricsCompleted", StringComparison.Ordinal);
+        if (!isPreview && !isCompleted)
         {
             return;
         }
@@ -147,7 +153,15 @@ internal sealed class LyricsService : IDisposable
             return;
         }
 
-        if (!_pendingJobs.TryRemove(jobId, out PendingFetch pending))
+        PendingFetch pending;
+        if (isPreview)
+        {
+            if (!_pendingJobs.TryGetValue(jobId, out pending))
+            {
+                return;
+            }
+        }
+        else if (!_pendingJobs.TryRemove(jobId, out pending))
         {
             return;
         }
@@ -166,7 +180,10 @@ internal sealed class LyricsService : IDisposable
             }
         }
 
-        pending.Tcs.TrySetResult(result);
+        if (isCompleted)
+        {
+            pending.Tcs.TrySetResult(result);
+        }
     }
 
     private readonly record struct PendingFetch(

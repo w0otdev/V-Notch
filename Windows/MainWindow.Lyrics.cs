@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Presenters;
 using VNotch.Services;
@@ -60,6 +61,8 @@ public partial class MainWindow
     private bool _isSpotifyCanvasMediaOpen => _spotifyCanvasPresenter?.IsMediaOpen ?? false;
 
     private List<LyricLine>? _currentLyrics;
+    private List<LyricLine>? _cachedLyricsTimelineRef;
+    private long[] _cachedLyricTimestampsTicks = [];
     private int _currentLyricIndex = -1;
     private string _lyricsTrackKey = "";
     private string _lyricsProvider = "";
@@ -103,7 +106,13 @@ public partial class MainWindow
         if (_lyricsPrefetchKey == key) return;
         _lyricsPrefetchKey = key;
         // Start the selected provider on track changes; expansion shares this exact request/cache.
-        _lyricsService.FetchSyncedLyricsAsync(key.Track, key.Artist, key.Duration, key.Priority)
+        _lyricsService.FetchSyncedLyricsAsync(
+                key.Track,
+                key.Artist,
+                key.Duration,
+                key.Priority,
+                album: info.CurrentAlbum,
+                youtubeVideoId: info.YouTubeVideoId)
             .SafeFireAndForget("LYRICS-PREFETCH");
     }
 
@@ -155,13 +164,19 @@ public partial class MainWindow
             if (!IsCurrentRequest() || ReferenceEquals(presented, result)) return;
             // A queued line preview must never replace a completed word result.
             if (presented != null && HasWordSyncedLines(presented.Lines) && !HasWordSyncedLines(result.Lines)) return;
+            if (presented != null && !HasWordSyncedLines(result.Lines) && string.Equals(presented.Provider, result.Provider, StringComparison.Ordinal)) return;
             presented = result;
             ApplySyncedLines(result.Lines, info, provider: result.Provider);
         }
 
         LyricsResult? lyrics = await _lyricsService.FetchSyncedLyricsAsync(
-            info.CurrentTrack, info.CurrentArtist, durationSec, _settings.LyricsProviderPriority,
-            onLyricsAvailable: result => Dispatcher.BeginInvoke(new Action(() => PresentAvailable(result))));
+            info.CurrentTrack,
+            info.CurrentArtist,
+            durationSec,
+            _settings.LyricsProviderPriority,
+            onLyricsAvailable: result => Dispatcher.BeginInvoke(new Action(() => PresentAvailable(result))),
+            album: info.CurrentAlbum,
+            youtubeVideoId: info.YouTubeVideoId);
 
         if (!IsActiveTrackScope()) return;
         if (!CanFetchSyncedText) { _lyricsTrackKey = ""; return; }
@@ -381,6 +396,8 @@ public partial class MainWindow
     {
         if (lines == null || lines.Count == 0)
         {
+            ++_lyricsLineTransitionVersion;
+            if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
             _currentLyrics = null;
             _currentLyricIndex = -1;
             _lyricsProvider = "";
@@ -458,6 +475,8 @@ public partial class MainWindow
                 return;
             }
 
+            ++_lyricsLineTransitionVersion;
+            if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
             LyricTextA.BeginAnimation(OpacityProperty, null);
             LyricTextB.BeginAnimation(OpacityProperty, null);
             LyricTextA.Opacity = 0;
@@ -760,6 +779,8 @@ public partial class MainWindow
         }
 
         // 2. Set new content
+        ++_lyricsLineTransitionVersion;
+        if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
         LyricsPlaceholderTitle.Text = title;
         LyricsPlaceholderArtist.Text = artist;
         LyricsPlaceholderProvider.Text = string.IsNullOrWhiteSpace(provider)
@@ -907,6 +928,29 @@ public partial class MainWindow
         return (position, info.IsPlaying);
     }
 
+    private ReadOnlySpan<long> EnsureLyricTimelineTicks()
+    {
+        var lines = _currentLyrics;
+        if (lines == null || lines.Count == 0)
+        {
+            _cachedLyricsTimelineRef = null;
+            return ReadOnlySpan<long>.Empty;
+        }
+
+        if (!ReferenceEquals(_cachedLyricsTimelineRef, lines) || _cachedLyricTimestampsTicks.Length != lines.Count)
+        {
+            var ticks = new long[lines.Count];
+            for (int i = 0; i < lines.Count; i++)
+            {
+                ticks[i] = lines[i].Time.Ticks;
+            }
+            _cachedLyricTimestampsTicks = ticks;
+            _cachedLyricsTimelineRef = lines;
+        }
+
+        return _cachedLyricTimestampsTicks;
+    }
+
     private void UpdateLyricsDisplay()
     {
         if (!_isLyricsActive || _isLyricsSearchVisible || _currentLyrics == null || _currentLyrics.Count == 0)
@@ -914,8 +958,12 @@ public partial class MainWindow
 
         var playback = GetLyricsPlayback();
         TimeSpan position = playback.Position;
-
-        int newIndex = FindLyricIndex(position);
+        ReadOnlySpan<long> timestamps = EnsureLyricTimelineTicks();
+        bool currentHasWords = _currentLyricIndex >= 0 &&
+            _currentLyricIndex < _currentLyrics.Count &&
+            _currentLyrics[_currentLyricIndex].Words is { Length: > 0 };
+        var eval = M10Native.EvalLyricTimeline(timestamps, position.Ticks, playback.Playing, currentHasWords);
+        int newIndex = eval.ActiveIndex;
 
         if (newIndex != _currentLyricIndex && newIndex >= 0)
         {
@@ -928,6 +976,10 @@ public partial class MainWindow
             _currentLyricIndex = newIndex;
             string lineText = _currentLyrics[newIndex].Text;
             AnimateLyricLine(lineText, transitionFromSearch: false, transitionFromPlaceholder: fromPlaceholder);
+            if (_currentLyrics[newIndex].Words is { Length: > 0 } && !currentHasWords)
+            {
+                eval = M10Native.EvalLyricTimeline(timestamps, position.Ticks, playback.Playing, hasWordKaraoke: true);
+            }
         }
         else if (newIndex < 0)
         {
@@ -961,33 +1013,23 @@ public partial class MainWindow
                 ShowLyricsPlaceholder(gapTitle, gapArtist, _lyricsProvider);
             }
         }
+
         _lyricWords.Update(position, playback.Playing);
+        if (_lyricsTimer != null && eval.NextWakeupMs > 0 &&
+            Math.Abs(_lyricsTimer.Interval.TotalMilliseconds - eval.NextWakeupMs) >= 4.0)
+        {
+            _lyricsTimer.Interval = TimeSpan.FromMilliseconds(eval.NextWakeupMs);
+        }
     }
 
     private int FindLyricIndex(TimeSpan position)
     {
         if (_currentLyrics == null || _currentLyrics.Count == 0) return -1;
-
-        if (position < _currentLyrics[0].Time) return -1;
-
-        int lo = 0, hi = _currentLyrics.Count - 1;
-        int result = 0;
-
-        while (lo <= hi)
-        {
-            int mid = (lo + hi) / 2;
-            if (_currentLyrics[mid].Time <= position)
-            {
-                result = mid;
-                lo = mid + 1;
-            }
-            else
-            {
-                hi = mid - 1;
-            }
-        }
-
-        return result;
+        return M10Native.EvalLyricTimeline(
+            EnsureLyricTimelineTicks(),
+            position.Ticks,
+            playing: false,
+            hasWordKaraoke: false).ActiveIndex;
     }
 
     private void AnimateLyricLine(
@@ -1005,7 +1047,7 @@ public partial class MainWindow
 
         // Apply edge fade mask only during transitions and remove when settled
         // so resting text rows are not dimmed.
-        _lyricsLayerFadeMask ??= AnimatedLyricsLayer.OpacityMask;
+        _lyricsLayerFadeMask ??= AnimatedLyricsLayer.OpacityMask ?? CreateLyricsLayerFadeMask();
         int transitionVersion = ++_lyricsLineTransitionVersion;
 
         // Track the incoming layer explicitly: a fast next line can arrive before
@@ -1055,12 +1097,14 @@ public partial class MainWindow
             return;
         }
 
-        AnimatedLyricsLayer.OpacityMask = _lyricsLayerFadeMask;
+        AnimatedLyricsLayer.OpacityMask = ShouldApplyLyricsEdgeFadeMask(outgoing, incoming, hasOutgoingText, startY)
+            ? _lyricsLayerFadeMask
+            : null;
 
         int fps = VNotch.Services.AnimationConfig.TargetFps;
         var outDur = new Duration(TimeSpan.FromMilliseconds(hasWordTiming ? 180 : 300));
         var inDur = new Duration(TimeSpan.FromMilliseconds(hasWordTiming ? 220 : 450));
-        double delayMs = 80;
+        double delayMs = 25;
         if (transitionFromSearch)
         {
             delayMs = 75;
@@ -1069,7 +1113,10 @@ public partial class MainWindow
         {
             delayMs = 110;
         }
-        if (hasWordTiming) delayMs = 0;
+        else if (hasWordTiming)
+        {
+            delayMs = 0;
+        }
 
         var inDelay = TimeSpan.FromMilliseconds(delayMs);
         var easeOut = _easeExpOut5;
@@ -1116,6 +1163,42 @@ public partial class MainWindow
 
     private static readonly ExponentialEase LyricsFadeOutEaseExp4In = CreateFrozenExponentialEase(4, EasingMode.EaseIn);
     private static readonly ExponentialEase LyricsRevealEaseExp6Out = CreateFrozenExponentialEase(6, EasingMode.EaseOut);
+
+    private bool ShouldApplyLyricsEdgeFadeMask(
+        TextBlock outgoing,
+        TextBlock incoming,
+        bool hasOutgoingText,
+        double slideOffset)
+    {
+        double layerHeight = AnimatedLyricsLayer.ActualHeight;
+        double layerWidth = AnimatedLyricsLayer.ActualWidth;
+        if (layerHeight <= 0 || layerWidth <= 0)
+        {
+            return false;
+        }
+
+        incoming.Measure(new Size(layerWidth, double.PositiveInfinity));
+        double inHeight = Math.Min(incoming.DesiredSize.Height, incoming.MaxHeight);
+        double outHeight = hasOutgoingText ? outgoing.ActualHeight : 0;
+        double maxTextHeight = Math.Max(inHeight, outHeight);
+        double verticalClearance = ((layerHeight - maxTextHeight) * 0.5) - Math.Abs(slideOffset);
+        return verticalClearance < 4.0;
+    }
+
+    private static LinearGradientBrush CreateLyricsLayerFadeMask()
+    {
+        var mask = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1)
+        };
+        mask.GradientStops.Add(new GradientStop(Colors.Transparent, 0.0));
+        mask.GradientStops.Add(new GradientStop(Colors.Black, 0.08));
+        mask.GradientStops.Add(new GradientStop(Colors.Black, 0.92));
+        mask.GradientStops.Add(new GradientStop(Colors.Transparent, 1.0));
+        mask.Freeze();
+        return mask;
+    }
 
     private static ExponentialEase CreateFrozenExponentialEase(double exponent, EasingMode mode)
     {
@@ -1265,6 +1348,8 @@ public partial class MainWindow
         {
             Dispatcher.Invoke(() =>
             {
+                ++_lyricsLineTransitionVersion;
+                if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
                 HideLyricsBlurBackgroundImmediately();
                 SyncExpandedMediaWidth(animate: false);
             });
@@ -1279,6 +1364,8 @@ public partial class MainWindow
 
         Dispatcher.Invoke(() =>
         {
+            ++_lyricsLineTransitionVersion;
+            if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
             int fps = VNotch.Services.AnimationConfig.TargetFps;
             HideLyricsSearchState(immediate: true);
 

@@ -32,6 +32,7 @@ internal sealed class SpotlightController : ISpotlightController, IAsyncDisposab
     private NotchSettings? _settings;
     private bool _disposed;
     private int _hostGeneration;
+    private Task _windowFlush = Task.CompletedTask;
 
     public bool IsHotkeyRegistered =>
         _nativeRegistered || (_keyboardHookHandle is { IsInvalid: false, IsClosed: false });
@@ -146,25 +147,15 @@ internal sealed class SpotlightController : ISpotlightController, IAsyncDisposab
         UpdateKeyboardHook();
     }
 
-    public void Dispose()
+    public Task ShutdownAsync()
     {
-        var window = _window;
         DisposeCore();
-        if (window != null)
-        {
-            Task.Run(() => FlushWindowPersistenceAsync(window)).Wait(TimeSpan.FromSeconds(5));
-        }
+        return _windowFlush;
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        var window = _window;
-        DisposeCore();
-        if (window != null)
-        {
-            await FlushWindowPersistenceAsync(window).ConfigureAwait(false);
-        }
-    }
+    public void Dispose() => ShutdownAsync().Wait(TimeSpan.FromSeconds(5));
+
+    public ValueTask DisposeAsync() => new(ShutdownAsync());
 
     private static bool HasAiConfigChanged(NotchSettings? previous, NotchSettings current)
     {
@@ -378,6 +369,8 @@ internal sealed class SpotlightController : ISpotlightController, IAsyncDisposab
             _window.OpenStateChanged -= Window_OpenStateChanged;
             _window.IsVisibleChanged -= Window_IsVisibleChanged;
             _window.Shutdown();
+            Task flush = FlushWindowPersistenceAsync(_window);
+            _windowFlush = _windowFlush.IsCompletedSuccessfully ? flush : Task.WhenAll(_windowFlush, flush);
             _window = null;
         }
     }

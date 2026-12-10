@@ -248,6 +248,76 @@ pub struct VnThumbnailEvalRequest {
 }
 const _: () = assert!(size_of::<VnThumbnailEvalRequest>() == 40);
 
+/// Single-pass artwork analysis request (`32` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnArtworkAnalyzeRequest {
+    /// Source BGRA32 pixel buffer.
+    pub pixels: *const u8,
+    /// Byte length of `pixels`.
+    pub byte_len: i32,
+    /// Source width in pixels.
+    pub width: i32,
+    /// Source height in pixels.
+    pub height: i32,
+    /// Source row stride in bytes.
+    pub stride: i32,
+    /// Reserved option flags (`0`).
+    pub flags: u32,
+    /// Explicit alignment padding (`0`).
+    #[allow(clippy::pub_underscore_fields, reason = "Explicit ABI alignment field")]
+    pub _pad0: u32,
+}
+const _: () = assert!(size_of::<VnArtworkAnalyzeRequest>() == 32);
+
+/// Combined downscale + blur / lyrics-brighten request (`88` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnDownscaleBlurRequest {
+    /// Source BGRA32 pixel buffer.
+    pub src_pixels: *const u8,
+    /// Destination packed BGRA32 buffer (`dst_width * dst_height * 4`).
+    pub dst_pixels: *mut u8,
+    /// Source byte length.
+    pub src_byte_len: i32,
+    /// Source width in pixels.
+    pub src_width: i32,
+    /// Source height in pixels.
+    pub src_height: i32,
+    /// Source row stride in bytes.
+    pub src_stride: i32,
+    /// Destination byte length.
+    pub dst_byte_len: i32,
+    /// Destination width in pixels.
+    pub dst_width: i32,
+    /// Destination height in pixels.
+    pub dst_height: i32,
+    /// Background box-blur radius.
+    pub bg_radius: i32,
+    /// Subject box-blur radius.
+    pub sub_radius: i32,
+    /// Number of blur passes.
+    pub passes: i32,
+    /// Background darken multiplier.
+    pub bg_darken: f32,
+    /// Subject brighten multiplier.
+    pub sub_brighten: f32,
+    /// Normalized subject center X.
+    pub center_x: f32,
+    /// Normalized subject center Y.
+    pub center_y: f32,
+    /// Normalized subject width.
+    pub sub_width: f32,
+    /// Normalized subject height.
+    pub sub_height: f32,
+    /// Mode (`0 = FastBlur`, `1 = SubjectBlur`, `2 = LyricsBrighten`).
+    pub mode: u32,
+    /// Explicit alignment padding (`0`).
+    #[allow(clippy::pub_underscore_fields, reason = "Explicit ABI alignment field")]
+    pub _pad0: u32,
+}
+const _: () = assert!(size_of::<VnDownscaleBlurRequest>() == 88);
+
 // ---------------------------------------------------------------------------
 // Boundary Validation & Error Mapping
 // ---------------------------------------------------------------------------

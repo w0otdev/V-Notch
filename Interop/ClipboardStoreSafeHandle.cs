@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
@@ -76,7 +77,7 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         });
     }
 
-    internal (ulong QueryId, M08Postcard.SearchPageResult Page) Search(string query, string category, int offset, int count, long nowUtcTicks)
+    internal (ulong QueryId, M08Postcard.SearchPageResult Page) Search(string query, string category, int offset, int count, long nowUtcTicks, bool includeArchived = false)
     {
         return UseHandle(rawHandle => M08Native.WithUtf8Pair(query, category, (qPtr, qLen, cPtr, cLen) =>
         {
@@ -89,6 +90,7 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
                 Offset = offset,
                 Count = count,
                 NowUtcTicks = nowUtcTicks,
+                SearchFlags = includeArchived ? 1 : 0,
             };
             int status = M08Native.vn_clipboard_store_search(rawHandle, &req, out ulong queryId, out var owned);
             try
@@ -141,6 +143,57 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
 
                 ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_get_content));
                 return owned.Len == 0 ? null : owned.AsSpan().ToArray();
+            }
+            finally
+            {
+                owned.Free();
+            }
+        });
+    }
+
+    internal System.Windows.Media.Imaging.BitmapSource? TryGetScaledPreviewBitmap(Guid id, int targetWidth, int targetHeight)
+    {
+        if (targetWidth <= 0 || targetHeight <= 0) return null;
+        return UseHandle(rawHandle =>
+        {
+            var req = CreateContentReq(id, 6u, targetWidth, targetHeight);
+            int status = M08Native.vn_clipboard_store_get_content(rawHandle, &req, out var owned);
+            try
+            {
+                if (status == (int)NativeStatus.InvalidArgument || status == (int)NativeStatus.Unauthorized)
+                {
+                    return null;
+                }
+
+                ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_get_content));
+                const int HeaderBytes = 16;
+                var span = owned.AsSpan();
+                if (span.Length <= HeaderBytes) return null;
+                int width = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span[..4]);
+                int height = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span.Slice(4, 4));
+                int dpiXMilli = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span.Slice(8, 4));
+                int dpiYMilli = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span.Slice(12, 4));
+                if (width <= 0 || height <= 0) return null;
+                int stride = checked(width * 4);
+                int pixelBytes = checked(stride * height);
+                if (span.Length < HeaderBytes + pixelBytes) return null;
+                double dpiX = dpiXMilli > 0 ? dpiXMilli / 1000.0 : 96.0;
+                double dpiY = dpiYMilli > 0 ? dpiYMilli / 1000.0 : 96.0;
+                fixed (byte* basePtr = span)
+                {
+                    var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(
+                        width,
+                        height,
+                        dpiX,
+                        dpiY,
+                        System.Windows.Media.PixelFormats.Pbgra32,
+                        null,
+                        (nint)(basePtr + HeaderBytes),
+                        pixelBytes,
+                        stride);
+                    bitmap.Freeze();
+                    return bitmap;
+                }
             }
             finally
             {
@@ -281,18 +334,43 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
 
     internal void Delete(byte mode, ReadOnlySpan<Guid> ids)
     {
-        byte[] idBytes = PackIds(ids);
         uint idCount = (uint)ids.Length;
-        UseHandle(rawHandle =>
+        byte[]? rented = null;
+        Span<byte> idBytes = ids.Length <= 16
+            ? stackalloc byte[256]
+            : (rented = ArrayPool<byte>.Shared.Rent(ids.Length * 16));
+        try
         {
-            fixed (byte* idsPtr = idBytes)
+            Span<byte> packed = idBytes[..(ids.Length * 16)];
+            for (int i = 0; i < ids.Length; i++)
             {
-                int status = M08Native.vn_clipboard_store_delete(
-                    rawHandle, mode, idBytes.Length == 0 ? null : idsPtr, idCount);
-                ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_delete));
-                return 0;
+                ids[i].TryWriteBytes(packed.Slice(i * 16, 16));
             }
-        });
+
+            bool added = false;
+            try
+            {
+                DangerousAddRef(ref added);
+                if (IsInvalid || IsClosed) throw new ObjectDisposedException(nameof(ClipboardStoreSafeHandle));
+                fixed (byte* idsPtr = packed)
+                {
+                    int status = M08Native.vn_clipboard_store_delete(
+                        (long)DangerousGetHandle(), mode, packed.IsEmpty ? null : idsPtr, idCount);
+                    ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_delete));
+                }
+            }
+            finally
+            {
+                if (added) DangerousRelease();
+            }
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
     internal void Prune(long nowUtcTicks, bool clearPublicUnpinned)
@@ -305,29 +383,52 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         });
     }
 
-    internal byte[] Update(uint op, Guid id, bool flag, ReadOnlySpan<byte> payload)
+    internal ClipboardEntry[] Snapshot(bool personal) =>
+        Update(11, Guid.Empty, personal, [], M08Postcard.DecodeEntries);
+
+    internal Dictionary<string, int> CategoryCounts() =>
+        Update(14, Guid.Empty, false, [], M08Postcard.DecodeCounts);
+
+    internal Guid[] EmptyTrayIds() =>
+        Update(12, Guid.Empty, false, [], M08Postcard.DecodeIds);
+
+    internal bool DeleteConfirmed(Guid[] ids) =>
+        Update(13, Guid.Empty, false, M08Postcard.EncodeIds(ids), static bytes => bytes[0] != 0);
+
+    private delegate T DecodeResponse<T>(ReadOnlySpan<byte> bytes);
+
+    internal byte[] Update(uint op, Guid id, bool flag, ReadOnlySpan<byte> payload) =>
+        Update(op, id, flag, payload, static bytes => bytes.ToArray());
+
+    private T Update<T>(uint op, Guid id, bool flag, ReadOnlySpan<byte> payload, DecodeResponse<T> decode)
     {
-        byte[] payloadArr = payload.IsEmpty ? [] : payload.ToArray();
-        return UseHandle(rawHandle =>
+        bool added = false;
+        try
         {
+            DangerousAddRef(ref added);
+            if (IsInvalid || IsClosed) throw new ObjectDisposedException(nameof(ClipboardStoreSafeHandle));
             var req = new M08Native.VnClipboardUpdateReq { Op = op, Flag = flag ? (byte)1 : (byte)0 };
             id.TryWriteBytes(new Span<byte>(req.IdUuid16, 16));
-            fixed (byte* payPtr = payloadArr)
+            fixed (byte* payPtr = payload)
             {
-                req.PayloadPostcard = payloadArr.Length == 0 ? null : payPtr;
-                req.PayloadLen = (uint)payloadArr.Length;
-                int status = M08Native.vn_clipboard_store_update(rawHandle, &req, out var owned);
+                req.PayloadPostcard = payload.IsEmpty ? null : payPtr;
+                req.PayloadLen = (uint)payload.Length;
+                int status = M08Native.vn_clipboard_store_update((long)DangerousGetHandle(), &req, out var owned);
                 try
                 {
                     ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_update));
-                    return owned.AsSpan().ToArray();
+                    return decode(owned.AsSpan());
                 }
                 finally
                 {
                     owned.Free();
                 }
             }
-        });
+        }
+        finally
+        {
+            if (added) DangerousRelease();
+        }
     }
 
     internal void ValidateImportPaths(string[] filePaths)

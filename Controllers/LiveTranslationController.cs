@@ -267,7 +267,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             var window = EnsureWindow();
             window.ShowSelection(selection, true);
             _ = TranslateAsync();
-        }, DispatcherPriority.Background);
+        }, DispatcherPriority.Normal);
     }
 
     internal TranslationWindow EnsureWindow()
@@ -378,10 +378,7 @@ internal sealed partial class LiveTranslationController : IDisposable
                 convertingCurrency = true;
                 try
                 {
-                    var currencyReq = new RustTranslationEngine.CurrencyConversionRequest(currency, source, _sourceCurrencyOverride);
-                    var converted = ReferenceEquals(_currencyRates, CurrencyRateService.Shared) && service.RustEngine is { } rustEngine
-                        ? await rustEngine.ConvertCurrencyAsync(price, currencyReq, token).WaitAsync(token)
-                        : await Task.Run(() => _currencyRates.ConvertAsync(price, currency, token), token).WaitAsync(token);
+                    var converted = await Task.Run(() => _currencyRates.ConvertAsync(price, currency, token), token).WaitAsync(token);
                     string amount = converted.Amount.ToString("N" + TranslationCurrencies.DecimalPlaces(currency), Loc.GetCulture());
                     result = new TranslationResult((converted.Rate == null ? "" : "≈ ") + amount + " " + currency, source, target, false) { Currency = converted };
                 }
@@ -402,18 +399,31 @@ internal sealed partial class LiveTranslationController : IDisposable
                 if (!store.IsInstalled) throw new TranslationException("translation.modelMissing");
                 // Dismissal cancels this request, while the shared model preparation finishes.
                 Task preparation = PrepareModelAsync();
+                string? latestPreview = null;
+                int previewQueued = 0;
+                void ForwardPreview(string partial)
+                {
+                    if (_disposed || version != _requestVersion || string.IsNullOrEmpty(partial)) return;
+                    Interlocked.Exchange(ref latestPreview, partial);
+                    if (Interlocked.Exchange(ref previewQueued, 1) != 0) return;
+                    window.Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
+                    {
+                        Interlocked.Exchange(ref previewQueued, 0);
+                        string? textToShow = Volatile.Read(ref latestPreview);
+                        if (!_disposed && version == _requestVersion && window.IsVisible && !string.IsNullOrEmpty(textToShow))
+                            window.ShowPreview(textToShow);
+                    });
+                }
                 result = await Task.Run(async () =>
                 {
                     await preparation.WaitAsync(token).ConfigureAwait(false);
-                    // Present the validated answer once. Revealing provisional token
-                    // batches creates a separate fade every few words and cannot form
-                    // one uninterrupted beginning-to-end reveal.
                     return await service.TranslateAfterLanguageCheckAsync(
-                        new LocalTranslationService.TranslationRequest(text, source, target, language), token).ConfigureAwait(false);
+                        new LocalTranslationService.TranslationRequest(text, source, target, language, ForwardPreview), token).ConfigureAwait(false);
                 }, token).WaitAsync(token);
             }
             result = result with { InputTruncated = result.InputTruncated || inputTruncated, InstantPresentation = service.InstantPresentation };
-            await window.WaitForEntranceAsync(token);
+            if (!(window.IsVisible && (result.IsCached || result.Currency != null || result.InstantPresentation)))
+                await window.WaitForEntranceAsync(token);
             if (!_disposed && version == _requestVersion && window.IsVisible) window.ShowResult(result);
         }
         catch (OperationCanceledException) { if (!_disposed && version == _requestVersion && request.IsCancellationRequested) window.SetStatus("translation.timedOut"); }

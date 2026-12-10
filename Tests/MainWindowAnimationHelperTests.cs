@@ -18,6 +18,137 @@ public sealed class MainWindowAnimationHelperTests
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic;
 
     [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    public void ControlCenterIconsHonorIndependentVisibility(bool network, bool display, bool settingsButton) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool previousMotion = AnimationConfig.ReduceMotion;
+        try
+        {
+            AnimationConfig.SetReduceMotion(true);
+            await using var fixture = CreateFixture();
+            var window = fixture.Window;
+            var settings = Field<NotchSettings>(window, "_settings");
+            settings.ShowBatteryIndicator = false;
+            settings.ShowNetworkIndicator = network;
+            settings.ShowDisplayIndicator = display;
+            settings.ShowSettingsButton = settingsButton;
+            settings.ShowBatteryPercentage = false;
+            settings.ControlCenterOrder = "settings,display,network,battery";
+            Set(window, "_isUpdateAvailable", false);
+            Invoke(window, "AnimateStatusBarReveal", true);
+            Assert.Equal(network ? Visibility.Visible : Visibility.Collapsed, window.NetworkStatusButton.Visibility);
+            Assert.Equal(network, window.NetworkStatusButton.IsHitTestVisible);
+            Assert.Equal(display ? Visibility.Visible : Visibility.Collapsed, window.DisplayStatusButton.Visibility);
+            Assert.Equal(display, window.DisplayStatusButton.IsHitTestVisible);
+            Assert.Equal(settingsButton ? Visibility.Visible : Visibility.Collapsed, window.SettingsButton.Visibility);
+            Assert.Equal(settingsButton, window.SettingsButton.IsHitTestVisible);
+            Assert.Equal(network || display || settingsButton, window.ExpandedStatusBarHost.IsHitTestVisible);
+            Assert.Equal(0, Grid.GetColumn(window.SharedSettingsHost));
+            Assert.Equal(1, Grid.GetColumn(window.DisplayStatusButton));
+            Assert.Equal(2, Grid.GetColumn(window.NetworkStatusButton));
+            Assert.Equal(3, Grid.GetColumn(window.WirelessBatteryStrip));
+            Assert.Equal(4, Grid.GetColumn(window.BatteryControlsHost));
+            Assert.Equal(Visibility.Collapsed, window.WirelessBatteryStrip.Visibility);
+            Assert.False(window.WirelessBatteryStrip.IsHitTestVisible);
+            Assert.Equal(Visibility.Collapsed, window.BatteryPercent.Visibility);
+        }
+        finally { AnimationConfig.SetReduceMotion(previousMotion); }
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ControlCenterReorderContinuesFromRenderedPositionsAndHonorsReducedMotion(bool reduced) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool previousMotion = AnimationConfig.ReduceMotion;
+        bool? previousClientAnimation = AnimationConfig.ClientAreaAnimationOverride;
+        try
+        {
+            AnimationConfig.SetReduceMotion(true);
+            AnimationConfig.ClientAreaAnimationOverride = true;
+            await using var fixture = CreateFixture();
+            var window = fixture.Window;
+            var settings = Field<NotchSettings>(window, "_settings");
+            settings.ControlCenterOrder = NotchSettings.DefaultControlCenterOrder;
+            settings.ShowBatteryIndicator = settings.ShowNetworkIndicator = settings.ShowDisplayIndicator = settings.ShowSettingsButton = true;
+            window.ShowActivated = false;
+            window.Opacity = 0;
+            BackgroundTestWindows.ProtectInput(window);
+            window.Show();
+            Field<VNotch.Controllers.NotchTransitionCoordinator>(window, "_transitionCoordinator")
+                .ForceState(NotchView.Media, NotchShapeState.Expanded, "ControlCenterReorderTest");
+            Invoke(window, "AnimateStatusBarReveal", true);
+            window.UpdateLayout();
+            Assert.True(window.StatusBar.IsVisible);
+            var controls = new FrameworkElement[] { window.BatterySection, window.NetworkStatusButton, window.DisplayStatusButton, window.SharedSettingsHost };
+            var offsets = new[] { window.BatteryTranslate, window.NetworkStatusTranslate, window.DisplayStatusTranslate, window.SettingsHostReorderTranslate };
+            double[] Positions() => controls.Select(control => control.TranslatePoint(new Point(), window).X).ToArray();
+            AnimationConfig.SetReduceMotion(reduced);
+            var previous = settings.Clone();
+            var before = Positions();
+            settings.ControlCenterOrder = "settings,display,network,battery";
+            Invoke(window, "ApplyControlCenterSettings", previous);
+            if (!reduced)
+            {
+                AssertPositions(before, Positions());
+                double initialOffset = Math.Abs(window.BatteryTranslate.X);
+                Assert.True(initialOffset > 1);
+                await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.BatteryTranslate.X) < initialOffset * 0.8
+                    && Math.Abs(window.BatteryTranslate.X) > 0.5, "icons slide through intermediate positions", ct);
+                previous = settings.Clone();
+                before = Positions();
+                settings.ControlCenterOrder = NotchSettings.DefaultControlCenterOrder;
+                Invoke(window, "ApplyControlCenterSettings", previous);
+                AssertPositions(before, Positions());
+                Invoke(window, "ApplyControlCenterLayout", false);
+                Assert.Contains(offsets, offset => offset.HasAnimatedProperties);
+                await WpfFrameWaiter.UntilAsync(() => offsets.All(offset => !offset.HasAnimatedProperties), "reordered icons settle and release clocks", ct);
+            }
+            window.UpdateLayout();
+            Assert.All(offsets, offset => Assert.Equal(0, offset.X));
+            var final = Positions();
+            Assert.True(reduced ? final[3] < final[2] && final[2] < final[1] && final[1] < final[0]
+                : final[0] < final[1] && final[1] < final[2] && final[2] < final[3]);
+        }
+        finally
+        {
+            AnimationConfig.SetReduceMotion(previousMotion);
+            AnimationConfig.ClientAreaAnimationOverride = previousClientAnimation;
+        }
+    });
+
+    private static void AssertPositions(double[] expected, double[] actual)
+    {
+        for (int i = 0; i < expected.Length; i++)
+            Assert.InRange(Math.Abs(expected[i] - actual[i]), 0, 0.25);
+    }
+
+    [Fact]
+    public void CompactSettingsPreviewHidesStatusIconsAndClearsReorderOffsets() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        Field<VNotch.Controllers.NotchTransitionCoordinator>(window, "_transitionCoordinator")
+            .ForceState(NotchView.Compact, NotchShapeState.Collapsed, "CompactControlCenterTest");
+        window.StatusBar.Visibility = window.ExpandedStatusBarHost.Visibility = Visibility.Visible;
+        var offsets = new[] { window.BatteryTranslate, window.NetworkStatusTranslate, window.DisplayStatusTranslate, window.SettingsHostReorderTranslate };
+        foreach (var offset in offsets)
+        {
+            offset.X = 24;
+            offset.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(24, 0, TimeSpan.FromSeconds(1)));
+        }
+        Invoke(window, "ApplyControlCenterSettings", Field<NotchSettings>(window, "_settings").Clone());
+        Assert.Equal(Visibility.Collapsed, window.StatusBar.Visibility);
+        Assert.Equal(Visibility.Collapsed, window.ExpandedStatusBarHost.Visibility);
+        Assert.All(offsets, offset => Assert.Equal(0, offset.X));
+        Invoke(window, "AnimateStatusBarReveal", true);
+        Assert.Equal(Visibility.Visible, window.StatusBar.Visibility);
+    });
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void SkipArrowsReturnToTheirOriginalPositionAndVisibilityAfterEachAnimation(bool next) => SharedStaTestRunner.RunAsync(async ct =>
@@ -156,7 +287,7 @@ public sealed class MainWindowAnimationHelperTests
         Assert.Equal(1.22, ((ScaleTransform)labels.Children[0]).ScaleX);
         Assert.Equal(3, ((TranslateTransform)labels.Children[1]).Y);
         if (blur) Assert.Equal(4, Assert.IsType<System.Windows.Media.Effects.BlurEffect>(window.MediaPlayback.MediaControls.Effect).Radius);
-        else Assert.Null(window.MediaPlayback.MediaControls.Effect);
+        else Assert.IsType<System.Windows.Media.Effects.DropShadowEffect>(window.MediaPlayback.MediaControls.Effect);
         Invoke(window, "AnimateProgressBarHover", false);
         await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.MediaPlayback.ProgressBarBg.Height - 4) < 1e-6 && Math.Abs(window.MediaPlayback.ProgressBarMainScale.ScaleX - 1) < 1e-6 && Math.Abs(window.MediaPlayback.MediaControls.Opacity - 1) < 1e-6, "progress hover restored", ct);
         Assert.Equal(2, window.MediaPlayback.ProgressBarClip.RadiusY);
@@ -165,7 +296,7 @@ public sealed class MainWindowAnimationHelperTests
         Field<NotchSettings>(window, "_settings").EnableBlurEffects = false;
         window.MediaPlayback.EnableBlurEffects = false;
         Invoke(window, "AnimateProgressBarHover", true);
-        Assert.Null(window.MediaPlayback.MediaControls.Effect);
+        Assert.IsType<System.Windows.Media.Effects.DropShadowEffect>(window.MediaPlayback.MediaControls.Effect);
     });
 
     [Theory]
@@ -185,6 +316,8 @@ public sealed class MainWindowAnimationHelperTests
         await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.SettingsRotate.Angle - 45) < 1e-6 && Math.Abs(window.SettingsScale.ScaleX - 1) < 1e-6, "status icons revealed", ct);
         Assert.Equal(battery ? Visibility.Visible : Visibility.Collapsed, window.BatterySection.Visibility);
         Assert.Equal(battery, window.BatterySection.IsHitTestVisible);
+        Assert.Equal(battery, window.WirelessBatteryStrip.IsHitTestVisible);
+        Assert.Equal(battery ? Visibility.Visible : Visibility.Collapsed, window.WirelessBatteryStrip.Visibility);
         Assert.Equal(island ? 5 : 0, window.NavIconsTranslate.Y);
         Assert.Equal(1, window.UpdateNotificationButton.Opacity);
         Assert.True(window.UpdateNotificationButton.IsHitTestVisible);

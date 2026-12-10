@@ -328,6 +328,7 @@ public partial class MainWindow
         }
 
         _cameraPreviewMorphPending = false;
+        ApplyCameraCornerRadius(true);
         int token = _camera.FadeToken;
         var morphDuration = new Duration(TimeSpan.FromMilliseconds(CameraMorphInMs));
         var overlayDuration = new Duration(TimeSpan.FromMilliseconds(CameraOverlayOutMs));
@@ -424,7 +425,7 @@ public partial class MainWindow
 
     private void CameraSection_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (CameraContent == null || CameraContent.Visibility != Visibility.Visible || CameraContent.Opacity < 0.01)
+        if (CameraContent == null || CameraContent.Visibility != Visibility.Visible)
         {
             return;
         }

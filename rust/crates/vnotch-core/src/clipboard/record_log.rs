@@ -42,6 +42,7 @@ pub enum RecordReadStatus {
 /// Persistent `VNCLOG1` record log context caching the expanded `Aes256Gcm` schedule and scratch.
 pub struct RecordLog {
     root: PathBuf,
+    abs_root: Option<PathBuf>,
     protector: Arc<dyn SecretProtector>,
     replacer: Option<Arc<dyn FileReplacer>>,
     cipher: Option<Aes256Gcm>,
@@ -57,8 +58,10 @@ impl RecordLog {
         protector: Arc<dyn SecretProtector>,
         replacer: Option<Arc<dyn FileReplacer>>,
     ) -> Self {
+        let abs_root = normalize_lexical_path(&root).ok();
         Self {
             root,
+            abs_root,
             protector,
             replacer,
             cipher: None,
@@ -78,7 +81,13 @@ impl RecordLog {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] if `path` escapes `root` or is invalid.
     pub fn validate_child_path(&self, path: &Path) -> Result<PathBuf, VnCoreError> {
-        let abs_root = normalize_lexical_path(&self.root)?;
+        let owned_root;
+        let abs_root = if let Some(ref cached) = self.abs_root {
+            cached
+        } else {
+            owned_root = normalize_lexical_path(&self.root)?;
+            &owned_root
+        };
         let abs_target = if path.is_absolute() {
             normalize_lexical_path(path)?
         } else {
@@ -359,8 +368,18 @@ impl RecordLog {
             .cipher
             .as_ref()
             .ok_or_else(|| VnCoreError::Failure("cipher uninitialized".to_owned()))?;
-        let _ = decrypt_record_slice(cipher, header, commit, &mut self.scratch[..commit_size])?;
+        let res = decrypt_record_slice(cipher, header, commit, &mut self.scratch[..commit_size]);
+        self.maybe_shrink_scratch();
+        let _ = res?;
         Ok(())
+    }
+
+    fn maybe_shrink_scratch(&mut self) {
+        if self.scratch.capacity() > 65_536 {
+            self.scratch.zeroize();
+            self.scratch.clear();
+            self.scratch.shrink_to(65_536);
+        }
     }
 
     fn replace_file(&mut self, full: &Path, plain: &[u8]) -> Result<(), VnCoreError> {
@@ -422,7 +441,7 @@ impl RecordLog {
         if previous.generation == 0 {
             write_initial_header_pages(file, &header.file_id)?;
         }
-        write_record_and_commit(
+        let res = write_record_and_commit(
             file,
             &mut self.scratch[..total_rec_len],
             &CommitWriteSpec {
@@ -431,7 +450,9 @@ impl RecordLog {
                 padded_size,
                 next_gen,
             },
-        )
+        );
+        self.maybe_shrink_scratch();
+        res
     }
 
     fn encrypt_record_into_scratch(

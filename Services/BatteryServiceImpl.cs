@@ -77,34 +77,8 @@ public sealed partial class BatteryServiceImpl : IBatteryService, IDisposable
         }).ConfigureAwait(false);
     }
 
-    internal static BatteryInfo SelectSource(
-        BatteryInfo system,
-        string deviceId,
-        IReadOnlyList<BatteryDevice> devices)
-    {
-        if (string.IsNullOrEmpty(deviceId))
-        {
-            return system;
-        }
-
-        bool automatic = deviceId == NotchSettings.AutoBluetoothBatteryDeviceId;
-        BatteryDevice? device = automatic
-            ? devices.FirstOrDefault(candidate => candidate.HasReading)
-            : devices.FirstOrDefault(candidate => string.Equals(candidate.Id, deviceId, StringComparison.OrdinalIgnoreCase));
-        if (automatic && device == null)
-        {
-            return system;
-        }
-
-        return new BatteryInfo
-        {
-            DeviceId = device?.Id ?? deviceId,
-            DeviceName = device?.Name ?? deviceId,
-            Percentage = device?.HasReading == true ? device.Percentage : -1,
-            HasBattery = device?.HasReading == true,
-            IsBatterySaver = system.IsBatterySaver,
-        };
-    }
+    internal static BatteryInfo SelectSource(BatteryInfo system, string deviceId, IReadOnlyList<BatteryDevice> devices) =>
+        BatterySelectionNative.Select(system, deviceId, devices);
 
     internal static void ApplySystemPowerStatus(BatteryInfo info, SystemPowerStatus status)
     {

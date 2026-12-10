@@ -54,6 +54,9 @@ public partial class SpotlightWindow : Window
     private int _launchGeneration;
     private bool _resultsDimmed;
     private bool _escBadgeVisible = true;
+    private int _escBadgeGeneration;
+    private bool _inReturnHandoff;
+    private bool _openedOnDifferentMonitor;
     private System.Windows.Controls.Border? _selectionGlide;
     private TranslateTransform? _glideTransform;
     private bool _glideVisible;
@@ -246,6 +249,7 @@ public partial class SpotlightWindow : Window
         // A restored query can publish instant results synchronously from the
         _entranceActive = !AnimationConfig.ReduceMotion;
         _viewModel.Reset();
+        _viewModel.StartWarmupInBackground();
         _pendingLaunchQuery = null;
         ClearLaunchFailure();
         SetResultsDimmed(false, animate: false);
@@ -292,14 +296,21 @@ public partial class SpotlightWindow : Window
             IntPtr hwnd = EnsureHwnd();
             // Reserve content against the same inner width used after the morph.
             Shell.BorderThickness = new Thickness(IsLiquidGlassEnabled ? 0 : 1);
-            UpdateLayout();
             FocusSearchBox(generation);
             PrepareEntranceContentReservation();
 
             var target = GetSpotlightTarget();
+            bool sameMonitorAsNotch = IsSameMonitorAsNotch(target);
+            _openedOnDifferentMonitor = !sameMonitorAsNotch;
+            if (hwnd != IntPtr.Zero && target.HasPhysicalBounds && MorphHostOverride == null &&
+                GetMonitorForHwnd(hwnd) != target.Monitor)
+            {
+                SetPhysicalWindowPosition(hwnd, target.PhysicalLeft, target.PhysicalTop);
+                target = target with { Left = Left, Top = Top };
+            }
             Action startEntrance = PrepareEntrance(
-                target.Left,
-                target.Top,
+                target,
+                sameMonitorAsNotch,
                 generation);
             UpdateLayout();
             _liquidGlass?.SetLiveRegion(GetGlassCaptureRegion());
@@ -609,6 +620,7 @@ public partial class SpotlightWindow : Window
         _liquidGlass?.ClearLiveRegion();
         RetainGlassForReopen();
         CompositionTarget.Rendering -= OnLiquidGlassFrameUpdate;
+        StopAiAmbientGlow();
 
         // Hide() used to return activation to the previous foreground app.
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
@@ -799,11 +811,11 @@ public partial class SpotlightWindow : Window
         if (AnimationConfig.ReduceMotion) return;
 
         var caretGlowBurst = new DoubleAnimationUsingKeyFrames();
-        caretGlowBurst.KeyFrames.Add(new LinearDoubleKeyFrame(10, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(0))));
-        caretGlowBurst.KeyFrames.Add(new EasingDoubleKeyFrame(18, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(35)), new CubicEase { EasingMode = EasingMode.EaseOut }));
-        caretGlowBurst.KeyFrames.Add(new EasingDoubleKeyFrame(10, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(140)), new QuadraticEase { EasingMode = EasingMode.EaseOut }));
+        caretGlowBurst.KeyFrames.Add(new LinearDoubleKeyFrame(0.65, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(0))));
+        caretGlowBurst.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(35)), new CubicEase { EasingMode = EasingMode.EaseOut }));
+        caretGlowBurst.KeyFrames.Add(new EasingDoubleKeyFrame(0.65, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(140)), new QuadraticEase { EasingMode = EasingMode.EaseOut }));
         Timeline.SetDesiredFrameRate(caretGlowBurst, AnimationConfig.TargetFps);
-        CaretGlow.BeginAnimation(DropShadowEffect.BlurRadiusProperty, caretGlowBurst);
+        CaretGlow.BeginAnimation(DropShadowEffect.OpacityProperty, caretGlowBurst);
 
     }
 
@@ -1715,6 +1727,8 @@ public partial class SpotlightWindow : Window
         ClearLaunchFailure();
         FailureText.Text = message;
         FailureBar.Visibility = Visibility.Visible;
+        RefreshStatus();
+        ScheduleContentResize();
         PlayShake();
         int generation = ++_failureGeneration;
         var timer = new UiScheduledTimer { Interval = FailureDisplayTime };
@@ -1725,6 +1739,11 @@ public partial class SpotlightWindow : Window
             if (generation != _failureGeneration || !ReferenceEquals(timer, _failureTimer)) return;
             _failureTimer = null;
             FailureBar.Visibility = Visibility.Collapsed;
+            if (IsSpotlightOpen && !_isClosing)
+            {
+                RefreshStatus();
+                ScheduleContentResize();
+            }
         };
         _failureTimer = timer;
         timer.Start();
@@ -1738,6 +1757,7 @@ public partial class SpotlightWindow : Window
         _failureTimer = null;
         if (FailureBar.Visibility != Visibility.Visible) return;
         FailureBar.Visibility = Visibility.Collapsed;
+        if (IsSpotlightOpen && !_isClosing) ScheduleContentResize();
     }
 
     private void PlayShake()
@@ -1819,7 +1839,14 @@ public partial class SpotlightWindow : Window
         });
     }
 
-    private void UpdateSelectionGlide()
+    private void ResultsListScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (Math.Abs(e.VerticalChange) > 0.01) UpdateSelectionGlideCore(animate: false);
+    }
+
+    private void UpdateSelectionGlide() => UpdateSelectionGlideCore(animate: true);
+
+    private void UpdateSelectionGlideCore(bool animate)
     {
         if (!EnsureGlideParts()) return;
 
@@ -1846,7 +1873,7 @@ public partial class SpotlightWindow : Window
         _selectionGlide.Height = height;
         _glideTransform!.X = position.X;
 
-        if (_glideVisible && !AnimationConfig.ReduceMotion)
+        if (_glideVisible && animate && !AnimationConfig.ReduceMotion)
         {
             // A To-only animation departs from the current animated value, so
             var glide = new DoubleAnimation(position.Y, TimeSpan.FromMilliseconds(260))
@@ -1943,7 +1970,29 @@ public partial class SpotlightWindow : Window
             return;
         }
 
-        // The transparent prefix mirrors what the TextBox displays so the dim
+        if (SearchBox.HorizontalOffset > 0.5)
+        {
+            AutocompleteText.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        Rect caretRect = GetSearchBoxCaretRect(query.Length, query.Length);
+        if (!caretRect.IsEmpty && double.IsFinite(caretRect.Right))
+        {
+            if (SearchBox.ActualWidth > 0 && caretRect.Right >= SearchBox.ActualWidth - 4)
+            {
+                AutocompleteText.Visibility = Visibility.Collapsed;
+                return;
+            }
+            AutocompleteTypedRun.FontSize = 0.01;
+            AutocompleteText.Margin = new Thickness(Math.Max(0, caretRect.Right), 2, 0, 0);
+        }
+        else
+        {
+            AutocompleteTypedRun.ClearValue(System.Windows.Documents.TextElement.FontSizeProperty);
+            AutocompleteText.Margin = new Thickness(7, 2, 0, 0);
+        }
+
         AutocompleteTypedRun.Text = query;
         AutocompleteSuffixRun.Text = title.Substring(query.Length);
         AutocompleteText.Visibility = Visibility.Visible;
@@ -1988,7 +2037,8 @@ public partial class SpotlightWindow : Window
                           || (hasQuery && !hasResults && !searchPending
                               && (_viewModel.IsWindowsSearchUnavailable || _viewModel.HasNoResults));
         bool isSearchingInFlight = hasQuery && searchPending && _contentShown;
-        bool showContent = hasResults || showStatus || isSearchingInFlight;
+        bool showFailure = FailureBar.Visibility == Visibility.Visible;
+        bool showContent = hasResults || showStatus || isSearchingInFlight || showFailure;
 
         // Children first: the reveal/resize animations below measure the
         if (!_quickActionsOpen) ResultsList.Visibility = (hasResults || (isSearchingInFlight && !showStatus)) ? Visibility.Visible : Visibility.Collapsed;
@@ -2433,16 +2483,36 @@ public partial class SpotlightWindow : Window
     {
         if (_escBadgeVisible == visible) return;
         _escBadgeVisible = visible;
+        int generation = ++_escBadgeGeneration;
         double target = visible ? 1 : 0;
+        if (visible)
+        {
+            EscBadge.Visibility = Visibility.Visible;
+            EscBadge.IsHitTestVisible = true;
+        }
+        else
+        {
+            EscBadge.IsHitTestVisible = false;
+        }
+
         if (AnimationConfig.ReduceMotion)
         {
             EscBadge.BeginAnimation(OpacityProperty, null);
             EscBadge.Opacity = target;
+            if (!visible) EscBadge.Visibility = Visibility.Collapsed;
             return;
         }
 
         var fade = CreateAnimation(EscBadge.Opacity, target, TimeSpan.FromMilliseconds(140),
             new QuadraticEase { EasingMode = EasingMode.EaseOut });
+        if (!visible)
+        {
+            fade.Completed += (_, _) =>
+            {
+                if (generation == _escBadgeGeneration && !_escBadgeVisible)
+                    EscBadge.Visibility = Visibility.Collapsed;
+            };
+        }
         EscBadge.BeginAnimation(OpacityProperty, fade);
     }
 
@@ -2478,7 +2548,42 @@ public partial class SpotlightWindow : Window
         }
     }
 
-    private (double Left, double Top) GetSpotlightTarget()
+    private readonly record struct SpotlightTargetPlacement(
+        double Left,
+        double Top,
+        int PhysicalLeft,
+        int PhysicalTop,
+        IntPtr Monitor,
+        bool HasPhysicalBounds);
+
+    private static IntPtr GetMonitorForHwnd(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out RECT rect)) return IntPtr.Zero;
+        var center = new POINT
+        {
+            X = rect.Left + (rect.Right - rect.Left) / 2,
+            Y = rect.Top + (rect.Bottom - rect.Top) / 2
+        };
+        return MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+    }
+
+    private static void SetPhysicalWindowPosition(IntPtr hwnd, int leftPx, int topPx)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        SetWindowPos(hwnd, IntPtr.Zero, leftPx, topPx, 0, 0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+    }
+
+    private bool IsSameMonitorAsNotch(SpotlightTargetPlacement target)
+    {
+        if (MorphHostOverride != null || target.Monitor == IntPtr.Zero) return true;
+        if (Owner is not Window ownerWindow) return true;
+        IntPtr ownerHwnd = new WindowInteropHelper(ownerWindow).Handle;
+        IntPtr notchMonitor = GetMonitorForHwnd(ownerHwnd);
+        return notchMonitor == IntPtr.Zero || notchMonitor == target.Monitor;
+    }
+
+    private SpotlightTargetPlacement GetSpotlightTarget()
     {
         POINT point;
         if (!GetCursorPos(out point))
@@ -2491,28 +2596,37 @@ public partial class SpotlightWindow : Window
         if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info))
         {
             Rect workArea = SystemParameters.WorkArea;
-            return (workArea.Left + (workArea.Width - Width) / 2.0,
-                workArea.Top + Math.Max(72, workArea.Height * 0.18) - Shell.Margin.Top);
+            double fallbackLeft = workArea.Left + (workArea.Width - Width) / 2.0;
+            double fallbackTop = workArea.Top + Math.Max(72, workArea.Height * 0.18) - Shell.Margin.Top;
+            return new SpotlightTargetPlacement(fallbackLeft, fallbackTop, 0, 0, IntPtr.Zero, HasPhysicalBounds: false);
         }
 
-        double scale = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0
+        double scale = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 && dpiX > 0
             ? dpiX / 96.0
             : 1.0;
         int width = (int)Math.Round(Width * scale);
         int left = info.rcWork.Left + (info.rcWork.Right - info.rcWork.Left - width) / 2;
         int top = info.rcWork.Top + Math.Max((int)Math.Round(72 * scale),
-            (int)Math.Round((info.rcWork.Bottom - info.rcWork.Top) * 0.18));
-        return (left / scale, top / scale - Shell.Margin.Top);
+            (int)Math.Round((info.rcWork.Bottom - info.rcWork.Top) * 0.18))
+            - (int)Math.Round(Shell.Margin.Top * scale);
+        return new SpotlightTargetPlacement(left / scale, top / scale, left, top, monitor, HasPhysicalBounds: true);
     }
 
-    private Action PrepareEntrance(double finalLeft, double finalTop, int generation)
+    private Action PrepareEntrance(SpotlightTargetPlacement target, bool allowNotchMorph, int generation)
     {
+        double finalLeft = target.Left;
+        double finalTop = target.Top;
         if (AnimationConfig.ReduceMotion)
         {
             AnimateGlassReadability(true, animate: false);
             ResetNotchMorphSnapshot();
-            Left = finalLeft;
-            Top = finalTop;
+            if (target.HasPhysicalBounds && _hwnd != IntPtr.Zero && MorphHostOverride == null)
+                SetPhysicalWindowPosition(_hwnd, target.PhysicalLeft, target.PhysicalTop);
+            else
+            {
+                Left = finalLeft;
+                Top = finalTop;
+            }
             Shell.Opacity = 1;
             Shell.Visibility = Visibility.Visible;
             ShellScale.ScaleX = ShellScale.ScaleY = 1;
@@ -2522,7 +2636,10 @@ public partial class SpotlightWindow : Window
             ContentTranslate.Y = 0;
             RestoreShadow();
             // Commit the final no-motion frame before handing source visibility
-            return () => SetNotchMorphActive(true);
+            return () =>
+            {
+                if (allowNotchMorph) SetNotchMorphActive(true);
+            };
         }
 
         _entranceActive = true;
@@ -2538,9 +2655,10 @@ public partial class SpotlightWindow : Window
         double startShellHeight = finalShellHeight * 0.82;
         double startTopRadius = 10;
         double startBottomRadius = 10;
-        bool morphsFromNotch = TryGetNotchRect(out var notch);
-        if (morphsFromNotch)
+        bool morphsFromNotch = false;
+        if (allowNotchMorph && TryGetNotchRect(out var notch))
         {
+            morphsFromNotch = true;
             startShellWidth = notch.Width;
             startShellHeight = notch.Height;
             startTopRadius = Math.Max(0, notch.TopCornerRadius);
@@ -2571,8 +2689,17 @@ public partial class SpotlightWindow : Window
         }
 
         // Seed bases from the first rendered frame. WPF does not apply a new
-        Left = startLeft;
-        Top = startTop;
+        if (!morphsFromNotch && target.HasPhysicalBounds && _hwnd != IntPtr.Zero && MorphHostOverride == null)
+        {
+            SetPhysicalWindowPosition(_hwnd, target.PhysicalLeft, target.PhysicalTop);
+            startLeft = finalLeft = Left;
+            startTop = finalTop = Top;
+        }
+        else
+        {
+            Left = startLeft;
+            Top = startTop;
+        }
         Shell.Opacity = 1;
         // If capture failed, leave the real source unobscured until the render
         Shell.Visibility = !morphsFromNotch || hasNotchSnapshot || IsLiquidGlassEnabled
@@ -2591,6 +2718,11 @@ public partial class SpotlightWindow : Window
             if (ShellLeftEar != null) { ShellLeftEar.Opacity = 0; ShellLeftEar.Visibility = Visibility.Collapsed; }
             if (ShellRightEar != null) { ShellRightEar.Opacity = 0; ShellRightEar.Visibility = Visibility.Collapsed; }
         }
+        else
+        {
+            if (ShellLeftEar != null) ShellLeftEar.Visibility = Visibility.Visible;
+            if (ShellRightEar != null) ShellRightEar.Visibility = Visibility.Visible;
+        }
         ShellContent.Opacity = 0;
         ContentTranslate.Y = 8;
         // Keep text laid out at its destination width while the shell expands.
@@ -2604,8 +2736,12 @@ public partial class SpotlightWindow : Window
             MorphDuration, morphEase, synchronizedMorph: true);
         var expandHeight = CreateAnimation(startShellHeight, finalShellHeight,
             MorphDuration, morphEase, synchronizedMorph: true);
-        var moveLeft = CreateAnimation(startLeft, finalLeft, MorphDuration, morphEase, synchronizedMorph: true);
-        var moveTop = CreateAnimation(startTop, finalTop, MorphDuration, morphEase, synchronizedMorph: true);
+        DoubleAnimation? moveLeft = morphsFromNotch
+            ? CreateAnimation(startLeft, finalLeft, MorphDuration, morphEase, synchronizedMorph: true)
+            : null;
+        DoubleAnimation? moveTop = morphsFromNotch
+            ? CreateAnimation(startTop, finalTop, MorphDuration, morphEase, synchronizedMorph: true)
+            : null;
         var corner = CreateAnimation(startBottomRadius, ExpandedCornerRadius, MorphDuration, morphEase, synchronizedMorph: true);
         var cornerTop = CreateAnimation(startTopRadius, ExpandedCornerRadius, MorphDuration, morphEase, synchronizedMorph: true);
 
@@ -2645,13 +2781,13 @@ public partial class SpotlightWindow : Window
             expandWidth.Completed += (_, _) =>
             {
                 if (generation != _animationGeneration || _isClosing || !IsSpotlightOpen) return;
-                CompleteEntrance(finalLeft, finalTop);
+                CompleteEntrance(target);
             };
 
             Shell.BeginAnimation(WidthProperty, expandWidth);
             Shell.BeginAnimation(HeightProperty, expandHeight);
-            BeginAnimation(LeftProperty, moveLeft);
-            BeginAnimation(TopProperty, moveTop);
+            if (moveLeft != null) BeginAnimation(LeftProperty, moveLeft);
+            if (moveTop != null) BeginAnimation(TopProperty, moveTop);
             BeginAnimation(ShellCornerRadiusProperty, corner);
             BeginAnimation(ShellTopCornerRadiusProperty, cornerTop);
             ShellContent.BeginAnimation(OpacityProperty, contentFade);
@@ -2688,6 +2824,8 @@ public partial class SpotlightWindow : Window
         Shell.Height = double.NaN;
         Size finalSize = MeasureEntranceShell();
 
+        _inReturnHandoff = false;
+        _openedOnDifferentMonitor = false;
         _isClosing = false;
         _entranceActive = true;
         _lastDismissedQuery = null;
@@ -2707,10 +2845,14 @@ public partial class SpotlightWindow : Window
         ResetNotchMorphSnapshot();
         AnimateMorphShadow();
 
+        bool wasInReturnHandoff = _inReturnHandoff;
+        _inReturnHandoff = false;
+        double startShellOpacity = wasInReturnHandoff || current.ShellOpacity < 0.05 ? 1.0 : current.ShellOpacity;
+
         // Keep the exact interrupted presentation as the base until the first
         Left = current.Left;
         Top = current.Top;
-        Shell.Opacity = current.ShellOpacity;
+        Shell.Opacity = startShellOpacity;
         Shell.Visibility = Visibility.Visible;
         ShellScale.ScaleX = ShellScale.ScaleY = 1;
         Shell.Width = current.Width;
@@ -2740,7 +2882,7 @@ public partial class SpotlightWindow : Window
             MorphDuration, morphEase, synchronizedMorph: true);
         var cornerTop = CreateAnimation(current.TopCornerRadius, ExpandedCornerRadius,
             MorphDuration, morphEase, synchronizedMorph: true);
-        var shellReveal = CreateAnimation(current.ShellOpacity, 1,
+        var shellReveal = CreateAnimation(startShellOpacity, 1,
             MorphDuration, morphEase, synchronizedMorph: true);
         var contentFade = CreateAnimation(current.ContentOpacity, 1,
             TimeSpan.FromMilliseconds(240), contentEase);
@@ -2750,7 +2892,7 @@ public partial class SpotlightWindow : Window
         expandWidth.Completed += (_, _) =>
         {
             if (generation != _animationGeneration || _isClosing || !IsSpotlightOpen) return;
-            CompleteEntrance(target.Left, target.Top);
+            CompleteEntrance(target);
         };
 
         Shell.BeginAnimation(WidthProperty, expandWidth);
@@ -2797,15 +2939,12 @@ public partial class SpotlightWindow : Window
 
     private void PlayExit(int generation)
     {
+        StopAiAmbientGlow();
         if (_settings.EnableDynamicIslandMode)
         {
             // Spotlight's decorative rims do not belong to the destination pill.
             // The shell border fade alone does not affect these separate layers.
             SetOpticalRimVisibility(Visibility.Collapsed);
-            AiGlowBorder.BeginAnimation(OpacityProperty, null);
-            AiGlowEffect.BeginAnimation(DropShadowEffect.BlurRadiusProperty, null);
-            AiGlowBorder.Opacity = 0;
-            AiGlowBorder.Visibility = Visibility.Collapsed;
         }
         AnimateGlassReadability(false);
         if (IsLiquidGlassEnabled && GlassMaterialClipHost.Visibility == Visibility.Visible)
@@ -2825,7 +2964,7 @@ public partial class SpotlightWindow : Window
             return;
         }
 
-        if (!TryGetNotchRect(out var notch))
+        if (_openedOnDifferentMonitor || !TryGetNotchRect(out var notch))
         {
             double fromOpacity = Math.Clamp(Shell.Opacity, 0, 1);
             Shell.Opacity = fromOpacity;
@@ -2948,6 +3087,7 @@ public partial class SpotlightWindow : Window
         }
 
         // Retire the morph shell in the same dispatcher turn that restores the notch.
+        _inReturnHandoff = true;
         Shell.Opacity = 0;
         // ClearMorphAnimations restored the border's base opacity; the shell
         if (_shellBorderBrush != null) _shellBorderBrush.Opacity = 0;
@@ -2969,12 +3109,17 @@ public partial class SpotlightWindow : Window
         Shell.BeginAnimation(OpacityProperty, handoffFade);
     }
 
-    private void CompleteEntrance(double finalLeft, double finalTop)
+    private void CompleteEntrance(SpotlightTargetPlacement target)
     {
         ClearMorphAnimations();
         ResetNotchMorphSnapshot();
-        Left = finalLeft;
-        Top = finalTop;
+        if (target.HasPhysicalBounds && _hwnd != IntPtr.Zero && MorphHostOverride == null)
+            SetPhysicalWindowPosition(_hwnd, target.PhysicalLeft, target.PhysicalTop);
+        else
+        {
+            Left = target.Left;
+            Top = target.Top;
+        }
         Shell.Opacity = 1;
         Shell.Visibility = Visibility.Visible;
         ShellScale.ScaleX = ShellScale.ScaleY = 1;
@@ -3028,6 +3173,7 @@ public partial class SpotlightWindow : Window
         _liquidGlass?.ClearLiveRegion();
         RetainGlassForReopen();
         CompositionTarget.Rendering -= OnLiquidGlassFrameUpdate;
+        StopAiAmbientGlow();
         _pendingLaunchQuery = null;
         ClearLaunchFailure();
         SetResultsDimmed(false, animate: false);
@@ -3037,6 +3183,8 @@ public partial class SpotlightWindow : Window
         _viewModel.Reset();
         ResetContentRegion();
         SearchBox.IsEnabled = true;
+        _inReturnHandoff = false;
+        _openedOnDifferentMonitor = false;
         _isClosing = false;
         ResetMorphVisuals();
         ParkWindow();
@@ -3245,6 +3393,8 @@ public partial class SpotlightWindow : Window
             return;
         }
 
+        ShellLeftEar.Visibility = Visibility.Visible;
+        ShellRightEar.Visibility = Visibility.Visible;
         ShellLeftEar.BeginAnimation(OpacityProperty, null);
         ShellRightEar.BeginAnimation(OpacityProperty, null);
         ShellLeftEar.Opacity = fromOpacity;

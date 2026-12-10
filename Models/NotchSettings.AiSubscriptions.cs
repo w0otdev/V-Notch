@@ -11,7 +11,6 @@ public partial class NotchSettings
     public bool AiUsageShowResets { get; set; } = true;
     public bool AiUsageShowPlan { get; set; } = true;
     public bool AiUsageShowLogos { get; set; } = true;
-    public bool AiUsageShowAccount { get; set; } = true;
     public bool AiUsageStatusColors { get; set; } = true;
     private int _aiUsageBarHeight = 5;
     public int AiUsageBarHeight { get => _aiUsageBarHeight; set => _aiUsageBarHeight = ClampInt(value, 3, 10); }

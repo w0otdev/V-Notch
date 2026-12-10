@@ -153,8 +153,8 @@ public sealed class TranslationUxTests
             await window.WaitForEntranceAsync(ct);
             window.ShowResult(new("xin chào", "en", "vi", true));
             Assert.False(window.ReplaceButton.IsEnabled);
-            Assert.Equal(Loc.Get("translation.replaceReadOnly"), window.ReplaceButton.ToolTip);
-            Assert.True(ToolTipService.GetShowOnDisabled(window.ReplaceButton));
+            Assert.Equal(Loc.Get("translation.replaceReadOnly"), System.Windows.Automation.AutomationProperties.GetHelpText(window.ReplaceButton));
+            Assert.Null(window.ReplaceButton.ToolTip);
             window.ShowSelection(new(2, "hello", new Rect(100, 100, 100, 20), IntPtr.Zero, true), true);
             await window.WaitForEntranceAsync(ct);
             window.ShowResult(new("xin chào", "en", "vi", true) { InputTruncated = true });
@@ -162,7 +162,7 @@ public sealed class TranslationUxTests
             Assert.False(window.ReplaceButton.IsEnabled);
             Assert.True(window.CopyButton.IsEnabled);
             Assert.Equal(Visibility.Visible, window.TruncatedBadge.Visibility);
-            Assert.Equal(Loc.Get("translation.replaceTruncated"), window.ReplaceButton.ToolTip);
+            Assert.Equal(Loc.Get("translation.replaceTruncated"), System.Windows.Automation.AutomationProperties.GetHelpText(window.ReplaceButton));
         }
         finally { window.Close(); }
     });

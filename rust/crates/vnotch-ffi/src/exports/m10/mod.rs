@@ -1,11 +1,16 @@
 //! M10 (`media` + `lyrics`) C ABI 2.2 exports and PODs.
 
 mod abi_v2;
+mod download_abi;
+mod identity_abi;
+pub use identity_abi::*;
 mod pods;
 
 pub use abi_v2::*;
+pub use download_abi::*;
 pub use pods::{
-    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnProgressTickPod, VnSubtitleFetchRequest,
+    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLogicalSessionChangeReq,
+    VnProgressRenderEvalOut, VnProgressRenderEvalReq, VnProgressTickPod, VnSubtitleFetchRequest,
     VnTogglePinRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq,
 };
 
@@ -27,6 +32,9 @@ mod tests {
         assert_eq!(size_of::<VnArtworkBoundsRequest>(), 48);
         assert_eq!(size_of::<VnArtworkBoundsResult>(), 16);
         assert_eq!(size_of::<VnSubtitleFetchRequest>(), 16);
+        assert_eq!(size_of::<VnProgressRenderEvalReq>(), 72);
+        assert_eq!(size_of::<VnProgressRenderEvalOut>(), 32);
+        assert_eq!(size_of::<VnLogicalSessionChangeReq>(), 48);
     }
 
     #[test]
@@ -141,6 +149,62 @@ mod tests {
             (bounds.w, bounds.h),
             (core_bounds.width, core_bounds.height)
         );
+    }
+
+    fn make_spotify_card_64() -> Vec<u8> {
+        let mut card = vec![0u8; 64 * 64 * 4];
+        for px in card.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[74, 68, 70, 255]);
+        }
+        for y in 6..49 {
+            for x in 10..54 {
+                let idx = (y * 64 + x) * 4;
+                card[idx..idx + 4].copy_from_slice(&[20, 20, 220, 255]);
+            }
+        }
+        for y in 52..59 {
+            for x in 17..47 {
+                let idx = (y * 64 + x) * 4;
+                card[idx..idx + 4].copy_from_slice(&[245, 245, 245, 255]);
+            }
+        }
+        card
+    }
+
+    #[test]
+    fn spotify_cover_abi_v2_crops_logo_card_and_skips_clean_square() {
+        let card = make_spotify_card_64();
+        let req = VnArtworkBoundsRequest {
+            bgra_pixels: card.as_ptr(),
+            scale_x: 64.0 / 300.0,
+            scale_y: 64.0 / 300.0,
+            pixels_len: i32::try_from(card.len()).unwrap_or(0),
+            stride: 64 * 4,
+            sw: 64,
+            sh: 64,
+            width: 300,
+            height: 300,
+        };
+        let mut bounds = VnArtworkBoundsResult::default();
+        assert_eq!(
+            vn_media_artwork_detect_spotify_cover(&raw const req, &raw mut bounds),
+            VnStatus::Ok as i32
+        );
+        assert_eq!((bounds.x, bounds.y, bounds.w, bounds.h), (51, 30, 198, 198));
+
+        let mut clean = vec![0u8; 64 * 64 * 4];
+        for px in clean.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[60, 120, 200, 255]);
+        }
+        let clean_req = VnArtworkBoundsRequest {
+            bgra_pixels: clean.as_ptr(),
+            ..req
+        };
+        assert_eq!(
+            vn_media_artwork_detect_spotify_cover(&raw const clean_req, &raw mut bounds),
+            VnStatus::Ok as i32
+        );
+        assert_eq!(bounds, VnArtworkBoundsResult::default());
     }
 
     #[test]
@@ -277,5 +341,45 @@ mod tests {
             0
         );
         assert_eq!(matched, 1);
+    }
+
+    #[test]
+    fn miri_safe_m10_progress_render_and_browser_helpers() {
+        let mut clamped = 0i64;
+        assert_eq!(
+            vn_media_progress_clamp_seek_v2(1_000_000_000, 1_000_000_000, &raw mut clamped),
+            0
+        );
+        assert_eq!(clamped, 985_000_000);
+
+        let mut is_browser = 0u8;
+        assert_eq!(
+            vn_media_is_browser_progress_source_v2(
+                0,
+                b"Helium.exe".as_ptr(),
+                10,
+                &raw mut is_browser
+            ),
+            0
+        );
+        assert_eq!(is_browser, 1);
+
+        let eval_req = VnProgressRenderEvalReq {
+            display_ratio: 0.3,
+            raw_target_ratio: 0.296,
+            duration_ticks: 1_000_000_000,
+            render_now_ticks: 50_000_000,
+            suppress_seek_until_ticks: 90_000_000,
+            state: 2,
+            flags: 12,
+            ..VnProgressRenderEvalReq::default()
+        };
+        let mut eval_out = VnProgressRenderEvalOut::default();
+        assert_eq!(
+            vn_media_progress_eval_render_v2(&raw const eval_req, &raw mut eval_out),
+            0
+        );
+        assert_eq!(eval_out.action, 0);
+        assert!((eval_out.next_display_ratio - 0.296).abs() < 1e-6);
     }
 }

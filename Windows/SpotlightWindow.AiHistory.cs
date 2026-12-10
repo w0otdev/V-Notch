@@ -219,12 +219,10 @@ public partial class SpotlightWindow
             TextWrapping = TextWrapping.NoWrap,
             TextAlignment = TextAlignment.Left,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            ToolTip = chat.Title
         };
         var subtitleBlock = new TextBlock
         {
             Text = SpotlightAiModelName.Format(chat.Model, chat.Provider) + " · " + chat.UpdatedUtc.ToLocalTime().ToString("g", culture),
-            ToolTip = chat.Provider + " · " + chat.Model,
             FontFamily = sfProDisplay,
             FontSize = 11,
             FontWeight = FontWeights.Bold,
@@ -276,7 +274,6 @@ public partial class SpotlightWindow
             Style = toolbarStyle,
             Padding = new Thickness(0),
             Margin = new Thickness(6, 0, 0, 0),
-            ToolTip = deleteLabel,
             Opacity = 1,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -390,20 +387,29 @@ public partial class SpotlightWindow
     internal void UpdateAiScrollEdges()
     {
         if (AiTopEdge == null || AiBottomEdge == null) return;
-        // A dark scroll overlay belongs to the opaque skin. Over live glass it
-        // paints two rectangular bars across the captured backdrop.
-        if (IsLiquidGlassEnabled || AiHistoryPanel.Visibility == Visibility.Visible)
+        bool showTop = AiTranscriptScroll.VerticalOffset > 1;
+        bool showBottom = AiTranscriptScroll.ScrollableHeight - AiTranscriptScroll.VerticalOffset > 1;
+        if (AiHistoryPanel.Visibility == Visibility.Visible)
         {
             AiTopEdge.Visibility = Visibility.Collapsed;
             AiBottomEdge.Visibility = Visibility.Collapsed;
+            UpdateAiTranscriptGlassMask(false, false);
             return;
         }
+        // On Liquid Glass, collapse the opaque OLED-black edge bars and apply a
+        // true alpha OpacityMask so scrolling text fades cleanly into the live backdrop.
+        if (IsLiquidGlassEnabled)
+        {
+            AiTopEdge.Visibility = Visibility.Collapsed;
+            AiBottomEdge.Visibility = Visibility.Collapsed;
+            UpdateAiTranscriptGlassMask(showTop, showBottom);
+            return;
+        }
+        UpdateAiTranscriptGlassMask(false, false);
         AiTopEdge.Visibility = Visibility.Visible;
         AiBottomEdge.Visibility = Visibility.Visible;
-        SetAiEdge(AiTopEdge, AiTranscriptScroll.VerticalOffset > 1, ref _aiTopEdgeVisible);
-        SetAiEdge(AiBottomEdge,
-            AiTranscriptScroll.ScrollableHeight - AiTranscriptScroll.VerticalOffset > 1,
-            ref _aiBottomEdgeVisible);
+        SetAiEdge(AiTopEdge, showTop, ref _aiTopEdgeVisible);
+        SetAiEdge(AiBottomEdge, showBottom, ref _aiBottomEdgeVisible);
     }
     private void UpdateAiWelcome()
     {

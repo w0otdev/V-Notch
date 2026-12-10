@@ -191,7 +191,48 @@ fn append_endpoint_sessions(device: &IMMDevice, out: &mut Vec<CapturedSession>) 
     Ok(())
 }
 
-fn build_session_list(all_endpoints: bool) -> Result<SessionSnapshot, i32> {
+impl CapturedSession {
+    /// Reads current peak meter value in `[0.0, 1.0]`, returning `0.0` on disconnected meter.
+    #[must_use]
+    pub(crate) fn read_peak_safe(&self) -> f32 {
+        let Some(meter) = &self.meter else {
+            return 0.0;
+        };
+        // SAFETY: Valid COM `IAudioMeterInformation::GetPeakValue` call under MTA scope.
+        let peak = unsafe { meter.GetPeakValue() }.unwrap_or(0.0);
+        if peak.is_finite() {
+            peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Reads `(clamped_volume, is_muted)` from `ISimpleAudioVolume`.
+    #[must_use]
+    pub(crate) fn read_volume_and_mute(&self) -> Option<(f32, bool)> {
+        let vol = self.volume.as_ref()?;
+        // SAFETY: Valid COM `GetMasterVolume` and `GetMute` calls under MTA scope.
+        let raw = unsafe { vol.GetMasterVolume() }.ok()?;
+        // SAFETY: Valid COM `GetMute` call under MTA scope.
+        let muted = unsafe { vol.GetMute() }.ok()?.as_bool();
+        let clamped = if raw.is_nan() {
+            0.0
+        } else {
+            raw.clamp(0.0, 1.0)
+        };
+        Some((clamped, muted))
+    }
+
+    /// Clones `(ISimpleAudioVolume, IAudioSessionControl2)` for short-lived write caching.
+    #[must_use]
+    pub(crate) fn clone_volume_and_control(
+        &self,
+    ) -> Option<(ISimpleAudioVolume, IAudioSessionControl2)> {
+        Some((self.volume.clone()?, self.control.clone()))
+    }
+}
+
+pub(crate) fn build_session_list(all_endpoints: bool) -> Result<SessionSnapshot, i32> {
     let _com = ComMtaGuard::enter();
     // SAFETY: CoreAudio `MMDeviceEnumerator` COM instantiation under MTA scope.
     let enumerator: IMMDeviceEnumerator =

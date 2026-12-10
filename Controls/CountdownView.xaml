@@ -11,7 +11,7 @@
     <Border x:Name="TimerControlBar"
             Height="58"
             CornerRadius="16"
-            Padding="12,0"
+            Padding="0"
             BorderBrush="#18FFFFFF"
             BorderThickness="1"
             SnapsToDevicePixels="True">
@@ -22,11 +22,37 @@
                 <GradientStop Color="#F2151515" Offset="1"/>
             </LinearGradientBrush>
         </Border.Background>
-        <Border.Effect>
-            <DropShadowEffect x:Name="TimerControlBarShadow" Color="Black" BlurRadius="18" ShadowDepth="4" Opacity="0.45" RenderingBias="Performance"/>
-        </Border.Effect>
 
-        <Grid VerticalAlignment="Center">
+        <Grid>
+            <Border CornerRadius="16" Background="#FF090909" IsHitTestVisible="False">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Setter Property="Visibility" Value="Visible"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Opacity, ElementName=TimerControlBarShadow}" Value="0">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+                <Border.Effect>
+                    <DropShadowEffect x:Name="TimerControlBarShadow" Color="Black" BlurRadius="12" ShadowDepth="3" Opacity="0.45" RenderingBias="Performance"/>
+                </Border.Effect>
+            </Border>
+            <Border CornerRadius="16" Background="{Binding Background, ElementName=TimerControlBar}" IsHitTestVisible="False">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Setter Property="Visibility" Value="Visible"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Opacity, ElementName=TimerControlBarShadow}" Value="0">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+            </Border>
+
+            <Grid VerticalAlignment="Center" Margin="12,0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
@@ -44,7 +70,6 @@
                     CornerRadius="20"
                     Cursor="Hand"
                     SnapsToDevicePixels="True"
-                    ToolTip="Reset"
                     MouseEnter="TimerControlButton_MouseEnter"
                     MouseLeave="TimerControlButton_MouseLeave"
                     Click="CountdownReset_Click">
@@ -80,7 +105,8 @@
                       Width="17"
                       Height="17"
                       HorizontalAlignment="Center"
-                      VerticalAlignment="Center"/>
+                      VerticalAlignment="Center"
+                      RenderTransformOrigin="0.5,0.5"/>
             </ctrl:ActionBorder>
 
             <Border x:Name="CountdownDisplayPanel"
@@ -91,7 +117,6 @@
                      CornerRadius="13"
                      BorderThickness="1"
                      Cursor="Hand"
-                     ToolTip="Click to type a custom time — 12:30, 90, or 1h 20m"
                      MouseLeftButtonDown="CountdownDisplayPanel_Click"
                      SizeChanged="CountdownDisplayPanel_SizeChanged">
                  <Border.BorderBrush>
@@ -132,8 +157,9 @@
                               Visibility="Collapsed"
                               Text=""
                               MaxLength="16"
-                              FontSize="26"
+                              FontSize="28"
                               FontWeight="Bold"
+                              Padding="0"
                               Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
                               Background="Transparent"
                               BorderThickness="0"
@@ -212,6 +238,7 @@
                     </Grid.RowDefinitions>
                     <ctrl:ActionBorder x:Name="CountdownPlusBtn"
                             Grid.Row="0"
+                            FireClickOnPress="True"
                             Background="Transparent"
                             CornerRadius="12,12,0,0"
                             Cursor="Hand"
@@ -244,6 +271,7 @@
                             SnapsToDevicePixels="True"/>
                     <ctrl:ActionBorder x:Name="CountdownMinusBtn"
                             Grid.Row="2"
+                            FireClickOnPress="True"
                             Background="Transparent"
                             CornerRadius="0,0,12,12"
                             Cursor="Hand"
@@ -272,6 +300,7 @@
                 </Grid>
             </Border>
 
+            </Grid>
         </Grid>
     </Border>
 </UserControl>

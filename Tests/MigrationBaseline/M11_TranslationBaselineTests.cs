@@ -441,8 +441,7 @@ public sealed class M11_TranslationBaselineTests : IDisposable
 
         var privacy = new NetworkPrivacy();
         privacy.Apply(new NotchSettings { EnableLocalOnlyMode = true });
-        using var dummyClient = new HttpClient(new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound)));
-        var store = new TranslationModelStore(storeDir, dummyClient, profile, privacy: privacy);
+        var store = new TranslationModelStore(storeDir, profile: profile, privacy: privacy);
 
         Assert.False(store.IsInstalled);
         await store.ImportAsync(stageDir, CancellationToken.None);

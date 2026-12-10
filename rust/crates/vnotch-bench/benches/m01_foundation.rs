@@ -20,7 +20,8 @@ use vnotch_core::foundation::math::{
 use vnotch_core::foundation::numberflow::{NumberFlowPart, number_flow_split};
 use vnotch_core::foundation::orb::{ORB_DOT_CAPACITY, OrbDot, OrbFrameKind, orb_write_frame};
 use vnotch_core::foundation::particles::{
-    DustParticle, DustRngState, DustStepInput, dust_particles_init, dust_particles_step,
+    DustParticle, DustRasterSurface, DustRngState, DustStepInput, dust_particles_init,
+    dust_particles_rasterize_pbgra32, dust_particles_step,
 };
 
 fn build_mixed_markdown(target_bytes: usize) -> String {
@@ -134,6 +135,26 @@ fn bench_dust_180(group: &mut criterion::BenchmarkGroup<'_, criterion::measureme
         b.iter(|| {
             dust_particles_step(&mut particles[..active], black_box(&input), &mut rng_state);
             black_box(particles[0].x);
+        });
+    });
+    bench_dust_rasterize(group, &particles[..active]);
+}
+
+fn bench_dust_rasterize(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    particles: &[DustParticle],
+) {
+    let mut surface = vec![0u32; 240 * 40];
+    let surf_spec = DustRasterSurface {
+        pixel_width: 240,
+        pixel_height: 40,
+        stride_pixels: 240,
+        dpi_scale: 1.0,
+    };
+    group.bench_function("dust_particles_rasterize_pbgra32_240x40", |b| {
+        b.iter(|| {
+            dust_particles_rasterize_pbgra32(black_box(particles), &mut surface, surf_spec);
+            black_box(surface[120]);
         });
     });
 }

@@ -18,42 +18,49 @@ public sealed class MainWindowUpdateNotificationTests
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [Fact]
-    public void NewReleaseShowsAnimatedNotificationTooltipAndPulseThenClearsThem() => SharedStaTestRunner.RunAsync(async ct =>
+    public void NewReleaseShowsAnimatedNotificationAndPulseThenClearsThem() => SharedStaTestRunner.RunAsync(async ct =>
     {
-        var service = new PendingUpdateService();
-        await using var fixture = CreateFixture(service);
-        var window = fixture.Window;
-        Field<NotchSettings>(window, "_settings").AutoCheckUpdates = true;
-        var check = (Task)Invoke(window, "CheckForUpdatesAsync")!;
-        service.Requests[0].SetResult(NewRelease("9.5.1"));
-        await check;
-        await WpfFrameWaiter.UntilAsync(() => Field<UiScheduledTimer?>(window, "_updatePulseTimer")?.IsEnabled == true, "update notification appeared", ct);
-        Assert.True(Field<bool>(window, "_isUpdateAvailable"));
-        Assert.Equal(Visibility.Visible, window.UpdateNotificationButton.Visibility);
-        Assert.Contains("9.5.1", window.UpdateNotificationButton.Tag.ToString());
-        Invoke(window, "ShowUpdateNotification");
-        Set(window, "_updatePulseStartedAtUtc", DateTime.UtcNow.AddMilliseconds(-1500));
-        Invoke(window, "UpdatePulseTimer_Tick", null, EventArgs.Empty);
-        Assert.InRange(window.UpdateIconBrush.Color.R, 250, 255);
-        Invoke(window, "UpdateNotification_MouseEnter", window, new MouseEventArgs(Mouse.PrimaryDevice, 0));
-        await WpfFrameWaiter.UntilAsync(() => Math.Abs(window.UpdateInlineTooltip.Opacity - 1) < 1e-6, "update tooltip shown", ct);
-        Assert.True(Field<bool>(window, "_isUpdateTooltipOpen"));
-        Assert.Contains("9.5.1", window.UpdateInlineStatusText.Text);
-        Assert.Null(window.UpdateNotificationButton.CacheMode);
-        Invoke(window, "UpdateNotification_MouseLeave", window, new MouseEventArgs(Mouse.PrimaryDevice, 0));
-        await WpfFrameWaiter.UntilAsync(() => window.UpdateInlineTooltip.Visibility == Visibility.Collapsed && window.UpdateNotificationButton.CacheMode == null, "update hover dismissed", ct);
-        Assert.False(Field<bool>(window, "_isUpdateTooltipOpen"));
-        var currentCheck = (Task)Invoke(window, "CheckForUpdatesAsync")!;
-        service.Requests[1].SetResult(new UpdateInfo { Version = "9.5.1", IsNewerVersion = false });
-        await currentCheck;
-        await WpfFrameWaiter.UntilAsync(() => window.UpdateNotificationButton.Visibility == Visibility.Collapsed, "current version clears notification", ct);
-        Assert.Null(Field<UpdateInfo?>(window, "_availableUpdate"));
-        Assert.False(Field<UiScheduledTimer>(window, "_updatePulseTimer").IsEnabled);
-        Assert.False(window.UpdateNotificationButton.IsHitTestVisible);
-        Invoke(window, "ShowUpdateNotification");
-        Invoke(window, "UpdatePulseTimer_Tick", null, EventArgs.Empty);
-        Assert.Equal(Color.FromRgb(48, 209, 88), window.UpdateIconBrush.Color);
-        Assert.Equal(0, service.InstallCalls);
+        bool previous = AnimationConfig.ReduceMotion;
+        AnimationConfig.SetReduceMotion(false);
+        try
+        {
+            var service = new PendingUpdateService();
+            await using var fixture = CreateFixture(service);
+            var window = fixture.Window;
+            await ShowExpandedForPulseAsync(window, ct);
+            var restingColor = window.UpdateIconBrush.Color;
+            Field<NotchSettings>(window, "_settings").AutoCheckUpdates = true;
+            var check = (Task)Invoke(window, "CheckForUpdatesAsync")!;
+            service.Requests[0].SetResult(NewRelease("9.5.1"));
+            await check;
+            await WpfFrameWaiter.UntilAsync(() => Field<UiScheduledTimer?>(window, "_updatePulseTimer")?.IsEnabled == true, "update notification appeared", ct);
+            Assert.True(Field<bool>(window, "_isUpdateAvailable"));
+            Assert.Equal(Visibility.Visible, window.UpdateNotificationButton.Visibility);
+            Assert.Contains("9.5.1", window.UpdateNotificationButton.Tag.ToString());
+            Invoke(window, "ShowUpdateNotification");
+            Set(window, "_updatePulseStartedAtUtc", DateTime.UtcNow.AddMilliseconds(-1500));
+            Invoke(window, "UpdatePulseTimer_Tick", null, EventArgs.Empty);
+            Assert.InRange(window.UpdateIconBrush.Color.R, 250, 255);
+            Assert.InRange(window.UpdateIconBrush.Opacity, .50, .99);
+            Invoke(window, "UpdateNotification_MouseEnter", window, new MouseEventArgs(Mouse.PrimaryDevice, 0));
+            Assert.Null(window.UpdateNotificationButton.CacheMode);
+            Assert.Null(window.UpdateNotificationButton.ToolTip);
+            Invoke(window, "UpdateNotification_MouseLeave", window, new MouseEventArgs(Mouse.PrimaryDevice, 0));
+            await WpfFrameWaiter.UntilAsync(() => window.UpdateNotificationButton.CacheMode == null, "update hover dismissed", ct);
+            var currentCheck = (Task)Invoke(window, "CheckForUpdatesAsync")!;
+            service.Requests[1].SetResult(new UpdateInfo { Version = "9.5.1", IsNewerVersion = false });
+            await currentCheck;
+            await WpfFrameWaiter.UntilAsync(() => window.UpdateNotificationButton.Visibility == Visibility.Collapsed, "current version clears notification", ct);
+            Assert.Null(Field<UpdateInfo?>(window, "_availableUpdate"));
+            Assert.False(Field<UiScheduledTimer>(window, "_updatePulseTimer").IsEnabled);
+            Assert.False(window.UpdateNotificationButton.IsHitTestVisible);
+            Invoke(window, "ShowUpdateNotification");
+            Invoke(window, "UpdatePulseTimer_Tick", null, EventArgs.Empty);
+            Assert.Equal(restingColor, window.UpdateIconBrush.Color);
+            Assert.Equal(1, window.UpdateIconBrush.Opacity);
+            Assert.Equal(0, service.InstallCalls);
+        }
+        finally { AnimationConfig.SetReduceMotion(previous); }
     });
 
     [Fact]
@@ -96,21 +103,27 @@ public sealed class MainWindowUpdateNotificationTests
     [Fact]
     public void RapidHideAndShowLeavesNewestReleaseVisible() => SharedStaTestRunner.RunAsync(async ct =>
     {
-        await using var fixture = CreateFixture(new PendingUpdateService());
-        var window = fixture.Window;
-        Set(window, "_availableUpdate", NewRelease("9.5.4"));
-        Set(window, "_isUpdateAvailable", true);
-        Invoke(window, "ShowUpdateNotification");
-        Invoke(window, "ShowUpdateInlineTooltip");
-        Invoke(window, "HideUpdateNotification");
-        Invoke(window, "ShowUpdateNotification");
-        await WpfFrameWaiter.UntilAsync(() => Field<UiScheduledTimer?>(window, "_updatePulseTimer")?.IsEnabled == true, "latest update survives interrupted hide", ct);
-        Assert.Equal(Visibility.Visible, window.UpdateNotificationButton.Visibility);
-        Assert.True(window.UpdateNotificationButton.IsHitTestVisible);
-        Assert.Equal(1, window.UpdateNotificationButton.Opacity);
-        Set(window, "_isUpdateAvailable", false);
-        Invoke(window, "HideUpdateNotification");
-        await WpfFrameWaiter.UntilAsync(() => window.UpdateNotificationButton.Visibility == Visibility.Collapsed, "update hidden", ct);
+        bool previous = AnimationConfig.ReduceMotion;
+        AnimationConfig.SetReduceMotion(false);
+        try
+        {
+            await using var fixture = CreateFixture(new PendingUpdateService());
+            var window = fixture.Window;
+            await ShowExpandedForPulseAsync(window, ct);
+            Set(window, "_availableUpdate", NewRelease("9.5.4"));
+            Set(window, "_isUpdateAvailable", true);
+            Invoke(window, "ShowUpdateNotification");
+            Invoke(window, "HideUpdateNotification");
+            Invoke(window, "ShowUpdateNotification");
+            await WpfFrameWaiter.UntilAsync(() => Field<UiScheduledTimer?>(window, "_updatePulseTimer")?.IsEnabled == true, "latest update survives interrupted hide", ct);
+            Assert.Equal(Visibility.Visible, window.UpdateNotificationButton.Visibility);
+            Assert.True(window.UpdateNotificationButton.IsHitTestVisible);
+            Assert.Equal(1, window.UpdateNotificationButton.Opacity);
+            Set(window, "_isUpdateAvailable", false);
+            Invoke(window, "HideUpdateNotification");
+            await WpfFrameWaiter.UntilAsync(() => window.UpdateNotificationButton.Visibility == Visibility.Collapsed, "update hidden", ct);
+        }
+        finally { AnimationConfig.SetReduceMotion(previous); }
     });
 
     [Fact]
@@ -119,6 +132,7 @@ public sealed class MainWindowUpdateNotificationTests
         var service = new PendingUpdateService();
         await using var fixture = CreateFixture(service);
         var window = fixture.Window;
+        ExpandForUpdateBadge(window);
         var settings = Field<NotchSettings>(window, "_settings");
         settings.AutoCheckUpdates = false;
 
@@ -211,6 +225,7 @@ public sealed class MainWindowUpdateNotificationTests
     {
         await using var fixture = CreateFixture(new PendingUpdateService());
         var window = fixture.Window;
+        ExpandForUpdateBadge(window);
         var settings = Field<NotchSettings>(window, "_settings");
         settings.IncludePrereleaseUpdates = true;
         window.SetAvailableUpdate(new() { Version = "99.0.0-beta.65534.65534", IsNewerVersion = true, IsPrerelease = true });
@@ -274,5 +289,18 @@ public sealed class MainWindowUpdateNotificationTests
             var method = typeof(MainWindow).GetMethod(name, Private)!;
             Assert.Null(method.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>());
         }
+    }
+
+    private static void ExpandForUpdateBadge(MainWindow window) =>
+        Field<VNotch.Controllers.NotchTransitionCoordinator>(window, "_transitionCoordinator")
+            .ForceState(NotchView.Media, NotchShapeState.Expanded, "update notification test");
+
+    private static async Task ShowExpandedForPulseAsync(MainWindow window, CancellationToken ct)
+    {
+        window.ShowActivated = false;
+        window.Show();
+        await WpfFrameWaiter.UntilAsync(() => window.IsLoaded, "window loaded", ct);
+        ExpandForUpdateBadge(window);
+        Invoke(window, "AnimateStatusBarReveal", true);
     }
 }

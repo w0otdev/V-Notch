@@ -27,7 +27,6 @@ public sealed partial class ClipboardTray
         StopCategoryReorderLanding();
         _categoryReorderVisualsReady = true;
         _categoryReorderGapPlaced = false;
-        ToolTipService.SetIsEnabled(source, false);
         SetButtonScale(source, 1, 0);
         source.Opacity = 0;
         CategorySelection.Opacity = 0;

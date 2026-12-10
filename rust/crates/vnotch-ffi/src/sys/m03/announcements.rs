@@ -2,12 +2,12 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
-use tokio::runtime::Builder;
 use vnotch_core::VnCoreError;
 use vnotch_core::seam::FileReplacer;
 use vnotch_core::updater::{
@@ -19,7 +19,7 @@ use vnotch_core::updater::{
 
 use super::win32::Win32FileReplacer;
 
-const ANNOUNCEMENTS_USER_AGENT: &str = "V-Notch/2.5.1";
+const ANNOUNCEMENTS_USER_AGENT: &str = "V-Notch/2.6.0";
 const FETCH_TIMEOUT_SECS: u64 = 15;
 const MAX_REDIRECT_HOPS: usize = 3;
 
@@ -123,11 +123,7 @@ fn build_response(cache: &AnnouncementsCache, from_cache: bool) -> FetchAnnounce
     }
 }
 
-fn apply_fetch_outcome(
-    cache: &mut AnnouncementsCache,
-    outcome: FetchOutcome,
-    now_s: i64,
-) -> bool {
+fn apply_fetch_outcome(cache: &mut AnnouncementsCache, outcome: FetchOutcome, now_s: i64) -> bool {
     cache.schema_version = ANNOUNCEMENTS_CACHE_SCHEMA_VERSION;
     cache.last_check_unix_s = now_s;
     match outcome {
@@ -146,10 +142,7 @@ fn fetch_discussions_html(
     url: &str,
     cached_etag: Option<&str>,
 ) -> Result<FetchOutcome, VnCoreError> {
-    let rt = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| VnCoreError::Failure(format!("announcements runtime failed: {e}")))?;
+    let rt = crate::sys::runtime::shared_tokio_runtime()?;
     rt.block_on(fetch_discussions_html_async(url, cached_etag))
 }
 
@@ -157,7 +150,7 @@ async fn fetch_discussions_html_async(
     url: &str,
     cached_etag: Option<&str>,
 ) -> Result<FetchOutcome, VnCoreError> {
-    let client = build_http_client()?;
+    let client = shared_http_client()?;
     let mut builder = client
         .get(url)
         .header(ACCEPT, "text/html,application/xhtml+xml");
@@ -185,6 +178,14 @@ async fn fetch_discussions_html_async(
         .map(str::to_owned);
     let html = read_bounded_utf8(&mut resp).await?;
     Ok(FetchOutcome::Updated { html, etag })
+}
+
+fn shared_http_client() -> Result<&'static reqwest::Client, VnCoreError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| build_http_client().map_err(|e| e.to_string())) {
+        Ok(c) => Ok(c),
+        Err(msg) => Err(VnCoreError::Failure(msg.clone())),
+    }
 }
 
 fn build_http_client() -> Result<reqwest::Client, VnCoreError> {

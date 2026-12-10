@@ -5,7 +5,16 @@
     reason = "Every ABI 2.2 export validates nullness, lengths, alignment, and UTF-8 inside ffi_guard"
 )]
 
-use vnotch_core::media::artwork::{ArtworkBoundsInput, detect_content_bounds_checked};
+use vnotch_core::lyrics::{LyricTimelineEval, eval_lyric_timeline, normalize_provider_order};
+use vnotch_core::media::artwork::{
+    ArtworkBoundsInput, detect_content_bounds_checked, detect_spotify_smtc_cover_bounds,
+};
+use vnotch_core::media::platform::{
+    MediaPlatform, has_logical_session_changed, is_browser_progress_source,
+};
+use vnotch_core::media::progress::{
+    MediaTransportLogic, ProgressState, RenderProgressEvalInput, eval_render_progress_step,
+};
 use vnotch_core::media::session::{
     VolumeSessionScoreInput, compute_volume_session_score, extract_process_name_candidates,
     volume_session_matches_source,
@@ -13,21 +22,24 @@ use vnotch_core::media::session::{
 use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
 
 use super::pods::{
-    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnProgressTickPod, VnSubtitleFetchRequest,
-    VnTogglePinRequest, VnVolumeSessionMatchReq, VnVolumeSessionScoreReq, ensure_out_ptr,
-    read_bytes, read_req, read_utf8, to_status, write_out, write_owned_bytes,
+    VnArtworkBoundsRequest, VnArtworkBoundsResult, VnLogicalSessionChangeReq, VnLyricTimelineReq,
+    VnMediaVolumeCommandReq, VnMediaVolumeResultPod, VnProgressRenderEvalOut,
+    VnProgressRenderEvalReq, VnProgressTickPod, VnSubtitleFetchRequest, VnTogglePinRequest,
+    VnVolumeSessionMatchReq, VnVolumeSessionScoreReq, ensure_out_ptr, read_bytes, read_i64_slice,
+    read_req, read_u32_slice, read_utf8, to_status, write_out, write_owned_bytes,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::{HandleRegistry, ImmortalRegistry};
 use crate::sys::m10::{
-    BrowserTabAction, LyricsSessionHost, MediaEngineHost, SpotifyCanvasHost, TransportAction,
-    acquire_media_event_session, create_media_event_session, destroy_media_event_session,
-    resolve_source_process_ids,
+    BrowserTabAction, LyricsSessionHost, MediaEngineHost, MediaSessionVolumeHost,
+    SpotifyCanvasHost, TransportAction, acquire_media_event_session, create_media_event_session,
+    destroy_media_event_session, resolve_source_process_ids,
 };
 
 static MEDIA_ENGINES: ImmortalRegistry<MediaEngineHost> = ImmortalRegistry::new();
 static LYRICS_SESSIONS: HandleRegistry<LyricsSessionHost> = HandleRegistry::new();
 static SPOTIFY_CANVASES: HandleRegistry<SpotifyCanvasHost> = HandleRegistry::new();
+static MEDIA_VOLUME_HOSTS: HandleRegistry<MediaSessionVolumeHost> = HandleRegistry::new();
 
 // ---------------------------------------------------------------------------
 // 0. M10 EventQueue Session Helpers (optional direct queue for Media/Lyrics)
@@ -226,6 +238,27 @@ pub extern "system" fn vn_media_engine_seek_notify(
     })
 }
 
+fn parse_artwork_bounds_req<'a>(
+    req: *const VnArtworkBoundsRequest,
+) -> Result<ArtworkBoundsInput<'a>, VnStatus> {
+    let r = read_req(req)?;
+    let len_u32 = u32::try_from(r.pixels_len).map_err(|_| VnStatus::InvalidArg)?;
+    let pixels = read_bytes(r.bgra_pixels, len_u32)?;
+    if r.width <= 0 || r.height <= 0 || r.stride <= 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    Ok(ArtworkBoundsInput {
+        pixels,
+        stride: r.stride,
+        sw: if r.sw > 0 { r.sw } else { r.width },
+        sh: if r.sh > 0 { r.sh } else { r.height },
+        width: r.width,
+        height: r.height,
+        scale_x: if r.scale_x > 0.0 { r.scale_x } else { 1.0 },
+        scale_y: if r.scale_y > 0.0 { r.scale_y } else { 1.0 },
+    })
+}
+
 /// Detects non-letterboxed content bounds in a 32bpp BGRA pixel buffer (`vn_media_artwork_detect_bounds`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_media_artwork_detect_bounds(
@@ -234,23 +267,8 @@ pub extern "system" fn vn_media_artwork_detect_bounds(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_bounds)?;
-        let r = read_req(req)?;
-        let len_u32 = u32::try_from(r.pixels_len).map_err(|_| VnStatus::InvalidArg)?;
-        let pixels = read_bytes(r.bgra_pixels, len_u32)?;
-        if r.width <= 0 || r.height <= 0 || r.stride <= 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        let bounds = detect_content_bounds_checked(ArtworkBoundsInput {
-            pixels,
-            stride: r.stride,
-            sw: if r.sw > 0 { r.sw } else { r.width },
-            sh: if r.sh > 0 { r.sh } else { r.height },
-            width: r.width,
-            height: r.height,
-            scale_x: if r.scale_x > 0.0 { r.scale_x } else { 1.0 },
-            scale_y: if r.scale_y > 0.0 { r.scale_y } else { 1.0 },
-        })
-        .map_err(to_status)?;
+        let input = parse_artwork_bounds_req(req)?;
+        let bounds = detect_content_bounds_checked(input).map_err(to_status)?;
         write_out(
             out_bounds,
             VnArtworkBoundsResult {
@@ -260,6 +278,27 @@ pub extern "system" fn vn_media_artwork_detect_bounds(
                 h: bounds.height,
             },
         )
+    })
+}
+
+/// Detects Spotify Desktop's `300x300` SMTC logo card and writes inner square cover bounds (`w = 0, h = 0` when clean).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_artwork_detect_spotify_cover(
+    req: *const VnArtworkBoundsRequest,
+    out_bounds: *mut VnArtworkBoundsResult,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_bounds)?;
+        let input = parse_artwork_bounds_req(req)?;
+        let res = detect_spotify_smtc_cover_bounds(input)
+            .map_err(to_status)?
+            .map_or_else(VnArtworkBoundsResult::default, |b| VnArtworkBoundsResult {
+                x: b.x,
+                y: b.y,
+                w: b.width,
+                h: b.height,
+            });
+        write_out(out_bounds, res)
     })
 }
 
@@ -436,6 +475,25 @@ pub extern "system" fn vn_media_engine_set_browser_url_inspection(engine: i64, e
     })
 }
 
+/// Resolves a fallback HTTPS artwork URL (`YouTube` or `SoundCloud` oEmbed) when SMTC omits real cover art.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_engine_resolve_artwork_url(
+    engine: i64,
+    req_json: *const u8,
+    req_len: u32,
+    out_url: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_url)?;
+        let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
+        let payload = read_bytes(req_json, req_len)?;
+        let url = host
+            .resolve_fallback_artwork_url(payload)
+            .map_err(to_status)?;
+        write_owned_bytes(out_url, url.into_bytes())
+    })
+}
+
 /// Extracts a normalized 11-char `YouTube` video ID from UTF-8 URL or title text (`vn_media_try_get_youtube_video_id_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_media_try_get_youtube_video_id_v2(
@@ -528,5 +586,192 @@ pub extern "system" fn vn_media_session_volume_get_process_ids_v2(
         let pids = resolve_source_process_ids(src);
         let json = serde_json::to_vec(&pids).map_err(|_| VnStatus::Fail)?;
         write_owned_bytes(out_json_utf8, json)
+    })
+}
+
+/// Evaluates one UI progress render step (`vn_media_progress_eval_render_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_progress_eval_render_v2(
+    req: *const VnProgressRenderEvalReq,
+    out_eval: *mut VnProgressRenderEvalOut,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_eval)?;
+        let r = read_req(req)?;
+        let res = eval_render_progress_step(&RenderProgressEvalInput {
+            display_ratio: r.display_ratio,
+            raw_target_ratio: r.raw_target_ratio,
+            duration_ticks: r.duration_ticks,
+            render_now_ticks: r.render_now_ticks,
+            suppress_seek_until_ticks: r.suppress_seek_until_ticks,
+            allow_backward_until_ticks: r.allow_backward_until_ticks,
+            block_backward_until_ticks: r.block_backward_until_ticks,
+            pending_anomaly_since_ticks: r.pending_anomaly_since_ticks,
+            state: ProgressState::from_raw(r.state),
+            flags: r.flags,
+        });
+        write_out(
+            out_eval,
+            VnProgressRenderEvalOut {
+                next_display_ratio: res.next_display_ratio,
+                next_pending_anomaly_ticks: res.next_pending_anomaly_ticks,
+                next_suppress_seek_until_ticks: res.next_suppress_seek_until_ticks,
+                action: res.action as i32,
+                reserved: 0,
+            },
+        )
+    })
+}
+
+/// Clamps user UI seek target ticks with end-of-track safety margin (`vn_media_progress_clamp_seek_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_progress_clamp_seek_v2(
+    target_ticks: i64,
+    duration_ticks: i64,
+    out_clamped_ticks: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_clamped_ticks)?;
+        write_out(
+            out_clamped_ticks,
+            MediaTransportLogic::clamp_user_seek_target(target_ticks, duration_ticks),
+        )
+    })
+}
+
+/// Classifies whether a session uses browser/web progress tolerances (`vn_media_is_browser_progress_source_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_is_browser_progress_source_v2(
+    platform_and_yt_flag: i32,
+    app_id_utf8: *const u8,
+    app_id_len: u32,
+    out_is_browser: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_is_browser)?;
+        let app_id = read_utf8(app_id_utf8, app_id_len)?;
+        let plat = MediaPlatform::from_raw(platform_and_yt_flag & 0xFFFF);
+        let has_yt_id = (platform_and_yt_flag & (1 << 16)) != 0;
+        write_out(
+            out_is_browser,
+            u8::from(is_browser_progress_source(plat, has_yt_id, app_id)),
+        )
+    })
+}
+
+/// Evaluates whether the logical media session instance changed (`vn_media_has_logical_session_changed_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_has_logical_session_changed_v2(
+    req: *const VnLogicalSessionChangeReq,
+    out_changed: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_changed)?;
+        let r = read_req(req)?;
+        let last_app = read_utf8(r.last_app_utf8, r.last_app_len)?;
+        let last_key = read_utf8(r.last_key_utf8, r.last_key_len)?;
+        let curr_app = read_utf8(r.curr_app_utf8, r.curr_app_len)?;
+        let curr_key = read_utf8(r.curr_key_utf8, r.curr_key_len)?;
+        write_out(
+            out_changed,
+            u8::from(has_logical_session_changed(
+                last_app, last_key, curr_app, curr_key,
+            )),
+        )
+    })
+}
+
+/// Evaluates active lyric index and adaptive next timer wakeup in milliseconds (`vn_lyrics_eval_timeline_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_lyrics_eval_timeline_v2(
+    req: *const VnLyricTimelineReq,
+    out_eval: *mut LyricTimelineEval,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_eval)?;
+        let r = read_req(req)?;
+        let ts = read_i64_slice(r.timestamps_ptr, r.count)?;
+        write_out(out_eval, eval_lyric_timeline(ts, r.position_ticks, r.flags))
+    })
+}
+
+/// Normalizes a comma-separated lyrics provider priority list into newline-joined canonical names (`vn_lyrics_normalize_provider_order_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_lyrics_normalize_provider_order_v2(
+    raw_utf8: *const u8,
+    raw_len: u32,
+    is_null: u8,
+    out_joined_utf8: *mut VnOwnedBytes,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_joined_utf8)?;
+        let opt_raw = if is_null != 0 {
+            None
+        } else {
+            Some(read_utf8(raw_utf8, raw_len)?)
+        };
+        let joined = normalize_provider_order(opt_raw).join("\n");
+        write_owned_bytes(out_joined_utf8, joined.into_bytes())
+    })
+}
+
+/// Creates an opaque `MediaVolumeHandle` (`vn_media_volume_create`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_volume_create(out_handle: *mut i64) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_handle)?;
+        let handle = MEDIA_VOLUME_HOSTS
+            .insert(MediaSessionVolumeHost::new())
+            .map_err(to_status)?;
+        write_out(out_handle, handle)
+    })
+}
+
+/// Destroys a `MediaVolumeHandle` (`vn_media_volume_destroy`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_volume_destroy(handle: i64) -> i32 {
+    ffi_guard(|| {
+        if MEDIA_VOLUME_HOSTS.remove(handle) {
+            Ok(())
+        } else {
+            Err(VnStatus::InvalidArg)
+        }
+    })
+}
+
+/// Executes a coarse WASAPI per-session volume command (`0=Get, 1=Set, 2=ToggleMute, 3=Invalidate`) (`vn_media_volume_command_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_volume_command_v2(
+    handle: i64,
+    req: *const VnMediaVolumeCommandReq,
+    out_res: *mut VnMediaVolumeResultPod,
+) -> i32 {
+    ffi_guard(|| {
+        ensure_out_ptr(out_res)?;
+        let host = MEDIA_VOLUME_HOSTS
+            .acquire(handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        let r = read_req(req)?;
+        let src = read_utf8(r.source_app_utf8, r.source_app_len)?;
+        let pids = read_u32_slice(r.override_pids_ptr, r.override_pid_count)?;
+        let outcome = match r.op {
+            0 => host.try_get_volume(src, pids),
+            1 => host.try_set_volume(src, r.target_volume, pids),
+            2 => host.try_toggle_mute(src, pids),
+            3 => {
+                host.invalidate_cache();
+                Some((0.0, false))
+            }
+            _ => return Err(VnStatus::InvalidArg),
+        };
+        let pod = outcome.map_or_else(VnMediaVolumeResultPod::default, |(vol, muted)| {
+            VnMediaVolumeResultPod {
+                volume: vol,
+                is_muted: u8::from(muted),
+                succeeded: 1,
+                pad0: 0,
+            }
+        });
+        write_out(out_res, pod)
     })
 }

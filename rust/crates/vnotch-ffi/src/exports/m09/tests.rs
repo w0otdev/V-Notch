@@ -462,6 +462,34 @@ fn chat_repo_actor_dpapi_crud_and_recovery() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg_attr(miri, ignore)]
+#[test]
+fn chat_save_returns_each_write_result_with_a_full_event_queue() {
+    use crate::events::EventQueue;
+    use crate::sys::m09::{chat_repo::ChatRepoActor, events::SpotlightEvent};
+
+    let root = std::env::temp_dir().join(format!("vn_chat_ack_{}", std::process::id()));
+    let events = std::sync::Arc::new(EventQueue::new(1, 0, 0));
+    events
+        .push(SpotlightEvent::AiStreamDelta {
+            request_id: 1,
+            delta: "busy".into(),
+        })
+        .unwrap();
+    let repo = ChatRepoActor::open(&events, &root.to_string_lossy(), None).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let chat = format!(r#"{{"Id":"{id}","Draft":"saved"}}"#);
+    let chat_dir = root.join(id);
+    std::fs::write(&chat_dir, b"blocks directory creation").unwrap();
+    assert!(repo.save_json(&chat).is_err());
+    std::fs::remove_file(&chat_dir).unwrap();
+    repo.save_json(&chat).unwrap();
+    assert!(chat_dir.join("index.enc").is_file());
+    repo.flush().unwrap();
+    drop(repo);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn verify_chat_crud_cycle(repo: i64) {
     let id = "0123456789abcdef0123456789abcdef";
     let chat = format!(
@@ -529,10 +557,37 @@ fn round1_os_fixes_backup_legacy_migration_launcher_and_start_menu() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg_attr(miri, ignore)]
+#[test]
+fn atomic_backup_replace_handles_long_paths() {
+    use crate::sys::m03::Win32FileReplacer;
+    use vnotch_core::seam::FileReplacer as _;
+    let temp = std::env::temp_dir();
+    let root = temp.join(format!("vn_backup_long_{}", std::process::id()));
+    let dir = root.join("x".repeat(180));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dst = dir.join("index.enc");
+    let src = dir.join("index.enc.12345678901234567890123456789012.tmp");
+    let bak = dir.join("index.enc.bak");
+    std::fs::write(&dst, b"old").unwrap();
+    std::fs::write(&src, b"new").unwrap();
+    assert!(src.as_os_str().len() > 260);
+    let result = Win32FileReplacer.replace_file_with_backup(
+        &src.to_string_lossy(),
+        &dst.to_string_lossy(),
+        Some(&bak.to_string_lossy()),
+    );
+    let current = std::fs::read(&dst).unwrap();
+    let backup = std::fs::read(&bak);
+    assert!(root.starts_with(&temp));
+    std::fs::remove_dir_all(&root).unwrap();
+    result.unwrap();
+    assert_eq!(current, b"new");
+    assert_eq!(backup.unwrap(), b"old");
+}
+
 fn verify_legacy_migration_and_abort(root: &std::path::Path) {
-    use crate::sys::m03::Win32SecretProtector;
     use crate::sys::m09::chat_repo::ChatRepoActor;
-    use vnotch_core::settings::protect_string;
 
     let q = std::sync::Arc::new(crate::events::EventQueue::new(64, 0, 0));
     let (bad_legacy, bad_store) = (root.join("bad-legacy.enc"), root.join("bad-store"));
@@ -543,10 +598,33 @@ fn verify_legacy_migration_and_abort(root: &std::path::Path) {
             &bad_store.to_string_lossy(),
             Some(&bad_legacy.to_string_lossy())
         )
-        .is_err()
+        .is_ok()
     );
-    assert!(!bad_store.join("ready").exists());
+    assert!(bad_store.join("ready").exists());
+    assert!(!bad_legacy.exists());
+    let quarantined = std::fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("bad-legacy.enc.")
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read(quarantined.path()).unwrap(),
+        b"not-encrypted-corrupt"
+    );
 
+    verify_good_legacy_migration(root);
+}
+
+fn verify_good_legacy_migration(root: &std::path::Path) {
+    use crate::sys::m03::Win32SecretProtector;
+    use crate::sys::m09::chat_repo::ChatRepoActor;
+    use vnotch_core::settings::protect_string;
+    let q = std::sync::Arc::new(crate::events::EventQueue::new(64, 0, 0));
     let chat_id = "0123456789abcdef0123456789abcdef";
     let legacy_json = format!(
         r#"[{{"Id":"{chat_id}","Provider":"OpenAI","Model":"gpt-4o","Draft":"","UpdatedUtc":"2026-11-28T08:30:00Z","Messages":[{{"Role":"user","Content":"legacy-hi"}}]}}]"#

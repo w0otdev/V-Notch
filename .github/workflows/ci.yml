@@ -145,13 +145,17 @@ jobs:
       - name: Verify & build Rust native library & uninstaller
         shell: pwsh
         run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install cargo-audit.' }
+          cargo audit --file rust/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Rust dependency audit failed.' }
           cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Rust clippy failed.' }
           cargo test --manifest-path rust/Cargo.toml -p vnotch-core --lib
           if ($LASTEXITCODE -ne 0) { throw 'vnotch-core unit tests failed.' }
           cargo test --manifest-path rust/Cargo.toml -p vnotch-core --tests
           if ($LASTEXITCODE -ne 0) { throw 'vnotch-core golden tests failed.' }
-          cargo test --manifest-path rust/Cargo.toml -p vnotch-ffi --lib
+          cargo test --manifest-path rust/Cargo.toml -p vnotch-ffi --tests --locked
           if ($LASTEXITCODE -ne 0) { throw 'vnotch-ffi unit tests failed.' }
           cargo test --manifest-path rust/Cargo.toml -p vnotch-uninstall
           if ($LASTEXITCODE -ne 0) { throw 'vnotch-uninstall tests failed.' }

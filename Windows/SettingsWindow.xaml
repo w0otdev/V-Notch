@@ -24,11 +24,6 @@
         TextOptions.TextHintingMode="Animated">
 
     <Window.Resources>
-        <ResourceDictionary>
-            <ResourceDictionary.MergedDictionaries>
-                <ResourceDictionary Source="/V-Notch;component/Controls/SettingsInputStyles.xaml"/>
-                <ResourceDictionary Source="/V-Notch;component/Controls/SettingsComboBoxStyles.xaml"/>
-            </ResourceDictionary.MergedDictionaries>
             <Style x:Key="DisabledFeatureGroup" TargetType="StackPanel">
                 <Setter Property="Opacity" Value="1"/>
                 <Style.Triggers>
@@ -41,6 +36,93 @@
                     </MultiDataTrigger>
                 </Style.Triggers>
             </Style>
+            <Style TargetType="Expander">
+                <Setter Property="Foreground" Value="{DynamicResource SoftText}"/>
+                <Setter Property="Background" Value="Transparent"/>
+                <Setter Property="BorderThickness" Value="0"/>
+                <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Expander">
+                            <StackPanel>
+                                <ToggleButton x:Name="HeaderSite"
+                                              IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                              Cursor="Hand"
+                                              Focusable="True"
+                                              FocusVisualStyle="{x:Null}"
+                                              HorizontalContentAlignment="Stretch">
+                                    <ToggleButton.Template>
+                                        <ControlTemplate TargetType="ToggleButton">
+                                            <Border x:Name="HeaderBorder"
+                                                    Background="#12FFFFFF"
+                                                    BorderBrush="#1AFFFFFF"
+                                                    BorderThickness="1"
+                                                    CornerRadius="10"
+                                                    Padding="12,9">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Path x:Name="ExpanderChevron"
+                                                          Grid.Column="0"
+                                                          Data="M 0 0 L 4 4 L 0 8"
+                                                          Stroke="#C8D1DD"
+                                                          StrokeThickness="1.7"
+                                                          StrokeStartLineCap="Round"
+                                                          StrokeEndLineCap="Round"
+                                                          StrokeLineJoin="Round"
+                                                          Margin="0,0,10,0"
+                                                          VerticalAlignment="Center"
+                                                          RenderTransformOrigin="0.5,0.5">
+                                                        <Path.RenderTransform>
+                                                            <RotateTransform Angle="0"/>
+                                                        </Path.RenderTransform>
+                                                    </Path>
+                                                    <ContentPresenter Grid.Column="1"
+                                                                      VerticalAlignment="Center"
+                                                                      RecognizesAccessKey="True"/>
+                                                </Grid>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="HeaderBorder" Property="Background" Value="#1BFFFFFF"/>
+                                                    <Setter TargetName="ExpanderChevron" Property="Stroke" Value="#FFFFFF"/>
+                                                </Trigger>
+                                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                                    <Setter TargetName="HeaderBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                </Trigger>
+                                                <Trigger Property="IsChecked" Value="True">
+                                                    <Setter TargetName="ExpanderChevron" Property="RenderTransform">
+                                                        <Setter.Value>
+                                                            <RotateTransform Angle="90"/>
+                                                        </Setter.Value>
+                                                    </Setter>
+                                                </Trigger>
+                                                <Trigger Property="IsEnabled" Value="False">
+                                                    <Setter Property="Cursor" Value="Arrow"/>
+                                                    <Setter TargetName="HeaderBorder" Property="Background" Value="#0AFFFFFF"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </ToggleButton.Template>
+                                    <ContentPresenter ContentSource="Header"/>
+                                </ToggleButton>
+                                <ContentPresenter x:Name="ExpandSite"
+                                                  Visibility="Collapsed"
+                                                  Focusable="False"
+                                                  HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                            </StackPanel>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsExpanded" Value="True">
+                                    <Setter TargetName="ExpandSite" Property="Visibility" Value="Visible"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
         <fonts:AppFont x:Key="SettingsFont" Fallbacks="Nirmala UI, Segoe UI" />
         <sys:Double x:Key="SettingsLabelFontSize">14</sys:Double>
         <sys:Double x:Key="SettingsHintFontSize">12</sys:Double>
@@ -48,11 +130,89 @@
         <SolidColorBrush x:Key="CardBg" Color="#F0080808"/>
         <SolidColorBrush x:Key="CardBorder" Color="#14FFFFFF"/>
         <SolidColorBrush x:Key="SettingsTextBrush" Color="#C8C8C8"/>
-        <SolidColorBrush x:Key="MutedText" Color="#8C959E"/>
+        <SolidColorBrush x:Key="MutedText" Color="#9BA4AE"/>
         <SolidColorBrush x:Key="SoftText" Color="#D8DEE5"/>
         <SolidColorBrush x:Key="TrackBg" Color="#262626"/>
         <SolidColorBrush x:Key="SurfaceBrush" Color="#141414"/>
         <SolidColorBrush x:Key="SurfaceBrushHover" Color="#1B1B1B"/>
+        <Geometry x:Key="DiscordLogoGeometry">M13.545 2.907a13.227 13.227 0 00-3.257-1.011.05.05 0 00-.052.025c-.141.25-.297.577-.406.833a12.19 12.19 0 00-3.658 0 8.258 8.258 0 00-.412-.833.051.051 0 00-.052-.025c-1.125.194-2.22.534-3.257 1.011a.041.041 0 00-.021.018C.356 6.024-.213 9.047.066 12.032c.001.014.01.028.021.037a13.276 13.276 0 003.995 2.02.05.05 0 00.056-.019c.308-.42.582-.863.818-1.329a.05.05 0 00-.028-.07 8.735 8.735 0 01-1.248-.595.05.05 0 01-.005-.083c.084-.063.168-.129.248-.195a.05.05 0 01.051-.007c2.619 1.196 5.454 1.196 8.041 0a.05.05 0 01.053.007c.08.066.164.132.248.195a.05.05 0 01-.004.083c-.398.232-.816.43-1.249.595a.05.05 0 00-.027.07c.24.466.514.909.817 1.329a.05.05 0 00.056.019 13.235 13.235 0 004.001-2.02.049.049 0 00.021-.037c.334-3.451-.559-6.449-2.366-9.106a.034.034 0 00-.02-.019zM5.68 10.059c-.789 0-1.438-.724-1.438-1.612 0-.889.637-1.613 1.438-1.613.807 0 1.45.73 1.438 1.613 0 .888-.637 1.612-1.438 1.612zm5.316 0c-.788 0-1.438-.724-1.438-1.612 0-.889.637-1.613 1.438-1.613.807 0 1.451.73 1.438 1.613 0 .888-.631 1.612-1.438 1.612z</Geometry>
+        <Style x:Key="DiscordCtaButtonStyle" TargetType="Button">
+            <Setter Property="flow:GlassButtonChrome.IsGlassEnabled" Value="True"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Padding" Value="16,0"/>
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <flow:GlassButtonChrome x:Name="BtnBorder"
+                                flow:TrayMotion.Background="#5865F2"
+                                flow:TrayMotion.Scale="1"
+                                RenderTransformOrigin="0.5,0.5"
+                                CornerRadius="19"
+                                RimOpacity="0.35"
+                                BorderThickness="1"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                        </flow:GlassButtonChrome>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="BtnBorder" Property="flow:TrayMotion.Background" Value="#6773F6"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="BtnBorder" Property="flow:TrayMotion.Background" Value="#6773F6"/>
+                                <Setter TargetName="BtnBorder" Property="RimOpacity" Value="0.8"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="BtnBorder" Property="flow:TrayMotion.Background" Value="#4752C4"/>
+                                <Setter TargetName="BtnBorder" Property="flow:TrayMotion.Scale" Value="1.025"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="BtnBorder" Property="flow:TrayMotion.Opacity" Value="0.4"/>
+                                <Setter TargetName="BtnBorder" Property="flow:TrayMotion.Scale" Value="1"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DiscordGhostButtonStyle" TargetType="Button">
+            <Setter Property="flow:GlassButtonChrome.IsGlassEnabled" Value="True"/>
+            <Setter Property="Foreground" Value="#B8C0CE"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Padding" Value="13,0"/>
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <flow:GlassButtonChrome x:Name="GhostBorder"
+                                Background="#15171F"
+                                BorderBrush="#24FFFFFF"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                        </flow:GlassButtonChrome>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="GhostBorder" Property="Background" Value="#20232E"/>
+                                <Setter TargetName="GhostBorder" Property="BorderBrush" Value="#38FFFFFF"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="GhostBorder" Property="Background" Value="#11131A"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="AccentSwatchStyle" TargetType="RadioButton">
             <Setter Property="Width" Value="40"/>
             <Setter Property="Height" Value="40"/>
@@ -247,9 +407,9 @@
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="CornerRadius" Value="8"/>
-            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="MinHeight" Value="28"/>
             <Setter Property="Padding" Value="12,3"/>
-            <Setter Property="Margin" Value="0,1"/>
+            <Setter Property="Margin" Value="0,0.5"/>
             <Setter Property="Cursor" Value="Hand"/>
         </Style>
 
@@ -299,6 +459,9 @@
                             <Grid x:Name="SwitchVisual" Grid.Column="1" Width="52" Height="26"
                                   VerticalAlignment="Center" HorizontalAlignment="Right"
                                   IsHitTestVisible="False">
+                                <Border x:Name="SwitchFocusRing" CornerRadius="15" Margin="-2"
+                                        BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1.5"
+                                        Opacity="0" IsHitTestVisible="False"/>
                                 <Border x:Name="SwitchTrack" CornerRadius="13" Background="#2E2E32"/>
                                 <Border x:Name="SwitchHoverOverlay" CornerRadius="13" Background="#14FFFFFF" Opacity="0"/>
                                 <Border x:Name="SwitchOnTrack" CornerRadius="13" Background="{DynamicResource AccentBrush}" Opacity="0"/>
@@ -322,6 +485,9 @@
                             </Grid>
                         </Grid>
                         <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="SwitchFocusRing" Property="Opacity" Value="1"/>
+                            </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Trigger.EnterActions>
                                     <BeginStoryboard>
@@ -345,8 +511,16 @@
                                 </Trigger.ExitActions>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Opacity" Value="0.4"/>
+                                <Setter Property="Cursor" Value="Arrow"/>
+                                <Setter TargetName="SwitchHoverOverlay" Property="Opacity" Value="0"/>
                             </Trigger>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource Self}}" Value="False"/>
+                                    <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource AncestorType=StackPanel}}" Value="True"/>
+                                </MultiDataTrigger.Conditions>
+                                <Setter Property="Opacity" Value="0.45"/>
+                            </MultiDataTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -357,7 +531,6 @@
             <Setter Property="Margin" Value="0,0,0,4"/>
             <Setter Property="Height" Value="Auto"/>
             <Setter Property="MinHeight" Value="62"/>
-            <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Focusable" Value="True"/>
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="Template">
@@ -372,7 +545,6 @@
                                 <TextBlock x:Name="PART_Label"
                                            Grid.Column="0"
                                            TextTrimming="CharacterEllipsis"
-                                           ToolTip="{Binding Label, RelativeSource={RelativeSource TemplatedParent}}"
                                            VerticalAlignment="Center"
                                            LineHeight="22" LineStackingStrategy="BlockLineHeight"
                                            FontSize="{StaticResource SettingsLabelFontSize}"
@@ -380,7 +552,7 @@
                                            Foreground="{StaticResource SettingsTextBrush}"
                                            FontFamily="{StaticResource SettingsFont}"
                                            IsHitTestVisible="False"/>
-                                <flow:NumberFlowText x:Name="PART_Value"
+                                <TextBlock x:Name="PART_Value"
                                            Grid.Column="1"
                                            Margin="12,0,0,0"
                                            VerticalAlignment="Center"
@@ -404,6 +576,7 @@
                                     Background="#14FFFFFF"
                                     BorderBrush="#1EFFFFFF"
                                     BorderThickness="1"
+                                    Cursor="Hand"
                                     SnapsToDevicePixels="False"
                                     ClipToBounds="True">
                                 <Grid>
@@ -446,15 +619,13 @@
                             <Trigger Property="IsKeyboardFocused" Value="True">
                                 <Setter TargetName="PART_Root" Property="Background" Value="#20FFFFFF"/>
                             </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="PART_Root" Property="Cursor" Value="Arrow"/>
+                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
-            <Style.Triggers>
-                <Trigger Property="IsEnabled" Value="False">
-                    <Setter Property="Cursor" Value="Arrow"/>
-                </Trigger>
-            </Style.Triggers>
         </Style>
 
         <Style TargetType="Button">
@@ -477,7 +648,7 @@
                             <Grid.RenderTransform>
                                 <ScaleTransform x:Name="ButtonScale" ScaleX="1" ScaleY="1"/>
                             </Grid.RenderTransform>
-                            <Border x:Name="ButtonBorder"
+                            <flow:GlassButtonChrome x:Name="ButtonBorder"
                                     Background="{TemplateBinding Background}"
                                     BorderBrush="{TemplateBinding BorderBrush}"
                                     BorderThickness="{TemplateBinding BorderThickness}"
@@ -545,13 +716,31 @@
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
                             </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Cursor" Value="Arrow"/>
+                                <Setter TargetName="ButtonHoverOverlay" Property="Opacity" Value="0"/>
+                                <Setter TargetName="ButtonBorder" Property="Background" Value="#111114"/>
+                                <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="#202026"/>
+                            </Trigger>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource Self}}" Value="False"/>
+                                    <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource AncestorType=StackPanel}}" Value="True"/>
+                                </MultiDataTrigger.Conditions>
+                                <Setter Property="Opacity" Value="0.42"/>
+                            </MultiDataTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
 
+        <Style x:Key="SubtleActionButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="flow:GlassButtonChrome.IsGlassEnabled" Value="True"/>
+        </Style>
+
         <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="flow:GlassButtonChrome.IsGlassEnabled" Value="True"/>
             <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
@@ -562,12 +751,12 @@
                             <Grid.RenderTransform>
                                 <ScaleTransform x:Name="ButtonScale" ScaleX="1" ScaleY="1"/>
                             </Grid.RenderTransform>
-                            <Border x:Name="ButtonBorder"
+                            <flow:GlassButtonChrome x:Name="ButtonBorder"
                                     Background="{TemplateBinding Background}"
                                     BorderBrush="{TemplateBinding BorderBrush}"
                                     BorderThickness="{TemplateBinding BorderThickness}"
                                     CornerRadius="13"/>
-                            <Border x:Name="ButtonHoverOverlay"
+                            <flow:GlassButtonChrome x:Name="ButtonHoverOverlay"
                                     Background="{DynamicResource AccentHoverBrush}"
                                     CornerRadius="13"
                                     Opacity="0"
@@ -634,6 +823,17 @@
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
                             </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Cursor" Value="Arrow"/>
+                                <Setter TargetName="ButtonHoverOverlay" Property="Opacity" Value="0"/>
+                            </Trigger>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource Self}}" Value="False"/>
+                                    <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource AncestorType=StackPanel}}" Value="True"/>
+                                </MultiDataTrigger.Conditions>
+                                <Setter Property="Opacity" Value="0.42"/>
+                            </MultiDataTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -724,6 +924,19 @@
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
                             </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Cursor" Value="Arrow"/>
+                                <Setter TargetName="ButtonHoverOverlay" Property="Opacity" Value="0"/>
+                                <Setter TargetName="ButtonBorder" Property="Background" Value="#111114"/>
+                                <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="#202026"/>
+                            </Trigger>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource Self}}" Value="False"/>
+                                    <Condition Binding="{Binding IsEnabled, RelativeSource={RelativeSource AncestorType=StackPanel}}" Value="True"/>
+                                </MultiDataTrigger.Conditions>
+                                <Setter Property="Opacity" Value="0.38"/>
+                            </MultiDataTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -829,23 +1042,93 @@
                                 <Setter TargetName="RankText" Property="Text" Value="6"/>
                                 <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
                             </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="6">
+                                <Setter TargetName="RankText" Property="Text" Value="7"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="7">
+                                <Setter TargetName="RankText" Property="Text" Value="8"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="8">
+                                <Setter TargetName="RankText" Property="Text" Value="9"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="9">
+                                <Setter TargetName="RankText" Property="Text" Value="10"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="10">
+                                <Setter TargetName="RankText" Property="Text" Value="11"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="11">
+                                <Setter TargetName="RankText" Property="Text" Value="12"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="12">
+                                <Setter TargetName="RankText" Property="Text" Value="13"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="13">
+                                <Setter TargetName="RankText" Property="Text" Value="14"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="14">
+                                <Setter TargetName="RankText" Property="Text" Value="15"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <Trigger Property="ItemsControl.AlternationIndex" Value="15">
+                                <Setter TargetName="RankText" Property="Text" Value="16"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{StaticResource MutedText}"/>
+                            </Trigger>
+                            <DataTrigger Binding="{Binding}" Value="BiniLyrics">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHint}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="BetterLyrics">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHint}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="BetterLyrics Portato">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderTextPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="PaxSenix">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="PaxSenix: Spotify">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="PaxSenix: Musixmatch">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="LyricsPlus">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="SimpMusic">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="Unison">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHint}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="YouTube captions">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="YouTube Music">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="Megalobiz">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="KuGou">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHeaderGrid}"/>
+                            </DataTrigger>
                             <DataTrigger Binding="{Binding}" Value="LRCLIB">
                                 <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
                             </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="AMLL TTML DB">
-                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHint}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="NetEase">
-                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderLabel}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="Kugou">
-                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderHeaderGrid}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="QQ Music">
-                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderTextPanel}"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding}" Value="lrc mux">
+                            <DataTrigger Binding="{Binding}" Value="Musixmatch">
                                 <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderPanel}"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding}" Value="Genius">
+                                <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
                             </DataTrigger>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Trigger.EnterActions>
@@ -906,7 +1189,40 @@
                 </Setter.Value>
             </Setter>
         </Style>
-        </ResourceDictionary>
+        <Style x:Key="ControlCenterDragHandle" TargetType="Thumb">
+            <Setter Property="Width" Value="34"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="HorizontalAlignment" Value="Left"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Foreground" Value="{StaticResource SoftText}"/>
+            <Setter Property="Cursor" Value="SizeNS"/>
+            <Setter Property="Background" Value="{StaticResource SurfaceBrush}"/>
+            <Setter Property="Focusable" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <EventSetter Event="DragStarted" Handler="ControlCenterDrag_Started"/>
+            <EventSetter Event="DragDelta" Handler="ControlCenterDrag_Delta"/>
+            <EventSetter Event="DragCompleted" Handler="ControlCenterDrag_Completed"/>
+            <EventSetter Event="PreviewKeyDown" Handler="ControlCenterDrag_KeyDown"/>
+            <Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="Thumb">
+                    <Border Background="{TemplateBinding Background}" CornerRadius="5">
+                        <Canvas Width="8" Height="14" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Ellipse Width="2" Height="2" Canvas.Left="1" Canvas.Top="1" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="5" Canvas.Top="1" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="1" Canvas.Top="6" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="5" Canvas.Top="6" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="1" Canvas.Top="11" Fill="{TemplateBinding Foreground}"/>
+                            <Ellipse Width="2" Height="2" Canvas.Left="5" Canvas.Top="11" Fill="{TemplateBinding Foreground}"/>
+                        </Canvas>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{StaticResource SurfaceBrushHover}"/></Trigger>
+                        <Trigger Property="IsDragging" Value="True"><Setter Property="Background" Value="{StaticResource SurfaceBrushHover}"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="Background" Value="{StaticResource SurfaceBrushHover}"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value></Setter>
+        </Style>
     </Window.Resources>
 
     <Grid SnapsToDevicePixels="False" UseLayoutRounding="False">
@@ -915,7 +1231,7 @@
                 CornerRadius="{Binding CornerRadius, ElementName=MainShell}"
                 Background="{StaticResource WindowGlow}"
                 Opacity="{Binding Opacity, ElementName=MainShell}"
-                Visibility="{Binding Visibility, ElementName=MainShell}"
+                Visibility="Collapsed"
                 RenderTransformOrigin="{Binding RenderTransformOrigin, ElementName=MainShell}"
                 IsHitTestVisible="False"
                 SnapsToDevicePixels="False"
@@ -964,6 +1280,7 @@
                     Visibility="Collapsed"
                     CornerRadius="24">
                 <Image x:Name="GlassBackdropImage"
+                       FlowDirection="LeftToRight"
                        HorizontalAlignment="Left"
                        VerticalAlignment="Top"
                        Stretch="Fill"
@@ -1129,7 +1446,7 @@
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
 
-                <Border Grid.Column="0" Padding="10,5,6,12"
+                <Border Grid.Column="0" Padding="10,5,6,6"
                         x:Name="NavPanel" Opacity="0">
                     <Border.RenderTransform>
                         <TranslateTransform x:Name="NavPanelTranslate" Y="12"/>
@@ -1140,15 +1457,19 @@
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Fit every navigation item into the available height, including on smaller displays. -->
-                        <Viewbox Grid.Row="0" Stretch="Uniform" StretchDirection="DownOnly"
-                                 HorizontalAlignment="Left" VerticalAlignment="Top">
+                        <!-- Fit every navigation item cleanly without Viewbox shrinking when search mode appears. -->
+                        <ScrollViewer Grid.Row="0"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      PanningMode="VerticalOnly"
+                                      HorizontalAlignment="Left"
+                                      VerticalAlignment="Top">
                             <Grid x:Name="NavItemsHost" Width="174" Background="Transparent" MouseLeave="NavItemsHost_MouseLeave">
                                 <Border x:Name="NavHoverIndicator"
-                                        Height="30"
+                                        Height="28"
                                         VerticalAlignment="Top"
                                         HorizontalAlignment="Stretch"
-                                        CornerRadius="15"
+                                        CornerRadius="14"
                                         Background="{DynamicResource AccentNavHoverBrush}"
                                         Opacity="0"
                                         IsHitTestVisible="False">
@@ -1157,10 +1478,10 @@
                                     </Border.RenderTransform>
                                 </Border>
                                 <Border x:Name="NavActiveIndicator"
-                                        Height="30"
+                                        Height="28"
                                         VerticalAlignment="Top"
                                         HorizontalAlignment="Stretch"
-                                        CornerRadius="15"
+                                        CornerRadius="14"
                                         Background="{DynamicResource AccentBrush}"
                                         BorderThickness="0"
                                         IsHitTestVisible="False"
@@ -1168,14 +1489,14 @@
                                     <Border.RenderTransform>
                                         <TransformGroup>
                                             <ScaleTransform x:Name="NavActiveIndicatorScale"/>
-                                            <TranslateTransform x:Name="NavActiveIndicatorTranslate" Y="1"/>
+                                            <TranslateTransform x:Name="NavActiveIndicatorTranslate" Y="0.5"/>
                                         </TransformGroup>
                                     </Border.RenderTransform>
-                                    <Border x:Name="NavActiveHoverOverlay" CornerRadius="15"
+                                    <Border x:Name="NavActiveHoverOverlay" CornerRadius="14"
                                             Background="{DynamicResource AccentNavSelectedHoverBrush}"
                                             Opacity="0" IsHitTestVisible="False"/>
                                 </Border>
-                                <StackPanel x:Name="NavItemsStack" Width="174">
+                                <StackPanel x:Name="NavItemsStack" Width="174" SizeChanged="NavItemsStack_SizeChanged">
                                 <Border x:Name="NavSearching" Style="{StaticResource NavButton}"
                                         Visibility="Collapsed"
                                         MouseLeftButtonDown="Nav_Click" Tag="Searching">
@@ -1183,7 +1504,9 @@
                                         <TextBlock Text="&#xE721;" FontFamily="{StaticResource IconFont}" FontSize="14" Width="14" TextAlignment="Center"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                         <TextBlock x:Name="NavSearchingText" Text="Search mode" FontSize="13" FontWeight="Bold"
-                                                   Foreground="{StaticResource SettingsTextBrush}" VerticalAlignment="Center"/>
+                                                   Foreground="{StaticResource SettingsTextBrush}" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
                                 <Border x:Name="NavAppearance" Style="{StaticResource NavButton}"
@@ -1193,7 +1516,22 @@
                                             <Path Fill="#C8C8C8" Data="M208,512a24.84,24.84,0,0,1-23.34-16l-39.84-103.6a16.06,16.06,0,0,0-9.19-9.19L32,343.34a25,25,0,0,1,0-46.68l103.6-39.84a16.06,16.06,0,0,0,9.19-9.19L184.66,144a25,25,0,0,1,46.68,0l39.84,103.6a16.06,16.06,0,0,0,9.19,9.19l103,39.63A25.49,25.49,0,0,1,400,320.52a24.82,24.82,0,0,1-16,22.82l-103.6,39.84a16.06,16.06,0,0,0-9.19,9.19L231.34,496A24.84,24.84,0,0,1,208,512Zm66.85-254.84h0Z M88,176a14.67,14.67,0,0,1-13.69-9.4L57.45,122.76a7.28,7.28,0,0,0-4.21-4.21L9.4,101.69a14.67,14.67,0,0,1,0-27.38L53.24,57.45a7.31,7.31,0,0,0,4.21-4.21L74.16,9.79A15,15,0,0,1,86.23.11,14.67,14.67,0,0,1,101.69,9.4l16.86,43.84a7.31,7.31,0,0,0,4.21,4.21L166.6,74.31a14.67,14.67,0,0,1,0,27.38l-43.84,16.86a7.28,7.28,0,0,0-4.21,4.21L101.69,166.6A14.67,14.67,0,0,1,88,176Z M400,256a16,16,0,0,1-14.93-10.26l-22.84-59.37a8,8,0,0,0-4.6-4.6l-59.37-22.84a16,16,0,0,1,0-29.86l59.37-22.84a8,8,0,0,0,4.6-4.6L384.9,42.68a16.45,16.45,0,0,1,13.17-10.57,16,16,0,0,1,16.86,10.15l22.84,59.37a8,8,0,0,0,4.6,4.6l59.37,22.84a16,16,0,0,1,0,29.86l-59.37,22.84a8,8,0,0,0-4.6,4.6l-22.84,59.37A16,16,0,0,1,400,256Z"/>
                                         </Viewbox>
                                         <TextBlock x:Name="NavAppearanceText" Text="Appearance" FontSize="13" FontWeight="Bold"
-                                                   Foreground="{StaticResource SettingsTextBrush}" VerticalAlignment="Center"/>
+                                                   Foreground="{StaticResource SettingsTextBrush}" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border x:Name="NavControlCenter" Style="{StaticResource NavButton}"
+                                        MouseLeftButtonDown="Nav_Click" Tag="ControlCenter">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,10,0">
+                                            <Path Fill="#AAAAAA" Data="F0 M5,1 H19 A5,5 0 0 1 19,11 H5 A5,5 0 0 1 5,1 Z M19,3 A3,3 0 1 0 19,9 A3,3 0 1 0 19,3 Z M5,14 H19 A5,5 0 0 1 19,24 H5 A5,5 0 0 1 5,14 Z M5,16 A3,3 0 1 0 5,22 A3,3 0 1 0 5,16 Z"/>
+                                        </Viewbox>
+                                        <TextBlock x:Name="NavControlCenterText" Text="Control Center" FontSize="13" FontWeight="Bold"
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1204,7 +1542,9 @@
                                             <Path Fill="#AAAAAA" Data="M416,480c-35.29,0-64-29.11-64-64.88,0-33.29,28.67-65.4,44.08-82.64,1.87-2.1,3.49-3.91,4.68-5.31a19.94,19.94,0,0,1,30.55,0c1.13,1.31,2.63,3,4.36,4.93,15.5,17.3,44.33,49.51,44.33,83.05C480,450.89,451.29,480,416,480Z M398.23,276.64,166.89,47.22a52.1,52.1,0,0,0-73.6,0l-4.51,4.51A53.2,53.2,0,0,0,72.89,89.06,51.66,51.66,0,0,0,88.14,126l41.51,41.5L45,252a44.52,44.52,0,0,0-13,32,42.81,42.81,0,0,0,13.5,30.84l131.24,126a44,44,0,0,0,61.08-.18L361.93,320.38a15.6,15.6,0,0,1,8.23-4.29,69.21,69.21,0,0,1,11.93-.86h.3a22.53,22.53,0,0,0,15.84-38.59ZM152.29,144.85l-41.53-41.52a20,20,0,0,1,0-28.34l5.16-5.15a20.07,20.07,0,0,1,28.39,0L186,111.21Z"/>
                                         </Viewbox>
                                         <TextBlock x:Name="NavSkinsText" Text="Skins" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1215,7 +1555,9 @@
                                             <Path Fill="#AAAAAA" Data="M204,240H68a36,36,0,0,1-36-36V68A36,36,0,0,1,68,32H204a36,36,0,0,1,36,36V204A36,36,0,0,1,204,240Z M444,240H308a36,36,0,0,1-36-36V68a36,36,0,0,1,36-36H444a36,36,0,0,1,36,36V204A36,36,0,0,1,444,240Z M204,480H68a36,36,0,0,1-36-36V308a36,36,0,0,1,36-36H204a36,36,0,0,1,36,36V444A36,36,0,0,1,204,480Z M444,480H308a36,36,0,0,1-36-36V308a36,36,0,0,1,36-36H444a36,36,0,0,1,36,36V444A36,36,0,0,1,444,480Z"/>
                                         </Viewbox>
                                         <TextBlock x:Name="NavBehaviorText" Text="Behavior" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1226,7 +1568,9 @@
                                             <Path Fill="#AAAAAA" Data="M496,400H467.66A47.92,47.92,0,0,0,480,367.86V128.14A48.2,48.2,0,0,0,431.86,80H80.14A48.2,48.2,0,0,0,32,128.14V367.86A47.92,47.92,0,0,0,44.34,400H16a16,16,0,0,0,0,32H496a16,16,0,0,0,0-32Z"/>
                                         </Viewbox>
                                         <TextBlock x:Name="NavDevicesText" Text="Devices" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1237,7 +1581,9 @@
                                             <Path Fill="#AAAAAA" Data="M469.54,120.52h0a16,16,0,0,0-25.54-4L382.56,178a16.12,16.12,0,0,1-22.63,0L333.37,151.4a16,16,0,0,1,0-22.63l61.18-61.19a16,16,0,0,0-4.78-25.92h0C343.56,21,285.88,31.78,249.51,67.88c-30.9,30.68-40.11,78.62-25.25,131.53a15.89,15.89,0,0,1-4.49,16L53.29,367.46a64.17,64.17,0,1,0,90.6,90.64L297.57,291.25a15.9,15.9,0,0,1,15.77-4.57,179.3,179.3,0,0,0,46.22,6.37c33.4,0,62.71-10.81,83.85-31.64C482.56,222.84,488.53,157.42,469.54,120.52ZM99.48,447.15a32,32,0,1,1,28.34-28.35A32,32,0,0,1,99.48,447.15Z"/>
                                         </Viewbox>
                                         <TextBlock x:Name="NavSystemText" Text="System" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1249,7 +1595,9 @@
                                                   Data="F1 M8,16 L4.35009,13.3929 C2.24773,11.8912 1,9.46667 1,6.88306 V3 L8,0 L15,3 V6.88306 C15,9.46667 13.7523,11.8912 11.6499,13.3929 L8,16 Z M12.2071,5.70711 L10.7929,4.29289 L7,8.08579 L5.20711,6.29289 L3.79289,7.70711 L7,10.9142 L12.2071,5.70711 Z"/>
                                         </Viewbox>
                                         <TextBlock x:Name="NavPrivacyText" Text="Privacy" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1259,7 +1607,9 @@
                                         <TextBlock Text="&#xE721;" FontFamily="{StaticResource IconFont}" FontSize="14" Width="14" TextAlignment="Center"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                         <TextBlock x:Name="NavSpotlightText" Text="Spotlight" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1268,14 +1618,18 @@
                                         <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,10,0">
                                             <Path Fill="#AAAAAA" Data="F0 M 11.2,2.0 C 6.2,2.0 3.05,5.6 3.05,9.9 C 3.05,13.6 5.4,16.6 6.0,20.2 L 6.0,21.1 C 6.0,21.65 6.45,22.0 7.0,22.0 L 14.0,22.0 C 14.55,22.0 15.0,21.65 15.0,21.1 L 15.0,20.2 L 16.5,20.2 C 18.1,20.2 19.0,19.1 19.0,17.4 L 19.0,15.2 C 19.0,14.8 19.3,14.5 19.7,14.4 L 20.9,14.0 C 21.6,13.75 21.65,12.8 21.25,12.2 L 19.4,9.2 C 19.25,8.9 19.15,8.5 19.1,8.1 C 18.7,4.5 15.6,2.0 11.2,2.0 Z M 9.5,5.45 C 9.75,5.45 9.9,5.65 10.05,6.1 L 10.6,7.6 L 12.1,8.15 C 12.6,8.3 12.6,8.7 12.1,8.85 L 10.6,9.4 L 10.05,10.9 C 9.9,11.35 9.75,11.55 9.5,11.55 C 9.25,11.55 9.1,11.35 8.95,10.9 L 8.4,9.4 L 6.9,8.85 C 6.4,8.7 6.4,8.3 6.9,8.15 L 8.4,7.6 L 8.95,6.1 C 9.1,5.65 9.25,5.45 9.5,5.45 Z M 14.25,9.95 C 14.45,9.95 14.6,10.1 14.7,10.45 L 15.1,11.5 L 16.15,11.9 C 16.55,12.05 16.55,12.45 16.15,12.6 L 15.1,13.0 L 14.7,14.05 C 14.6,14.4 14.45,14.55 14.25,14.55 C 14.05,14.55 13.9,14.4 13.8,14.05 L 13.4,13.0 L 12.35,12.6 C 11.95,12.45 11.95,12.05 12.35,11.9 L 13.4,11.5 L 13.8,10.45 C 13.9,10.1 14.05,9.95 14.25,9.95 Z"/>
                                         </Viewbox>
-                                        <TextBlock x:Name="NavAiUsageText" Text="AI Limits" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center" FontFamily="{fonts:AppFont}"/>
+                                        <TextBlock x:Name="NavAiUsageText" Text="AI Limits" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center" FontFamily="{fonts:AppFont}"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
                                 <Border x:Name="NavTranslation" Style="{StaticResource NavButton}" MouseLeftButtonDown="Nav_Click" Tag="Translation">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="&#xE8C1;" FontFamily="{StaticResource IconFont}" FontSize="14" Width="14" TextAlignment="Center" Foreground="#AAAAAA" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                                        <TextBlock x:Name="NavTranslationText" Text="Live translation" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="NavTranslationText" Text="Live translation" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1284,7 +1638,9 @@
                                         <Viewbox Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,10,0">
                                             <Path Fill="#AAAAAA" Data="M479.66,268.7l-32-151.81C441.48,83.77,417.68,64,384,64H128c-16.8,0-31,4.69-42.1,13.94s-18.37,22.31-21.58,38.89l-32,151.87A16.65,16.65,0,0,0,32,272V384a64,64,0,0,0,64,64H416a64,64,0,0,0,64-64V272A16.65,16.65,0,0,0,479.66,268.7Zm-384-145.4c0-.1,0-.19,0-.28,3.55-18.43,13.81-27,32.29-27H384c18.61,0,28.87,8.55,32.27,26.91,0,.13.05.26.07.39l26.93,127.88a4,4,0,0,1-3.92,4.82H320a15.92,15.92,0,0,0-16,15.82,48,48,0,1,1-96,0A15.92,15.92,0,0,0,192,256H72.65a4,4,0,0,1-3.92-4.82Z"/>
                                         </Viewbox>
-                                        <TextBlock x:Name="NavFileTrayText" Text="File Tray" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="NavFileTrayText" Text="File Tray" FontSize="13" FontWeight="Bold" Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1295,7 +1651,9 @@
                                             <Path Fill="#AAAAAA" Data="M452.32,365,327.4,167.12A48.07,48.07,0,0,1,320,141.48V64h15.56c8.61,0,16-6.62,16.43-15.23A16,16,0,0,0,336,32H176.45c-8.61,0-16,6.62-16.43,15.23A16,16,0,0,0,176,64h16v77.48a47.92,47.92,0,0,1-7.41,25.63L59.68,365a74,74,0,0,0-2.5,75.84C70.44,465.19,96.36,480,124.13,480H387.87c27.77,0,53.69-14.81,66.95-39.21A74,74,0,0,0,452.32,365ZM211.66,184.2A79.94,79.94,0,0,0,224,141.48V68a4,4,0,0,1,4-4h56a4,4,0,0,1,4,4v73.48a79.94,79.94,0,0,0,12.35,42.72l57.8,91.53A8,8,0,0,1,351.37,288H160.63a8,8,0,0,1-6.77-12.27Z"/>
                                         </Viewbox>
                                         <TextBlock x:Name="NavAdvancedText" Text="Advanced" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1305,7 +1663,9 @@
                                         <TextBlock Text="&#xE950;" FontFamily="{StaticResource IconFont}" FontSize="14" Width="14" TextAlignment="Center"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                         <TextBlock x:Name="NavPerformanceText" Text="Performance" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1315,7 +1675,9 @@
                                         <TextBlock Text="&#xE895;" FontFamily="{StaticResource IconFont}" FontSize="14" Width="14" TextAlignment="Center"
                                                    Foreground="#AAAAAA" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                         <TextBlock x:Name="NavUpdatesText" Text="Updates" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
 
@@ -1329,21 +1691,23 @@
                                             </Canvas>
                                         </Viewbox>
                                         <TextBlock x:Name="NavDonatingText" Text="Donating" FontSize="13" FontWeight="Bold"
-                                                   Foreground="#AAAAAA" VerticalAlignment="Center"/>
+                                                   Foreground="#AAAAAA" VerticalAlignment="Center"
+                                                   MaxWidth="126" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+/>
                                     </StackPanel>
                                 </Border>
                                 </StackPanel>
                             </Grid>
-                        </Viewbox>
+                        </ScrollViewer>
 
-                        <Border Grid.Row="1" Margin="10,4,10,0" Padding="0,12,0,12"
+                        <Border Grid.Row="1" Margin="10,4,10,0" Padding="0,4,0,0"
                                 BorderBrush="#10FFFFFF" BorderThickness="0,1,0,0">
                             <StackPanel>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" Margin="-7,0,0,4">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,4">
                         <Button x:Name="SocialWebsite" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_Website_Click"
-                                ToolTip="Website" Opacity="0"
+ Opacity="0"
                                 RenderTransformOrigin="0.5,0.5">
                             <Button.RenderTransform>
                                 <TranslateTransform x:Name="SocialWebsiteTranslate" Y="6"/>
@@ -1360,7 +1724,7 @@
                         <Button x:Name="SocialGitHub" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_GitHub_Click"
-                                ToolTip="GitHub Repository" Opacity="0"
+ Opacity="0"
                                 RenderTransformOrigin="0.5,0.5">
                             <Button.RenderTransform>
                                 <TranslateTransform x:Name="SocialGitHubTranslate" Y="6"/>
@@ -1372,7 +1736,7 @@
                         <Button x:Name="SocialFacebook" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_Facebook_Click"
-                                ToolTip="Facebook" Opacity="0"
+ Opacity="0"
                                 RenderTransformOrigin="0.5,0.5">
                             <Button.RenderTransform>
                                 <TranslateTransform x:Name="SocialFacebookTranslate" Y="6"/>
@@ -1384,23 +1748,46 @@
                         <Button x:Name="SocialDiscord" Width="34" Height="34" MinWidth="0" Padding="0"
                                 BorderThickness="0" Background="Transparent"
                                 Cursor="Hand" Click="SocialLink_Discord_Click"
-                                ToolTip="Discord" Opacity="0"
+ Opacity="0"
                                 RenderTransformOrigin="0.5,0.5">
                             <Button.RenderTransform>
                                 <TranslateTransform x:Name="SocialDiscordTranslate" Y="6"/>
                             </Button.RenderTransform>
                             <Viewbox Width="16" Height="16">
-                                <Path Fill="#8C959E" Data="M13.545 2.907a13.227 13.227 0 00-3.257-1.011.05.05 0 00-.052.025c-.141.25-.297.577-.406.833a12.19 12.19 0 00-3.658 0 8.258 8.258 0 00-.412-.833.051.051 0 00-.052-.025c-1.125.194-2.22.534-3.257 1.011a.041.041 0 00-.021.018C.356 6.024-.213 9.047.066 12.032c.001.014.01.028.021.037a13.276 13.276 0 003.995 2.02.05.05 0 00.056-.019c.308-.42.582-.863.818-1.329a.05.05 0 00-.028-.07 8.735 8.735 0 01-1.248-.595.05.05 0 01-.005-.083c.084-.063.168-.129.248-.195a.05.05 0 01.051-.007c2.619 1.196 5.454 1.196 8.041 0a.05.05 0 01.053.007c.08.066.164.132.248.195a.05.05 0 01-.004.083c-.398.232-.816.43-1.249.595a.05.05 0 00-.027.07c.24.466.514.909.817 1.329a.05.05 0 00.056.019 13.235 13.235 0 004.001-2.02.049.049 0 00.021-.037c.334-3.451-.559-6.449-2.366-9.106a.034.034 0 00-.02-.019zM5.68 10.059c-.789 0-1.438-.724-1.438-1.612 0-.889.637-1.613 1.438-1.613.807 0 1.45.73 1.438 1.613 0 .888-.637 1.612-1.438 1.612zm5.316 0c-.788 0-1.438-.724-1.438-1.612 0-.889.637-1.613 1.438-1.613.807 0 1.451.73 1.438 1.613 0 .888-.631 1.612-1.438 1.612z"/>
+                                <Path Data="{StaticResource DiscordLogoGeometry}">
+                                    <Path.Style>
+                                        <Style TargetType="Path">
+                                            <Setter Property="Fill" Value="#8C959E"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Button}}" Value="True">
+                                                    <Setter Property="Fill" Value="#7E88FF"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Path.Style>
+                                </Path>
                             </Viewbox>
                         </Button>
                     </StackPanel>
-                    <flow:NumberFlowText x:Name="SidebarBuildVersionText"
-
-                               Text="Build 2.1"
-                               FontSize="10.5" FontWeight="Bold"
-                               Foreground="#8C959E"
-                               HorizontalAlignment="Left"
-                               Margin="0,0,0,2"/>
+                    <Button Style="{StaticResource DiscordCtaButtonStyle}"
+                            Height="38"
+                            Click="SocialLink_Discord_Click"
+                            ToolTip="{Binding Text, ElementName=SidebarDiscordJoinButtonText}">
+                        <Grid VerticalAlignment="Center">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Viewbox Width="16" Height="16" Margin="0,0,8,0" VerticalAlignment="Center">
+                                <Path Data="{StaticResource DiscordLogoGeometry}" Fill="#FFFFFF"/>
+                            </Viewbox>
+                            <TextBlock x:Name="SidebarDiscordJoinButtonText" Grid.Column="1"
+                                       Text="Join Discord"
+                                       FontWeight="Bold" FontSize="14" Foreground="#FFFFFF"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center"/>
+                        </Grid>
+                    </Button>
                             </StackPanel>
                         </Border>
                     </Grid>
@@ -1413,7 +1800,7 @@
                     </Grid.RowDefinitions>
 
                     <controls:ChangelogBlurWave x:Name="SettingsPageWave" Grid.Row="1" Panel.ZIndex="2"/>
-                    <Border Grid.Row="1" IsHitTestVisible="False" VerticalAlignment="Top" Height="8" Panel.ZIndex="1">
+                    <Border x:Name="ViewportTopFade" Grid.Row="1" IsHitTestVisible="False" VerticalAlignment="Top" Height="8" Panel.ZIndex="1" Opacity="0">
                         <Border.Background>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                                 <GradientStop Color="#FF000000" Offset="0"/>
@@ -1422,7 +1809,7 @@
                         </Border.Background>
                     </Border>
 
-                    <Border Grid.Row="1" IsHitTestVisible="False" VerticalAlignment="Bottom" Height="24" Panel.ZIndex="1">
+                    <Border x:Name="ViewportBottomFade" Grid.Row="1" IsHitTestVisible="False" VerticalAlignment="Bottom" Height="24" Panel.ZIndex="1" Opacity="0">
                         <Border.Background>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                                 <GradientStop Color="#00000000" Offset="0"/>
@@ -1493,7 +1880,7 @@
                                             <TextBlock x:Name="SearchingEmptyQuery"
                                                        Margin="4,10,0,0" FontSize="14" FontWeight="Bold"
                                                        Foreground="#B0B0B0" TextTrimming="CharacterEllipsis"
-                                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+/>
                                             <TextBlock x:Name="SearchingEmptyHint"
                                                        Text="Try a different keyword or a shorter search."
                                                        Margin="4,8,0,0" FontSize="13" FontWeight="Bold"
@@ -1674,7 +2061,7 @@
                                                         Margin="0,4,0,10">
                                                     <StackPanel x:Name="NavTabsSettingsContainer"/>
                                                 </Border>
-                                                <Button x:Name="ResetTabOrderButton"
+                                                <Button Style="{StaticResource SubtleActionButton}" x:Name="ResetTabOrderButton"
                                                         Content="Reset to Default Order"
                                                         HorizontalAlignment="Left"
                                                         Padding="12,6"
@@ -1989,14 +2376,6 @@
                                                 <TextBox x:Name="ClipboardHotkeyBox" Style="{StaticResource SettingsTextInput}" Text="" LostFocus="ClipboardHotkey_LostFocus" Margin="0,12,0,0"/>
                                                 <TextBlock x:Name="ClipboardHotkeyHint" Text="Optional. For example: Ctrl+Alt+V" Style="{StaticResource SettingHintText}" Margin="0,8,0,0"/>
                                             </StackPanel></Border>
-                                        <Border Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
-                                            <StackPanel>
-                                                <CheckBox x:Name="ShowBatteryCheck" x:Uid="showBattery" Content="Show battery indicator"/>
-                                                <TextBlock x:Name="ShowBatteryHint" Text="Display battery level in the expanded notch."
-                                                           Style="{StaticResource SettingHintText}"
-                                                           Margin="0,4,0,0"/>
-                                            </StackPanel>
-                                        </Border>
 
 
 
@@ -2008,6 +2387,94 @@
                                 </Border>
                             </StackPanel>
 
+                            <StackPanel x:Name="PanelControlCenter" Visibility="Collapsed">
+                                <Border x:Name="ControlCenterCard" Style="{StaticResource CardBorderStyle}">
+                                    <Border.RenderTransform>
+                                        <TranslateTransform x:Name="ControlCenterCardTranslate"/>
+                                    </Border.RenderTransform>
+                                    <StackPanel>
+                                        <TextBlock x:Name="ControlCenterHeader" Text="CONTROL CENTER" Style="{StaticResource SectionHeader}" Visibility="Collapsed"/>
+                                        <TextBlock x:Name="ControlCenterHint" Style="{StaticResource SettingHintText}" Margin="0,0,0,6" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="ControlCenterReorderHint" Style="{StaticResource SettingHintText}" Margin="0,0,0,14" TextWrapping="Wrap"/>
+                                        <Grid>
+                                        <Border x:Name="ControlCenterDropMarker" Visibility="Collapsed" IsHitTestVisible="False"
+                                                VerticalAlignment="Top" Background="{StaticResource SettingsInputBackground}"
+                                                BorderBrush="{StaticResource SettingsInputBorder}" BorderThickness="1" CornerRadius="{StaticResource SettingsInputCornerRadius}" Opacity="0.45">
+                                            <Border.RenderTransform><TranslateTransform x:Name="ControlCenterDropMarkerTranslate"/></Border.RenderTransform>
+                                        </Border>
+                                        <StackPanel x:Name="ControlCenterItems" IsVisibleChanged="ControlCenterItems_IsVisibleChanged">
+                                            <Border x:Name="ControlCenterBluetoothRow" Tag="bluetooth" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterBluetoothGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Text, ElementName=ControlCenterBluetoothText}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                    <TextBlock x:Name="ControlCenterBluetoothText" Grid.Column="1" Style="{StaticResource SettingTitleText}" VerticalAlignment="Center"/>
+                                                </Grid>
+                                            </Border>
+                                            <Border x:Name="ControlCenterBatteryRow" Tag="battery" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterBatteryGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Content, ElementName=ShowBatteryCheck}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                        <CheckBox x:Name="ShowBatteryCheck" x:Uid="showBattery" Grid.Column="1"
+                                                                  Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                                </Grid>
+                                            </Border>
+                                            <Border x:Name="ControlCenterNetworkRow" Tag="network" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterNetworkGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Content, ElementName=ShowNetworkCheck}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                        <CheckBox x:Name="ShowNetworkCheck" Grid.Column="1"
+                                                                  Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                                </Grid>
+                                            </Border>
+                                            <Border x:Name="ControlCenterDisplayRow" Tag="display" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterDisplayGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Content, ElementName=ShowDisplayCheck}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                        <CheckBox x:Name="ShowDisplayCheck" Grid.Column="1"
+                                                                  Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                                </Grid>
+                                            </Border>
+                                            <Border x:Name="ControlCenterSettingsRow" Tag="settings" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                                    <Thumb x:Name="ControlCenterSettingsGrip" Style="{StaticResource ControlCenterDragHandle}"
+                                                           Visibility="{Binding Visibility, ElementName=PanelControlCenter}"
+                                                           AutomationProperties.Name="{Binding Content, ElementName=ShowSettingsButtonCheck}"
+                                                           AutomationProperties.HelpText="{Binding Text, ElementName=ControlCenterReorderHint}"/>
+                                                        <CheckBox x:Name="ShowSettingsButtonCheck" Grid.Column="1"
+                                                                  Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                                </Grid>
+                                            </Border>
+                                        </StackPanel>
+                                        </Grid>
+                                        <Border x:Name="BatteryPercentageRow" Style="{StaticResource SettingRowBorder}" Margin="0,10,0,4">
+                                            <CheckBox x:Name="ShowBatteryPercentageCheck" Content="Show battery percentage"
+                                                      Checked="ControlCenterSetting_Changed" Unchecked="ControlCenterSetting_Changed"/>
+                                        </Border>
+                                        <Border x:Name="BatterySourceRow" Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
+                                            <StackPanel>
+                                                <TextBlock x:Name="BatteryDeviceLabel" Style="{StaticResource SettingTitleText}"/>
+                                                <TextBlock x:Name="BatteryDeviceHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
+                                                <ComboBox x:Name="BatteryDeviceCombo" SelectedValuePath="Tag"
+                                                          SelectionChanged="BatteryDeviceCombo_SelectionChanged"
+                                                          DropDownOpened="BatteryDeviceCombo_DropDownOpened"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
                             <StackPanel x:Name="PanelSkins" Visibility="Collapsed">
                                 <Border x:Name="SkinCard" Style="{StaticResource CardBorderStyle}">
                                     <Border.RenderTransform>
@@ -2218,15 +2685,6 @@
                                                 <ComboBox x:Name="VisualizerAudioCombo" SelectionChanged="VisualizerAudioCombo_SelectionChanged"/>
                                             </StackPanel>
                                         </Border>
-                                        <Border Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
-                                            <StackPanel>
-                                                <TextBlock x:Name="BatteryDeviceLabel" Style="{StaticResource SettingTitleText}"/>
-                                                <TextBlock x:Name="BatteryDeviceHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
-                                                <ComboBox x:Name="BatteryDeviceCombo" SelectedValuePath="Tag"
-                                                          SelectionChanged="BatteryDeviceCombo_SelectionChanged"
-                                                          DropDownOpened="BatteryDeviceCombo_DropDownOpened"/>
-                                            </StackPanel>
-                                        </Border>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>
@@ -2300,7 +2758,7 @@
                                                                Margin="0,4,0,0"/>
                                                 </StackPanel>
 
-                                                <Button x:Name="ExportSettingsButton"
+                                                <Button Style="{StaticResource SubtleActionButton}" x:Name="ExportSettingsButton"
                                                         Grid.Column="1"
                                                         Content="Export..."
                                                         MinWidth="96"
@@ -2323,7 +2781,7 @@
                                                                Margin="0,4,0,0"/>
                                                 </StackPanel>
 
-                                                <Button x:Name="ImportSettingsButton"
+                                                <Button Style="{StaticResource SubtleActionButton}" x:Name="ImportSettingsButton"
                                                         Grid.Column="1"
                                                         Content="Import..."
                                                         MinWidth="96"
@@ -2377,7 +2835,7 @@
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
                                                 <TextBlock x:Name="PrivacyNetworkHeader" Text="NETWORK &amp; ONLINE SERVICES"
-                                                           FontSize="10" FontWeight="Bold" Foreground="#7C7C7C" VerticalAlignment="Center"/>
+                                                           FontSize="10" FontWeight="Bold" Foreground="#98A1AB" VerticalAlignment="Center"/>
                                                 <Border x:Name="LocalOnlyActiveBadge" Grid.Column="2"
                                                         Background="#1A50C878" BorderBrush="#3350C878" BorderThickness="1"
                                                         CornerRadius="6" Padding="8,2.5" VerticalAlignment="Center"
@@ -2420,7 +2878,7 @@
                                         </StackPanel>
 
                                         <TextBlock x:Name="PrivacySensorsHeader" Text="SENSORS &amp; SYSTEM INSPECTION"
-                                                   FontSize="10" FontWeight="Bold" Foreground="#7C7C7C" Margin="0,10,0,6"/>
+                                                   FontSize="10" FontWeight="Bold" Foreground="#98A1AB" Margin="0,10,0,6"/>
 
                                         <Border Style="{StaticResource SettingRowBorder}">
                                             <StackPanel>
@@ -2451,7 +2909,7 @@
                                         </Border>
 
                                         <TextBlock x:Name="PrivacyStorageHeader" Text="LOCAL DATA &amp; HISTORY"
-                                                   FontSize="10" FontWeight="Bold" Foreground="#7C7C7C" Margin="0,10,0,6"/>
+                                                   FontSize="10" FontWeight="Bold" Foreground="#98A1AB" Margin="0,10,0,6"/>
                                         <StackPanel x:Name="PrivacyStorageOptions"/>
 
                                         <Border Style="{StaticResource SettingRowBorder}">
@@ -2488,11 +2946,11 @@
                                                     <ColumnDefinition Width="*"/>
                                                     <ColumnDefinition Width="*"/>
                                                 </Grid.ColumnDefinitions>
-                                                <Button x:Name="ClearSpotlightHistoryButton" Grid.Column="0"
+                                                <Button Style="{StaticResource SubtleActionButton}" x:Name="ClearSpotlightHistoryButton" Grid.Column="0"
                                                         Content="Clear Spotlight History"
                                                         Height="38" Margin="0,0,5,0"
                                                         Click="ClearSpotlightHistory_Click"/>
-                                                <Button x:Name="ClearLogButton" Grid.Column="1"
+                                                <Button Style="{StaticResource SubtleActionButton}" x:Name="ClearLogButton" Grid.Column="1"
                                                         Content="Clear Diagnostic Log"
                                                         Height="38" Margin="5,0,0,0"
                                                         Click="ClearLog_Click"/>
@@ -2588,7 +3046,7 @@
                                                         <TextBlock x:Name="TranslationUsageSetup" Style="{StaticResource SettingHintText}" TextWrapping="Wrap" Margin="0,0,0,8"/>
                                                         <TextBlock x:Name="TranslationUsageSelection" Style="{StaticResource SettingHintText}" TextWrapping="Wrap" Margin="0,0,0,8"/>
                                                         <TextBlock x:Name="TranslationUsageActions" Style="{StaticResource SettingHintText}" TextWrapping="Wrap" Margin="0,0,0,12"/>
-                                                        <Button x:Name="TranslationPreviewButton" HorizontalAlignment="Left" Click="TranslationPreview_Click"/>
+                                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="TranslationPreviewButton" HorizontalAlignment="Left" Click="TranslationPreview_Click"/>
                                                         <TextBlock x:Name="TranslationQualityHint" Style="{StaticResource SettingHintText}" TextWrapping="Wrap" Margin="0,8,0,0"/>
                                                     </StackPanel>
                                                 </Expander>
@@ -2626,9 +3084,14 @@
                                                     <ComboBox x:Name="TranslationModelCombo" TextSearch.TextPath="Name" SelectedValuePath="Id" SelectionChanged="TranslationModel_Changed">
                                                         <ComboBox.ItemTemplate>
                                                             <DataTemplate>
-                                                                <WrapPanel VerticalAlignment="Center">
-                                                                    <TextBlock Text="{Binding Name}" VerticalAlignment="Center"/>
-                                                                    <Border Background="#C8C8C8" CornerRadius="4" Padding="8,3" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                                <Grid VerticalAlignment="Center">
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="*"/>
+                                                                        <ColumnDefinition Width="Auto"/>
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <TextBlock Grid.Column="0" Text="{Binding Name}" VerticalAlignment="Center"
+                                                                               TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                                                                    <Border Grid.Column="1" Background="#C8C8C8" CornerRadius="4" Padding="8,3" Margin="8,0,0,0" VerticalAlignment="Center">
                                                                         <Border.Style>
                                                                             <Style TargetType="Border">
                                                                                 <Setter Property="Visibility" Value="Collapsed"/>
@@ -2642,7 +3105,7 @@
                                                                         <TextBlock Text="{Binding RecommendedLabel}" FontSize="11" FontWeight="Bold"
                                                                                    Foreground="#1A1A1A" FontFamily="{StaticResource SFProDisplay}"/>
                                                                     </Border>
-                                                                </WrapPanel>
+                                                                </Grid>
                                                             </DataTemplate>
                                                         </ComboBox.ItemTemplate>
                                                         <ComboBox.GroupStyle><GroupStyle><GroupStyle.HeaderTemplate>
@@ -2660,7 +3123,7 @@
                                                             <Grid Margin="0,0,0,10">
                                                                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                                                 <TextBlock x:Name="TranslationProgressCaption" Foreground="{StaticResource SoftText}" FontWeight="Bold" TextWrapping="Wrap" Margin="0,0,12,0"/>
-                                                                <flow:NumberFlowText x:Name="TranslationProgressPercent" Grid.Column="1" Foreground="{DynamicResource AccentBrushStrong}" FontWeight="Bold"/>
+                                                                <TextBlock x:Name="TranslationProgressPercent" Grid.Column="1" Foreground="{DynamicResource AccentBrushStrong}" FontWeight="Bold"/>
                                                             </Grid>
                                                             <Grid x:Name="TranslationProgressTrack" Height="8" ClipToBounds="True" SizeChanged="TranslationProgress_SizeChanged">
                                                                 <ProgressBar x:Name="TranslationModelProgress" Minimum="0" Maximum="100" Height="8" Foreground="{DynamicResource AccentBrush}" Background="{StaticResource TrackBg}">
@@ -2698,9 +3161,9 @@
                                                     </Border>
                                                     <WrapPanel>
                                                         <Button x:Name="TranslationDownloadButton" Style="{StaticResource PrimaryButton}" Margin="0,0,8,8" Click="TranslationDownload_Click"/>
-                                                        <Button x:Name="TranslationImportButton" Margin="0,0,8,8" Click="TranslationImport_Click"/>
-                                                        <Button x:Name="TranslationModelDetailsButton" HorizontalAlignment="Left" Margin="0,0,8,8" Click="TranslationModelDetails_Click"/>
-                                                        <Button x:Name="TranslationRemoveButton" Margin="0,0,0,8" Click="TranslationRemove_Click"/>
+                                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="TranslationImportButton" Margin="0,0,8,8" Click="TranslationImport_Click"/>
+                                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="TranslationModelDetailsButton" HorizontalAlignment="Left" Margin="0,0,8,8" Click="TranslationModelDetails_Click"/>
+                                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="TranslationRemoveButton" Margin="0,0,0,8" Click="TranslationRemove_Click"/>
                                                     </WrapPanel>
                                                     <TextBlock x:Name="TranslationDownloadPrivacy" Style="{StaticResource SettingHintText}" TextWrapping="Wrap" Margin="0,4,0,0"/>
                                                 </StackPanel>
@@ -2755,13 +3218,13 @@
                                                                 <ComboBoxItem Content="TranslateGemma"/>
                                                                 <ComboBoxItem Content="Hunyuan-MT"/>
                                                             </ComboBox>
-                                                            <Button x:Name="TranslationCustomImportButton" HorizontalAlignment="Left" Click="TranslationCustomImport_Click"/>
+                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="TranslationCustomImportButton" HorizontalAlignment="Left" Click="TranslationCustomImport_Click"/>
                                                             <TextBlock x:Name="TranslationCustomHint" Style="{StaticResource SettingHintText}" TextWrapping="Wrap" Margin="0,6,0,16"/>
                                                             <TextBlock x:Name="TranslationAdvancedHint" Style="{StaticResource SettingHintText}" TextWrapping="Wrap" Margin="0,0,0,12"/>
                                                             <StackPanel x:Name="TranslationAdvancedFields"/>
-                                                            <Button x:Name="TranslationFastPreset" HorizontalAlignment="Left" Margin="0,12,0,0" Click="TranslationFastPreset_Click"/>
+                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="TranslationFastPreset" HorizontalAlignment="Left" Margin="0,12,0,0" Click="TranslationFastPreset_Click"/>
                                                             <TextBlock x:Name="TranslationFastHint" Style="{StaticResource SettingHintText}" TextWrapping="Wrap" Margin="0,6,0,0"/>
-                                                            <Button x:Name="TranslationAdvancedReset" HorizontalAlignment="Left" Margin="0,12,0,0" Click="TranslationAdvancedReset_Click"/>
+                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="TranslationAdvancedReset" HorizontalAlignment="Left" Margin="0,12,0,0" Click="TranslationAdvancedReset_Click"/>
                                                         </StackPanel>
                                                     </Expander>
                                                 </StackPanel>
@@ -2835,11 +3298,22 @@
                                                 <TextBlock x:Name="AiUsageSettingsHint" Style="{StaticResource SettingHintText}" FontFamily="{fonts:AppFont}" FontWeight="Bold" />
                                             </StackPanel>
                                         </Border>
+                                        <StackPanel x:Name="AiUsageOptionsPanel">
+                                            <StackPanel.Style>
+                                                <Style TargetType="StackPanel">
+                                                    <Setter Property="Opacity" Value="1"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsChecked, ElementName=EnableAiUsageCheck}" Value="False">
+                                                            <Setter Property="Opacity" Value="0.45"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </StackPanel.Style>
                                         <controls:SettingsTreePanel>
                                             <Border x:Name="AiUsageQuotaRow" Style="{StaticResource SettingRowBorder}">
                                                 <StackPanel>
                                                     <DockPanel Margin="0,0,0,10">
-                                                        <Button x:Name="AiUsageRefreshButton" Click="AiUsageRefresh_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" DockPanel.Dock="Right"/>
+                                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageRefreshButton" Click="AiUsageRefresh_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" DockPanel.Dock="Right"/>
                                                         <TextBlock x:Name="AiUsagePreviewLabel" Style="{StaticResource SettingTitleText}" FontFamily="{fonts:AppFont}" FontWeight="Bold" VerticalAlignment="Center"/>
                                                     </DockPanel>
                                                     <controls:AiUsageNotchView x:Name="AiUsageSettingsPreview" IsPreview="True" MinHeight="96"/>
@@ -2857,7 +3331,7 @@
                                                     <CheckBox x:Name="TrackClaudeUsageCheck" Checked="AiUsageOption_Changed" Unchecked="AiUsageOption_Changed" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,4,0,4"/>
                                                     <TextBlock x:Name="AiUsageClaudeStatus" Style="{StaticResource SettingHintText}" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,4,0,4"/>
                                                     <WrapPanel>
-                                                        <Button x:Name="AiUsageClaudeConnectButton" Click="AiUsageClaudeConnect_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
+                                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageClaudeConnectButton" Click="AiUsageClaudeConnect_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
                                                     </WrapPanel>
                                                 </StackPanel>
                                             </Border>
@@ -2934,7 +3408,6 @@
                                                         </Border>
                                                         <Border Style="{StaticResource SettingRowBorder}">
                                                             <StackPanel>
-                                                                <CheckBox x:Name="AiUsageAccountCheck" Checked="AiUsageCustomize_Changed" Unchecked="AiUsageCustomize_Changed" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,4,0,4"/>
                                                             </StackPanel>
                                                         </Border>
                                                     </controls:SettingsTreePanel>
@@ -2988,7 +3461,7 @@
                                                                 Label="{Binding Text, ElementName=AiUsageMotionLabel}" Unit="%" Minimum="0" Maximum="100" TickFrequency="5" SmallChange="5" LargeChange="5" IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" ValueChanged="AiUsageCustomizationSlider_Changed"/>
                                                     </StackPanel>
                                                 </Border>
-                                                    <Button x:Name="AiUsageResetAppearanceButton" Click="AiUsageResetAppearance_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" HorizontalAlignment="Left" Margin="0,12,0,0"/>
+                                                    <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageResetAppearanceButton" Click="AiUsageResetAppearance_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" HorizontalAlignment="Left" Margin="0,12,0,0"/>
                                                 </controls:SettingsTreePanel>
                                                 <Border x:Name="AiUsageCustomizationPreviewCard" Grid.Column="1" Margin="18,4,0,0" VerticalAlignment="Top"
                                                         Background="#070709" BorderThickness="1" CornerRadius="14" Padding="18,16">
@@ -3011,9 +3484,9 @@
                                                     <TextBlock Text="Codex" Style="{StaticResource SettingTitleText}" FontFamily="{fonts:AppFont}" FontWeight="Bold"/>
                                                     <controls:SettingsTreePanel>
                                                         <WrapPanel>
-                                                            <Button x:Name="AiUsageCodexBrowseButton" Click="AiUsageCodexBrowse_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
-                                                            <Button x:Name="AiUsageCodexAutoButton" Click="AiUsageCodexAuto_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
-                                                            <Button x:Name="AiUsageCodexManageButton" Click="AiUsageCodexManage_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
+                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageCodexBrowseButton" Click="AiUsageCodexBrowse_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
+                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageCodexAutoButton" Click="AiUsageCodexAuto_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
+                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageCodexManageButton" Click="AiUsageCodexManage_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
                                                         </WrapPanel>
                                                     </controls:SettingsTreePanel>
                                                 </StackPanel>
@@ -3021,13 +3494,14 @@
                                                     <TextBlock Text="Claude" Style="{StaticResource SettingTitleText}" FontFamily="{fonts:AppFont}" FontWeight="Bold"/>
                                                     <controls:SettingsTreePanel>
                                                         <WrapPanel>
-                                                            <Button x:Name="AiUsageClaudeRemoveButton" Click="AiUsageClaudeRemove_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
-                                                            <Button x:Name="AiUsageClaudeManageButton" Click="AiUsageClaudeManage_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
+                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageClaudeRemoveButton" Click="AiUsageClaudeRemove_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
+                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageClaudeManageButton" Click="AiUsageClaudeManage_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" Margin="0,0,8,8"/>
                                                         </WrapPanel>
                                                     </controls:SettingsTreePanel>
                                                 </StackPanel>
-                                                <Button x:Name="AiUsageGuideButton" Click="AiUsageGuide_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" HorizontalAlignment="Left" Margin="0,0,8,8"/>
+                                                <Button Style="{StaticResource SubtleActionButton}" x:Name="AiUsageGuideButton" Click="AiUsageGuide_Click" FontFamily="{fonts:AppFont}" FontWeight="Bold" HorizontalAlignment="Left" Margin="0,0,8,8"/>
                                             </controls:SettingsTreePanel>
+                                        </StackPanel>
                                         </StackPanel>
                                     </StackPanel>
                                 </Border>
@@ -3113,20 +3587,18 @@
                                                                         Style="{StaticResource CompactIconButton}"
                                                                         Click="LyricsProviderMove_Click"
                                                                         Tag="-1">
-                                                                    <Viewbox Width="13" Height="13" Stretch="Uniform">
-                                                                        <Path Data="M8 2.5L2.5 8h3.75v5.5h3.5V8H13.5L8 2.5z"
-                                                                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                                                                    </Viewbox>
+                                                                    <Path Width="11" Height="11" Stretch="Uniform"
+                                                                          Data="M8 2.5L2.5 8h3.75v5.5h3.5V8H13.5L8 2.5z"
+                                                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                                                                 </Button>
                                                                 <Button x:Name="LyricsProviderDown"
                                                                         Style="{StaticResource CompactIconButton}"
                                                                         Margin="6,0,0,0"
                                                                         Click="LyricsProviderMove_Click"
                                                                         Tag="1">
-                                                                    <Viewbox Width="13" Height="13" Stretch="Uniform">
-                                                                        <Path Data="M8 13.5L13.5 8H9.75V2.5h-3.5V8H2.5L8 13.5z"
-                                                                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                                                                    </Viewbox>
+                                                                    <Path Width="11" Height="11" Stretch="Uniform"
+                                                                          Data="M8 13.5L13.5 8H9.75V2.5h-3.5V8H2.5L8 13.5z"
+                                                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                                                                 </Button>
                                                             </StackPanel>
                                                         </Grid>
@@ -3137,11 +3609,12 @@
                                                                      BorderThickness="0"
                                                                      Padding="0"
                                                                      SelectionMode="Single"
-                                                                     AlternationCount="10"
+                                                                     AlternationCount="16"
                                                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                                                      ScrollViewer.VerticalScrollBarVisibility="Disabled"
                                                                      ItemContainerStyle="{StaticResource LyricsProviderListBoxItemStyle}"
                                                                      Loaded="LyricsProviderList_Loaded"
+                                                                     SizeChanged="LyricsProviderList_SizeChanged"
                                                                      IsVisibleChanged="LyricsProviderList_IsVisibleChanged"
                                                                      SelectionChanged="LyricsProviderList_SelectionChanged"
                                                                      PreviewMouseLeftButtonDown="LyricsProviderList_PreviewMouseLeftButtonDown"
@@ -3230,7 +3703,7 @@
                                                                                     Height="36"
                                                                                     Padding="16,8"
                                                                                     Click="SpotifyConnectButton_Click"/>
-                                                                            <Button x:Name="SpotifyDisconnectButton"
+                                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="SpotifyDisconnectButton"
                                                                                     Content="Disconnect"
                                                                                     Height="36"
                                                                                     Padding="14,8"
@@ -3331,29 +3804,61 @@
                                                                Style="{StaticResource SettingHintText}"
                                                                Margin="0,4,0,8"/>
                                                     <ItemsControl x:Name="SubtitlePriorityItems"
-                                                                  Background="Transparent"
-                                                                  AllowDrop="True"
-                                                                  Drop="SubtitlePriority_Drop"
-                                                                  DragOver="SubtitlePriority_DragOver">
+                                                                  Background="Transparent">
                                                         <ItemsControl.ItemTemplate>
                                                             <DataTemplate>
-                                                                <Border Background="#1A1A1A" CornerRadius="8" Padding="12,10" Margin="0,2"
+                                                                <Border x:Name="SubtitleItemBorder"
+                                                                        CornerRadius="8" Padding="12,8" Margin="0,2"
+                                                                        BorderThickness="1"
                                                                         Cursor="Hand"
-                                                                        MouseMove="SubtitlePriorityItem_MouseMove"
-                                                                        MouseLeftButtonDown="SubtitlePriorityItem_MouseLeftButtonDown"
-                                                                        GiveFeedback="SubtitlePriorityItem_GiveFeedback">
+                                                                        PreviewMouseLeftButtonDown="SubtitlePriorityItem_PreviewMouseLeftButtonDown"
+                                                                        PreviewMouseMove="SubtitlePriorityItem_PreviewMouseMove"
+                                                                        PreviewMouseLeftButtonUp="SubtitlePriorityItem_PreviewMouseLeftButtonUp"
+                                                                        LostMouseCapture="SubtitlePriorityItem_LostMouseCapture">
+                                                                    <Border.Style>
+                                                                        <Style TargetType="Border">
+                                                                            <Setter Property="Background" Value="#1A1A1A"/>
+                                                                            <Setter Property="BorderBrush" Value="#242428"/>
+                                                                            <Style.Triggers>
+                                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                                    <Setter Property="Background" Value="#242429"/>
+                                                                                    <Setter Property="BorderBrush" Value="#34343C"/>
+                                                                                </Trigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </Border.Style>
                                                                     <Grid>
                                                                         <Grid.ColumnDefinitions>
                                                                             <ColumnDefinition Width="20"/>
                                                                             <ColumnDefinition Width="*"/>
+                                                                            <ColumnDefinition Width="Auto"/>
                                                                         </Grid.ColumnDefinitions>
-                                                                        <TextBlock Text="≡" FontSize="14" Foreground="#555"
+                                                                        <TextBlock Grid.Column="0" Text="≡" FontSize="14" Foreground="#8E959E"
                                                                                    VerticalAlignment="Center"/>
                                                                         <TextBlock Grid.Column="1" Text="{Binding DisplayName}"
                                                                                    FontSize="13" Foreground="{StaticResource SettingsTextBrush}"
                                                                                    FontFamily="{StaticResource SFProDisplay}"
                                                                                    FontWeight="Bold"
+                                                                                   TextTrimming="CharacterEllipsis"
                                                                                    VerticalAlignment="Center"/>
+                                                                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                                            <Button Style="{StaticResource CompactIconButton}"
+                                                                                    Width="26" Height="26" Margin="6,0,4,0"
+                                                                                    Tag="{Binding}"
+                                                                                    Click="SubtitlePriorityUp_Click"
+>
+                                                                                <Path Data="M 0,4 L 4,0 L 8,4" Stroke="#D8DEE5" StrokeThickness="1.6"
+                                                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                                            </Button>
+                                                                            <Button Style="{StaticResource CompactIconButton}"
+                                                                                    Width="26" Height="26"
+                                                                                    Tag="{Binding}"
+                                                                                    Click="SubtitlePriorityDown_Click"
+>
+                                                                                <Path Data="M 0,0 L 4,4 L 8,0" Stroke="#D8DEE5" StrokeThickness="1.6"
+                                                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                                            </Button>
+                                                                        </StackPanel>
                                                                     </Grid>
                                                                 </Border>
                                                             </DataTemplate>
@@ -3404,7 +3909,7 @@
                                                                 VerticalAlignment="Center"
                                                                 HorizontalAlignment="Center"
                                                                 Click="ToggleKeyVisibility_Click"
-                                                                ToolTip="Show/Hide key">
+>
                                                             <Grid Width="20" Height="20">
                                                                 <Canvas x:Name="EyeOpenIcon" Width="20" Height="20" Opacity="1">
                                                                     <Path Fill="#CCCCCC" Data="M10 4C5.6 4 1.9 6.7 0.2 10.5C0.1 10.8 0.1 11.2 0.2 11.5C1.9 15.3 5.6 18 10 18C14.4 18 18.1 15.3 19.8 11.5C19.9 11.2 19.9 10.8 19.8 10.5C18.1 6.7 14.4 4 10 4ZM10 15.5C7.5 15.5 5.5 13.5 5.5 11C5.5 8.5 7.5 6.5 10 6.5C12.5 6.5 14.5 8.5 14.5 11C14.5 13.5 12.5 15.5 10 15.5ZM10 8.5C8.6 8.5 7.5 9.6 7.5 11C7.5 12.4 8.6 13.5 10 13.5C11.4 13.5 12.5 12.4 12.5 11C12.5 9.6 11.4 8.5 10 8.5Z"/>
@@ -3418,7 +3923,7 @@
                                                     <TextBlock x:Name="YouTubeApiKeyStatus"
                                                                Text=""
                                                                FontSize="11"
-                                                               Foreground="#6B7280"
+                                                               Foreground="#98A1AB"
                                                                Margin="0,6,0,0"/>
                                                 </StackPanel>
                                              </Border>
@@ -3461,6 +3966,7 @@
                                                     <StackPanel x:Name="PerformancePresetListPanel"
                                                                 Grid.IsSharedSizeScope="True"
                                                                 Loaded="PerformancePresetListPanel_Loaded"
+                                                                SizeChanged="PerformancePresetListPanel_SizeChanged"
                                                                 IsVisibleChanged="PerformancePresetListPanel_IsVisibleChanged"/>
                                                     <Border x:Name="PerformancePresetSelectionIndicator"
                                                             VerticalAlignment="Top"
@@ -3779,6 +4285,7 @@
                                                             Padding="8"
                                                             Margin="0,6,0,0">
                                                         <Image Source="/V-Notch;component/Assets/QR.PNG"
+                                                               FlowDirection="LeftToRight"
                                                                Stretch="Uniform"
                                                                RenderOptions.BitmapScalingMode="HighQuality"/>
                                                     </Border>
@@ -3836,6 +4343,7 @@
                                                                     VerticalAlignment="Center"
                                                                     ClipToBounds="True">
                                                                 <Image Source="pack://application:,,,/Assets/vertex_logo.png"
+                                                                       FlowDirection="LeftToRight"
                                                                        Stretch="Uniform"
                                                                        RenderOptions.BitmapScalingMode="HighQuality"/>
                                                             </Border>
@@ -3855,7 +4363,7 @@
                                                                    Margin="0,8,0,14"/>
 
                                                         <!-- Action Button -->
-                                                        <Button Grid.Row="2"
+                                                        <Button Style="{StaticResource SubtleActionButton}" Grid.Row="2"
                                                                 x:Name="ProjectVertexButton"
                                                                 Click="ProjectVertex_Click"
                                                                 Height="32"
@@ -3900,6 +4408,7 @@
                                                                     VerticalAlignment="Center"
                                                                     ClipToBounds="True">
                                                                 <Image Source="pack://application:,,,/Assets/scrollv_logo.png"
+                                                                       FlowDirection="LeftToRight"
                                                                        Stretch="Uniform"
                                                                        RenderOptions.BitmapScalingMode="HighQuality"/>
                                                             </Border>
@@ -3919,7 +4428,7 @@
                                                                    Margin="0,8,0,14"/>
 
                                                         <!-- Action Button -->
-                                                        <Button Grid.Row="2"
+                                                        <Button Style="{StaticResource SubtleActionButton}" Grid.Row="2"
                                                                 x:Name="ProjectScrollVButton"
                                                                 Click="ProjectScrollV_Click"
                                                                 Height="32"
@@ -3995,7 +4504,7 @@
                                                                Margin="0,4,0,0"/>
                                                 </StackPanel>
 
-                                                <Button x:Name="CheckUpdateButton"
+                                                <Button Style="{StaticResource SubtleActionButton}" x:Name="CheckUpdateButton"
                                                         Grid.Column="1"
                                                         Content="Check"
                                                         MinWidth="92"
@@ -4011,7 +4520,7 @@
                                                 Style="{StaticResource PrimaryButton}"
                                                 Margin="0,4,0,0"/>
 
-                                        <Button x:Name="ViewChangelogButton"
+                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="ViewChangelogButton"
                                                 Content="View Changelog"
                                                 Click="ViewChangelog_Click"
                                                 HorizontalAlignment="Left"
@@ -4038,7 +4547,6 @@
                                                         Width="40"
                                                         Height="40"
                                                         Click="ReportBug_Click"
-                                                        ToolTip="Report Bug on GitHub"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         Cursor="Hand">
@@ -4070,7 +4578,6 @@
                                                         Width="40"
                                                         Height="40"
                                                         Click="RequestFeature_Click"
-                                                        ToolTip="Request Feature on GitHub"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         Cursor="Hand">
@@ -4102,7 +4609,6 @@
                                                         Width="40"
                                                         Height="40"
                                                         Click="Discussion_Click"
-                                                        ToolTip="Open GitHub Discussions"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         Cursor="Hand">
@@ -4134,7 +4640,6 @@
                                                         Width="40"
                                                         Height="40"
                                                         Click="ClearCache_Click"
-                                                        ToolTip="Clear Cache"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         Cursor="Hand">
@@ -4210,11 +4715,85 @@
                                     </StackPanel>
 
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Button x:Name="RepoAnnouncementDismissButton" Content="Dismiss" Height="34" MinWidth="68" Margin="0,0,8,0"
+                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="RepoAnnouncementDismissButton" Content="Dismiss" Height="34" MinWidth="68" Margin="0,0,8,0"
                                                 Click="RepoAnnouncementDismiss_Click"/>
                                         <Button x:Name="RepoAnnouncementDetailsButton" Content="Details" Height="34" MinWidth="110"
                                                 Style="{StaticResource PrimaryButton}"
                                                 Click="RepoAnnouncementDetails_Click"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <Grid x:Name="DiscordInviteBanner"
+                              Margin="0,0,0,8"
+                              Opacity="0"
+                              Visibility="Collapsed"
+                              RenderTransformOrigin="0.5,0.5">
+                            <Grid.RenderTransform>
+                                <TranslateTransform x:Name="DiscordInviteTranslate" Y="20"/>
+                            </Grid.RenderTransform>
+
+                            <!-- Shadow Layer -->
+                            <Border CornerRadius="10" Background="#F40E1018">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="20" ShadowDepth="4" Opacity="0.45" Color="Black" Direction="270" RenderingBias="Performance"/>
+                                </Border.Effect>
+                            </Border>
+
+                            <!-- Clean Sharp Card (Zero Badges, Zero Pills) -->
+                            <Border Background="#F60F111A"
+                                    BorderBrush="#705865F2"
+                                    BorderThickness="1.2"
+                                    CornerRadius="10"
+                                    Padding="16,12"
+                                    SnapsToDevicePixels="False"
+                                    UseLayoutRounding="False">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <Viewbox Grid.Column="0" Width="28" Height="28" VerticalAlignment="Center" Margin="2,0,14,0">
+                                        <Path Data="{StaticResource DiscordLogoGeometry}" Fill="#5865F2"/>
+                                    </Viewbox>
+
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
+                                        <TextBlock x:Name="DiscordBannerTitle"
+                                                   Text="Join the V-Notch Discord Server"
+                                                   FontSize="13.5"
+                                                   FontWeight="Bold"
+                                                   Foreground="#F2F4F8"/>
+                                        <TextBlock x:Name="DiscordBannerMessage"
+                                                   Text="Get early updates, share setups, request features, and chat directly with the community."
+                                                   FontSize="11.5"
+                                                   FontWeight="Bold"
+                                                   Foreground="#AEB7C8"
+                                                   TextWrapping="Wrap"
+                                                   LineHeight="16"
+                                                   Margin="0,2,0,0"/>
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="DiscordBannerDismissButton"
+                                                Content="Later"
+                                                Style="{StaticResource DiscordGhostButtonStyle}"
+                                                MinWidth="68"
+                                                Margin="0,0,8,0"
+                                                Click="DiscordBannerDismiss_Click"/>
+                                        <Button x:Name="DiscordBannerJoinButton"
+                                                Style="{StaticResource DiscordCtaButtonStyle}"
+                                                MinWidth="112"
+                                                Click="DiscordBannerJoin_Click">
+                                            <TextBlock x:Name="DiscordBannerJoinButtonText"
+                                                       Text="Join Discord"
+                                                       FontWeight="Bold"
+                                                       FontSize="12.5"
+                                                       Foreground="#FFFFFF"
+                                                       VerticalAlignment="Center"/>
+                                        </Button>
                                     </StackPanel>
                                 </Grid>
                             </Border>
@@ -4266,7 +4845,7 @@
                                     </StackPanel>
 
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Button x:Name="Cpp26DismissButton" Content="Dismiss" Height="34" MinWidth="68" Margin="0,0,8,0"
+                                        <Button Style="{StaticResource SubtleActionButton}" x:Name="Cpp26DismissButton" Content="Dismiss" Height="34" MinWidth="68" Margin="0,0,8,0"
                                                 Click="Cpp26Dismiss_Click"/>
                                         <Button x:Name="Cpp26DetailsButton" Content="Details" Height="34" MinWidth="110"
                                                 Style="{StaticResource PrimaryButton}"
@@ -4276,7 +4855,14 @@
                             </Border>
                         </Grid>
 
-                        <Grid x:Name="RestartPromptBanner"
+                    </StackPanel>
+
+                    <!-- Float over the viewport so restart notices never change its layout. -->
+                    <Grid x:Name="RestartPromptBanner"
+                              Grid.Row="1"
+                              VerticalAlignment="Bottom"
+                              Margin="16,0,16,10"
+                              Panel.ZIndex="11"
                               Opacity="0"
                               Visibility="Collapsed"
                               RenderTransformOrigin="0.5,0.5">
@@ -4323,7 +4909,7 @@
                                 </StackPanel>
 
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                    <Button x:Name="RestartLaterButton" Content="Later" Height="34" MinWidth="68" Margin="0,0,8,0"
+                                    <Button Style="{StaticResource SubtleActionButton}" x:Name="RestartLaterButton" Content="Later" Height="34" MinWidth="68" Margin="0,0,8,0"
                                             Click="RestartLater_Click"/>
                                     <Button x:Name="RestartNowButton" Content="Restart Now" Height="34" MinWidth="110"
                                             Style="{StaticResource PrimaryButton}"
@@ -4332,7 +4918,6 @@
                             </Grid>
                         </Border>
                         </Grid>
-                    </StackPanel>
                 </Grid>
             </Grid>
 
@@ -4359,7 +4944,7 @@
                             Margin="0,0,8,0"
                             Content="Reset"
                             Click="Reset_Click"/>
-                    <Button x:Name="ApplyButton" Grid.Column="1" Height="36" MinWidth="96"
+                    <Button Style="{StaticResource SubtleActionButton}" x:Name="ApplyButton" Grid.Column="1" Height="36" MinWidth="96"
                             Margin="4,0"
                             Content="Apply"
                             Click="Apply_Click"/>

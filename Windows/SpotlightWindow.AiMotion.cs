@@ -18,7 +18,7 @@ public partial class SpotlightWindow
     private Border? _aiThinkingCard;
     private LinearGradientBrush? _aiPromptRevealMask;
 
-    private RichTextBox? AddAiMessage(SpotlightAiMessage message, bool animate)
+    private RichTextBox? AddAiMessage(SpotlightAiMessage message, bool animate, Func<string>? getLiveContent = null)
     {
         var sfPro = (FontFamily)FindResource("SFProDisplay");
         bool user = message.Role == "user";
@@ -86,7 +86,6 @@ public partial class SpotlightWindow
         var modelTitle = new TextBlock
         {
             Text = SpotlightAiModelName.Format(model, provider),
-            ToolTip = provider + " · " + model,
             TextTrimming = TextTrimming.CharacterEllipsis,
             TextWrapping = TextWrapping.NoWrap,
             FontFamily = sfPro,
@@ -103,7 +102,6 @@ public partial class SpotlightWindow
         var msgCopyBtn = new Button
         {
             Style = (Style)FindResource("AiToolbarStyle"),
-            ToolTip = Loc.Get("spotlight.ai.copy"),
             HorizontalAlignment = HorizontalAlignment.Right
         };
         SetAiToolLabel(msgCopyBtn, "spotlight.ai.copy");
@@ -121,7 +119,9 @@ public partial class SpotlightWindow
 
         msgCopyBtn.Click += async (_, _) =>
         {
-            if (TryCopyToClipboard(message.Content))
+            string contentToCopy = getLiveContent?.Invoke() ?? message.Content;
+            if (string.IsNullOrEmpty(contentToCopy)) return;
+            if (TryCopyToClipboard(contentToCopy))
             {
                 msgCopyBtn.Content = new TextBlock
                 {
@@ -357,14 +357,24 @@ public partial class SpotlightWindow
 
     private int _aiGlowVersion;
 
+    private void StopAiAmbientGlow()
+    {
+        if (AiGlowBorder == null) return;
+        ++_aiGlowVersion;
+        AiGlowBorder.BeginAnimation(OpacityProperty, null);
+        AiGlowEffect?.BeginAnimation(DropShadowEffect.BlurRadiusProperty, null);
+        AiGlowBorder.Opacity = 0;
+        AiGlowBorder.Visibility = Visibility.Collapsed;
+    }
+
     private void UpdateAiAmbientGlow(bool active)
     {
         if (AiGlowBorder == null) return;
         int version = ++_aiGlowVersion;
+        AiGlowEffect?.BeginAnimation(DropShadowEffect.BlurRadiusProperty, null);
         if (AnimationConfig.ReduceMotion)
         {
             AiGlowBorder.BeginAnimation(OpacityProperty, null);
-            AiGlowEffect.BeginAnimation(DropShadowEffect.BlurRadiusProperty, null);
             AiGlowBorder.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
             AiGlowBorder.Opacity = active ? 0.5 : 0;
             return;
@@ -379,16 +389,6 @@ public partial class SpotlightWindow
             };
             Timeline.SetDesiredFrameRate(fadeIn, AnimationConfig.TargetFps);
             AiGlowBorder.BeginAnimation(OpacityProperty, fadeIn);
-
-            // Gentle breathing glow on shadow effect
-            var breathe = new DoubleAnimation(12, 22, TimeSpan.FromMilliseconds(1800))
-            {
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-            };
-            Timeline.SetDesiredFrameRate(breathe, AnimationConfig.TargetFps);
-            AiGlowEffect.BeginAnimation(DropShadowEffect.BlurRadiusProperty, breathe);
         }
         else
         {
@@ -403,7 +403,6 @@ public partial class SpotlightWindow
                 AiGlowBorder.BeginAnimation(OpacityProperty, null);
                 AiGlowBorder.Opacity = 0;
                 AiGlowBorder.Visibility = Visibility.Collapsed;
-                AiGlowEffect.BeginAnimation(DropShadowEffect.BlurRadiusProperty, null);
             };
             AiGlowBorder.BeginAnimation(OpacityProperty, fadeOut);
         }

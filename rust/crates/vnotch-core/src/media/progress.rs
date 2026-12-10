@@ -25,6 +25,73 @@ const USER_SEEK_DEBOUNCE_TICKS: i64 = 2_500 * TICKS_PER_MILLISECOND;
 const USER_SEEK_PAUSE_GRACE_TICKS: i64 = 3_200 * TICKS_PER_MILLISECOND;
 const PAUSE_CONFIRMATION_TICKS: i64 = 700 * TICKS_PER_MILLISECOND;
 const LARGE_SNAP_DEBOUNCE_TICKS: i64 = 600 * TICKS_PER_MILLISECOND;
+const BUFFER_STALL_MIN_AGE_TICKS: i64 = 250 * TICKS_PER_MILLISECOND;
+const BUFFER_STALL_POS_EPSILON_TICKS: u64 = 40 * (TICKS_PER_MILLISECOND as u64);
+const BUFFER_STALL_LEAD_TICKS: i64 = 250 * TICKS_PER_MILLISECOND;
+const BUFFER_HOLD_WINDOW_TICKS: i64 = 900 * TICKS_PER_MILLISECOND;
+const END_SEEK_SAFETY_MARGIN_TICKS: i64 = 1_500 * TICKS_PER_MILLISECOND;
+const ANOMALY_CONFIRM_TICKS: i64 = 450 * TICKS_PER_MILLISECOND;
+const EXTERNAL_SEEK_SUPPRESS_TICKS: i64 = 800 * TICKS_PER_MILLISECOND;
+const SOURCE_SMOOTH_SECONDS: f64 = 2.0;
+
+/// Render-frame decision returned by [`eval_render_progress_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum RenderProgressAction {
+    /// Apply `next_display_ratio` directly to the progress bar and refresh time text.
+    ApplyDirect = 0,
+    /// Hold current visual ratio while awaiting anomaly confirmation.
+    HoldAnomaly = 1,
+    /// Animate an external seek or end-of-track snap toward `next_display_ratio`.
+    AnimateExternalSeek = 2,
+}
+
+/// Bitflag bit `0`: view is currently visible.
+pub const RENDER_FLAG_IS_VISIBLE: u32 = 1 << 0;
+/// Bitflag bit `1`: catch-up animation is active.
+pub const RENDER_FLAG_IS_CATCH_UP: u32 = 1 << 1;
+/// Bitflag bit `2`: source uses browser/web progress tolerances.
+pub const RENDER_FLAG_IS_BROWSER_SOURCE: u32 = 1 << 2;
+/// Bitflag bit `3`: platform uses browser playback backward tolerance (`0.5s` vs `0.08s`).
+pub const RENDER_FLAG_IS_BROWSER_PLAYBACK: u32 = 1 << 3;
+
+/// Per-frame UI progress evaluation inputs for [`eval_render_progress_step`].
+#[derive(Debug, Clone, Copy)]
+pub struct RenderProgressEvalInput {
+    /// Current rendered bar ratio `[0.0, 1.0]`.
+    pub display_ratio: f64,
+    /// Raw engine target ratio `[0.0, 1.0]`.
+    pub raw_target_ratio: f64,
+    /// Track duration in `.NET` ticks.
+    pub duration_ticks: i64,
+    /// Current wall-clock UTC ticks.
+    pub render_now_ticks: i64,
+    /// External-seek suppression deadline in UTC ticks (`<= 0` when inactive).
+    pub suppress_seek_until_ticks: i64,
+    /// User-seek backward-allowance deadline in UTC ticks (`<= 0` when inactive).
+    pub allow_backward_until_ticks: i64,
+    /// Post-seek stabilization backward-block deadline in UTC ticks (`<= 0` when inactive).
+    pub block_backward_until_ticks: i64,
+    /// Timestamp when an unconfirmed jump anomaly began (`<= 0` when none).
+    pub pending_anomaly_since_ticks: i64,
+    /// Current engine [`ProgressState`].
+    pub state: ProgressState,
+    /// Packed `RENDER_FLAG_*` bits.
+    pub flags: u32,
+}
+
+/// Output produced by [`eval_render_progress_step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderProgressEvalOutput {
+    /// Next visual display ratio `[0.0, 1.0]` (or external-seek animation target).
+    pub next_display_ratio: f64,
+    /// Updated `pending_anomaly_since_ticks` state (`0` when cleared).
+    pub next_pending_anomaly_ticks: i64,
+    /// Updated `suppress_seek_until_ticks` deadline.
+    pub next_suppress_seek_until_ticks: i64,
+    /// Selected [`RenderProgressAction`].
+    pub action: RenderProgressAction,
+}
 
 /// Playback timeline state matching `VNotch.Services.ProgressState` and `VnProgressState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,12 +263,6 @@ pub fn effective_snapshot_position(params: EffectiveSnapshotParams) -> i64 {
     let mut effective = params.position_ticks.saturating_add(delta_ticks);
     if params.duration_ticks > 0 && effective > params.duration_ticks {
         effective = params.duration_ticks;
-    }
-    if params.duration_ticks > 0
-        && (params.position_ticks as f64) < 5.0 * (TICKS_PER_SECOND as f64)
-        && (effective as f64) > (params.duration_ticks as f64) * 0.9
-    {
-        return params.position_ticks;
     }
     effective
 }
@@ -423,6 +484,11 @@ impl MediaTimelineClassifier {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Resets cached identity and live growth counters.
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 
     /// Evaluates the next timeline observation and returns `true` when classified live.
@@ -822,7 +888,7 @@ pub struct UiProgressFrame {
     clippy::struct_excessive_bools,
     reason = "State machine preserves independent boolean flags matching Services/ProgressEngine.cs"
 )]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ProgressEngine {
     state: ProgressState,
     base_position_ticks: i64,
@@ -830,6 +896,8 @@ pub struct ProgressEngine {
     duration_ticks: i64,
     is_playing: bool,
     playback_rate: f64,
+    rate_multiplier: f64,
+    rate_converge_until_utc_ticks: i64,
     is_indeterminate: bool,
     is_seek_enabled: bool,
     duration_just_changed: bool,
@@ -863,6 +931,8 @@ impl ProgressEngine {
             duration_ticks: 0,
             is_playing: false,
             playback_rate: 1.0,
+            rate_multiplier: 1.0,
+            rate_converge_until_utc_ticks: 0,
             is_indeterminate: false,
             is_seek_enabled: false,
             duration_just_changed: false,
@@ -895,6 +965,10 @@ impl ProgressEngine {
             return;
         }
         let prev_duration = self.duration_ticks;
+        let prev_snap = (
+            self.last_snapshot_ts_utc_ticks,
+            self.last_snapshot_position_ticks,
+        );
         let mode_changed = self.has_timeline_mode_changed(snapshot);
         self.update_snapshot_metadata(snapshot, snap_ts);
 
@@ -910,11 +984,19 @@ impl ProgressEngine {
         } else if !self.handle_resume_snapshot(snapshot, effective_pos, now_utc_ticks)
             && now_utc_ticks >= self.seek_debounce_end_utc_ticks
         {
-            if self.state == ProgressState::Seeking {
-                self.state = ProgressState::Playing;
-                self.seek_pause_grace_until_utc_ticks = 0;
-            }
-            self.apply_drift_correction(effective_pos, now_utc_ticks);
+            self.finish_seek_debounce();
+            self.apply_drift_correction(
+                (effective_pos, now_utc_ticks),
+                (snapshot.position_ticks, snap_ts),
+                prev_snap,
+            );
+        }
+    }
+
+    fn finish_seek_debounce(&mut self) {
+        if self.state == ProgressState::Seeking {
+            self.state = ProgressState::Playing;
+            self.seek_pause_grace_until_utc_ticks = 0;
         }
     }
 
@@ -933,11 +1015,72 @@ impl ProgressEngine {
         self.is_playing = should_play;
         self.base_position_ticks = clamped;
         self.base_time_utc_ticks = now_utc_ticks;
+        self.rate_multiplier = 1.0;
+        self.rate_converge_until_utc_ticks = 0;
         self.seek_debounce_end_utc_ticks = now_utc_ticks.saturating_add(USER_SEEK_DEBOUNCE_TICKS);
         self.seek_pause_grace_until_utc_ticks =
             now_utc_ticks.saturating_add(USER_SEEK_PAUSE_GRACE_TICKS);
         self.pending_pause_confirmation = false;
         self.pending_pause_started_utc_ticks = 0;
+    }
+
+    /// Returns the active seeking position when `self.state == ProgressState::Seeking`.
+    #[must_use]
+    pub const fn seeking_position_ticks(&self) -> Option<i64> {
+        if matches!(self.state, ProgressState::Seeking) {
+            Some(self.base_position_ticks)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates the current clamped playback position at `now_utc_ticks` without consuming edge flags.
+    #[must_use]
+    pub fn current_position_ticks(&self, now_utc_ticks: i64) -> i64 {
+        self.clamp_pos(self.predict_pos(now_utc_ticks))
+    }
+
+    /// Returns `true` when active playback/seek animation requires continuous frame ticks.
+    #[must_use]
+    pub const fn requires_updates(&self) -> bool {
+        !self.is_indeterminate
+            && self.is_playing
+            && matches!(self.state, ProgressState::Playing | ProgressState::Seeking)
+    }
+
+    /// Evaluates a lock-free [`UiProgressFrame`] snapshot without mutating state or consuming edge flags.
+    #[must_use]
+    pub fn peek_ui_frame(&self, now_utc_ticks: i64) -> UiProgressFrame {
+        let mut settled_state = self.state;
+        if self.pending_pause_confirmation
+            && now_utc_ticks.saturating_sub(self.pending_pause_started_utc_ticks)
+                >= PAUSE_CONFIRMATION_TICKS
+        {
+            settled_state = ProgressState::Paused;
+        }
+        if settled_state == ProgressState::Seeking
+            && !self.is_playing
+            && now_utc_ticks >= self.seek_debounce_end_utc_ticks
+            && now_utc_ticks >= self.seek_pause_grace_until_utc_ticks
+        {
+            settled_state = ProgressState::Paused;
+        }
+        let ui_state = if matches!(
+            settled_state,
+            ProgressState::Seeking | ProgressState::Playing
+        ) && !self.is_playing
+        {
+            ProgressState::Paused
+        } else {
+            settled_state
+        };
+        UiProgressFrame {
+            position_ticks: self.clamp_pos(self.predict_pos(now_utc_ticks)),
+            duration_ticks: self.duration_ticks,
+            show_indeterminate: self.is_indeterminate,
+            state: ui_state,
+            duration_just_changed: false,
+        }
     }
 
     /// Computes the current [`UiProgressFrame`] and clears the edge-triggered duration flag.
@@ -1015,6 +1158,21 @@ impl ProgressEngine {
                 < 100 * TICKS_PER_MILLISECOND as u64
     }
 
+    fn is_fresh_player_stamp(&self, snap_ts: i64, now_utc_ticks: i64) -> bool {
+        snap_ts
+            > self
+                .last_snapshot_ts_utc_ticks
+                .saturating_add(TICKS_PER_SECOND)
+            && now_utc_ticks.saturating_sub(snap_ts).abs() <= 2 * TICKS_PER_SECOND
+    }
+
+    fn is_likely_duration_switch(&self, new_duration_ticks: i64) -> bool {
+        let dur_delta = new_duration_ticks.abs_diff(self.duration_ticks);
+        let min_switch_ticks = u64::try_from(5 * TICKS_PER_SECOND).unwrap_or(50_000_000);
+        let scaled_switch_ticks = u64::try_from((self.duration_ticks.max(0)) / 10).unwrap_or(0);
+        new_duration_ticks > 0 && dur_delta > scaled_switch_ticks.max(min_switch_ticks)
+    }
+
     fn is_anomalous_backward_jump(
         &self,
         snapshot: ProgressSnapshot,
@@ -1032,16 +1190,15 @@ impl ProgressEngine {
         let predicted = self.predict_pos(now_utc_ticks);
         let backward_diff = predicted - effective_pos;
         let expected_prev = now_utc_ticks < self.previous_track_request_until_utc_ticks;
-        let is_false_zero = effective_pos < TICKS_PER_SECOND && predicted > 15 * TICKS_PER_SECOND;
+        let is_false_zero = !self
+            .is_fresh_player_stamp(snapshot.timestamp_utc_ticks, now_utc_ticks)
+            && effective_pos < TICKS_PER_SECOND
+            && predicted > 15 * TICKS_PER_SECOND;
         let near_end = predicted >= self.duration_ticks - 2 * TICKS_PER_SECOND;
         if is_false_zero && !near_end && !expected_prev && self.state != ProgressState::Seeking {
             return true;
         }
-        let dur_delta = snapshot.duration_ticks.abs_diff(self.duration_ticks);
-        let min_switch_ticks = u64::try_from(5 * TICKS_PER_SECOND).unwrap_or(50_000_000);
-        let scaled_switch_ticks = u64::try_from((self.duration_ticks.max(0)) / 10).unwrap_or(0);
-        let session_switch_threshold = scaled_switch_ticks.max(min_switch_ticks);
-        let likely_switch = snapshot.duration_ticks > 0 && dur_delta > session_switch_threshold;
+        let likely_switch = self.is_likely_duration_switch(snapshot.duration_ticks);
         let likely_seek_back =
             backward_diff > 5 * TICKS_PER_SECOND || self.state == ProgressState::Seeking;
         let threshold = if snapshot.is_youtube {
@@ -1091,6 +1248,8 @@ impl ProgressEngine {
         self.last_snapshot_ts_utc_ticks = snapshot.timestamp_utc_ticks;
         self.base_position_ticks = self.clamp_pos(effective_pos);
         self.base_time_utc_ticks = now_utc_ticks;
+        self.rate_multiplier = 1.0;
+        self.rate_converge_until_utc_ticks = 0;
         self.is_playing = snapshot.is_playing;
         self.state = if snapshot.is_playing {
             ProgressState::Playing
@@ -1130,6 +1289,8 @@ impl ProgressEngine {
         if likely_restart || outside_new {
             self.base_position_ticks = self.clamp_pos(effective_pos);
             self.base_time_utc_ticks = now_utc_ticks;
+            self.rate_multiplier = 1.0;
+            self.rate_converge_until_utc_ticks = 0;
             self.is_playing = true;
             self.state = ProgressState::Playing;
             self.seek_debounce_end_utc_ticks =
@@ -1159,6 +1320,8 @@ impl ProgressEngine {
         self.state = ProgressState::Paused;
         self.base_position_ticks = paused_pos;
         self.base_time_utc_ticks = now_utc_ticks;
+        self.rate_multiplier = 1.0;
+        self.rate_converge_until_utc_ticks = 0;
         self.seek_debounce_end_utc_ticks = 0;
         self.seek_pause_grace_until_utc_ticks = 0;
         self.pending_pause_confirmation = false;
@@ -1185,6 +1348,8 @@ impl ProgressEngine {
         self.is_playing = false;
         self.base_position_ticks = *paused_pos;
         self.base_time_utc_ticks = now_utc_ticks;
+        self.rate_multiplier = 1.0;
+        self.rate_converge_until_utc_ticks = 0;
         if now_utc_ticks.saturating_sub(self.pending_pause_started_utc_ticks)
             < PAUSE_CONFIRMATION_TICKS
         {
@@ -1204,6 +1369,33 @@ impl ProgressEngine {
         {
             return false;
         }
+        let in_seek_debounce = self.state == ProgressState::Seeking
+            && now_utc_ticks < self.seek_debounce_end_utc_ticks;
+        let start_pos = self.resolve_resume_start_pos(snapshot, effective_pos, in_seek_debounce);
+        self.is_playing = true;
+        self.state = if in_seek_debounce {
+            ProgressState::Seeking
+        } else {
+            ProgressState::Playing
+        };
+        self.base_position_ticks = start_pos;
+        self.base_time_utc_ticks = now_utc_ticks;
+        self.rate_multiplier = 1.0;
+        self.rate_converge_until_utc_ticks = 0;
+        if !in_seek_debounce {
+            self.seek_pause_grace_until_utc_ticks = 0;
+        }
+        self.pending_pause_confirmation = false;
+        self.pending_pause_started_utc_ticks = 0;
+        true
+    }
+
+    fn resolve_resume_start_pos(
+        &self,
+        snapshot: ProgressSnapshot,
+        effective_pos: i64,
+        in_seek_debounce: bool,
+    ) -> i64 {
         let mut start_pos = self.clamp_pos(effective_pos);
         if matches!(self.state, ProgressState::Paused | ProgressState::Seeking)
             && start_pos
@@ -1213,49 +1405,83 @@ impl ProgressEngine {
         {
             start_pos = self.base_position_ticks;
         }
-        if self.duration_ticks > 0
+        // The first snapshot has no previous playback state to resume from.
+        if self.base_time_utc_ticks > 0
+            && !in_seek_debounce
+            && self.duration_ticks > 0
             && snapshot.position_ticks < 5 * TICKS_PER_SECOND
             && start_pos > (self.duration_ticks * 8) / 10
         {
-            start_pos = self.clamp_pos(snapshot.position_ticks);
+            return self.clamp_pos(snapshot.position_ticks);
         }
-        self.is_playing = true;
-        self.state = if self.state == ProgressState::Seeking
-            && now_utc_ticks < self.seek_debounce_end_utc_ticks
-        {
-            ProgressState::Seeking
-        } else {
-            ProgressState::Playing
-        };
-        self.base_position_ticks = start_pos;
-        self.base_time_utc_ticks = now_utc_ticks;
-        self.seek_pause_grace_until_utc_ticks = 0;
-        self.pending_pause_confirmation = false;
-        self.pending_pause_started_utc_ticks = 0;
-        true
+        start_pos
     }
 
-    fn apply_drift_correction(&mut self, effective_pos: i64, now_utc_ticks: i64) {
+    fn apply_drift_correction(
+        &mut self,
+        (effective_pos, now_utc_ticks): (i64, i64),
+        raw_snap: (i64, i64),
+        prev_snap: (i64, i64),
+    ) {
         let observed = self.clamp_pos(effective_pos);
         let predicted = self.clamp_pos(self.predict_pos(now_utc_ticks));
+        if is_video_buffering_stall(predicted, raw_snap, prev_snap) {
+            self.base_position_ticks = predicted;
+            self.base_time_utc_ticks = now_utc_ticks;
+            self.rate_multiplier = 0.0;
+            self.rate_converge_until_utc_ticks =
+                now_utc_ticks.saturating_add(BUFFER_HOLD_WINDOW_TICKS);
+            return;
+        }
         let diff = observed - predicted;
         let abs_diff = diff.unsigned_abs();
         if abs_diff < IGNORE_CORRECTION_TICKS as u64 {
+            if self.rate_multiplier < 0.01 {
+                self.base_position_ticks = predicted;
+                self.base_time_utc_ticks = now_utc_ticks;
+                self.rate_multiplier = 1.0;
+                self.rate_converge_until_utc_ticks = 0;
+            }
             return;
         }
         if abs_diff < SMOOTH_CORRECTION_TICKS as u64 {
-            self.base_position_ticks =
-                smooth_correction(diff, predicted, self.duration_ticks, self.is_youtube);
-            self.base_time_utc_ticks = now_utc_ticks;
+            self.apply_pll_velocity_convergence(predicted, diff, now_utc_ticks);
             return;
         }
         self.base_position_ticks = observed;
         self.base_time_utc_ticks = now_utc_ticks;
+        self.rate_multiplier = 1.0;
+        self.rate_converge_until_utc_ticks = 0;
         self.state = ProgressState::Playing;
         self.seek_debounce_end_utc_ticks = now_utc_ticks.saturating_add(LARGE_SNAP_DEBOUNCE_TICKS);
         self.seek_pause_grace_until_utc_ticks = 0;
         self.pending_pause_confirmation = false;
         self.pending_pause_started_utc_ticks = 0;
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Sub-2s drift ticks fit exact f64 mantissa"
+    )]
+    fn apply_pll_velocity_convergence(
+        &mut self,
+        predicted_ticks: i64,
+        diff_ticks: i64,
+        now_utc_ticks: i64,
+    ) {
+        self.base_position_ticks = predicted_ticks;
+        self.base_time_utc_ticks = now_utc_ticks;
+        let raw_diff_sec = (diff_ticks as f64) / (TICKS_PER_SECOND as f64);
+        let target_corr_sec = if !self.is_youtube && diff_ticks < 0 {
+            (raw_diff_sec * 0.25).max(-0.08)
+        } else {
+            raw_diff_sec
+        };
+        let horizon_sec = (target_corr_sec.abs() / 0.28).clamp(0.85, 2.4);
+        let rate_delta = target_corr_sec / (horizon_sec * self.playback_rate.max(0.5));
+        self.rate_multiplier = (1.0 + rate_delta).clamp(0.68, 1.35);
+        self.rate_converge_until_utc_ticks =
+            now_utc_ticks.saturating_add(nearbyint_i64(horizon_sec * (TICKS_PER_SECOND as f64)));
     }
 
     fn has_timeline_mode_changed(&self, snapshot: ProgressSnapshot) -> bool {
@@ -1267,20 +1493,185 @@ impl ProgressEngine {
                 )
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Elapsed playback tick spans <= 30d stay exact within f64 53-bit mantissa"
+    )]
     fn predict_pos(&self, now_utc_ticks: i64) -> i64 {
-        predict_position(PredictPositionParams {
-            base_pos_ticks: self.base_position_ticks,
-            base_time_ticks: self.base_time_utc_ticks,
-            now_utc_ticks,
-            playback_rate: self.playback_rate,
-            is_indeterminate: self.is_indeterminate,
-            is_playing: self.is_playing,
-            state: self.state,
-        })
+        if self.rate_converge_until_utc_ticks <= self.base_time_utc_ticks
+            || (self.rate_multiplier - 1.0).abs() < 1e-6
+        {
+            return predict_position(PredictPositionParams {
+                base_pos_ticks: self.base_position_ticks,
+                base_time_ticks: self.base_time_utc_ticks,
+                now_utc_ticks,
+                playback_rate: self.playback_rate,
+                is_indeterminate: self.is_indeterminate,
+                is_playing: self.is_playing,
+                state: self.state,
+            });
+        }
+        if !self.requires_updates() || self.base_time_utc_ticks <= 0 {
+            return self.base_position_ticks;
+        }
+        let conv_end = self.rate_converge_until_utc_ticks;
+        let conv_ticks = (now_utc_ticks.min(conv_end) - self.base_time_utc_ticks).max(0);
+        let norm_ticks = (now_utc_ticks - conv_end).max(0);
+        let weighted_ticks = (conv_ticks as f64).mul_add(self.rate_multiplier, norm_ticks as f64);
+        let add_ticks = nearbyint_i64(weighted_ticks * self.playback_rate);
+        self.base_position_ticks.saturating_add(add_ticks)
     }
 
     const fn clamp_pos(&self, pos_ticks: i64) -> i64 {
         clamp_position(pos_ticks, self.duration_ticks)
+    }
+}
+
+const fn is_video_buffering_stall(
+    predicted_ticks: i64,
+    (raw_pos, snap_ts): (i64, i64),
+    (prev_ts, prev_pos): (i64, i64),
+) -> bool {
+    prev_ts > 0
+        && snap_ts.saturating_sub(prev_ts) >= BUFFER_STALL_MIN_AGE_TICKS
+        && raw_pos.abs_diff(prev_pos) <= BUFFER_STALL_POS_EPSILON_TICKS
+        && predicted_ticks.saturating_sub(raw_pos) >= BUFFER_STALL_LEAD_TICKS
+}
+
+/// Evaluates one UI render-frame step (anomaly hold, external seek animation, or monotonic clamped ratio).
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Duration ticks <= 30d convert cleanly to f64 seconds"
+)]
+pub fn eval_render_progress_step(input: &RenderProgressEvalInput) -> RenderProgressEvalOutput {
+    let display = clamp_unit_ratio(input.display_ratio);
+    let target = clamp_unit_ratio(input.raw_target_ratio);
+    let dur_sec = (input.duration_ticks.max(0) as f64) / (TICKS_PER_SECOND as f64);
+    let diff_ratio = (target - display).abs();
+    let diff_sec = diff_ratio * dur_sec;
+    let is_catch_up = (input.flags & RENDER_FLAG_IS_CATCH_UP) != 0;
+    let is_visible = (input.flags & RENDER_FLAG_IS_VISIBLE) != 0;
+    let progressing = matches!(input.state, ProgressState::Playing | ProgressState::Seeking);
+
+    if input.render_now_ticks >= input.suppress_seek_until_ticks
+        && !is_catch_up
+        && dur_sec > 0.0
+        && display > 0.005
+        && let Some(out) =
+            eval_external_seek_or_anomaly(input, (display, target, diff_sec), progressing)
+    {
+        return out;
+    }
+    if !is_catch_up && is_visible && dur_sec > 0.0 && target >= 0.995 && diff_ratio > 0.02 {
+        return build_seek_eval_out(input, 1.0, RenderProgressAction::AnimateExternalSeek);
+    }
+    let resolved = if diff_sec >= SOURCE_SMOOTH_SECONDS {
+        target
+    } else {
+        resolve_clamped_display_ratio(input, (display, target, dur_sec), progressing)
+    };
+    RenderProgressEvalOutput {
+        next_display_ratio: clamp_unit_ratio(resolved),
+        next_pending_anomaly_ticks: 0,
+        next_suppress_seek_until_ticks: input.suppress_seek_until_ticks,
+        action: RenderProgressAction::ApplyDirect,
+    }
+}
+
+const fn build_seek_eval_out(
+    input: &RenderProgressEvalInput,
+    target_ratio: f64,
+    action: RenderProgressAction,
+) -> RenderProgressEvalOutput {
+    RenderProgressEvalOutput {
+        next_display_ratio: target_ratio,
+        next_pending_anomaly_ticks: 0,
+        next_suppress_seek_until_ticks: input
+            .render_now_ticks
+            .saturating_add(EXTERNAL_SEEK_SUPPRESS_TICKS),
+        action,
+    }
+}
+
+fn eval_external_seek_or_anomaly(
+    input: &RenderProgressEvalInput,
+    (display, target, diff_sec): (f64, f64, f64),
+    playing: bool,
+) -> Option<RenderProgressEvalOutput> {
+    let forward_jump = target > display && diff_sec >= 1.2;
+    let backward_jump = target < display && diff_sec >= 0.6;
+    let likely_skip = display > 0.92 && target < 0.05;
+    let false_zero = target < 0.001 && display > 0.05 && playing;
+    let suspicious_back = backward_jump && playing && diff_sec > 30.0 && display > 0.10;
+    if false_zero || suspicious_back {
+        let since = if input.pending_anomaly_since_ticks > 0 {
+            input.pending_anomaly_since_ticks
+        } else {
+            input.render_now_ticks
+        };
+        if input.render_now_ticks.saturating_sub(since) < ANOMALY_CONFIRM_TICKS {
+            return Some(RenderProgressEvalOutput {
+                next_display_ratio: display,
+                next_pending_anomaly_ticks: since,
+                next_suppress_seek_until_ticks: input.suppress_seek_until_ticks,
+                action: RenderProgressAction::HoldAnomaly,
+            });
+        }
+        let act = if (input.flags & RENDER_FLAG_IS_VISIBLE) != 0 {
+            RenderProgressAction::AnimateExternalSeek
+        } else {
+            RenderProgressAction::ApplyDirect
+        };
+        return Some(build_seek_eval_out(input, target, act));
+    }
+    (playing && (forward_jump || backward_jump) && !likely_skip)
+        .then(|| build_seek_eval_out(input, target, RenderProgressAction::AnimateExternalSeek))
+}
+
+fn resolve_clamped_display_ratio(
+    input: &RenderProgressEvalInput,
+    (display, target, dur_sec): (f64, f64, f64),
+    progressing: bool,
+) -> f64 {
+    if target >= display || dur_sec <= 0.0 {
+        return target;
+    }
+    if input.state == ProgressState::Seeking
+        || input.render_now_ticks < input.allow_backward_until_ticks
+    {
+        return target;
+    }
+    if input.render_now_ticks < input.block_backward_until_ticks {
+        return display;
+    }
+    let back_sec = (display - target) * dur_sec;
+    if progressing {
+        let allowed = if (input.flags & RENDER_FLAG_IS_BROWSER_PLAYBACK) != 0 {
+            0.5
+        } else {
+            0.08
+        };
+        return if back_sec > allowed { display } else { target };
+    }
+    let threshold = if (input.flags & RENDER_FLAG_IS_BROWSER_SOURCE) != 0 {
+        1.5
+    } else {
+        0.5
+    };
+    if back_sec > threshold {
+        let max_step = 0.22 / dur_sec;
+        target.max(display - max_step)
+    } else {
+        target
+    }
+}
+
+fn clamp_unit_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -1317,6 +1708,23 @@ impl MediaTransportLogic {
     #[must_use]
     pub const fn clamp_seek_target(target_ticks: i64, duration_ticks: i64) -> i64 {
         clamp_position(target_ticks, duration_ticks)
+    }
+
+    /// Clamps user UI seek requests to `[0, max(0, duration_ticks - 1.5s)]` to avoid premature track-end triggers.
+    #[must_use]
+    pub const fn clamp_user_seek_target(target_ticks: i64, duration_ticks: i64) -> i64 {
+        if duration_ticks <= 0 {
+            return if target_ticks < 0 { 0 } else { target_ticks };
+        }
+        let max_seek = duration_ticks.saturating_sub(END_SEEK_SAFETY_MARGIN_TICKS);
+        let upper = if max_seek < 0 { 0 } else { max_seek };
+        if target_ticks < 0 {
+            0
+        } else if target_ticks > upper {
+            upper
+        } else {
+            target_ticks
+        }
     }
 }
 
@@ -1383,5 +1791,170 @@ mod tests {
         let frame = engine.ui_frame(t0 + TICKS_PER_SECOND);
         assert!(frame.position_ticks >= 30 * TICKS_PER_SECOND);
         assert_eq!(frame.state, ProgressState::Playing);
+    }
+
+    #[test]
+    fn initial_browser_snapshot_preserves_near_end_compensation() {
+        let now = 638_700_000_000_000_000_i64;
+        for (position, age, rate, playing, next_position) in [
+            (0, 260, 1.0, true, 261),
+            (2, 129, 2.0, true, 262),
+            (260, 260, 1.0, false, 260),
+        ] {
+            let mut engine = ProgressEngine::new();
+            let snapshot = ProgressSnapshot {
+                position_ticks: position * TICKS_PER_SECOND,
+                duration_ticks: 272 * TICKS_PER_SECOND,
+                is_playing: playing,
+                is_youtube: true,
+                playback_rate: rate,
+                is_seek_enabled: true,
+                is_indeterminate: false,
+                timestamp_utc_ticks: now - age * TICKS_PER_SECOND,
+                sequence_number: 0,
+            };
+            engine.on_media_snapshot(snapshot, now);
+            assert_eq!(engine.ui_frame(now).position_ticks, 260 * TICKS_PER_SECOND);
+
+            let later = now + TICKS_PER_SECOND;
+            engine.on_media_snapshot(snapshot, later);
+            assert_eq!(
+                engine.ui_frame(later).position_ticks,
+                next_position * TICKS_PER_SECOND
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_browser_snapshot_rejects_stale_near_end_compensation() {
+        let mut engine = ProgressEngine::new();
+        let now = 638_700_000_000_000_000_i64;
+        let paused = ProgressSnapshot {
+            position_ticks: 0,
+            duration_ticks: 272 * TICKS_PER_SECOND,
+            is_playing: false,
+            is_youtube: true,
+            playback_rate: 1.0,
+            is_seek_enabled: true,
+            is_indeterminate: false,
+            timestamp_utc_ticks: now - 260 * TICKS_PER_SECOND,
+            sequence_number: 0,
+        };
+        engine.on_media_snapshot(paused, now);
+        let resumed_at = now + TICKS_PER_SECOND;
+        engine.on_media_snapshot(
+            ProgressSnapshot {
+                is_playing: true,
+                ..paused
+            },
+            resumed_at,
+        );
+        assert_eq!(engine.ui_frame(resumed_at).position_ticks, 0);
+        assert_eq!(
+            engine
+                .ui_frame(resumed_at + TICKS_PER_SECOND)
+                .position_ticks,
+            TICKS_PER_SECOND
+        );
+    }
+
+    #[test]
+    fn stale_resume_during_seek_debounce_preserves_end_position() {
+        let mut engine = ProgressEngine::new();
+        let t0 = 1_000_000_000;
+        let dur = 1_727 * TICKS_PER_SECOND;
+        let mk = |pos_ticks: i64, is_playing: bool, ts: i64, seq: i64| ProgressSnapshot {
+            position_ticks: pos_ticks,
+            duration_ticks: dur,
+            is_playing,
+            is_youtube: true,
+            playback_rate: 1.0,
+            is_seek_enabled: true,
+            is_indeterminate: false,
+            timestamp_utc_ticks: ts,
+            sequence_number: seq,
+        };
+        engine.on_media_snapshot(mk(2 * TICKS_PER_SECOND, true, t0, 1), t0);
+        engine.notify_user_seek(dur, Some(false), t0 + 100 * TICKS_PER_MILLISECOND);
+        let resumed_at = t0 + 113 * TICKS_PER_MILLISECOND;
+        let paused_at = t0 + 150 * TICKS_PER_MILLISECOND;
+        engine.on_media_snapshot(mk(2 * TICKS_PER_SECOND, true, resumed_at, 2), resumed_at);
+        engine.on_media_snapshot(mk(2 * TICKS_PER_SECOND, false, paused_at, 3), paused_at);
+        assert_eq!(
+            engine
+                .ui_frame(t0 + 200 * TICKS_PER_MILLISECOND)
+                .position_ticks,
+            dur
+        );
+    }
+
+    #[test]
+    fn pll_velocity_convergence_is_c0_continuous_and_buffering_holds() {
+        let mut engine = ProgressEngine::new();
+        let t0 = 2_000_000_000;
+        let dur = 200 * TICKS_PER_SECOND;
+        let mk = |pos: i64, ts: i64, seq: i64| ProgressSnapshot {
+            position_ticks: pos,
+            duration_ticks: dur,
+            is_playing: true,
+            is_youtube: true,
+            playback_rate: 1.0,
+            is_seek_enabled: true,
+            is_indeterminate: false,
+            timestamp_utc_ticks: ts,
+            sequence_number: seq,
+        };
+        engine.on_media_snapshot(mk(30 * TICKS_PER_SECOND, t0, 1), t0);
+        let t1 = t0 + TICKS_PER_SECOND;
+        let before = engine.current_position_ticks(t1);
+        engine.on_media_snapshot(mk(31_400 * TICKS_PER_MILLISECOND, t1, 2), t1);
+        assert_eq!(engine.current_position_ticks(t1), before);
+        let t2 = t1 + 1_500 * TICKS_PER_MILLISECOND;
+        assert!(engine.current_position_ticks(t2) > before + 1_800 * TICKS_PER_MILLISECOND);
+
+        let t3 = t2 + 500 * TICKS_PER_MILLISECOND;
+        engine.on_media_snapshot(mk(31_400 * TICKS_PER_MILLISECOND, t3, 3), t3);
+        let held = engine.current_position_ticks(t3);
+        assert_eq!(
+            engine.current_position_ticks(t3 + 400 * TICKS_PER_MILLISECOND),
+            held
+        );
+    }
+
+    #[test]
+    fn render_evaluator_handles_external_seek_anomaly_and_backward_clamp() {
+        let dur = 100 * TICKS_PER_SECOND;
+        let now = 5_000_000_000;
+        let seek = eval_render_progress_step(&RenderProgressEvalInput {
+            display_ratio: 0.30,
+            raw_target_ratio: 0.50,
+            duration_ticks: dur,
+            render_now_ticks: now,
+            suppress_seek_until_ticks: 0,
+            allow_backward_until_ticks: 0,
+            block_backward_until_ticks: 0,
+            pending_anomaly_since_ticks: 0,
+            state: ProgressState::Playing,
+            flags: RENDER_FLAG_IS_VISIBLE,
+        });
+        assert_eq!(seek.action, RenderProgressAction::AnimateExternalSeek);
+
+        let hold = eval_render_progress_step(&RenderProgressEvalInput {
+            display_ratio: 0.60,
+            raw_target_ratio: 0.0,
+            duration_ticks: dur,
+            render_now_ticks: now,
+            suppress_seek_until_ticks: 0,
+            allow_backward_until_ticks: 0,
+            block_backward_until_ticks: 0,
+            pending_anomaly_since_ticks: 0,
+            state: ProgressState::Playing,
+            flags: RENDER_FLAG_IS_VISIBLE,
+        });
+        assert_eq!(hold.action, RenderProgressAction::HoldAnomaly);
+        assert_eq!(
+            MediaTransportLogic::clamp_user_seek_target(dur, dur),
+            98_500 * TICKS_PER_MILLISECOND
+        );
     }
 }

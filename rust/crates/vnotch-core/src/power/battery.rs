@@ -73,10 +73,10 @@ impl Default for BatterySnapshot {
 }
 
 impl BatterySnapshot {
-    /// Returns `true` when the battery is plugged in and at `>= 99%`.
+    /// Returns `true` when the battery is plugged in and at `100%`.
     #[must_use]
     pub const fn is_fully_charged(&self) -> bool {
-        self.has_battery && self.is_plugged_in && self.percentage >= 99
+        self.has_battery && self.is_plugged_in && self.percentage == 100
     }
 
     /// Returns `true` when a present battery is plugged in or charging.
@@ -315,7 +315,7 @@ const HEADPHONE_KEYWORDS: &[&str] = &[
 ];
 
 const SPEAKER_KEYWORDS: &[&str] = &[
-    "speaker", "soundbar", "jbl", "marshall", "harman", "sonos", "ue boom", "flip",
+    "speaker", "soundbar", "jbl", "marshall", "harman", "sonos", "ue boom", "flip", "f380x",
 ];
 
 const KEYBOARD_KEYWORDS: &[&str] = &["keyboard", "keychron", "k380", "mx keys"];

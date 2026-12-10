@@ -24,27 +24,28 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
     private sealed record ExportPayloadDto(
         [property: JsonPropertyName("settings")] NotchSettings Settings,
         [property: JsonPropertyName("appVersion")] string AppVersion,
-        [property: JsonPropertyName("exportedAtIso")] string ExportedAtIso);
+        [property: JsonPropertyName("exportedAtIso")] string ExportedAtIso,
+        [property: JsonPropertyName("filePath")] string? FilePath = null);
     private sealed record ExportResponseDto(string VnsJson);
     private sealed record ImportPayloadDto(
         [property: JsonPropertyName("rawJson")] string RawJson,
-        [property: JsonPropertyName("current")] NotchSettings? Current);
-    private sealed record ImportResponseDto(NotchSettings Settings, bool RequiresRestart);
+        [property: JsonPropertyName("current")] NotchSettings? Current,
+        [property: JsonPropertyName("filePath")] string? FilePath = null);
+    private sealed record ImportResponseDto(NotchSettings Settings, bool RequiresRestart, bool MissingFile = false);
 
     private readonly string _settingsPath;
     private readonly string _appFolder;
     private readonly Action<string> _apiKeySaveWarning;
     private readonly SettingsStoreSafeHandle _store;
     private readonly Lock _saveGate = new();
-    private readonly Channel<SaveWorkItem> _saveChannel = Channel.CreateUnbounded<SaveWorkItem>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly Channel<SaveWorkItem> _saveChannel = Channel.CreateBounded<SaveWorkItem>(
+        new BoundedChannelOptions(32) { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
     private Task? _saveWorkerTask;
     private volatile bool _disposed;
 
     public SettingsService()
     {
         _appFolder = AppPaths.RoamingAppDataRoot;
-        Directory.CreateDirectory(_appFolder);
         _settingsPath = Path.Combine(_appFolder, "settings.json");
         _apiKeySaveWarning = ShowApiKeySaveWarning;
         _store = SettingsStoreSafeHandle.Create(_settingsPath);
@@ -56,7 +57,6 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
         _settingsPath = settingsPath ?? throw new ArgumentNullException(nameof(settingsPath));
         _appFolder = Path.GetDirectoryName(_settingsPath)
             ?? throw new ArgumentException("The settings path must include a directory.", nameof(settingsPath));
-        Directory.CreateDirectory(_appFolder);
         _apiKeySaveWarning = apiKeySaveWarning ?? ShowApiKeySaveWarning;
         _store = SettingsStoreSafeHandle.Create(_settingsPath);
     }
@@ -95,7 +95,10 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             ThrowIfDisposed();
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _saveWorkerTask ??= Task.Run(ProcessSaveQueueAsync);
-            if (!_saveChannel.Writer.TryWrite(new SaveWorkItem(settings.Clone(), keepExistingBackup, tcs)))
+            // Reserve capacity before cloning. Holding the producer gate keeps the snapshot
+            // at call time and lets the independent reader drain a saturated queue.
+            if (!_saveChannel.Writer.WaitToWriteAsync().AsTask().GetAwaiter().GetResult() ||
+                !_saveChannel.Writer.TryWrite(new SaveWorkItem(settings.Clone(), keepExistingBackup, tcs)))
             {
                 throw new ObjectDisposedException(nameof(SettingsService));
             }
@@ -212,14 +215,13 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
         }
 
         ArgumentNullException.ThrowIfNull(settings);
-        string json = ExportSettingsToString(settings);
-        string? dir = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-
-        File.WriteAllText(filePath, json);
+        ThrowIfDisposed();
+        SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(settings);
+        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(
+            new ExportPayloadDto(settings, AppVersion.Current, DateTime.UtcNow.ToString("o"), filePath),
+            SettingsStoreSafeHandle.FfiJsonOptions);
+        int status = _store.TryExecuteCommand(SettingsStoreSafeHandle.OpExportString, payload, out _);
+        if (status != 0) throw new IOException($"Settings export failed with native status {status}.");
     }
 
     public string ExportSettingsToString(NotchSettings settings)
@@ -248,27 +250,10 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             throw new ArgumentException("File path cannot be empty", nameof(filePath));
         }
 
-        if (!File.Exists(filePath))
-        {
-            throw new FileNotFoundException("Settings file not found", filePath);
-        }
-
-        using var input = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (input.Length > MaxImportPayloadBytes)
-        {
-            throw new InvalidOperationException("Settings payload exceeds maximum allowed size (2 MB).");
-        }
-
-        using var reader = new StreamReader(input);
-        char[] buffer = new char[MaxImportPayloadBytes + 1];
-        int length = 0;
-        int read;
-        while (length < buffer.Length && (read = reader.Read(buffer, length, buffer.Length - length)) > 0)
-        {
-            length += read;
-        }
-
-        return ImportSettingsFromString(new string(buffer, 0, length), currentSettings);
+        if (currentSettings != null) SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(currentSettings);
+        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new ImportPayloadDto("", currentSettings, filePath), SettingsStoreSafeHandle.FfiJsonOptions);
+        int rc = SettingsStoreSafeHandle.TryExecuteStatelessCommand(SettingsStoreSafeHandle.OpImportString, payload, out string response);
+        return ReadImportResponse(rc, response, filePath);
     }
 
     public static (NotchSettings Settings, bool RequiresRestart) ImportSettingsFromString(
@@ -297,6 +282,11 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             SettingsStoreSafeHandle.OpImportString,
             payloadUtf8,
             out string respJson);
+        return ReadImportResponse(rc, respJson);
+    }
+
+    private static (NotchSettings Settings, bool RequiresRestart) ReadImportResponse(int rc, string respJson, string? path = null)
+    {
         if (rc == (int)NativeStatus.LimitExceeded)
         {
             throw new InvalidOperationException("Settings payload exceeds maximum allowed size (2 MB).");
@@ -317,6 +307,7 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             respJson,
             SettingsStoreSafeHandle.FfiJsonOptions)
             ?? throw new JsonException("Settings import returned null response.");
+        if (resp.MissingFile) throw new FileNotFoundException("Settings file not found", path);
         return (resp.Settings, resp.RequiresRestart);
     }
 

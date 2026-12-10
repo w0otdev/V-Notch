@@ -136,14 +136,24 @@ internal sealed partial class LocaleSafeHandle : VNotchSafeHandle
         ArgumentNullException.ThrowIfNull(key);
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
         bool addedRef = false;
+        byte[]? rentedKey = null;
         try
         {
             DangerousAddRef(ref addedRef);
-            byte[] keyBytes = Encoding.UTF8.GetBytes(key);
-            return GetWithKeyBytes((long)DangerousGetHandle(), keyBytes, key);
+            int maxKeyBytes = Encoding.UTF8.GetMaxByteCount(key.Length);
+            Span<byte> keyBuf = maxKeyBytes <= 256
+                ? stackalloc byte[256]
+                : (rentedKey = ArrayPool<byte>.Shared.Rent(maxKeyBytes));
+            int keyWritten = Encoding.UTF8.GetBytes(key, keyBuf);
+            return GetWithKeyBytes((long)DangerousGetHandle(), keyBuf[..keyWritten], key);
         }
         finally
         {
+            if (rentedKey is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedKey);
+            }
+
             if (addedRef)
             {
                 DangerousRelease();
@@ -151,7 +161,7 @@ internal sealed partial class LocaleSafeHandle : VNotchSafeHandle
         }
     }
 
-    private static unsafe string GetWithKeyBytes(long rawHandle, byte[] keyBytes, string fallbackKey)
+    private static unsafe string GetWithKeyBytes(long rawHandle, ReadOnlySpan<byte> keyBytes, string fallbackKey)
     {
         Span<byte> stackBuf = stackalloc byte[LookupStackBufferBytes];
         fixed (byte* pKey = keyBytes)

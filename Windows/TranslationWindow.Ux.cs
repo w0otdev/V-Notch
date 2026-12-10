@@ -76,8 +76,8 @@ public partial class TranslationWindow
     {
         string fallbackKey = _selection?.CanReplace != true ? "translation.replaceReadOnly" : "translation.replaceUnavailable";
         string key = _inputTruncated ? "translation.replaceTruncated" : fallbackKey;
-        ReplaceButton.ToolTip = Loc.Get(ReplaceButton.IsEnabled ? "translation.replaceHint" : key);
-        System.Windows.Automation.AutomationProperties.SetHelpText(ReplaceButton, ReplaceButton.ToolTip as string ?? "");
+        System.Windows.Automation.AutomationProperties.SetHelpText(ReplaceButton,
+            Loc.Get(ReplaceButton.IsEnabled ? "translation.replaceHint" : key));
     }
 
     private void LocalizeSelectionUx()
@@ -85,9 +85,6 @@ public partial class TranslationWindow
         ManageModelButton.Content = Loc.Get("translation.getModel");
         TruncatedBadge.Text = Loc.Get("translation.truncated");
         CurrencyNumberOnlyCheck.Content = Loc.Get("translation.currencyNumberOnly");
-        CurrencyNumberOnlyCheck.ToolTip = Loc.Get("translation.currencyOutputHint");
-        SourceCurrencyCombo.ToolTip = Loc.Get("translation.currencySource");
-        TargetCurrencyCombo.ToolTip = Loc.Get("translation.currencyTarget");
         System.Windows.Automation.AutomationProperties.SetName(SourceCurrencyCombo, Loc.Get("translation.currencySource"));
         System.Windows.Automation.AutomationProperties.SetName(TargetCurrencyCombo, Loc.Get("translation.currencyTarget"));
         UpdateReplacementHint();

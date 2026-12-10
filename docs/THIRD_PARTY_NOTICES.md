@@ -115,6 +115,27 @@ This document is a factual inventory and risk notice, not legal advice or a subs
 
 ## Complete licenses and copyright notices for added components
 
+### hidapi-rs
+
+V-Notch uses the native Windows backend of hidapi 2.6.7 for USB battery reports. [hidapi-rs](https://github.com/ruabmbua/hidapi-rs)
+
+Copyright 2017 The hidapi-rs Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ### Release notes formatting
 
 ReverseMarkdown 6.3.0 and AngleSharp 1.5.2 convert release feed HTML to Markdown.
@@ -169,7 +190,7 @@ SOFTWARE.
 
 ### Offline translation runtime and optional model
 
-The default model is [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507), quantized as Q4_K_M by [Unsloth](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) (Apache-2.0). The download is pinned to revision `a06e946bb6b655725eafa393f4a9745d460374c9`; exact filename, size, SHA-256, original model revision and provenance limits are in `Assets/Translation/model-provenance.json` and `Services/Translation/TranslationModelProfile.cs`. Model weights are downloaded or imported only on the user's explicit action and are excluded from the installer. The unchanged upstream Apache-2.0 text is distributed in `Assets/Translation/Licenses/Qwen-Apache-2.0.txt`.
+The default model is [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507), quantized as Q4_K_M by [Unsloth](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) (Apache-2.0). The download is pinned to revision `a06e946bb6b655725eafa393f4a9745d460374c9`; exact filename, size, SHA-256, original model revision and provenance limits are in `Assets/Translation/model-provenance.json` and `Models/TranslationModelProfile.cs`. Model weights are downloaded or imported only on the user's explicit action and are excluded from the installer. The unchanged upstream Apache-2.0 text is distributed in `Assets/Translation/Licenses/Qwen-Apache-2.0.txt`.
 
 LLamaSharp 0.27.0 and its CPU/Windows Vulkan backends are included as runtime dependencies. Full collected license/copyright notices are distributed in `Assets/Translation/Licenses/LLamaSharp-Native-CPU.txt`, `LLamaSharp-Native-Vulkan.txt` and `LLamaSharp-Managed-Dependencies.txt`. These include the SciSharp/llama.cpp/ggml MIT notices and applicable bundled vendor texts. The package-declared llama.cpp revision differs from the tag's submodule reference; this is documented in the collected notices. The upstream backend packages do not provide an exact binary build SBOM; conversion and binary builds were not independently reproduced.
 
@@ -271,4 +292,4 @@ SOFTWARE.
 
 ### Additional optional translation models
 
-The selectable catalog also includes TranslateGemma 4B/12B (Gemma terms), Hunyuan-MT 7B (Tencent Hunyuan terms), Qwen2.5 14B, Qwen3 14B, Qwen3.5 27B and Gemma 4 26B A4B/31B (Apache-2.0). Weights are not bundled. Community GGUF conversions are identified separately from the original publishers. Pinned revisions, asset sizes and SHA-256 values are in `Services/Translation/TranslationModelCatalog.cs`. The source button in Settings opens the selected repository and its license information before download.
+The selectable catalog also includes TranslateGemma 4B/12B (Gemma terms), Hunyuan-MT 7B (Tencent Hunyuan terms), Qwen2.5 14B, Qwen3 14B, Qwen3.5 27B and Gemma 4 26B A4B/31B (Apache-2.0). Weights are not bundled. Community GGUF conversions are identified separately from the original publishers. Pinned revisions, asset sizes and SHA-256 values are in `Models/TranslationModelCatalog.cs`. The source button in Settings opens the selected repository and its license information before download.

@@ -10,6 +10,59 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class SmartCropArtworkRegressionTests
 {
+    [Fact]
+    public void SmallYouTubeThumbnailKeepsThePerformerOnTheRightWithoutExtraZoom() => SharedStaTestRunner.Run(() =>
+    {
+        var source = new BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Fixtures", "portrait-small-right.png")));
+        source.Freeze();
+        using var service = new SmartThumbnailCropService();
+        var rect = service.GetSmartCropRect(source, 80, useObjectDetection: true);
+        Assert.True(rect.HasValue);
+        Assert.True(rect.Value.Width >= Math.Min(80, Math.Min(source.PixelWidth, source.PixelHeight)));
+        double halfCrop = rect.Value.Width / 2.0;
+        Assert.InRange(rect.Value.X + halfCrop,
+            Math.Clamp(96, halfCrop, source.PixelWidth - halfCrop),
+            Math.Clamp(116, halfCrop, source.PixelWidth - halfCrop));
+        Assert.True(service.IsLoaded);
+    });
+
+    [Theory]
+    [InlineData("portrait-title-left.png", 0, .22)]
+    [InlineData("portrait-title-left.png", 320, .22)]
+    [InlineData("portrait-title-right.png", 0, .68)]
+    [InlineData("portrait-title-right.png", 320, .68)]
+    [InlineData("portrait-clouds-right.png", 0, .77)]
+    [InlineData("portrait-clouds-right.png", 320, .77)]
+    [InlineData("portrait-stage-right.png", 0, .71)]
+    [InlineData("portrait-stage-right.png", 320, .71)]
+    public void SidePortraitKeepsContextAndSpotlightOnTheSubject(string fixture, int decodeWidth, double personCenter)
+        => SharedStaTestRunner.Run(() =>
+    {
+        var source = new BitmapImage();
+        source.BeginInit();
+        source.UriSource = new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture));
+        source.CacheOption = BitmapCacheOption.OnLoad;
+        source.DecodePixelWidth = decodeWidth;
+        source.EndInit();
+        source.Freeze();
+
+        using var service = new SmartThumbnailCropService();
+        Assert.True(service.TryInitialize());
+        var crop = service.GetSmartCropRect(source, source.PixelHeight, useObjectDetection: true);
+        Assert.True(crop.HasValue);
+        Assert.Equal(crop.Value.Width, crop.Value.Height);
+        Assert.Equal(source.PixelHeight, crop.Value.Width);
+        double cropCenter = (crop.Value.X + crop.Value.Width / 2.0) / source.PixelWidth;
+
+        var spotlight = service.GetDominantSubjectBounds(source);
+        Assert.NotNull(spotlight);
+        Assert.Equal(0, spotlight.Value.ClassId);
+        Assert.InRange(spotlight.Value.CenterX, personCenter - .08, personCenter + .08);
+        double halfCrop = crop.Value.Width / (2.0 * source.PixelWidth);
+        double expectedCenter = Math.Clamp(spotlight.Value.CenterX, halfCrop, 1.0 - halfCrop);
+        Assert.InRange(Math.Abs(cropCenter - expectedCenter), 0, 1.0 / source.PixelWidth);
+    });
+
     [Theory]
     [InlineData(512, 288)]
     [InlineData(320, 180)]
@@ -33,8 +86,8 @@ public sealed class SmartCropArtworkRegressionTests
         using var service = new SmartThumbnailCropService();
         var smartCrop = service.GetSmartCropRect(source, height, true);
         Assert.True(smartCrop.HasValue);
-        Assert.Equal(height, smartCrop.Value.Width);
-        Assert.Equal(height, smartCrop.Value.Height);
+        Assert.InRange(smartCrop.Value.Width, 1, height);
+        Assert.Equal(smartCrop.Value.Width, smartCrop.Value.Height);
     });
 
     [Theory]

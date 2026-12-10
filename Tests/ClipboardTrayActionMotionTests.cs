@@ -172,6 +172,7 @@ public sealed class ClipboardTrayActionMotionTests
         => SharedStaTestRunner.RunAsync(async () =>
         {
             bool previousReducedMotion = AnimationConfig.ReduceMotion;
+            bool? previousClientAnimation = AnimationConfig.ClientAreaAnimationOverride;
             AnimationConfig.SetReduceMotion(reducedMotion);
             using var tray = new ClipboardTray();
             var card = new ClipboardCardViewModel(new ClipboardEntry { Title = "Action motion", Preview = "Example", Kind = ClipboardKind.Text, IsPinned = true });
@@ -180,13 +181,20 @@ public sealed class ClipboardTrayActionMotionTests
             var window = new BackgroundWindow { Content = tray, Width = 780, Height = 300 };
             try
             {
+                // Exercise hover and press motion independently of the CI desktop preference.
+                AnimationConfig.ClientAreaAnimationOverride = true;
                 window.Show();
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 var list = (ListBox)tray.FindName("Cards");
                 var container = await WaitForCardAsync(list, card);
                 await action(tray, card, container);
             }
-            finally { window.Close(); AnimationConfig.SetReduceMotion(previousReducedMotion); }
+            finally
+            {
+                window.Close();
+                AnimationConfig.SetReduceMotion(previousReducedMotion);
+                AnimationConfig.ClientAreaAnimationOverride = previousClientAnimation;
+            }
         });
 
     // Realized container whose action buttons have templates and whose pinned action pill has settled.

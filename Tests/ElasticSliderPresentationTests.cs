@@ -134,7 +134,47 @@ public sealed class ElasticSliderPresentationTests
         Assert.Equal(5, slider.Value);
     });
 
-    private static ElasticSlider Create()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IndicatorAppearsAtTenAndCanReverseItsReveal(bool reducedMotion) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool previousReduced = AnimationConfig.ReduceMotion;
+        try
+        {
+            AnimationConfig.SetReduceMotion(reducedMotion);
+            var slider = Create(indicatorMinimumValue: 10);
+            slider.TickFrequency = 1;
+            var indicator = Part<Rectangle>(slider, "PART_Indicator");
+            var scale = Assert.IsType<ScaleTransform>(indicator.RenderTransform);
+            Assert.Equal(0, indicator.Opacity);
+            slider.Value = 9;
+            Assert.Equal(0, indicator.Opacity);
+            Invoke(slider, "UpdateInteractiveStateVisuals");
+            Assert.Equal(0, indicator.Opacity);
+
+            slider.Value = 10;
+            if (!reducedMotion && SystemParameters.ClientAreaAnimation)
+                Assert.True(indicator.HasAnimatedProperties);
+            else
+                Assert.Equal(1, indicator.Opacity);
+            await WpfFrameWaiter.UntilAsync(() => indicator.Opacity > .999 && scale.ScaleX > .999,
+                "indicator fades and scales in at ten", ct);
+
+            slider.Value = 9;
+            slider.Value = 10;
+            await WpfFrameWaiter.UntilAsync(() => indicator.Opacity > .999,
+                "interrupted indicator reveal settles visible", ct);
+            slider.Value = 9;
+            await WpfFrameWaiter.UntilAsync(() => indicator.Opacity < .001 && Math.Abs(scale.ScaleX - .6) < .001,
+                "indicator fades and shrinks below ten", ct);
+            Assert.Equal("9", Part<TextBlock>(slider, "PART_Value").Text);
+            Assert.Equal(1, Part<Rectangle>(Create(), "PART_Indicator").Opacity);
+        }
+        finally { AnimationConfig.SetReduceMotion(previousReduced); }
+    });
+
+    private static ElasticSlider Create(double indicatorMinimumValue = double.NegativeInfinity)
     {
         const string template = """
             <ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -153,6 +193,7 @@ public sealed class ElasticSliderPresentationTests
         {
             Minimum = 0,
             Maximum = 100,
+            IndicatorMinimumValue = indicatorMinimumValue,
             TickFrequency = 5,
             IsSnapToTickEnabled = true,
             Template = (ControlTemplate)XamlReader.Parse(template)

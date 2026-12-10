@@ -109,8 +109,34 @@ public partial class MainWindow
         {
             CancelCompactSlotImmediate(result.Preempted);
         }
+        ExitCompactThumbnailHoverForSlot();
         EnforceCompactPresentationOwner();
         return true;
+    }
+
+    private void ExitCompactThumbnailHoverForSlot()
+    {
+        bool hadHoverExpansion = _isCompactThumbnailHovered || CompactHoverInfo.Visibility == Visibility.Visible;
+        _hoverThumbnailDelayTimer.Stop();
+        _compactThumbnailHoverLeaveTimer.Stop();
+        _isCompactThumbnailHovered = false;
+
+        if (!hadHoverExpansion)
+            return;
+
+        CompactHoverInfo.BeginAnimation(OpacityProperty, null);
+        CompactHoverInfo.Opacity = 0;
+        CompactHoverInfo.Visibility = Visibility.Collapsed;
+        CompactHoverInfo.OpacityMask = null;
+
+        CompactThumbnailScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        CompactThumbnailScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        CompactThumbnailScale.ScaleX = 1.0;
+        CompactThumbnailScale.ScaleY = 1.0;
+
+        NotchBorder.BeginAnimation(HeightProperty, null);
+        NotchBorder.Height = _collapsedHeight;
+        AnimateCornerRadius(_cornerRadiusCollapsed, TimeSpan.FromMilliseconds(220));
     }
 
     private void CancelCompactSlotImmediate(CompactPillSlot slot)
@@ -140,6 +166,7 @@ public partial class MainWindow
     private void AnimateCompactWidth(double targetWidth, Duration duration, IEasingFunction ease, int token)
     {
         int version = ++_compactWidthAnimationVersion;
+        int viewGeneration = _viewTransitionGeneration;
         long revision = _compactPillArbiter.Revision;
         double fromWidth = NotchBorder.ActualWidth;
         if (double.IsNaN(fromWidth) || double.IsInfinity(fromWidth) || fromWidth <= 0)
@@ -160,7 +187,7 @@ public partial class MainWindow
 
         anim.Completed += (_, _) =>
         {
-            if (version != _compactWidthAnimationVersion || _compactPillArbiter.IsDisposed) return;
+            if (version != _compactWidthAnimationVersion || viewGeneration != _viewTransitionGeneration || _compactPillArbiter.IsDisposed) return;
             if (token == 0 && !_compactPillArbiter.CanRestoreMedia(revision)) return;
 
             // Allow dismiss animations to finish post token release, but prevent

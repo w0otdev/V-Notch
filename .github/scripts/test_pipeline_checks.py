@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import subprocess
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,24 @@ CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
 class PipelineChecks(unittest.TestCase):
+    def test_workspace_locks_patched_serde_json(self):
+        lock = Path(__file__).resolve().parents[2] / "rust" / "Cargo.lock"
+        with lock.open("rb") as source:
+            packages = tomllib.load(source)["package"]
+        versions = [p["version"] for p in packages if p["name"] == "serde_json"]
+        self.assertTrue(versions)
+        for version in versions:
+            self.assertGreaterEqual(tuple(map(int, version.split("."))), (1, 0, 157))
+
+    def test_native_artifact_runs_download_integration_tests(self):
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+        job = path.read_text(encoding="utf-8").split("\n  native-artifact:\n", 1)[1].split("\n  desktop-integration:", 1)[0]
+        commands = [line.split() for line in job.splitlines() if line.strip().startswith("cargo test ")]
+        ffi = [args for args in commands if "-p" in args and args[args.index("-p") + 1] == "vnotch-ffi"]
+        self.assertTrue(any("--locked" in args and (
+            "--tests" in args or ("--test" in args and args[args.index("--test") + 1] == "native_download")
+        ) for args in ffi), "native_download must run before the native artifact is uploaded")
+
     def test_known_docs_can_skip_windows(self):
         self.assertFalse(needs_windows(["README.md", "docs/setup.md"]))
         self.assertFalse(needs_windows(["README.md", "docs\\setup.md"]))

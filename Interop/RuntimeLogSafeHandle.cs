@@ -121,15 +121,25 @@ internal sealed partial class RuntimeLogSafeHandle : VNotchSafeHandle
         }
 
         bool addedRef = false;
+        byte[]? rentedCat = null;
+        byte[]? rentedMsg = null;
         try
         {
             DangerousAddRef(ref addedRef);
             long rawHandle = (long)DangerousGetHandle();
-            byte[] catBytes = string.IsNullOrEmpty(category) ? [] : Encoding.UTF8.GetBytes(category);
-            byte[] msgBytes = string.IsNullOrEmpty(message) ? [] : Encoding.UTF8.GetBytes(message);
+            int maxCat = string.IsNullOrEmpty(category) ? 0 : Encoding.UTF8.GetMaxByteCount(category.Length);
+            int maxMsg = string.IsNullOrEmpty(message) ? 0 : Encoding.UTF8.GetMaxByteCount(message.Length);
+            Span<byte> catBuf = maxCat <= 128
+                ? stackalloc byte[128]
+                : (rentedCat = ArrayPool<byte>.Shared.Rent(maxCat));
+            Span<byte> msgBuf = maxMsg <= 512
+                ? stackalloc byte[512]
+                : (rentedMsg = ArrayPool<byte>.Shared.Rent(maxMsg));
+            ReadOnlySpan<byte> catSpan = maxCat == 0 ? [] : catBuf[..Encoding.UTF8.GetBytes(category, catBuf)];
+            ReadOnlySpan<byte> msgSpan = maxMsg == 0 ? [] : msgBuf[..Encoding.UTF8.GetBytes(message, msgBuf)];
             return returnScrubbed
-                ? WriteAndReadScrubbed(rawHandle, level, catBytes, msgBytes, out scrubbedMessage)
-                : WriteFireAndForget(rawHandle, level, catBytes, msgBytes);
+                ? WriteAndReadScrubbed(rawHandle, level, catSpan, msgSpan, out scrubbedMessage)
+                : WriteFireAndForget(rawHandle, level, catSpan, msgSpan);
         }
         catch (ObjectDisposedException)
         {
@@ -137,6 +147,16 @@ internal sealed partial class RuntimeLogSafeHandle : VNotchSafeHandle
         }
         finally
         {
+            if (rentedMsg is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedMsg);
+            }
+
+            if (rentedCat is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedCat);
+            }
+
             if (addedRef)
             {
                 DangerousRelease();
@@ -144,7 +164,7 @@ internal sealed partial class RuntimeLogSafeHandle : VNotchSafeHandle
         }
     }
 
-    private static unsafe bool WriteFireAndForget(long rawHandle, LogLevel level, byte[] catBytes, byte[] msgBytes)
+    private static unsafe bool WriteFireAndForget(long rawHandle, LogLevel level, ReadOnlySpan<byte> catBytes, ReadOnlySpan<byte> msgBytes)
     {
         fixed (byte* pCat = catBytes)
         fixed (byte* pMsg = msgBytes)
@@ -167,8 +187,8 @@ internal sealed partial class RuntimeLogSafeHandle : VNotchSafeHandle
     private static unsafe bool WriteAndReadScrubbed(
         long rawHandle,
         LogLevel level,
-        byte[] catBytes,
-        byte[] msgBytes,
+        ReadOnlySpan<byte> catBytes,
+        ReadOnlySpan<byte> msgBytes,
         out string scrubbedMessage)
     {
         scrubbedMessage = string.Empty;

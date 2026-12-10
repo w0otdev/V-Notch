@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod blob;
+pub mod categories;
 pub mod classifier;
 pub mod index;
 pub mod jwt;

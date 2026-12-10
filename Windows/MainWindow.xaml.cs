@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -167,7 +168,7 @@ public partial class MainWindow : Window
 
     private int _viewTransitionGeneration => (int)_transitionCoordinator.ActiveTransitionId;
 
-    private static readonly TimeSpan LyricsUpdateInterval = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan LyricsUpdateInterval = TimeSpan.FromMilliseconds(33);
     private static readonly TimeSpan VolumeSyncInterval = TimeSpan.FromMilliseconds(500);
 
     private readonly UiScheduledTimer _lyricsTimer;
@@ -175,7 +176,6 @@ public partial class MainWindow : Window
 
     private static readonly SolidColorBrush _brushCharging = CreateFrozenBrush(48, 209, 88);
     private static readonly SolidColorBrush _brushLowBattery = CreateFrozenBrush(255, 59, 48);
-    private static readonly SolidColorBrush _brushWhite = VNotch.Services.UiPalette.PrimaryBrush;
     private static readonly SolidColorBrush _brushBlack = CreateFrozenBrush(0, 0, 0);
     private static readonly SolidColorBrush _brushTransparent = CreateFrozenBrush(0, 0, 0, 0);
 
@@ -191,7 +191,6 @@ public partial class MainWindow : Window
     private bool _isUpdateInstalling = false;
     private int _updateCheckGeneration;
     private int _updateVisibilityGeneration;
-    private bool _isUpdateTooltipOpen = false;
     private DateTime _suspendTopmostUntilUtc
     {
         get => _shellState.SuspendTopmostUntilUtc;
@@ -219,11 +218,6 @@ public partial class MainWindow : Window
         Func<AudioMixerService>? audioMixerFactory = null, Func<IVolumeService>? volumeFactory = null)
     {
         InitializeComponent();
-        SettingsButton.AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((sender, e) =>
-        {
-            if (e.ChangedButton == MouseButton.Left)
-                Settings_Click(sender, e);
-        }), handledEventsToo: true);
         InitializeShellCornerRadiusSync();
         MusicCompactContent.Loaded += (_, _) => { MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset; MusicCompactContent.LayoutUpdated += CacheCompactThumbnailRestOffset; };
         MusicCompactContent.Unloaded += (_, _) => MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset;
@@ -351,7 +345,7 @@ public partial class MainWindow : Window
         };
         _updateCheckTimer.Tick += UpdateCheckTimer_Tick;
 
-        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || _isUpdateTooltipOpen ||
+        Func<bool> isTopmostSuspended = () => _isTrayMenuOpen || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen ||
             (_clipboardTrayView?.IsContextMenuOpen ?? false) || DateTime.UtcNow < _suspendTopmostUntilUtc;
         _zOrderManager = new ZOrderManager(
             getHwnd: () => _hwnd,
@@ -386,7 +380,7 @@ public partial class MainWindow : Window
         // Size the layered HWND before Show allocates its first rendering surface.
         _overlayWindow.SetInitialSize(OverlaySurfaceWidth, _expandedHeight);
 
-        _lyricsTimer = new UiScheduledTimer(DispatcherPriority.Background)
+        _lyricsTimer = new UiScheduledTimer(DispatcherPriority.Normal)
         {
             Interval = LyricsUpdateInterval
         };
@@ -436,10 +430,10 @@ public partial class MainWindow : Window
     {
         _hoverCollapseTimer.Stop();
         if (IsScreenCaptureActive) return;
-        if (IsKeyboardFocusWithin) return;
+        if (IsKeyboardFocusWithin || _isControlCenterDragging) return;
         _hoverCollapseTimer.Interval = TimeSpan.FromMilliseconds(_settings.HoverCollapseDelay);
 
-        if (_isDebugViewLocked || _isSecondaryView || _spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility) return;
+        if (_isDebugViewLocked || _isSecondaryView || _spotlightMorphSessionActive || _spotlightMorphOwnsNotchVisibility || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen) return;
         if (_isExpanded && !NotchWrapper.IsMouseOver)
         {
             if (DateTime.UtcNow < _suppressHoverCollapseUntilUtc)
@@ -501,6 +495,13 @@ public partial class MainWindow : Window
         else DisableKeyboardInput();
     }
 
+    internal void RecordCurrentVersion()
+    {
+        if (_settings.LastRunVersion == AppVersion.Current) return;
+        _settings.LastRunVersion = AppVersion.Current;
+        _settingsService.SaveAsync(_settings).SafeFireAndForget("POST-UPDATE-SAVE");
+    }
+
     private void ResolveSettingsMonitor()
     {
         if (string.IsNullOrEmpty(_settings.MonitorDeviceId))
@@ -531,6 +532,8 @@ public partial class MainWindow : Window
         _clipboardListener.Start();
         InitializeAppNotificationBanner();
         InitializeAiQuotaPreview();
+        InitializeNetworkStatus();
+        InitializeDisplayControls();
 
         try
         {
@@ -566,8 +569,6 @@ public partial class MainWindow : Window
         }
         CheckForUpdatesAsync().SafeFireAndForget("UPDATE-CHECK");
 
-        PrepareFirstOpenUi();
-
         if (IsEffectivelyNotchVisible)
         {
             PlayAppearAnimation();
@@ -581,6 +582,7 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(new Action(() =>
         {
             if (_cleanedUp) return;
+            PrepareFirstOpenUi();
             UpdateLayout();
             UpdateNotchClip();
             UpdateMediaBackgroundFootprint();
@@ -609,7 +611,7 @@ public partial class MainWindow : Window
     private void HandleAppDeactivated()
     {
         if (IsScreenCaptureActive) return;
-        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true) return;
+        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen) return;
 
         if (!_isDebugViewLocked && ShouldCollapseOnDeactivation(
                 _spotlightMorphSessionActive,
@@ -629,7 +631,7 @@ public partial class MainWindow : Window
     private void MainWindow_Deactivated(object? sender, EventArgs e)
     {
         if (IsScreenCaptureActive) return;
-        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true) return;
+        if (_clipboardHistory?.IsDragging == true || _clipboardTrayView?.IsContextMenuOpen == true || IsNetworkMenuOpen || IsDisplayMenuOpen || IsBatteryMenuOpen || IsBluetoothMenuOpen) return;
 
         if (!_isDebugViewLocked && ShouldCollapseOnDeactivation(
                 _spotlightMorphSessionActive,
@@ -685,13 +687,14 @@ public partial class MainWindow : Window
     internal Task CleanupAsync()
     {
         PerformCleanup();
-        return _clipboardShutdown;
+        return Task.WhenAll(_clipboardShutdown, _spotlightController.ShutdownAsync());
     }
 
     private void PerformCleanup()
     {
         if (_cleanedUp) return;
         _cleanedUp = true;
+        EndControlCenterDrag(commit: false);
         SettingsPreparation.Close();
         StopLiquidGlass();
         _moduleHost.StopAll();
@@ -729,6 +732,12 @@ public partial class MainWindow : Window
         _liveTranslation = null;
         _clipboardListener.Dispose();
         DisposeAiQuotaPreview();
+        DisposeNetworkStatus();
+        CloseDisplayConfigMenu(animate: false);
+        CloseBatteryMenu();
+        SetWirelessBatteryPolling(false);
+        CloseBluetoothMenu();
+        ++_displayBrightnessVersion;
         _overlayWindow.Dispose();
         StopZOrderWatchdog();
         StopTitleGradientShift();
@@ -861,7 +870,7 @@ public partial class MainWindow : Window
         if (args.TargetView != VNotch.Models.NotchView.Secondary &&
             _clipboardHistory?.Store.IsPersonalUnlocked == true)
             _clipboardHistory.LockPersonalAsync().SafeFireAndForget("CLIPBOARD-LOCK");
-        NavTabsStackPanel.Margin = new Thickness(14, 3, 0, 0);
+        NavTabsStackPanel.Margin = new Thickness(12, 1, 0, 0);
         // Direct view switches do not always start another presenter animation.
         // Detach its old clocks first so HoldEnd cannot override the new view.
         _notchShellPresenter?.CancelCurrentAnimation();
@@ -1417,13 +1426,6 @@ public partial class MainWindow : Window
         if (AnimationConfig.ReduceMotion || duration <= TimeSpan.Zero)
             return;
 
-        _spotlightReturnContentBlur = new BlurEffect
-        {
-            Radius = 0,
-            KernelType = KernelType.Gaussian,
-            RenderingBias = RenderingBias.Performance
-        };
-        SpotlightReturnContentHost.Effect = null;
         SpotlightReturnContentHost.Opacity = 1;
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         // Make content readable as soon as ownership returns; keep the longer
@@ -1433,15 +1435,42 @@ public partial class MainWindow : Window
         {
             EasingFunction = ease
         };
-        var contentSharpen = new DoubleAnimation(14, 0, duration)
-        {
-            EasingFunction = ease
-        };
         Timeline.SetDesiredFrameRate(contentFade, AnimationConfig.TargetFps);
-        Timeline.SetDesiredFrameRate(contentSharpen, AnimationConfig.TargetFps);
-
         SpotlightReturnContentHost.BeginAnimation(OpacityProperty, contentFade);
-        SpotlightReturnContentHost.Effect = null;
+
+        if (_settings.EnableBlurEffects)
+        {
+            var blur = new BlurEffect
+            {
+                Radius = 14,
+                KernelType = KernelType.Gaussian,
+                RenderingBias = RenderingBias.Performance
+            };
+            _spotlightReturnContentBlur = blur;
+            VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost,
+                new VNotch.Controls.BlurDefinition { Effect = blur });
+            var contentSharpen = new DoubleAnimation(14, 0, duration)
+            {
+                EasingFunction = ease
+            };
+            Timeline.SetDesiredFrameRate(contentSharpen, AnimationConfig.TargetFps);
+            contentSharpen.Completed += (_, _) =>
+            {
+                if (!ReferenceEquals(_spotlightReturnContentBlur, blur)) return;
+                blur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                blur.Radius = 0;
+                VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost, null);
+                SpotlightReturnContentHost.Effect = null;
+                _spotlightReturnContentBlur = null;
+            };
+            blur.BeginAnimation(BlurEffect.RadiusProperty, contentSharpen);
+        }
+        else
+        {
+            VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost, null);
+            SpotlightReturnContentHost.Effect = null;
+            _spotlightReturnContentBlur = null;
+        }
     }
 
     private void CompleteSpotlightReturnScaleHandoff()
@@ -1450,10 +1479,11 @@ public partial class MainWindow : Window
 
         SpotlightReturnContentHost.Opacity = 1;
         SpotlightReturnContentHost.BeginAnimation(OpacityProperty, null);
+        VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost, null);
         if (_spotlightReturnContentBlur != null)
         {
-            _spotlightReturnContentBlur.Radius = 0;
             _spotlightReturnContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+            _spotlightReturnContentBlur.Radius = 0;
             if (ReferenceEquals(SpotlightReturnContentHost.Effect, _spotlightReturnContentBlur))
                 SpotlightReturnContentHost.Effect = null;
             _spotlightReturnContentBlur = null;
@@ -1571,6 +1601,13 @@ public partial class MainWindow : Window
         ResetBlur(ThumbnailNextBlur);
         GreetingSection.Effect = null;
         ResetBlur(CameraPreviewBlur);
+        VNotch.Controls.ActiveBlur.SetBlur(SpotlightReturnContentHost, null);
+        if (_spotlightReturnContentBlur != null)
+        {
+            ResetBlur(_spotlightReturnContentBlur);
+            _spotlightReturnContentBlur = null;
+        }
+        SpotlightReturnContentHost.Effect = null;
         MediaPlayback.ResetHoverBlur();
 
         MediaPlayback.MediaControls.Effect = null;
@@ -1621,6 +1658,8 @@ public partial class MainWindow : Window
 
     private void RefreshNotchLocalization()
     {
+        CloseBatteryMenu();
+        RenderWirelessBatteryStrip(force: true);
         _clipboardTrayView?.ApplyLocalization();
         if (_activeAppNotification != null && !_isAiQuotaNotification)
             ApplyAppNotificationContent(_activeAppNotification);
@@ -1646,9 +1685,11 @@ public partial class MainWindow : Window
         MenuInvisibleText.Text = Loc.Get(_settings.InvisibleMode ? "settings.privacy.invisible.disable" : "settings.privacy.invisible.enable");
         MenuRestartText.Text = Loc.Get("tray.restart");
         MenuExitText.Text = Loc.Get("tray.exit");
-        MenuOpenText.Text = Loc.Get("tooltip.expand");
+        MenuOpenText.Text = Loc.Get("tray.expand");
         _calendarPresenter?.RefreshLocale();
         _weatherModule.RefreshLocalization();
+        RefreshNetworkAccessibleName();
+        RefreshDisplayAccessibleName();
         AudioContent.RefreshLocalization();
         RefreshClockViewLocale();
         WordClockWidget.RefreshLocalization();
@@ -1656,9 +1697,6 @@ public partial class MainWindow : Window
         if (_isUpdateAvailable && _availableUpdate != null)
         {
             UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-");
-            SetUpdateInlineTooltipContent(
-                Loc.Get(LocKeyUpdateVersion, _availableUpdate.Version?.ToString() ?? "-"),
-                Loc.Get(LocKeyUpdateClickToInstall));
         }
     }
 
@@ -1702,7 +1740,7 @@ public partial class MainWindow : Window
     {
         if (StatusBarTranslate != null)
         {
-            StatusBarTranslate.Y = -ExpandedContentRestY;
+            StatusBarTranslate.Y = 0;
         }
 
         if (MusicCompactContent != null)
@@ -1875,6 +1913,7 @@ public partial class MainWindow : Window
 
     private void NotchWrapper_MouseLeave(object sender, MouseEventArgs e)
     {
+        if (_isControlCenterDragging) return;
         CancelUncapturedNotchDrag();
         if (IsScreenCaptureActive)
         {
@@ -1938,6 +1977,7 @@ public partial class MainWindow : Window
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (_isControlCenterDragging) return;
             _hoverThumbnailDelayTimer.Stop();
             if (IsScreenCaptureActive)
             {
@@ -2051,18 +2091,8 @@ public partial class MainWindow : Window
 
     private void Battery_Click(object sender, MouseButtonEventArgs e)
     {
-        try
-        {
-#pragma warning disable S4036 // URI scheme is launched via Windows shell protocol
-            string explorerPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-            string page = string.IsNullOrEmpty(_displayedBattery?.DeviceId) ? "ms-settings:batterysaver" : "ms-settings:bluetooth";
-            using var launched = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(explorerPath, page) { UseShellExecute = false });
-#pragma warning restore S4036
-        }
-        catch (Exception ex)
-        {
-            RuntimeLog.Error("BATTERY-CLICK", ex.ToString());
-        }
+        e.Handled = true;
+        ToggleBatteryMenu(BatterySection);
     }
 
     private void BatterySection_MouseEnter(object sender, MouseEventArgs e)
@@ -2078,6 +2108,13 @@ public partial class MainWindow : Window
     private void AnimateBatteryHover(bool isHovered)
     {
         if (BatterySectionScale == null) return;
+        UpdateBatteryGlyphOpacity();
+        if (AnimationConfig.ReduceMotion || !SystemParameters.ClientAreaAnimation)
+        {
+            BatterySectionScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            BatterySectionScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            return;
+        }
 
         double targetScale = isHovered ? 1.1 : 1.0;
         var dur = isHovered ? TimeSpan.FromMilliseconds(220) : TimeSpan.FromMilliseconds(280);
@@ -2156,26 +2193,10 @@ public partial class MainWindow : Window
         };
         Timeline.SetDesiredFrameRate(opacityAnim, fps);
 
-        var bg = SettingsButton.Background as SolidColorBrush;
-        if (bg == null || bg.IsFrozen)
-        {
-            bg = new SolidColorBrush(Colors.Transparent);
-            SettingsButton.Background = bg;
-        }
-
-        var bgAnim = new ColorAnimation
-        {
-            To = isEnter ? Color.FromArgb(34, 255, 255, 255) : Colors.Transparent,
-            Duration = new Duration(TimeSpan.FromMilliseconds(isEnter ? 160 : 240)),
-            EasingFunction = _easeQuadOut
-        };
-        Timeline.SetDesiredFrameRate(bgAnim, fps);
-
         SettingsScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsRotate.BeginAnimation(RotateTransform.AngleProperty, rotateAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsButton.BeginAnimation(OpacityProperty, opacityAnim, HandoffBehavior.SnapshotAndReplace);
-        bg.BeginAnimation(SolidColorBrush.ColorProperty, bgAnim, HandoffBehavior.SnapshotAndReplace);
     }
 
     #endregion
@@ -2185,6 +2206,7 @@ public partial class MainWindow : Window
     private void UpdateTimer_Tick(object? sender, EventArgs e)
     {
         if (_isMusicExpanded) _ = SyncVolumeFromActiveSession();
+        if (_isExpanded) RequestNetworkHeaderRefresh();
         EnsureTopmost();
     }
 
@@ -2202,6 +2224,7 @@ public partial class MainWindow : Window
     {
         UpdateNotchClip();
         UpdateMediaBackgroundFootprint();
+        if (e.WidthChanged) RenderWirelessBatteryStrip();
     }
 
     private void UpdateMediaBackgroundFootprint()
@@ -2479,11 +2502,12 @@ public partial class MainWindow : Window
         App.RequestShutdownAsync().SafeFireAndForget("APP-SHUTDOWN");
     }
 
+    internal Func<ProcessStartInfo, Process?> StartRestartProcess { private get; set; } = Process.Start;
+
     private void Restart_Click(object sender, RoutedEventArgs e)
     {
         if (IsGreetingInteractionBlocked) return;
-        CleanupBeforeShutdown();
-        App.RestartApplication();
+        App.RestartApplication(StartRestartProcess);
     }
 
     private void CleanupBeforeShutdown()

@@ -4,10 +4,12 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using VNotch.Interop;
 using VNotch.Services;
 
@@ -42,8 +44,6 @@ public sealed partial class DustParticleOverlay : FrameworkElement
     }
 
     private const int MaxParticles = 180;
-    private const int AlphaLevels = 20;
-    private const int TintVariants = 3;
     private const double MaskedBlurRadius = 12.0;
     private const double DissolveDurationMs = 360.0;
     private const double ReformDurationMs = 240.0;
@@ -96,6 +96,16 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         private byte _reserved;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VnDustRasterizeRequest
+    {
+        public nint PixelBuffer;
+        public int PixelWidth;
+        public int PixelHeight;
+        public int StridePixels;
+        public float DpiScale;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_dust_init_v2(
         ref VnDustInitRequest ioReq,
@@ -110,36 +120,14 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         int count,
         out int outActive);
 
-    // Pre-frozen 2D LUT [tintIndex * AlphaLevels + alphaBucket] to eliminate dc.PushOpacity/Pop per particle.
-    private static readonly Brush[] BrushLut = CreateBrushLut();
-
-    private static Brush[] CreateBrushLut()
-    {
-        // Telegram monochrome cool-silver & crisp white spoiler palette
-        ReadOnlySpan<(byte R, byte G, byte B)> tints =
-        [
-            (0xF6, 0xF8, 0xFC), // Crisp ice white
-            (0xE0, 0xE6, 0xF2), // Soft silver-blue mist
-            (0xC8, 0xD1, 0xE0)  // Cool slate-silver grain
-        ];
-
-        var lut = new Brush[TintVariants * AlphaLevels];
-        for (int t = 0; t < TintVariants; t++)
-        {
-            var (r, g, b) = tints[t];
-            for (int a = 0; a < AlphaLevels; a++)
-            {
-                double normalized = (a + 1) / (double)AlphaLevels;
-                byte alphaByte = (byte)Math.Clamp((int)Math.Round(normalized * 242.0), 8, 245);
-                var brush = new SolidColorBrush(Color.FromArgb(alphaByte, r, g, b));
-                brush.Freeze();
-                lut[t * AlphaLevels + a] = brush;
-            }
-        }
-        return lut;
-    }
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_dust_rasterize_pbgra32_v2(
+        in VnDustRasterizeRequest req,
+        ReadOnlySpan<VnDustParticleV2> particles,
+        int count);
 
     private VnDustParticleV2[] _particles = [];
+    private WriteableBitmap? _surfaceBitmap;
     private int _activeCount;
     private uint _rngState;
     private int _r2SequenceIndex;
@@ -151,6 +139,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
     private AnimationFrameClock _simulationFrameClock;
 
     private double _reformProgress = 1.0;
+    private int _blurAnimVersion;
 
     public DustParticleOverlay()
     {
@@ -220,6 +209,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
     {
         StopTrackingViewport();
         StopRendering();
+        _surfaceBitmap = null;
     }
 
     private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -236,6 +226,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         if (!active)
         {
             overlay._isDissolving = false;
+            overlay._surfaceBitmap = null;
             overlay.ResetSiblingBlur(0.0);
         }
         else
@@ -410,6 +401,7 @@ public sealed partial class DustParticleOverlay : FrameworkElement
             if (progress >= 1.0)
             {
                 _isDissolving = false;
+                _surfaceBitmap = null;
                 SetCurrentValue(IsDissolvedProperty, true);
                 IsHitTestVisible = false;
                 StopRendering();
@@ -527,60 +519,144 @@ public sealed partial class DustParticleOverlay : FrameworkElement
         return null;
     }
 
-    private void ResetSiblingBlur(double targetRadius)
+    private (FrameworkElement? Target, bool HideWhenMasked, double BlurScale) FindMaskTarget()
     {
         var textBlock = FindSiblingTextBlock();
-        if (textBlock == null) return;
-
-        if (textBlock.Effect is BlurEffect blur)
+        if (textBlock != null && textBlock.Visibility == Visibility.Visible)
         {
-            blur.BeginAnimation(BlurEffect.RadiusProperty, null);
-            blur.SetCurrentValue(BlurEffect.RadiusProperty, targetRadius);
+            return (textBlock, true, 1.0);
         }
 
-        // Hide the underlying bullet mask while covered by spoiler dust so it doesn't
-        // cast a bright white blurred blob on the left side under the particles.
-        double targetOpacity = targetRadius > 0.01 ? 0.0 : 1.0;
-        textBlock.BeginAnimation(OpacityProperty, null);
-        textBlock.SetCurrentValue(OpacityProperty, targetOpacity);
+        // Sensitive Image/File cards collapse CardPreviewText; locate the card's image or file host
+        // inside CardContentGrid so the underlying sensitive visual is blurred while masked.
+        DependencyObject? current = this;
+        while (current != null)
+        {
+            if (current is Grid contentGrid && contentGrid.Name == "CardContentGrid")
+            {
+                FrameworkElement? imageHost = null;
+                FrameworkElement? fileHost = null;
+                for (int i = 0; i < contentGrid.Children.Count; i++)
+                {
+                    if (contentGrid.Children[i] is FrameworkElement fe)
+                    {
+                        if (fe.Name == "CardImageHost" && fe.Visibility == Visibility.Visible) imageHost = fe;
+                        else if (fe.Name == "CardFileHost" && fe.Visibility == Visibility.Visible) fileHost = fe;
+                    }
+                }
+                if (imageHost != null) return (imageHost, false, 1.5);
+                if (fileHost != null) return (fileHost, true, 1.0);
+                break;
+            }
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return textBlock != null ? (textBlock, true, 1.0) : (null, true, 1.0);
+    }
+
+    private void ResetSiblingBlur(double targetRadius)
+    {
+        ++_blurAnimVersion;
+        var (target, hideWhenMasked, blurScale) = FindMaskTarget();
+        if (target == null) return;
+
+        double scaledRadius = targetRadius * blurScale;
+        if (scaledRadius <= 0.01)
+        {
+            if (target.Effect is BlurEffect existingBlur)
+            {
+                existingBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
+                existingBlur.SetCurrentValue(BlurEffect.RadiusProperty, 0.0);
+                if (BindingOperations.GetBinding(existingBlur, BlurEffect.RadiusProperty) == null)
+                {
+                    target.ClearValue(EffectProperty);
+                }
+            }
+            else
+            {
+                target.ClearValue(EffectProperty);
+            }
+        }
+        else
+        {
+            if (target.Effect is not BlurEffect blur)
+            {
+                target.Effect = blur = new BlurEffect { RenderingBias = RenderingBias.Performance };
+            }
+            blur.BeginAnimation(BlurEffect.RadiusProperty, null);
+            blur.SetCurrentValue(BlurEffect.RadiusProperty, scaledRadius);
+        }
+
+        if (hideWhenMasked)
+        {
+            // Hide the underlying bullet mask while covered by spoiler dust so it doesn't
+            // cast a bright white blurred blob on the left side under the particles.
+            double targetOpacity = targetRadius > 0.01 ? 0.0 : 1.0;
+            target.BeginAnimation(OpacityProperty, null);
+            target.SetCurrentValue(OpacityProperty, targetOpacity);
+        }
     }
 
     private void AnimateBlur(double fromRadius, double toRadius)
     {
-        var textBlock = FindSiblingTextBlock();
-        if (textBlock == null) return;
+        var (target, hideWhenMasked, blurScale) = FindMaskTarget();
+        if (target == null) return;
 
-        if (textBlock.Effect is not BlurEffect blur)
+        double scaledFrom = fromRadius * blurScale;
+        double scaledTo = toRadius * blurScale;
+
+        if (!IsLoaded || AnimationConfig.ReduceMotion)
         {
-            textBlock.Effect = blur = new BlurEffect { RenderingBias = RenderingBias.Performance };
+            ResetSiblingBlur(toRadius);
+            return;
+        }
+
+        int version = ++_blurAnimVersion;
+        if (target.Effect is not BlurEffect blur)
+        {
+            target.Effect = blur = new BlurEffect { RenderingBias = RenderingBias.Performance };
         }
 
         blur.BeginAnimation(BlurEffect.RadiusProperty, null);
-        blur.SetCurrentValue(BlurEffect.RadiusProperty, toRadius);
-
-        double fromOpacity = toRadius > 0.01 ? 1.0 : 0.0;
-        double toOpacity = toRadius > 0.01 ? 0.0 : 1.0;
-        textBlock.BeginAnimation(OpacityProperty, null);
-        textBlock.SetCurrentValue(OpacityProperty, toOpacity);
-
-        if (!IsLoaded || AnimationConfig.ReduceMotion) return;
+        blur.SetCurrentValue(BlurEffect.RadiusProperty, scaledTo);
 
         var duration = TimeSpan.FromMilliseconds(300);
-        var blurAnim = new DoubleAnimation(fromRadius, toRadius, duration)
+        var blurAnim = new DoubleAnimation(scaledFrom, scaledTo, duration)
         {
             EasingFunction = TrayMotion.EaseOut,
             FillBehavior = FillBehavior.Stop
         };
-        var opacityAnim = new DoubleAnimation(fromOpacity, toOpacity, duration)
+        if (scaledTo <= 0.01)
         {
-            EasingFunction = TrayMotion.EaseOut,
-            FillBehavior = FillBehavior.Stop
-        };
+            blurAnim.Completed += (_, _) =>
+            {
+                if (_blurAnimVersion == version && (!IsActive || IsDissolved) &&
+                    target.Effect is BlurEffect existingBlur &&
+                    BindingOperations.GetBinding(existingBlur, BlurEffect.RadiusProperty) == null)
+                {
+                    target.ClearValue(EffectProperty);
+                }
+            };
+        }
 
         Timeline.SetDesiredFrameRate(blurAnim, AnimationConfig.TargetFps);
-        Timeline.SetDesiredFrameRate(opacityAnim, AnimationConfig.TargetFps);
         blur.BeginAnimation(BlurEffect.RadiusProperty, blurAnim);
-        textBlock.BeginAnimation(OpacityProperty, opacityAnim);
+
+        if (hideWhenMasked)
+        {
+            double fromOpacity = toRadius > 0.01 ? 1.0 : 0.0;
+            double toOpacity = toRadius > 0.01 ? 0.0 : 1.0;
+            target.BeginAnimation(OpacityProperty, null);
+            target.SetCurrentValue(OpacityProperty, toOpacity);
+
+            var opacityAnim = new DoubleAnimation(fromOpacity, toOpacity, duration)
+            {
+                EasingFunction = TrayMotion.EaseOut,
+                FillBehavior = FillBehavior.Stop
+            };
+            Timeline.SetDesiredFrameRate(opacityAnim, AnimationConfig.TargetFps);
+            target.BeginAnimation(OpacityProperty, opacityAnim);
+        }
     }
 
     protected override void OnPreviewMouseLeftButtonDown(MouseButtonEventArgs e)
@@ -610,20 +686,40 @@ public sealed partial class DustParticleOverlay : FrameworkElement
             drawingContext.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, ActualWidth, ActualHeight));
         }
 
-        // Render particles using pre-frozen Alpha/Tint LUT brushes (zero PushOpacity/Pop calls, zero heap allocations).
-        ReadOnlySpan<VnDustParticleV2> span = _particles.AsSpan(0, _activeCount);
-        for (int i = 0; i < span.Length; i++)
+        if (_activeCount <= 0) return;
+
+        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+        double scale = double.IsFinite(dpi.DpiScaleX) && dpi.DpiScaleX > 0
+            ? Math.Clamp(dpi.DpiScaleX, 1.0, 3.0)
+            : 1.0;
+        int pxW = Math.Max(1, (int)Math.Round(ActualWidth * scale));
+        int pxH = Math.Max(1, (int)Math.Round(ActualHeight * scale));
+        double targetDpi = 96.0 * scale;
+        if (_surfaceBitmap == null || _surfaceBitmap.PixelWidth != pxW || _surfaceBitmap.PixelHeight != pxH)
         {
-            ref readonly var p = ref span[i];
-            if (p.Alpha <= 0.015f) continue;
-
-            int alphaBucket = (int)(p.Alpha * (AlphaLevels - 1));
-            if (alphaBucket < 0) continue;
-            if (alphaBucket >= AlphaLevels) alphaBucket = AlphaLevels - 1;
-
-            Brush brush = BrushLut[p.TintIndex * AlphaLevels + alphaBucket];
-            drawingContext.DrawEllipse(brush, null, new Point(p.X, p.Y), p.Radius, p.Radius);
+            _surfaceBitmap = new WriteableBitmap(pxW, pxH, targetDpi, targetDpi, PixelFormats.Pbgra32, null);
         }
+
+        _surfaceBitmap.Lock();
+        try
+        {
+            var req = new VnDustRasterizeRequest
+            {
+                PixelBuffer = _surfaceBitmap.BackBuffer,
+                PixelWidth = pxW,
+                PixelHeight = pxH,
+                StridePixels = _surfaceBitmap.BackBufferStride / 4,
+                DpiScale = (float)scale,
+            };
+            _ = vn_dust_rasterize_pbgra32_v2(in req, _particles.AsSpan(0, _activeCount), _activeCount);
+            _surfaceBitmap.AddDirtyRect(new Int32Rect(0, 0, pxW, pxH));
+        }
+        finally
+        {
+            _surfaceBitmap.Unlock();
+        }
+
+        drawingContext.DrawImage(_surfaceBitmap, new Rect(0, 0, ActualWidth, ActualHeight));
     }
 
     /// <summary>

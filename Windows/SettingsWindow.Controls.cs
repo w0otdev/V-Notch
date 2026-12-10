@@ -339,6 +339,8 @@ public partial class SettingsWindow
         int count = LyricsProviderList.Items.Count;
         bool canMoveUp = index > 0 && count > 1;
         bool canMoveDown = index >= 0 && index < count - 1;
+        LyricsProviderUp.IsEnabled = canMoveUp;
+        LyricsProviderDown.IsEnabled = canMoveDown;
         LyricsProviderUp.Opacity = canMoveUp ? 1.0 : 0.38;
         LyricsProviderDown.Opacity = canMoveDown ? 1.0 : 0.38;
     }
@@ -349,6 +351,58 @@ public partial class SettingsWindow
         {
             SyncLyricsProviderSelectionIndicator(animate: false);
         });
+    }
+
+    private double _lastLyricsIndicatorTargetY = double.NaN;
+    private double _lastLyricsIndicatorTargetHeight = double.NaN;
+    private DateTime _lyricsIndicatorTransitionUntilUtc = DateTime.MinValue;
+
+    internal static bool TryResolveSettingsRowSlot(
+        FrameworkElement row,
+        UIElement ancestor,
+        out double y,
+        out double height)
+    {
+        y = 0;
+        height = row.ActualHeight;
+        if (height <= 0 || VisualTreeHelper.GetParent(row) is not UIElement parent)
+        {
+            return false;
+        }
+
+        try
+        {
+            Vector localOffset = VisualTreeHelper.GetOffset(row);
+            y = parent.TranslatePoint(new Point(localOffset.X, localOffset.Y), ancestor).Y;
+            return double.IsFinite(y) && double.IsFinite(height);
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private void LyricsProviderList_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_isClosing || _isLyricsProviderSwapping || _lyricsProviderIsDragging || LyricsProviderList is not { IsVisible: true })
+            return;
+
+        int index = LyricsProviderList.SelectedIndex;
+        if (index < 0 ||
+            LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(index) is not FrameworkElement container ||
+            !TryResolveSettingsRowSlot(container, LyricsProviderList, out double y, out double h))
+        {
+            return;
+        }
+
+        if (Math.Abs(y - _lastLyricsIndicatorTargetY) < 0.25 &&
+            Math.Abs(h - _lastLyricsIndicatorTargetHeight) < 0.25)
+        {
+            return;
+        }
+
+        bool inFlight = DateTime.UtcNow < _lyricsIndicatorTransitionUntilUtc;
+        SyncLyricsProviderSelectionIndicator(animate: inFlight);
     }
 
     private void LyricsProviderList_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -383,8 +437,14 @@ public partial class SettingsWindow
             return;
         }
 
+        if (LyricsProviderList.IsVisible && !LyricsProviderList.IsArrangeValid)
+        {
+            LyricsProviderList.UpdateLayout();
+        }
+
         if (LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(index) is not FrameworkElement container ||
-            container.ActualHeight <= 0 || !LyricsProviderList.IsVisible)
+            !LyricsProviderList.IsVisible ||
+            !TryResolveSettingsRowSlot(container, LyricsProviderList, out double targetY, out double targetHeight))
         {
             if (LyricsProviderList.IsVisible)
             {
@@ -396,8 +456,8 @@ public partial class SettingsWindow
             return;
         }
 
-        double targetY = container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
-        double targetHeight = container.ActualHeight;
+        _lastLyricsIndicatorTargetY = targetY;
+        _lastLyricsIndicatorTargetHeight = targetHeight;
         bool shouldAnimate = animate && !AnimationConfig.ReduceMotion && SystemParameters.ClientAreaAnimation;
         bool isCurrentlyHidden = LyricsProviderSelectionIndicator.Opacity < 0.05 && fromYOverride == null;
 
@@ -431,6 +491,7 @@ public partial class SettingsWindow
             LyricsProviderSelectionTranslate.Y = fromYOverride.Value;
         }
 
+        _lyricsIndicatorTransitionUntilUtc = DateTime.UtcNow.AddMilliseconds(durationMs);
         var animY = new DoubleAnimation
         {
             To = targetY,
@@ -866,7 +927,9 @@ public partial class SettingsWindow
             providers[i] = LyricsProviderList.Items[i]?.ToString() ?? "";
             if (LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(i) is FrameworkElement container && IsLoaded)
             {
-                oldPositions[i] = container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
+                oldPositions[i] = TryResolveSettingsRowSlot(container, LyricsProviderList, out double slotY, out _)
+                    ? slotY
+                    : container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
             }
         }
 
@@ -918,7 +981,9 @@ public partial class SettingsWindow
             if (LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement container)
                 continue;
 
-            double newY = container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
+            double newY = TryResolveSettingsRowSlot(container, LyricsProviderList, out double slotY, out _)
+                ? slotY
+                : container.TranslatePoint(new Point(0, 0), LyricsProviderList).Y;
             int prevIndex = i == toIndex ? fromIndex : (fromIndex < toIndex && i >= fromIndex && i < toIndex ? i + 1 : (fromIndex > toIndex && i > toIndex && i <= fromIndex ? i - 1 : i));
             if (prevIndex < 0 || prevIndex >= oldPositions.Length) continue;
 
@@ -1467,6 +1532,97 @@ public partial class SettingsWindow
         HideCpp26Banner(markSeen: true);
     }
 
+    internal static readonly string DiscordInviteUrl = string.Concat("https://", "discord.gg/GqdpQNyHd");
+    private const string DiscordInviteNoticeKey = "discord-invite-GqdpQNyHd";
+    private bool _isDiscordBannerVisible;
+
+    public void ShowDiscordInviteBannerIfNeeded()
+    {
+        if (DiscordInviteBanner == null || HasSeenSettingNotice(DiscordInviteNoticeKey)) return;
+        if (_isDiscordBannerVisible && DiscordInviteBanner.Visibility == Visibility.Visible) return;
+
+        _isDiscordBannerVisible = true;
+        DiscordInviteBanner.Visibility = Visibility.Visible;
+
+        if (VNotch.Services.AnimationConfig.ReduceMotion)
+        {
+            DiscordInviteBanner.BeginAnimation(OpacityProperty, null);
+            DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            DiscordInviteBanner.Opacity = 1;
+            DiscordInviteTranslate.Y = 0;
+            return;
+        }
+
+        int fps = VNotch.Services.AnimationConfig.TargetFps;
+        var ease = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 6 };
+        var delay = TimeSpan.FromMilliseconds(90);
+
+        DiscordInviteBanner.BeginAnimation(OpacityProperty, null);
+        DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        DiscordInviteBanner.Opacity = 0;
+        DiscordInviteTranslate.Y = 22;
+
+        var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(380)) { BeginTime = delay, EasingFunction = ease };
+        var slide = new DoubleAnimation(22, 0, TimeSpan.FromMilliseconds(380)) { BeginTime = delay, EasingFunction = ease };
+
+        Timeline.SetDesiredFrameRate(fade, fps);
+        Timeline.SetDesiredFrameRate(slide, fps);
+
+        DiscordInviteBanner.BeginAnimation(OpacityProperty, fade);
+        DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, slide);
+    }
+
+    public void HideDiscordInviteBanner(bool markSeen = true)
+    {
+        if (markSeen) _ = TryMarkSettingNoticeSeen(DiscordInviteNoticeKey);
+        if (DiscordInviteBanner == null || !_isDiscordBannerVisible) return;
+
+        _isDiscordBannerVisible = false;
+
+        if (VNotch.Services.AnimationConfig.ReduceMotion)
+        {
+            DiscordInviteBanner.BeginAnimation(OpacityProperty, null);
+            DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            DiscordInviteBanner.Opacity = 0;
+            DiscordInviteTranslate.Y = 22;
+            DiscordInviteBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        int fps = VNotch.Services.AnimationConfig.TargetFps;
+        var ease = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 5 };
+
+        var fade = new DoubleAnimation(DiscordInviteBanner.Opacity, 0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
+        var slide = new DoubleAnimation(DiscordInviteTranslate.Y, 22, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease };
+
+        Timeline.SetDesiredFrameRate(fade, fps);
+        Timeline.SetDesiredFrameRate(slide, fps);
+
+        fade.Completed += (_, _) =>
+        {
+            if (!_isDiscordBannerVisible)
+            {
+                DiscordInviteBanner.BeginAnimation(OpacityProperty, null);
+                DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                DiscordInviteBanner.Opacity = 0;
+                DiscordInviteTranslate.Y = 22;
+                DiscordInviteBanner.Visibility = Visibility.Collapsed;
+            }
+        };
+
+        DiscordInviteBanner.BeginAnimation(OpacityProperty, fade);
+        DiscordInviteTranslate.BeginAnimation(TranslateTransform.YProperty, slide);
+    }
+
+    private void DiscordBannerJoin_Click(object sender, RoutedEventArgs e)
+    {
+        HideDiscordInviteBanner(markSeen: true);
+        SafeLauncher.TryOpenUrl(DiscordInviteUrl);
+    }
+
+    private void DiscordBannerDismiss_Click(object sender, RoutedEventArgs e) =>
+        HideDiscordInviteBanner(markSeen: true);
+
     internal static int GetEffectiveGpuPreference(NotchSettings settings)
     {
         if (string.Equals(settings.NotchStyle, SkinLiquidGlass, StringComparison.OrdinalIgnoreCase) &&
@@ -1497,18 +1653,7 @@ public partial class SettingsWindow
             var exePath = Environment.ProcessPath;
             if (string.IsNullOrEmpty(exePath)) return;
 
-            using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences");
-            if (key != null)
-            {
-                if (preference == 0)
-                {
-                    key.DeleteValue(exePath, false);
-                }
-                else
-                {
-                    key.SetValue(exePath, $"GpuPreference={preference};");
-                }
-            }
+            VNotch.Interop.DesktopMaintenanceNative.Execute<bool>(new { operation = "gpuPreference", path = exePath, preference });
         }
         catch (Exception ex)
         {
@@ -1599,6 +1744,12 @@ public partial class SettingsWindow
 
         activeCard.BeginAnimation(OpacityProperty, null);
         activeTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        bool animateBackupCard = _activeNav == NavSectionSystem && BackupCard != null && BackupCardTranslate != null;
+        if (animateBackupCard)
+        {
+            BackupCard!.BeginAnimation(OpacityProperty, null);
+            BackupCardTranslate!.BeginAnimation(TranslateTransform.YProperty, null);
+        }
 
         var fadeOut = new DoubleAnimation(activeCard.Opacity, 0.0, TimeSpan.FromMilliseconds(100)) { EasingFunction = easeOut };
         var slideOut = new DoubleAnimation(activeTranslate.Y, -slideDist, TimeSpan.FromMilliseconds(100)) { EasingFunction = easeOut };
@@ -1624,15 +1775,40 @@ public partial class SettingsWindow
 
             activeCard.BeginAnimation(OpacityProperty, fadeIn);
             activeTranslate.BeginAnimation(TranslateTransform.YProperty, slideIn);
+
+            if (animateBackupCard)
+            {
+                BackupCardTranslate!.Y = slideDist;
+                var backupFadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut };
+                var backupSlideIn = new DoubleAnimation(slideDist, 0.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = easeOut };
+                Timeline.SetDesiredFrameRate(backupFadeIn, fps);
+                Timeline.SetDesiredFrameRate(backupSlideIn, fps);
+                backupSlideIn.Completed += (_, _) =>
+                {
+                    BackupCardTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                    BackupCardTranslate.Y = 0;
+                };
+                BackupCard!.BeginAnimation(OpacityProperty, backupFadeIn);
+                BackupCardTranslate.BeginAnimation(TranslateTransform.YProperty, backupSlideIn);
+            }
         };
 
         activeCard.BeginAnimation(OpacityProperty, fadeOut);
         activeTranslate.BeginAnimation(TranslateTransform.YProperty, slideOut);
+        if (animateBackupCard)
+        {
+            var backupFadeOut = new DoubleAnimation(BackupCard!.Opacity, 0.0, TimeSpan.FromMilliseconds(100)) { EasingFunction = easeOut };
+            var backupSlideOut = new DoubleAnimation(BackupCardTranslate!.Y, -slideDist, TimeSpan.FromMilliseconds(100)) { EasingFunction = easeOut };
+            Timeline.SetDesiredFrameRate(backupFadeOut, fps);
+            Timeline.SetDesiredFrameRate(backupSlideOut, fps);
+            BackupCard.BeginAnimation(OpacityProperty, backupFadeOut);
+            BackupCardTranslate.BeginAnimation(TranslateTransform.YProperty, backupSlideOut);
+        }
     }
 
     private void PushLivePreview()
     {
-        if (_isLoadingSettings) return;
+        if (_isLoadingSettings || _isClosing) return;
         if (!IsLoaded) return;
 
         if (_livePreviewDebounce == null)

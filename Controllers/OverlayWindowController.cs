@@ -24,6 +24,8 @@ public sealed class OverlayWindowController : IDisposable
     private bool _displayUpdatePending;
     private System.Drawing.Rectangle _screenBounds;
     private double _placementScale;
+    private double _windowWidthDip;
+    private double _windowHeightDip;
     public Func<System.Windows.Forms.Screen>? TargetScreen { get; set; }
     public Func<bool>? IsZOrderSuspended { get; set; }
 
@@ -105,6 +107,8 @@ public sealed class OverlayWindowController : IDisposable
         _state.WindowHeight = bounds.Height;
         _screenBounds = screen.Bounds;
         _placementScale = dpiScale;
+        _windowWidthDip = widthDip;
+        _windowHeightDip = heightDip;
         if (position != null) SetCustomOrigin(position, notchSize);
         _state.HasFixedBounds = true;
         // WM_SIZE synchronizes both WPF dimensions after the single native resize.
@@ -141,8 +145,10 @@ public sealed class OverlayWindowController : IDisposable
 
     public void SetInitialSize(double surfaceWidth, double notchHeight)
     {
-        _window.Width = surfaceWidth + HorizontalPadding;
-        _window.Height = notchHeight + VerticalPadding;
+        _windowWidthDip = surfaceWidth + HorizontalPadding;
+        _windowHeightDip = notchHeight + VerticalPadding;
+        _window.Width = _windowWidthDip;
+        _window.Height = _windowHeightDip;
     }
 
     public void ResizeHeight(double heightDip)
@@ -151,6 +157,7 @@ public sealed class OverlayWindowController : IDisposable
         NativeResult.RequireSuccess(
             PlatformShellNative.vn_shell_calc_scaled_pixels_v2(heightDip, GetDpiScale(), out int scaledHeight),
             nameof(PlatformShellNative.vn_shell_calc_scaled_pixels_v2));
+        _windowHeightDip = heightDip;
         _state.WindowHeight = scaledHeight;
         if (_state.Hwnd == IntPtr.Zero || !_state.HasFixedBounds) _window.Height = heightDip;
         ReassertBounds();
@@ -365,23 +372,64 @@ public sealed class OverlayWindowController : IDisposable
             case WM_ACTIVATEAPP when wParam == IntPtr.Zero:
                 _window.Dispatcher.BeginInvoke(_onAppDeactivated);
                 break;
-            case WM_DISPLAYCHANGE:
             case WM_DPICHANGED:
-                if (!_displayUpdatePending)
-                {
-                    _displayUpdatePending = true;
-                    _window.Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        _displayUpdatePending = false;
-                        if (_source != null) _onDisplayChanged();
-                    }), System.Windows.Threading.DispatcherPriority.Background);
-                }
+                RescaleFixedBoundsForDpi(wParam);
+                QueueDisplayChanged(System.Windows.Threading.DispatcherPriority.Render);
+                break;
+            case WM_DISPLAYCHANGE:
+                QueueDisplayChanged(System.Windows.Threading.DispatcherPriority.Background);
                 break;
             case WM_CLIPBOARDUPDATE:
                 _onClipboardUpdated();
                 break;
         }
         return IntPtr.Zero;
+    }
+
+    private void QueueDisplayChanged(System.Windows.Threading.DispatcherPriority priority)
+    {
+        if (_displayUpdatePending) return;
+        _displayUpdatePending = true;
+        _window.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _displayUpdatePending = false;
+            if (_source != null) _onDisplayChanged();
+        }), priority);
+    }
+
+    private void RescaleFixedBoundsForDpi(IntPtr wParam)
+    {
+        if (!_state.HasFixedBounds || _state.WindowWidth <= 0 || _state.WindowHeight <= 0)
+            return;
+
+        int newDpi = (int)(wParam.ToInt64() & 0xFFFF);
+        double newScale = newDpi > 0 ? newDpi / 96.0 : GetDpiScale();
+        if (!double.IsFinite(newScale) || newScale <= 0)
+            return;
+
+        double prevScale = _placementScale > 0 ? _placementScale : GetDpiScale();
+        double widthDip = _windowWidthDip > 0
+            ? _windowWidthDip
+            : (prevScale > 0 ? _state.WindowWidth / prevScale : _window.Width);
+        double heightDip = _windowHeightDip > 0
+            ? _windowHeightDip
+            : (prevScale > 0 ? _state.WindowHeight / prevScale : _window.Height);
+        if (!double.IsFinite(widthDip) || widthDip <= 0 || !double.IsFinite(heightDip) || heightDip <= 0)
+            return;
+
+        if (PlatformShellNative.vn_shell_calc_scaled_pixels_v2(widthDip, newScale, out int newWidthPx) != (int)NativeStatus.Ok ||
+            PlatformShellNative.vn_shell_calc_scaled_pixels_v2(heightDip, newScale, out int newHeightPx) != (int)NativeStatus.Ok)
+            return;
+
+        if (newWidthPx <= 0 || newHeightPx <= 0)
+            return;
+
+        int centerX = _state.FixedX + _state.WindowWidth / 2;
+        _state.WindowWidth = newWidthPx;
+        _state.WindowHeight = newHeightPx;
+        _state.FixedX = centerX - newWidthPx / 2;
+        _placementScale = newScale;
+        ApplyFixedBounds();
     }
 
     public void Dispose()

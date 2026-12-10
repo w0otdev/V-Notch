@@ -288,6 +288,57 @@ internal static unsafe partial class ImagingNative
         internal VnSmtcThumbnailInputs Smtc;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnArtworkAnalyzeRequest
+    {
+        internal nint Pixels;
+        internal int ByteLen;
+        internal int Width;
+        internal int Height;
+        internal int Stride;
+        internal uint Flags;
+        internal uint Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnUnifiedArtworkAnalysis
+    {
+        internal ulong Fingerprint;
+        internal double BrightnessDim;
+        internal VnPaletteResult Palette;
+        internal byte ResolvedSubR;
+        internal byte ResolvedSubG;
+        internal byte ResolvedSubB;
+        internal byte Reserved0;
+        internal byte Reserved1;
+        internal byte Reserved2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VnDownscaleBlurRequest
+    {
+        internal nint SrcPixels;
+        internal nint DstPixels;
+        internal int SrcByteLen;
+        internal int SrcWidth;
+        internal int SrcHeight;
+        internal int SrcStride;
+        internal int DstByteLen;
+        internal int DstWidth;
+        internal int DstHeight;
+        internal int BgRadius;
+        internal int SubRadius;
+        internal int Passes;
+        internal float BgDarken;
+        internal float SubBrighten;
+        internal float CenterX;
+        internal float CenterY;
+        internal float SubWidth;
+        internal float SubHeight;
+        internal uint Mode;
+        internal uint Pad0;
+    }
+
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_dicolor_extract_palette_v2(
         VnColorRequest* req,
@@ -305,6 +356,16 @@ internal static unsafe partial class ImagingNative
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_blur_process_bgra32_v2(VnBlurRequest* req);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_imaging_analyze_artwork_v2(
+        VnArtworkAnalyzeRequest* req,
+        VnUnifiedArtworkAnalysis* outRes);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    internal static partial int vn_imaging_downscale_blur_v2(
+        VnDownscaleBlurRequest* req,
+        byte* outModified);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     internal static partial int vn_artwork_frame_detect_v2(
@@ -605,6 +666,35 @@ internal static unsafe partial class ImagingNative
         }
     }
 
+    internal static bool IsBrowserPlaceholderThumbnail(
+        ReadOnlySpan<byte> pixels,
+        int pixelCount,
+        int origWidth,
+        int origHeight)
+    {
+        fixed (byte* pPixels = pixels)
+        {
+            VnThumbnailEvalRequest req = new()
+            {
+                Pixels = pixels.IsEmpty ? 0 : (nint)pPixels,
+                BufLen = pixels.Length,
+                PixelCount = pixelCount,
+                RejectSimpleColorIcons = 2,
+                Smtc = new VnSmtcThumbnailInputs
+                {
+                    PixelWidth = origWidth,
+                    PixelHeight = origHeight,
+                },
+            };
+            int decision = 0;
+            byte hasProfile = 0;
+            NativeResult.RequireSuccess(
+                vn_smtc_thumbnail_crop_v2(&req, &decision, &hasProfile),
+                nameof(vn_smtc_thumbnail_crop_v2));
+            return hasProfile != 0;
+        }
+    }
+
     internal static int DecideSmtcThumbnail(in VnSmtcThumbnailInputs smtc)
     {
         VnThumbnailEvalRequest req = new()
@@ -617,6 +707,147 @@ internal static unsafe partial class ImagingNative
             vn_smtc_thumbnail_crop_v2(&req, &decision, &hasProfile),
             nameof(vn_smtc_thumbnail_crop_v2));
         return decision;
+    }
+
+    internal static bool TryAnalyzeArtworkUnified(
+        ReadOnlySpan<byte> pixels,
+        int width,
+        int height,
+        int stride,
+        out VnUnifiedArtworkAnalysis result)
+    {
+        result = default;
+        if (pixels.IsEmpty || width <= 0 || height <= 0 || stride < width * 4)
+        {
+            return false;
+        }
+
+        fixed (byte* pPixels = pixels)
+        fixed (VnUnifiedArtworkAnalysis* pOut = &result)
+        {
+            VnArtworkAnalyzeRequest req = new()
+            {
+                Pixels = (nint)pPixels,
+                ByteLen = pixels.Length,
+                Width = width,
+                Height = height,
+                Stride = stride,
+            };
+            return vn_imaging_analyze_artwork_v2(&req, pOut) == (int)NativeStatus.Ok;
+        }
+    }
+
+    internal static bool DownscaleFastBlurBgra32(
+        ReadOnlySpan<byte> srcPixels,
+        int srcWidth,
+        int srcHeight,
+        int srcStride,
+        Span<byte> dstPixels,
+        int dstWidth,
+        int dstHeight,
+        int radius,
+        int passes,
+        float darkenFactor)
+    {
+        fixed (byte* pSrc = srcPixels)
+        fixed (byte* pDst = dstPixels)
+        {
+            VnDownscaleBlurRequest req = new()
+            {
+                SrcPixels = srcPixels.IsEmpty ? 0 : (nint)pSrc,
+                DstPixels = dstPixels.IsEmpty ? 0 : (nint)pDst,
+                SrcByteLen = srcPixels.Length,
+                SrcWidth = srcWidth,
+                SrcHeight = srcHeight,
+                SrcStride = srcStride,
+                DstByteLen = dstPixels.Length,
+                DstWidth = dstWidth,
+                DstHeight = dstHeight,
+                BgRadius = radius,
+                Passes = passes,
+                BgDarken = darkenFactor,
+                Mode = 0,
+            };
+            byte modified = 0;
+            return vn_imaging_downscale_blur_v2(&req, &modified) == (int)NativeStatus.Ok;
+        }
+    }
+
+    internal static bool DownscaleSubjectBlurBgra32(
+        ReadOnlySpan<byte> srcPixels,
+        int srcWidth,
+        int srcHeight,
+        int srcStride,
+        Span<byte> dstPixels,
+        int dstWidth,
+        int dstHeight,
+        VnSubjectBounds subject,
+        int bgRadius,
+        int subRadius,
+        float bgDarken,
+        float subBrighten)
+    {
+        fixed (byte* pSrc = srcPixels)
+        fixed (byte* pDst = dstPixels)
+        {
+            VnDownscaleBlurRequest req = new()
+            {
+                SrcPixels = srcPixels.IsEmpty ? 0 : (nint)pSrc,
+                DstPixels = dstPixels.IsEmpty ? 0 : (nint)pDst,
+                SrcByteLen = srcPixels.Length,
+                SrcWidth = srcWidth,
+                SrcHeight = srcHeight,
+                SrcStride = srcStride,
+                DstByteLen = dstPixels.Length,
+                DstWidth = dstWidth,
+                DstHeight = dstHeight,
+                BgRadius = bgRadius,
+                SubRadius = subRadius,
+                BgDarken = bgDarken,
+                SubBrighten = subBrighten,
+                CenterX = subject.CenterX,
+                CenterY = subject.CenterY,
+                SubWidth = subject.Width,
+                SubHeight = subject.Height,
+                Mode = 1,
+            };
+            byte modified = 0;
+            return vn_imaging_downscale_blur_v2(&req, &modified) == (int)NativeStatus.Ok;
+        }
+    }
+
+    internal static bool DownscaleLyricsBrightenBgra32(
+        ReadOnlySpan<byte> srcPixels,
+        int srcWidth,
+        int srcHeight,
+        int srcStride,
+        Span<byte> dstPixels,
+        int dstWidth,
+        int dstHeight,
+        out bool modified)
+    {
+        modified = false;
+        fixed (byte* pSrc = srcPixels)
+        fixed (byte* pDst = dstPixels)
+        {
+            VnDownscaleBlurRequest req = new()
+            {
+                SrcPixels = srcPixels.IsEmpty ? 0 : (nint)pSrc,
+                DstPixels = dstPixels.IsEmpty ? 0 : (nint)pDst,
+                SrcByteLen = srcPixels.Length,
+                SrcWidth = srcWidth,
+                SrcHeight = srcHeight,
+                SrcStride = srcStride,
+                DstByteLen = dstPixels.Length,
+                DstWidth = dstWidth,
+                DstHeight = dstHeight,
+                Mode = 2,
+            };
+            byte modByte = 0;
+            bool ok = vn_imaging_downscale_blur_v2(&req, &modByte) == (int)NativeStatus.Ok;
+            modified = modByte != 0;
+            return ok;
+        }
     }
 
     internal static ReadOnlySpan<byte> EncodePathOrEmpty(string? value, Span<byte> stackBuf, out byte[]? rented)

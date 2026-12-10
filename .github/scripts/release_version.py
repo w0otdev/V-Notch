@@ -85,7 +85,9 @@ def changelog_notes(changelog, version):
     core = version.split("-", 1)[0]
     numeric_version(core)
     text = Path(changelog).read_text(encoding="utf-8")
-    match = re.search(r"(?ms)^## \[" + re.escape(core) + r"\][^\n]*\n(.*?)(?=^## |\Z)", text)
+    escaped = re.escape(core)
+    heading = rf"(?:\[{escaped}\][^\n]*|V-Notch {escaped}[ \t]*)"
+    match = re.search(rf"(?ms)^## {heading}\n(.*?)(?=^## |\Z)", text)
     if match is None:
         if "-" in version:
             return ""  # A future beta may not have a release entry yet.

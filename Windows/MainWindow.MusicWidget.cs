@@ -142,59 +142,7 @@ public partial class MainWindow
             CalendarWidget.BeginAnimation(OpacityProperty, fadeInCalendar);
         }
 
-        if (_settings.ShowBatteryIndicator)
-        {
-            BatterySection.BeginAnimation(OpacityProperty, null);
-            BatterySection.Opacity = 0;
-            BatterySection.Visibility = Visibility.Visible;
-            var fadeInBattery = MakeAnim(0d, 1d, new Duration(TimeSpan.FromMilliseconds(300)), _easePowerOut3, TimeSpan.FromMilliseconds(100));
-            BatterySection.BeginAnimation(OpacityProperty, fadeInBattery);
-        }
-        else
-        {
-            BatterySection.Visibility = Visibility.Collapsed;
-        }
-
-        NavIconsPanel.BeginAnimation(OpacityProperty, null);
-        NavIconsPanel.Opacity = 0;
-        NavIconsPanel.Visibility = Visibility.Visible;
-        var fadeInNavPanel = MakeAnim(0d, 1d, new Duration(TimeSpan.FromMilliseconds(300)), _easePowerOut3, TimeSpan.FromMilliseconds(100));
-        NavIconsPanel.BeginAnimation(OpacityProperty, fadeInNavPanel);
-
-        if (_isSecondaryView)
-        {
-            NavIconsBackground.BeginAnimation(OpacityProperty, null);
-            NavIconsBackground.Opacity = 0;
-            NavIconsBackground.Visibility = Visibility.Visible;
-            var fadeInNavBg = MakeAnim(0d, 1d, new Duration(TimeSpan.FromMilliseconds(300)), _easePowerOut3, TimeSpan.FromMilliseconds(100));
-            NavIconsBackground.BeginAnimation(OpacityProperty, fadeInNavBg);
-        }
-
-        if (_isUpdateAvailable && UpdateNotificationButton != null)
-        {
-            UpdateNotificationButton.BeginAnimation(OpacityProperty, null);
-            UpdateNotificationButton.Opacity = 0;
-            UpdateNotificationButton.Visibility = Visibility.Visible;
-            UpdateNotificationButton.IsHitTestVisible = true;
-            UpdateNotificationButton.Cursor = System.Windows.Input.Cursors.Hand;
-
-            if (UpdateIconBrush != null)
-            {
-                UpdateIconBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
-                UpdateIconBrush.Color = Color.FromRgb(48, 209, 88);
-            }
-
-            StartUpdatePulseAnimation();
-
-            var fadeInUpdate = MakeAnim(0d, 1.0d, new Duration(TimeSpan.FromMilliseconds(300)), _easePowerOut3, TimeSpan.FromMilliseconds(110));
-            UpdateNotificationButton.BeginAnimation(OpacityProperty, fadeInUpdate);
-        }
-
-        SettingsButton.BeginAnimation(OpacityProperty, null);
-        SettingsButton.Opacity = 0;
-        SettingsButton.Visibility = Visibility.Visible;
-        var fadeInSettings = MakeAnim(0d, 1d, new Duration(TimeSpan.FromMilliseconds(300)), _easePowerOut3, TimeSpan.FromMilliseconds(120));
-        SettingsButton.BeginAnimation(OpacityProperty, fadeInSettings);
+        AnimateStatusBarReveal(show: true);
 
         GreetingSection.BeginAnimation(OpacityProperty, null);
         GreetingSection.Opacity = 0;

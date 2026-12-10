@@ -1,8 +1,15 @@
 //! Shell icon and thumbnail extraction via Win32 Shell + GDI with RAII handle cleanup.
 
 use std::ffi::c_void;
+use std::fs;
+use std::path::Path;
 
+use parking_lot::Mutex;
 use vnotch_core::VnCoreError;
+use vnotch_core::platform::{
+    IconSlotCache, can_probe_local_filesystem_path, classify_file_icon_extension,
+    is_safe_msc_xml_text, parse_msc_icon_xml,
+};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF};
 use windows::core::PCWSTR;
@@ -414,5 +421,102 @@ pub fn extract_icon_or_thumbnail_bgra8(
             decode_hbitmap_bgra8(bmp.0)
         }
         _ => Err(VnCoreError::InvalidArg("unsupported shell icon kind")),
+    }
+}
+
+const MAX_MSC_FILE_BYTES: u64 = 1024 * 1024;
+
+static ICON_SLOT_CACHE: Mutex<Option<IconSlotCache>> = Mutex::new(None);
+
+/// Executes `f` against the process-wide [`IconSlotCache`].
+pub fn with_icon_slot_cache<R>(f: impl FnOnce(&mut IconSlotCache) -> R) -> R {
+    let mut guard = ICON_SLOT_CACHE.lock();
+    let cache = guard.get_or_insert_with(IconSlotCache::new);
+    f(cache)
+}
+
+fn expand_percent_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty()
+                && let Ok(val) = std::env::var(var_name)
+            {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            out.push_str(after);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn system32_dir() -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    format!("{}\\System32", root.trim_end_matches(['\\', '/']))
+}
+
+fn fallback_mmc_target() -> Option<(String, i32)> {
+    let mmc = format!("{}\\mmc.exe", system32_dir());
+    (can_probe_local_filesystem_path(&mmc) && Path::new(&mmc).is_file()).then_some((mmc, 0))
+}
+
+fn read_valid_msc_xml(msc_path: &str) -> Option<String> {
+    if !can_probe_local_filesystem_path(msc_path) {
+        return None;
+    }
+    let ext = Path::new(msc_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map_or_default(|s| format!(".{s}"));
+    if !classify_file_icon_extension(&ext).is_msc() {
+        return None;
+    }
+    let meta = fs::metadata(msc_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MSC_FILE_BYTES {
+        return None;
+    }
+    let xml = fs::read_to_string(msc_path).ok()?;
+    is_safe_msc_xml_text(&xml).then_some(xml)
+}
+
+/// Resolves the target executable/DLL path and icon index for a local `.msc` console document.
+#[must_use]
+pub fn resolve_msc_icon_target(msc_path: &str) -> Option<(String, i32)> {
+    let xml = read_valid_msc_xml(msc_path)?;
+    let parsed = parse_msc_icon_xml(&xml);
+    if !parsed.matched {
+        return fallback_mmc_target();
+    }
+    let start = parsed.file_start as usize;
+    let end = start.saturating_add(parsed.file_len as usize);
+    let expanded = expand_percent_env_vars(xml.get(start..end)?.trim());
+    if !can_probe_local_filesystem_path(&expanded) {
+        return None;
+    }
+    if Path::new(&expanded).is_file() {
+        return Some((expanded, parsed.index));
+    }
+    let file_name = Path::new(&expanded).file_name()?.to_str()?;
+    let sys_candidate = format!("{}\\{file_name}", system32_dir());
+    if !can_probe_local_filesystem_path(&sys_candidate) {
+        return None;
+    }
+    if Path::new(&sys_candidate).is_file() {
+        Some((sys_candidate, parsed.index))
+    } else {
+        fallback_mmc_target()
     }
 }

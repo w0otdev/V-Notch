@@ -8,6 +8,12 @@ namespace VNotch.Controllers;
 
 public sealed partial class LiquidGlassController : IDisposable
 {
+    internal static double ScaleRefractionB(GlassParams p) =>
+        p.RefractionB * (p.Refraction > 1e-4 ? (0.15 + 1.15 * Math.Clamp(p.Refraction, 0.0, 3.0)) : 0.0);
+
+    internal static double ScaleRefractionD(GlassParams p) =>
+        Math.Clamp(p.RefractionD * (0.25 / Math.Clamp(double.IsFinite(p.ZRadius) ? p.ZRadius : 0.25, 0.04, 1.0)), 1.2, 24.0);
+
     private GpuGeometry CreateGpuGeometry(GlassParams p, CaptureRegion region, FrameDimensions dims)
     {
         double topR = Math.Clamp(p.TopCornerRadius * _outScale, 0.0, dims.MinHalf);
@@ -22,9 +28,9 @@ public sealed partial class LiquidGlassController : IDisposable
             dims.SrcW, dims.SrcH, dims.OutW, dims.OutH, offX, offY,
             topR, bottomR,
             p.PowerFactor, p.RefractionA,
-            p.RefractionB * (p.Refraction > 1e-4 ? (0.15 + 1.15 * Math.Clamp(p.Refraction, 0.0, 3.0)) : 0.0),
+            ScaleRefractionB(p),
             p.RefractionC,
-            Math.Clamp(p.RefractionD * (0.25 / Math.Clamp(double.IsFinite(p.ZRadius) ? p.ZRadius : 0.25, 0.04, 1.0)), 1.2, 24.0),
+            ScaleRefractionD(p),
             p.FPower, p.Noise,
             Math.Clamp(p.Specular * 1.15 + p.EdgeHighlight * 0.65 + p.GlowWeight * 0.12, 0.0, 2.5),
             Math.Clamp(p.Fresnel * 1.15 + p.EdgeHighlight * 0.40 + Math.Max(0.0, p.GlowBias), 0.0, 2.5),

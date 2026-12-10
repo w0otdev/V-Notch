@@ -36,8 +36,8 @@
 
         <SolidColorBrush x:Key="PrimaryTextBrush" Color="#ECFFFFFF"/>
         <SolidColorBrush x:Key="TitleTextBrush" Color="#E6FFFFFF"/>
-        <SolidColorBrush x:Key="SecondaryTextBrush" Color="#8AFFFFFF"/>
-        <SolidColorBrush x:Key="TertiaryTextBrush" Color="#8AFFFFFF"/>
+        <SolidColorBrush x:Key="SecondaryTextBrush" Color="#9EFFFFFF"/>
+        <SolidColorBrush x:Key="TertiaryTextBrush" Color="#9EFFFFFF"/>
         <!-- Fully opaque OLED black to match the notch; any translucency lets
              the window behind bleed through the search field. -->
         <SolidColorBrush x:Key="ShellBrush" Color="#FF000000"/>
@@ -52,6 +52,15 @@
         <x:Static x:Key="AiPressedBrush" Member="controls:SpotlightChatPalette.Pressed"/>
         <x:Static x:Key="AiBorderBrush" Member="controls:SpotlightChatPalette.Border"/>
         <x:Static x:Key="AiErrorBrush" Member="controls:SpotlightChatPalette.Error"/>
+
+        <ControlTemplate x:Key="ReadOnlyRichTextBoxTemplate" TargetType="RichTextBox">
+            <Border Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    Padding="{TemplateBinding Padding}">
+                <Decorator x:Name="PART_ContentHost"/>
+            </Border>
+        </ControlTemplate>
 
         <Style x:Key="AiActionStyle" TargetType="Button">
             <Setter Property="FontFamily" Value="{StaticResource SFProDisplay}"/>
@@ -430,6 +439,7 @@
         <!-- Clip outside the effect so liquid glass keeps only the exterior
              shadow, without the opaque casting silhouette beneath the glass. -->
         <Grid x:Name="ShellShadowHost"
+                FlowDirection="LeftToRight"
                 Width="{Binding ActualWidth, ElementName=Shell}"
                 Height="{Binding ActualHeight, ElementName=Shell}"
                 Margin="0,16,0,0"
@@ -472,30 +482,32 @@
 
         <Grid>
             <!-- Concave side ear curves for notch transition in standard notch mode -->
-            <Path x:Name="ShellLeftEar"
-                  Data="M 0,0 L 11,0 L 11,10 C 11,4.4 6.2,0 0,0 Z"
-                  Fill="{StaticResource ShellBrush}"
-                  Width="11" Height="10"
-                  Margin="-10,0,0,0"
-                  HorizontalAlignment="Left"
-                  VerticalAlignment="Top"
-                  IsHitTestVisible="False"
-                  Opacity="0"/>
-            <Path x:Name="ShellRightEar"
-                  Data="M 11,0 L 0,0 L 0,10 C 0,4.4 4.8,0 11,0 Z"
-                  Fill="{StaticResource ShellBrush}"
-                  Width="11" Height="10"
-                  Margin="0,0,-10,0"
-                  HorizontalAlignment="Right"
-                  VerticalAlignment="Top"
-                  IsHitTestVisible="False"
-                  Opacity="0"/>
+            <Grid FlowDirection="LeftToRight" IsHitTestVisible="False">
+                <Path x:Name="ShellLeftEar"
+                      Data="M 0,0 L 11,0 L 11,10 C 11,4.4 6.2,0 0,0 Z"
+                      Fill="{StaticResource ShellBrush}"
+                      Width="11" Height="10"
+                      Margin="-10,0,0,0"
+                      HorizontalAlignment="Left"
+                      VerticalAlignment="Top"
+                      IsHitTestVisible="False"
+                      Opacity="0"/>
+                <Path x:Name="ShellRightEar"
+                      Data="M 11,0 L 0,0 L 0,10 C 0,4.4 4.8,0 11,0 Z"
+                      Fill="{StaticResource ShellBrush}"
+                      Width="11" Height="10"
+                      Margin="0,0,-10,0"
+                      HorizontalAlignment="Right"
+                      VerticalAlignment="Top"
+                      IsHitTestVisible="False"
+                      Opacity="0"/>
+            </Grid>
 
             <!-- Final rounded clip for material stack; kept outside blurred children
                  so post-effects cannot spread blur into transparent canvas corners. -->
             <!-- Material bounds follow shell bounds during morphs; desktop texture
                  contributes no desired size so content min-size is not inherited. -->
-            <Canvas IsHitTestVisible="False">
+            <Canvas IsHitTestVisible="False" FlowDirection="LeftToRight">
             <controls:GlassClipGrid x:Name="GlassMaterialClipHost"
                   Width="{Binding ActualWidth, ElementName=Shell}"
                   Height="{Binding ActualHeight, ElementName=Shell}"
@@ -700,16 +712,18 @@
                             <TranslateTransform x:Name="SearchBoxTranslate" X="0" Y="0"/>
                         </TransformGroup>
                     </Grid.RenderTransform>
-                    <!-- Inline autocomplete: the typed prefix is rendered transparent so
-                         only the dim completion tail shows behind the real caret text. -->
+                    <!-- Inline autocomplete: anchored directly to the real caret edge so
+                         the dim completion tail never overlaps typed text or drifts on scroll. -->
                     <TextBlock x:Name="AutocompleteText"
                                FontFamily="{StaticResource SFProDisplay}"
                                FontSize="20"
                                FontWeight="Bold"
-                               Margin="1,2,0,0"
+                               Margin="7,2,0,0"
                                VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"
+                               TextWrapping="NoWrap"
                                IsHitTestVisible="False"
-                               Visibility="Collapsed"><Run x:Name="AutocompleteTypedRun" Foreground="Transparent"/><Run x:Name="AutocompleteSuffixRun" Foreground="#78FFFFFF"/></TextBlock>
+                               Visibility="Collapsed"><Run x:Name="AutocompleteTypedRun" Foreground="Transparent"/><Run x:Name="AutocompleteSuffixRun" Foreground="#94FFFFFF"/></TextBlock>
                     <TextBox x:Name="SearchBox" ContextMenuOpening="SearchBox_ContextMenuOpening"
                              Text="{Binding Query, UpdateSourceTrigger=PropertyChanged}"
                              TextChanged="SearchBox_TextChanged"
@@ -770,7 +784,7 @@
                         <TextBlock.Style>
                             <Style TargetType="TextBlock">
                                 <Setter Property="FontWeight" Value="Bold"/>
-                                <Setter Property="Foreground" Value="#85FFFFFF"/>
+                                <Setter Property="Foreground" Value="#99FFFFFF"/>
                                 <Style.Triggers>
                                     <DataTrigger Binding="{Binding Visibility, ElementName=AiPanel}" Value="Visible">
                                         <Setter Property="FontWeight" Value="Bold"/>
@@ -823,13 +837,19 @@
                 </Border.RenderTransform>
                 <Grid>
                     <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
                     <Grid Grid.Row="0" Margin="0,6,0,7" ClipToBounds="True">
-                        <StackPanel x:Name="AiPanel" Visibility="Collapsed" Margin="24,12,24,4" TextElement.FontFamily="{StaticResource SFProDisplay}" TextElement.FontWeight="Bold">
+                        <Grid x:Name="AiPanel" Visibility="Collapsed" Margin="24,12,24,4" TextElement.FontFamily="{StaticResource SFProDisplay}" TextElement.FontWeight="Bold">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <StackPanel Grid.Row="0">
                             <!-- Compact model identity and conversation actions. -->
                             <Grid x:Name="AiHeader" Margin="0,0,0,16">
                                 <Grid.ColumnDefinitions>
@@ -916,7 +936,7 @@
 
                             <DockPanel Margin="4,0,8,12" Visibility="{Binding Visibility, ElementName=AiHistoryPanel}">
                                 <TextBlock x:Name="AiHistoryCount" DockPanel.Dock="Right" FontSize="12" FontWeight="Bold" Foreground="{StaticResource AiSecondaryBrush}" VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding ToolTip, ElementName=AiHistoryButton}" FontSize="14" FontWeight="Bold" Foreground="{StaticResource AiPrimaryBrush}"/>
+                                <TextBlock x:Name="AiHistoryTitleText" FontSize="14" FontWeight="Bold" Foreground="{StaticResource AiPrimaryBrush}"/>
                             </DockPanel>
                             <Grid x:Name="AiHistoryPanel" Visibility="Collapsed" MaxHeight="310">
                                 <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -947,8 +967,9 @@
                                 <Button x:Name="AiOlderMessages" Style="{StaticResource AiHistoryOpenStyle}" Click="AiOlderMessages_Click" Visibility="Collapsed" Margin="8,4"/>
                                 <Button x:Name="AiLatestMessages" Style="{StaticResource AiHistoryOpenStyle}" Click="AiLatestMessages_Click" Visibility="Collapsed" Margin="8,4"/>
                             </StackPanel>
+                            </StackPanel>
 
-                            <Grid ClipToBounds="True">
+                            <Grid Grid.Row="1" ClipToBounds="True">
                             <ScrollViewer x:Name="AiTranscriptScroll" ScrollChanged="AiTranscript_ScrollChanged" MaxHeight="310" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                 <ScrollViewer.Resources><Style TargetType="ScrollBar" BasedOn="{StaticResource ThinScrollBar}"/></ScrollViewer.Resources>
                                 <StackPanel x:Name="AiTranscript" Margin="0,0,8,0"/>
@@ -956,23 +977,23 @@
                             <Border x:Name="AiTopEdge" Height="22" VerticalAlignment="Top" IsHitTestVisible="False" Opacity="0">
                                 <Border.Background>
                                     <LinearGradientBrush StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
-                                        <GradientStop Color="#CC121216" Offset="0"/>
-                                        <GradientStop Color="#00121216" Offset="1"/>
+                                        <GradientStop Color="#E6000000" Offset="0"/>
+                                        <GradientStop Color="#00000000" Offset="1"/>
                                     </LinearGradientBrush>
                                 </Border.Background>
                             </Border>
                             <Border x:Name="AiBottomEdge" Height="22" VerticalAlignment="Bottom" IsHitTestVisible="False" Opacity="0">
                                 <Border.Background>
                                     <LinearGradientBrush StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
-                                        <GradientStop Color="#00121216" Offset="0"/>
-                                        <GradientStop Color="#CC121216" Offset="1"/>
+                                        <GradientStop Color="#00000000" Offset="0"/>
+                                        <GradientStop Color="#E6000000" Offset="1"/>
                                     </LinearGradientBrush>
                                 </Border.Background>
                             </Border>
                             </Grid>
 
                             <!-- Unified Bottom Status and Action Row (Cancel button, status, and token usage on 1 line) -->
-                            <Border x:Name="AiBottomActionRow" Margin="0,8,0,0" Padding="0,4,0,0">
+                            <Border x:Name="AiBottomActionRow" Grid.Row="2" Margin="0,8,0,0" Padding="0,4,0,0">
                                 <Grid MinHeight="42">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*"/>
@@ -1026,7 +1047,7 @@
                                     </Grid>
                                 </Grid>
                             </Border>
-                        </StackPanel>
+                        </Grid>
                         <ListBox x:Name="ResultsList"
                                  ItemsSource="{Binding Results}"
                                  SelectedItem="{Binding SelectedResult, Mode=TwoWay}"
@@ -1037,7 +1058,9 @@
                                  MaxHeight="440"
                                  VerticalAlignment="Top"
                                  AlternationCount="20"
-                                 VirtualizingPanel.IsVirtualizing="False"
+                                 VirtualizingPanel.IsVirtualizing="True"
+                                 VirtualizingPanel.VirtualizationMode="Recycling"
+                                 VirtualizingPanel.ScrollUnit="Pixel"
                                  AutomationProperties.Name="Search results">
                             <ListBox.RenderTransform>
                                 <TranslateTransform x:Name="ResultsListTranslate" X="0"/>
@@ -1047,41 +1070,42 @@
                             </ListBox.Resources>
                             <ListBox.Template>
                                 <ControlTemplate TargetType="ListBox">
-                                    <!-- Shared selection highlight lives inside scrolled content
-                                         so it stays glued to its target row while scrolling. -->
-                                    <ScrollViewer Focusable="False"
-                                                  CanContentScroll="False"
-                                                  HorizontalScrollBarVisibility="Disabled"
-                                                  VerticalScrollBarVisibility="Auto">
-                                        <Grid>
-                                            <Border x:Name="SelectionGlide"
+                                    <!-- Keep ItemsPresenter directly inside ScrollViewer so
+                                         VirtualizingStackPanel recycles containers while scrolling;
+                                         SelectionGlide tracks row positions via ScrollChanged. -->
+                                    <Grid ClipToBounds="True">
+                                        <Border x:Name="SelectionGlide"
+                                                HorizontalAlignment="Left"
+                                                VerticalAlignment="Top"
+                                                Background="{DynamicResource AccentSubtleBrush}"
+                                                CornerRadius="8"
+                                                Opacity="0"
+                                                IsHitTestVisible="False">
+                                            <Border.RenderTransform>
+                                                <TranslateTransform x:Name="SelectionGlideTransform"/>
+                                            </Border.RenderTransform>
+                                            <!-- Full-height accent bar hugging the row's left edge. -->
+                                            <Border Width="3"
+                                                    Margin="0,4"
+                                                    CornerRadius="1.5"
+                                                    Background="{DynamicResource AccentBrush}"
                                                     HorizontalAlignment="Left"
-                                                    VerticalAlignment="Top"
-                                                    Background="{DynamicResource AccentSubtleBrush}"
-                                                    CornerRadius="8"
-                                                    Opacity="0"
-                                                    IsHitTestVisible="False">
-                                                <Border.RenderTransform>
-                                                    <TranslateTransform x:Name="SelectionGlideTransform"/>
-                                                </Border.RenderTransform>
-                                                <!-- Full-height accent bar hugging the row's left edge. -->
-                                                <Border Width="3"
-                                                        Margin="0,4"
-                                                        CornerRadius="1.5"
-                                                        Background="{DynamicResource AccentBrush}"
-                                                        HorizontalAlignment="Left"
-                                                        VerticalAlignment="Stretch"/>
-                                            </Border>
+                                                    VerticalAlignment="Stretch"/>
+                                        </Border>
+                                        <ScrollViewer Focusable="False"
+                                                      CanContentScroll="True"
+                                                      ScrollChanged="ResultsListScroll_ScrollChanged"
+                                                      HorizontalScrollBarVisibility="Disabled"
+                                                      VerticalScrollBarVisibility="Auto">
                                             <ItemsPresenter/>
-                                        </Grid>
-                                    </ScrollViewer>
+                                        </ScrollViewer>
+                                    </Grid>
                                 </ControlTemplate>
                             </ListBox.Template>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
                                     <Grid MinHeight="38"
                                           AutomationProperties.Name="{Binding Converter={StaticResource ResultPresentation}, ConverterParameter=DisplayTitle}"
-                                          ToolTip="{Binding Target}"
                                           AutomationProperties.HelpText="{Binding Subtitle}">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="46"/>
@@ -1117,14 +1141,9 @@
                                                   Width="14" Height="14" Stretch="Uniform"
                                                   HorizontalAlignment="Left" VerticalAlignment="Bottom"
                                                   Margin="-1,0,0,-1" Fill="#FFFFFF"
+                                                  Stroke="#D8000000" StrokeThickness="1.1" StrokeLineJoin="Round"
                                                   IsHitTestVisible="False"
-                                                  Data="M1 15 L1 9 Q1 4 6 4 L8 4 L8 0 L16 6 L8 12 L8 8 L6 8 Q5 8 5 10 L5 15 Z">
-                                                <Path.Effect>
-                                                    <DropShadowEffect Color="Black" BlurRadius="4"
-                                                                      ShadowDepth="1" Opacity="0.9"
-                                                                      RenderingBias="Performance"/>
-                                                </Path.Effect>
-                                            </Path>
+                                                  Data="M1 15 L1 9 Q1 4 6 4 L8 4 L8 0 L16 6 L8 12 L8 8 L6 8 Q5 8 5 10 L5 15 Z"/>
                                             <controls:MediaPinBadge IsPinned="{Binding IsPinned}"/>
                                         </Grid>
 
@@ -1132,7 +1151,7 @@
                                                     Margin="4,0,16,0"
                                                     VerticalAlignment="Center">
                                             <TextBlock controls:HighlightedText.Text="{Binding Converter={StaticResource ResultPresentation}, ConverterParameter=DisplayTitle}"
-                                                       controls:HighlightedText.Query="{Binding DataContext.Query, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                       controls:HighlightedText.Query="{Binding DataContext.PublishedQuery, RelativeSource={RelativeSource AncestorType=Window}}"
                                                        FontFamily="{StaticResource SFProDisplay}"
                                                        FontSize="15"
                                                        FontWeight="Bold"
@@ -1252,7 +1271,7 @@
                                            FontFamily="{StaticResource SFProDisplay}"
                                            FontSize="11"
                                            FontWeight="Bold"
-                                           Foreground="#78FFFFFF"
+                                           Foreground="#99FFFFFF"
                                            VerticalAlignment="Center"/>
                             </Grid>
                             <Border Height="1"
@@ -1323,7 +1342,7 @@
                                            FontFamily="{StaticResource IconFont}"
                                            FontSize="24"
                                            FontWeight="Normal"
-                                           Foreground="#8AFFFFFF"
+                                           Foreground="#9EFFFFFF"
                                            HorizontalAlignment="Center"/>
                                 <TextBlock x:Name="StatusTitle"
                                            FontFamily="{StaticResource SFProDisplay}"
@@ -1380,6 +1399,7 @@
             <!-- Rounded viewport follows morphing shell while bitmap retains native
                  size cropped from top rather than being squeezed into search bar. -->
             <Border x:Name="NotchMorphSnapshot"
+                    FlowDirection="LeftToRight"
                     Margin="-1"
                     HorizontalAlignment="Stretch"
                     VerticalAlignment="Stretch"

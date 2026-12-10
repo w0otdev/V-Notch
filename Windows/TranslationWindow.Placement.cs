@@ -13,6 +13,36 @@ public partial class TranslationWindow
     private bool _placementAnimating;
     private int _placementMotionVersion;
     private Point _placementFrom, _placementTarget;
+    private HwndSource? _hitTestHwndSource;
+
+    private void AttachHitTestHook()
+    {
+        if (_hitTestHwndSource != null) return;
+        _hitTestHwndSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+        _hitTestHwndSource?.AddHook(HitTestWndProc);
+    }
+
+    private void DetachHitTestHook()
+    {
+        if (_hitTestHwndSource == null) return;
+        _hitTestHwndSource.RemoveHook(HitTestWndProc);
+        _hitTestHwndSource = null;
+    }
+
+    private IntPtr HitTestWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg != Win32Interop.WM_NCHITTEST || !IsVisible || _dismissing) return IntPtr.Zero;
+        int packed = unchecked((int)lParam.ToInt64());
+        int screenX = (short)(packed & 0xFFFF);
+        int screenY = (short)((packed >> 16) & 0xFFFF);
+        var bounds = ScreenBounds(PopupSurface);
+        if (!bounds.IsEmpty && !bounds.Contains(new Point(screenX, screenY)))
+        {
+            handled = true;
+            return new IntPtr(Win32Interop.HTTRANSPARENT);
+        }
+        return IntPtr.Zero;
+    }
 
     private void MovePopupTo(Point target, bool animate)
     {
@@ -30,14 +60,15 @@ public partial class TranslationWindow
             return;
         }
 
-        // Re-target from the live HWND position, including when a result or drag interrupts a move.
+        // Re-target from the live HWND position, matching TranslationHeightHost's
+        // 220ms CubicOut duration/easing so bottom-edge repositioning never lags growth.
         SetValue(PopupPlacementProgressProperty, 1d);
         int version = _placementMotionVersion;
         _placementAnimating = true;
-        var spring = Motion(0, 1, 400, AnimationPrimitives._easeMoveSpring);
-        spring.FillBehavior = FillBehavior.HoldEnd;
-        spring.Completed += (_, _) => FinishPopupPlacement(version);
-        BeginAnimation(PopupPlacementProgressProperty, spring);
+        var move = Motion(0, 1, 220, new CubicEase { EasingMode = EasingMode.EaseOut });
+        move.FillBehavior = FillBehavior.HoldEnd;
+        move.Completed += (_, _) => FinishPopupPlacement(version);
+        BeginAnimation(PopupPlacementProgressProperty, move);
     }
 
     private void ApplyPopupPlacement(double progress)

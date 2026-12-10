@@ -29,14 +29,12 @@ public partial class MainWindow
 
     private void RefreshAccessibleNames()
     {
-        CountdownWidget.CountdownResetBtn.ToolTip = Loc.Get("timer.reset");
-        CountdownWidget.CountdownDisplayPanel.ToolTip = Loc.Get("timer.customTimeHint");
         foreach (var (element, key) in new (DependencyObject, string)[]
         {
-            (SettingsButton, "tooltip.settings"),
+            (SettingsButton, "tray.settings"),
             (HomeIconButton, "nav.media"), (ClipboardIconButton, "nav.clipboard"), (CameraIconButton, "nav.camera"),
             (TimerIconButton, "nav.timer"), (AudioIconButton, "nav.audio"),
-            (CameraSection, "settings.camera"), (UpdateNotificationButton, "tooltip.downloadUpdate"),
+            (CameraSection, "settings.camera"), (UpdateNotificationButton, "settings.downloadInstall"),
             (MediaPlayback.PrevButton, "media.previous"), (InlinePrevButton, "media.previous"),
             (MediaPlayback.NextButton, "media.next"), (InlineNextButton, "media.next"),
             (VolumeBarContainer, "media.volume"), (VolumeMuteButton, "media.mute"),

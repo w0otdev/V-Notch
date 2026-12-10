@@ -147,7 +147,7 @@ public partial class App : Application
                 return;
             }
 
-            if (!specialStartup) M14Native.MigrateLegacyLocalData();
+            if (!specialStartup && System.IO.Path.Exists(AppPaths.LegacyLocalAppDataRoot)) M14Native.MigrateLegacyLocalData();
             var services = new ServiceCollection();
             ServiceConfigurator.ConfigureServices(services);
             SetServices(services.BuildServiceProvider());
@@ -188,7 +188,6 @@ public partial class App : Application
 #endif
 
             ApplyProcessPriority(mainSettings.ProcessPriority);
-            SettingsWindow.ApplyGpuPreference(SettingsWindow.GetEffectiveGpuPreference(mainSettings));
             InteractionSounds.Initialize(mainSettings.EnableInteractionSounds, mainSettings.InteractionSoundVolume);
 
             var mainWindow = Services.GetRequiredService<MainWindow>();
@@ -197,14 +196,11 @@ public partial class App : Application
             // Let WPF present the shell before optional disk work and service warmup.
             await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             if (IsShutdownRequested || Dispatcher.HasShutdownStarted) return;
+            SettingsWindow.ApplyGpuPreference(SettingsWindow.GetEffectiveGpuPreference(mainSettings));
             await RuntimeLog.InitializeNewSessionAsync("vnotch-debug.log");
             RuntimeLog.Log("SYSTEM", $"Application startup. Log file: {RuntimeLog.LogPath}");
             Services.GetRequiredService<AppFileCleanupService>().Start();
-            if (mainSettings.LastRunVersion != AppVersion.Current)
-            {
-                mainSettings.LastRunVersion = AppVersion.Current;
-                mainSettingsService.SaveAsync(mainSettings).SafeFireAndForget("POST-UPDATE-SAVE");
-            }
+            mainWindow.RecordCurrentVersion();
             ServicePrewarmer.Prewarm(Services).SafeFireAndForget("PREWARM");
 
             base.OnStartup(e);
@@ -409,6 +405,13 @@ public partial class App : Application
         args.SetObserved();
     }
 
+    internal static void DisposeServicesOnExit(IServiceProvider services)
+    {
+        // Direct WPF exit can bypass ShutdownCoreAsync and the main window's asynchronous cleanup.
+        services.GetService<Controllers.ISpotlightController>()?.ShutdownAsync().GetAwaiter().GetResult();
+        if (services is IDisposable disposable) disposable.Dispose();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         InteractionSounds.Shutdown();
@@ -416,10 +419,8 @@ public partial class App : Application
         try { WhiteNoiseService.Shutdown(); } catch { /* Best-effort pause during shutdown. */ }
         try
         {
-            if (!_servicesDisposed && Services is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
+            if (!_servicesDisposed && Services != null)
+                DisposeServicesOnExit(Services);
 
             _guard?.Dispose();
             _session?.Dispose();
@@ -437,12 +438,14 @@ public partial class App : Application
         }
     }
 
-    public static void RestartApplication()
+    public static void RestartApplication() => RestartApplication(Process.Start);
+
+    internal static void RestartApplication(Func<ProcessStartInfo, Process?> startProcess)
     {
         var app = Current as App;
         if (app != null && !app.Dispatcher.CheckAccess())
         {
-            app.Dispatcher.Invoke(RestartApplication);
+            app.Dispatcher.Invoke(() => RestartApplication(startProcess));
             return;
         }
 
@@ -459,7 +462,7 @@ public partial class App : Application
                 WorkingDirectory = AppContext.BaseDirectory
             };
             startInfo.ArgumentList.Add("--restart");
-            using var process = Process.Start(startInfo);
+            using var process = startProcess(startInfo);
             if (process == null)
             {
                 return;

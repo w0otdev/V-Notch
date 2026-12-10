@@ -704,10 +704,11 @@ public partial class MainWindow
             return;
         }
 
+        int viewGeneration = _viewTransitionGeneration;
         var vizFadeIn = MakeAnim(currentOpacity, 1.0, duration ?? _dur200, _easeQuadOut);
         vizFadeIn.Completed += (s, e) =>
         {
-            if (_cleanedUp || _compactPillArbiter.IsDisposed) return;
+            if (_cleanedUp || viewGeneration != _viewTransitionGeneration || _compactPillArbiter.IsDisposed) return;
             if (!_compactPillArbiter.CanRestoreMedia(revision)) return;
             MusicViz.Opacity = 1.0;
             MusicViz.BeginAnimation(OpacityProperty, null);
@@ -953,9 +954,6 @@ public partial class MainWindow
         CompactThumbnailScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         CompactThumbnailScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
         CompactThumbnailBorder.BeginAnimation(OpacityProperty, null);
-        CompactThumbnailBorder.RenderTransformOrigin = _settings.EnableDynamicIslandMode
-            ? new Point(0.5, 0.5)
-            : new Point(0, 0);
         CompactThumbnailScale.ScaleX = 1.0;
         CompactThumbnailScale.ScaleY = 1.0;
         CompactThumbnailBorder.Opacity = 1.0;

@@ -11,12 +11,15 @@ use std::hint::black_box;
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use vnotch_core::lyrics::{
-    LyricFormatKind, NetEaseScoreInput, clean_artist_span, decode_krc_to_utf8,
-    lyrics_normalize_for_matching, parse_lyrics, score_netease_candidate, strip_title_extras,
+    LYRIC_TIMELINE_FLAG_PLAYING, LyricFormatKind, NetEaseScoreInput, clean_artist_span,
+    decode_krc_to_utf8, eval_lyric_timeline, lyrics_normalize_for_matching,
+    normalize_provider_order, parse_lyrics, score_netease_candidate, strip_title_extras,
 };
 use vnotch_core::media::artwork::{ArtworkBoundsInput, detect_content_bounds};
 use vnotch_core::media::progress::{
-    ProgressEngine, ProgressSnapshot, TimelinePositionSolver, TimelineSolveInput,
+    ProgressEngine, ProgressSnapshot, ProgressState, RENDER_FLAG_IS_BROWSER_SOURCE,
+    RENDER_FLAG_IS_VISIBLE, RenderProgressEvalInput, TimelinePositionSolver, TimelineSolveInput,
+    eval_render_progress_step,
 };
 use vnotch_core::media::session::{
     SessionScoreInputs, SessionSwitchInputs, score_session, should_hold_current_session,
@@ -374,10 +377,39 @@ fn bench_artwork_bounds_1080p(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
 }
 
+fn bench_pll_render_and_lyric_timeline(group: &mut BenchmarkGroup<'_, WallTime>) {
+    let lines: Vec<i64> = (0..250).map(|i| i * 18_000_000).collect();
+    let render_in = RenderProgressEvalInput {
+        display_ratio: 0.412,
+        raw_target_ratio: 0.415,
+        duration_ticks: 2_400_000_000,
+        render_now_ticks: 639_000_000_500_000_000,
+        suppress_seek_until_ticks: 0,
+        allow_backward_until_ticks: 0,
+        block_backward_until_ticks: 0,
+        pending_anomaly_since_ticks: 0,
+        state: ProgressState::Playing,
+        flags: RENDER_FLAG_IS_VISIBLE | RENDER_FLAG_IS_BROWSER_SOURCE,
+    };
+    group.bench_function("bench_pll_render_eval_and_lyric_timeline_250", |b| {
+        b.iter(|| {
+            let r = eval_render_progress_step(black_box(&render_in));
+            let l = eval_lyric_timeline(
+                black_box(&lines),
+                black_box(1_950_000_000),
+                LYRIC_TIMELINE_FLAG_PLAYING,
+            );
+            let p = normalize_provider_order(black_box(Some("lrc mux, QQ Music")));
+            black_box((r, l, p))
+        });
+    });
+}
+
 fn m10_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("m10_media_lyrics");
     bench_session_score_and_arbiter_10_sessions(&mut group);
     bench_progress_tick_and_timeline_solver(&mut group);
+    bench_pll_render_and_lyric_timeline(&mut group);
     bench_lyrics_parse_amll_ttml_50kb(&mut group);
     bench_lyrics_parse_krc_zlib_xor(&mut group);
     bench_lyrics_parse_netease_yrc(&mut group);

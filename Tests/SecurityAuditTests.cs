@@ -69,6 +69,7 @@ public sealed class SecurityAuditTests
     [InlineData("http://localhost:5000/api")]
     [InlineData("mailto:support@vnotch.com")]
     [InlineData("ms-settings:batterysaver")]
+    [InlineData("ms-settings:bluetooth")]
     public void SafeLauncher_PermitsSafeSchemes(string url)
     {
         bool isSafe = SafeLauncher.IsSafeUrl(url, out var uri);

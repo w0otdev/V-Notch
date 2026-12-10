@@ -72,8 +72,8 @@ public sealed class ClipboardTrayRegressionTests
             var actions = buttons.Where(button => button.Tag is string).ToDictionary(button => (string)button.Tag);
             Assert.Equal(Colors.Transparent, ((SolidColorBrush)actions["pin"].Background).Color);
             Assert.Equal(Color.FromRgb(255, 214, 10), ((SolidColorBrush)actions["pin"].Foreground).Color);
-            Assert.Equal(Loc.Get("clipboard.unpin"), actions["pin"].ToolTip);
-            Assert.Equal(((ClipboardCardViewModel)visual.DataContext).MoreLabel, actions["more"].ToolTip);
+            Assert.Equal(Loc.Get("clipboard.unpin"), AutomationProperties.GetName(actions["pin"]));
+            Assert.Equal(((ClipboardCardViewModel)visual.DataContext).MoreLabel, AutomationProperties.GetName(actions["more"]));
 
             visual.DataContext = new ClipboardCardViewModel(new ClipboardEntry());
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -81,9 +81,9 @@ public sealed class ClipboardTrayRegressionTests
             Assert.Equal(Colors.Transparent, ((SolidColorBrush)actions["pin"].Background).Color);
             Assert.Equal(Colors.White, ((SolidColorBrush)actions["pin"].Foreground).Color);
             Assert.Equal(0.7, actions["pin"].Opacity, 2);
-            Assert.Equal(Loc.Get("clipboard.pin"), actions["pin"].ToolTip);
-            Assert.Equal(((ClipboardCardViewModel)visual.DataContext).MoreLabel, actions["more"].ToolTip);
-            Assert.All(buttons, button => Assert.Equal(button.ToolTip, AutomationProperties.GetName(button)));
+            Assert.Equal(Loc.Get("clipboard.pin"), AutomationProperties.GetName(actions["pin"]));
+            Assert.Equal(((ClipboardCardViewModel)visual.DataContext).MoreLabel, AutomationProperties.GetName(actions["more"]));
+            Assert.All(buttons, button => Assert.Null(button.ToolTip));
         }
         finally { window.Close(); }
     });

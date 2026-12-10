@@ -233,19 +233,15 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
             var dispatcher = Dispatcher.CurrentDispatcher;
             for (int i = 0; i < 5; i++)
             {
-                using var monitor = new BluetoothMonitorService(
-                    dispatcher,
-                    (_, _) => Task.CompletedTask,
-                    () => { });
+                using var monitor = new BluetoothMonitorService(dispatcher);
+                monitor.StartSyntheticForTest();
                 monitor.AddDevice(new BluetoothDeviceInfo { Id = "bt-1", Name = "AirPods", DeviceType = BluetoothDeviceType.Headphones });
                 monitor.RemoveDevice("bt-1");
                 for (int r = 0; r < BluetoothMonitorService.MaxConsecutiveRestarts; r++)
-                    Assert.True(monitor.TryScheduleRestartForTest());
-                Assert.False(monitor.TryScheduleRestartForTest());
+                    Assert.True(monitor.TryNextRestartDelayForTest(out _));
+                Assert.False(monitor.TryNextRestartDelayForTest(out _));
             }
 
-            // Drain queued InvokeAsync callbacks from ExecuteDelayedRestartAsync before exiting
-            // so all CancellationTokenSources are disposed and no operations remain pending.
             await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         });
     }

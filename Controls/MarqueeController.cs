@@ -24,14 +24,24 @@ internal sealed class MarqueeController : IDisposable
     #region State
 
     private static readonly TimeSpan MorphThrottleInterval = TimeSpan.FromMilliseconds(400);
+    private static readonly SineEase MarqueeEase = CreateFrozenSineEase();
     private string _lastTitleText;
     private string _lastArtistText;
     private string? _pendingTitleText;
     private string? _pendingArtistText;
     private bool _isTitleActiveA = true;
     private bool _isArtistActiveA = true;
+    private int _titleMorphVersion;
+    private int _artistMorphVersion;
     private DateTime _lastTitleMorphTimeUtc = DateTime.MinValue;
     private DateTime _lastArtistMorphTimeUtc = DateTime.MinValue;
+
+    private static SineEase CreateFrozenSineEase()
+    {
+        var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
+        ease.Freeze();
+        return ease;
+    }
 
     #endregion
 
@@ -143,7 +153,7 @@ internal sealed class MarqueeController : IDisposable
         if (distance <= 1) return;
 
         const double pauseMs = 900;
-        const double minTravelMs = 2200;
+        const double minTravelMs = 900;
         const double maxTravelMs = 14000;
         var travelMs = Math.Clamp(distance * durationPerPixel, minTravelMs, maxTravelMs);
 
@@ -162,9 +172,9 @@ internal sealed class MarqueeController : IDisposable
 
         keyAnim.KeyFrames.Add(new DiscreteDoubleKeyFrame(0, t0));
         keyAnim.KeyFrames.Add(new DiscreteDoubleKeyFrame(0, t1));
-        keyAnim.KeyFrames.Add(new LinearDoubleKeyFrame(-distance, t2));
+        keyAnim.KeyFrames.Add(new EasingDoubleKeyFrame(-distance, t2, MarqueeEase));
         keyAnim.KeyFrames.Add(new DiscreteDoubleKeyFrame(-distance, t3));
-        keyAnim.KeyFrames.Add(new LinearDoubleKeyFrame(0, t4));
+        keyAnim.KeyFrames.Add(new EasingDoubleKeyFrame(0, t4, MarqueeEase));
         keyAnim.KeyFrames.Add(new DiscreteDoubleKeyFrame(0, t5));
 
         transform.BeginAnimation(TranslateTransform.XProperty, keyAnim, HandoffBehavior.SnapshotAndReplace);
@@ -223,7 +233,7 @@ internal sealed class MarqueeController : IDisposable
         _lastTitleText = newText;
         _lastTitleMorphTimeUtc = DateTime.UtcNow;
 
-        MorphAndRestart(_title, ref _isTitleActiveA, newText);
+        MorphAndRestart(_title, ref _isTitleActiveA, ref _titleMorphVersion, newText);
     }
 
     private void ApplyArtistText(string newText)
@@ -233,63 +243,60 @@ internal sealed class MarqueeController : IDisposable
         _lastArtistText = newText;
         _lastArtistMorphTimeUtc = DateTime.UtcNow;
 
-        MorphAndRestart(_artist, ref _isArtistActiveA, newText);
+        MorphAndRestart(_artist, ref _isArtistActiveA, ref _artistMorphVersion, newText);
     }
 
     private void RestartMarqueeFor(MarqueeTargets t, bool activeA)
     {
         var activeText = activeA ? t.A.Text : t.B.Text;
         var activeTranslate = activeA ? t.A.Marquee : t.B.Marquee;
-
-        activeText.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        double textWidth = activeText.DesiredSize.Width;
-        double containerWidth = _getVisibleMediaTextWidth(340);
-        double distance = textWidth - containerWidth + 15;
-
-        // The trailing fade padding extends a scroll, but is not text overflow.
-        if (textWidth > containerWidth)
-        {
-            StartMarqueeAnimation(activeTranslate, distance);
-        }
-        else
-        {
-            activeTranslate.BeginAnimation(TranslateTransform.XProperty, null);
-            activeTranslate.X = 0;
-        }
+        ApplyOverflowAndMarquee(t, activeText, activeTranslate);
     }
 
-    private void MorphAndRestart(MarqueeTargets t, ref bool activeA, string newText)
+    private void MorphAndRestart(MarqueeTargets t, ref bool activeA, ref int morphVersion, string newText)
     {
-        if (activeA)
-        {
-            AnimateTextMorph(t.A.Layer, t.B.Layer, t.B.Text, t.A.Morph, t.B.Morph, newText);
-            activeA = false;
-        }
-        else
-        {
-            AnimateTextMorph(t.B.Layer, t.A.Layer, t.A.Text, t.B.Morph, t.A.Morph, newText);
-            activeA = true;
-        }
+        int version = ++morphVersion;
+        bool isTitle = ReferenceEquals(t, _title);
+        MarqueeLayer outgoing = activeA ? t.A : t.B;
+        MarqueeLayer incoming = activeA ? t.B : t.A;
+        AnimateTextMorph(
+            outgoing.Layer,
+            incoming.Layer,
+            incoming.Text,
+            outgoing.Morph,
+            incoming.Morph,
+            outgoing.Marquee,
+            () => (isTitle ? _titleMorphVersion : _artistMorphVersion) == version,
+            newText);
+        activeA = !activeA;
 
-        t.A.Marquee.X = 0;
-        t.B.Marquee.X = 0;
+        incoming.Marquee.BeginAnimation(TranslateTransform.XProperty, null);
+        incoming.Marquee.X = 0;
+        ApplyOverflowAndMarquee(t, incoming.Text, incoming.Marquee);
+    }
 
-        var newActiveText = activeA ? t.A.Text : t.B.Text;
-        var newActiveTranslate = activeA ? t.A.Marquee : t.B.Marquee;
-
-        newActiveText.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        double textWidth = newActiveText.DesiredSize.Width;
+    private void ApplyOverflowAndMarquee(MarqueeTargets t, TextBlock text, TranslateTransform translate)
+    {
+        text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double textWidth = text.DesiredSize.Width;
         double containerWidth = _getVisibleMediaTextWidth(340);
+        bool overflows = containerWidth > 0 && textWidth > containerWidth;
 
-        if (textWidth > containerWidth)
+        // Only attach the right-edge fade mask when the row actually scrolls;
+        // short titles/artists render with full glyph opacity to the final pixel.
+        if (t.MaskTarget != null)
         {
-            double distance = textWidth - containerWidth + 15;
-            StartMarqueeAnimation(newActiveTranslate, distance);
+            t.MaskTarget.OpacityMask = overflows ? t.OverflowMask : null;
+        }
+
+        if (overflows)
+        {
+            StartMarqueeAnimation(translate, textWidth - containerWidth + 15);
         }
         else
         {
-            newActiveTranslate.BeginAnimation(TranslateTransform.XProperty, null);
-            newActiveTranslate.X = 0;
+            translate.BeginAnimation(TranslateTransform.XProperty, null);
+            translate.X = 0;
         }
     }
 
@@ -299,6 +306,8 @@ internal sealed class MarqueeController : IDisposable
         TextBlock next,
         TranslateTransform currentMorph,
         TranslateTransform nextMorph,
+        TranslateTransform currentMarquee,
+        Func<bool> isCurrentVersion,
         string newText)
     {
         double currentOpacity = Math.Clamp(currentLayer.Opacity, 0, 1);
@@ -327,6 +336,14 @@ internal sealed class MarqueeController : IDisposable
         nextMorph.BeginAnimation(TranslateTransform.XProperty, slideIn);
 
         var fadeOut = MakeAnim(currentOpacity, 0, _dur350, _easeQuadIn, animFps);
+        fadeOut.Completed += (_, _) =>
+        {
+            if (isCurrentVersion())
+            {
+                currentMarquee.BeginAnimation(TranslateTransform.XProperty, null);
+                currentMarquee.X = 0;
+            }
+        };
         currentLayer.BeginAnimation(UIElement.OpacityProperty, fadeOut);
 
         var fadeIn = MakeAnim(0, 1, _dur500, easeOut, TimeSpan.FromMilliseconds(70));
@@ -340,4 +357,8 @@ internal sealed class MarqueeController : IDisposable
 internal sealed record MarqueeLayer(
     UIElement Layer, TextBlock Text, TranslateTransform Marquee, TranslateTransform Morph);
 
-internal sealed record MarqueeTargets(MarqueeLayer A, MarqueeLayer B);
+internal sealed record MarqueeTargets(
+    MarqueeLayer A,
+    MarqueeLayer B,
+    UIElement? MaskTarget = null,
+    Brush? OverflowMask = null);

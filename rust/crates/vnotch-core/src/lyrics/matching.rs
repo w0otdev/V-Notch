@@ -30,22 +30,26 @@ pub fn strip_title_extras(title: &str, is_turkic: bool) -> String {
 }
 
 fn strip_bracketed_segments(title: &str) -> String {
-    let chars: Vec<char> = title.chars().collect();
+    if !title.bytes().any(|b| b == b'(' || b == b'[') {
+        return title.to_owned();
+    }
     let mut out = String::with_capacity(title.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
+    let mut rest = title;
+    while !rest.is_empty() {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         if (ch == '(' || ch == '[')
-            && let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == ')' || c == ']')
+            && let Some(rel_close) = rest[1..].find([')', ']'])
         {
             while out.chars().next_back().is_some_and(char::is_whitespace) {
                 out.pop();
             }
-            i = i + 1 + rel_close + 1;
+            rest = &rest[1 + rel_close + 1..];
             continue;
         }
         out.push(ch);
-        i += 1;
+        rest = &rest[ch.len_utf8()..];
     }
     out
 }
@@ -221,20 +225,10 @@ pub fn is_credit_header_line(text: &str, time_ticks: i64) -> bool {
 }
 
 fn contains_substring_ascii_icase(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.is_ascii() && haystack.is_ascii() {
-        let hb = haystack.as_bytes();
-        let nb = needle.as_bytes();
-        return hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
-    }
-    let h_chars: Vec<char> = haystack.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let n_chars: Vec<char> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
-    h_chars.len() >= n_chars.len()
-        && h_chars
-            .windows(n_chars.len())
-            .any(|w| w == n_chars.as_slice())
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    nb.is_empty()
+        || (hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb)))
 }
 
 #[cfg(test)]

@@ -327,12 +327,6 @@ public sealed class AiUsageNotchView : UserControl
             });
         }
 
-        if (usage.UpdatedAt is { } headerUpdated)
-        {
-            titleStack.ToolTip = (!AiUsageAppearance.Current.ShowAccount || string.IsNullOrWhiteSpace(usage.AccountLabel) ? "" : usage.AccountLabel + "\n") +
-                Loc.Get("aiUsage.updated", headerUpdated.ToLocalTime().ToString("t", Loc.GetCulture()));
-        }
-
         Grid.SetColumn(titleStack, 0);
         header.Children.Add(titleStack);
 
@@ -346,7 +340,7 @@ public sealed class AiUsageNotchView : UserControl
 
     private ActionBorder CreateHeaderActionButton(bool opensSettings)
     {
-        string tooltip = opensSettings ? Loc.Get("aiUsage.openSettings") : Loc.Get("aiUsage.refresh");
+        string actionLabel = opensSettings ? Loc.Get("aiUsage.openSettings") : Loc.Get("aiUsage.refresh");
         var iconPath = new Path
         {
             Data = opensSettings ? TuneGeometry : RefreshGeometry,
@@ -365,12 +359,11 @@ public sealed class AiUsageNotchView : UserControl
             CornerRadius = new CornerRadius(8),
             Background = ActionRestBrush,
             Cursor = Cursors.Hand,
-            ToolTip = tooltip,
             Child = iconPath
         };
         btn.Visibility = _isPreview ? Visibility.Collapsed : Visibility.Visible;
         btn.Focusable = !_isPreview;
-        AutomationProperties.SetName(btn, tooltip);
+        AutomationProperties.SetName(btn, actionLabel);
 
         btn.MouseEnter += (_, _) =>
         {
@@ -455,7 +448,6 @@ public sealed class AiUsageNotchView : UserControl
         {
             Margin = new Thickness(0, isFirst ? 0 : AiUsageAppearance.Current.Compact ? 8 : 12, 0, 0),
             Opacity = 1,
-            ToolTip = label + " · " + allowanceText + (AiUsageAppearance.Current.ShowResets ? "\n" + resetText : "")
         };
 
         var topLine = new Grid { Margin = new Thickness(0, 0, 0, AiUsageAppearance.Current.Compact ? 4 : 6) };
@@ -564,7 +556,8 @@ public sealed class AiUsageNotchView : UserControl
             (setup.HasSettingsFile ? 1u : 0u) |
             (setup.HasStatusLine ? 2u : 0u) |
             (setup.MatchesBridgeCommand ? 4u : 0u) |
-            (setup.HasCustomApiEndpoint ? 8u : 0u);
+            (setup.HasCustomApiEndpoint ? 8u : 0u) |
+            (setup.NeedsRepair ? 16u : 0u);
         M05Native.ResolveClaudeSetupState((int)usage.State, setupFlags, out actionKind, out int promptMode);
 
         string key = promptMode switch
@@ -640,7 +633,7 @@ public sealed class AiUsageNotchView : UserControl
     {
         if (_isRefreshing) return;
         _isRefreshing = true;
-        if (source != null) { source.IsEnabled = false; source.Opacity = 0.45; source.ToolTip = Loc.Get("aiUsage.state.Loading"); }
+        if (source != null) { source.IsEnabled = false; source.Opacity = 0.45; }
         using var busy = _motion.Busy(source);
         try
         {
@@ -652,7 +645,7 @@ public sealed class AiUsageNotchView : UserControl
         finally
         {
             _isRefreshing = false;
-            if (source != null) { source.IsEnabled = true; source.Opacity = 1.0; source.ToolTip = Loc.Get("aiUsage.refresh"); }
+            if (source != null) { source.IsEnabled = true; source.Opacity = 1.0; }
             if (IsVisible) Present();
         }
     }

@@ -9,28 +9,13 @@ pub mod everything_ipc;
 pub mod shell_launcher;
 pub mod wsearch_oledb;
 
-use std::sync::OnceLock;
-
 use tokio::runtime::Runtime;
 use vnotch_core::VnCoreError;
-
-static M09_TOKIO_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
 /// Returns the shared multi-threaded Tokio runtime used by M09 search/AI/chat actors.
 ///
 /// # Errors
 /// Returns [`VnCoreError::Failure`] if runtime initialization fails.
 pub fn shared_tokio_runtime() -> Result<&'static Runtime, VnCoreError> {
-    let entry = M09_TOKIO_RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(4)
-            .thread_name("vn-m09-rt")
-            .build()
-            .map_err(|e| format!("tokio runtime init failed: {e}"))
-    });
-    match entry {
-        Ok(rt) => Ok(rt),
-        Err(msg) => Err(VnCoreError::Failure(msg.clone())),
-    }
+    crate::sys::runtime::shared_tokio_runtime()
 }

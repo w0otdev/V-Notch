@@ -17,6 +17,7 @@ internal sealed class M10SessionChannel : IDisposable
     private readonly object _deliverGate = new();
     private readonly MediaEventsSafeHandle _session;
     private readonly List<Action<string, JsonElement>> _subscribers = [];
+    private Action<string, JsonElement>[] _subscriberSnapshot = [];
     private CancellationTokenSource? _pollCts;
     private nint _wakeHwnd;
     private bool _disposed;
@@ -91,6 +92,7 @@ internal sealed class M10SessionChannel : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _subscribers.Add(handler);
+            _subscriberSnapshot = [.. _subscribers];
             if (_wakeHwnd == 0)
             {
                 EnsurePumpStartedLocked();
@@ -128,12 +130,12 @@ internal sealed class M10SessionChannel : IDisposable
             {
                 lock (_sync)
                 {
-                    if (_disposed || _session.IsClosed || _session.IsInvalid || _subscribers.Count == 0)
+                    if (_disposed || _session.IsClosed || _session.IsInvalid || _subscriberSnapshot.Length == 0)
                     {
                         return;
                     }
 
-                    snapshot = [.. _subscribers];
+                    snapshot = _subscriberSnapshot;
                 }
 
                 events = _session.DrainEvents();
@@ -173,6 +175,7 @@ internal sealed class M10SessionChannel : IDisposable
 
             _disposed = true;
             _subscribers.Clear();
+            _subscriberSnapshot = [];
             cts = _pollCts;
             _pollCts = null;
             if (_wakeHwnd != 0)
@@ -240,6 +243,7 @@ internal sealed class M10SessionChannel : IDisposable
         lock (_sync)
         {
             _subscribers.Remove(handler);
+            _subscriberSnapshot = _subscribers.Count == 0 ? [] : [.. _subscribers];
             stopCts = DetachPumpIfEmptyLocked();
         }
 

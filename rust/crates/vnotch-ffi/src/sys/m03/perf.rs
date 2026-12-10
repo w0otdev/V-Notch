@@ -202,7 +202,7 @@ pub fn sample_thread_and_handle_counts(
         return Err(VnCoreError::InvalidArg("stopwatch_freq must be positive"));
     }
     let elapsed_s = (now_ticks - *last_thread_ticks) as f64 / stopwatch_freq as f64;
-    if *last_thread_ticks == 0 || elapsed_s >= 2.0 {
+    if *last_thread_ticks == 0 || elapsed_s >= 10.0 {
         if let Some(count) = count_current_process_threads() {
             *cached_thread_count = count;
         }
@@ -554,50 +554,124 @@ impl Drop for PdhGpuSampler {
     }
 }
 
+const ENGTYPE_3D_U16: [u16; 10] = [
+    b'e' as u16,
+    b'n' as u16,
+    b'g' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'p' as u16,
+    b'e' as u16,
+    b'_' as u16,
+    b'3' as u16,
+    b'D' as u16,
+];
+const ENGTYPE_COMPUTE_U16: [u16; 15] = [
+    b'e' as u16,
+    b'n' as u16,
+    b'g' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'p' as u16,
+    b'e' as u16,
+    b'_' as u16,
+    b'C' as u16,
+    b'o' as u16,
+    b'm' as u16,
+    b'p' as u16,
+    b'u' as u16,
+    b't' as u16,
+    b'e' as u16,
+];
+const ENGTYPE_VR_U16: [u16; 10] = [
+    b'e' as u16,
+    b'n' as u16,
+    b'g' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'p' as u16,
+    b'e' as u16,
+    b'_' as u16,
+    b'V' as u16,
+    b'R' as u16,
+];
+
+fn encode_pid_prefix_u16(mut pid: u32, out: &mut [u16; 20]) -> usize {
+    out[0] = u16::from(b'p');
+    out[1] = u16::from(b'i');
+    out[2] = u16::from(b'd');
+    out[3] = u16::from(b'_');
+    let mut digits = [0u16; 12];
+    let mut dlen = 0usize;
+    if pid == 0 {
+        digits[0] = u16::from(b'0');
+        dlen = 1;
+    } else {
+        while pid > 0 {
+            digits[dlen] = u16::try_from(u32::from(b'0') + (pid % 10)).unwrap_or(u16::from(b'0'));
+            pid /= 10;
+            dlen += 1;
+        }
+    }
+    for i in 0..dlen {
+        out[4 + i] = digits[dlen - 1 - i];
+    }
+    out[4 + dlen] = u16::from(b'_');
+    5 + dlen
+}
+
+fn u16_contains(hay: &[u16], needle: &[u16]) -> bool {
+    hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn is_tracked_gpu_engine(name: &[u16]) -> bool {
+    u16_contains(name, &ENGTYPE_3D_U16)
+        || u16_contains(name, &ENGTYPE_COMPUTE_U16)
+        || u16_contains(name, &ENGTYPE_VR_U16)
+}
+
 fn sum_gpu_items(buffer: &[u64], count: usize) -> (f64, f64) {
+    let mut pid_buf = [0u16; 20];
     // SAFETY: `GetCurrentProcessId` takes no parameters.
-    let pid_prefix = format!("pid_{}_", unsafe { GetCurrentProcessId() });
+    let pid_len = encode_pid_prefix_u16(unsafe { GetCurrentProcessId() }, &mut pid_buf);
+    let pid_prefix = &pid_buf[..pid_len];
     let mut proc_gpu = 0.0f64;
     let mut global_gpu = 0.0f64;
     let ptr = buffer.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-    let valid_data = PDH_CSTATUS_VALID_DATA;
-    let new_data = PDH_CSTATUS_NEW_DATA;
     for idx in 0..count {
         // SAFETY: `idx < count` within `buffer` populated by `PdhGetFormattedCounterArrayW`.
         let item = unsafe { &*ptr.add(idx) };
         let cstatus = item.FmtValue.CStatus;
-        if item.szName.is_null() || (cstatus != valid_data && cstatus != new_data) {
+        if item.szName.is_null()
+            || (cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA)
+        {
             continue;
         }
-        let name = wide_ptr_to_string(item.szName);
-        if !name.contains("engtype_3D")
-            && !name.contains("engtype_Compute")
-            && !name.contains("engtype_VR")
-        {
+        // SAFETY: `item.szName` is a valid NUL-terminated UTF-16 PDH instance name inside `buffer`.
+        let name = unsafe { wide_ptr_to_slice(item.szName) };
+        if !is_tracked_gpu_engine(name) {
             continue;
         }
         // SAFETY: `PDH_FMT_DOUBLE` selects `doubleValue` field of the PDH union.
         let val = unsafe { item.FmtValue.Anonymous.doubleValue };
-        if !val.is_finite() || val < 0.0 {
-            continue;
-        }
-        global_gpu += val;
-        if name.starts_with(&pid_prefix) {
-            proc_gpu += val;
+        if val.is_finite() && val >= 0.0 {
+            global_gpu += val;
+            if name.starts_with(pid_prefix) {
+                proc_gpu += val;
+            }
         }
     }
     (proc_gpu.clamp(0.0, 100.0), global_gpu.clamp(0.0, 100.0))
 }
 
-fn wide_ptr_to_string(ptr: *const u16) -> String {
+unsafe fn wide_ptr_to_slice<'a>(ptr: *const u16) -> &'a [u16] {
     let mut len = 0usize;
-    // SAFETY: `szName` returned by PDH is null-terminated; bounded at 1024 code units as defensive cap.
+    // SAFETY: `ptr` is NUL-terminated; bounded at 1024 code units as defensive cap.
     while len < 1024 && unsafe { *ptr.add(len) } != 0 {
         len += 1;
     }
-    // SAFETY: `len` code units up to NUL are readable.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    String::from_utf16_lossy(slice)
+    // SAFETY: `len` code units up to NUL are readable within `buffer`.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
 static LEGACY_PDH: Mutex<PdhGpuSampler> = Mutex::new(PdhGpuSampler::new());
@@ -818,6 +892,11 @@ impl PerfMonitorHost {
     /// Returns `VnCoreError::Failure` if `postcard` encoding fails.
     pub fn encode_logs_postcard(&self, is_service: bool) -> Result<Vec<u8>, VnCoreError> {
         self.core.lock().encode_logs_postcard(is_service)
+    }
+
+    /// Reads the latest diagnostic alert without copying the log ring.
+    pub fn latest_health_alert(&self) -> u8 {
+        self.core.lock().latest_health_alert()
     }
 
     /// Returns a cloned snapshot of logs.

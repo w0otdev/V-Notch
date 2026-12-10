@@ -7,13 +7,14 @@
 
 use vnotch_core::glass::{
     BackdropOptics, BackdropSampleRect, DynamicFresnelInput, DynamicFresnelStep, FrameSubmitQuery,
-    GlassInteractionState, GlassMapParams, HorizontalBlurRegion, RefractGatherConfig,
-    RefractionLutParams, SamplingMarginParams, VerticalBlurRegion, analyze_backdrop_samples,
-    box_blur_horizontal, box_blur_horizontal_parallel, build_refraction_lut, build_refraction_rows,
-    build_refraction_rows_parallel, clamp_capture_origin, compute_capture_interval_ms,
-    compute_cpu_rim_opacities, compute_rim_width, compute_sampling_margin, compute_squircle_lut,
-    edge_bend_gain, frame_fingerprint_fnv1a, gaussian_box_radii, refraction_amplitude,
-    sample_backdrop_optics, should_submit_frame, step_dynamic_fresnel,
+    GlassInteractionState, GlassMapOpticsExt, GlassMapParams, HorizontalBlurRegion,
+    RefractGatherConfig, RefractionLutParams, SamplingMarginParams, VerticalBlurRegion,
+    analyze_backdrop_samples, box_blur_horizontal, box_blur_horizontal_parallel,
+    build_refraction_lut, build_refraction_rows_parallel_with_ext, build_refraction_rows_with_ext,
+    clamp_capture_origin, compute_capture_interval_ms, compute_cpu_rim_opacities,
+    compute_rim_width, compute_sampling_margin, compute_squircle_lut, edge_bend_gain,
+    frame_fingerprint_fnv1a, gaussian_box_radii, generate_micro_grain_pbgra32,
+    refraction_amplitude, sample_backdrop_optics, should_submit_frame, step_dynamic_fresnel,
 };
 
 use super::pods::{
@@ -217,6 +218,20 @@ pub(crate) fn build_refraction_rows_inner(
     y_range: Option<(i32, i32)>,
     out_map: *mut i32,
 ) -> Result<(), VnStatus> {
+    build_refraction_rows_inner_ext(
+        (params, GlassMapOpticsExt::default()),
+        (lut, lut_len),
+        y_range,
+        out_map,
+    )
+}
+
+pub(crate) fn build_refraction_rows_inner_ext(
+    (params, ext): (&GlassMapParams, GlassMapOpticsExt),
+    (lut, lut_len): (*const f64, i32),
+    y_range: Option<(i32, i32)>,
+    out_map: *mut i32,
+) -> Result<(), VnStatus> {
     let lut_u = usize::try_from(lut_len).map_err(|_| VnStatus::InvalidArg)?;
     if !valid_ptr(lut) || !valid_mut_ptr(out_map) || lut_u <= 1 {
         return Err(VnStatus::InvalidArg);
@@ -238,8 +253,10 @@ pub(crate) fn build_refraction_rows_inner(
         )
     };
     match y_range {
-        Some(r) => build_refraction_rows(params, lut_s, r, map_s),
-        None => build_refraction_rows_parallel(params, lut_s, map_s),
+        Some(r) => build_refraction_rows_with_ext((params, ext), lut_s, r, map_s),
+        None => crate::sys::runtime::with_glass_pool(|| {
+            build_refraction_rows_parallel_with_ext(params, ext, lut_s, map_s)
+        }),
     }
     .map_err(|ref e| map_core_err(e))
 }
@@ -359,7 +376,7 @@ pub(crate) fn box_blur_horizontal_inner(
         )
     };
     if parallel {
-        box_blur_horizontal_parallel(src_s, dst_s, reg)
+        crate::sys::runtime::with_glass_pool(|| box_blur_horizontal_parallel(src_s, dst_s, reg))
     } else {
         box_blur_horizontal(src_s, dst_s, reg)
     }
@@ -520,6 +537,76 @@ pub extern "system" fn vn_glass_box_blur_v2(
     })
 }
 
+/// Runs the capture blur passes using the caller's reusable BGRA buffers.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_glass_blur_frame_v2(
+    src: *const u8,
+    dst: *mut u8,
+    scratch: *mut u8,
+    w: i32,
+    h: i32,
+    radii: *const i32,
+    passes: i32,
+) -> i32 {
+    use crate::exports::m07::{check_slice_ro, ensure_all_disjoint, read_slice_strict};
+
+    ffi_guard(|| {
+        if w <= 0 || h <= 0 || src.is_null() || dst.is_null() || scratch.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        let bytes = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or(VnStatus::InvalidArg)?;
+        ensure_all_disjoint(&[
+            (src.addr(), bytes),
+            (dst.addr(), bytes),
+            (scratch.addr(), bytes),
+            (radii.addr(), check_slice_ro(radii, passes)?),
+        ])?;
+        let mut input = src;
+        let max_radius = (w.min(h) / 2).max(1);
+        for &requested in read_slice_strict(radii, passes)? {
+            let radius = requested.clamp(0, max_radius);
+            if radius == 0 {
+                continue;
+            }
+            blur_capture_pass((input, scratch, dst), [w, h], radius)?;
+            input = dst;
+        }
+        if input == src {
+            // SAFETY: The caller supplies full frames, checked disjoint above.
+            unsafe { core::ptr::copy_nonoverlapping(src, dst, bytes) };
+        }
+        Ok(())
+    })
+}
+
+fn blur_capture_pass(
+    buffers: (*const u8, *mut u8, *mut u8),
+    dims: [i32; 2],
+    radius: i32,
+) -> Result<(), VnStatus> {
+    let (input, scratch, dst) = buffers;
+    let [w, h] = dims;
+    let horizontal = HorizontalBlurRegion {
+        w,
+        radius,
+        y0: 0,
+        y1: h,
+    };
+    let vertical = VerticalBlurRegion {
+        w,
+        h,
+        radius,
+        x0: 0,
+        x1: w,
+    };
+    box_blur_horizontal_inner(input, scratch, horizontal, true)?;
+    box_blur_vertical_inner(scratch, dst, vertical, true)
+}
+
 /// Full-frame `rayon` refraction map builder (`vn_glass_build_refraction_map_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_glass_build_refraction_map_v2(
@@ -531,6 +618,26 @@ pub extern "system" fn vn_glass_build_refraction_map_v2(
     ffi_guard(|| {
         let p = map_params_from_v2(&read_req(params)?);
         build_refraction_rows_inner(&p, (lut, lut_len), None, out_map)
+    })
+}
+
+/// Full-frame `rayon` refraction map builder with superellipse power and top-center distortion anchoring (`vn_glass_build_refraction_map_v3`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_glass_build_refraction_map_v3(
+    params: *const VnGlassMapParamsV2,
+    power_factor: f64,
+    anchor_top_center: u8,
+    lut: *const f64,
+    lut_len: i32,
+    out_map: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        let p = map_params_from_v2(&read_req(params)?);
+        let ext = GlassMapOpticsExt {
+            power_factor,
+            anchor_top_center_distortion: anchor_top_center != 0,
+        };
+        build_refraction_rows_inner_ext((&p, ext), (lut, lut_len), None, out_map)
     })
 }
 
@@ -969,5 +1076,23 @@ pub extern "system" fn vn_glass_compute_sampling_margin_v2(
             edge_bend: r.edge_bend,
         });
         write_mut(out_margin, margin)
+    })
+}
+
+/// Fills a caller-owned `PBGRA32` tile buffer with deterministic triangular micro-grain (`vn_glass_generate_grain_pbgra32_v2`).
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_glass_generate_grain_pbgra32_v2(
+    out_pixels: *mut u32,
+    pixel_count: u32,
+    seed: u64,
+) -> i32 {
+    ffi_guard(|| {
+        if pixel_count == 0 || !valid_mut_ptr(out_pixels) {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: `out_pixels` validated non-null and aligned for `u32`; caller owns `pixel_count` pixels.
+        let dst = unsafe { core::slice::from_raw_parts_mut(out_pixels, pixel_count as usize) };
+        generate_micro_grain_pbgra32(dst, seed);
+        Ok(())
     })
 }

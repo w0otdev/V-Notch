@@ -44,9 +44,8 @@ public partial class SettingsWindow
         EnableAiUsageCheck.IsChecked = _settings.EnableAiUsageMonitoring;
         TrackCodexUsageCheck.IsChecked = _settings.TrackCodexUsage;
         TrackClaudeUsageCheck.IsChecked = _settings.TrackClaudeUsage;
-        AiUsageCodexBrowseButton.ToolTip = _settings.CodexUsageExecutable;
         LoadAiUsageCustomization(_settings);
-        UpdateAiUsageStatusSummary();
+        if (!_isLoadingSettings) UpdateAiUsageStatusSummary();
     }
 
     private void ReadAiUsageSettings(NotchSettings snapshot)
@@ -76,7 +75,7 @@ public partial class SettingsWindow
         AiUsageAdvancedTitle.Text = Loc.Get("aiUsage.advanced");
         LocalizeAiUsageCustomization();
         AiUsageSettingsPreview.Present();
-        UpdateAiUsageStatusSummary();
+        if (PanelAiUsage.IsVisible) UpdateAiUsageStatusSummary();
     }
 
     private void UpdateAiUsageStatusSummary()
@@ -96,14 +95,14 @@ public partial class SettingsWindow
             codexStatus = Loc.Get("aiUsage.state." + codex.State);
         AiUsageCodexStatus.Text = codexStatus;
 
-        AiUsageClaudeStatus.Text = claude.State == AiUsageState.Ready
+        AiUsageClaudeStatus.Text = claude.State == AiUsageState.Ready && !claudeSetup.NeedsRepair
             ? FormatAiUsageAccountStatus(claude)
             : claude.State is AiUsageState.Disabled or AiUsageState.Loading or AiUsageState.PrivacyBlocked
                 ? Loc.Get("aiUsage.state." + claude.State)
                 : VNotch.Controls.AiUsageNotchView.ResolveStatusDisplay(claude, claudeSetup, out _);
-        AiUsageClaudeConnectButton.Content = Loc.Get(claudeSetup.MatchesBridgeCommand ? "aiUsage.statusConnected" : "aiUsage.install");
-        AiUsageClaudeConnectButton.IsEnabled = !claudeSetup.MatchesBridgeCommand;
-        AiUsageClaudeConnectButton.Visibility = claudeSetup.MatchesBridgeCommand ? Visibility.Collapsed : Visibility.Visible;
+        AiUsageClaudeConnectButton.Content = Loc.Get(claudeSetup.IsConnected ? "aiUsage.statusConnected" : "aiUsage.install");
+        AiUsageClaudeConnectButton.IsEnabled = !claudeSetup.IsConnected;
+        AiUsageClaudeConnectButton.Visibility = claudeSetup.IsConnected ? Visibility.Collapsed : Visibility.Visible;
         AiUsageClaudeRemoveButton.IsEnabled = claudeSetup.MatchesBridgeCommand;
         TrackCodexUsageCheck.IsEnabled = TrackClaudeUsageCheck.IsEnabled = EnableAiUsageCheck.IsChecked == true;
         AiUsageQuotaRow.Visibility = EnableAiUsageCheck.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
@@ -170,7 +169,6 @@ public partial class SettingsWindow
         var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "Codex executable|codex.exe|Executable files|*.exe", CheckFileExists = true };
         if (dialog.ShowDialog(this) != true) return;
         _settings.CodexUsageExecutable = dialog.FileName;
-        AiUsageCodexBrowseButton.ToolTip = dialog.FileName;
         PushLivePreview();
         UpdateAiUsageStatusSummary();
     }
@@ -178,7 +176,6 @@ public partial class SettingsWindow
     internal void AiUsageCodexAuto_Click(object sender, RoutedEventArgs e)
     {
         _settings.CodexUsageExecutable = "";
-        AiUsageCodexBrowseButton.ToolTip = null;
         PushLivePreview();
         UpdateAiUsageStatusSummary();
     }
