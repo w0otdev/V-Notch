@@ -462,6 +462,34 @@ fn chat_repo_actor_dpapi_crud_and_recovery() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg_attr(miri, ignore)]
+#[test]
+fn chat_save_returns_each_write_result_with_a_full_event_queue() {
+    use crate::events::EventQueue;
+    use crate::sys::m09::{chat_repo::ChatRepoActor, events::SpotlightEvent};
+
+    let root = std::env::temp_dir().join(format!("vn_chat_ack_{}", std::process::id()));
+    let events = std::sync::Arc::new(EventQueue::new(1, 0, 0));
+    events
+        .push(SpotlightEvent::AiStreamDelta {
+            request_id: 1,
+            delta: "busy".into(),
+        })
+        .unwrap();
+    let repo = ChatRepoActor::open(&events, &root.to_string_lossy(), None).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let chat = format!(r#"{{"Id":"{id}","Draft":"saved"}}"#);
+    let chat_dir = root.join(id);
+    std::fs::write(&chat_dir, b"blocks directory creation").unwrap();
+    assert!(repo.save_json(&chat).is_err());
+    std::fs::remove_file(&chat_dir).unwrap();
+    repo.save_json(&chat).unwrap();
+    assert!(chat_dir.join("index.enc").is_file());
+    repo.flush().unwrap();
+    drop(repo);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn verify_chat_crud_cycle(repo: i64) {
     let id = "0123456789abcdef0123456789abcdef";
     let chat = format!(

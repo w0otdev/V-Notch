@@ -79,6 +79,7 @@ update_loc.py
 update_settings.ps1
 *.md
 !/README.md
+!/CHANGELOG.md
 /docs
 !/docs/
 /docs/*

@@ -23,6 +23,10 @@ const ACTOR_CHANNEL_CAP: usize = 128;
 const SHUTDOWN_WAIT_SECS: u64 = 5;
 
 enum ActorCmd {
+    Save {
+        chat: SpotlightSavedChat,
+        reply: oneshot::Sender<Result<(), VnCoreError>>,
+    },
     DrainSaves,
     List {
         offset: i32,
@@ -120,6 +124,24 @@ impl ChatRepoActor {
         before: i32,
         count: i32,
     ) -> Result<Vec<u8>, VnCoreError> {
+        let opt = self.load(chat_id, before, count)?;
+        let Some(chat) = opt else {
+            return Ok(Vec::new());
+        };
+        postcard::to_allocvec(&chat)
+            .map_err(|e| VnCoreError::Failure(format!("postcard encode failed: {e}")))
+    }
+
+    /// Loads messages without restricting provider-specific JSON fields.
+    ///
+    /// # Errors
+    /// Returns a validation, actor, or storage error.
+    pub fn load(
+        &self,
+        chat_id: &str,
+        before: i32,
+        count: i32,
+    ) -> Result<Option<SpotlightSavedChat>, VnCoreError> {
         validate_guid_n(chat_id)?;
         let before_u = usize::try_from(before.max(0)).unwrap_or(0);
         let count_u =
@@ -131,12 +153,7 @@ impl ChatRepoActor {
             count: count_u,
             reply: reply_tx,
         })?;
-        let opt = await_reply(reply_rx)??;
-        let Some(chat) = opt else {
-            return Ok(Vec::new());
-        };
-        postcard::to_allocvec(&chat)
-            .map_err(|e| VnCoreError::Failure(format!("postcard encode failed: {e}")))
+        await_reply(reply_rx)?
     }
 
     /// Returns JSON [`ChatSummary`] for the latest non-empty chat matching `(provider, model)` (`""` if none).
@@ -156,6 +173,19 @@ impl ChatRepoActor {
         };
         serde_json::to_string(&item)
             .map_err(|e| VnCoreError::Failure(format!("latest serialize failed: {e}")))
+    }
+
+    /// Persists this exact snapshot and returns its disk result directly to the caller.
+    ///
+    /// # Errors
+    /// Returns a validation, actor, or storage error.
+    pub fn save_json(&self, json: &str) -> Result<(), VnCoreError> {
+        let chat: SpotlightSavedChat = serde_json::from_str(json)
+            .map_err(|_| VnCoreError::InvalidArg("malformed SpotlightSavedChat JSON"))?;
+        validate_guid_n(&chat.id)?;
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(ActorCmd::Save { chat, reply })?;
+        await_reply(rx)?
     }
 
     /// Enqueues a chat snapshot into the `64`-slot coalescing queue and wakes the serial writer.
@@ -305,6 +335,9 @@ fn handle_actor_cmd(
     cmd: ActorCmd,
 ) -> bool {
     match cmd {
+        ActorCmd::Save { chat, reply } => {
+            let _ = reply.send(store.save_chat(&chat));
+        }
         ActorCmd::DrainSaves => drain_save_queue(store, save_queue, events),
         ActorCmd::Delete { id, reply } => {
             let _ = reply.send(store.delete(&id));

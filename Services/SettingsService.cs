@@ -38,8 +38,8 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
     private readonly Action<string> _apiKeySaveWarning;
     private readonly SettingsStoreSafeHandle _store;
     private readonly Lock _saveGate = new();
-    private readonly Channel<SaveWorkItem> _saveChannel = Channel.CreateUnbounded<SaveWorkItem>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly Channel<SaveWorkItem> _saveChannel = Channel.CreateBounded<SaveWorkItem>(
+        new BoundedChannelOptions(32) { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
     private Task? _saveWorkerTask;
     private volatile bool _disposed;
 
@@ -95,7 +95,10 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             ThrowIfDisposed();
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _saveWorkerTask ??= Task.Run(ProcessSaveQueueAsync);
-            if (!_saveChannel.Writer.TryWrite(new SaveWorkItem(settings.Clone(), keepExistingBackup, tcs)))
+            // Reserve capacity before cloning. Holding the producer gate keeps the snapshot
+            // at call time and lets the independent reader drain a saturated queue.
+            if (!_saveChannel.Writer.WaitToWriteAsync().AsTask().GetAwaiter().GetResult() ||
+                !_saveChannel.Writer.TryWrite(new SaveWorkItem(settings.Clone(), keepExistingBackup, tcs)))
             {
                 throw new ObjectDisposedException(nameof(SettingsService));
             }

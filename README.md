@@ -184,7 +184,7 @@ V-Notch runs on 64-bit Windows 10 build 19041 or later, or Windows 11. It requir
 <details>
 <summary><strong>Build with GitHub Actions</strong></summary>
 
-The `Release Installer` workflow runs automatically via `workflow_run` after `CI` succeeds on `main` (or `master` and `v*` release branches). For `main` pushes, it publishes a beta release tag `v<version>-beta.<run>.<attempt>` containing both `V-Notch-Setup.exe` (framework-dependent) and `V-Notch-Setup-SelfContained.exe` (self-contained), plus `.sha256`, `.manifest.json`, `.sig`, and `checksums.txt`.
+The `Release Installer` workflow runs automatically via `workflow_run` after `CI` succeeds on `main`, `master`, or a stable tag matching `v<Version>` from `V-Notch.csproj`. For pushes to `main` or `master`, it publishes a beta release tag `v<version>-beta.<run>.<attempt>` containing both `V-Notch-Setup.exe` (framework-dependent) and `V-Notch-Setup-SelfContained.exe` (self-contained), plus `.sha256`, `.manifest.json`, `.sig`, and `checksums.txt`.
 
 Stable and beta installers published by GitHub Actions require a publicly trusted Authenticode code-signing certificate. Configure `VNOTCH_CODE_SIGNING_PFX_BASE64`, `VNOTCH_CODE_SIGNING_PASSWORD`, and `VNOTCH_CODE_SIGNING_THUMBPRINT` in the GitHub `code-signing` environment. Both the build job and the update-manifest job extract `vnotch_rust.dll` from each installer and verify that the installer and DLL have valid, timestamped signatures from the same certificate.
 

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.IO;
 using System.Text.Json;
 using VNotch.Interop;
@@ -12,8 +11,6 @@ internal sealed class SpotlightChatStore : IChatRepository, IDisposable
     private readonly bool _ownsChannel;
     private readonly string _storeDir;
     private readonly string _legacyPath;
-    private readonly ConcurrentDictionary<string, List<TaskCompletionSource>> _saveWaiters = new(StringComparer.Ordinal);
-    private readonly IDisposable _subscription;
     private ChatRepoHandle? _repo;
     private bool _disposed;
 
@@ -33,7 +30,6 @@ internal sealed class SpotlightChatStore : IChatRepository, IDisposable
         _ownsChannel = ownsChannel;
         _legacyPath = path ?? Path.Combine(AppPaths.LocalAppDataRoot, "spotlight-chats.enc");
         _storeDir = _legacyPath + ".store";
-        _subscription = _channel.Subscribe(OnChannelEvent);
     }
 
     public Task<ChatPage> ListAsync(int offset, int count, CancellationToken cancellation = default) =>
@@ -74,34 +70,12 @@ internal sealed class SpotlightChatStore : IChatRepository, IDisposable
     {
         ArgumentNullException.ThrowIfNull(chat);
         cancellation.ThrowIfCancellationRequested();
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        List<TaskCompletionSource> waiters = _saveWaiters.GetOrAdd(chat.Id, static _ => []);
-        lock (waiters)
-        {
-            waiters.Add(tcs);
-        }
-
         string json = SerializeChat(chat);
-        using IDisposable activity = _channel.BeginActivity();
-        try
+        await Task.Run(() =>
         {
-            int status = await Task.Run(() =>
-            {
-                int rc = EnsureRepo().TrySave(json, out bool queued);
-                return rc == (int)NativeStatus.Ok && !queued ? (int)NativeStatus.Failure : rc;
-            }, cancellation).ConfigureAwait(false);
+            int status = EnsureRepo().TrySave(json);
             ThrowOnError(status, nameof(ChatRepoHandle.TrySave));
-            await tcs.Task.WaitAsync(cancellation).ConfigureAwait(false);
-        }
-        catch
-        {
-            lock (waiters)
-            {
-                waiters.Remove(tcs);
-            }
-
-            throw;
-        }
+        }, cancellation).ConfigureAwait(false);
     }
 
     public Task DeleteAsync(string id, CancellationToken cancellation = default) =>
@@ -150,21 +124,6 @@ internal sealed class SpotlightChatStore : IChatRepository, IDisposable
             _repo = null;
         }
 
-        _subscription.Dispose();
-        foreach (KeyValuePair<string, List<TaskCompletionSource>> pair in _saveWaiters)
-        {
-            lock (pair.Value)
-            {
-                foreach (TaskCompletionSource tcs in pair.Value)
-                {
-                    tcs.TrySetCanceled();
-                }
-
-                pair.Value.Clear();
-            }
-        }
-
-        _saveWaiters.Clear();
         repo?.Dispose();
         if (_ownsChannel)
         {
@@ -186,44 +145,6 @@ internal sealed class SpotlightChatStore : IChatRepository, IDisposable
             ThrowOnError(status, nameof(ChatRepoHandle.TryCreate));
             _repo = created!;
             return _repo;
-        }
-    }
-
-    private void OnChannelEvent(string kind, JsonElement ev)
-    {
-        if (!string.Equals(kind, "chatSaved", StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        string? chatId = ev.TryGetProperty("chat_id", out JsonElement idProp) ? idProp.GetString() : null;
-        if (string.IsNullOrEmpty(chatId) || !_saveWaiters.TryGetValue(chatId, out List<TaskCompletionSource>? waiters))
-        {
-            return;
-        }
-
-        bool ok = ev.TryGetProperty("ok", out JsonElement okProp) && okProp.GetBoolean();
-        string? error = ev.TryGetProperty("error", out JsonElement errProp) && errProp.ValueKind == JsonValueKind.String
-            ? errProp.GetString()
-            : null;
-
-        TaskCompletionSource[] pending;
-        lock (waiters)
-        {
-            pending = [.. waiters];
-            waiters.Clear();
-        }
-
-        foreach (TaskCompletionSource tcs in pending)
-        {
-            if (ok)
-            {
-                tcs.TrySetResult();
-            }
-            else
-            {
-                tcs.TrySetException(new IOException(error ?? "Chat persistence failed."));
-            }
         }
     }
 

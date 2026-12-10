@@ -15,7 +15,8 @@ use crate::error::VnCoreError;
 use crate::seam::{Clock, FileReparseInspector, FileReplacer, SecretProtector};
 
 use super::archive::{
-    ScannedEntry, extract_archive_directory, metadata_modified_unix_secs, pack_directory_entries,
+    HashingWriter, ScannedEntry, extract_archive_directory, metadata_modified_unix_secs,
+    pack_directory_entries,
 };
 use super::blob::{
     PublicBlobReader, copy_file_to_public_blob, copy_public_blob_to_plain_file,
@@ -182,6 +183,7 @@ struct PersistedEntryOutcome {
 
 enum WrittenEntryOutcome {
     Persisted(Box<PersistedEntryOutcome>),
+    Duplicate(Box<ClipboardImportResult>),
     AllAttachmentsFailed { failed_count: i32 },
 }
 
@@ -810,17 +812,12 @@ impl ClipboardStore {
             now_ticks,
         };
         if let Some(existing) = self.find_dedup_match(&dedup, req.paths) {
-            let updated = self.commit_duplicate_import(existing, &dedup)?;
-            return Ok((
-                ClipboardImportResult {
-                    entry: Some(updated.clone()),
-                    byte_size: updated.byte_size,
-                    imported_count: i32::from(!req.paths.is_empty()),
-                    entries: vec![updated],
-                    ..ClipboardImportResult::default()
-                },
-                Vec::new(),
-            ));
+            let result = self.commit_duplicate_import(
+                existing,
+                &dedup,
+                (i32::from(!req.paths.is_empty()), 0),
+            )?;
+            return Ok((result, Vec::new()));
         }
         self.persist_new_entry(&PendingEntry {
             id: EntryId::new_random()?,
@@ -851,6 +848,12 @@ impl ClipboardStore {
         };
         let persisted = match outcome {
             WrittenEntryOutcome::Persisted(p) => *p,
+            WrittenEntryOutcome::Duplicate(result) => {
+                fs::remove_dir_all(&entry_dir).map_err(|e| {
+                    VnCoreError::Failure(format!("discard duplicate attachments: {e}"))
+                })?;
+                return Ok((*result, Vec::new()));
+            }
             WrittenEntryOutcome::AllAttachmentsFailed { failed_count } => {
                 let _ = fs::remove_dir_all(&entry_dir);
                 return Ok((
@@ -904,6 +907,18 @@ impl ClipboardStore {
                 failed_count: att.failed_count,
             });
         }
+        let fingerprint = if att.files.is_empty() {
+            pending.fingerprint.to_owned()
+        } else {
+            self.attachment_fingerprint(entry_dir, pending, &att)?
+        };
+        let pending = &PendingEntry {
+            fingerprint: &fingerprint,
+            ..*pending
+        };
+        if let Some(result) = self.commit_attachment_duplicate(pending, &att)? {
+            return Ok(WrittenEntryOutcome::Duplicate(Box::new(result)));
+        }
         let preview_png = self.resolve_preview_png(
             pending.capture,
             &att.files,
@@ -922,6 +937,71 @@ impl ClipboardStore {
         )))
     }
 
+    fn commit_attachment_duplicate(
+        &mut self,
+        pending: &PendingEntry<'_>,
+        att: &StoredAttachments<'_>,
+    ) -> Result<Option<ClipboardImportResult>, VnCoreError> {
+        if att.files.is_empty() {
+            return Ok(None);
+        }
+        let Some(existing) = self
+            .index
+            .find_duplicate(pending.fingerprint, pending.to_personal)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let query = DedupQuery {
+            capture: pending.capture,
+            kind: pending.kind,
+            fingerprint: pending.fingerprint,
+            paths: pending.paths,
+            to_personal: pending.to_personal,
+            now_ticks: pending.now_ticks,
+        };
+        self.commit_duplicate_import(existing, &query, (att.imported_count, att.failed_count))
+            .map(Some)
+    }
+
+    fn attachment_fingerprint(
+        &self,
+        entry_dir: &Path,
+        pending: &PendingEntry<'_>,
+        att: &StoredAttachments<'_>,
+    ) -> Result<String, VnCoreError> {
+        let mut hash = Sha256::new();
+        hash.update(compute_fingerprint(
+            pending.capture,
+            ClipboardKind::File,
+            &att.imported_paths,
+            att.total_bytes,
+        ));
+        hash.update(Sha256::digest(pending.capture.rtf.as_bytes()));
+        if let Some(png) = &pending.capture.image_png {
+            hash.update(Sha256::digest(png));
+        }
+        // Read the encrypted snapshot through the same readers as export. A source can change during import.
+        for file in &att.files {
+            hash.update([u8::from(file.is_directory)]);
+            let mut sink = std::io::sink();
+            let mut content = HashingWriter::new(&mut sink);
+            if pending.to_personal {
+                let path = entry_dir.join(format!("{}.enc", file.stored_name));
+                copy_zeroized_stream(&mut self.vault.open_attachment_read(&path)?, &mut content)?;
+            } else {
+                let key = self.optional_public_blob_key()?;
+                let path = entry_dir.join(&file.stored_name);
+                copy_zeroized_stream(
+                    &mut PublicBlobReader::open(&path, key.as_deref())?,
+                    &mut content,
+                )?;
+            }
+            hash.update(content.finalize_hash());
+        }
+        Ok(format!("files-v2:{}", hex_upper(&hash.finalize())))
+    }
+
     fn finalize_entry_write(
         &mut self,
         entry_dir: &Path,
@@ -938,22 +1018,7 @@ impl ClipboardStore {
         } else {
             pending.byte_size
         };
-        let fp = if att.failed_count > 0 {
-            compute_fingerprint(pending.capture, kind, &att.imported_paths, total_bytes)
-        } else {
-            pending.fingerprint.to_owned()
-        };
-        let effective_pending = PendingEntry {
-            id: pending.id,
-            capture: pending.capture,
-            kind,
-            paths: pending.paths,
-            byte_size: pending.byte_size,
-            fingerprint: &fp,
-            to_personal: pending.to_personal,
-            now_ticks: pending.now_ticks,
-            prune_mode: pending.prune_mode,
-        };
+        let effective_pending = PendingEntry { kind, ..*pending };
         let entry = build_entry_metadata(&effective_pending, &att.files, total_bytes);
         self.write_entry_records(entry_dir, &entry, pending.capture, &att.files)?;
         if let Some(png) = preview_png {
@@ -1210,7 +1275,9 @@ impl ClipboardStore {
     }
 
     fn find_dedup_match(&self, q: &DedupQuery<'_>, paths: &[&str]) -> Option<ClipboardEntry> {
-        if let Some(dup) = self.index.find_duplicate(q.fingerprint, q.to_personal) {
+        if paths.is_empty()
+            && let Some(dup) = self.index.find_duplicate(q.fingerprint, q.to_personal)
+        {
             return Some(dup.clone());
         }
         if q.kind == ClipboardKind::Image && !q.to_personal && paths.len() <= 1 {
@@ -1246,7 +1313,7 @@ impl ClipboardStore {
             return None;
         }
         let content = self.read_content(recent.id).ok()?;
-        if content.files.len() > 1 {
+        if content.files.len() > 1 || (!paths.is_empty() && !content.files.is_empty()) {
             return None;
         }
         let incoming = resolve_incoming_image_fingerprint(q)?;
@@ -1282,7 +1349,8 @@ impl ClipboardStore {
         &mut self,
         mut entry: ClipboardEntry,
         q: &DedupQuery<'_>,
-    ) -> Result<ClipboardEntry, VnCoreError> {
+        counts: (i32, i32),
+    ) -> Result<ClipboardImportResult, VnCoreError> {
         if entry.is_personal && !self.is_vault_unlocked() {
             return Err(VnCoreError::Unauthorized("Personal vault is locked"));
         }
@@ -1316,7 +1384,7 @@ impl ClipboardStore {
         }
         entry.sensitivity_version = DETECTOR_VERSION;
         self.save_updated_entry(&entry)?;
-        Ok(entry)
+        Ok(duplicate_import_result(entry, counts))
     }
 
     /// Toggles pin state and persists `entry.json` + `.sensitive.utc`.
@@ -1412,17 +1480,31 @@ impl ClipboardStore {
     /// # Errors
     /// Returns [`VnCoreError`] if directory deletion fails.
     pub fn delete_entry(&mut self, id: EntryId) -> Result<bool, VnCoreError> {
-        let Some(removed) = self.index.remove(id) else {
-            return Ok(false);
-        };
-        self.search_cache.remove(id);
-        self.preview_cache.remove(id, removed.is_personal);
-        let dir = self.entry_dir(id, removed.is_personal);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)
-                .map_err(|e| VnCoreError::Failure(format!("delete entry dir: {e}")))?;
+        let pending_name = format!("delete-{}", id.to_n_string());
+        if let Some(personal) = self.index.get(id).map(|entry| entry.is_personal) {
+            let dir = self.entry_dir(id, personal);
+            let pending = dir.with_file_name(&pending_name);
+            match fs::rename(&dir, &pending) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(VnCoreError::Failure(format!(
+                        "stage entry for deletion: {e}"
+                    )));
+                }
+            }
+            let _ = self.index.remove(id);
+            self.search_cache.remove(id);
+            self.preview_cache.remove(id, personal);
+            remove_pending_delete(&pending)?;
+            return Ok(true);
         }
-        Ok(true)
+        for base in [self.public_dir(), self.personal_dir()] {
+            if remove_pending_delete(&base.join(&pending_name))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Deletes multiple entries in one pass and returns the IDs that were removed.
@@ -1449,7 +1531,7 @@ impl ClipboardStore {
         let allowed: Vec<_> = ids
             .iter()
             .copied()
-            .filter(|id| self.can_empty_tray_entry(*id))
+            .filter(|id| self.index.get(*id).is_none() || self.can_empty_tray_entry(*id))
             .collect();
         self.delete_entries(&allowed)
     }
@@ -1514,7 +1596,16 @@ impl ClipboardStore {
     /// # Errors
     /// Returns [`VnCoreError`] on deletion failure.
     pub fn clear_unpinned_public_ids(&mut self) -> Result<Vec<EntryId>, VnCoreError> {
-        let ids = self.empty_tray_ids(usize::MAX);
+        let mut ids = self.empty_tray_ids(usize::MAX);
+        let entries = fs::read_dir(self.public_dir())
+            .map_err(|e| VnCoreError::Failure(format!("list pending clipboard deletions: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| VnCoreError::Failure(format!("list clipboard entry: {e}")))?;
+            if let Some(id) = pending_delete_id(&entry.path()) {
+                ids.push(id);
+            }
+        }
         self.delete_entries(&ids)
     }
 
@@ -2152,7 +2243,10 @@ impl ClipboardStore {
             };
             for item in iter.flatten() {
                 let path = item.path();
-                if path.is_dir() && path.join(".moving").exists() {
+                if pending_delete_id(&path).is_some() {
+                    // A sharing violation leaves the tombstone for the next retry.
+                    let _ = remove_pending_delete(&path);
+                } else if path.is_dir() && path.join(".moving").exists() {
                     let _ = fs::remove_dir_all(&path);
                 }
             }
@@ -2538,6 +2632,31 @@ fn hex_upper(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
+}
+
+fn duplicate_import_result(entry: ClipboardEntry, counts: (i32, i32)) -> ClipboardImportResult {
+    ClipboardImportResult {
+        byte_size: entry.byte_size,
+        entry: Some(entry.clone()),
+        entries: vec![entry],
+        imported_count: counts.0,
+        failed_count: counts.1,
+        ..ClipboardImportResult::default()
+    }
+}
+
+fn pending_delete_id(path: &Path) -> Option<EntryId> {
+    EntryId::parse_str(path.file_name()?.to_str()?.strip_prefix("delete-")?)
+}
+
+fn remove_pending_delete(path: &Path) -> Result<bool, VnCoreError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(VnCoreError::Failure(format!(
+            "delete staged clipboard entry: {e}"
+        ))),
+    }
 }
 
 fn resolve_staging_trash_pair(

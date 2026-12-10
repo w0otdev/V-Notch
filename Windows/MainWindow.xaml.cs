@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -494,6 +495,13 @@ public partial class MainWindow : Window
         else DisableKeyboardInput();
     }
 
+    internal void RecordCurrentVersion()
+    {
+        if (_settings.LastRunVersion == AppVersion.Current) return;
+        _settings.LastRunVersion = AppVersion.Current;
+        _settingsService.SaveAsync(_settings).SafeFireAndForget("POST-UPDATE-SAVE");
+    }
+
     private void ResolveSettingsMonitor()
     {
         if (string.IsNullOrEmpty(_settings.MonitorDeviceId))
@@ -679,7 +687,7 @@ public partial class MainWindow : Window
     internal Task CleanupAsync()
     {
         PerformCleanup();
-        return _clipboardShutdown;
+        return Task.WhenAll(_clipboardShutdown, _spotlightController.ShutdownAsync());
     }
 
     private void PerformCleanup()
@@ -2494,11 +2502,12 @@ public partial class MainWindow : Window
         App.RequestShutdownAsync().SafeFireAndForget("APP-SHUTDOWN");
     }
 
+    internal Func<ProcessStartInfo, Process?> StartRestartProcess { private get; set; } = Process.Start;
+
     private void Restart_Click(object sender, RoutedEventArgs e)
     {
         if (IsGreetingInteractionBlocked) return;
-        CleanupBeforeShutdown();
-        App.RestartApplication();
+        App.RestartApplication(StartRestartProcess);
     }
 
     private void CleanupBeforeShutdown()

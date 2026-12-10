@@ -6,7 +6,10 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using Microsoft.Extensions.DependencyInjection;
+using VNotch.Controllers;
 using VNotch.Controls;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Spotlight;
@@ -18,6 +21,50 @@ namespace VNotch.Tests;
 public sealed class SpotlightAiPresentationTests
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AppExitPersistsTheFinalDraftBeforeDisposingLazyServices(bool closeHostFirst) =>
+        Run(true, async ct =>
+        {
+            LiquidGlassSpotlightTests.CreateApplicationResources();
+            using var directory = new TempFolder();
+            string path = System.IO.Path.Combine(directory.Path, "chats.enc");
+            var services = new ServiceCollection();
+            ServiceConfigurator.ConfigureServices(services);
+            services.AddSingleton<IChatRepository>(sp => new SpotlightChatStore(sp.GetRequiredService<SpotlightSessionChannel>(), path));
+            services.AddSingleton(sp => new SpotlightSearchService(sp.GetRequiredService<SpotlightSessionChannel>(),
+                ownsChannel: false, usagePath: System.IO.Path.Combine(directory.Path, "usage.json")));
+            await using var provider = services.BuildServiceProvider();
+            var controller = Assert.IsType<SpotlightController>(provider.GetRequiredService<ISpotlightController>());
+            var host = new BackgroundWindow();
+            try
+            {
+                var settings = Settings();
+                settings.EnableSpotlight = true;
+                settings.SaveAiChatHistory = true;
+                controller.Initialize(host, settings);
+                var window = provider.GetRequiredService<SpotlightWindow>();
+                window.SuppressForegroundActivationForTests = true;
+                BackgroundTestWindows.ProtectInput(window);
+                controller.ToggleSpotlight();
+                await Field<Task>(window, "_historyLoadTask").WaitAsync(ct);
+                Field<List<SpotlightAiMessage>>(window, "_aiHistory").Add(new("assistant", "previous turn"));
+                Set(window, "_aiMode", true);
+                window.SearchBox.Text = "draft typed just before exit";
+                string id = Field<string>(window, "_chatId");
+                if (closeHostFirst) host.Close();
+
+                App.DisposeServicesOnExit(provider);
+                using var reader = new SpotlightChatStore(path);
+                Assert.Equal("draft typed just before exit", (await reader.LoadAsync(id))!.Draft);
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
 
     [Theory]
     [InlineData(false)]

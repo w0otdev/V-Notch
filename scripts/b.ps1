@@ -71,9 +71,9 @@ if ($TestedNativeArtifactDirectory) {
     if (Test-Path -LiteralPath $uninstallBinary -PathType Leaf) {
         $nativeArguments += "-p:VNotchUninstallArtifactPath=$uninstallBinary"
     }
-    # Stage the pinned Lite runtime separately.
-    & (Join-Path $scriptDir 'Build-TranslationRuntime.ps1') -Root $repoRoot
 }
+
+& (Join-Path $scriptDir 'Build-TranslationRuntime.ps1') -Root $repoRoot
 
 # Runtime Unicode Box-Drawing & Status Glyphs (7-bit ASCII source safe for PS 5.1 & PS 7)
 $gTopLeft = [char]0x256D
@@ -249,6 +249,11 @@ if (-not (Test-Path -LiteralPath "$publishDir\vnotch_rust.dll")) {
 }
 if (-not (Test-Path -LiteralPath "$publishDir\uninstall.exe")) {
     throw 'Published uninstall.exe is missing from the release output directory.'
+}
+foreach ($name in @('VNotch.Translation.dll', 'ctranslate2.dll', 'libiomp5md.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $publishDir "translation/$name") -PathType Leaf)) {
+        throw "Published translation runtime is missing $name."
+    }
 }
 $appExeHash = (Get-FileHash -Algorithm SHA256 "$publishDir\V-Notch.exe").Hash.ToLowerInvariant()
 Set-Content -Path "$publishDir\V-Notch.exe.sha256" -Value "$appExeHash  V-Notch.exe"

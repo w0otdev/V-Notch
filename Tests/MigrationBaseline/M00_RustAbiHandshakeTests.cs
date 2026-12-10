@@ -15,7 +15,7 @@ public sealed partial class M00_RustAbiHandshakeTests
     private const uint ExpectedCapabilitiesSize = 24;
     private const int ExpectedOwnedBytesSize = 16;
     private const uint ExpectedAbiMajor = 2;
-    private const uint ExpectedRustAbiMinor = 3;
+    private const uint ExpectedRustAbiMinor = 4;
     private const uint ExpectedRustBackendId = 2;
     private const int SafeHandleIterations = 1000;
 

@@ -13,7 +13,7 @@ internal static class NativeAbi
     internal const string RustLibraryName = "vnotch_rust.dll";
     private const string ShortRustLibraryName = "vnotch_rust";
     private const uint AbiMajorVersion = 2;
-    private const uint AbiMinMinorVersion = 3;
+    private const uint AbiMinMinorVersion = 4;
     private const uint AbiRegistryHandleVersion = 1;
     private const uint AbiStatusVersion = 1;
     private const uint RustBackendId = 2;

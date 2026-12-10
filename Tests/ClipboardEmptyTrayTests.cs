@@ -56,6 +56,29 @@ public sealed class ClipboardEmptyTrayTests
         Assert.Equal("protection combination 0", (await reopened.GetContentAsync(recopy.Id)).Text);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LockedEntryIsFullyRemovedOnRetry(bool emptyTray)
+    {
+        using var fixture = new Fixture();
+        using var store = new ClipboardHistoryStore(fixture.Root);
+        await store.InitializeAsync();
+        var entry = (await store.ImportAsync(new ClipboardCapture { Text = "retry delete" })).Entry!;
+        string folder = Path.Combine(fixture.Root, "items", entry.Id.ToString("N"));
+        Task Delete() => emptyTray ? store.EmptyTrayAsync([entry.Id]) : store.DeleteAsync(entry.Id);
+        using (File.Open(Path.Combine(folder, "content.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await Assert.ThrowsAsync<IOException>(Delete);
+            if (Directory.Exists(folder))
+                Assert.Equal("retry delete", (await store.GetContentAsync(entry.Id)).Text);
+        }
+        await Delete();
+        Assert.Null(store.GetEntry(entry.Id));
+        Assert.False(Directory.Exists(folder));
+        Assert.Empty(Directory.GetFiles(fixture.Root, "content.json", SearchOption.AllDirectories));
+    }
+
     [Fact]
     public async Task EmptyTrayRechecksQueuedProtectionChangesAndOnlyDeletesConfirmedIds()
     {
