@@ -40,14 +40,14 @@ public sealed class MediaPlaybackViewTests
                     {
                         row.UpdateLayout();
                         Assert.Equal((double)width, row.ActualWidth);
-                        // Capture viewport coordinates without the row's offset in its parent layout.
+                        // An absolute VisualBrush viewbox includes the row's offset in its parent.
                         var viewport = new Rect(row.RenderSize);
                         var visual = new DrawingVisual();
                         using (var context = visual.RenderOpen())
                         {
                             context.DrawRectangle(new VisualBrush(row)
                             {
-                                Viewbox = viewport,
+                                Viewbox = Rect.Offset(viewport, VisualTreeHelper.GetOffset(row)),
                                 ViewboxUnits = BrushMappingMode.Absolute,
                                 Stretch = Stretch.Fill
                             }, null, viewport);
