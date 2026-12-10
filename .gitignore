@@ -99,6 +99,7 @@ update_settings.ps1
 !/docs/licenses/DirectML-1.15.4.txt
 !/docs/licenses/Hardcodet.NotifyIcon.Wpf-MIT.txt
 !/docs/licenses/ThinkingOrbs-MIT.txt
+!/docs/licenses/PhosphorIcons-MIT.txt
 /.agents
 # Ignore ad-hoc tools, retaining the reproducible benchmark/stress runners
 /Tools/*

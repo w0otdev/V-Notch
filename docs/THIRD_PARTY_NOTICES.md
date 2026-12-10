@@ -42,6 +42,17 @@ as `licenses/ThinkingOrbs-MIT.txt`.
 
 ## SVG and icon assets
 
+Spotlight's file, folder, application fallback and calculator vectors in
+`UI/SpotlightSolidIcons.cs` use the filled paths from
+[Phosphor Icons](https://github.com/phosphor-icons/core/tree/2b75f3ad12b420c9504ef05df8d2564a28f8500e/assets/fill)
+at revision `2b75f3ad12b420c9504ef05df8d2564a28f8500e`, retrieved December 10, 2026:
+`file`, `file-code`, `file-text`, `file-zip`, `file-pdf`, `file-image`, `file-audio`,
+`file-video`, `folder`, `app-window` and `calculator` (each `*-fill.svg`). The SVG
+paths are unchanged, scaled from a 256-unit viewport to the existing 24-unit WPF
+icon canvas and rendered in the existing foreground color. Copyright (c) 2023
+Phosphor Icons, MIT; the complete license ships as `licenses/PhosphorIcons-MIT.txt`.
+These are open-source alternatives, not Apple's SF Symbols.
+
 `Assets/*.svg` and `Services/icons/*.svg` include locally modified vector
 assets and brand marks. Files identifying SVG Repo retain their SVG Repo source
 comment. Brand marks remain trademarks of their respective owners; no endorsement

@@ -196,7 +196,7 @@ public sealed class SpotlightSearchPresentationTests
     [InlineData(1, 8, true)]
     [InlineData(8, 1, false)]
     [InlineData(8, 1, true)]
-    public void InstantResultsCanFinishGrowingWhileDeferredSearchIsPending(int initialCount, int count, bool reducedMotion) => SharedStaTestRunner.RunAsync(async ct =>
+    public void InstantResultsResizeToContentWhileDeferredSearchIsPending(int initialCount, int count, bool reducedMotion) => SharedStaTestRunner.RunAsync(async ct =>
     {
         bool previous = AnimationConfig.ReduceMotion;
         AnimationConfig.SetReduceMotion(reducedMotion);
@@ -212,6 +212,10 @@ public sealed class SpotlightSearchPresentationTests
             window.SearchBox.Text = "ba";
             await WpfFrameWaiter.UntilAsync(() => vm.Results.Count == initialCount, "first instant results published", ct);
             await WpfFrameWaiter.NextAsync(ct);
+            await WpfFrameWaiter.UntilAsync(() => !window.ContentRegion.HasAnimatedProperties
+                && !Field<bool>(window, "_contentResizeQueued")
+                && window.ContentRegion.ActualHeight + 1 >= window.ResultsList.DesiredSize.Height,
+                "first instant results resize settled", ct);
             window.SearchBox.Text = "back";
             await WpfFrameWaiter.UntilAsync(() => vm.Results.Count == count && vm.Results[0].Title.StartsWith("back")
                 && deferred.Request != null, "replacement instant results published", ct);
@@ -224,6 +228,9 @@ public sealed class SpotlightSearchPresentationTests
                 $"First result clipped while deferred search is pending: row bottom={bounds.Bottom}, region={window.ContentRegion.ActualHeight}");
             Assert.True(window.ContentRegion.ActualHeight + 1 >= window.ResultsList.DesiredSize.Height,
                 "The viewport must grow to fit the published results before deferred search finishes.");
+            double naturalHeight = (double)typeof(SpotlightWindow).GetMethod("MeasureTargetContentHeight", Private)!
+                .Invoke(window, null)!;
+            Assert.InRange(window.ContentRegion.ActualHeight, naturalHeight - 1, naturalHeight + 1);
             Assert.True(vm.IsSearching);
             deferred.Request!.SetResult(Array.Empty<SpotlightSearchItem>());
             await WpfFrameWaiter.UntilAsync(() => !vm.IsSearching && !window.ContentRegion.ClipToBounds,

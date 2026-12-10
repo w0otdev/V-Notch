@@ -47,7 +47,7 @@ internal readonly struct SpotlightResultPresentation(SpotlightSearchItem item)
 
             if (item.Subtitle.StartsWith("spotlight.", StringComparison.Ordinal))
             {
-                return Loc.Get(item.Subtitle);
+                return Loc.Get(item.Subtitle == "spotlight.kind.system" ? "spotlight.system.tools" : item.Subtitle);
             }
 
             if (!Path.IsPathFullyQualified(item.Subtitle))
@@ -87,6 +87,10 @@ internal readonly struct SpotlightResultPresentation(SpotlightSearchItem item)
     }
 
     public Geometry? SolidIcon => SpotlightSolidIcons.Get(item);
+
+    public bool PreferSolidIcon => SolidIcon != null
+        && (item.Kind is SpotlightResultKind.Settings or SpotlightResultKind.SystemAction
+            || (item.Kind == SpotlightResultKind.File && SpotlightSolidIcons.PreferFileTypeIcon(item.Target)));
 
     public string Glyph => SpotlightSystemCatalog.Find(item.Target)?.Glyph ?? (item.Kind switch
     {

@@ -787,7 +787,7 @@ fn score_system_commands(norm_query: &str, targets: &[String]) -> Vec<SpotlightS
                 format!("spotlight.system.{}", entry.key),
                 target.clone(),
             )
-            .with_subtitle("spotlight.kind.system");
+            .with_subtitle("spotlight.system.tools");
             item.score = score;
             out.push(item);
         }

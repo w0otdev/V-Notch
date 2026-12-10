@@ -1,6 +1,9 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using VNotch.Models;
 using VNotch.Services.Spotlight;
@@ -74,6 +77,53 @@ public sealed class SpotlightIconHydrationTests : IDisposable
         // Selection must remain on item 2
         Assert.Equal("app:2", vm.SelectedResult.Id);
         Assert.Same(bitmap, vm.Results[1].Icon);
+    }
+
+    [Theory]
+    [InlineData(SpotlightResultKind.File, "naive.rs", true)]
+    [InlineData(SpotlightResultKind.File, "notes.txt", true)]
+    [InlineData(SpotlightResultKind.File, "photo.png", false)]
+    [InlineData(SpotlightResultKind.Application, "sample.exe", false)]
+    public void FileVectorsAndHydratedIconsNeverOverlap(SpotlightResultKind kind, string name, bool preferVector) =>
+        SharedStaTestRunner.RunAsync(async ct =>
+        {
+            var item = new SpotlightSearchItem("icon", kind, name, "fixture", @"C:\missing\" + name);
+            using var fixture = new SpotlightWindowFixture(new NotchSettings(), searchBackend: new TestBackend(item));
+            var window = fixture.Window;
+            window.ShowSpotlight();
+            window.SearchBox.Text = name;
+            await WpfFrameWaiter.UntilAsync(() => window.ResultsList.ItemContainerGenerator.ContainerFromIndex(0) != null,
+                "icon result rendered", ct);
+            window.UpdateLayout();
+            var row = (ListBoxItem)window.ResultsList.ItemContainerGenerator.ContainerFromIndex(0);
+            var presenter = FindVisual<ContentPresenter>(row)!;
+            var native = (Image)window.ResultsList.ItemTemplate.FindName("NativeResultIcon", presenter);
+            var solid = (Viewbox)window.ResultsList.ItemTemplate.FindName("SolidResultIcon", presenter);
+            Assert.Equal(Visibility.Visible, solid.Visibility);
+
+            var bitmap = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgr32, null, new byte[4], 4);
+            bitmap.Freeze();
+            item.Icon = bitmap;
+            await WpfFrameWaiter.UntilAsync(() => ReferenceEquals(native.Source, bitmap)
+                && solid.Visibility == (preferVector ? Visibility.Visible : Visibility.Collapsed),
+                "hydrated icon presentation applied", ct);
+            Assert.Equal(preferVector ? Visibility.Collapsed : Visibility.Visible, native.Visibility);
+
+            typeof(SpotlightWindow).GetMethod("BindQuickActionsHeader",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(window, [item]);
+            Assert.Equal(solid.Visibility, window.QuickActionsTargetSolidBox.Visibility);
+            Assert.Equal(native.Visibility, window.QuickActionsTargetIcon.Visibility);
+        });
+
+    private static T? FindVisual<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T match) return match;
+            if (FindVisual<T>(child) is { } descendant) return descendant;
+        }
+        return null;
     }
 
     [Fact]

@@ -470,7 +470,7 @@ public sealed class M09_SpotlightBaselineTests : IDisposable
         var filePres = new SpotlightResultPresentation(fileItem);
         Assert.Equal("readme", filePres.DisplayTitle);
         Assert.Equal(@"C:\Docs", filePres.DisplaySubtitle);
-        Assert.Null(filePres.SolidIcon);
+        Assert.NotNull(filePres.SolidIcon);
         Assert.Equal("\uE8A5", filePres.Glyph);
     }
 
