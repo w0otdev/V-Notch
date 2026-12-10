@@ -1055,12 +1055,9 @@ fn dedup_best_by_target(
     for group in batches {
         for item in group {
             let key = target_icase_key(&item.target);
-            match best_by_target.get_mut(&key) {
-                Some(existing) if item.score > existing.score => *existing = item,
-                None => {
-                    best_by_target.insert(key, item);
-                }
-                _ => {}
+            let existing = best_by_target.entry(key).or_insert(item);
+            if item.score > existing.score {
+                *existing = item;
             }
         }
     }
@@ -1135,6 +1132,24 @@ mod tests {
         assert_eq!(merged[0].id, "a:high");
         assert_eq!(merged[1].id, "b:1");
         assert_eq!(merge_provider_batches(&[vec![]], 0), Vec::new());
+    }
+
+    #[test]
+    fn merge_keeps_first_target_when_scores_tie() {
+        for (first_target, later_target) in [
+            (r"C:\x\alpha.txt", r"C:\X\ALPHA.TXT"),
+            (r"C:\x\Đèn.txt", r"c:\X\đÈN.TXT"),
+        ] {
+            let mut first =
+                SpotlightSearchItem::new("first", SpotlightResultKind::File, "Zulu", first_target);
+            first.score = 700.0;
+            let mut later =
+                SpotlightSearchItem::new("later", SpotlightResultKind::File, "Alpha", later_target);
+            later.score = first.score;
+
+            let merged = merge_provider_batches(&[vec![first.clone()], vec![later]], 10);
+            assert_eq!(merged, vec![first]);
+        }
     }
 
     #[test]
