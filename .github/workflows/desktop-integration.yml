@@ -75,6 +75,8 @@ jobs:
       # identity, keeping visible tests disabled on local and self-hosted machines.
       - name: Test (desktop integration)
         shell: pwsh
+        env:
+          VNOTCH_TEST_GITHUB_TOKEN: ${{ github.token }}
         run: >-
           dotnet test Tests/VNotch.Tests.csproj --configuration Release --no-build --no-restore
           --settings Tests/Desktop.runsettings --results-directory artifacts/desktop-test-results

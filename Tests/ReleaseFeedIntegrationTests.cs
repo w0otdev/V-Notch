@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -147,7 +148,8 @@ public sealed class ReleaseFeedIntegrationTests(ITestOutputHelper output)
     {
         var privacy = new NetworkPrivacy();
         privacy.Apply(new() { EnableLocalOnlyMode = false });
-        using var client = new HttpClient(privacy.CreateHandler(NetworkFeature.Updates, new SingleEndpointOutage(atomUnavailable)
+        using var client = new HttpClient(privacy.CreateHandler(NetworkFeature.Updates, new SingleEndpointOutage(
+            atomUnavailable, output, Environment.GetEnvironmentVariable("VNOTCH_TEST_GITHUB_TOKEN"))
         {
             InnerHandler = NetworkPrivacy.CreateHttpHandler()
         }))
@@ -165,6 +167,39 @@ public sealed class ReleaseFeedIntegrationTests(ITestOutputHelper output)
         var latest = await updater.CheckForUpdatesAsync(forceRefresh: true);
         Assert.NotNull(latest);
         output.WriteLine($"Loaded {releases.Count} live releases. Installed {updater.CurrentVersion}, checked {latest.Version}.");
+    }
+
+    [Fact]
+    public async Task CiTokenAllowsReleaseRequestsWhenAnonymousApiIsRateLimited()
+    {
+        using var client = new HttpClient(new SingleEndpointOutage(true, output, "fixture-github-token")
+        {
+            InnerHandler = new Handler(request => request.Headers.Authorization?.ToString() == "Bearer fixture-github-token"
+                ? new(HttpStatusCode.OK)
+                : new(HttpStatusCode.Forbidden))
+        });
+        using var response = await client.GetAsync("https://api.github.com/repos/w0otdev/V-Notch/releases?per_page=12&page=1");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("https://github.com/w0otdev/V-Notch/releases/download/v99.1.0/V-Notch-Setup.exe.manifest.json", "fixture-github-token")]
+    [InlineData("https://api.github.com.example.invalid/repos/w0otdev/V-Notch/releases", "fixture-github-token")]
+    [InlineData("https://api.github.com/repos/other/project/releases", "fixture-github-token")]
+    [InlineData("http://api.github.com/repos/w0otdev/V-Notch/releases", "fixture-github-token")]
+    [InlineData("https://api.github.com/repos/w0otdev/V-Notch/releases", null)]
+    public async Task CiApiTokenIsScopedToOfficialReleaseRequests(string url, string? token)
+    {
+        using var client = new HttpClient(new SingleEndpointOutage(true, output, token)
+        {
+            InnerHandler = new Handler(request =>
+            {
+                Assert.Null(request.Headers.Authorization);
+                return new(HttpStatusCode.OK);
+            })
+        });
+        using var response = await client.GetAsync(url);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
     private static List<MarkdownIrOp> ExtractTopLevelBlockStarts(List<MarkdownIrOp> ops)
@@ -194,15 +229,34 @@ public sealed class ReleaseFeedIntegrationTests(ITestOutputHelper output)
         return blocks;
     }
 
-    private sealed class SingleEndpointOutage(bool atomUnavailable) : DelegatingHandler
+    private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> reply) : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(reply(request));
+    }
+
+    private sealed class SingleEndpointOutage(bool atomUnavailable, ITestOutputHelper output, string? githubToken = null) : DelegatingHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (atomUnavailable && request.RequestUri!.AbsolutePath.EndsWith("/releases.atom", StringComparison.Ordinal))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             if (!atomUnavailable && request.RequestUri!.Host == "api.github.com")
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
-            return base.SendAsync(request, cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+
+            // Keep the workflow token on the release API, including when the updater follows redirects.
+            if (request.RequestUri!.Scheme == Uri.UriSchemeHttps
+                && request.RequestUri.Host == "api.github.com"
+                && request.RequestUri.AbsolutePath == "/repos/w0otdev/V-Notch/releases"
+                && !string.IsNullOrWhiteSpace(githubToken))
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", githubToken);
+
+            var response = await base.SendAsync(request, cancellationToken);
+            output.WriteLine($"{request.Method} {request.RequestUri} returned {(int)response.StatusCode} ({response.StatusCode}).");
+            foreach (string header in new[] { "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After" })
+                if (response.Headers.TryGetValues(header, out var values))
+                    output.WriteLine($"{header} = {string.Join(", ", values)}");
+            return response;
         }
     }
 }
