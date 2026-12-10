@@ -257,9 +257,14 @@ public partial class MainWindow
 
         // The HWND includes transparent room for expanded views. Probe only the
         // notch at rest so an interrupted slide cannot change the occlusion result.
-        Rect bounds = NotchBorder.TransformToAncestor(this)
+        // Content can be laid out before the Window template attaches it to the
+        // visual tree. In that state the content root is the available ancestor,
+        // and its own render translation is not part of the descendant transform.
+        bool attachedToWindow = IsAncestorOf(NotchBorder);
+        Visual ancestor = attachedToWindow ? this : DesktopRevealRoot;
+        Rect bounds = NotchBorder.TransformToAncestor(ancestor)
             .TransformBounds(new Rect(0, 0, NotchBorder.ActualWidth, NotchBorder.ActualHeight));
-        bounds.Offset(0, -DesktopRevealTranslate.Y - NotchContainerTranslate.Y);
+        bounds.Offset(0, -NotchContainerTranslate.Y - (attachedToWindow ? DesktopRevealTranslate.Y : 0));
         return bounds;
     }
 
