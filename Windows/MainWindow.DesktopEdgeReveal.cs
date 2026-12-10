@@ -17,6 +17,7 @@ public partial class MainWindow
     private bool _isDesktopEdgePromoted = true;
     private bool _desktopPromotionPending;
     private bool _desktopDemotionPending;
+    private bool _desktopRevealCloaked;
     private int _desktopRevealAnimationVersion;
     private UiScheduledTimer? _desktopDemotionDelayTimer;
     private EventHandler? _desktopTransparentFrameHandler;
@@ -200,7 +201,7 @@ public partial class MainWindow
 
     private void ScheduleDesktopLayerDemotion()
     {
-        if (_desktopDemotionPending) return;
+        if (_desktopPromotionPending || _desktopDemotionPending) return;
 
         _desktopDemotionDelayTimer ??= new UiScheduledTimer(
             DesktopDemotionDelay,
@@ -208,7 +209,7 @@ public partial class MainWindow
             (_, _) =>
             {
                 _desktopDemotionDelayTimer?.Stop();
-                if (_cleanedUp || !_isDesktopEdgePromoted) return;
+                if (_cleanedUp || !_isDesktopEdgePromoted || _desktopPromotionPending) return;
 
                 // Check live WPF input state before demotion so active panels, drags,
                 // or fields do not disappear behind foreground applications.
@@ -238,11 +239,44 @@ public partial class MainWindow
     private Task<bool> IsNotchObscuredByAnyWindowAsync()
     {
         IntPtr notchHwnd = _hwnd;
+        Rect bounds = GetDesktopRevealBounds();
+        if (notchHwnd == IntPtr.Zero || bounds.IsEmpty)
+            return Task.FromResult(false);
+
+        // Capture WPF geometry on the UI thread before probing external windows.
+        var screenBounds = new Rect(PointToScreen(bounds.TopLeft), PointToScreen(bounds.BottomRight));
         // Keep the current frame visible while probing. Assuming a stale result
         // means "obscured" made a notch on the desktop blink off before revealing.
-        return notchHwnd == IntPtr.Zero
-            ? Task.FromResult(false)
-            : Task.Run(() => ProbeNotchObscuredByAnyWindow(notchHwnd));
+        return Task.Run(() => ProbeNotchObscuredByAnyWindow(notchHwnd, screenBounds));
+    }
+
+    internal Rect GetDesktopRevealBounds()
+    {
+        if (NotchBorder.ActualWidth <= 0 || NotchBorder.ActualHeight <= 0)
+            return Rect.Empty;
+
+        // The HWND includes transparent room for expanded views. Probe only the
+        // notch at rest so an interrupted slide cannot change the occlusion result.
+        Rect bounds = NotchBorder.TransformToAncestor(this)
+            .TransformBounds(new Rect(0, 0, NotchBorder.ActualWidth, NotchBorder.ActualHeight));
+        bounds.Offset(0, -DesktopRevealTranslate.Y - NotchContainerTranslate.Y);
+        return bounds;
+    }
+
+    internal static bool ProbeNotchObscuredByAnyWindow(IntPtr notchHwnd, Rect bounds)
+    {
+        if (notchHwnd == IntPtr.Zero || bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0)
+            return false;
+
+        var rect = new RECT
+        {
+            Left = (int)Math.Floor(bounds.Left),
+            Top = (int)Math.Floor(bounds.Top),
+            Right = (int)Math.Ceiling(bounds.Right),
+            Bottom = (int)Math.Ceiling(bounds.Bottom)
+        };
+        return PlatformShellNative.vn_desktop_edge_probe_notch_rect_obscured(
+            notchHwnd, in rect, out byte obscured) == (int)NativeStatus.Ok && obscured != 0;
     }
 
     internal static bool ProbeNotchObscuredByAnyWindow(IntPtr notchHwnd)
@@ -269,6 +303,7 @@ public partial class MainWindow
         CancelScheduledDesktopDemotion();
         _desktopPromotionPending = true;
         int version = ++_desktopRevealAnimationVersion;
+        TraceDesktopReveal("promotion-requested");
         PromoteFromDesktopLayerAsync(version).SafeFireAndForget("DESKTOP-REVEAL");
     }
 
@@ -276,6 +311,7 @@ public partial class MainWindow
     {
         bool obscured = await IsNotchObscuredByAnyWindowAsync();
         if (!IsDesktopRevealCurrent(version) || !_desktopPromotionPending) return;
+        TraceDesktopReveal(obscured ? "promotion-obscured" : "promotion-unobscured");
 
         if (!obscured || !IsEffectivelyNotchVisible)
         {
@@ -283,31 +319,37 @@ public partial class MainWindow
             _desktopDemotionPending = false;
             _isDesktopEdgePromoted = true;
             ConfigureOverlayWindow();
+            TraceDesktopReveal("promoted-without-animation");
             SetDesktopRevealOpacityImmediate(1);
             return;
         }
 
         _desktopDemotionPending = false;
+        SetDesktopRevealCloaked(true);
         SetDesktopRevealOpacityImmediate(0);
         DesktopRevealTranslate.Y = -NotchVisibilitySlideDistance;
 
         QueueAfterDesktopTransparentFrame(() =>
         {
-            _desktopPromotionPending = false;
             _isDesktopEdgePromoted = true;
             ConfigureOverlayWindow();
-            CompleteDesktopLayerChangeAsync(_desktopRevealAnimationVersion, revealing: true)
-                .SafeFireAndForget("DESKTOP-REVEAL");
+            TraceDesktopReveal("promoted-awaiting-compositor");
+            // A Rendering event is not a native surface-present acknowledgement.
+            // Keep the old desktop surface cloaked until the promoted HWND has rendered.
+            QueueAfterDesktopTransparentFrame(() =>
+                CompleteDesktopLayerChangeAsync(_desktopRevealAnimationVersion, revealing: true)
+                    .SafeFireAndForget("DESKTOP-REVEAL"));
         });
     }
 
     private void DemoteToDesktopLayerWithFade()
     {
-        if (_desktopDemotionPending) return;
+        if (_desktopPromotionPending || _desktopDemotionPending) return;
         CancelScheduledDesktopDemotion();
 
         _desktopDemotionPending = true;
         int version = ++_desktopRevealAnimationVersion;
+        TraceDesktopReveal("demotion-requested");
         DemoteToDesktopLayerAsync(version).SafeFireAndForget("DESKTOP-REVEAL");
     }
 
@@ -315,21 +357,25 @@ public partial class MainWindow
     {
         bool obscured = await IsNotchObscuredByAnyWindowAsync();
         if (!IsDesktopRevealCurrent(version) || !_desktopDemotionPending) return;
+        TraceDesktopReveal(obscured ? "demotion-obscured" : "demotion-unobscured");
 
         if (!obscured || !IsEffectivelyNotchVisible)
         {
             _desktopDemotionPending = false;
             _isDesktopEdgePromoted = false;
             ConfigureOverlayWindow();
+            TraceDesktopReveal("demoted-without-animation");
             SetDesktopRevealOpacityImmediate(1);
             return;
         }
 
         AnimateDesktopReveal(revealing: false, () => QueueAfterDesktopTransparentFrame(() =>
         {
+            SetDesktopRevealCloaked(true);
             _desktopDemotionPending = false;
             _isDesktopEdgePromoted = false;
             ConfigureOverlayWindow();
+            TraceDesktopReveal("demoted-awaiting-compositor");
             CompleteDesktopLayerChangeAsync(_desktopRevealAnimationVersion, revealing: false)
                 .SafeFireAndForget("DESKTOP-REVEAL");
         }));
@@ -338,6 +384,35 @@ public partial class MainWindow
     private bool IsDesktopRevealCurrent(int version) =>
         !_cleanedUp && version == _desktopRevealAnimationVersion;
 
+    private void TraceDesktopReveal(string phase) =>
+        RuntimeLog.Debug("DESKTOP-REVEAL",
+            $"{phase}: version={_desktopRevealAnimationVersion} promoted={_isDesktopEdgePromoted} " +
+            $"promotionPending={_desktopPromotionPending} demotionPending={_desktopDemotionPending} " +
+            $"pointerInZone={_desktopPointerInHoverZone} y={DesktopRevealTranslate.Y:F2} " +
+            $"opacity={DesktopRevealRoot.Opacity:F3} cloaked={_desktopRevealCloaked}");
+
+    private void SetDesktopRevealCloaked(bool cloaked)
+    {
+        if (_desktopRevealCloaked == cloaked) return;
+        if (_hwnd == IntPtr.Zero)
+        {
+            _desktopRevealCloaked = false;
+            return;
+        }
+
+        // DWM keeps composing a cloaked HWND without exposing its cached frame
+        // when SetWindowPos moves it above other applications.
+        int value = cloaked ? 1 : 0;
+        int result = DwmSetWindowAttributeInt(_hwnd, DWMWA_CLOAK, ref value);
+        if (result < 0)
+        {
+            RuntimeLog.Warn("DESKTOP-REVEAL", $"Could not set native cloak={cloaked}: HRESULT=0x{result:X8}");
+            return;
+        }
+        _desktopRevealCloaked = cloaked;
+        TraceDesktopReveal(cloaked ? "native-surface-cloaked" : "native-surface-uncloaked");
+    }
+
     private void QueueAfterDesktopTransparentFrame(Action completed)
     {
         DetachDesktopTransparentFrameHandler();
@@ -345,8 +420,8 @@ public partial class MainWindow
         TimeSpan? firstFrame = null;
         _desktopTransparentFrameHandler = (_, args) =>
         {
-            // Rendering can run more than once for one frame. Only a distinct
-            // frame guarantees the previous transparent surface was submitted.
+            // Rendering can run more than once for one frame. Wait for distinct
+            // passes; the native cloak separately guards the surface presentation.
             if (args is not RenderingEventArgs rendering) return;
             if (firstFrame == null)
             {
@@ -367,24 +442,42 @@ public partial class MainWindow
         if (_hwnd != IntPtr.Zero) await Task.Run(() => DwmFlush());
         if (!IsDesktopRevealCurrent(version)
             || _isDesktopEdgePromoted != revealing
-            || _desktopPromotionPending || _desktopDemotionPending) return;
+            || (!revealing && _desktopPromotionPending) || _desktopDemotionPending) return;
 
-        if (revealing) AnimateDesktopReveal(revealing: true);
+        if (revealing)
+        {
+            SetDesktopRevealCloaked(false);
+            AnimateDesktopPromotion();
+        }
         else SetDesktopRevealOpacityImmediate(1);
+    }
+
+    private void AnimateDesktopPromotion()
+    {
+        // Keep promotion armed through the compositor wait and the whole slide,
+        // otherwise a hover/focus recheck can demote and reveal the notch again.
+        _desktopPromotionPending = true;
+        AnimateDesktopReveal(revealing: true, () =>
+        {
+            _desktopPromotionPending = false;
+            ScheduleDesktopLayerDemotionIfIdle();
+        });
     }
 
     private void CancelDesktopLayerDemotion()
     {
+        TraceDesktopReveal("demotion-cancelled");
         _desktopDemotionPending = false;
         DetachDesktopTransparentFrameHandler();
-        AnimateDesktopReveal(revealing: true);
+        AnimateDesktopPromotion();
         EnsureTopmost(force: true);
     }
 
     private void CancelPendingDesktopPromotion()
     {
-        if (!_desktopPromotionPending) return;
+        if (!_desktopPromotionPending || _isDesktopEdgePromoted) return;
 
+        TraceDesktopReveal("promotion-cancelled");
         _desktopPromotionPending = false;
         DetachDesktopTransparentFrameHandler();
         _desktopRevealAnimationVersion++;
@@ -438,6 +531,7 @@ public partial class MainWindow
         DesktopRevealRoot.Opacity = opacity;
         DesktopRevealTranslate.BeginAnimation(TranslateTransform.YProperty, null);
         DesktopRevealTranslate.Y = 0;
+        if (opacity > 0) SetDesktopRevealCloaked(false);
     }
 
     private static TimeSpan DesktopRevealDuration(int milliseconds) =>
@@ -451,6 +545,7 @@ public partial class MainWindow
         AnimateDesktopRevealOpacity(revealing ? 1 : 0,
             revealing ? NotchRevealFadeDurationMs : NotchHideFadeDurationMs, null);
         int version = _desktopRevealAnimationVersion;
+        TraceDesktopReveal(revealing ? "reveal-animation-started" : "hide-animation-started");
         DesktopRevealTranslate.BeginAnimation(TranslateTransform.YProperty, null);
         DesktopRevealTranslate.Y = fromY;
         var animation = new DoubleAnimation(fromY, targetY,
@@ -465,6 +560,7 @@ public partial class MainWindow
             if (!IsDesktopRevealCurrent(version)) return;
             DesktopRevealTranslate.Y = targetY;
             DesktopRevealTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            TraceDesktopReveal(revealing ? "reveal-animation-completed" : "hide-animation-completed");
             completed?.Invoke();
         };
         DesktopRevealTranslate.BeginAnimation(TranslateTransform.YProperty, animation, HandoffBehavior.SnapshotAndReplace);

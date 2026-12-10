@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -11,9 +12,143 @@ using Xunit;
 namespace VNotch.Tests;
 
 [Collection("Localization")]
-public sealed class MainWindowDesktopRevealTests
+public sealed partial class MainWindowDesktopRevealTests
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
+    [Theory]
+    [InlineData("CancelPendingDesktopPromotion")]
+    [InlineData("ResetDesktopEdgePromotionIfDisabled")]
+    [InlineData("SetDesktopRevealOpacityImmediate")]
+    public void NativePresentationGuardIsReleasedWhenRevealIsCancelledOrReset(string action) => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(window).EnsureHandle();
+        window.ShellState.Hwnd = hwnd;
+        var originalOpacity = window.ReadLocalValue(UIElement.OpacityProperty);
+        Set(window, "_isDesktopEdgePromoted", false);
+        Set(window, "_desktopPromotionPending", true);
+        Invoke(window, "SetDesktopRevealCloaked", true);
+        Assert.Equal(0, DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, out int cloaked, sizeof(int)));
+        Assert.NotEqual(0, cloaked & 1 /* DWM_CLOAKED_APP */);
+
+        if (action == "SetDesktopRevealOpacityImmediate") Invoke(window, action, 1d);
+        else Invoke(window, action);
+
+        Assert.Equal(0, DwmGetWindowAttribute(hwnd, 14, out cloaked, sizeof(int)));
+        Assert.Equal(0, cloaked & 1);
+        Assert.Equal(originalOpacity, window.ReadLocalValue(UIElement.OpacityProperty));
+    });
+
+    [Fact]
+    public void StaleLayerCompletionCannotRemoveANewerNativePresentationGuard() => SharedStaTestRunner.RunAsync(async _ =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(window).EnsureHandle();
+        window.ShellState.Hwnd = hwnd;
+        Set(window, "_isDesktopEdgePromoted", false);
+        Invoke(window, "SetDesktopRevealOpacityImmediate", 0d);
+        int version = Field<int>(window, "_desktopRevealAnimationVersion");
+        Invoke(window, "SetDesktopRevealCloaked", true);
+        Set(window, "_desktopPromotionPending", true);
+        await (Task)Invoke(window, "CompleteDesktopLayerChangeAsync", version, false)!;
+        Assert.Equal(0, DwmGetWindowAttribute(hwnd, 14, out int cloaked, sizeof(int)));
+        Assert.NotEqual(0, cloaked & 1);
+        Invoke(window, "CancelPendingDesktopPromotion");
+        Assert.Equal(0, DwmGetWindowAttribute(hwnd, 14, out cloaked, sizeof(int)));
+        Assert.Equal(0, cloaked & 1);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepeatedVisibilityUpdatesKeepTheCurrentAnimationAndAllowReversal(bool revealing) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        Field<NotchSettings>(window, "_settings").StayBehindWindows = true;
+        Set(window, "_fullscreenSlideVisible", !revealing);
+        window.ShellState.IsHiddenByIdle = !revealing;
+        window.ApplyNotchVisibilityState();
+        int generation = Field<int>(window, "_fullscreenSlideGeneration");
+
+        for (int update = 0; update < 3; update++)
+        {
+            window.ApplyNotchVisibilityState();
+            Assert.Equal(generation, Field<int>(window, "_fullscreenSlideGeneration"));
+        }
+
+        window.ShellState.IsHiddenByIdle = revealing;
+        window.ApplyNotchVisibilityState();
+        Assert.Equal(generation + 1, Field<int>(window, "_fullscreenSlideGeneration"));
+        await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_isFullscreenSlideAnimating"),
+            "visibility reversal completes without duplicate restarts", ct);
+        Assert.Equal(revealing ? Visibility.Collapsed : Visibility.Visible, window.NotchContainer.Visibility);
+        Assert.Equal(revealing ? 0d : 1d, window.NotchContainer.Opacity);
+    });
+
+    [Fact]
+    public void DesktopPromotionStaysPendingUntilRevealFinishesWithoutRetriggering() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        Field<NotchSettings>(window, "_settings").StayBehindWindows = true;
+        Set(window, "_isDesktopEdgePromoted", true);
+        Set(window, "_desktopPromotionPending", true);
+        Set(window, "_desktopPointerInHoverZone", true);
+        Invoke(window, "SetDesktopRevealOpacityImmediate", 0d);
+        window.DesktopRevealTranslate.Y = -50;
+        await (Task)Invoke(window, "CompleteDesktopLayerChangeAsync",
+            Field<int>(window, "_desktopRevealAnimationVersion"), true)!;
+        int version = Field<int>(window, "_desktopRevealAnimationVersion");
+
+        for (int update = 0; update < 3; update++)
+        {
+            Assert.True(Field<bool>(window, "_desktopPromotionPending"));
+            Invoke(window, "ScheduleDesktopLayerDemotion");
+            Invoke(window, "DemoteToDesktopLayerWithFade");
+            Invoke(window, "CancelPendingDesktopPromotion");
+            Invoke(window, "PromoteFromDesktopLayer");
+            Assert.False(Field<bool>(window, "_desktopDemotionPending"));
+            Assert.False(Field<UiScheduledTimer?>(window, "_desktopDemotionDelayTimer")?.IsEnabled == true);
+            Assert.Equal(version, Field<int>(window, "_desktopRevealAnimationVersion"));
+        }
+
+        await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_desktopPromotionPending"),
+            "one desktop reveal completes", ct);
+        Assert.Equal(1d, window.DesktopRevealRoot.Opacity);
+        Assert.Equal(0d, window.DesktopRevealTranslate.Y);
+        Assert.False(window.DesktopRevealTranslate.HasAnimatedProperties);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DesktopProbeExcludesHostPaddingAndKeepsRestingBoundsDuringSlides(bool islandMode) => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = CreateFixture();
+        var window = fixture.Window;
+        window.NotchWrapper.Margin = new Thickness(0, islandMode ? 8 : 0, 0, 0);
+        window.DesktopRevealRoot.Measure(new Size(800, 600));
+        window.DesktopRevealRoot.Arrange(new Rect(0, 0, 800, 600));
+
+        Rect resting = window.GetDesktopRevealBounds();
+        Assert.False(resting.IsEmpty);
+        Assert.True(resting.Width > 0 && resting.Width < window.DesktopRevealRoot.ActualWidth);
+        Assert.True(resting.Height > 0 && resting.Height < window.DesktopRevealRoot.ActualHeight);
+        var windowBelowNotch = new Rect(resting.Left, resting.Bottom + 10, resting.Width, 20);
+        Assert.True(new Rect(0, 0, 800, 600).IntersectsWith(windowBelowNotch));
+        Assert.False(resting.IntersectsWith(windowBelowNotch));
+
+        window.DesktopRevealTranslate.Y = -50;
+        window.NotchContainerTranslate.Y = -30;
+        Assert.Equal(resting, window.GetDesktopRevealBounds());
+    });
 
     [Theory]
     [InlineData(0.0)]
@@ -107,6 +242,7 @@ public sealed class MainWindowDesktopRevealTests
         using var fixture = CreateFixture();
         var window = fixture.Window;
         EventHandler handler = (_, _) => throw new InvalidOperationException("Cancelled handler should be detached before rendering.");
+        Set(window, "_isDesktopEdgePromoted", false);
         Set(window, "_desktopPromotionPending", true);
         Set(window, "_desktopTransparentFrameHandler", handler);
         CompositionTarget.Rendering += handler;
