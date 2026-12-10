@@ -1,12 +1,13 @@
 //! Persistent `SpotlightSearchEngine` orchestrating `LatestQuery` single-flight generation,
-//! immediate + 75 ms deferred/fallback providers, preferences, and launch usage boosts.
+//! immediate cached results, concurrent file providers, preferences, and launch usage boosts.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,10 @@ use vnotch_core::spotlight::{
     try_normalize_search_input,
 };
 
-const SPOTLIGHT_DEFER_DELAY_MS: u64 = 75;
+const LOCAL_WALK_DEFER_DELAY_MS: u64 = 75;
+const FILE_QUERY_CACHE_CAP: usize = 8;
+const FILE_QUERY_CACHE_ITEM_CAP: usize = 200;
+const FILE_QUERY_CACHE_TTL: Duration = Duration::from_secs(2);
 
 use crate::events::EventQueue;
 use crate::sys::m03::{Win32Clock, Win32FileReplacer};
@@ -129,12 +133,74 @@ struct ParsedEngineConfig {
     has_usage: bool,
 }
 
+struct CachedFileQuery {
+    query: String,
+    cap: usize,
+    hidden_roots: Vec<String>,
+    cached_at: Instant,
+    items: Vec<SpotlightSearchItem>,
+}
+
+#[derive(Default)]
+struct FileQueryCache {
+    entries: VecDeque<CachedFileQuery>,
+}
+
+impl FileQueryCache {
+    fn get(
+        &self,
+        query: &str,
+        cap: usize,
+        hidden_roots: &[String],
+        now: Instant,
+    ) -> Option<Vec<SpotlightSearchItem>> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.query == query
+                    && entry.cap == cap
+                    && entry.hidden_roots == hidden_roots
+                    && now.saturating_duration_since(entry.cached_at) < FILE_QUERY_CACHE_TTL
+            })
+            .map(|entry| entry.items.clone())
+    }
+
+    fn insert(
+        &mut self,
+        query: &str,
+        cap: usize,
+        hidden_roots: &[String],
+        items: Vec<SpotlightSearchItem>,
+        now: Instant,
+    ) {
+        self.entries.retain(|entry| {
+            now.saturating_duration_since(entry.cached_at) < FILE_QUERY_CACHE_TTL
+                && !(entry.query == query && entry.cap == cap && entry.hidden_roots == hidden_roots)
+        });
+        self.entries.push_back(CachedFileQuery {
+            query: query.to_owned(),
+            cap,
+            hidden_roots: hidden_roots.to_vec(),
+            cached_at: now,
+            items: merge_provider_batches_with_cmp(
+                &[items],
+                FILE_QUERY_CACHE_ITEM_CAP,
+                compare_strings_linguistic_icase,
+            ),
+        });
+        while self.entries.len() > FILE_QUERY_CACHE_CAP {
+            self.entries.pop_front();
+        }
+    }
+}
+
 /// Persistent Spotlight search orchestrator (`SpotlightSearchEngine`).
 pub struct SpotlightSearchEngine {
     queue: Arc<EventQueue<SpotlightEvent>>,
     everything: Arc<EverythingIpcClient>,
     wsearch: Arc<WSearchClient>,
     app_index: RwLock<Option<Arc<AppSearchIndex>>>,
+    file_cache: Mutex<FileQueryCache>,
     state: RwLock<EngineState>,
     generation: AtomicU64,
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -157,6 +223,7 @@ impl SpotlightSearchEngine {
             everything,
             wsearch: Arc::new(WSearchClient::default()),
             app_index: RwLock::new(None),
+            file_cache: Mutex::new(FileQueryCache::default()),
             state: RwLock::new(parsed.state),
             generation: AtomicU64::new(0),
             active_cancel: Mutex::new(None),
@@ -342,22 +409,35 @@ impl SpotlightSearchEngine {
         Ok(())
     }
 
-    async fn execute_deferred_phase(&self, mut params: DeferredParams) {
-        let sleep = tokio::time::sleep(Duration::from_millis(SPOTLIGHT_DEFER_DELAY_MS));
-        tokio::select! {
-            () = sleep => {}
-            _ = params.watch_rx.changed() => { return; }
-        }
+    async fn execute_deferred_phase(&self, params: DeferredParams) {
         if self.is_stale_deferred(&params) {
             return;
         }
         let hidden = self.state.read().hidden_roots.clone();
-        let file_items = self
-            .query_file_providers_progressive(&params, &hidden)
-            .await;
+        let cached =
+            self.file_cache
+                .lock()
+                .get(&params.raw_query, params.cap, &hidden, Instant::now());
+        if let Some(items) = cached {
+            self.emit_partial_files(&params, &items);
+        }
+        // Dropping obsolete provider futures releases Everything's IPC gate and
+        // signals the Windows Search worker instead of waiting for its timeout.
+        let mut watch_rx = params.watch_rx.clone();
+        let file_items = tokio::select! {
+            items = self.query_file_providers_progressive(&params, &hidden) => items,
+            _ = watch_rx.changed() => return,
+        };
         if self.is_stale_deferred(&params) {
             return;
         }
+        self.file_cache.lock().insert(
+            &params.raw_query,
+            params.cap,
+            &hidden,
+            file_items.clone(),
+            Instant::now(),
+        );
         let merged = self.apply_boosts_and_merge(
             vec![params.immediate, file_items],
             &params.norm_query,
@@ -371,12 +451,12 @@ impl SpotlightSearchEngine {
             || self.generation.load(Ordering::Acquire) != params.generation
     }
 
-    fn emit_partial_everything(&self, params: &DeferredParams, ev_items: &[SpotlightSearchItem]) {
-        if ev_items.is_empty() || self.is_stale_deferred(params) {
+    fn emit_partial_files(&self, params: &DeferredParams, items: &[SpotlightSearchItem]) {
+        if items.is_empty() || self.is_stale_deferred(params) {
             return;
         }
         let partial = self.apply_boosts_and_merge(
-            vec![params.immediate.clone(), ev_items.to_vec()],
+            vec![params.immediate.clone(), items.to_vec()],
             &params.norm_query,
             params.cap,
         );
@@ -400,27 +480,31 @@ impl SpotlightSearchEngine {
             is_explicit_path: is_explicit_path(query),
             fetch_limit: fetch,
         };
-        let wsearch_fut = self
-            .wsearch
-            .search(&ole_params, Arc::clone(&params.cancel_flag));
-        tokio::pin!(wsearch_fut);
-        let ev_res = self
-            .everything
-            .query_default(&ev_query, search_flags, max_results)
-            .await;
-        if self.is_stale_deferred(params) {
-            return Vec::new();
-        }
-        if let Ok(rows) = ev_res {
-            let mut combined = Vec::new();
-            collect_everything_items(rows, query, hidden_roots, &mut combined);
-            self.emit_partial_everything(params, &combined);
-            if let Ok(ws_rows) = wsearch_fut.await {
-                collect_wsearch_items(ws_rows, query, hidden_roots, &mut combined);
-            }
-            return combined;
-        }
-        collect_fallback_files(params, hidden_roots, wsearch_fut).await
+        let everything = async {
+            let rows = self
+                .everything
+                .query_default(&ev_query, search_flags, max_results)
+                .await?;
+            let mut items = Vec::new();
+            collect_everything_items(rows, query, hidden_roots, &mut items);
+            Ok(items)
+        };
+        let wsearch = async {
+            let rows = self
+                .wsearch
+                .search(&ole_params, Arc::clone(&params.cancel_flag))
+                .await?;
+            let mut items = Vec::new();
+            collect_wsearch_items(rows, query, hidden_roots, &mut items);
+            Ok(items)
+        };
+        collect_file_provider_results(
+            everything,
+            wsearch,
+            run_local_walk_fallback(query, hidden_roots, params.cap, &params.cancel_flag),
+            |items| self.emit_partial_files(params, items),
+        )
+        .await
     }
 
     fn run_immediate_providers(
@@ -492,25 +576,50 @@ impl SpotlightSearchEngine {
     }
 }
 
-async fn collect_fallback_files<F>(
-    params: &DeferredParams,
-    hidden_roots: &[String],
-    wsearch_fut: F,
+async fn collect_file_provider_results<E, W, L, P>(
+    everything: E,
+    wsearch: W,
+    local_walk: L,
+    mut publish: P,
 ) -> Vec<SpotlightSearchItem>
 where
-    F: std::future::Future<Output = Result<Vec<super::wsearch_oledb::WSearchRawRow>, VnCoreError>>,
+    E: Future<Output = Result<Vec<SpotlightSearchItem>, VnCoreError>>,
+    W: Future<Output = Result<Vec<SpotlightSearchItem>, VnCoreError>>,
+    L: Future<Output = Vec<SpotlightSearchItem>>,
+    P: FnMut(&[SpotlightSearchItem]),
 {
-    let query = params.raw_query.as_str();
-    let (wsearch_outcome, walk_items) = tokio::join!(
-        wsearch_fut,
-        run_local_walk_fallback(query, hidden_roots, params.cap, &params.cancel_flag)
-    );
+    tokio::pin!(everything, wsearch, local_walk);
     let mut combined = Vec::new();
-    if let Ok(rows) = wsearch_outcome {
-        collect_wsearch_items(rows, query, hidden_roots, &mut combined);
+    let (mut everything_done, mut wsearch_done, mut walk_done) = (false, false, false);
+    let mut needs_walk = false;
+    loop {
+        let previous_len = combined.len();
+        tokio::select! {
+            result = &mut everything, if !everything_done => {
+                everything_done = true;
+                match result {
+                    Ok(items) => combined.extend(items),
+                    Err(_) => needs_walk = true,
+                }
+            }
+            result = &mut wsearch, if !wsearch_done => {
+                wsearch_done = true;
+                if let Ok(items) = result {
+                    combined.extend(items);
+                }
+            }
+            items = &mut local_walk, if needs_walk && !walk_done => {
+                walk_done = true;
+                combined.extend(items);
+            }
+        }
+        if everything_done && wsearch_done && (!needs_walk || walk_done) {
+            return combined;
+        }
+        if combined.len() > previous_len {
+            publish(&combined);
+        }
     }
-    combined.extend(walk_items);
-    combined
 }
 
 async fn run_local_walk_fallback(
@@ -519,6 +628,11 @@ async fn run_local_walk_fallback(
     cap: usize,
     cancelled: &Arc<AtomicBool>,
 ) -> Vec<SpotlightSearchItem> {
+    // Only disk traversal is debounced; indexed providers can answer immediately.
+    tokio::time::sleep(Duration::from_millis(LOCAL_WALK_DEFER_DELAY_MS)).await;
+    if cancelled.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     let local_req = LocalWalkRequest {
         query: query.to_owned(),
         roots: Vec::new(),
@@ -785,4 +899,154 @@ fn apply_prefs_op(state: &mut EngineState, op: u32, payload_json: &str) -> Resul
         _ => return Err(VnCoreError::InvalidArg("unknown prefs op")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::future::ready;
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    fn file_item(name: &str) -> SpotlightSearchItem {
+        let mut item = SpotlightSearchItem::new(
+            name,
+            SpotlightResultKind::File,
+            name,
+            format!(r"C:\Docs\{name}.txt"),
+        );
+        item.score = 500.0;
+        item
+    }
+
+    #[test]
+    fn file_cache_expires_and_respects_query_limit_and_hidden_roots() {
+        let now = Instant::now();
+        let mut cache = FileQueryCache::default();
+        let items = vec![file_item("report")];
+        cache.insert("report", 10, &[], items.clone(), now);
+
+        assert_eq!(cache.get("report", 10, &[], now), Some(items));
+        assert!(cache.get("reports", 10, &[], now).is_none());
+        assert!(cache.get("report", 20, &[], now).is_none());
+        assert!(
+            cache
+                .get("report", 10, &[r"C:\Docs".to_owned()], now)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get("report", 10, &[], now + FILE_QUERY_CACHE_TTL)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn file_cache_replaces_results_and_bounds_queries_and_items() {
+        let now = Instant::now();
+        let mut cache = FileQueryCache::default();
+        for i in 0..=FILE_QUERY_CACHE_CAP {
+            cache.insert(&format!("query{i}"), 10, &[], vec![file_item("old")], now);
+        }
+        assert_eq!(cache.entries.len(), FILE_QUERY_CACHE_CAP);
+        assert!(cache.get("query0", 10, &[], now).is_none());
+
+        let latest = format!("query{FILE_QUERY_CACHE_CAP}");
+        let mut best = file_item("best");
+        best.score = 1000.0;
+        let mut items: Vec<_> = (0..=FILE_QUERY_CACHE_ITEM_CAP)
+            .map(|i| file_item(&format!("report{i}")))
+            .collect();
+        items.push(best.clone());
+        cache.insert(&latest, 10, &[], items, now);
+        let cached = cache.get(&latest, 10, &[], now).unwrap();
+        assert_eq!(cache.entries.len(), FILE_QUERY_CACHE_CAP);
+        assert_eq!(cached.len(), FILE_QUERY_CACHE_ITEM_CAP);
+        assert_eq!(cached[0], best);
+        assert!(cached.iter().all(|item| item.id != "old"));
+    }
+
+    #[tokio::test]
+    async fn either_indexed_provider_publishes_before_the_slower_provider_finishes() {
+        for everything_first in [true, false] {
+            let (tx, rx) = oneshot::channel();
+            let mut tx = Some(tx);
+            let walk_started = Cell::new(false);
+            let fast = ready(Ok(vec![file_item("fast")]));
+            let slow = async { rx.await.unwrap() };
+            let walk = async {
+                walk_started.set(true);
+                Vec::new()
+            };
+            let publish = |items: &[SpotlightSearchItem]| {
+                assert_eq!(items, &[file_item("fast")]);
+                assert!(tx.take().unwrap().send(Ok(vec![file_item("slow")])).is_ok());
+            };
+            let combined = if everything_first {
+                collect_file_provider_results(fast, slow, walk, publish).await
+            } else {
+                collect_file_provider_results(slow, fast, walk, publish).await
+            };
+            assert_eq!(combined, vec![file_item("fast"), file_item("slow")]);
+            assert!(!walk_started.get());
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_search_publishes_before_a_slow_local_fallback() {
+        let (tx, rx) = oneshot::channel();
+        let mut tx = Some(tx);
+        let combined = collect_file_provider_results(
+            ready(Err(VnCoreError::TimedOut("everything unavailable"))),
+            ready(Ok(vec![file_item("indexed")])),
+            async { rx.await.unwrap() },
+            |items| {
+                assert_eq!(items, &[file_item("indexed")]);
+                assert!(tx.take().unwrap().send(vec![file_item("local")]).is_ok());
+            },
+        )
+        .await;
+        assert_eq!(combined, vec![file_item("indexed"), file_item("local")]);
+    }
+
+    #[tokio::test]
+    async fn local_fallback_publishes_before_a_slow_windows_search() {
+        let (tx, rx) = oneshot::channel();
+        let mut tx = Some(tx);
+        let combined = collect_file_provider_results(
+            ready(Err(VnCoreError::TimedOut("everything unavailable"))),
+            async { rx.await.unwrap() },
+            ready(vec![file_item("local")]),
+            |items| {
+                assert_eq!(items, &[file_item("local")]);
+                assert!(
+                    tx.take()
+                        .unwrap()
+                        .send(Ok(vec![file_item("indexed")]))
+                        .is_ok()
+                );
+            },
+        )
+        .await;
+        assert_eq!(combined, vec![file_item("local"), file_item("indexed")]);
+    }
+
+    #[tokio::test]
+    async fn successful_empty_everything_does_not_start_a_disk_walk() {
+        let walk_started = Cell::new(false);
+        let combined = collect_file_provider_results(
+            ready(Ok(Vec::new())),
+            ready(Ok(Vec::new())),
+            async {
+                walk_started.set(true);
+                Vec::new()
+            },
+            |_| {},
+        )
+        .await;
+        assert!(combined.is_empty());
+        assert!(!walk_started.get());
+    }
 }
