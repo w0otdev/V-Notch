@@ -73,8 +73,17 @@ public sealed partial class ZOrderManagerTests
     [Theory]
     [InlineData("Shell_TrayWnd")]
     [InlineData("Shell_SecondaryTrayWnd")]
-    public void IdleDesktopNotchTreatsOverlappingTaskbarAsDesktop(string className) => SharedStaTestRunner.Run(() =>
+    public void IdleDesktopNotchTreatsOverlappingTaskbarAsDesktop(string className)
     {
+        // Other headless interop tests can populate the native cache on the runner's desktop.
+        _ = GetDesktopLayerInsertAfter(IntPtr.Zero);
+        CheckIdleDesktopNotchTreatsOverlappingTaskbarAsDesktop(className);
+    }
+
+    private static void CheckIdleDesktopNotchTreatsOverlappingTaskbarAsDesktop(string className) => SharedStaTestRunner.Run(() =>
+    {
+        // HWNDs cached on another desktop cannot be used as insertion anchors here.
+        InvalidateDesktopHostCache();
         var notch = new BackgroundWindow { Width = 240, Height = 60, Left = -32000, Top = -32000 };
         using var bar = new ShellBar(className);
         using var manager = new ZOrderManager(() => new WindowInteropHelper(notch).Handle,
@@ -116,7 +125,7 @@ public sealed partial class ZOrderManagerTests
             CheckShellLayer(manager);
             Assert.Equal(0, GetWindowLong(hwnd, GWL_EXSTYLE) & 0x00000008);
         }
-        finally { manager.Dispose(); notch.Close(); }
+        finally { manager.Dispose(); notch.Close(); InvalidateDesktopHostCache(); }
     });
 
     private static void CheckShellLayer(ZOrderManager manager) =>
