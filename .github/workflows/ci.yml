@@ -193,12 +193,42 @@ jobs:
           key: ${{ steps.reuse-key.outputs.key }}
 
       - name: Verify source job and cached artifact hashes
-        id: reuse
+        id: cached-native
         env:
           GH_TOKEN: ${{ github.token }}
           CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
           CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
         run: python .github/scripts/ci_reuse.py check native
+
+      - name: Resolve reusable native artifacts
+        id: native-source
+        if: steps.cached-native.outputs.hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/reuse_native_artifacts.py resolve
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.native-source.outputs.run-id != ''
+        with:
+          name: tested-native
+          path: rust/target/release
+          run-id: ${{ steps.native-source.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.native-source.outputs.run-id != ''
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks
+          run-id: ${{ steps.native-source.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Select native validation outputs
+        id: reuse
+        env:
+          CACHED_NATIVE_HIT: ${{ steps.cached-native.outputs.hit }}
+          NATIVE_SOURCE_RUN: ${{ steps.native-source.outputs.run-id }}
+        run: python .github/scripts/reuse_native_artifacts.py select
 
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         if: steps.reuse.outputs.hit != 'true'
