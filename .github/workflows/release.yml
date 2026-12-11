@@ -157,19 +157,31 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ github.event.workflow_run.id }}
 
-      - name: Build native artifacts for a manual signing request
+      - name: Resolve tested native artifacts for a manual signing request
+        id: manual-native-source
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/reuse_native_artifacts.py resolve
+
+      - name: Require tested native artifacts before signing
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
+        env:
+          NATIVE_SOURCE_RUN: ${{ steps.manual-native-source.outputs.run-id }}
         run: |
-          cargo build --manifest-path rust/Cargo.toml --release --locked -p vnotch-ffi -p vnotch-uninstall
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to compile Rust native artifacts.' }
-          New-Item -ItemType Directory -Path artifacts/native -Force | Out-Null
-          foreach ($artifact in @('vnotch_rust.dll', 'vnotch-uninstall.exe')) {
-            $candidate = @("rust/target/release/$artifact", "rust/target/x86_64-pc-windows-msvc/release/$artifact") |
-              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-            if (-not $candidate) { throw "Missing compiled Rust artifact: $artifact" }
-            Copy-Item -LiteralPath $candidate -Destination artifacts/native/ -Force
+          if ([string]::IsNullOrWhiteSpace($env:NATIVE_SOURCE_RUN)) {
+            throw 'No verified native artifact matches this source. Complete CI before requesting signing.'
           }
+
+      - name: Download tested native artifacts for a manual signing request
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-native
+          path: artifacts/native
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.manual-native-source.outputs.run-id }}
 
       - name: Reject updater test hooks in release DLL
         run: python .github/scripts/check_ffi_exports.py --dll artifacts/native/vnotch_rust.dll

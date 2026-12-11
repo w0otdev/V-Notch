@@ -12,7 +12,7 @@ from ci_reuse import JOB_NAMES, OUTPUTS, api_get, output, relevant
 
 
 WORKFLOW = ".github/workflows/ci.yml"
-REUSE_FILES = {WORKFLOW, ".github/scripts/reuse_native_artifacts.py",
+REUSE_FILES = {WORKFLOW, ".github/workflows/release.yml", ".github/scripts/reuse_native_artifacts.py",
                ".github/scripts/test_reuse_native_artifacts.py"}
 REUSE_STEPS = {"Resolve reusable native artifacts", "Select native validation outputs"}
 ARTIFACTS = {"tested-native", "tested-native-hooks"}
@@ -20,6 +20,9 @@ TRUSTED_BRANCHES = {"development", "main", "master"}
 
 
 def trusted_branch(env, event):
+    if env.get("GITHUB_WORKFLOW") == "Release Installer" and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        branch = env.get("GITHUB_REF", "").removeprefix("refs/heads/")
+        return branch if branch in TRUSTED_BRANCHES else None
     if env.get("GITHUB_WORKFLOW") != "CI":
         return None
     if env.get("GITHUB_EVENT_NAME") == "push":

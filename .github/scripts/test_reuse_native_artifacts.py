@@ -37,6 +37,16 @@ class NativeArtifactReuseTests(unittest.TestCase):
             {**self.env, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge"}, event))
         self.assertEqual(123, self.source())
 
+    def test_manual_signing_can_use_trusted_branch_artifacts(self):
+        env = {**self.env, "GITHUB_WORKFLOW": "Release Installer", "GITHUB_EVENT_NAME": "workflow_dispatch"}
+        self.assertEqual("development", reuse.trusted_branch(env, {}))
+        self.assertIsNone(reuse.trusted_branch({**env, "GITHUB_REF": "refs/heads/feature"}, {}))
+        self.assertIsNone(reuse.trusted_branch({**env, "GITHUB_EVENT_NAME": "workflow_run"}, {}))
+
+    def test_release_workflow_does_not_change_native_binaries(self):
+        self.assertEqual(reuse.native_inputs({"rust/src/lib.rs": "same", ".github/workflows/release.yml": "old"}),
+                         reuse.native_inputs({"rust/src/lib.rs": "same", ".github/workflows/release.yml": "new"}))
+
     def test_forks_untrusted_branches_tags_and_standalone_runs_are_rejected(self):
         for values, event in (
                 ({"GITHUB_EVENT_NAME": "pull_request"},
@@ -121,6 +131,14 @@ class NativeArtifactReuseTests(unittest.TestCase):
         for name in reuse.ARTIFACTS:
             self.assertIn(f"name: {name}\n", native)
         self.assertIn("github-token: ${{ github.token }}", native)
+
+    def test_manual_release_requires_ci_artifacts_without_compiling_rust(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("cargo build", workflow)
+        self.assertIn("No verified native artifact matches this source", workflow)
+        self.assertIn("run-id: ${{ steps.manual-native-source.outputs.run-id }}", workflow)
+        self.assertLess(workflow.index("Require tested native artifacts before signing"),
+                        workflow.index("Reject updater test hooks in release DLL"))
 
 
 if __name__ == "__main__":
