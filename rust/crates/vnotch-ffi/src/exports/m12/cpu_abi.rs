@@ -546,41 +546,19 @@ pub extern "system" fn vn_glass_blur_frame_v3(
     dst: *mut u8,
     scratch: *mut u8,
 ) -> i32 {
-    use crate::exports::m07::{check_slice_ro, ensure_all_disjoint, read_slice_strict};
+    use crate::exports::m07::read_slice_strict;
 
     ffi_guard(|| {
-        let VnGlassBlurFrameReq {
-            radii,
-            width: w,
-            height: h,
-            passes,
-            reserved,
-        } = read_req(req)?;
-        if reserved != 0 {
-            return Err(VnStatus::InvalidArg);
-        }
-        if w <= 0 || h <= 0 || src.is_null() || dst.is_null() || scratch.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let bytes = w
-            .checked_mul(h)
-            .and_then(|n| n.checked_mul(4))
-            .and_then(|count| usize::try_from(count).ok())
-            .ok_or(VnStatus::InvalidArg)?;
-        ensure_all_disjoint(&[
-            (src.addr(), bytes),
-            (dst.addr(), bytes),
-            (scratch.addr(), bytes),
-            (radii.addr(), check_slice_ro(radii, passes)?),
-        ])?;
+        let r = read_req(req)?;
+        let bytes = validate_blur_frame_buffers(&r, src, dst, scratch)?;
         let mut input = src;
-        let max_radius = (w.min(h) / 2).max(1);
-        for &requested in read_slice_strict(radii, passes)? {
+        let max_radius = (r.width.min(r.height) / 2).max(1);
+        for &requested in read_slice_strict(r.radii, r.passes)? {
             let radius = requested.clamp(0, max_radius);
             if radius == 0 {
                 continue;
             }
-            blur_capture_pass((input, scratch, dst), [w, h], radius)?;
+            blur_capture_pass((input, scratch, dst), [r.width, r.height], radius)?;
             input = dst;
         }
         if input == src {
@@ -589,6 +567,35 @@ pub extern "system" fn vn_glass_blur_frame_v3(
         }
         Ok(())
     })
+}
+
+fn validate_blur_frame_buffers(
+    req: &VnGlassBlurFrameReq,
+    src: *const u8,
+    dst: *mut u8,
+    scratch: *mut u8,
+) -> Result<usize, VnStatus> {
+    use crate::exports::m07::{check_slice_ro, ensure_all_disjoint};
+
+    if req.reserved != 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    if req.width <= 0 || req.height <= 0 || src.is_null() || dst.is_null() || scratch.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    let bytes = req
+        .width
+        .checked_mul(req.height)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or(VnStatus::InvalidArg)?;
+    ensure_all_disjoint(&[
+        (src.addr(), bytes),
+        (dst.addr(), bytes),
+        (scratch.addr(), bytes),
+        (req.radii.addr(), check_slice_ro(req.radii, req.passes)?),
+    ])?;
+    Ok(bytes)
 }
 
 fn blur_capture_pass(
