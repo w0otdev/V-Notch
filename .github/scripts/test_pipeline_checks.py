@@ -40,13 +40,13 @@ class PipelineChecks(unittest.TestCase):
         workflow = path.read_text(encoding="utf-8")
         self.assertIn("VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll", workflow)
         self.assertIn("VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll", workflow)
-        steps = workflow.split("\n      - ")
+        steps = [[line.strip() for line in step.splitlines()] for step in workflow.split("\n      - ")]
         for artifact, directory in (("tested-native", "native"), ("tested-native-hooks", "native-hooks")):
             with self.subTest(artifact=artifact):
-                download = next(step for step in steps if f"          name: {artifact}\n" in step)
-                self.assertIn("uses: actions/download-artifact@", download)
+                download = next(step for step in steps if f"name: {artifact}" in step)
+                self.assertTrue(any(line.startswith("uses: actions/download-artifact@") for line in download))
                 self.assertIn("if: inputs.use-tested-native", download)
-                self.assertIn(f"path: artifacts/{directory}\n", download)
+                self.assertIn(f"path: artifacts/{directory}", download)
 
     def test_desktop_standalone_builds_hooks_in_an_isolated_directory(self):
         path = Path(__file__).resolve().parents[2] / ".github/workflows/desktop-integration.yml"
