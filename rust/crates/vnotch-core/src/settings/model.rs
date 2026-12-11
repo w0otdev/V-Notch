@@ -33,13 +33,12 @@ pub const DEFAULT_CLAUDE_COLOR: &str = "#D97757";
 pub const DOUBLE_EQ_TOLERANCE: f64 = 0.0001;
 
 /// Protected credential JSON property names encrypted on disk with DPAPI.
-pub const SECRET_FIELD_KEYS: [&str; 7] = [
+pub const SECRET_FIELD_KEYS: [&str; 6] = [
     "YouTubeApiKey",
     "SpotlightOpenAIApiKey",
     "SpotlightGeminiApiKey",
     "SpotlightClaudeApiKey",
     "SpotlightDeepSeekApiKey",
-    "SpotifySpDc",
     "PaxSenixApiKey",
 ];
 
@@ -499,8 +498,6 @@ pub struct NotchSettings {
     pub spotify_canvas_consent_version: i32,
     /// Spotify Canvas brightness `[0.2, 1.0]`.
     pub spotify_canvas_brightness: f64,
-    /// Spotify `sp_dc` cookie token (DPAPI-encrypted on disk).
-    pub spotify_sp_dc: Option<String>,
     /// `YouTube` subtitles overlay toggle.
     pub enable_you_tube_subtitles: bool,
     /// Ignore auto-generated `YouTube` captions.
@@ -734,10 +731,9 @@ impl Default for NotchSettings {
             spotlight_deep_seek_model: String::new(),
             enable_spotify_lyrics: true,
             lyrics_provider_priority: DEFAULT_LYRICS_PROVIDER_PRIORITY.to_owned(),
-            enable_spotify_canvas: false,
-            spotify_canvas_consent_version: 0,
+            enable_spotify_canvas: true,
+            spotify_canvas_consent_version: 1,
             spotify_canvas_brightness: 0.7,
-            spotify_sp_dc: Some(String::new()),
             enable_you_tube_subtitles: true,
             ignore_you_tube_auto_subtitles: true,
             enable_weather: false,
@@ -760,7 +756,7 @@ impl Default for NotchSettings {
             enable_local_only_mode: false,
             allow_online_ai: true,
             allow_online_subtitles: true,
-            allow_online_canvas: false,
+            allow_online_canvas: true,
             allow_online_weather: true,
             save_ai_chat_history: true,
             auto_check_updates: true,
@@ -798,11 +794,13 @@ impl NotchSettings {
     pub fn clone_clean(&self) -> Self {
         let mut copy = self.clone();
         copy.is_dirty = false;
+        copy.extension_data.remove("SpotifySpDc");
         copy
     }
 
     /// Enforces C# property-setter clamping and `OnDeserialized` extension-data stripping.
     pub fn apply_property_constraints(&mut self) {
+        self.extension_data.remove("SpotifySpDc");
         self.interaction_sound_volume =
             clamp_double_fallback(self.interaction_sound_volume, 0.0, 1.0, 0.55);
         self.width = self.width.clamp(1, 8192);
@@ -860,6 +858,7 @@ impl NotchSettings {
     ) -> Result<Self, VnCoreError> {
         let mut root: serde_json::Map<String, Value> = serde_json::from_str(raw_json)
             .map_err(|_| VnCoreError::InvalidArg("invalid NotchSettings JSON"))?;
+        root.remove("SpotifySpDc");
         decrypt_secret_fields(&mut root, protector)?;
         let mut settings: Self = serde_json::from_value(Value::Object(root))
             .map_err(|_| VnCoreError::InvalidArg("invalid NotchSettings fields"))?;
@@ -879,6 +878,7 @@ impl NotchSettings {
         let mut val = serde_json::to_value(self)
             .map_err(|e| VnCoreError::Failure(format!("settings serialize failed: {e}")))?;
         if let Some(obj) = val.as_object_mut() {
+            obj.remove("SpotifySpDc");
             encrypt_secret_fields(obj, protector)?;
         }
         let raw = if pretty {
@@ -1132,7 +1132,6 @@ impl NotchSettings {
                 &o.spotlight_deep_seek_model,
             )
             && str_bytes_eq(&self.lyrics_provider_priority, &o.lyrics_provider_priority)
-            && opt_str_bytes_eq(self.spotify_sp_dc.as_ref(), o.spotify_sp_dc.as_ref())
             && str_bytes_eq(&self.manual_city, &o.manual_city)
             && opt_str_bytes_eq(self.you_tube_api_key.as_ref(), o.you_tube_api_key.as_ref())
             && str_bytes_eq(&self.subtitle_priority, &o.subtitle_priority)
@@ -1446,7 +1445,6 @@ mod tests {
             settings_version: CURRENT_SETTINGS_VERSION,
             you_tube_api_key: Some("yt-key".to_owned()),
             spotlight_open_ai_api_key: Some("sk-openai".to_owned()),
-            spotify_sp_dc: Some("sp-dc".to_owned()),
             ..NotchSettings::default()
         };
         let json = orig.to_protected_json_string(&p, true).unwrap();
@@ -1466,7 +1464,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty.you_tube_api_key, None);
-        assert_eq!(empty.spotify_sp_dc.as_deref(), Some(""));
+        assert!(!empty.extension_data.contains_key("SpotifySpDc"));
     }
 
     #[test]

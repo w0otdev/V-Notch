@@ -31,7 +31,7 @@ public partial class SettingsWindow
         _privacyOptions["ai"].Check.IsChecked = settings.AllowOnlineAi;
         _privacyOptions["invisible"].Check.IsChecked = settings.InvisibleMode;
         _privacyOptions["subtitles"].Check.IsChecked = settings.AllowOnlineSubtitles;
-        _privacyOptions["canvas"].Check.IsChecked = settings.AllowOnlineCanvas;
+        _privacyOptions["canvas"].Check.IsChecked = EnableSpotifyCanvasCheck.IsChecked;
         _privacyOptions["weather"].Check.IsChecked = settings.AllowOnlineWeather;
         _privacyOptions["chatHistory"].Check.IsChecked = settings.SaveAiChatHistory;
         LocalizeAdditionalPrivacy();

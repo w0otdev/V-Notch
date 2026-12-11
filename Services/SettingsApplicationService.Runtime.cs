@@ -21,8 +21,7 @@ public sealed partial class SettingsApplicationService
             previous.EnableWeather != next.EnableWeather || previous.AllowOnlineWeather != next.AllowOnlineWeather ||
             previous.EnableLocalOnlyMode != next.EnableLocalOnlyMode || !string.Equals(previous.ManualCity, next.ManualCity, StringComparison.Ordinal),
             previous.EnableSpotifyCanvas != next.EnableSpotifyCanvas || previous.AllowOnlineCanvas != next.AllowOnlineCanvas ||
-            previous.SpotifyCanvasConsentVersion != next.SpotifyCanvasConsentVersion || previous.EnableLocalOnlyMode != next.EnableLocalOnlyMode ||
-            !string.Equals(previous.SpotifySpDc, next.SpotifySpDc, StringComparison.Ordinal),
+            previous.SpotifyCanvasConsentVersion != next.SpotifyCanvasConsentVersion || previous.EnableLocalOnlyMode != next.EnableLocalOnlyMode,
             previous.IgnoreYouTubeAutoSubtitles != next.IgnoreYouTubeAutoSubtitles ||
             !string.Equals(previous.SubtitlePriority ?? "", next.SubtitlePriority ?? "", StringComparison.Ordinal));
         // Privacy changes take effect before a feature can start new network work.

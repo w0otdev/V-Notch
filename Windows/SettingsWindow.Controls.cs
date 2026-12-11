@@ -195,6 +195,7 @@ public partial class SettingsWindow
 
     internal bool SetSpotifyCanvasOptIn(bool enabled, Func<bool> confirm)
     {
+        var previous = _settings.Clone();
         bool accepted = enabled && SpotifyCanvasConsent.TryEnable(_settings, confirm);
         if (!accepted) SpotifyCanvasConsent.Revoke(_settings);
         _isUpdatingSpotifyCanvasOptIn = true;
@@ -205,9 +206,26 @@ public partial class SettingsWindow
         }
         finally { _isUpdatingSpotifyCanvasOptIn = false; }
         UpdateSpotifyCanvasDependentControls(animate: true);
-        // Consent must take effect before sign-in, and revocation must cancel immediately.
-        ApplyPreview(ReadSettingsFromUi());
+        // Update both controls before publishing the privacy change.
+        var snapshot = ReadSettingsFromUi();
+        ApplyPreview(snapshot);
+        if (previous.EnableSpotifyCanvas != snapshot.EnableSpotifyCanvas ||
+            previous.AllowOnlineCanvas != snapshot.AllowOnlineCanvas ||
+            previous.SpotifyCanvasConsentVersion != snapshot.SpotifyCanvasConsentVersion)
+        {
+            PersistCanvasPreferenceAsync(snapshot).SafeFireAndForget("SETTINGS-CANVAS");
+        }
         return accepted;
+    }
+
+    private Task PersistCanvasPreferenceAsync(NotchSettings snapshot)
+    {
+        var baseline = _editSession.Baseline;
+        baseline.EnableSpotifyCanvas = snapshot.EnableSpotifyCanvas;
+        baseline.AllowOnlineCanvas = snapshot.AllowOnlineCanvas;
+        baseline.SpotifyCanvasConsentVersion = snapshot.SpotifyCanvasConsentVersion;
+        return PersistSettingsAsync(baseline, () => _editSession.CommitCanvasPreference(snapshot),
+            _translationDownload?.Token ?? CancellationToken.None);
     }
 
     private void SpotifyCanvasBrightnessSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -215,32 +233,9 @@ public partial class SettingsWindow
         PushLivePreview();
     }
 
-    private void SpotifyConnectButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (!NetworkPrivacy.Allows(ReadSettingsFromUi(), NetworkFeature.Canvas)) return;
-        var loginWindow = new SpotifyLoginWindow
-        {
-            Owner = this
-        };
-
-        if (loginWindow.ShowDialog() == true && !string.IsNullOrWhiteSpace(loginWindow.SpotifySpDc))
-        {
-            _settings.SpotifySpDc = loginWindow.SpotifySpDc;
-            UpdateSpotifyCanvasConnectionStatus();
-            PushLivePreview();
-        }
-    }
-
-    private void SpotifyDisconnectButton_Click(object sender, RoutedEventArgs e)
-    {
-        _settings.SpotifySpDc = "";
-        UpdateSpotifyCanvasConnectionStatus();
-        PushLivePreview();
-    }
-
     private void UpdateSpotifyCanvasDependentControls(bool animate = false)
     {
-        if (SpotifyCanvasAccountPanel == null || EnableSpotifyCanvasCheck == null)
+        if (EnableSpotifyCanvasCheck == null)
             return;
 
         bool lyricsEnabled = EnableSpotifyLyricsCheck?.IsChecked ?? true;
@@ -248,23 +243,7 @@ public partial class SettingsWindow
 
         AnimateDependentElement(EnableSpotifyCanvasCheck, lyricsEnabled, 0.45, animate);
         AnimateDependentElement(EnableSpotifyCanvasHint, lyricsEnabled, 0.45, animate);
-        AnimateDependentElement(SpotifyCanvasAccountPanel, lyricsEnabled && canvasEnabled, 0.45, animate);
         AnimateDependentElement(SpotifyCanvasBrightnessSlider, lyricsEnabled && canvasEnabled, 0.45, animate);
-    }
-
-    private void UpdateSpotifyCanvasConnectionStatus()
-    {
-        if (SpotifyCanvasAccountStatus == null || SpotifyConnectButton == null || SpotifyDisconnectButton == null)
-            return;
-
-        bool connected = !string.IsNullOrWhiteSpace(_settings.SpotifySpDc);
-        SpotifyCanvasAccountStatus.Text = connected
-            ? Loc.Get("settings.spotifyCanvas.connected")
-            : Loc.Get("settings.spotifyCanvas.notConnected");
-        SpotifyCanvasAccountStatus.Foreground = new SolidColorBrush(
-            connected ? Color.FromRgb(74, 222, 128) : Color.FromRgb(234, 179, 8));
-        SpotifyConnectButton.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
-        SpotifyDisconnectButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void EnableYouTubeSubtitlesCheck_Changed(object sender, RoutedEventArgs e)

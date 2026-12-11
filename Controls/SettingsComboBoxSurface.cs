@@ -24,6 +24,7 @@ public sealed class SettingsComboBoxSurface : Grid
     private bool _opened;
     private Popup? _popup;
     private FrameworkElement? _entrance;
+    private DispatcherOperation? _initialScroll;
 
     public SettingsComboBoxSurface()
     {
@@ -42,6 +43,7 @@ public sealed class SettingsComboBoxSurface : Grid
         Highlight.SetResourceReference(Border.CornerRadiusProperty, "SettingsInputCornerRadius");
         Children.Add(Highlight);
         SelectionMotion = new SettingsSelectionMotion(Highlight, this, scale, offset) { StretchAmount = .04 };
+        RequestBringIntoView += RowRequestBringIntoView;
         Loaded += (_, _) => Open();
         Unloaded += (_, _) => Reset();
         IsVisibleChanged += (_, _) =>
@@ -69,15 +71,32 @@ public sealed class SettingsComboBoxSurface : Grid
                 _popup.PopupAnimation = AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation
                     ? PopupAnimation.None : PopupAnimation.Fade;
         }
-        SelectCurrentItem(animate: false);
-        // Animate the viewport, not the full list: long lists may already be scrolled.
-        if (_entrance != null)
+        if (_entrance is ScrollViewer scroll)
         {
-            if (AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation ||
-                InputManager.Current.MostRecentInputDevice is KeyboardDevice)
-                MenuSurfaceSpring.Reset(_entrance);
-            else
-                MenuSurfaceSpring.Open(_entrance, new Point(.5, 0), .99, 0, 0, fresh: true);
+            scroll.Opacity = 0;
+            // WPF brings the selection into view during opening. Normalize after that
+            // request so a retained partial offset cannot crop the first option.
+            _initialScroll = Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
+            {
+                _initialScroll = null;
+                if (!_opened || !IsVisible) return;
+                scroll.UpdateLayout();
+                double target = 0;
+                if (TemplatedParent is ComboBox owner && owner.SelectedIndex >= 0 &&
+                    owner.ItemContainerGenerator.ContainerFromIndex(owner.SelectedIndex) is FrameworkElement item)
+                {
+                    double top = item.TranslatePoint(new Point(), this).Y;
+                    if (top + item.ActualHeight > scroll.ViewportHeight) target = top;
+                }
+                scroll.ScrollToVerticalOffset(target);
+                scroll.UpdateLayout();
+                SelectCurrentItem(animate: false);
+                if (AnimationConfig.ReduceMotion || !AnimationConfig.ClientAreaAnimation ||
+                    InputManager.Current.MostRecentInputDevice is KeyboardDevice)
+                    MenuSurfaceSpring.Reset(scroll);
+                else
+                    MenuSurfaceSpring.Open(scroll, new Point(.5, 0), .99, 0, 0, fresh: true);
+            });
         }
     }
 
@@ -85,12 +104,22 @@ public sealed class SettingsComboBoxSurface : Grid
     {
         ++_request;
         _opened = false;
+        _initialScroll?.Abort();
+        _initialScroll = null;
         if (TemplatedParent is ComboBox combo) combo.SelectionChanged -= SelectionChanged;
         SelectionMotion.Settle();
         if (_entrance != null) MenuSurfaceSpring.Reset(_entrance);
         _entrance = null;
         ActiveRow = null;
         Highlight.Opacity = 0;
+    }
+
+    private void RowRequestBringIntoView(object sender, RequestBringIntoViewEventArgs args)
+    {
+        // Hover focuses edge rows in WPF; keep that focus from scrolling the list.
+        if (_opened && args.TargetObject is ComboBoxItem &&
+            InputManager.Current.MostRecentInputDevice is MouseDevice)
+            args.Handled = true;
     }
 
     private void SelectionChanged(object sender, SelectionChangedEventArgs args) => SelectCurrentItem(animate: true);

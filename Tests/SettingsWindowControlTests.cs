@@ -642,6 +642,148 @@ public sealed class SettingsWindowControlTests
     });
 
     [Fact]
+    public void LyricsProviderRowsUseSettingsTypographyAndKeepSelectionBehindTheirContent() => SharedStaTestRunner.RunAsync(async () =>
+    {
+        bool previousMotion = AnimationConfig.ReduceMotion;
+        AnimationConfig.SetReduceMotion(true);
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        try
+        {
+            window.Show();
+            window.NavigateToSection(window.NavigationPanels.Single(pair => window.LyricsProviderList.IsDescendantOf(pair.Value)).Key);
+            window.LyricsProviderList.BringIntoView();
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            window.LyricsProviderList.SelectedIndex = 1;
+            window.UpdateLayout();
+            var row = Assert.IsType<ListBoxItem>(window.LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(1));
+            var title = Assert.IsType<TextBlock>(row.Template.FindName("ProviderTitle", row));
+            var description = Assert.IsType<TextBlock>(row.Template.FindName("ProviderDescription", row));
+            Assert.Same(window.FindResource("SettingTitleText"), title.Style);
+            Assert.Same(window.FindResource("SettingHintText"), description.Style);
+            Assert.Equal(Colors.Transparent, Assert.IsType<SolidColorBrush>(row.Background).Color);
+            Assert.Equal(new Thickness(0), row.BorderThickness);
+            Assert.Equal(new Thickness(0), window.LyricsProviderSelectionIndicator.BorderThickness);
+            Assert.True(Panel.GetZIndex(window.LyricsProviderSelectionIndicator) < Panel.GetZIndex(window.LyricsProviderList));
+            var hover = Assert.IsType<Border>(row.Template.FindName("HoverOverlay", row));
+            var content = Assert.IsType<Border>(row.Template.FindName("RowBorder", row));
+            var layers = Assert.IsType<Grid>(VisualTreeHelper.GetParent(content));
+            Assert.True(layers.Children.IndexOf(hover) < layers.Children.IndexOf(content));
+            Panel.SetZIndex(row, 100);
+            Assert.Same(window.FindResource("SettingsInputBackground"), content.Background);
+            Panel.SetZIndex(row, 0);
+            Assert.Equal(Colors.Transparent, Assert.IsType<SolidColorBrush>(content.Background).Color);
+            Assert.True(SettingsWindow.TryResolveSettingsRowSlot(row, window.LyricsProviderList, out double top, out double height));
+            Assert.Equal(top, window.LyricsProviderSelectionTranslate.Y, 1);
+            Assert.Equal(height, window.LyricsProviderSelectionIndicator.Height, 1);
+            AccentTheme.Apply("purple");
+            Assert.Same(window.FindResource("AccentBrushStrong"), title.Foreground);
+            Assert.Same(window.FindResource("AccentSubtleBrush"), window.LyricsProviderSelectionIndicator.Background);
+        }
+        finally { AccentTheme.Apply("default"); AnimationConfig.SetReduceMotion(previousMotion); }
+    });
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public void LanguageDropdownOpensOnWholeRowsAfterRetainingAPartialScrollOffset(int selectedIndex) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.Show();
+        var combo = window.LanguageCombo;
+        window.NavigateToSection(window.NavigationPanels.Single(pair => combo.IsDescendantOf(pair.Value)).Key);
+        combo.BringIntoView();
+        window.UpdateLayout();
+        combo.SelectedIndex = selectedIndex < 0 ? combo.Items.Count - 1 : selectedIndex;
+        combo.IsDropDownOpen = true;
+        var scroll = Assert.IsType<ScrollViewer>(combo.Template.FindName("DropdownScrollViewer", combo));
+        await WpfFrameWaiter.UntilAsync(() => scroll.IsVisible && scroll.Opacity >= .99, "language dropdown finishes opening", ct);
+        scroll.ScrollToVerticalOffset(14);
+        scroll.UpdateLayout();
+        Assert.True(scroll.VerticalOffset > 0);
+        combo.IsDropDownOpen = false;
+        combo.IsDropDownOpen = true;
+        combo.IsDropDownOpen = false;
+        combo.IsDropDownOpen = true;
+        await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        await WpfFrameWaiter.UntilAsync(() => scroll.IsVisible && scroll.Opacity >= .99, "reopened dropdown restores full rows", ct);
+        var selected = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(combo.SelectedIndex));
+        Rect selectedBounds = selected.TransformToAncestor(scroll).TransformBounds(new Rect(selected.RenderSize));
+        Assert.True(selectedBounds.Top >= -.1);
+        Assert.True(selectedBounds.Bottom <= scroll.ViewportHeight + .1);
+        if (selectedIndex >= 0)
+        {
+            Assert.Equal(0, scroll.VerticalOffset);
+            var first = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(0));
+            Assert.True(first.TranslatePoint(new Point(), scroll).Y >= 0);
+        }
+        scroll.ScrollToEnd();
+        scroll.UpdateLayout();
+        Assert.Equal(scroll.ScrollableHeight, scroll.VerticalOffset);
+        combo.IsDropDownOpen = false;
+    });
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void LanguageDropdownOnlyBringsEdgeRowsIntoViewForKeyboardInput(bool keyboard, bool bottom) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        var inputDevice = typeof(InputManager).GetProperty(nameof(InputManager.MostRecentInputDevice))!;
+        var previousInputDevice = InputManager.Current.MostRecentInputDevice;
+        var combo = window.LanguageCombo;
+        try
+        {
+            window.Show();
+            window.NavigateToSection(window.NavigationPanels.Single(pair => combo.IsDescendantOf(pair.Value)).Key);
+            combo.BringIntoView();
+            window.UpdateLayout();
+            combo.SelectedIndex = 0;
+            combo.IsDropDownOpen = true;
+            var scroll = Assert.IsType<ScrollViewer>(combo.Template.FindName("DropdownScrollViewer", combo));
+            await WpfFrameWaiter.UntilAsync(() => scroll.IsVisible && scroll.Opacity >= .99, "language dropdown finishes opening", ct);
+            var first = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(0));
+            scroll.Height = first.ActualHeight * 4.5;
+            scroll.ScrollToVerticalOffset(first.ActualHeight / 4);
+            scroll.UpdateLayout();
+            double offset = scroll.VerticalOffset;
+            Assert.True(offset > 0);
+            var target = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(bottom ? 4 : 0));
+            Rect before = target.TransformToAncestor(scroll).TransformBounds(new Rect(target.RenderSize));
+            Assert.True(bottom ? before.Bottom > scroll.ViewportHeight : before.Top < 0);
+
+            inputDevice.SetValue(InputManager.Current, keyboard ? Keyboard.PrimaryDevice : Mouse.PrimaryDevice);
+            target.BringIntoView();
+            scroll.UpdateLayout();
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            if (keyboard)
+            {
+                Assert.NotEqual(offset, scroll.VerticalOffset);
+                Rect bounds = target.TransformToAncestor(scroll).TransformBounds(new Rect(target.RenderSize));
+                Assert.True(bounds.Top >= -.1);
+                Assert.True(bounds.Bottom <= scroll.ViewportHeight + .1);
+            }
+            else
+                Assert.Equal(offset, scroll.VerticalOffset);
+
+            double beforeScroll = scroll.VerticalOffset;
+            scroll.LineDown();
+            scroll.UpdateLayout();
+            Assert.True(scroll.VerticalOffset > beforeScroll);
+        }
+        finally
+        {
+            combo.IsDropDownOpen = false;
+            inputDevice.SetValue(InputManager.Current, previousInputDevice);
+        }
+    });
+
+    [Fact]
     public void InvisibleShortcutPersistsOnlyItsOwnChange() => SharedStaTestRunner.RunAsync(async ct =>
     {
         using var fixture = new Fixture();

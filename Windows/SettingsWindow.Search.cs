@@ -274,6 +274,10 @@ public partial class SettingsWindow
                     continue;
                 }
 
+                // The privacy switch mirrors the Canvas feature; search shows its full settings row.
+                if (_privacyOptions.TryGetValue("canvas", out var canvasOption) && row.IsAncestorOf(canvasOption.Check))
+                    continue;
+
                 _searchRows.Add(new SearchRowEntry(
                     kvp.Key,
                     row,

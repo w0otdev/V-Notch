@@ -17,8 +17,6 @@ use crate::handles::HandleRegistry;
 
 /// Maximum response payload for lyrics, subtitles, and catalog JSON (`2 MiB`).
 pub const MAX_TEXT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum response payload for Canvas `.mp4` videos (`16 MiB`).
-pub const MAX_CANVAS_VIDEO_BYTES: usize = 16 * 1024 * 1024;
 /// Default connect timeout (`1500 ms`).
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const MEDIA_EVENT_QUEUE_CAP: usize = 256;
@@ -73,7 +71,7 @@ pub enum MediaEvent {
         job_id: u64,
         /// Track key or URI.
         track_key: String,
-        /// Validated `.mp4` Canvas URL or local cached URI if found.
+        /// Validated HTTPS `.mp4` Canvas URL for direct playback if found.
         canvas_url: Option<String>,
     },
 }

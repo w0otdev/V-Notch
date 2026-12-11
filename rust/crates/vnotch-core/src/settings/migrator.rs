@@ -164,6 +164,7 @@ pub fn migrate_json_str(
     let start_version = parse_start_version(&root)?;
     let is_forward_version = start_version > CURRENT_SETTINGS_VERSION;
     let mut migrated = run_schema_steps(&mut root, start_version, is_forward_version);
+    migrated |= root.remove("SpotifySpDc").is_some();
     if !is_forward_version {
         root.insert(
             "SettingsVersion".to_owned(),
@@ -330,9 +331,9 @@ fn migrate_v12(root: &mut Map<String, Value>) {
 
 fn migrate_v13(root: &mut Map<String, Value>) {
     // Schema upgrades must preserve the user's existing opt-in and opt-out choices.
-    ensure_prop(root, "EnableSpotifyCanvas", json!(false));
-    ensure_prop(root, "AllowOnlineCanvas", json!(false));
-    ensure_prop(root, "SpotifyCanvasConsentVersion", json!(0));
+    ensure_prop(root, "EnableSpotifyCanvas", json!(true));
+    ensure_prop(root, "AllowOnlineCanvas", json!(true));
+    ensure_prop(root, "SpotifyCanvasConsentVersion", json!(1));
 }
 
 fn migrate_v14(root: &mut Map<String, Value>) {
@@ -477,7 +478,7 @@ mod tests {
         let out = migrate_json_str(json, &p).unwrap();
         assert!(out.migrated);
         assert_eq!(out.settings.you_tube_api_key.as_deref(), Some("plain-yt"));
-        assert_eq!(out.settings.spotify_sp_dc.as_deref(), Some("plain-spdc"));
+        assert!(!out.settings.extension_data.contains_key("SpotifySpDc"));
         assert!(!out.settings.enable_spotify_canvas);
         assert!(!out.settings.allow_online_canvas);
         assert_eq!(out.settings.spotify_canvas_consent_version, 0);

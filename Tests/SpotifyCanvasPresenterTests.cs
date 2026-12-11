@@ -1,9 +1,11 @@
+using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using VNotch.Presenters;
+using VNotch.Services;
 using Xunit;
 
 namespace VNotch.Tests;
@@ -12,6 +14,33 @@ namespace VNotch.Tests;
 public sealed class SpotifyCanvasPresenterTests
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+
+    [Fact]
+    public void MemorySourceOpensRealVideoWithoutAnInternetMediaUri() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        byte[] video = await File.ReadAllBytesAsync(Source().LocalPath, ct);
+        using var source = new CanvasMemoryStream(video);
+        var refs = CreateRefs(true);
+        using var presenter = new SpotifyCanvasPresenter(refs, Dispatcher.CurrentDispatcher);
+        var window = new Window { Width = 300, Height = 150, Content = refs.Background, ShowActivated = false };
+        try
+        {
+            window.Show();
+            presenter.ApplyPresentation(new(.7, true, true, true));
+            presenter.SetSource(source.Source, 1, true);
+
+            await WpfFrameWaiter.UntilAsync(() => presenter.IsMediaOpen && refs.Video.NaturalVideoWidth > 0,
+                "real Canvas playback from RAM", ct);
+
+            Assert.True(presenter.CurrentSource!.IsLoopback);
+            Assert.False(presenter.CurrentSource.IsFile);
+        }
+        finally
+        {
+            presenter.Release();
+            window.Close();
+        }
+    });
 
     [Theory]
     [InlineData(false, false)]

@@ -134,10 +134,12 @@ public sealed class UpgradeCompatibilityTests : IDisposable
             EnableSpotlight = false,
             EnableSpotifyCanvas = true,
             AllowOnlineCanvas = true,
-            YouTubeApiKey = apiKey,
-            SpotifySpDc = cookie
+            SpotifyCanvasConsentVersion = 0,
+            YouTubeApiKey = apiKey
         };
-        File.WriteAllText(path, JsonSerializer.Serialize(legacy));
+        var payload = JsonSerializer.SerializeToNode(legacy)!;
+        payload["SpotifySpDc"] = cookie;
+        File.WriteAllText(path, payload.ToJsonString());
         var original = File.ReadAllBytes(path);
 
         SetupOperations.InitializeSettingsFile(path, "en");
@@ -149,11 +151,11 @@ public sealed class UpgradeCompatibilityTests : IDisposable
         Assert.Equal(270, migrated.Width);
         Assert.False(migrated.EnableSpotlight);
         Assert.Equal(apiKey, migrated.YouTubeApiKey);
-        Assert.Equal(cookie, migrated.SpotifySpDc);
+        Assert.False(migrated.ExtensionData?.ContainsKey("SpotifySpDc") ?? false);
         Assert.False(NetworkPrivacy.Allows(migrated, NetworkFeature.Canvas));
         Assert.False(SpotifyCanvasConsent.HasAccepted(migrated));
         Assert.Equal("legacy-test-api-key", DataProtection.Unprotect(migrated.YouTubeApiKey));
-        Assert.Equal("legacy-test-cookie", DataProtection.Unprotect(migrated.SpotifySpDc));
+        Assert.DoesNotContain("SpotifySpDc", File.ReadAllText(path));
     }
 
     [Fact]

@@ -22,12 +22,30 @@ public class SettingsMigratorTests
     }
 
     [Fact]
-    public void CanvasIsOffOnNewInstall()
+    public void CanvasIsOnByDefaultForNewSettingsAndMissingPreferences()
     {
         var settings = new NotchSettings();
-        Assert.False(settings.EnableSpotifyCanvas);
-        Assert.False(settings.AllowOnlineCanvas);
-        Assert.False(SpotifyCanvasConsent.HasAccepted(settings));
+        Assert.True(settings.EnableSpotifyCanvas);
+        Assert.True(settings.AllowOnlineCanvas);
+        Assert.True(SpotifyCanvasConsent.HasAccepted(settings));
+        foreach (int version in new[] { 0, 13, 14, SettingsMigrator.CurrentVersion })
+        {
+            var (loaded, _) = SettingsMigrator.Migrate(JsonSerializer.Serialize(new { SettingsVersion = version }));
+            Assert.True(loaded.EnableSpotifyCanvas);
+            Assert.True(loaded.AllowOnlineCanvas);
+            Assert.True(NetworkPrivacy.Allows(loaded, NetworkFeature.Canvas));
+        }
+    }
+
+    [Fact]
+    public void ExplicitCanvasOptOutSurvivesSaveAndReload()
+    {
+        var settings = new NotchSettings { SettingsVersion = SettingsMigrator.CurrentVersion };
+        SpotifyCanvasConsent.Revoke(settings);
+        var (loaded, _) = SettingsMigrator.Migrate(JsonSerializer.Serialize(settings));
+        Assert.False(loaded.EnableSpotifyCanvas);
+        Assert.False(loaded.AllowOnlineCanvas);
+        Assert.False(NetworkPrivacy.Allows(loaded, NetworkFeature.Canvas));
     }
 
     [Theory]

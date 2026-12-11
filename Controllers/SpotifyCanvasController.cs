@@ -34,7 +34,7 @@ public sealed class SpotifyCanvasController : IDisposable
     private bool _shouldPlay;
     private bool _disposed;
 
-    private string _spDc = "";
+    private bool _canvasAllowed;
     private double _brightness = 0.7;
     private bool _blurFallbackEnabled = true;
     private bool _canFadeIn;
@@ -60,20 +60,20 @@ public sealed class SpotifyCanvasController : IDisposable
         {
             _currentUri = null;
             _lookupCompleted = true;
+            _service.ReleasePlayback();
         };
     }
 
     public void UpdateSettings(NotchSettings settings)
     {
         if (_disposed) return;
-        string session = NetworkPrivacy.Allows(settings, NetworkFeature.Canvas)
-            ? settings.SpotifySpDc ?? "" : "";
+        bool canvasAllowed = NetworkPrivacy.Allows(settings, NetworkFeature.Canvas);
         _brightness = settings.SpotifyCanvasBrightness;
 
         NotifyPresentationChanged();
 
-        if (string.Equals(session, _spDc, StringComparison.Ordinal)) return;
-        _spDc = session;
+        if (canvasAllowed == _canvasAllowed) return;
+        _canvasAllowed = canvasAllowed;
         ClearCache();
         RefreshForCurrentTrack();
     }
@@ -140,6 +140,7 @@ public sealed class SpotifyCanvasController : IDisposable
         _lookupCompleted = false;
 
         CancelFetch(retryWhenVisible: false);
+        _service.ReleasePlayback();
         _runOnUi(() => _presenter.Hide(clearSource: true));
 
         TryStartFetch();
@@ -188,6 +189,7 @@ public sealed class SpotifyCanvasController : IDisposable
         }
 
         CancelFetch(retryWhenVisible: false);
+        _service.ReleasePlayback();
         _currentUri = null;
         _lookupCompleted = false;
         _runOnUi(() => _presenter.Hide(clearSource: true));
@@ -198,6 +200,7 @@ public sealed class SpotifyCanvasController : IDisposable
     public void Reset()
     {
         CancelFetch(retryWhenVisible: false);
+        _service.ReleasePlayback();
         _currentTrackKey = "";
         _currentTrack = "";
         _currentArtist = "";
@@ -216,7 +219,7 @@ public sealed class SpotifyCanvasController : IDisposable
     private void TryStartFetch()
     {
         if (_disposed ||
-            string.IsNullOrWhiteSpace(_spDc) ||
+            !_canvasAllowed ||
             !_isSpotifyPlatform ||
             !_isSurfaceVisible ||
             _lookupCompleted ||
@@ -235,9 +238,8 @@ public sealed class SpotifyCanvasController : IDisposable
         string track = _currentTrack;
         string artist = _currentArtist;
         TimeSpan duration = _currentDuration;
-        string spDc = _spDc;
 
-        var task = ExecuteFetchAsync(requestId, trackKey, track, artist, duration, spDc, requestCts, token);
+        var task = ExecuteFetchAsync(requestId, trackKey, track, artist, duration, requestCts, token);
         _inFlightTask = task;
         _activeTasks.TryAdd(task, 0);
         _ = task.ContinueWith(t => _activeTasks.TryRemove(t, out _), TaskScheduler.Default);
@@ -249,7 +251,6 @@ public sealed class SpotifyCanvasController : IDisposable
         string track,
         string artist,
         TimeSpan duration,
-        string spDc,
         CancellationTokenSource requestCts,
         CancellationToken token)
     {
@@ -259,7 +260,6 @@ public sealed class SpotifyCanvasController : IDisposable
                 track,
                 artist,
                 duration,
-                spDc,
                 token).ConfigureAwait(false);
 
             if (token.IsCancellationRequested) return;
@@ -346,6 +346,7 @@ public sealed class SpotifyCanvasController : IDisposable
         _disposed = true;
 
         CancelFetch(retryWhenVisible: false);
+        _service.ReleasePlayback();
         _runOnUi(() => _presenter.Dispose());
 
         _inFlightTask = null;

@@ -84,7 +84,6 @@ public sealed class SettingsTransferTests : IDisposable
         var settings = new NotchSettings
         {
             YouTubeApiKey = "TEST-YOUTUBE-API-KEY-12345",
-            SpotifySpDc = "TEST-SP-DC-COOKIE-67890"
         };
 
         string exportedJson = _settingsService.ExportSettingsToString(settings);
@@ -96,7 +95,7 @@ public sealed class SettingsTransferTests : IDisposable
 
         // Sensitive credentials must not be exported into .vns files to prevent accidental leakage
         Assert.False(inner.AsObject().ContainsKey(nameof(NotchSettings.YouTubeApiKey)));
-        Assert.False(inner.AsObject().ContainsKey(nameof(NotchSettings.SpotifySpDc)));
+        Assert.False(inner.AsObject().ContainsKey("SpotifySpDc"));
         Assert.DoesNotContain("TEST-YOUTUBE-API-KEY-12345", exportedJson);
         Assert.DoesNotContain("TEST-SP-DC-COOKIE-67890", exportedJson);
     }
@@ -130,7 +129,7 @@ public sealed class SettingsTransferTests : IDisposable
         Assert.False(imported.EnableHelloGreeting);
         // Sensitive credentials are excluded during export, so imported settings will have empty key
         Assert.Equal("", imported.YouTubeApiKey);
-        Assert.Equal("", imported.SpotifySpDc);
+        Assert.False(imported.ExtensionData?.ContainsKey("SpotifySpDc") ?? false);
         Assert.False(requiresRestart);
     }
 
@@ -150,12 +149,12 @@ public sealed class SettingsTransferTests : IDisposable
             }
             """;
 
-        var current = new NotchSettings { YouTubeApiKey = "LOCAL-KEY", SpotifySpDc = "LOCAL-COOKIE" };
+        var current = new NotchSettings { YouTubeApiKey = "LOCAL-KEY" };
         var (imported, _) = SettingsService.ImportSettingsFromString(legacyEnvelope, current);
 
         Assert.NotNull(imported);
         Assert.Equal("LOCAL-KEY", imported.YouTubeApiKey);
-        Assert.Equal("LOCAL-COOKIE", imported.SpotifySpDc);
+        Assert.False(imported.ExtensionData?.ContainsKey("SpotifySpDc") ?? false);
     }
 
     [Fact]

@@ -3,6 +3,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using VNotch.Models;
 using VNotch.Services;
@@ -209,12 +210,148 @@ public class SettingsWindowDecouplingTests
     }
 
     [Fact]
-    public void CanvasOptIn_DeclineAcceptAndRevokeUpdateBothSettingsControls()
+    public void UpdateActionIconsHaveTransparentSurfacesAndFollowTheButtonForeground()
     {
         SharedStaTestRunner.Run(() =>
         {
             EnsureApplicationResources();
             var window = new SettingsWindow(new NotchSettings(), new FakeSettingsAppService());
+            try
+            {
+                var hoverKey = (DependencyPropertyKey)typeof(UIElement).GetField("IsMouseOverPropertyKey",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+                foreach (var button in new[] { window.ReportBugButton, window.RequestFeatureButton, window.DiscussionButton, window.ClearCacheButton })
+                {
+                    button.ApplyTemplate();
+                    button.Measure(new Size(40, 40));
+                    button.Arrange(new Rect(0, 0, 40, 40));
+                    var surface = Assert.IsType<System.Windows.Controls.Border>(VisualTreeHelper.GetChild(button, 0));
+                    Assert.Equal(Colors.Transparent, Assert.IsType<SolidColorBrush>(surface.Background).Color);
+                    Assert.Equal(0d, surface.BorderThickness.Left);
+                    var icon = Assert.IsType<System.Windows.Shapes.Path>(Assert.IsType<System.Windows.Controls.Viewbox>(button.Content).Child);
+                    var normal = button.Foreground;
+                    button.SetValue(hoverKey, true);
+                    icon.GetBindingExpression(System.Windows.Shapes.Shape.FillProperty)!.UpdateTarget();
+                    Assert.Same(window.FindResource("AccentBrushStrong"), button.Foreground);
+                    Assert.Same(button.Foreground, icon.Fill);
+                    Assert.Equal(1.15, VNotch.Controls.TrayMotion.GetScale(surface));
+                    Assert.Equal(Colors.Transparent, Assert.IsType<SolidColorBrush>(surface.Background).Color);
+                    button.SetValue(hoverKey, false);
+                    Assert.Same(normal, button.Foreground);
+                }
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Fact]
+    public void CanvasTogglePersistsWhenSettingsCloseWithoutSavingOtherEdits()
+    {
+        SharedStaTestRunner.Run(() =>
+        {
+            EnsureApplicationResources();
+            var service = new FakeSettingsAppService();
+            var window = new SettingsWindow(new NotchSettings
+            {
+                Width = 230,
+                EnableSpotifyCanvas = false,
+                AllowOnlineCanvas = false,
+                SpotifyCanvasConsentVersion = 0
+            }, service);
+            try
+            {
+                window.WidthSlider.Value = 380;
+                Assert.True(window.SetSpotifyCanvasOptIn(true, () => true));
+
+                Assert.True(service.AppliedSettings!.EnableSpotifyCanvas);
+                Assert.True(service.AppliedSettings.AllowOnlineCanvas);
+                Assert.Equal(230, service.AppliedSettings.Width);
+                Assert.Equal(380, window.ReadSettingsFromUi().Width);
+
+                window.RevertLivePreviewIfNeeded();
+                var reverted = window.ReadSettingsFromUi();
+                Assert.True(reverted.EnableSpotifyCanvas);
+                Assert.True(SpotifyCanvasConsent.HasAccepted(reverted));
+
+                var reopened = new SettingsWindow(service.AppliedSettings, service);
+                try
+                {
+                    Assert.True(reopened.EnableSpotifyCanvasCheck.IsChecked);
+                    Assert.False(reopened.SetSpotifyCanvasOptIn(false, () => throw new Exception("Disabling must not prompt")));
+                    Assert.False(service.AppliedSettings!.EnableSpotifyCanvas);
+                    Assert.False(service.AppliedSettings.AllowOnlineCanvas);
+                    Assert.Equal(0, service.AppliedSettings.SpotifyCanvasConsentVersion);
+                }
+                finally { reopened.Close(); }
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false, 0, false)]
+    [InlineData(false, true, 1, false)]
+    [InlineData(true, false, 1, false)]
+    [InlineData(true, true, 0, false)]
+    [InlineData(true, true, 1, true)]
+    public void CanvasSearchShowsOneControlAndLoadsBothSwitchesConsistently(
+        bool enabled, bool allowed, int consentVersion, bool expected)
+    {
+        SharedStaTestRunner.Run(() =>
+        {
+            EnsureApplicationResources();
+            var settings = new NotchSettings
+            {
+                EnableSpotifyCanvas = enabled,
+                AllowOnlineCanvas = allowed,
+                SpotifyCanvasConsentVersion = consentVersion
+            };
+            var window = new SettingsWindow(settings, new FakeSettingsAppService());
+            try
+            {
+                var privacyRow = window.PrivacyNetworkSection.Children.OfType<Border>().Single(row =>
+                    row.Child is StackPanel panel && panel.Children.OfType<CheckBox>().Any(check =>
+                        Equals(check.Content, Loc.Get("settings.privacy.canvas"))));
+                var privacyCheck = ((StackPanel)privacyRow.Child).Children.OfType<CheckBox>().Single();
+                Assert.Equal(expected, window.EnableSpotifyCanvasCheck.IsChecked);
+                Assert.Equal(expected, privacyCheck.IsChecked);
+                Assert.Equal(expected, window.ReadSettingsFromUi().EnableSpotifyCanvas);
+                Assert.Equal(expected, window.ReadSettingsFromUi().AllowOnlineCanvas);
+
+                foreach (string query in new[] { "spotify", "canvas", "spotify canvas" })
+                {
+                    window.ExecuteSearch(query);
+                    Assert.True(window.SearchResultsStack.IsAncestorOf(window.EnableSpotifyCanvasCheck));
+                    Assert.False(window.SearchResultsStack.IsAncestorOf(privacyCheck));
+                    Assert.Same(window.PrivacyNetworkSection, privacyRow.Parent);
+                }
+
+                Assert.True(window.SetSpotifyCanvasOptIn(true, () => true));
+                Assert.True(window.EnableSpotifyCanvasCheck.IsChecked);
+                Assert.True(privacyCheck.IsChecked);
+                Assert.False(window.SetSpotifyCanvasOptIn(false, () => throw new Exception("Disabling must not prompt")));
+                Assert.False(window.EnableSpotifyCanvasCheck.IsChecked);
+                Assert.False(privacyCheck.IsChecked);
+                window.ExitSearchMode();
+                Assert.True(window.PanelAppearance.IsAncestorOf(window.EnableSpotifyCanvasCheck));
+                Assert.Same(window.PrivacyNetworkSection, privacyRow.Parent);
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Fact]
+    public void CanvasOptIn_DeclineAcceptAndRevokeUpdateBothSettingsControls()
+    {
+        SharedStaTestRunner.Run(() =>
+        {
+            EnsureApplicationResources();
+            var window = new SettingsWindow(new NotchSettings
+            {
+                EnableSpotifyCanvas = false,
+                AllowOnlineCanvas = false,
+                SpotifyCanvasConsentVersion = 0
+            }, new FakeSettingsAppService());
             try
             {
                 var policy = new NetworkPrivacy();

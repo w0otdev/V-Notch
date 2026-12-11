@@ -243,7 +243,6 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
             SpotlightGeminiApiKey = "gem-key",
             SpotlightClaudeApiKey = "claude-key",
             SpotlightDeepSeekApiKey = "ds-key",
-            SpotifySpDc = "sp-dc-token"
         };
 
         string json = JsonSerializer.Serialize(original);
@@ -255,7 +254,6 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
             nameof(NotchSettings.SpotlightGeminiApiKey),
             nameof(NotchSettings.SpotlightClaudeApiKey),
             nameof(NotchSettings.SpotlightDeepSeekApiKey),
-            nameof(NotchSettings.SpotifySpDc)
         })
         {
             string stored = doc.RootElement.GetProperty(prop).GetString()!;
@@ -269,7 +267,6 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         Assert.Equal("gem-key", roundTripped.SpotlightGeminiApiKey);
         Assert.Equal("claude-key", roundTripped.SpotlightClaudeApiKey);
         Assert.Equal("ds-key", roundTripped.SpotlightDeepSeekApiKey);
-        Assert.Equal("sp-dc-token", roundTripped.SpotifySpDc);
 
         // Plaintext secret rejected directly by DpapiJsonConverter
         Assert.Throws<CryptographicException>(() =>
@@ -280,7 +277,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         // Empty string calls DpapiJsonConverter.Read (-> ""); JSON null bypasses converter (HandleNull=false -> null)
         var empty = JsonSerializer.Deserialize<NotchSettings>("""{"YouTubeApiKey":null,"SpotifySpDc":""}""")!;
         Assert.Null(empty.YouTubeApiKey);
-        Assert.Equal("", empty.SpotifySpDc);
+        Assert.False(empty.ExtensionData?.ContainsKey("SpotifySpDc") ?? false);
     }
 
     [Fact]
@@ -418,7 +415,7 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         var (settings, migrated) = SettingsMigrator.Migrate(json);
         Assert.True(migrated);
         Assert.Equal("plain-yt", settings.YouTubeApiKey);
-        Assert.Equal("plain-spdc", settings.SpotifySpDc);
+        Assert.False(settings.ExtensionData?.ContainsKey("SpotifySpDc") ?? false);
         Assert.False(settings.EnableSpotifyCanvas);
         Assert.False(settings.AllowOnlineCanvas);
         Assert.Equal(0, settings.SpotifyCanvasConsentVersion);

@@ -1,44 +1,37 @@
-//! Spotify Canvas async pipeline: `sp_dc` TOTP auth, Pathfinder + hash refresh, Musixmatch fallback, and bounded `.mp4` disk cache.
+//! Spotify Canvas URL lookup: public HTML scraper, anonymous track lookup, and in-memory URL cache.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use vnotch_core::VnCoreError;
 use vnotch_core::foundation::catalog::{
     CatalogKind, CatalogQuery, catalog_select, contains_persisted_query_not_found,
 };
 use vnotch_core::lyrics::BoundedLruCache;
 use vnotch_core::media::spotify::{
-    DEFAULT_TOTP_DIGITS, DEFAULT_TOTP_PERIOD_SECS, SpotifyCanvasConsent, build_canvas_request,
-    generate_totp, is_valid_canvas_url, normalize_track_uri, parse_canvas_response,
-    parse_musixmatch_track_response, score_musixmatch_candidate,
+    DEFAULT_TOTP_DIGITS, DEFAULT_TOTP_PERIOD_SECS, SpotifyCanvasConsent, generate_totp,
+    is_valid_canvas_url, normalize_track_uri, parse_musixmatch_track_response,
+    score_musixmatch_candidate,
 };
 
 use super::http_shared::{
-    MAX_CANVAS_VIDEO_BYTES, MAX_TEXT_RESPONSE_BYTES, MediaEvent, decode_base64, http_client,
-    next_job_id, read_limited_bytes, resolve_media_queue, runtime,
+    MAX_TEXT_RESPONSE_BYTES, MediaEvent, decode_base64, http_client, next_job_id,
+    read_limited_bytes, resolve_media_queue, runtime,
 };
 use crate::events::EventQueue;
 
 const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STEP_HTTP_TIMEOUT: Duration = Duration::from_millis(8000);
 const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CACHED_MP4_FILES: usize = 8;
-const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
-const CACHE_TTL: Duration = Duration::from_hours(12);
 
 const DEFAULT_TOTP_VER: &str = "61";
 const DEFAULT_TOTP_SECRET_B64: &str =
     "Mzc2MTM2Mzg3NTM4NDU5ODkzODgzMzEyMzEwOTExOTkyODQ3MTEyNDQ4ODk0NDEwMjEwNTExMjk3MTA4";
 const DEFAULT_FIND_TRACKS_HASH: &str =
     "903df2a65d8121e27d73a2be03c01e88ebe6021bb6d4eb82a389e35d87e51d27";
-const DEFAULT_CANVAS_HASH: &str =
-    "575138ab27cd5c1b3e54da54d0a7cc8d85485402de26340c2145f0f6bb5e7a9f";
 const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36";
 const MOBILE_UA: &str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36";
 
@@ -64,75 +57,50 @@ pub struct SpotifyCanvasFetchRequestJson {
     /// Feature toggle flag.
     #[serde(default)]
     pub feature_enabled: bool,
-    /// Optional bearer token supplied by caller.
-    #[serde(default)]
-    pub bearer_token: String,
-    /// Optional `sp_dc` session cookie used to mint a Spotify Web Player token via TOTP.
-    #[serde(default)]
-    pub session_cookie: String,
 }
 
 #[derive(Default)]
 struct TokenState {
-    session_cookie: String,
     access_token: String,
     expires_at: Option<Instant>,
     mxm_token: String,
     mxm_expires_at: Option<Instant>,
     find_tracks_hash: String,
-    canvas_hash: String,
 }
 
 impl TokenState {
     fn new() -> Self {
         Self {
             find_tracks_hash: DEFAULT_FIND_TRACKS_HASH.to_owned(),
-            canvas_hash: DEFAULT_CANVAS_HASH.to_owned(),
             ..Default::default()
         }
     }
 }
 
-/// Native Spotify Canvas resolver with 128-entry LRU + bounded `.mp4` disk cache.
+/// Native Spotify Canvas resolver with a 128-entry in-memory URL cache.
 pub struct SpotifyCanvasHost {
-    lru: Mutex<BoundedLruCache<String, Option<String>>>,
+    lru: Mutex<BoundedLruCache<String, String>>,
     tokens: Arc<tokio::sync::Mutex<TokenState>>,
-    cache_dir: PathBuf,
     queue: Arc<EventQueue<MediaEvent>>,
 }
 
 impl SpotifyCanvasHost {
-    /// Creates a [`SpotifyCanvasHost`] rooted at `cache_dir`.
+    /// Creates a [`SpotifyCanvasHost`]. The legacy cache directory is ignored for ABI compatibility.
     #[must_use]
-    pub fn new(session_handle: i64, cache_dir: &str) -> Self {
+    pub fn new(session_handle: i64, _cache_dir: &str) -> Self {
         Self {
             lru: Mutex::new(BoundedLruCache::new(128)),
             tokens: Arc::new(tokio::sync::Mutex::new(TokenState::new())),
-            cache_dir: PathBuf::from(cache_dir),
             queue: resolve_media_queue(session_handle),
         }
     }
 
-    /// Clears the in-memory 128-entry LRU, token cache, and cached `.mp4`/metadata files on disk.
+    /// Clears the in-memory URL and token caches without touching the filesystem.
     pub fn clear_cache(&self) {
         self.lru.lock().clear();
         if let Ok(mut tok) = self.tokens.try_lock() {
             tok.access_token.clear();
             tok.expires_at = None;
-        }
-        if !self.cache_dir.as_os_str().is_empty()
-            && self.cache_dir.exists()
-            && let Ok(entries) = std::fs::read_dir(&self.cache_dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .extension()
-                    .is_some_and(|e| e == "canvas" || e == "mp4")
-                {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
         }
     }
 
@@ -154,7 +122,7 @@ impl SpotifyCanvasHost {
             return Ok(self.push_canvas_event(job_id, key, None));
         }
         if let Some(hit) = self.lru.lock().get(&key).cloned() {
-            return Ok(self.push_canvas_event(job_id, key, hit));
+            return Ok(self.push_canvas_event(job_id, key, Some(hit)));
         }
         let rt = runtime()?;
         let this = Arc::clone(self);
@@ -163,7 +131,9 @@ impl SpotifyCanvasHost {
                 .await
                 .ok()
                 .flatten();
-            this.lru.lock().insert(key.clone(), resolved.clone());
+            if let Some(ref url) = resolved {
+                this.lru.lock().insert(key.clone(), url.clone());
+            }
             this.push_canvas_event(job_id, key, resolved);
         });
         Ok(job_id)
@@ -171,39 +141,25 @@ impl SpotifyCanvasHost {
 
     async fn resolve_pipeline(&self, req: &SpotifyCanvasFetchRequestJson) -> Option<String> {
         let client = http_client().ok()?;
-        let access_token = self.resolve_access_token(client, req).await?;
-        let track_uri = self.resolve_track_uri(client, req, &access_token).await?;
-        let remote_url = self
-            .fetch_canvas_url(client, &track_uri, &access_token)
-            .await?;
-        if self.cache_dir.as_os_str().is_empty() {
-            return Some(remote_url);
-        }
-        cache_canvas_mp4(client, &self.cache_dir, &remote_url)
-            .await
-            .or(Some(remote_url))
+        let track_uri = if req.track_id_or_uri.trim().is_empty() {
+            let access_token = self.resolve_access_token(client).await.unwrap_or_default();
+            self.resolve_track_uri(client, req, &access_token).await?
+        } else {
+            normalize_track_uri(&req.track_id_or_uri).ok()?
+        };
+        fetch_public_canvas(client, &track_uri).await
     }
 
-    async fn resolve_access_token(
-        &self,
-        client: &Client,
-        req: &SpotifyCanvasFetchRequestJson,
-    ) -> Option<String> {
-        if !req.bearer_token.trim().is_empty() {
-            return Some(req.bearer_token.trim().to_owned());
-        }
-        let cookie = normalize_sp_dc(&req.session_cookie).unwrap_or("");
+    async fn resolve_access_token(&self, client: &Client) -> Option<String> {
         let mut state = self.tokens.lock().await;
-        let fresh = state.session_cookie == cookie
-            && !state.access_token.is_empty()
+        let fresh = !state.access_token.is_empty()
             && state
                 .expires_at
                 .is_some_and(|t| t > Instant::now() + Duration::from_secs(60));
         if fresh {
             return Some(state.access_token.clone());
         }
-        let (token, ttl) = fetch_spotify_web_token(client, cookie).await?;
-        cookie.clone_into(&mut state.session_cookie);
+        let (token, ttl) = fetch_spotify_web_token(client).await?;
         state.access_token.clone_from(&token);
         state.expires_at = Some(Instant::now() + ttl);
         Some(token)
@@ -218,7 +174,9 @@ impl SpotifyCanvasHost {
         if !req.track_id_or_uri.trim().is_empty() {
             return normalize_track_uri(&req.track_id_or_uri).ok();
         }
-        if let Some(id) = self.query_pathfinder_track_id(client, req, token).await {
+        if !token.is_empty()
+            && let Some(id) = self.query_pathfinder_track_id(client, req, token).await
+        {
             return normalize_track_uri(&id).ok();
         }
         self.resolve_track_via_musixmatch(client, req).await
@@ -236,7 +194,7 @@ impl SpotifyCanvasHost {
             .as_deref()
             .is_some_and(contains_persisted_query_not_found);
         let bytes = if rejected || not_found {
-            if let Some(new_hash) = self.refresh_query_hash(client, true, &hash).await {
+            if let Some(new_hash) = self.refresh_query_hash(client, &hash).await {
                 hash = new_hash;
                 query_find_tracks(client, req, token, &hash).await.0
             } else {
@@ -259,40 +217,19 @@ impl SpotifyCanvasHost {
         (!sel.text.is_empty()).then_some(sel.text)
     }
 
-    async fn refresh_query_hash(
-        &self,
-        client: &Client,
-        is_find_tracks: bool,
-        failed_hash: &str,
-    ) -> Option<String> {
+    async fn refresh_query_hash(&self, client: &Client, failed_hash: &str) -> Option<String> {
         let mut state = self.tokens.lock().await;
-        let current = if is_find_tracks {
-            &state.find_tracks_hash
-        } else {
-            &state.canvas_hash
-        };
+        let current = &state.find_tracks_hash;
         if current != failed_hash {
             return Some(current.clone());
         }
-        let ua = if is_find_tracks {
-            MOBILE_UA
-        } else {
-            DESKTOP_UA
-        };
-        let html = get_text_with_ua(client, "https://open.spotify.com/", ua).await?;
-        let script_url = find_spotify_script_url(&html, is_find_tracks)?;
-        let script = get_limited_text(client, &script_url, ua, MAX_SCRIPT_BYTES).await?;
+        let html = get_text_with_ua(client, "https://open.spotify.com/", MOBILE_UA).await?;
+        let script_url = find_spotify_script_url(&html, true)?;
+        let script = get_limited_text(client, &script_url, MOBILE_UA, MAX_SCRIPT_BYTES).await?;
         if let Some(h) = find_operation_hash(&script, "findTracks") {
             state.find_tracks_hash = h;
         }
-        if let Some(h) = find_operation_hash(&script, "canvas") {
-            state.canvas_hash = h;
-        }
-        Some(if is_find_tracks {
-            state.find_tracks_hash.clone()
-        } else {
-            state.canvas_hash.clone()
-        })
+        Some(state.find_tracks_hash.clone())
     }
 
     async fn resolve_track_via_musixmatch(
@@ -347,38 +284,6 @@ impl SpotifyCanvasHost {
         Some(tok)
     }
 
-    async fn fetch_canvas_url(
-        &self,
-        client: &Client,
-        track_uri: &str,
-        token: &str,
-    ) -> Option<String> {
-        let mut hash = self.tokens.lock().await.canvas_hash.clone();
-        let (json, rejected, ok) = query_canvas_pathfinder(client, track_uri, token, &hash).await;
-        let not_found = json
-            .as_deref()
-            .is_some_and(|s| contains_persisted_query_not_found(s.as_bytes()));
-        let (json, ok) = if rejected || not_found {
-            if let Some(refreshed) = self.refresh_query_hash(client, false, &hash).await {
-                hash = refreshed;
-                let res = query_canvas_pathfinder(client, track_uri, token, &hash).await;
-                (res.0, res.2)
-            } else {
-                (json, ok)
-            }
-        } else {
-            (json, ok)
-        };
-        if ok && let Some(ref body) = json {
-            match parse_pathfinder_canvas(body) {
-                PathfinderCanvas::Found(url) => return Some(url),
-                PathfinderCanvas::ConfirmedEmpty => return None,
-                PathfinderCanvas::Unresolved => {}
-            }
-        }
-        fetch_legacy_canvas(client, track_uri, token).await
-    }
-
     fn push_canvas_event(&self, job_id: u64, track_key: String, canvas_url: Option<String>) -> u64 {
         let _ = self.queue.push(MediaEvent::CanvasCompleted {
             job_id,
@@ -429,19 +334,11 @@ fn pick_mxm_spotify_uri(
         .flatten()
 }
 
-fn normalize_sp_dc(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains([';', '\r', '\n']) {
-        return None;
-    }
-    Some(trimmed)
-}
-
-async fn fetch_spotify_web_token(client: &Client, cookie: &str) -> Option<(String, Duration)> {
+async fn fetch_spotify_web_token(client: &Client) -> Option<(String, Duration)> {
     let local_ms = current_unix_ms();
-    let server_ms = fetch_server_time_ms(client, cookie, local_ms).await;
+    let server_ms = fetch_server_time_ms(client, local_ms).await;
     let url = build_spotify_token_url(local_ms, server_ms)?;
-    let resp = add_spotify_headers(client.get(url), cookie)
+    let resp = add_spotify_headers(client.get(url))
         .timeout(STEP_HTTP_TIMEOUT)
         .send()
         .await
@@ -501,12 +398,9 @@ fn parse_spotify_token_json(bytes: &[u8], local_ms: i64) -> Option<(String, Dura
     Some((tok, Duration::from_secs(ttl_secs)))
 }
 
-async fn fetch_server_time_ms(client: &Client, cookie: &str, fallback_ms: i64) -> i64 {
-    let req = add_spotify_headers(
-        client.get("https://open.spotify.com/api/server-time"),
-        cookie,
-    )
-    .timeout(STEP_HTTP_TIMEOUT);
+async fn fetch_server_time_ms(client: &Client, fallback_ms: i64) -> i64 {
+    let req = add_spotify_headers(client.get("https://open.spotify.com/api/server-time"))
+        .timeout(STEP_HTTP_TIMEOUT);
     let Ok(resp) = req.send().await else {
         return fallback_ms;
     };
@@ -530,15 +424,10 @@ async fn fetch_server_time_ms(client: &Client, cookie: &str, fallback_ms: i64) -
         })
 }
 
-fn add_spotify_headers(mut req: RequestBuilder, cookie: &str) -> RequestBuilder {
-    req = req
-        .header("User-Agent", DESKTOP_UA)
+fn add_spotify_headers(req: RequestBuilder) -> RequestBuilder {
+    req.header("User-Agent", DESKTOP_UA)
         .header("Origin", "https://open.spotify.com")
-        .header("Referer", "https://open.spotify.com/");
-    if !cookie.is_empty() {
-        req = req.header("Cookie", format!("sp_dc={cookie}"));
-    }
-    req
+        .header("Referer", "https://open.spotify.com/")
 }
 
 async fn query_find_tracks(
@@ -560,7 +449,6 @@ async fn query_find_tracks(
             .header("Accept", "application/json")
             .json(&payload)
             .timeout(STEP_HTTP_TIMEOUT),
-        "",
     )
     .send()
     .await
@@ -575,189 +463,33 @@ async fn query_find_tracks(
     (bytes, rejected)
 }
 
-async fn query_canvas_pathfinder(
-    client: &Client,
-    track_uri: &str,
-    token: &str,
-    hash: &str,
-) -> (Option<String>, bool, bool) {
-    let vars = serde_json::json!({ "trackUri": track_uri }).to_string();
-    let ext =
-        serde_json::json!({ "persistedQuery": { "version": 1, "sha256Hash": hash } }).to_string();
-    let Ok(url) = reqwest::Url::parse_with_params(
-        "https://api-partner.spotify.com/pathfinder/v1/query",
-        &[
-            ("operationName", "canvas"),
-            ("variables", vars.as_str()),
-            ("extensions", ext.as_str()),
-        ],
-    ) else {
-        return (None, false, false);
-    };
-    let Ok(resp) = client
-        .get(url)
-        .bearer_auth(token)
-        .header("app-platform", "WebPlayer")
-        .header("Accept", "application/json")
-        .timeout(STEP_HTTP_TIMEOUT)
-        .send()
-        .await
-    else {
-        return (None, false, false);
-    };
-    let rejected = matches!(
-        resp.status(),
-        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::PRECONDITION_FAILED
-    );
-    let ok = resp.status().is_success();
-    let bytes = read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await;
-    let json = bytes.and_then(|b| String::from_utf8(b).ok());
-    (json, rejected, ok)
+async fn fetch_public_canvas(client: &Client, track_uri: &str) -> Option<String> {
+    let canonical = normalize_track_uri(track_uri).ok()?;
+    let track_id = canonical.strip_prefix("spotify:track:")?;
+    let track_url = format!("https://open.spotify.com/track/{track_id}");
+    let url = reqwest::Url::parse_with_params(
+        "https://www.canvasdownloader.com/canvas",
+        &[("link", track_url.as_str())],
+    )
+    .ok()?;
+    let html = get_text_with_ua(client, url.as_str(), DESKTOP_UA).await?;
+    parse_download_page(&html)
 }
 
-enum PathfinderCanvas {
-    Found(String),
-    ConfirmedEmpty,
-    Unresolved,
-}
-
-fn parse_pathfinder_canvas(json: &str) -> PathfinderCanvas {
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
-        return PathfinderCanvas::Unresolved;
-    };
-    if root
-        .get("errors")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return PathfinderCanvas::Unresolved;
-    }
-    let Some(canvas) = root
-        .get("data")
-        .and_then(|d| d.get("trackUnion"))
-        .and_then(|t| t.get("canvas"))
-    else {
-        return PathfinderCanvas::Unresolved;
-    };
-    if canvas.is_null() {
-        return PathfinderCanvas::ConfirmedEmpty;
-    }
-    match canvas.get("url").and_then(serde_json::Value::as_str) {
-        Some(url) if is_valid_canvas_url(url) => PathfinderCanvas::Found(url.to_owned()),
-        _ => PathfinderCanvas::ConfirmedEmpty,
-    }
-}
-
-async fn fetch_legacy_canvas(client: &Client, track_uri: &str, token: &str) -> Option<String> {
-    let proto_req = build_canvas_request(track_uri).ok()?;
-    let resp = client
-        .post("https://spclient.wg.spotify.com/canvaz-cache/v0/canvases")
-        .bearer_auth(token)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Accept", "application/protobuf")
-        .header("User-Agent", "Spotify/9.0.34.593 iOS/18.4 (iPhone15,3)")
-        .body(proto_req)
-        .timeout(STEP_HTTP_TIMEOUT)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await?;
-    let entries = parse_canvas_response(&bytes).ok()?;
-    entries
-        .into_iter()
-        .map(|e| e.canvas_url)
-        .find(|u| is_valid_canvas_url(u))
-}
-
-fn canvas_cache_file_name(remote_url: &str) -> String {
-    let digest = Sha256::digest(remote_url.as_bytes());
-    let mut name = String::with_capacity(68);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut name, "{b:02X}");
-    }
-    name.push_str(".mp4");
-    name
-}
-
-async fn cache_canvas_mp4(client: &Client, root: &Path, remote_url: &str) -> Option<String> {
-    let path = root.join(canvas_cache_file_name(remote_url));
-    let tmp = path.with_extension("mp4.tmp");
-    let _ = std::fs::create_dir_all(root);
-    evict_expired_canvas_files(root);
-    if path.exists() && path.metadata().is_ok_and(|m| m.len() > 0) {
-        return Some(path.to_string_lossy().into_owned());
-    }
-    let resp = client
-        .get(remote_url)
-        .timeout(STEP_HTTP_TIMEOUT)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = read_limited_bytes(resp, MAX_CANVAS_VIDEO_BYTES).await?;
-    if bytes.is_empty() || std::fs::write(&tmp, &bytes).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    trim_canvas_cache(root, &path);
-    Some(path.to_string_lossy().into_owned())
-}
-
-fn evict_expired_canvas_files(root: &Path) {
-    let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|e| e == "mp4" || e == "canvas")
-            && let Ok(meta) = entry.metadata()
-            && let Ok(mtime) = meta.modified()
-            && let Ok(mt) = mtime.duration_since(SystemTime::UNIX_EPOCH)
-            && now.saturating_sub(mt) > CACHE_TTL
-        {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-fn trim_canvas_cache(root: &Path, keep: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    let mut retained = keep.metadata().map_or(0, |m| m.len());
-    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p == keep || p.extension().is_none_or(|ext| ext != "mp4") {
-                return None;
-            }
-            let m = e.metadata().ok()?;
-            Some((m.modified().ok()?, m.len(), p))
-        })
-        .collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    for (idx, (_, len, path)) in files.into_iter().enumerate() {
-        retained = retained.saturating_add(len);
-        if idx + 2 > MAX_CACHED_MP4_FILES || retained > MAX_CACHE_BYTES {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+fn parse_download_page(html: &str) -> Option<String> {
+    let video = html
+        .split("<video")
+        .skip(1)
+        .filter_map(|part| part.split_once("</video>"))
+        .map(|(video, _)| video)
+        .find(|video| video.contains("id=\"canvas_vid\""))?;
+    let (_, source) = video.split_once("<source")?;
+    let (source, _) = source.split_once('>')?;
+    let (_, src) = source.split_once("src=\"")?;
+    let (src, _) = src.split_once('"')?;
+    let url = src.replace("&amp;", "&");
+    // Only the requested video's Spotify CDN source may reach the media player.
+    (url.starts_with("https://canvaz.scdn.co/") && is_valid_canvas_url(&url)).then_some(url)
 }
 
 async fn get_text_with_ua(client: &Client, url: &str, ua: &str) -> Option<String> {
@@ -788,7 +520,6 @@ async fn send_mxm(client: &Client, url: reqwest::Url) -> Option<String> {
     let resp = client
         .get(url)
         .header("User-Agent", "Mozilla/5.0")
-        .header("Cookie", "AWSELBCORS=0; AWSELB=0")
         .header("Accept", "application/json")
         .timeout(STEP_HTTP_TIMEOUT)
         .send()
@@ -877,7 +608,7 @@ fn find_operation_hash(script: &str, op: &str) -> Option<String> {
 fn current_unix_ms() -> i64 {
     #[cfg(all(windows, not(miri)))]
     {
-        use std::time::UNIX_EPOCH;
+        use std::time::{SystemTime, UNIX_EPOCH};
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
@@ -885,5 +616,41 @@ fn current_unix_ms() -> i64 {
     #[cfg(not(all(windows, not(miri))))]
     {
         1_735_000_000_000
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_page_extracts_only_the_requested_canvas_video() {
+        let url = "https://canvaz.scdn.co/upload/artist/example/video/loop.cnvs.mp4";
+        let html = format!(
+            r#"<script>["https://canvaz.scdn.co/featured.mp4"]</script>
+            <video id="canvas_vid"><source src="{url}" type="video/mp4" /></video>"#
+        );
+        assert_eq!(parse_download_page(&html).as_deref(), Some(url));
+        assert_eq!(
+            parse_download_page(r#"<script>["https://canvaz.scdn.co/featured.mp4"]</script>"#),
+            None
+        );
+        assert_eq!(parse_download_page("<h1>Canvas not found</h1>"), None);
+    }
+
+    #[test]
+    fn download_page_rejects_untrusted_or_non_video_sources() {
+        for url in [
+            "http://canvaz.scdn.co/loop.mp4",
+            "https://canvaz.scdn.co.evil.example/loop.mp4",
+            "https://canvaz.scdn.co:444/loop.mp4",
+            "https://canvaz.scdn.co@evil.example/loop.mp4",
+            "https://canvaz.scdn.co/../loop.mp4",
+            "https://canvaz.scdn.co/loop.html",
+            "file:///C:/CanvasMedia/loop.mp4",
+        ] {
+            let html = format!(r#"<video id="canvas_vid"><source src="{url}" /></video>"#);
+            assert_eq!(parse_download_page(&html), None, "accepted {url}");
+        }
     }
 }

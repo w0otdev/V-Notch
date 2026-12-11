@@ -274,7 +274,6 @@ fn restore_local_secrets(target: &mut NotchSettings, current: Option<&NotchSetti
         target.spotlight_claude_api_key = Some(String::new());
         target.spotlight_deep_seek_api_key = Some(String::new());
         target.you_tube_api_key = Some(String::new());
-        target.spotify_sp_dc = Some(String::new());
         return;
     };
     target.enable_ai_usage_monitoring = c.enable_ai_usage_monitoring;
@@ -294,7 +293,6 @@ fn restore_local_secrets(target: &mut NotchSettings, current: Option<&NotchSetti
         .spotlight_deep_seek_api_key
         .clone_from(&c.spotlight_deep_seek_api_key);
     target.you_tube_api_key.clone_from(&c.you_tube_api_key);
-    target.spotify_sp_dc.clone_from(&c.spotify_sp_dc);
     for key in SECRET_FIELD_KEYS {
         if let Some(value) = c.extension_data.get(key) {
             target.extension_data.insert(key.to_owned(), value.clone());
@@ -325,7 +323,6 @@ pub fn merge_live_secrets_into_backup(
     target
         .you_tube_api_key
         .clone_from(&current.you_tube_api_key);
-    target.spotify_sp_dc.clone_from(&current.spotify_sp_dc);
     for key in SECRET_FIELD_KEYS {
         target.extension_data.remove(key);
         if let Some(value) = current.extension_data.get(key) {

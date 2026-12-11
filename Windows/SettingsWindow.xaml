@@ -792,6 +792,41 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="UpdateActionIconButton" TargetType="Button">
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Foreground" Value="{StaticResource SettingsTextBrush}"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="IconHost" Background="Transparent"
+                                RenderTransformOrigin="0.5,0.5" controls:TrayMotion.Scale="1">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource AccentBrushStrong}"/>
+                                <Setter TargetName="IconHost" Property="controls:TrayMotion.Scale" Value="1.15"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource AccentBrushStrong}"/>
+                                <Setter TargetName="IconHost" Property="controls:TrayMotion.Scale" Value="1.15"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="IconHost" Property="controls:TrayMotion.Scale" Value="0.88"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="CompactIconButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
             <Setter Property="Width" Value="30"/>
             <Setter Property="Height" Value="30"/>
@@ -897,11 +932,12 @@
         </Style>
 
         <Style x:Key="LyricsProviderListBoxItemStyle" TargetType="ListBoxItem">
-            <Setter Property="Background" Value="#141414"/>
-            <Setter Property="BorderBrush" Value="#242424"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="14,11"/>
-            <Setter Property="Margin" Value="0,0,0,6"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="MinHeight" Value="52"/>
+            <Setter Property="Padding" Value="12,10,14,10"/>
+            <Setter Property="Margin" Value="0,2,0,2"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
@@ -910,11 +946,16 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
                         <Grid>
+                            <Border x:Name="HoverOverlay"
+                                    Background="{DynamicResource AccentNavHoverBrush}"
+                                    CornerRadius="{StaticResource SettingsInputCornerRadius}"
+                                    controls:TrayMotion.Opacity="0"
+                                    IsHitTestVisible="False"/>
                             <Border x:Name="RowBorder"
                                     Background="{TemplateBinding Background}"
                                     BorderBrush="{TemplateBinding BorderBrush}"
                                     BorderThickness="{TemplateBinding BorderThickness}"
-                                    CornerRadius="10"
+                                    CornerRadius="{StaticResource SettingsInputCornerRadius}"
                                     Padding="{TemplateBinding Padding}">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -925,9 +966,7 @@
                                     <TextBlock x:Name="RankText"
                                                Grid.Column="0"
                                                Text="1"
-                                               FontSize="13"
-                                               FontWeight="Bold"
-                                               FontFamily="{StaticResource SFProDisplay}"
+                                               Style="{StaticResource SettingTitleText}"
                                                Foreground="{DynamicResource AccentBrushStrong}"
                                                VerticalAlignment="Center"/>
                                     <StackPanel Grid.Column="1"
@@ -935,15 +974,9 @@
                                                 Margin="0,0,12,0">
                                         <TextBlock x:Name="ProviderTitle"
                                                    Text="{Binding}"
-                                                   FontSize="13.5"
-                                                   FontWeight="Bold"
-                                                   FontFamily="{StaticResource SFProDisplay}"
-                                                   Foreground="{StaticResource SoftText}"/>
+                                                   Style="{StaticResource SettingTitleText}"/>
                                         <TextBlock x:Name="ProviderDescription"
-                                                   FontSize="11.5"
-                                                   Foreground="{StaticResource MutedText}"
-                                                   FontFamily="{StaticResource SettingsFont}"
-                                                   TextWrapping="Wrap"
+                                                   Style="{StaticResource SettingHintText}"
                                                    Margin="0,2,0,0"/>
                                     </StackPanel>
                                     <Viewbox Grid.Column="2"
@@ -954,21 +987,11 @@
                                              IsHitTestVisible="False">
                                         <Path x:Name="GripGlyph"
                                               Data="M2 2.2h16v1.6H2zm0 3.8h16v1.6H2zm0 3.8h16v1.6H2z"
-                                              Fill="#8A8A8A"
-                                              Opacity="0.6"/>
+                                              Fill="{StaticResource MutedText}"
+                                              controls:TrayMotion.Opacity="0.6"/>
                                     </Viewbox>
                                 </Grid>
                             </Border>
-                            <Border x:Name="SelectedSurfaceOverlay"
-                                    Background="#0AFFFFFF"
-                                    CornerRadius="10"
-                                    Opacity="0"
-                                    IsHitTestVisible="False"/>
-                            <Border x:Name="HoverOverlay"
-                                    Background="#0BFFFFFF"
-                                    CornerRadius="10"
-                                    Opacity="0"
-                                    IsHitTestVisible="False"/>
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="ItemsControl.AlternationIndex" Value="0">
@@ -1084,58 +1107,19 @@
                                 <Setter TargetName="ProviderDescription" Property="Text" Value="{Binding Tag, ElementName=LyricsProviderList}"/>
                             </DataTrigger>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Trigger.EnterActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                             Storyboard.TargetProperty="Opacity"
-                                                             To="1" Duration="0:0:0.15"
-                                                             EasingFunction="{StaticResource InteractiveEaseOut}"/>
-                                            <DoubleAnimation Storyboard.TargetName="GripGlyph"
-                                                             Storyboard.TargetProperty="Opacity"
-                                                             To="0.95" Duration="0:0:0.15"
-                                                             EasingFunction="{StaticResource InteractiveEaseOut}"/>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.EnterActions>
-                                <Trigger.ExitActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                             Storyboard.TargetProperty="Opacity"
-                                                             To="0" Duration="0:0:0.20"
-                                                             EasingFunction="{StaticResource InteractiveEaseOut}"/>
-                                            <DoubleAnimation Storyboard.TargetName="GripGlyph"
-                                                             Storyboard.TargetProperty="Opacity"
-                                                             To="0.6" Duration="0:0:0.20"
-                                                             EasingFunction="{StaticResource InteractiveEaseOut}"/>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.ExitActions>
+                                <Setter TargetName="HoverOverlay" Property="controls:TrayMotion.Opacity" Value="1"/>
+                                <Setter TargetName="GripGlyph" Property="controls:TrayMotion.Opacity" Value="1"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="HoverOverlay" Property="controls:TrayMotion.Opacity" Value="1"/>
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="ProviderTitle" Property="Foreground" Value="#FFFFFF"/>
-                                <Setter TargetName="GripGlyph" Property="Fill" Value="#D4D4D4"/>
-                                <Trigger.EnterActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="SelectedSurfaceOverlay"
-                                                             Storyboard.TargetProperty="Opacity"
-                                                             To="1" Duration="0:0:0.18"
-                                                             EasingFunction="{StaticResource InteractiveEaseOut}"/>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.EnterActions>
-                                <Trigger.ExitActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="SelectedSurfaceOverlay"
-                                                             Storyboard.TargetProperty="Opacity"
-                                                             To="0" Duration="0:0:0.22"
-                                                             EasingFunction="{StaticResource InteractiveEaseOut}"/>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.ExitActions>
+                                <Setter TargetName="ProviderTitle" Property="Foreground" Value="{DynamicResource AccentBrushStrong}"/>
+                                <Setter TargetName="RankText" Property="Foreground" Value="{DynamicResource AccentBrushStrong}"/>
+                                <Setter TargetName="GripGlyph" Property="Fill" Value="{DynamicResource AccentBrushStrong}"/>
+                            </Trigger>
+                            <Trigger Property="Panel.ZIndex" Value="100">
+                                <Setter Property="Background" Value="{StaticResource SettingsInputBackground}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -3584,13 +3568,13 @@
                                                                 </ListBox.Template>
                                                             </ListBox>
                                                             <Border x:Name="LyricsProviderSelectionIndicator"
+                                                                    Panel.ZIndex="-1"
                                                                     VerticalAlignment="Top"
                                                                     HorizontalAlignment="Stretch"
                                                                     Height="0"
-                                                                    CornerRadius="10"
+                                                                    CornerRadius="{StaticResource SettingsInputCornerRadius}"
                                                                     Background="{DynamicResource AccentSubtleBrush}"
-                                                                    BorderBrush="{DynamicResource AccentBrushStrong}"
-                                                                    BorderThickness="1"
+                                                                    BorderThickness="0"
                                                                     Opacity="0"
                                                                     IsHitTestVisible="False">
                                                                 <Border.RenderTransform>
@@ -3615,58 +3599,12 @@
                                                             </WrapPanel>
                                                         </CheckBox>
                                                         <TextBlock x:Name="EnableSpotifyCanvasHint"
-                                                                   Text="Experimental and off by default. Uses your Spotify session cookie and unofficial endpoints. Spotify restricts scraping; access may be suspended. Consent does not grant permission. Enable only for authorized use."
+                                                                   Text="Experimental and on by default. Streams Canvas from canvasdownloader.com without saving video files. No Spotify account is needed."
                                                                    TextWrapping="Wrap"
                                                                    Style="{StaticResource SettingHintText}"
                                                                    Margin="0,4,0,0"/>
 
                                                         <controls:SettingsTreePanel>
-                                                            <Border x:Name="SpotifyCanvasAccountPanel"
-                                                                    Background="#0F0F0F"
-                                                                    BorderBrush="#2A2A2A"
-                                                                    BorderThickness="1"
-                                                                    CornerRadius="10"
-                                                                    Padding="12"
-                                                                    Margin="0,10,0,0">
-                                                                <StackPanel>
-                                                                    <TextBlock x:Name="SpotifyCanvasAccountLabel"
-                                                                               Text="Spotify account"
-                                                                               Style="{StaticResource SettingTitleText}"/>
-                                                                    <TextBlock x:Name="SpotifyCanvasAccountHint"
-                                                                               Text="Sign in once. The Spotify session is encrypted with Windows DPAPI."
-                                                                               Style="{StaticResource SettingHintText}"
-                                                                               TextWrapping="Wrap"
-                                                                               Margin="0,4,0,10"/>
-                                                                    <Grid>
-                                                                        <Grid.ColumnDefinitions>
-                                                                            <ColumnDefinition Width="*"/>
-                                                                            <ColumnDefinition Width="Auto"/>
-                                                                        </Grid.ColumnDefinitions>
-                                                                        <TextBlock x:Name="SpotifyCanvasAccountStatus"
-                                                                                   Text="Not connected — the normal lyrics background will be used."
-                                                                                   FontSize="11"
-                                                                                   Foreground="#EAB308"
-                                                                                   TextWrapping="Wrap"
-                                                                                   VerticalAlignment="Center"
-                                                                                   Margin="0,0,10,0"/>
-                                                                        <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                                                            <Button x:Name="SpotifyConnectButton"
-                                                                                    Content="Connect Spotify"
-                                                                                    Style="{StaticResource PrimaryButton}"
-                                                                                    Height="36"
-                                                                                    Padding="16,8"
-                                                                                    Click="SpotifyConnectButton_Click"/>
-                                                                            <Button Style="{StaticResource SubtleActionButton}" x:Name="SpotifyDisconnectButton"
-                                                                                    Content="Disconnect"
-                                                                                    Height="36"
-                                                                                    Padding="14,8"
-                                                                                    Margin="8,0,0,0"
-                                                                                    Visibility="Collapsed"
-                                                                                    Click="SpotifyDisconnectButton_Click"/>
-                                                                        </StackPanel>
-                                                                    </Grid>
-                                                                </StackPanel>
-                                                            </Border>
 
                                                             <controls:ElasticSlider x:Name="SpotifyCanvasBrightnessSlider"
                                                                     Label="Canvas brightness"
@@ -4500,6 +4438,7 @@
                                                 </StackPanel>
 
                                                 <Button x:Name="ReportBugButton"
+                                                        Style="{StaticResource UpdateActionIconButton}"
                                                         Grid.Column="1"
                                                         Width="40"
                                                         Height="40"
@@ -4509,7 +4448,7 @@
                                                         Cursor="Hand">
                                                     <Viewbox Width="36" Height="36" Stretch="Uniform">
                                                         <Path Data="M198.844 64.75c-.985 0-1.974.03-2.97.094-15.915 1.015-32.046 11.534-37.78 26.937-34.072 91.532-51.085 128.865-61.5 222.876 14.633 13.49 31.63 26.45 50.25 38.125l66.406-196.467 17.688 5.968L163.28 362.5c19.51 10.877 40.43 20.234 62 27.28l75.407-201.53 17.5 6.53-74.937 200.282c19.454 5.096 39.205 8.2 58.78 8.875L381.345 225.5l17.094 7.594-75.875 170.656c21.82-1.237 43.205-5.768 63.437-14.28 43.317-53.844 72.633-109.784 84.5-172.69 5.092-26.992-14.762-53.124-54.22-54.81l-6.155-.282-2.188-5.75c-8.45-22.388-19.75-30.093-31.5-32.47-11.75-2.376-25.267 1.535-35.468 7.376l-13.064 7.47-.906-15c-.99-16.396-10.343-29.597-24.313-35.626-13.97-6.03-33.064-5.232-54.812 9.906l-10.438 7.25-3.812-12.125c-6.517-20.766-20.007-27.985-34.78-27.97zM103.28 188.344C71.143 233.448 47.728 299.56 51.407 359.656c27.54 21.84 54.61 33.693 80.063 35.438 14.155.97 27.94-1.085 41.405-6.438-35.445-17.235-67.36-39.533-92.594-63.53l-3.343-3.157.5-4.595c5.794-54.638 13.946-91.5 25.844-129.03z"
-                                                              Fill="#C8C8C8"/>
+                                                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                                                     </Viewbox>
                                                 </Button>
                                             </Grid>
@@ -4531,6 +4470,7 @@
                                                 </StackPanel>
 
                                                 <Button x:Name="RequestFeatureButton"
+                                                        Style="{StaticResource UpdateActionIconButton}"
                                                         Grid.Column="1"
                                                         Width="40"
                                                         Height="40"
@@ -4540,7 +4480,7 @@
                                                         Cursor="Hand">
                                                     <Viewbox Width="36" Height="36" Stretch="Uniform">
                                                         <Path Data="M31 8.5c0 0-2.53 5.333-3.215 8.062-0.896 3.57 0.13 6.268-1.172 9.73-2.25 4.060-2.402 4.717-10.613 4.708-3.009-0.003-11.626-2.297-11.626-2.297-1.188-0.305-3.373-0.125-3.373-1.453s1.554-2.296 2.936-2.3l5.439 0.478c1.322-0.083 2.705-0.856 2.747-2.585-0.022-2.558-0.275-4.522-1.573-6.6l-5.042-7.867c-0.301-0.626-0.373-1.694 0.499-2.171s1.862 0.232 2.2 0.849l5.631 7.66c0.602 0.559 1.671 0.667 1.58-0.524l-2.487-11.401c-0.155-0.81 0.256-1.791 1.194-1.791 1.231 0 1.987 0.47 1.963 1.213l2.734 11.249c0.214 0.547 0.972 0.475 1.176-0.031l0.779-10.939c0.040-0.349 0.495-0.957 1.369-0.831s1.377 1.063 1.285 1.424l-0.253 10.809c0.177 0.958 0.93 1.098 1.517 0.563l3.827-6.843c0.232-0.574 1.143-0.693 1.67-0.466 0.491 0.32 0.81 0.748 0.81 1.351v0z"
-                                                              Fill="#C8C8C8"/>
+                                                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                                                     </Viewbox>
                                                 </Button>
                                             </Grid>
@@ -4562,6 +4502,7 @@
                                                 </StackPanel>
 
                                                 <Button x:Name="DiscussionButton"
+                                                        Style="{StaticResource UpdateActionIconButton}"
                                                         Grid.Column="1"
                                                         Width="40"
                                                         Height="40"
@@ -4571,7 +4512,7 @@
                                                         Cursor="Hand">
                                                     <Viewbox Width="36" Height="36" Stretch="Uniform">
                                                         <Path Data="M4 3C2.895 3 2 3.895 2 5V14C2 15.105 2.895 16 4 16H6V20L10.5 16H16C17.105 16 18 15.105 18 14V5C18 3.895 17.105 3 16 3H4ZM20 7V15C20 16.657 18.657 18 17 18H11.25L8.75 20.222C9.076 20.7 9.626 21 10.25 21H15.5L19.5 24V21H21C22.105 21 23 20.105 23 19V9C23 7.895 22.105 7 21 7H20Z"
-                                                              Fill="#C8C8C8"/>
+                                                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                                                     </Viewbox>
                                                 </Button>
                                             </Grid>
@@ -4593,6 +4534,7 @@
                                                 </StackPanel>
 
                                                 <Button x:Name="ClearCacheButton"
+                                                        Style="{StaticResource UpdateActionIconButton}"
                                                         Grid.Column="1"
                                                         Width="40"
                                                         Height="40"
@@ -4602,7 +4544,7 @@
                                                         Cursor="Hand">
                                                     <Viewbox Width="36" Height="36" Stretch="Uniform">
                                                         <Path Data="M410.886,43.93H301.533C299.778,19.793,280.576,0.093,256.005,0c-24.598,0.093-43.8,19.793-45.556,43.93H101.115c-22.787,0-41.407,18.628-41.407,41.398v1.792v15.543v14.822c0,5.692,4.648,10.35,10.34,10.35h0.674l23.859,342.87C96.152,493.408,116.075,512,138.853,512h75.745c22.76,0,60.027,0,82.814,0h75.726c22.769,0,42.701-18.592,44.281-41.296l23.84-342.87h0.675c5.702,0,10.358-4.658,10.358-10.35v-14.822V87.12v-1.792C452.292,62.558,433.654,43.93,410.886,43.93z"
-                                                              Fill="#C8C8C8"/>
+                                                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                                                     </Viewbox>
                                                 </Button>
                                             </Grid>
