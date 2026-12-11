@@ -770,7 +770,8 @@ public sealed class M11_TranslationBaselineTests : IDisposable
                 engine.DispatchEvent(ev);
             });
             await Task.Run(() => enteredDispatch.Wait(cancellation.Token));
-            Assert.False(delivery.Wait(TimeSpan.FromMilliseconds(100)));
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                delivery.WaitAsync(TimeSpan.FromMilliseconds(100), cancellation.Token));
             releaseSubmit.Set();
             await delivery.WaitAsync(cancellation.Token);
             if (kind == "completed") Assert.Equal("{}", await job.WaitAsync(cancellation.Token));
