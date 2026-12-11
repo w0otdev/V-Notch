@@ -45,7 +45,7 @@ class PipelineChecks(unittest.TestCase):
             with self.subTest(artifact=artifact):
                 download = next(step for step in steps if f"name: {artifact}" in step)
                 self.assertTrue(any(line.startswith("uses: actions/download-artifact@") for line in download))
-                self.assertIn("if: inputs.use-tested-native", download)
+                self.assertIn("if: ${{ steps.reuse.outputs.hit != 'true' && (inputs.use-tested-native) }}", download)
                 self.assertIn(f"path: artifacts/{directory}", download)
 
     def test_desktop_standalone_builds_hooks_in_an_isolated_directory(self):
@@ -54,7 +54,7 @@ class PipelineChecks(unittest.TestCase):
         production = next(step for step in steps if step.startswith("name: Build Rust native artifacts for standalone run\n"))
         hooks = next(step for step in steps if step.startswith("name: Build isolated native test hooks for standalone run\n"))
         self.assertNotIn("--features test-hooks", production)
-        self.assertIn("if: ${{ !inputs.use-tested-native }}", hooks)
+        self.assertIn("if: ${{ steps.reuse.outputs.hit != 'true' && (!inputs.use-tested-native) }}", hooks)
         self.assertIn("--features test-hooks --target-dir rust/target/test-hooks", hooks)
         for target in ("release", "x86_64-pc-windows-msvc/release"):
             self.assertIn(f"rust/target/test-hooks/{target}/vnotch_rust.dll", hooks)

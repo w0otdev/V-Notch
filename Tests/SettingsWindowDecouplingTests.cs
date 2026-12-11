@@ -218,6 +218,10 @@ public class SettingsWindowDecouplingTests
             var window = new SettingsWindow(new NotchSettings(), new FakeSettingsAppService());
             try
             {
+                BackgroundTestWindows.ProtectInput(window);
+                window.Show();
+                window.NavigateToSection("Updates");
+                window.UpdateLayout();
                 var hoverKey = (DependencyPropertyKey)typeof(UIElement).GetField("IsMouseOverPropertyKey",
                     System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
                 foreach (var button in new[] { window.ReportBugButton, window.RequestFeatureButton, window.DiscussionButton, window.ClearCacheButton })
@@ -333,7 +337,7 @@ public class SettingsWindowDecouplingTests
                 Assert.False(window.EnableSpotifyCanvasCheck.IsChecked);
                 Assert.False(privacyCheck.IsChecked);
                 window.ExitSearchMode();
-                Assert.True(window.PanelAppearance.IsAncestorOf(window.EnableSpotifyCanvasCheck));
+                Assert.True(window.PanelAdvanced.IsAncestorOf(window.EnableSpotifyCanvasCheck));
                 Assert.Same(window.PrivacyNetworkSection, privacyRow.Parent);
             }
             finally { window.Close(); }

@@ -465,7 +465,11 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
         Assert.NotNull(migratedJson);
         using var doc = JsonDocument.Parse(migratedJson!);
         Assert.True(doc.RootElement.GetProperty("migrated").GetBoolean());
-        Assert.False(doc.RootElement.GetProperty("settings").GetProperty("EnableSpotifyCanvas").GetBoolean());
+        var settings = doc.RootElement.GetProperty("settings");
+        Assert.Equal(SettingsMigrator.CurrentVersion, settings.GetProperty("SettingsVersion").GetInt32());
+        Assert.True(settings.GetProperty("EnableSpotifyCanvas").GetBoolean());
+        Assert.True(settings.GetProperty("AllowOnlineCanvas").GetBoolean());
+        Assert.Equal(SpotifyCanvasConsent.CurrentNoticeVersion, settings.GetProperty("SpotifyCanvasConsentVersion").GetInt32());
     }
 
     // ───────────────────────────────────────────────────────────────────────────

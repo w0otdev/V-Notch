@@ -202,6 +202,10 @@ From `scripts`, run `./b` with Git and an authenticated GitHub CLI (`gh auth log
 
 The same manual options are available under **Actions → Release Installer → Run workflow**. Automatic releases still require the successful CI validation described above. SignPath approval is governed by its signing policy and is not bypassed by the script.
 
+CI pushes to `development`, `main`, and `master` reuse successful jobs when their tracked inputs, branch, runner image, and UTC day match. Each reuse verifies the original job's successful status through GitHub and checks hashes of its cached artifacts. Native artifacts, coverage, and other evidence are uploaded into the current run so downstream validation and release downloads keep working. The job summary links to the original run. Missing, invalid, or unverifiable evidence falls back to running the checks.
+
+An isolated test-class edit invalidates its own shard; shared helpers, fixtures, build configuration, ambiguous test classes, and application changes invalidate all affected managed checks. Native validation excludes managed C#/XAML inputs but includes locales, golden fixtures, scripts, and build metadata. Failed jobs do not save reusable results. Secret scanning and pipeline checks always run; pull requests, tags, and standalone desktop runs do not reuse job results. The first run after introducing this mechanism, or changing the workflow/reuse policy, establishes fresh evidence. Successful checks are revalidated at least once per UTC day. This reuses complete successful jobs, not individual passing tests inside a failed shard.
+
 </details>
 
 <details>
@@ -249,4 +253,3 @@ V-Notch uses the Apache License 2.0. See [LICENSE](LICENSE) and [THIRD_PARTY_NOT
   <a href="https://www.facebook.com/rain.107/">Facebook</a> ·
   <a href="https://www.paypal.me/PhuocLe678">Donate</a>
 </p>
-

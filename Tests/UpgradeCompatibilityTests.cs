@@ -175,7 +175,10 @@ public sealed class UpgradeCompatibilityTests : IDisposable
         var settings = JsonSerializer.Deserialize<NotchSettings>(File.ReadAllText(path))!;
         Assert.Equal("vi", settings.Language);
         Assert.Equal(SettingsMigrator.CurrentVersion, settings.SettingsVersion);
-        Assert.False(NetworkPrivacy.Allows(settings, NetworkFeature.Canvas));
+        Assert.True(settings.EnableSpotifyCanvas);
+        Assert.True(settings.AllowOnlineCanvas);
+        Assert.True(SpotifyCanvasConsent.HasAccepted(settings));
+        Assert.True(NetworkPrivacy.Allows(settings, NetworkFeature.Canvas));
     }
 
     [Fact]

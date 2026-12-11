@@ -60,6 +60,7 @@ public sealed class SettingsComboBoxSurface : Grid
         if (TemplatedParent is ComboBox combo)
         {
             combo.SelectionChanged += SelectionChanged;
+            combo.DropDownOpened += DropDownOpened;
             _entrance = combo.Template.FindName("DropdownScrollViewer", combo) as FrameworkElement;
             if (_popup == null && combo.Template.FindName("PART_Popup", combo) is Popup popup)
             {
@@ -106,7 +107,11 @@ public sealed class SettingsComboBoxSurface : Grid
         _opened = false;
         _initialScroll?.Abort();
         _initialScroll = null;
-        if (TemplatedParent is ComboBox combo) combo.SelectionChanged -= SelectionChanged;
+        if (TemplatedParent is ComboBox combo)
+        {
+            combo.SelectionChanged -= SelectionChanged;
+            combo.DropDownOpened -= DropDownOpened;
+        }
         SelectionMotion.Settle();
         if (_entrance != null) MenuSurfaceSpring.Reset(_entrance);
         _entrance = null;
@@ -123,6 +128,13 @@ public sealed class SettingsComboBoxSurface : Grid
     }
 
     private void SelectionChanged(object sender, SelectionChangedEventArgs args) => SelectCurrentItem(animate: true);
+
+    private void DropDownOpened(object? sender, EventArgs args)
+    {
+        // Reopening during the native fade keeps IsVisible true, so visibility events cannot reset the scroll.
+        Reset();
+        Open();
+    }
 
     private void PopupClosed(object? sender, EventArgs args)
     {
