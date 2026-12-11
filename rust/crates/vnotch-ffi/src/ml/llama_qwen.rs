@@ -1332,7 +1332,7 @@ mod tests {
                 &AtomicBool::new(false),
                 |chunk, start| {
                     assert!(chunk.len() <= batch_size);
-                    assert_eq!(start as usize, decoded.len());
+                    assert_eq!(usize::try_from(start).unwrap(), decoded.len());
                     decoded.extend_from_slice(chunk);
                     0
                 },
@@ -1365,9 +1365,18 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(calls, 2);
-        assert!(
-            decode_prompt_batches(&mut [0; 1], 0, &cancel, |_, _| panic!("invalid batch")).is_err()
-        );
+    }
+
+    #[test]
+    fn prompt_prefill_rejects_zero_batch_size_without_decoding() {
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = decode_prompt_batches(&mut [0; 1], 0, &cancel, |_, _| {
+            calls += 1;
+            0
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 0);
     }
 
     #[test]

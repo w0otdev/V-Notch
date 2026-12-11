@@ -26,8 +26,8 @@ jobs:
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
-      # Desktop-only tests exercise the production DLL and never register updater hooks.
-      VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
+      # Release feed outage tests register HTTP hooks through the isolated test DLL.
+      VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
       VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
     steps:
       # actions/checkout@v4.2.2
@@ -72,6 +72,12 @@ jobs:
         with:
           name: tested-native
           path: artifacts/native
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.use-tested-native
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks
+
       - name: Build Rust native artifacts for standalone run
         if: ${{ !inputs.use-tested-native }}
         shell: pwsh
@@ -85,9 +91,25 @@ jobs:
             if (-not $candidate) { throw "Missing compiled Rust artifact: $artifact" }
             Copy-Item $candidate artifacts/native/ -Force
           }
+
+      - name: Build isolated native test hooks for standalone run
+        if: ${{ !inputs.use-tested-native }}
+        shell: pwsh
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi --features test-hooks --target-dir rust/target/test-hooks
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to compile native test hooks.' }
+          $candidates = @('rust/target/test-hooks/x86_64-pc-windows-msvc/release/vnotch_rust.dll', 'rust/target/test-hooks/release/vnotch_rust.dll')
+          $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $source) { throw 'Missing native test hook artifact.' }
+          New-Item -ItemType Directory -Path artifacts/native-hooks -Force | Out-Null
+          Copy-Item -LiteralPath $source -Destination artifacts/native-hooks/vnotch_rust.dll
+
       - name: Build
         id: dotnet-build
         run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror
+
+      - name: Check desktop test native exports
+        run: python .github/scripts/check_ffi_exports.py --dll Tests/bin/Release/net10.0-windows10.0.19041.0/win-x64/vnotch_rust.dll --test-hooks
 
       - name: Save .NET Release build cache
         if: ${{ !cancelled() && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true' }}

@@ -306,21 +306,7 @@ mod tests {
             .join("announcements-cache.json")
             .to_string_lossy()
             .into_owned();
-        let barrier = Arc::new(Barrier::new(8));
-        std::thread::scope(|scope| {
-            for id in 0..8 {
-                let barrier = Arc::clone(&barrier);
-                let path = &path;
-                scope.spawn(move || {
-                    barrier.wait();
-                    mark_announcements_seen(&MarkAnnouncementsSeenRequest {
-                        cache_path: path.clone(),
-                        ids: vec![format!("discussion:{id}")],
-                    })
-                    .unwrap();
-                });
-            }
-        });
+        dismiss_announcements_concurrently(&path);
         // The fetch began before these dismissals and must reload the cache before committing.
         finish_fetch(
             Some(&path),
@@ -335,5 +321,22 @@ mod tests {
             assert!(cache.seen_ids.contains(&format!("discussion:{id}")));
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn dismiss_announcements_concurrently(path: &str) {
+        let barrier = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            for id in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    mark_announcements_seen(&MarkAnnouncementsSeenRequest {
+                        cache_path: path.to_owned(),
+                        ids: vec![format!("discussion:{id}")],
+                    })
+                    .unwrap();
+                });
+            }
+        });
     }
 }

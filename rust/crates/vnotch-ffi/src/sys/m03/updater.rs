@@ -1948,11 +1948,7 @@ fn write_buffered_and_hash(
         .map_err(|e| SmallFetchError::Message(format!("installer write failed: {e}")))?;
     file.sync_all()
         .map_err(|e| SmallFetchError::Message(format!("sync failed: {e}")))?;
-    let _ = ctx.events.push(UpdaterEvent::DownloadProgress {
-        job_id: ctx.job_id,
-        downloaded_bytes: written,
-        total_bytes,
-    });
+    emit_download_progress(ctx, written, total_bytes);
     if *ctx.cancel_rx.borrow() {
         return Err(SmallFetchError::Cancelled);
     }
@@ -1999,11 +1995,7 @@ async fn stream_chunks_and_hash(
         file.write_all(&chunk)
             .map_err(|e| SmallFetchError::Message(format!("installer write failed: {e}")))?;
         if Instant::now() >= next_progress {
-            let _ = ctx.events.push(UpdaterEvent::DownloadProgress {
-                job_id: ctx.job_id,
-                downloaded_bytes: written,
-                total_bytes,
-            });
+            emit_download_progress(ctx, written, total_bytes);
             next_progress = Instant::now() + Duration::from_millis(100);
         }
         if *rx.borrow_and_update() {
@@ -2013,6 +2005,14 @@ async fn stream_chunks_and_hash(
     file.sync_all()
         .map_err(|e| SmallFetchError::Message(format!("sync failed: {e}")))?;
     Ok((written, encode_upper_hex(&hasher.finalize())))
+}
+
+fn emit_download_progress(ctx: &DownloadTaskCtx<'_>, written: u64, total_bytes: Option<u64>) {
+    let _ = ctx.events.push(UpdaterEvent::DownloadProgress {
+        job_id: ctx.job_id,
+        downloaded_bytes: written,
+        total_bytes,
+    });
 }
 
 fn open_readonly_locked_installer(dst: &Path) -> Result<File, String> {
@@ -2096,14 +2096,7 @@ async fn finalize_verified_file(args: FinalizeVerifiedArgs<'_>) -> UpdaterEvent 
             released: false,
         },
     );
-    UpdaterEvent::DownloadFinished {
-        job_id,
-        verified: true,
-        path: Some(req.destination_path.clone()),
-        cancelled: false,
-        error_code: None,
-        error: None,
-    }
+    dl_verified(job_id, req.destination_path.clone())
 }
 
 async fn verify_installer_sig_async(
@@ -2429,6 +2422,17 @@ async fn wait_cancelled(mut rx: watch::Receiver<bool>) {
         if *rx.borrow() {
             return;
         }
+    }
+}
+
+fn dl_verified(job_id: u64, path: String) -> UpdaterEvent {
+    UpdaterEvent::DownloadFinished {
+        job_id,
+        verified: true,
+        path: Some(path),
+        cancelled: false,
+        error_code: None,
+        error: None,
     }
 }
 
@@ -2946,6 +2950,7 @@ mod tests {
             use_feed_cache: true,
         };
         let j1 = host.start_check_async(req.clone());
+        assert!(host.wait_events(2_000));
         let evs = host.drain_events(4);
         assert!(matches!(
             evs.as_slice(),

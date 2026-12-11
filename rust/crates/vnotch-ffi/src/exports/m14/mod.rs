@@ -138,11 +138,7 @@ pub extern "system" fn vn_app_parse_cli(
         }
         // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
         let argv_json = unsafe { read_utf8(parsed_req.argv_json_utf8, parsed_req.argv_json_len) }?;
-        let args: Vec<String> = if argv_json.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str(argv_json).map_err(|_| VnStatus::InvalidArg)?
-        };
+        let args = parse_cli_args_json(argv_json)?;
         // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
         let proc_path =
             unsafe { read_opt_utf8(parsed_req.process_path_utf8, parsed_req.process_path_len) }?;
@@ -167,6 +163,14 @@ pub extern "system" fn vn_app_parse_cli(
         }
         Ok(())
     })
+}
+
+fn parse_cli_args_json(argv_json: &str) -> Result<Vec<String>, VnStatus> {
+    if argv_json.trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        serde_json::from_str(argv_json).map_err(|_| VnStatus::InvalidArg)
+    }
 }
 
 /// Migrates legacy `%LOCALAPPDATA%\VNotch` into `%LOCALAPPDATA%\V-Notch` (`vn_app_migrate_legacy_data`).
