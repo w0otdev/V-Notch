@@ -136,7 +136,8 @@ windows = { version = "0.62", features = [
 ] }
 windows-core = "0.62"
 tokio = { version = "1.50", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "http2", "charset", "system-proxy"] }
+# Text responses are UTF-8 JSON or ASCII IP addresses; no legacy charset decoder is needed.
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "http2", "system-proxy"] }
 thiserror = "2.0"
 aho-corasick = "1.1"
 memchr = "2.8"

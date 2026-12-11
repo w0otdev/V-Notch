@@ -1,10 +1,5 @@
 //! Naturally aligned C ABI 2.2 POD structs and pointer validation helpers.
 
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Pointer validation helpers enforce non-null, alignment, and capacity invariants before raw reads/writes"
-)]
-
 use std::mem::size_of;
 use std::slice;
 
@@ -12,6 +7,7 @@ use vnotch_core::VnCoreError;
 use vnotch_core::platform::NavTabTokenSlice;
 
 use crate::abi::{VnOwnedBytes, VnStatus};
+
 pub use crate::sys::m04::process_startup::VnProcessEntry;
 
 /// Converts an owned [`VnCoreError`] into the corresponding [`VnStatus`] FFI error code.
@@ -32,6 +28,10 @@ pub fn to_status(err: VnCoreError) -> VnStatus {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `ptr` is null or not aligned for `T`.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn read_req<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
     if ptr.is_null() || !ptr.is_aligned() {
         return Err(VnStatus::InvalidArg);
@@ -44,6 +44,10 @@ pub fn read_req<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `ptr` is null or not aligned for `T`.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn read_mut<T: Copy>(ptr: *mut T) -> Result<T, VnStatus> {
     if ptr.is_null() || !ptr.is_aligned() {
         return Err(VnStatus::InvalidArg);
@@ -75,6 +79,10 @@ pub fn ensure_out_u8(ptr: *mut u8) -> Result<(), VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `ptr` is null or misaligned for `T`.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn write_out<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
     ensure_out_ptr(ptr)?;
     // SAFETY: Checked non-null and aligned for `T`; caller supplies writable POD storage.
@@ -96,7 +104,10 @@ pub fn write_out_bool(ptr: *mut u8, value: bool) -> Result<(), VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on null pointer with non-zero length, excessive length, or invalid UTF-8.
-pub fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
+///
+/// # Safety
+/// Non-empty input must be readable and immutable for the returned borrow lifetime.
+pub(crate) unsafe fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
     if len == 0 {
         return Ok("");
     }
@@ -113,6 +124,10 @@ pub fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, or negative length.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn read_u16_strict<'a>(ptr: *const u16, len: i32) -> Result<&'a [u16], VnStatus> {
     if ptr.is_null() || !ptr.is_aligned() || len < 0 {
         return Err(VnStatus::InvalidArg);
@@ -126,6 +141,10 @@ pub fn read_u16_strict<'a>(ptr: *const u16, len: i32) -> Result<&'a [u16], VnSta
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `out_len` is invalid, `out_buf` is misaligned, or `out_cap < 0`.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn write_u16_out(
     out_buf: *mut u16,
     out_cap: i32,
@@ -1352,3 +1371,20 @@ pub struct VnWin32MonitorInfo {
     pub flags: u32,
 }
 const _: () = assert!(size_of::<VnWin32MonitorInfo>() == 40);
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn raw_utf8_reader_requires_unsafe_and_checks_input() {
+        let reader: unsafe fn(*const u8, u32) -> Result<&'static str, VnStatus> = read_utf8;
+        // SAFETY: Rejected null inputs are never dereferenced; byte literals have static storage.
+        unsafe {
+            assert_eq!(reader(std::ptr::null(), 0), Ok(""));
+            assert_eq!(reader(std::ptr::null(), 1), Err(VnStatus::InvalidArg));
+            assert_eq!(reader(b"\xff".as_ptr(), 1), Err(VnStatus::InvalidArg));
+            assert_eq!(reader(b"text".as_ptr(), 4), Ok("text"));
+        }
+    }
+}

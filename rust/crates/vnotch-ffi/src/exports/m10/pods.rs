@@ -1,10 +1,5 @@
 //! Naturally aligned ABI 2.2 POD structs (`size_of`-verified) and pointer/UTF-8 helpers.
 
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Pointer validation helpers enforce non-null, alignment, and length invariants before raw deref"
-)]
-
 use std::mem::{align_of, size_of};
 use std::slice;
 
@@ -115,6 +110,10 @@ const _: () = assert!(size_of::<VnSubtitleFetchRequest>() == 16);
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `ptr` is null or misaligned.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn read_req<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
     if ptr.is_null() || !ptr.is_aligned() {
         return Err(VnStatus::InvalidArg);
@@ -138,6 +137,10 @@ pub fn ensure_out_ptr<T>(ptr: *mut T) -> Result<(), VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `out_ptr` is null or misaligned.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn write_out<T>(out_ptr: *mut T, value: T) -> Result<(), VnStatus> {
     ensure_out_ptr(out_ptr)?;
     // SAFETY: Verified non-null and aligned writable `T` storage.
@@ -151,7 +154,10 @@ pub fn write_out<T>(out_ptr: *mut T, value: T) -> Result<(), VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `len > 0` and `ptr` is null.
-pub fn read_bytes<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], VnStatus> {
+///
+/// # Safety
+/// Non-empty input must be readable and immutable for the returned borrow lifetime.
+pub(crate) unsafe fn read_bytes<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], VnStatus> {
     if len == 0 {
         return Ok(&[]);
     }
@@ -166,8 +172,12 @@ pub fn read_bytes<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on null non-empty pointer or invalid UTF-8.
-pub fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
-    let bytes = read_bytes(ptr, len)?;
+///
+/// # Safety
+/// Non-empty input must be readable and immutable for the returned borrow lifetime.
+pub(crate) unsafe fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
+    // SAFETY: The caller guarantees readable, immutable input for the returned borrow lifetime.
+    let bytes = unsafe { read_bytes(ptr, len) }?;
     core::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
 }
 
@@ -175,6 +185,10 @@ pub fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on bad output pointer or [`VnStatus::LimitExceeded`] if `> u32::MAX`.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn write_owned_bytes(out_ptr: *mut VnOwnedBytes, bytes: Vec<u8>) -> Result<(), VnStatus> {
     ensure_out_ptr(out_ptr)?;
     let owned = VnOwnedBytes::from_vec(bytes).map_err(to_status)?;
@@ -281,6 +295,10 @@ const _: () = assert!(align_of::<VnProgressRenderEvalOut>() == 8);
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `count > 0` and `ptr` is null or misaligned.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn read_i64_slice<'a>(ptr: *const i64, count: u32) -> Result<&'a [i64], VnStatus> {
     if count == 0 {
         return Ok(&[]);
@@ -296,6 +314,10 @@ pub fn read_i64_slice<'a>(ptr: *const i64, count: u32) -> Result<&'a [i64], VnSt
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] if `count > 0` and `ptr` is null or misaligned.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn read_u32_slice<'a>(ptr: *const u32, count: u32) -> Result<&'a [u32], VnStatus> {
     if count == 0 {
         return Ok(&[]);
@@ -382,3 +404,19 @@ pub struct VnMediaVolumeResultPod {
 }
 const _: () = assert!(size_of::<VnMediaVolumeResultPod>() == 8);
 const _: () = assert!(align_of::<VnMediaVolumeResultPod>() == 4);
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn utf8_reader_checks_empty_null_and_encoding() {
+        // SAFETY: Rejected null inputs are never dereferenced; byte literals have static storage.
+        unsafe {
+            assert_eq!(read_utf8(std::ptr::null(), 0), Ok(""));
+            assert_eq!(read_utf8(std::ptr::null(), 1), Err(VnStatus::InvalidArg));
+            assert_eq!(read_utf8(b"\xff".as_ptr(), 1), Err(VnStatus::InvalidArg));
+            assert_eq!(read_utf8(b"text".as_ptr(), 4), Ok("text"));
+        }
+    }
+}

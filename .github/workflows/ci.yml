@@ -30,6 +30,9 @@ jobs:
       - name: Test pipeline gates
         run: python -m unittest discover -s .github/scripts -p 'test_*.py'
 
+      - name: Check native export parameter limits
+        run: python .github/scripts/check_ffi_exports.py
+
       - name: Scan history for secrets (Gitleaks 8.30.1)
         shell: bash
         run: |
@@ -252,6 +255,30 @@ jobs:
               Copy-Item $src $dst -Force
             }
           }
+      - name: Check production updater exports
+        run: python .github/scripts/check_ffi_exports.py --dll rust/target/release/vnotch_rust.dll
+
+      - name: Build isolated native test hooks
+        shell: pwsh
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi --features test-hooks --target-dir rust/target/test-hooks
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to build native test hooks.' }
+          cargo clippy --manifest-path rust/Cargo.toml -p vnotch-ffi --all-targets --features test-hooks --target-dir rust/target/test-hooks -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Native test hook lint failed.' }
+          $candidates = @('rust/target/test-hooks/x86_64-pc-windows-msvc/release/vnotch_rust.dll', 'rust/target/test-hooks/release/vnotch_rust.dll')
+          $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $source) { throw 'Missing native test hook artifact.' }
+          New-Item -ItemType Directory -Path artifacts/native-hooks -Force | Out-Null
+          Copy-Item -LiteralPath $source -Destination artifacts/native-hooks/vnotch_rust.dll
+          python .github/scripts/check_ffi_exports.py --dll artifacts/native-hooks/vnotch_rust.dll --test-hooks
+          if ($LASTEXITCODE -ne 0) { throw 'Native test hook export check failed.' }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks/vnotch_rust.dll
+          if-no-files-found: error
+          retention-days: 1
       - name: Save Rust build cache
         if: ${{ !cancelled() && steps.rust-verify.outcome != 'skipped' && steps.rust-build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -291,6 +318,7 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     env:
+      VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
       DOTNET_NOLOGO: '1'
@@ -334,6 +362,11 @@ jobs:
 
       - name: Restore test project
         run: dotnet restore Tests/VNotch.Tests.csproj --locked-mode -nologo -v:q
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -502,6 +535,7 @@ jobs:
         id: dotnet-build
         env:
           VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
+          VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
           VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
         run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m
 

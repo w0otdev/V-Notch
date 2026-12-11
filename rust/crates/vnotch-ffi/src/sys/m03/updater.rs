@@ -1,11 +1,13 @@
 //! Tokio + `reqwest 0.13` updater HTTP runtime, cancelable chunked download, and TOCTOU installer lock.
 
 use std::collections::HashMap;
+#[cfg(any(test, feature = "test-hooks"))]
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-hooks"))]
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 use vnotch_core::VnCoreError;
 use vnotch_core::seam::FileReplacer;
+#[cfg(any(test, feature = "test-hooks"))]
 use vnotch_core::settings::{decode_base64, encode_base64};
 use vnotch_core::updater::{
     ChangelogMergeRequest, ChangelogMergeState, ChangelogSnapshot, MANIFEST_SUFFIX,
@@ -35,10 +38,13 @@ use vnotch_core::updater::{
     try_parse_release_version, verify_signed_manifest,
 };
 
+#[cfg(any(test, feature = "test-hooks"))]
 use super::hook_slot::{HookGuard, HookSlot};
 use super::win32::{Win32AuthenticodeVerifier, Win32FileReplacer};
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::abi::VnOwnedBytes;
 use crate::events::{EventQueue, WM_VNOTCH_WAKE};
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::exports::m03::pods::{
     VnUpdaterHttpFetchFn, VnUpdaterHttpFreeFn, VnUpdaterSignatureVerifyFn,
 };
@@ -133,6 +139,7 @@ pub struct DownloadRawRequest {
 /// Request payload for `vn_updater_send_https_probe_utf8`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub struct HttpsProbeRequest {
     /// Target HTTPS URL.
     pub url: String,
@@ -147,6 +154,7 @@ pub struct HttpsProbeRequest {
 /// Response payload returned by `vn_updater_send_https_probe_utf8`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub struct HttpsProbeResponse {
     /// Final HTTP status code.
     pub status_code: u16,
@@ -249,6 +257,7 @@ struct FeedCacheState {
 
 /// Caller-supplied synchronous HTTP test transport hook registered via `vn_updater_set_http_hook`.
 #[derive(Clone, Copy)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub struct HttpTestHook {
     /// Callback invoked on a blocking Tokio worker thread to execute one HTTP GET hop.
     pub fetch_fn: VnUpdaterHttpFetchFn,
@@ -258,6 +267,7 @@ pub struct HttpTestHook {
     pub ctx_addr: usize,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl HttpTestHook {
     /// Wraps validated test HTTP hook callbacks and caller context pointer.
     #[must_use]
@@ -276,6 +286,7 @@ impl HttpTestHook {
 
 /// Caller-supplied synchronous installer signature hook registered via `vn_updater_set_signature_hook`.
 #[derive(Clone, Copy)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub struct SignatureTestHook {
     /// Callback invoked on a blocking Tokio thread while the installer file lock is held (`!= 0` = trusted).
     pub verify_fn: VnUpdaterSignatureVerifyFn,
@@ -283,6 +294,7 @@ pub struct SignatureTestHook {
     pub ctx_addr: usize,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl SignatureTestHook {
     /// Wraps a validated signature callback and caller context pointer.
     #[must_use]
@@ -303,6 +315,7 @@ struct CachedChangelogPage {
 #[derive(Clone)]
 struct HttpTransport {
     client: Client,
+    #[cfg(any(test, feature = "test-hooks"))]
     hook: Arc<HookSlot<HttpTestHook>>,
     timeout_secs: u64,
 }
@@ -312,7 +325,9 @@ pub struct UpdaterHost {
     runtime: Option<Runtime>,
     probe_client: Client,
     download_client: Client,
+    #[cfg(any(test, feature = "test-hooks"))]
     http_hook: Arc<HookSlot<HttpTestHook>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     signature_hook: Arc<HookSlot<SignatureTestHook>>,
     current_version: String,
     default_feed_url: Option<String>,
@@ -335,7 +350,9 @@ impl Drop for UpdaterHost {
         if let Some(rt) = self.runtime.take() {
             rt.shutdown_timeout(Duration::from_millis(500));
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         self.http_hook.swap_and_drain(None);
+        #[cfg(any(test, feature = "test-hooks"))]
         self.signature_hook.swap_and_drain(None);
     }
 }
@@ -370,7 +387,9 @@ impl UpdaterHost {
             runtime: Some(runtime),
             probe_client,
             download_client,
+            #[cfg(any(test, feature = "test-hooks"))]
             http_hook: Arc::new(HookSlot::empty()),
+            #[cfg(any(test, feature = "test-hooks"))]
             signature_hook: Arc::new(HookSlot::empty()),
             current_version: cfg.current_version,
             default_feed_url: cfg.feed_url,
@@ -386,11 +405,13 @@ impl UpdaterHost {
     }
 
     /// Registers or clears (`None`) an in-process HTTP test transport hook, waiting for any in-flight hook calls to finish.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_http_hook(&self, hook: Option<HttpTestHook>) {
         self.http_hook.swap_and_drain(hook);
     }
 
     /// Registers or clears (`None`) an in-process installer signature verification test hook, waiting for any in-flight calls.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_signature_hook(&self, hook: Option<SignatureTestHook>) {
         self.signature_hook.swap_and_drain(hook);
     }
@@ -464,6 +485,7 @@ impl UpdaterHost {
     fn probe_transport(&self) -> HttpTransport {
         HttpTransport {
             client: self.probe_client.clone(),
+            #[cfg(any(test, feature = "test-hooks"))]
             hook: Arc::clone(&self.http_hook),
             timeout_secs: CHECK_TIMEOUT_SECS,
         }
@@ -472,6 +494,7 @@ impl UpdaterHost {
     fn download_transport(&self) -> HttpTransport {
         HttpTransport {
             client: self.download_client.clone(),
+            #[cfg(any(test, feature = "test-hooks"))]
             hook: Arc::clone(&self.http_hook),
             timeout_secs: 600,
         }
@@ -490,7 +513,7 @@ impl UpdaterHost {
         if req.use_feed_cache
             && let Some(cached_ev) = try_satisfy_from_feed_cache(&self.feed_cache, job_id, &mut req)
         {
-            let _ = self.events.push(cached_ev);
+            self.publish_cached_event(cached_ev);
             return job_id;
         }
         let (tx, rx) = watch::channel(false);
@@ -518,7 +541,7 @@ impl UpdaterHost {
         if page == 1
             && let Some(ev) = try_hit_changelog_page_cache(&self.changelog_pages, job_id, page)
         {
-            let _ = self.events.push(ev);
+            self.publish_cached_event(ev);
             return job_id;
         }
         let (tx, rx) = watch::channel(false);
@@ -540,7 +563,7 @@ impl UpdaterHost {
                 if page == 1 {
                     record_changelog_page_cache(&pages, page, &ev);
                 }
-                let _ = events.push(ev);
+                events.push_when_available(ev).await;
                 cancels.lock().remove(&job_id);
             });
         }
@@ -567,7 +590,7 @@ impl UpdaterHost {
                     cancel: rx,
                 };
                 let ev = run_all_releases_task(&ctx, &current_version, include_prereleases).await;
-                let _ = events.push(ev);
+                events.push_when_available(ev).await;
                 cancels.lock().remove(&job_id);
             });
         }
@@ -584,6 +607,7 @@ impl UpdaterHost {
         let events = Arc::clone(&self.events);
         let cancels = Arc::clone(&self.cancels);
         let held = Arc::clone(&self.held_installers);
+        #[cfg(any(test, feature = "test-hooks"))]
         let signature_hook = Arc::clone(&self.signature_hook);
         if let Some(rt) = self.runtime.as_ref() {
             rt.spawn(async move {
@@ -593,11 +617,12 @@ impl UpdaterHost {
                     dl: &dl,
                     events: &events,
                     held: &held,
+                    #[cfg(any(test, feature = "test-hooks"))]
                     signature_hook: &signature_hook,
                     cancel_rx: rx,
                 };
                 let ev = run_download_task(ctx, req).await;
-                let _ = events.push(ev);
+                events.push_when_available(ev).await;
                 cancels.lock().remove(&job_id);
             });
         }
@@ -614,6 +639,7 @@ impl UpdaterHost {
         let events = Arc::clone(&self.events);
         let cancels = Arc::clone(&self.cancels);
         let held = Arc::clone(&self.held_installers);
+        #[cfg(any(test, feature = "test-hooks"))]
         let signature_hook = Arc::clone(&self.signature_hook);
         if let Some(rt) = self.runtime.as_ref() {
             rt.spawn(async move {
@@ -623,21 +649,30 @@ impl UpdaterHost {
                     dl: &dl,
                     events: &events,
                     held: &held,
+                    #[cfg(any(test, feature = "test-hooks"))]
                     signature_hook: &signature_hook,
                     cancel_rx: rx,
                 };
                 let ev = run_download_raw_task(ctx, req).await;
-                let _ = events.push(ev);
+                events.push_when_available(ev).await;
                 cancels.lock().remove(&job_id);
             });
         }
         job_id
     }
 
+    fn publish_cached_event(&self, event: UpdaterEvent) {
+        if let Some(runtime) = &self.runtime {
+            let events = Arc::clone(&self.events);
+            runtime.spawn(async move { events.push_when_available(event).await });
+        }
+    }
+
     /// Executes an HTTPS GET probe with trusted redirect & credential-stripping parity.
     ///
     /// # Errors
     /// Returns `VnCoreError::Unauthorized` for untrusted URLs/redirects or `VnCoreError::Failure` on HTTP errors.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn send_https_probe(
         &self,
         req: HttpsProbeRequest,
@@ -680,6 +715,7 @@ struct DownloadTaskCtx<'a> {
     dl: &'a HttpTransport,
     events: &'a EventQueue<UpdaterEvent>,
     held: &'a Mutex<HashMap<u64, HeldInstaller>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     signature_hook: &'a HookSlot<SignatureTestHook>,
     cancel_rx: watch::Receiver<bool>,
 }
@@ -732,7 +768,7 @@ async fn run_and_publish_check(
         record_feed_cache_outcome(&ctx.feed_cache, &req, &ev);
     }
     let final_ev = enrich_not_modified_event(&ctx.feed_cache, &req, ev);
-    let _ = ctx.events.push(final_ev);
+    ctx.events.push_when_available(final_ev).await;
     ctx.cancels.lock().remove(&ctx.job_id);
 }
 
@@ -1386,6 +1422,7 @@ impl From<HttpFetchErr> for SmallFetchError {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 struct BufferedHttpResponse {
     status_code: u16,
     etag: Option<String>,
@@ -1398,6 +1435,7 @@ struct BufferedHttpResponse {
 
 enum HttpResponse {
     Reqwest(reqwest::Response),
+    #[cfg(any(test, feature = "test-hooks"))]
     Buffered(BufferedHttpResponse),
 }
 
@@ -1405,6 +1443,7 @@ impl HttpResponse {
     fn status_code(&self) -> u16 {
         match self {
             Self::Reqwest(r) => r.status().as_u16(),
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Buffered(b) => b.status_code,
         }
     }
@@ -1423,6 +1462,7 @@ impl HttpResponse {
                 .get(LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned),
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Buffered(b) => b.location.clone(),
         }
     }
@@ -1434,6 +1474,7 @@ impl HttpResponse {
                 .get(ETAG)
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned),
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Buffered(b) => b.etag.clone(),
         }
     }
@@ -1446,6 +1487,7 @@ impl HttpResponse {
                 .iter()
                 .filter_map(|v| v.to_str().ok())
                 .any(|s| s.to_ascii_lowercase().contains("rel=\"next\"")),
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Buffered(b) => b.has_more,
         }
     }
@@ -1453,6 +1495,7 @@ impl HttpResponse {
     fn retry_after_seconds(&self) -> i64 {
         match self {
             Self::Reqwest(r) => parse_reqwest_retry_after(r),
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Buffered(b) => b.retry_after_seconds,
         }
     }
@@ -1460,6 +1503,7 @@ impl HttpResponse {
     fn content_length(&self) -> Option<u64> {
         match self {
             Self::Reqwest(r) => r.content_length(),
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Buffered(b) => b
                 .content_length
                 .or_else(|| u64::try_from(b.body.len()).ok()),
@@ -1480,6 +1524,7 @@ impl HttpResponse {
         }
         match self {
             Self::Reqwest(resp) => read_reqwest_limited(resp, max_bytes, cancel, deadline).await,
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Buffered(b) => {
                 if b.body.len() > max_bytes {
                     return Err(HttpFetchErr::SizeLimit(
@@ -1519,6 +1564,7 @@ async fn read_reqwest_limited(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg(any(test, feature = "test-hooks"))]
 struct HookHttpRequest<'a> {
     url: &'a str,
     if_none_match: Option<&'a str>,
@@ -1527,6 +1573,7 @@ struct HookHttpRequest<'a> {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+#[cfg(any(test, feature = "test-hooks"))]
 struct HookHttpResponse {
     status_code: u16,
     etag: Option<String>,
@@ -1541,12 +1588,14 @@ struct HookHttpResponse {
     error: Option<String>,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 struct HookOwnedGuard {
     free_fn: VnUpdaterHttpFreeFn,
     ctx_addr: usize,
     buf: VnOwnedBytes,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for HookOwnedGuard {
     fn drop(&mut self) {
         if !self.buf.ptr.is_null() {
@@ -1579,6 +1628,7 @@ impl HttpTransport {
         if *cancel.borrow() {
             return Err(HttpFetchErr::Cancelled);
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(guard) = self.hook.acquire() {
             return send_via_hook(guard, req, cancel, deadline).await;
         }
@@ -1604,6 +1654,7 @@ impl HttpTransport {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 async fn send_via_hook(
     guard: HookGuard<HttpTestHook>,
     req: HttpGetReq<'_>,
@@ -1634,6 +1685,7 @@ async fn send_via_hook(
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn invoke_hook(
     guard: &HookGuard<HttpTestHook>,
     req_bytes: &[u8],
@@ -1672,6 +1724,7 @@ fn invoke_hook(
     parse_hook_response_slice(slice)
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn parse_hook_response_slice(slice: &[u8]) -> Result<HttpResponse, HttpFetchErr> {
     let raw: HookHttpResponse = serde_json::from_slice(slice)
         .map_err(|e| HttpFetchErr::Transport(format!("invalid hook response JSON: {e}")))?;
@@ -1700,6 +1753,7 @@ fn parse_hook_response_slice(slice: &[u8]) -> Result<HttpResponse, HttpFetchErr>
     }))
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn compute_hook_retry_after(raw: &HookHttpResponse) -> i64 {
     if let Some(epoch) = raw.rate_limit_reset_epoch
         && epoch > 0
@@ -1869,10 +1923,12 @@ async fn write_installer_body(
 ) -> Result<(u64, String), SmallFetchError> {
     match resp {
         HttpResponse::Reqwest(mut r) => stream_chunks_and_hash(ctx, &mut r, file, limits).await,
+        #[cfg(any(test, feature = "test-hooks"))]
         HttpResponse::Buffered(b) => write_buffered_and_hash(ctx, &b.body, file, limits),
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn write_buffered_and_hash(
     ctx: &DownloadTaskCtx<'_>,
     bytes: &[u8],
@@ -1923,6 +1979,7 @@ async fn stream_chunks_and_hash(
     let (total_bytes, max_bytes) = limits;
     let mut hasher = Sha256::new();
     let mut written = 0u64;
+    let mut next_progress = Instant::now();
     let mut rx = ctx.cancel_rx.clone();
     loop {
         let next_chunk = tokio::select! {
@@ -1941,11 +1998,14 @@ async fn stream_chunks_and_hash(
         hasher.update(&chunk);
         file.write_all(&chunk)
             .map_err(|e| SmallFetchError::Message(format!("installer write failed: {e}")))?;
-        let _ = ctx.events.push(UpdaterEvent::DownloadProgress {
-            job_id: ctx.job_id,
-            downloaded_bytes: written,
-            total_bytes,
-        });
+        if Instant::now() >= next_progress {
+            let _ = ctx.events.push(UpdaterEvent::DownloadProgress {
+                job_id: ctx.job_id,
+                downloaded_bytes: written,
+                total_bytes,
+            });
+            next_progress = Instant::now() + Duration::from_millis(100);
+        }
         if *rx.borrow_and_update() {
             return Err(SmallFetchError::Cancelled);
         }
@@ -2010,6 +2070,7 @@ fn verify_hash_and_lock_ro(args: FinalizeVerifiedArgs<'_>) -> Result<File, Updat
 async fn finalize_verified_file(args: FinalizeVerifiedArgs<'_>) -> UpdaterEvent {
     let job_id = args.ctx.job_id;
     let held = args.ctx.held;
+    #[cfg(any(test, feature = "test-hooks"))]
     let sig_hook = args.ctx.signature_hook;
     let req = args.req;
     let dst = args.dst;
@@ -2017,7 +2078,13 @@ async fn finalize_verified_file(args: FinalizeVerifiedArgs<'_>) -> UpdaterEvent 
         Ok(f) => f,
         Err(ev) => return ev,
     };
-    if let Err(e) = verify_installer_sig_async(sig_hook, req).await {
+    if let Err(e) = verify_installer_sig_async(
+        #[cfg(any(test, feature = "test-hooks"))]
+        sig_hook,
+        req,
+    )
+    .await
+    {
         drop(ro_file);
         let _ = std::fs::remove_file(dst);
         return dl_err(job_id, "AUTH_FAILED", &e);
@@ -2040,10 +2107,11 @@ async fn finalize_verified_file(args: FinalizeVerifiedArgs<'_>) -> UpdaterEvent 
 }
 
 async fn verify_installer_sig_async(
-    signature_hook: &HookSlot<SignatureTestHook>,
+    #[cfg(any(test, feature = "test-hooks"))] signature_hook: &HookSlot<SignatureTestHook>,
     req: &DownloadVerifyRequest,
 ) -> Result<(), String> {
     let path = req.destination_path.clone();
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(guard) = signature_hook.acquire() {
         let trusted = tokio::task::spawn_blocking(move || invoke_signature_hook(&guard, &path))
             .await
@@ -2063,6 +2131,7 @@ async fn verify_installer_sig_async(
     .map_err(|e| format!("authenticode verification task failed: {e}"))?
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn invoke_signature_hook(guard: &HookGuard<SignatureTestHook>, path: &str) -> bool {
     let hook = guard.hook();
     let Ok(len) = u32::try_from(path.len()) else {
@@ -2074,6 +2143,7 @@ fn invoke_signature_hook(guard: &HookGuard<SignatureTestHook>, path: &str) -> bo
     rc != 0
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn is_https_probe_url(url: &str) -> bool {
     if url.bytes().any(|b| b < 0x20 || b == 0x7f) || url.contains('\\') {
         return false;
@@ -2106,6 +2176,7 @@ fn is_https_probe_url(url: &str) -> bool {
     !lower.is_empty() && lower != "localhost" && !blocked_tld
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 async fn execute_https_probe(
     transport: &HttpTransport,
     req: HttpsProbeRequest,
@@ -2127,6 +2198,7 @@ async fn execute_https_probe(
     execute_https_probe_loop(transport, req, validator, cancel).await
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 async fn execute_https_probe_loop(
     transport: &HttpTransport,
     req: HttpsProbeRequest,
@@ -2164,6 +2236,7 @@ async fn execute_https_probe_loop(
     ))
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 async fn finish_probe_response(
     resp: HttpResponse,
     final_url: String,
@@ -2189,6 +2262,7 @@ async fn finish_probe_response(
     })
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn probe_hop_headers(base: &[[String; 2]], hop: usize) -> Vec<[String; 2]> {
     if hop == 0 {
         return base.to_vec();
@@ -2204,6 +2278,7 @@ fn probe_hop_headers(base: &[[String; 2]], hop: usize) -> Vec<[String; 2]> {
         .collect()
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn format_fetch_err(err: &HttpFetchErr) -> String {
     match err {
         HttpFetchErr::Cancelled => "cancelled".to_owned(),
@@ -2739,6 +2814,39 @@ const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_event_waits_for_space_without_losing_completion() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let events = EventQueue::new(1, 0, WM_VNOTCH_WAKE);
+            events
+                .push(UpdaterEvent::DownloadProgress {
+                    job_id: 1,
+                    downloaded_bytes: 1,
+                    total_bytes: None,
+                })
+                .unwrap();
+            let mut publish =
+                std::pin::pin!(events.push_when_available(dl_err(1, "CANCELLED", "cancelled")));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(publish.as_mut().poll(&mut cx).is_pending());
+            let mut drained = Vec::new();
+            events.drain_into(&mut drained, 1);
+            tokio::time::timeout(Duration::from_secs(1), publish)
+                .await
+                .unwrap();
+            drained.clear();
+            assert_eq!(events.drain_into(&mut drained, 1), 1);
+            assert!(matches!(
+                drained[0],
+                UpdaterEvent::DownloadFinished { job_id: 1, .. }
+            ));
+        });
+    }
 
     #[test]
     fn iso_utc_roundtrip_is_exact() {

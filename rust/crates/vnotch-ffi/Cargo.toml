@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["ffi-exports"]
 ffi-exports = ["dep:hidapi", "dep:reqwest", "dep:tokio", "dep:windows", "dep:windows-core"]
+test-hooks = ["ffi-exports"]
 
 [dependencies]
 base64.workspace = true

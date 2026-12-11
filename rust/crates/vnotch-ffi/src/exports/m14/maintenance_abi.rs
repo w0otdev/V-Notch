@@ -15,7 +15,9 @@ pub extern "system" fn vn_desktop_maintenance(
         if len > 65536 {
             return Err(VnStatus::LimitExceeded);
         }
-        let req = serde_json::from_str(read_utf8(json, len)?).map_err(|_| VnStatus::InvalidArg)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let req = serde_json::from_str(unsafe { read_utf8(json, len) }?)
+            .map_err(|_| VnStatus::InvalidArg)?;
         let value = desktop_maintenance::execute(req)?;
         write_out(
             out,
@@ -31,7 +33,8 @@ pub extern "system" fn vn_setting_notices_create(path: *const u8, len: u32, out:
         write_out(out, 0)?;
         write_out(
             out,
-            desktop_maintenance::create_notices(read_utf8(path, len)?)?,
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            desktop_maintenance::create_notices(unsafe { read_utf8(path, len) }?)?,
         )
     })
 }
@@ -56,7 +59,8 @@ pub extern "system" fn vn_setting_notices_action(
             return Err(VnStatus::LimitExceeded);
         }
         let req: Request =
-            serde_json::from_str(read_utf8(json, len)?).map_err(|_| VnStatus::InvalidArg)?;
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            serde_json::from_str(unsafe { read_utf8(json, len) }?).map_err(|_| VnStatus::InvalidArg)?;
         write_out(
             out,
             u8::from(desktop_maintenance::notice_action(

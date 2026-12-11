@@ -98,7 +98,8 @@ pub extern "system" fn vn_media_engine_create(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_engine)?;
-        let cfg = read_bytes(config_json, config_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let cfg = unsafe { read_bytes(config_json, config_len) }?;
         let host = MediaEngineHost::new(session_handle, cfg).map_err(to_status)?;
         let handle = MEDIA_ENGINES.insert(host).map_err(to_status)?;
         write_out(out_engine, handle)
@@ -176,7 +177,8 @@ pub extern "system" fn vn_media_engine_toggle_pin(
     ffi_guard(|| {
         ensure_out_ptr(out_pinned)?;
         let parsed_req = read_req(req)?;
-        let key = read_utf8(parsed_req.session_key_utf8, parsed_req.key_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let key = unsafe { read_utf8(parsed_req.session_key_utf8, parsed_req.key_len) }?;
         let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
         let pinned = host.toggle_pin(key, parsed_req.keep_on_change != 0);
         write_out(out_pinned, u8::from(pinned))
@@ -243,7 +245,8 @@ fn parse_artwork_bounds_req<'a>(
 ) -> Result<ArtworkBoundsInput<'a>, VnStatus> {
     let r = read_req(req)?;
     let len_u32 = u32::try_from(r.pixels_len).map_err(|_| VnStatus::InvalidArg)?;
-    let pixels = read_bytes(r.bgra_pixels, len_u32)?;
+    // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+    let pixels = unsafe { read_bytes(r.bgra_pixels, len_u32) }?;
     if r.width <= 0 || r.height <= 0 || r.stride <= 0 {
         return Err(VnStatus::InvalidArg);
     }
@@ -342,7 +345,8 @@ pub extern "system" fn vn_lyrics_fetch_async(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_job_id)?;
-        let bytes = read_bytes(req_json, req_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let bytes = unsafe { read_bytes(req_json, req_len) }?;
         let host = LYRICS_SESSIONS
             .acquire(lyrics)
             .ok_or(VnStatus::InvalidArg)?;
@@ -361,7 +365,8 @@ pub extern "system" fn vn_lyrics_fetch_subtitles_async(
     ffi_guard(|| {
         ensure_out_ptr(out_job_id)?;
         let r = read_req(req)?;
-        let video_id = read_utf8(r.video_id_utf8, r.id_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let video_id = unsafe { read_utf8(r.video_id_utf8, r.id_len) }?;
         let host = LYRICS_SESSIONS
             .acquire(lyrics)
             .ok_or(VnStatus::InvalidArg)?;
@@ -380,7 +385,8 @@ pub extern "system" fn vn_lyrics_configure_subtitles(
     config_len: u32,
 ) -> i32 {
     ffi_guard(|| {
-        let bytes = read_bytes(config_json, config_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let bytes = unsafe { read_bytes(config_json, config_len) }?;
         let host = LYRICS_SESSIONS
             .acquire(lyrics)
             .ok_or(VnStatus::InvalidArg)?;
@@ -402,7 +408,8 @@ pub extern "system" fn vn_spotify_canvas_create(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_canvas)?;
-        let cache_dir = read_utf8(cache_dir_utf8, dir_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let cache_dir = unsafe { read_utf8(cache_dir_utf8, dir_len) }?;
         let host = SpotifyCanvasHost::new(session_handle, cache_dir);
         let handle = SPOTIFY_CANVASES.insert(host).map_err(to_status)?;
         write_out(out_canvas, handle)
@@ -430,7 +437,8 @@ pub extern "system" fn vn_spotify_canvas_fetch_async(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_job_id)?;
-        let bytes = read_bytes(req_json, req_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let bytes = unsafe { read_bytes(req_json, req_len) }?;
         let host = SPOTIFY_CANVASES
             .acquire(canvas)
             .ok_or(VnStatus::InvalidArg)?;
@@ -486,7 +494,8 @@ pub extern "system" fn vn_media_engine_resolve_artwork_url(
     ffi_guard(|| {
         ensure_out_ptr(out_url)?;
         let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
-        let payload = read_bytes(req_json, req_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let payload = unsafe { read_bytes(req_json, req_len) }?;
         let url = host
             .resolve_fallback_artwork_url(payload)
             .map_err(to_status)?;
@@ -504,7 +513,8 @@ pub extern "system" fn vn_media_try_get_youtube_video_id_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_utf8)?;
-        let text = read_utf8(input_utf8, input_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let text = unsafe { read_utf8(input_utf8, input_len) }?;
         match extract_youtube_video_id_with_mode(text, mode) {
             Some(id) if !id.is_empty() => write_owned_bytes(out_utf8, id.into_bytes()),
             _ => write_out(out_utf8, VnOwnedBytes::empty()),
@@ -543,7 +553,8 @@ pub extern "system" fn vn_media_session_volume_get_process_name_candidates_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_utf8)?;
-        let src = read_utf8(source_app_id_utf8, len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let src = unsafe { read_utf8(source_app_id_utf8, len) }?;
         let cands = extract_process_name_candidates(src);
         if cands.is_empty() {
             write_out(out_utf8, VnOwnedBytes::empty())
@@ -562,10 +573,14 @@ pub extern "system" fn vn_media_session_volume_matches_source_v2(
     ffi_guard(|| {
         ensure_out_ptr(out_matches)?;
         let r = read_req(req)?;
-        let disp = read_utf8(r.display_name_utf8, r.display_len)?;
-        let sid = read_utf8(r.session_id_utf8, r.session_len)?;
-        let iid = read_utf8(r.instance_id_utf8, r.instance_len)?;
-        let src = read_utf8(r.source_app_id_utf8, r.source_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let disp = unsafe { read_utf8(r.display_name_utf8, r.display_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let sid = unsafe { read_utf8(r.session_id_utf8, r.session_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let iid = unsafe { read_utf8(r.instance_id_utf8, r.instance_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let src = unsafe { read_utf8(r.source_app_id_utf8, r.source_len) }?;
         write_out(
             out_matches,
             u8::from(volume_session_matches_source(disp, sid, iid, src)),
@@ -582,7 +597,8 @@ pub extern "system" fn vn_media_session_volume_get_process_ids_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_json_utf8)?;
-        let src = read_utf8(source_app_id_utf8, len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let src = unsafe { read_utf8(source_app_id_utf8, len) }?;
         let pids = resolve_source_process_ids(src);
         let json = serde_json::to_vec(&pids).map_err(|_| VnStatus::Fail)?;
         write_owned_bytes(out_json_utf8, json)
@@ -649,7 +665,8 @@ pub extern "system" fn vn_media_is_browser_progress_source_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_is_browser)?;
-        let app_id = read_utf8(app_id_utf8, app_id_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let app_id = unsafe { read_utf8(app_id_utf8, app_id_len) }?;
         let plat = MediaPlatform::from_raw(platform_and_yt_flag & 0xFFFF);
         let has_yt_id = (platform_and_yt_flag & (1 << 16)) != 0;
         write_out(
@@ -668,10 +685,14 @@ pub extern "system" fn vn_media_has_logical_session_changed_v2(
     ffi_guard(|| {
         ensure_out_ptr(out_changed)?;
         let r = read_req(req)?;
-        let last_app = read_utf8(r.last_app_utf8, r.last_app_len)?;
-        let last_key = read_utf8(r.last_key_utf8, r.last_key_len)?;
-        let curr_app = read_utf8(r.curr_app_utf8, r.curr_app_len)?;
-        let curr_key = read_utf8(r.curr_key_utf8, r.curr_key_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let last_app = unsafe { read_utf8(r.last_app_utf8, r.last_app_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let last_key = unsafe { read_utf8(r.last_key_utf8, r.last_key_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let curr_app = unsafe { read_utf8(r.curr_app_utf8, r.curr_app_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let curr_key = unsafe { read_utf8(r.curr_key_utf8, r.curr_key_len) }?;
         write_out(
             out_changed,
             u8::from(has_logical_session_changed(
@@ -708,7 +729,8 @@ pub extern "system" fn vn_lyrics_normalize_provider_order_v2(
         let opt_raw = if is_null != 0 {
             None
         } else {
-            Some(read_utf8(raw_utf8, raw_len)?)
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            Some(unsafe { read_utf8(raw_utf8, raw_len) }?)
         };
         let joined = normalize_provider_order(opt_raw).join("\n");
         write_owned_bytes(out_joined_utf8, joined.into_bytes())
@@ -752,7 +774,8 @@ pub extern "system" fn vn_media_volume_command_v2(
             .acquire(handle)
             .ok_or(VnStatus::InvalidArg)?;
         let r = read_req(req)?;
-        let src = read_utf8(r.source_app_utf8, r.source_app_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let src = unsafe { read_utf8(r.source_app_utf8, r.source_app_len) }?;
         let pids = read_u32_slice(r.override_pids_ptr, r.override_pid_count)?;
         let outcome = match r.op {
             0 => host.try_get_volume(src, pids),

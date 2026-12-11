@@ -10,18 +10,21 @@ use vnotch_core::updater::{
 };
 
 use super::pods::{
-    VnAuthenticodeVerifyRequest, VnHashCompareRequest, VnManifestVerifyRequest, VnUpdaterHttpHook,
-    VnUpdaterSignatureHook, VnVersionCompareRequest, read_byte_slice, read_utf8_slice,
-    write_owned_bytes, write_owned_json,
+    VnAuthenticodeVerifyRequest, VnHashCompareRequest, VnManifestVerifyRequest,
+    VnVersionCompareRequest, read_byte_slice, read_utf8_slice, write_owned_bytes, write_owned_json,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
 pub(crate) use crate::sys::m03::build_changelog_page_url;
 use crate::sys::m03::{
-    DownloadRawRequest, DownloadVerifyRequest, HttpTestHook, HttpsProbeRequest, SignatureTestHook,
-    UpdateCheckRequest, UpdaterHost, UpdaterHostConfig, Win32AuthenticodeVerifier,
-    win_verify_trust_file,
+    DownloadRawRequest, DownloadVerifyRequest, UpdateCheckRequest, UpdaterHost, UpdaterHostConfig,
+    Win32AuthenticodeVerifier, win_verify_trust_file,
 };
+
+#[cfg(any(test, feature = "test-hooks"))]
+use super::pods::{VnUpdaterHttpHook, VnUpdaterSignatureHook};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::sys::m03::{HttpTestHook, HttpsProbeRequest, SignatureTestHook};
 
 static UPDATERS: HandleRegistry<UpdaterHost> = HandleRegistry::new();
 
@@ -502,6 +505,7 @@ pub extern "system" fn vn_updater_compare_versions_utf8(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `hook` pointer inside ffi_guard before dereferencing"
 )]
+#[cfg(any(test, feature = "test-hooks"))]
 pub extern "system" fn vn_updater_set_http_hook(
     updater: i64,
     hook: *const VnUpdaterHttpHook,
@@ -704,6 +708,7 @@ pub extern "system" fn vn_updater_download_raw_async(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req_json` and `out_resp_json` inside ffi_guard"
 )]
+#[cfg(any(test, feature = "test-hooks"))]
 pub extern "system" fn vn_updater_send_https_probe_utf8(
     updater: i64,
     req_json: *const u8,
@@ -731,6 +736,7 @@ pub extern "system" fn vn_updater_send_https_probe_utf8(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI checks `hook` nullability inside ffi_guard"
 )]
+#[cfg(any(test, feature = "test-hooks"))]
 pub extern "system" fn vn_updater_set_signature_hook(
     updater: i64,
     hook: *const VnUpdaterSignatureHook,

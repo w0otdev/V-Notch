@@ -33,15 +33,6 @@ pub const MAX_IMPORT_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 /// Standard `.vns` backup file name used by `PerformancePresetSession`.
 pub const PRESET_BACKUP_FILE_NAME: &str = "performance-user-backup.vns";
 const SAVE_MUTEX_TIMEOUT_MS: u32 = 5000;
-const PROTECTED_KEY_PLUS_PAX: [&str; 7] = [
-    "YouTubeApiKey",
-    "SpotlightOpenAIApiKey",
-    "SpotlightGeminiApiKey",
-    "SpotlightClaudeApiKey",
-    "SpotlightDeepSeekApiKey",
-    "SpotifySpDc",
-    "PaxSenixApiKey",
-];
 
 static MONOTONIC_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -201,17 +192,10 @@ pub fn export_settings_to_string(
     let mut settings_val = serde_json::to_value(&clone)
         .map_err(|e| VnCoreError::Failure(format!("export serialize failed: {e}")))?;
     if let Some(obj) = settings_val.as_object_mut() {
-        for key in [
-            "SpotlightOpenAIApiKey",
-            "CodexUsageExecutable",
-            "SpotlightGeminiApiKey",
-            "SpotlightClaudeApiKey",
-            "SpotlightDeepSeekApiKey",
-            "YouTubeApiKey",
-            "SpotifySpDc",
-        ] {
+        for key in SECRET_FIELD_KEYS {
             obj.remove(key);
         }
+        obj.remove("CodexUsageExecutable");
     }
     let root = json!({
         "format": "vns",
@@ -311,6 +295,11 @@ fn restore_local_secrets(target: &mut NotchSettings, current: Option<&NotchSetti
         .clone_from(&c.spotlight_deep_seek_api_key);
     target.you_tube_api_key.clone_from(&c.you_tube_api_key);
     target.spotify_sp_dc.clone_from(&c.spotify_sp_dc);
+    for key in SECRET_FIELD_KEYS {
+        if let Some(value) = c.extension_data.get(key) {
+            target.extension_data.insert(key.to_owned(), value.clone());
+        }
+    }
 }
 
 /// Merges live credentials and accepted consent into a backup snapshot during preset rollback.
@@ -337,6 +326,12 @@ pub fn merge_live_secrets_into_backup(
         .you_tube_api_key
         .clone_from(&current.you_tube_api_key);
     target.spotify_sp_dc.clone_from(&current.spotify_sp_dc);
+    for key in SECRET_FIELD_KEYS {
+        target.extension_data.remove(key);
+        if let Some(value) = current.extension_data.get(key) {
+            target.extension_data.insert(key.to_owned(), value.clone());
+        }
+    }
     target
         .codex_usage_executable
         .clone_from(&current.codex_usage_executable);
@@ -728,7 +723,6 @@ pub struct StoreLoadResult {
 struct PersistMigration<'a> {
     settings: &'a NotchSettings,
     should_save: bool,
-    migrated: bool,
     stamp: Option<FileStamp>,
 }
 
@@ -856,13 +850,17 @@ impl SettingsStoreCore {
                 let req = PersistMigration {
                     settings: &outcome.settings,
                     should_save: !outcome.is_forward_version && (outcome.migrated || normalized),
-                    migrated: outcome.migrated,
                     stamp,
                 };
                 self.persist_migration_if_needed(req, ctx);
+                let warnings = self.protect_legacy_backup_files(ctx);
+                if !warnings.is_empty() {
+                    self.cached_stamp = None;
+                    self.cached_settings = None;
+                }
                 StoreLoadResult {
                     settings: outcome.settings,
-                    warnings: Vec::new(),
+                    warnings,
                 }
             }
             Err(VnCoreError::Unauthorized(_)) => self.recover_bad_dpapi(raw, ctx),
@@ -872,14 +870,8 @@ impl SettingsStoreCore {
 
     fn persist_migration_if_needed(&mut self, req: PersistMigration<'_>, ctx: &StoreContext<'_>) {
         let mut saved = true;
-        if req.should_save {
-            if self.save_internal(req.settings, true, ctx).is_ok() {
-                if req.migrated {
-                    self.protect_legacy_backup_files(ctx);
-                }
-            } else {
-                saved = false;
-            }
+        if req.should_save && self.save_internal(req.settings, true, ctx).is_err() {
+            saved = false;
         }
         if saved {
             self.prune_backups(ctx.inspector);
@@ -1098,48 +1090,54 @@ impl SettingsStoreCore {
         }
     }
 
-    fn protect_legacy_backup_files(&self, ctx: &StoreContext<'_>) {
-        let Ok(entries) = fs::read_dir(&self.app_folder) else {
-            return;
+    fn protect_legacy_backup_files(&self, ctx: &StoreContext<'_>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let entries = match fs::read_dir(&self.app_folder) {
+            Ok(entries) => entries,
+            Err(_) => {
+                return vec!["Failed enumerating settings backups for protection.".to_owned()];
+            }
         };
-        for entry in entries.filter_map(Result::ok) {
-            self.protect_single_legacy_backup(&entry.path(), ctx);
+        for entry in entries {
+            let result = entry
+                .map_err(|_| {
+                    VnCoreError::Failure("Failed reading settings backup entry.".to_owned())
+                })
+                .and_then(|entry| self.protect_single_legacy_backup(&entry.path(), ctx));
+            if let Err(err) = result {
+                warnings.push(err.to_string());
+            }
         }
+        warnings
     }
 
-    fn protect_single_legacy_backup(&self, path: &Path, ctx: &StoreContext<'_>) {
+    fn protect_single_legacy_backup(
+        &self,
+        path: &Path,
+        ctx: &StoreContext<'_>,
+    ) -> Result<(), VnCoreError> {
         if path == self.settings_path || validate_delete_path(path, &[], ctx.inspector).is_err() {
-            return;
+            return Ok(());
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            return;
+            return Ok(());
         };
         if !is_generated_backup_name(name) && name != "settings.bak-legacy.json" {
-            return;
+            return Ok(());
         }
-        let Ok(raw) = fs::read_to_string(path) else {
-            return;
+        let raw = fs::read_to_string(path).map_err(|_| {
+            VnCoreError::Failure("Failed reading settings backup for protection.".to_owned())
+        })?;
+        let Value::Object(mut obj) = serde_json::from_str::<Value>(&raw).map_err(|_| {
+            VnCoreError::Failure("Failed parsing settings backup for protection.".to_owned())
+        })?
+        else {
+            return Err(VnCoreError::InvalidArg("settings backup must be an object"));
         };
-        let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) else {
-            return;
-        };
-        if !seal_plain_keys_in_map(&mut obj, ctx.protector) {
-            return;
+        if !seal_plain_keys_in_map(&mut obj, ctx.protector)? {
+            return Ok(());
         }
-        if let Ok(updated) = serde_json::to_string(&Value::Object(obj)) {
-            let tmp_str = format!(
-                "{}.{}.tmp",
-                path.to_string_lossy(),
-                next_hex_id32(ctx.clock.monotonic_ms())
-            );
-            let tmp_path = PathBuf::from(&tmp_str);
-            if validate_delete_path(&tmp_path, &[], ctx.inspector).is_ok()
-                && write_and_sync(&tmp_path, updated.as_bytes()).is_ok()
-            {
-                let _ = ctx.replacer.replace_file(&tmp_str, &path.to_string_lossy());
-            }
-            let _ = fs::remove_file(&tmp_path);
-        }
+        replace_protected_backup(path, &obj, ctx)
     }
 
     fn quarantine_corrupt_file(
@@ -1170,6 +1168,36 @@ impl SettingsStoreCore {
     }
 }
 
+fn replace_protected_backup(
+    path: &Path,
+    obj: &Map<String, Value>,
+    ctx: &StoreContext<'_>,
+) -> Result<(), VnCoreError> {
+    let updated = serde_json::to_vec(obj).map_err(|_| {
+        VnCoreError::Failure("Failed serializing protected settings backup.".to_owned())
+    })?;
+    let tmp_str = format!(
+        "{}.{}.tmp",
+        path.to_string_lossy(),
+        next_hex_id32(ctx.clock.monotonic_ms())
+    );
+    let tmp_path = PathBuf::from(&tmp_str);
+    validate_delete_path(&tmp_path, &[], ctx.inspector)?;
+    let result = write_and_sync(&tmp_path, &updated)
+        .and_then(|()| ctx.replacer.replace_file(&tmp_str, &path.to_string_lossy()))
+        .map_err(|_| {
+            VnCoreError::Failure("Failed replacing protected settings backup.".to_owned())
+        });
+    if let Err(err) = fs::remove_file(&tmp_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(VnCoreError::Failure(
+            "Failed cleaning protected settings backup temporary file.".to_owned(),
+        ));
+    }
+    result
+}
+
 fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), VnCoreError> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -1187,7 +1215,7 @@ fn strip_unreadable_dpapi_fields(
     protector: &dyn SecretProtector,
 ) -> bool {
     let mut removed = false;
-    for key in PROTECTED_KEY_PLUS_PAX {
+    for key in SECRET_FIELD_KEYS {
         let should_remove = match doc.get(key) {
             Some(Value::String(s)) if is_encrypted(s) => unprotect_string(s, protector).is_err(),
             _ => false,
@@ -1200,28 +1228,31 @@ fn strip_unreadable_dpapi_fields(
     removed
 }
 
-fn seal_plain_keys_in_map(doc: &mut Map<String, Value>, protector: &dyn SecretProtector) -> bool {
+fn seal_plain_keys_in_map(
+    doc: &mut Map<String, Value>,
+    protector: &dyn SecretProtector,
+) -> Result<bool, VnCoreError> {
     let mut changed = false;
-    for key in PROTECTED_KEY_PLUS_PAX {
+    for key in SECRET_FIELD_KEYS {
         let Some(Value::String(val)) = doc.get(key) else {
             continue;
         };
-        if !val.is_empty()
-            && !is_encrypted(val)
-            && let Ok(sealed) = super::base64::protect_string(val, protector)
-        {
+        if !val.is_empty() && !is_encrypted(val) {
+            let sealed = super::base64::protect_string(val, protector).map_err(|_| {
+                VnCoreError::Failure(format!("Failed protecting settings backup field {key}."))
+            })?;
             doc.insert(key.to_owned(), json!(sealed));
             changed = true;
         }
     }
-    changed
+    Ok(changed)
 }
 
 fn preserve_encrypted_and_redact_plain(raw: &str) -> String {
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
         return scrub_settings_secrets(raw);
     };
-    let needs_redact = PROTECTED_KEY_PLUS_PAX.iter().any(
+    let needs_redact = SECRET_FIELD_KEYS.iter().any(
         |key| matches!(obj.get(*key), Some(Value::String(v)) if !is_encrypted(v) && !v.is_empty()),
     );
     if !needs_redact {
@@ -1273,7 +1304,7 @@ fn append_redacted_member(
     let val_start = skip_ascii_ws(bytes, colon_pos + 1);
     out.push_str(&raw[start..val_start]);
     let val_end = skip_json_value(raw, val_start)?;
-    let redact = PROTECTED_KEY_PLUS_PAX.contains(&key.as_str())
+    let redact = SECRET_FIELD_KEYS.contains(&key.as_str())
         && bytes.get(val_start) == Some(&b'"')
         && serde_json::from_str::<String>(&raw[val_start..val_end])
             .is_ok_and(|v| !v.is_empty() && !is_encrypted(&v));
@@ -1348,7 +1379,7 @@ fn scrub_settings_secrets(raw: &str) -> String {
 }
 
 fn is_sensitive_settings_key(key: &str) -> bool {
-    if PROTECTED_KEY_PLUS_PAX
+    if SECRET_FIELD_KEYS
         .iter()
         .any(|k| k.eq_ignore_ascii_case(key))
     {
@@ -1604,6 +1635,124 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vnotch-core-{name}-{id}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn import_and_export_strip_every_secret_including_forward_fields() {
+        let mut doc = json!({"SettingsVersion": CURRENT_SETTINGS_VERSION + 1});
+        for key in SECRET_FIELD_KEYS.into_iter().chain(["PaxSenixApiKey"]) {
+            doc[key] = json!("fixture-secret");
+        }
+        let envelope = json!({"format": "vns", "settings": doc}).to_string();
+        let payload = extract_import_payload_json(&envelope).unwrap();
+        assert!(!payload.contains("fixture-secret"));
+        let settings: NotchSettings = serde_json::from_value(doc).unwrap();
+        let exported = export_settings_to_string(&settings, "test", "test").unwrap();
+        assert!(!exported.contains("fixture-secret"));
+        let (imported, _) = import_settings_from_string(&envelope, None, &TestProtector).unwrap();
+        assert!(!imported.extension_data.contains_key("PaxSenixApiKey"));
+        let mut current = settings.clone();
+        current
+            .extension_data
+            .insert("PaxSenixApiKey".to_owned(), json!("local-pax"));
+        let (imported, _) =
+            import_settings_from_string(&envelope, Some(&current), &TestProtector).unwrap();
+        assert_eq!(imported.extension_data["PaxSenixApiKey"], "local-pax");
+        let protected = current
+            .to_protected_json_string(&TestProtector, false)
+            .unwrap();
+        assert!(!protected.contains("local-pax"));
+        let restored = NotchSettings::from_protected_json_str(&protected, &TestProtector).unwrap();
+        assert_eq!(restored.extension_data["PaxSenixApiKey"], "local-pax");
+    }
+
+    struct FailingProtector;
+    impl SecretProtector for FailingProtector {
+        fn protect(&self, _: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+            Err(VnCoreError::Unauthorized("fixture encryption failure"))
+        }
+        fn unprotect(&self, _: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+            Err(VnCoreError::Unauthorized("fixture decryption failure"))
+        }
+    }
+
+    struct FailingReplacer;
+    impl FileReplacer for FailingReplacer {
+        fn replace_file(&self, _: &str, _: &str) -> Result<(), VnCoreError> {
+            Err(VnCoreError::Failure("fixture replace failure".to_owned()))
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Filesystem integration uses Windows FFI.
+    fn load_reports_backup_failure_and_retries_with_working_protector() {
+        let dir = temp_dir("backup-load-retry");
+        let path = dir.join("settings.json");
+        let backup = dir.join("settings.bak-legacy.json");
+        fs::write(
+            &path,
+            json!({"SettingsVersion": CURRENT_SETTINGS_VERSION}).to_string(),
+        )
+        .unwrap();
+        fs::write(&backup, r#"{"YouTubeApiKey":"fixture-secret"}"#).unwrap();
+        let clock = FakeClock(AtomicU64::new(100));
+        let mut ctx = StoreContext {
+            protector: &FailingProtector,
+            lock: &NoopLock,
+            replacer: &StdReplacer,
+            clock: &clock,
+            inspector: &NoopInspector,
+        };
+        let mut store = SettingsStoreCore::new(&path.to_string_lossy()).unwrap();
+        assert!(!store.load(&ctx).warnings.is_empty());
+        ctx.protector = &TestProtector;
+        assert!(store.load(&ctx).warnings.is_empty());
+        assert!(
+            !fs::read_to_string(backup)
+                .unwrap()
+                .contains("fixture-secret")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Filesystem integration uses Windows FFI.
+    fn backup_protection_reports_failures_and_preserves_original_until_success() {
+        let dir = temp_dir("backup-protection");
+        let path = dir.join("settings.bak-legacy.json");
+        let raw = r#"{"YouTubeApiKey":"fixture-secret","PaxSenixApiKey":"fixture-pax"}"#;
+        fs::write(&path, raw).unwrap();
+        let store = SettingsStoreCore::new(&dir.join("settings.json").to_string_lossy()).unwrap();
+        let clock = FakeClock(AtomicU64::new(100));
+        let mut ctx = StoreContext {
+            protector: &FailingProtector,
+            lock: &NoopLock,
+            replacer: &StdReplacer,
+            clock: &clock,
+            inspector: &NoopInspector,
+        };
+        let warnings = store.protect_legacy_backup_files(&ctx);
+        assert_eq!(warnings.len(), 1);
+        assert!(!warnings[0].contains("fixture-secret"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        ctx.protector = &TestProtector;
+        ctx.replacer = &FailingReplacer;
+        assert_eq!(store.protect_legacy_backup_files(&ctx).len(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        ctx.replacer = &StdReplacer;
+        assert!(store.protect_legacy_backup_files(&ctx).is_empty());
+        let protected: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for key in ["YouTubeApiKey", "PaxSenixApiKey"] {
+            assert!(is_encrypted(protected[key].as_str().unwrap()));
+        }
+        assert!(
+            !fs::read_dir(&dir).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|e| e == "tmp"))
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -15,9 +15,26 @@ public sealed partial class M00_RustAbiHandshakeTests
     private const uint ExpectedCapabilitiesSize = 24;
     private const int ExpectedOwnedBytesSize = 16;
     private const uint ExpectedAbiMajor = 2;
-    private const uint ExpectedRustAbiMinor = 4;
+    private const uint ExpectedRustAbiMinor = 5;
     private const uint ExpectedRustBackendId = 2;
     private const int SafeHandleIterations = 1000;
+
+    [Fact]
+    public void NativeAbi_RejectsDllBeforeGlassRequestStructs()
+    {
+        NativeAbi.Info info = new()
+        {
+            Size = ExpectedAbiInfoSize,
+            Major = ExpectedAbiMajor,
+            Minor = 4,
+            PointerSize = (uint)IntPtr.Size,
+            RegistryHandleVersion = 1,
+            StatusVersion = 1
+        };
+        Assert.Throws<BadImageFormatException>(() => NativeAbi.Validate(info));
+        info.Minor = ExpectedRustAbiMinor;
+        NativeAbi.Validate(info);
+    }
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_abi_query(uint capacity, NativeAbi.Info* info);

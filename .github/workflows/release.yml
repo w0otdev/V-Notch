@@ -171,6 +171,9 @@ jobs:
             Copy-Item -LiteralPath $candidate -Destination artifacts/native/ -Force
           }
 
+      - name: Reject updater test hooks in release DLL
+        run: python .github/scripts/check_ffi_exports.py --dll artifacts/native/vnotch_rust.dll
+
       - name: Restore NSIS portable cache
         id: nsis-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830

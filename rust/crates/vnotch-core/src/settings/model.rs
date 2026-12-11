@@ -33,13 +33,14 @@ pub const DEFAULT_CLAUDE_COLOR: &str = "#D97757";
 pub const DOUBLE_EQ_TOLERANCE: f64 = 0.0001;
 
 /// Protected credential JSON property names encrypted on disk with DPAPI.
-pub const SECRET_FIELD_KEYS: [&str; 6] = [
+pub const SECRET_FIELD_KEYS: [&str; 7] = [
     "YouTubeApiKey",
     "SpotlightOpenAIApiKey",
     "SpotlightGeminiApiKey",
     "SpotlightClaudeApiKey",
     "SpotlightDeepSeekApiKey",
     "SpotifySpDc",
+    "PaxSenixApiKey",
 ];
 
 /// Relative anchor position of a dragged notch on its target monitor.

@@ -73,13 +73,6 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
     <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" GeneratePathProperty="true" ExcludeAssets="compile;runtime" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4078.44" />
-    <PackageReference Include="Vortice.Direct3D9" Version="3.8.3" />
-    <!-- Unreachable transitive managed packages excluded cleanly from .deps.json and single-file bundle -->
-    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.5" PrivateAssets="all" ExcludeAssets="all" />
-    <PackageReference Include="Microsoft.Bcl.Memory" Version="10.0.5" PrivateAssets="all" ExcludeAssets="all" />
-    <PackageReference Include="SharpGen.Runtime.COM" Version="2.4.2-beta" PrivateAssets="all" ExcludeAssets="all" />
-    <PackageReference Include="System.Interactive.Async" Version="7.0.0" PrivateAssets="all" ExcludeAssets="all" />
-    <PackageReference Include="System.Linq.Async" Version="7.0.0" PrivateAssets="all" ExcludeAssets="all" />
   </ItemGroup>
 
   <ItemGroup>

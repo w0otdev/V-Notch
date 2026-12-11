@@ -32,6 +32,16 @@ public sealed partial class M12_GlassGpuBaselineTests : IDisposable
 
     private readonly string _tempRoot;
 
+    [Fact]
+    public void CpuRequestLayoutsMatchRust()
+    {
+        Assert.Equal(24, Marshal.SizeOf<M12Native.VnGlassBlurFrameReq>());
+        Assert.Equal(168, Marshal.SizeOf<M12Native.VnGlassMapRequestV4>());
+        Assert.Equal(16, Marshal.OffsetOf<M12Native.VnGlassBlurFrameReq>("Passes").ToInt32());
+        Assert.Equal(152, Marshal.OffsetOf<M12Native.VnGlassMapRequestV4>("PowerFactor").ToInt32());
+        Assert.Equal(160, Marshal.OffsetOf<M12Native.VnGlassMapRequestV4>("AnchorTopCenter").ToInt32());
+    }
+
     public M12_GlassGpuBaselineTests()
     {
         _tempRoot = Path.Combine(Path.GetTempPath(), $"vnotch-m12-baseline-{Guid.NewGuid():N}");

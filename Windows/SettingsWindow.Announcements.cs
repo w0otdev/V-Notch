@@ -188,8 +188,12 @@ public partial class SettingsWindow
         var cts = Interlocked.Exchange(ref _repoAnnouncementsCts, null);
         if (cts != null)
         {
-            try { cts.Cancel(); } catch { }
-            cts.Dispose();
+            try { cts.Cancel(); }
+            catch (Exception ex)
+            {
+                RuntimeLog.Warn(LogCategory, $"Failed cancelling announcement fetch: {ex.Message}");
+            }
+            finally { cts.Dispose(); }
         }
     }
 }

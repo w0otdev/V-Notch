@@ -425,7 +425,8 @@ pub extern "system" fn vn_shell_nav_tabs_parse_unique_tokens_v2(
     io_buf: *mut VnNavTokenSliceBuffer,
 ) -> i32 {
     ffi_guard(|| {
-        let text = read_utf8(raw_utf8, raw_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let text = unsafe { read_utf8(raw_utf8, raw_len) }?;
         let mut buf = read_mut(io_buf)?;
         if buf.slices.is_null() || !buf.slices.is_aligned() {
             return Err(VnStatus::InvalidArg);
@@ -673,7 +674,8 @@ pub extern "system" fn vn_hotkey_parse_modifiers_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_parsed)?;
-        let text = read_utf8(text_utf8, text_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let text = unsafe { read_utf8(text_utf8, text_len) }?;
         let parsed = parse_hotkey_modifiers_utf8(text);
         write_out(
             out_parsed,
@@ -730,7 +732,8 @@ pub extern "system" fn vn_monitor_get_device_id_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_utf8)?;
-        let dev = read_utf8(dev_name_utf8, dev_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let dev = unsafe { read_utf8(dev_name_utf8, dev_len) }?;
         let id = monitor_get_device_id_utf8(dev);
         let owned = VnOwnedBytes::from_string(id).map_err(to_status)?;
         write_out(out_utf8, owned)?;
@@ -884,7 +887,8 @@ pub extern "system" fn vn_shell_fullscreen_is_blocked_class_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_blocked)?;
-        let name = read_utf8(name_utf8, name_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let name = unsafe { read_utf8(name_utf8, name_len) }?;
         write_out_bool(out_blocked, is_blocked_window_class(name))?;
         Ok(())
     })
@@ -1015,7 +1019,8 @@ pub extern "system" fn vn_process_priority_is_high_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_is_high)?;
-        let s = read_utf8(priority_utf8, len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let s = unsafe { read_utf8(priority_utf8, len) }?;
         write_out_bool(out_is_high, is_high_process_priority(s))?;
         Ok(())
     })
@@ -1047,14 +1052,16 @@ pub extern "system" fn vn_startup_set_enabled_utf8(
             return Err(VnStatus::InvalidArg);
         }
         let wide_exe = if enable == 1 {
-            let s = read_utf8(exe_path_utf8, path_len)?;
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            let s = unsafe { read_utf8(exe_path_utf8, path_len) }?;
             if s.trim().is_empty() || s.contains('"') || s.as_bytes().contains(&0) {
                 return Err(VnStatus::InvalidArg);
             }
             s.encode_utf16().collect::<Vec<u16>>()
         } else {
             if path_len > 0 {
-                let _ = read_utf8(exe_path_utf8, path_len)?;
+                // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+                let _ = unsafe { read_utf8(exe_path_utf8, path_len) }?;
             }
             Vec::new()
         };
@@ -1082,7 +1089,8 @@ pub extern "system" fn vn_startup_greeting_policy_utf8(
     ffi_guard(|| {
         ensure_out_u8(out_uses_vi)?;
         ensure_out_u8(out_uses_en_handwriting)?;
-        let lang = read_utf8(lang_utf8, lang_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let lang = unsafe { read_utf8(lang_utf8, lang_len) }?;
         write_out_bool(out_uses_vi, greeting_uses_vietnamese(lang))?;
         write_out_bool(
             out_uses_en_handwriting,
@@ -1101,7 +1109,8 @@ pub extern "system" fn vn_file_icon_can_probe_local_path_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_can_probe)?;
-        let path = read_utf8(path_utf8, path_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let path = unsafe { read_utf8(path_utf8, path_len) }?;
         write_out_bool(out_can_probe, can_probe_local_filesystem_path(path))?;
         Ok(())
     })
@@ -1132,7 +1141,8 @@ pub extern "system" fn vn_file_icon_classify_extension_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_flags)?;
-        let ext = read_utf8(ext_utf8, ext_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let ext = unsafe { read_utf8(ext_utf8, ext_len) }?;
         let flags = classify_file_icon_extension(ext);
         write_out(
             out_flags,
@@ -1159,7 +1169,8 @@ pub extern "system" fn vn_file_icon_parse_msc_icon_xml_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_res)?;
-        let xml = read_utf8(xml_utf8, xml_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let xml = unsafe { read_utf8(xml_utf8, xml_len) }?;
         let parsed = parse_msc_icon_xml(xml);
         write_out(
             out_res,
@@ -1191,7 +1202,8 @@ pub extern "system" fn vn_shell_get_icon_or_thumbnail_utf8(
         {
             return Err(VnStatus::InvalidArg);
         }
-        let path = read_utf8(parsed.path_utf8, parsed.path_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let path = unsafe { read_utf8(parsed.path_utf8, parsed.path_len) }?;
         if path.is_empty() {
             return Err(VnStatus::InvalidArg);
         }
@@ -1255,7 +1267,8 @@ pub extern "system" fn vn_app_file_cleanup_is_guid_name_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_is_guid)?;
-        let name = read_utf8(name_utf8, name_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let name = unsafe { read_utf8(name_utf8, name_len) }?;
         write_out_bool(out_is_guid, is_guid_name(name))
     })
 }
@@ -1269,8 +1282,10 @@ pub extern "system" fn vn_app_file_cleanup_is_atomic_temporary_v2(
     ffi_guard(|| {
         ensure_out_u8(out_is_temp)?;
         let r = read_req(req)?;
-        let name = read_utf8(r.first_utf8, r.first_len)?;
-        let dest = read_utf8(r.second_utf8, r.second_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let name = unsafe { read_utf8(r.first_utf8, r.first_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let dest = unsafe { read_utf8(r.second_utf8, r.second_len) }?;
         write_out_bool(out_is_temp, is_atomic_temporary(name, dest))
     })
 }
@@ -1304,8 +1319,10 @@ pub extern "system" fn vn_app_file_cleanup_is_path_relation_protected_v2(
     ffi_guard(|| {
         ensure_out_u8(out_protected)?;
         let r = read_req(req)?;
-        let path = read_utf8(r.first_utf8, r.first_len)?;
-        let active = read_utf8(r.second_utf8, r.second_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let path = unsafe { read_utf8(r.first_utf8, r.first_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let active = unsafe { read_utf8(r.second_utf8, r.second_len) }?;
         write_out_bool(out_protected, is_path_relation_protected(path, active))
     })
 }
@@ -1342,7 +1359,8 @@ pub extern "system" fn vn_text_build_font_spec_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_utf8)?;
-        let fallbacks = read_utf8(fallbacks_utf8, fallbacks_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let fallbacks = unsafe { read_utf8(fallbacks_utf8, fallbacks_len) }?;
         let spec = build_font_spec(fallbacks);
         let owned = VnOwnedBytes::from_string(spec).map_err(to_status)?;
         write_out(out_utf8, owned)
@@ -1406,7 +1424,8 @@ pub extern "system" fn vn_file_icon_cache_op_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_slot)?;
-        let raw = read_utf8(raw_utf8, raw_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let raw = unsafe { read_utf8(raw_utf8, raw_len) }?;
         let op = packed_op & 0xFF;
         let kind = (packed_op >> 8) & 0xFF;
         // SAFETY: `GetTickCount64` has no preconditions.
@@ -1433,7 +1452,8 @@ pub extern "system" fn vn_file_icon_cache_invalidate_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_slots3)?;
-        let path = read_utf8(path_utf8, path_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let path = unsafe { read_utf8(path_utf8, path_len) }?;
         let cleared =
             crate::sys::m04::shell_icons::with_icon_slot_cache(|cache| cache.invalidate_file(path));
         for (i, slot) in cleared.into_iter().enumerate() {
@@ -1482,7 +1502,8 @@ pub extern "system" fn vn_file_icon_resolve_msc_target_v2(
         ensure_out_ptr(out_path_utf8)?;
         write_out(out_index, 0)?;
         write_out(out_path_utf8, VnOwnedBytes::empty())?;
-        let msc = read_utf8(msc_utf8, msc_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let msc = unsafe { read_utf8(msc_utf8, msc_len) }?;
         if let Some((target_path, index)) =
             crate::sys::m04::shell_icons::resolve_msc_icon_target(msc)
         {

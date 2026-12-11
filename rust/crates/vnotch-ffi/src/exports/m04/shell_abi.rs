@@ -276,7 +276,8 @@ pub extern "system" fn vn_registry_watch_create_utf8(
         if out_handle.is_null() || !out_handle.is_aligned() {
             return Err(VnStatus::InvalidArg);
         }
-        let subkey = read_utf8(parsed.subkey_utf8, parsed.subkey_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let subkey = unsafe { read_utf8(parsed.subkey_utf8, parsed.subkey_len) }?;
         if subkey.is_empty() || subkey.as_bytes().contains(&0) {
             return Err(VnStatus::InvalidArg);
         }
@@ -344,7 +345,8 @@ pub extern "system" fn vn_single_instance_acquire(
             }
             None
         } else {
-            let s = read_utf8(parsed.mutex_name_utf8, parsed.name_len)?;
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            let s = unsafe { read_utf8(parsed.mutex_name_utf8, parsed.name_len) }?;
             if s.is_empty() {
                 return Err(VnStatus::InvalidArg);
             }

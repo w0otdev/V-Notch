@@ -26,6 +26,8 @@ jobs:
     env:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
+      # Desktop-only tests exercise the production DLL and never register updater hooks.
+      VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
       VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
     steps:
       # actions/checkout@v4.2.2

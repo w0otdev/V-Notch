@@ -1,17 +1,13 @@
 //! Naturally aligned C ABI 2.2 POD structs and pointer/overlap guards for M07.
 
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "Pointer validation helpers enforce non-null, alignment, capacity, and disjointness before raw reads/writes"
-)]
-
 use std::mem::{align_of, size_of};
 use std::slice;
 
 use crate::abi::VnStatus;
+pub(crate) use crate::exports::m04::read_utf8;
 pub use crate::exports::m04::{
-    ensure_out_ptr, ensure_out_u8, read_mut, read_req, read_u16_strict, read_utf8, to_status,
-    write_out, write_out_bool, write_u16_out,
+    ensure_out_ptr, ensure_out_u8, read_mut, read_req, read_u16_strict, to_status, write_out,
+    write_out_bool, write_u16_out,
 };
 
 // ---------------------------------------------------------------------------
@@ -89,6 +85,10 @@ pub fn check_slice_rw<T>(ptr: *mut T, count: i32) -> Result<usize, VnStatus> {
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on null, unaligned pointer, negative count, or byte-size overflow.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Existing POD helper validates nullness and alignment at the ABI boundary"
+)]
 pub fn read_slice_strict<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], VnStatus> {
     check_slice_ro(ptr, count)?;
     let len = usize::try_from(count).map_err(|_| VnStatus::InvalidArg)?;
@@ -100,7 +100,13 @@ pub fn read_slice_strict<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T], Vn
 ///
 /// # Errors
 /// Returns [`VnStatus::InvalidArg`] on null with nonzero length or invalid UTF-8.
-pub fn read_opt_utf8<'a>(ptr: *const u8, len: u32) -> Result<Option<&'a str>, VnStatus> {
+///
+/// # Safety
+/// Non-empty input must be readable and immutable for the returned borrow lifetime.
+pub(crate) unsafe fn read_opt_utf8<'a>(
+    ptr: *const u8,
+    len: u32,
+) -> Result<Option<&'a str>, VnStatus> {
     if ptr.is_null() {
         return if len == 0 {
             Ok(None)
@@ -111,7 +117,8 @@ pub fn read_opt_utf8<'a>(ptr: *const u8, len: u32) -> Result<Option<&'a str>, Vn
     if len == 0 {
         return Ok(None);
     }
-    let s = read_utf8(ptr, len)?;
+    // SAFETY: The caller guarantees readable, immutable input for the returned borrow lifetime.
+    let s = unsafe { read_utf8(ptr, len) }?;
     Ok((!s.is_empty()).then_some(s))
 }
 
@@ -510,3 +517,26 @@ pub struct VnMixerIconGlyphReq {
 }
 const _: () = assert!(size_of::<VnMixerIconGlyphReq>() == 8);
 const _: () = assert!(align_of::<VnMixerIconGlyphReq>() == 4);
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn optional_utf8_reader_preserves_empty_semantics() {
+        // SAFETY: Null inputs are validated first; byte literals have static storage.
+        unsafe {
+            assert_eq!(read_opt_utf8(std::ptr::null(), 0), Ok(None));
+            assert_eq!(read_opt_utf8(b"".as_ptr(), 0), Ok(None));
+            assert_eq!(
+                read_opt_utf8(std::ptr::null(), 1),
+                Err(VnStatus::InvalidArg)
+            );
+            assert_eq!(
+                read_opt_utf8(b"\xff".as_ptr(), 1),
+                Err(VnStatus::InvalidArg)
+            );
+            assert_eq!(read_opt_utf8(b"text".as_ptr(), 4), Ok(Some("text")));
+        }
+    }
+}
