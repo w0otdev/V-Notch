@@ -128,6 +128,8 @@ jobs:
     if: needs.preflight.outputs.windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      CARGO_AUDIT_VERSION: '0.23.0'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -142,11 +144,29 @@ jobs:
         run: cmake --build artifacts/chunk-tests --config Release --target VNotchTranslationChunkTests
       - name: Run translation chunk tests
         run: ctest --test-dir artifacts/chunk-tests -C Release --output-on-failure --no-tests=error
+      - name: Restore cargo-audit cache
+        id: cargo-audit-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/cargo-audit/bin/cargo-audit.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}-v1
+      - name: Install cargo-audit on cache miss
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          cargo install cargo-audit --version "$env:CARGO_AUDIT_VERSION" --locked --root "$env:RUNNER_TEMP/cargo-audit"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install cargo-audit.' }
+      # Save before validation so a later lint or test failure does not lose the tool cache.
+      - name: Save cargo-audit cache
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/cargo-audit/bin/cargo-audit.exe
+          key: ${{ steps.cargo-audit-cache.outputs.cache-primary-key }}
       - name: Verify & build Rust native library & uninstaller
         shell: pwsh
         run: |
-          cargo install cargo-audit --version 0.23.0 --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install cargo-audit.' }
+          $env:PATH = "$env:RUNNER_TEMP/cargo-audit/bin;$env:PATH"
           cargo audit --file rust/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Rust dependency audit failed.' }
           cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings

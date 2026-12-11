@@ -476,29 +476,38 @@ fn eval_single_row<'a>(idx: usize, row: NormalizedRow<'a>, st: &mut BatchEvalSta
         return;
     }
     if st.exact_matches.is_empty() {
-        let direct_fuzzy = compute_direct_score(
-            (row.title, &st.scratch[..t_end]),
-            (row.content, &st.scratch[t_end..c_end]),
+        eval_fuzzy_row(idx, row, (t_end, c_end, m_end), st);
+    }
+}
+
+fn eval_fuzzy_row(
+    idx: usize,
+    row: NormalizedRow<'_>,
+    (t_end, c_end, m_end): (usize, usize, usize),
+    st: &mut BatchEvalState<'_, '_>,
+) {
+    let direct_fuzzy = compute_direct_score(
+        (row.title, &st.scratch[..t_end]),
+        (row.content, &st.scratch[t_end..c_end]),
+        &st.fuzzy_ctx,
+    );
+    let fuzzy_score = combine_with_combined(
+        direct_fuzzy,
+        row.combined,
+        &st.scratch[..m_end],
+        &st.fuzzy_ctx,
+    );
+    if fuzzy_score > 0 {
+        if score_word_slice(
+            row.title,
+            &st.scratch[..t_end],
             &st.fuzzy_ctx,
-        );
-        let fuzzy_score = combine_with_combined(
-            direct_fuzzy,
-            row.combined,
-            &st.scratch[..m_end],
-            &st.fuzzy_ctx,
-        );
-        if fuzzy_score > 0 {
-            if score_word_slice(
-                row.title,
-                &st.scratch[..t_end],
-                &st.fuzzy_ctx,
-                SearchField::Title,
-            ) > 0
-            {
-                push_match(&mut st.fuzzy_title_matches, idx, fuzzy_score);
-            }
-            push_match(&mut st.fuzzy_matches, idx, fuzzy_score);
+            SearchField::Title,
+        ) > 0
+        {
+            push_match(&mut st.fuzzy_title_matches, idx, fuzzy_score);
         }
+        push_match(&mut st.fuzzy_matches, idx, fuzzy_score);
     }
 }
 
@@ -1218,47 +1227,48 @@ mod tests {
             .collect()
     }
 
+    const EXPAND_SEARCH_ROWS: &[(&str, &str, &str)] = &[
+        (
+            "Battery source",
+            "Choose which battery appears in the expanded notch",
+            "Devices",
+        ),
+        (
+            "Enable weather",
+            "Show current weather in the expanded notch",
+            "System",
+        ),
+        (
+            "Show Spotify lyrics",
+            "Display synced lyrics inside the expanded notch",
+            "Advanced",
+        ),
+        (
+            "Expand on hover",
+            "Expand the notch automatically when hovering near it",
+            "Behavior",
+        ),
+        (
+            "Expand Delay",
+            "How long to wait before the notch expands",
+            "Behavior",
+        ),
+        (
+            "Reopen last view on expand",
+            "Restore the last opened view",
+            "Behavior",
+        ),
+        (
+            "Expanded widget",
+            "Choose which widget shows in the expanded notch",
+            "Appearance",
+        ),
+    ];
+
     #[test]
     fn expand_search_excludes_incidental_description_matches() {
-        let rows = [
-            (
-                "Battery source",
-                "Choose which battery appears in the expanded notch",
-                "Devices",
-            ),
-            (
-                "Enable weather",
-                "Show current weather in the expanded notch",
-                "System",
-            ),
-            (
-                "Show Spotify lyrics",
-                "Display synced lyrics inside the expanded notch",
-                "Advanced",
-            ),
-            (
-                "Expand on hover",
-                "Expand the notch automatically when hovering near it",
-                "Behavior",
-            ),
-            (
-                "Expand Delay",
-                "How long to wait before the notch expands",
-                "Behavior",
-            ),
-            (
-                "Reopen last view on expand",
-                "Restore the last opened view",
-                "Behavior",
-            ),
-            (
-                "Expanded widget",
-                "Choose which widget shows in the expanded notch",
-                "Appearance",
-            ),
-        ];
         for query in ["expand", "expnad"] {
-            let mut matches = search_rows(&rows, query);
+            let mut matches = search_rows(EXPAND_SEARCH_ROWS, query);
             matches.sort_unstable();
             assert_eq!(matches, [3, 4, 5, 6], "query={query}");
         }
@@ -1309,7 +1319,7 @@ mod tests {
             assert_eq!(search_rows(&rows, query), [0], "query={query}");
         }
         assert_eq!(search_rows(&rows, "forecast"), [1]);
-        assert!(search_rows(&rows, "widget battery").is_empty());
+        assert_eq!(search_rows(&rows, "widget battery"), [] as [usize; 0]);
     }
 
     #[test]
@@ -1355,7 +1365,7 @@ mod tests {
         }
         assert_eq!(search_rows(&rows, "appearance height"), [1]);
         assert_eq!(search_rows(&rows, "appearance blur"), [2]);
-        assert!(search_rows(&rows, "appearance camera").is_empty());
+        assert_eq!(search_rows(&rows, "appearance camera"), [] as [usize; 0]);
     }
 
     #[test]
@@ -1374,7 +1384,10 @@ mod tests {
                 "{title}: {query}"
             );
         }
-        assert!(search_rows(&[("Weather", "Show current weather", "System")], "sc").is_empty());
+        assert_eq!(
+            search_rows(&[("Weather", "Show current weather", "System")], "sc"),
+            [] as [usize; 0]
+        );
     }
 
     #[test]
