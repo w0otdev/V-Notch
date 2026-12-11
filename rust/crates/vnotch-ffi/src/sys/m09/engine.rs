@@ -201,6 +201,7 @@ pub struct SpotlightSearchEngine {
     file_cache: Mutex<FileQueryCache>,
     state: RwLock<EngineState>,
     generation: AtomicU64,
+    query_gate: Mutex<()>,
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     active_watch: Mutex<Option<watch::Sender<bool>>>,
 }
@@ -224,6 +225,7 @@ impl SpotlightSearchEngine {
             file_cache: Mutex::new(FileQueryCache::default()),
             state: RwLock::new(parsed.state),
             generation: AtomicU64::new(0),
+            query_gate: Mutex::new(()),
             active_cancel: Mutex::new(None),
             active_watch: Mutex::new(None),
         })
@@ -324,6 +326,19 @@ impl SpotlightSearchEngine {
 
     /// Cancels any active in-flight search query generation.
     pub fn cancel_query(&self) {
+        let _guard = self.query_gate.lock();
+        self.cancel_query_locked();
+    }
+
+    /// Cancels only the specified generation; stale iterator cleanup is a no-op.
+    pub fn cancel_query_generation(&self, generation: u64) {
+        let _guard = self.query_gate.lock();
+        if self.generation.load(Ordering::Acquire) == generation {
+            self.cancel_query_locked();
+        }
+    }
+
+    fn cancel_query_locked(&self) {
         if let Some(flag) = self.active_cancel.lock().take() {
             flag.store(true, Ordering::Release);
         }
@@ -337,7 +352,9 @@ impl SpotlightSearchEngine {
     /// # Errors
     /// Returns [`VnCoreError::Failure`] if runtime scheduling fails.
     pub fn submit_query(self: &Arc<Self>, query: &str, limit: i32) -> Result<u64, VnCoreError> {
-        self.cancel_query();
+        // Keep generation publication and both cancellation signals atomic with cancellation.
+        let _guard = self.query_gate.lock();
+        self.cancel_query_locked();
         let query_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let Some((norm_q, cap)) = try_normalize_search_input(query, limit) else {
             self.emit_update(query_gen, true, Vec::new());
@@ -1032,6 +1049,26 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].target, target);
         assert!(results[0].score > 0.0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn stale_generation_cannot_cancel_the_current_search() {
+        let queue = Arc::new(EventQueue::new(16, 0, 0));
+        let engine = Arc::new(SpotlightSearchEngine::new(queue, "{}").unwrap());
+        let first = engine.submit_query("1+1", 10).unwrap();
+        let second = engine.submit_query("2+2", 10).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = watch::channel(false);
+        *engine.active_cancel.lock() = Some(Arc::clone(&flag));
+        *engine.active_watch.lock() = Some(tx);
+
+        engine.cancel_query_generation(first);
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(!*rx.borrow());
+        engine.cancel_query_generation(second);
+        assert!(flag.load(Ordering::Acquire));
+        assert!(*rx.borrow());
     }
 
     #[cfg(not(miri))]

@@ -419,9 +419,8 @@ pub fn decode_html_entities(input: &str) -> String {
 }
 
 fn try_decode_entity_at(slice: &str) -> Option<(usize, char)> {
-    let max_scan = slice.len().min(12);
     let mut semi_idx = None;
-    for (i, ch) in slice[1..max_scan].char_indices() {
+    for (i, ch) in slice[1..].char_indices().take_while(|(i, _)| *i < 11) {
         if ch == ';' {
             semi_idx = Some(1 + i);
             break;
@@ -1487,6 +1486,19 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn html_entities_preserve_unicode_at_the_scan_limit() {
+        for padding in 0..12 {
+            for suffix in ["é", "ệ", "🎵", "\u{2003}"] {
+                let text = format!("&amp;{}{} lyrics", " ".repeat(padding), suffix);
+                assert_eq!(decode_html_entities(&text), text.replacen("&amp;", "&", 1));
+                let literal = format!("&{}{} lyrics", "a".repeat(padding), suffix);
+                assert_eq!(decode_html_entities(&literal), literal);
+            }
+        }
+        assert_eq!(decode_html_entities("&"), "&");
+    }
 
     #[test]
     fn lrc_enhanced_ttml_timed_json_and_errors_behave_deterministically() {

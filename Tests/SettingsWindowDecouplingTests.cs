@@ -390,6 +390,54 @@ public class SettingsWindowDecouplingTests
         ct.ThrowIfCancellationRequested();
     });
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ClosingDuringSaveDoesNotRevertPreviewOrDisposeTheEditSession(bool useApplyButton) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        EnsureApplicationResources();
+        var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new FakeSettingsAppService { CompleteApply = () => complete.Task };
+        var window = new SettingsWindow(new NotchSettings(), service) { Left = 0, Top = 0 };
+        bool closed = false;
+        window.Closed += (_, _) => closed = true;
+        Task<bool>? pending = null;
+        try
+        {
+            NotchSettings? preview = null;
+            window.SettingsChanged += (_, settings) => preview = settings;
+            window.WidthSlider.Value = 360;
+            async Task<bool> SaveDirectlyAsync()
+            {
+                var snapshot = window.ReadSettingsFromUi();
+                window.ApplyPreview(snapshot);
+                await window.SaveAsync(snapshot, ct);
+                return true;
+            }
+            pending = useApplyButton
+                ? window.ApplyWithoutClosingAsync(ex => throw new Xunit.Sdk.XunitException(ex.ToString()))
+                : SaveDirectlyAsync();
+            window.Cancel_Click(window, new RoutedEventArgs());
+            window.Close();
+            Assert.False(closed);
+            Assert.False(window.IsClosing);
+            Assert.Equal(360, preview!.Width);
+            complete.SetResult();
+            Assert.True(await pending);
+            window.RevertLivePreviewIfNeeded();
+            Assert.Equal(360, preview!.Width);
+            Assert.Equal(360, service.AppliedSettings!.Width);
+        }
+        finally
+        {
+            complete.TrySetResult();
+            if (pending != null) await pending;
+            window.Close();
+        }
+        Assert.True(closed);
+        ct.ThrowIfCancellationRequested();
+    });
+
     private sealed class FakeSettingsAppService : ISettingsApplicationService
     {
         public NotchSettings? ExportedSettings { get; private set; }

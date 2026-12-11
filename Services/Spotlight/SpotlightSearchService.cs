@@ -104,7 +104,7 @@ internal sealed class SpotlightSearchService : ISpotlightSearchBackend, IDisposa
             {
                 try
                 {
-                    engine.CancelQuery();
+                    engine.CancelQuery(Volatile.Read(ref pendingGen.Value));
                 }
                 catch (ObjectDisposedException)
                 {

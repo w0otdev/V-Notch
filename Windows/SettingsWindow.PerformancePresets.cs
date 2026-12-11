@@ -704,7 +704,7 @@ public partial class SettingsWindow
     }
 
     private bool CanMutatePerformancePresetState() =>
-        !_isLoadingSettings && !_isSaving && !_isClosing && !_isApplyingPerformancePreset;
+        !_isLoadingSettings && !IsSaving && !_isClosing && !_isApplyingPerformancePreset;
 
     private void FinalizePerformancePresetTransition(string statusLocKey)
     {

@@ -215,6 +215,22 @@ pub extern "system" fn vn_spotlight_engine_cancel_query(handle: i64) -> i32 {
     })
 }
 
+/// Cancels the supplied generation without affecting a newer query.
+#[cfg(feature = "ffi-exports")]
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_spotlight_engine_cancel_query_generation(
+    handle: i64,
+    generation: u64,
+) -> i32 {
+    ffi_guard(|| {
+        let engine = SPOTLIGHT_ENGINES
+            .acquire(handle)
+            .ok_or(VnStatus::InvalidArg)?;
+        engine.cancel_query_generation(generation);
+        Ok(())
+    })
+}
+
 /// Records an item launch event from UTF-8 JSON into the engine usage store.
 #[cfg(feature = "ffi-exports")]
 #[unsafe(no_mangle)]

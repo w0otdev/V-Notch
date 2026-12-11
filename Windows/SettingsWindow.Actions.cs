@@ -106,21 +106,27 @@ public partial class SettingsWindow
 
         _settings = ReadSettingsFromUi();
         ApplyPreview(_settings);
-        await _settingsAppService.ApplyAsync(_settings, ct);
-        _editSession.Commit(_settings);
+        await SaveAsync(_settings, ct);
     }
 
     private bool _hasRevertedLivePreview;
 
     internal void Cancel_Click(object sender, RoutedEventArgs e)
     {
+        if (IsSaving) return;
         RevertLivePreviewIfNeeded();
         CloseWithAnimation();
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
-        if (!_isSaving && !_hasRevertedLivePreview && HasUncommittedLivePreview())
+        if (IsSaving)
+        {
+            base.OnClosing(e);
+            e.Cancel = true;
+            return;
+        }
+        if (!_hasRevertedLivePreview && HasUncommittedLivePreview())
         {
             RevertLivePreviewIfNeeded();
         }
@@ -222,9 +228,9 @@ public partial class SettingsWindow
     internal void Apply_Click(object sender, RoutedEventArgs e)
         => ApplyWithoutClosingAsync().SafeFireAndForget("SETTINGS-APPLY");
 
-    internal bool IsSaving => _isSaving;
+    internal bool IsSaving => _settingsSaveCount > 0;
     internal bool IsClosing => _isClosing;
-    private bool _isSaving;
+    private int _settingsSaveCount;
 
     internal Task<bool> ApplyAndCloseAsync(Action<Exception>? showError = null) =>
         ApplySettingsAsync(closeAfterSave: true, showError);
@@ -234,15 +240,13 @@ public partial class SettingsWindow
 
     private async Task<bool> ApplySettingsAsync(bool closeAfterSave, Action<Exception>? showError)
     {
-        if (_isClosing || _isSaving) return false;
-        _isSaving = true;
+        if (_isClosing || IsSaving) return false;
+        _settingsSaveCount++;
         try
         {
             var snapshot = ReadSettingsFromUi();
             ApplyPreview(snapshot);
             await SaveAsync(snapshot);
-            if (closeAfterSave) CloseWithAnimation();
-            return true;
         }
         catch (Exception ex)
         {
@@ -252,14 +256,16 @@ public partial class SettingsWindow
                 Loc.Get("error.settingsNotSavedTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
         }
-        finally { _isSaving = false; }
+        finally { _settingsSaveCount--; }
+        if (closeAfterSave) CloseWithAnimation();
+        return true;
     }
 
     internal void Save_Click(object sender, RoutedEventArgs e)
         => ApplyAndCloseAsync().SafeFireAndForget("SETTINGS-SAVE");
     internal void CloseWithAnimation()
     {
-        if (_isClosing) return;
+        if (_isClosing || IsSaving) return;
         _isClosing = true;
         _navPill.Settle();
 
@@ -647,10 +653,18 @@ public partial class SettingsWindow
         return false;
     }
 
-    internal async Task SaveAsync(NotchSettings snapshot, CancellationToken ct = default)
+    internal Task SaveAsync(NotchSettings snapshot, CancellationToken ct = default) =>
+        PersistSettingsAsync(snapshot, () => _editSession.Commit(snapshot), ct);
+
+    private async Task PersistSettingsAsync(NotchSettings snapshot, Action commit, CancellationToken ct)
     {
-        await _settingsAppService.ApplyAsync(snapshot, ct);
-        _editSession.Commit(snapshot);
+        _settingsSaveCount++;
+        try
+        {
+            await _settingsAppService.ApplyAsync(snapshot, ct);
+            commit();
+        }
+        finally { _settingsSaveCount--; }
     }
 
     private void Save(NotchSettings snapshot)
