@@ -38,7 +38,7 @@
                 <Setter.Value><ControlTemplate TargetType="Button">
                     <flow:GlassButtonChrome x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="8">
                         <Grid>
-                            <Border x:Name="HoverOverlay" Background="#12FFFFFF" CornerRadius="8" Opacity="0" IsHitTestVisible="False"/>
+                            <flow:GlassContourBorder PowerFactor="2" x:Name="HoverOverlay" Background="#12FFFFFF" CornerRadius="{x:Static flow:GlassButtonChrome.PillCornerRadius}" Opacity="0" IsHitTestVisible="False"/>
                             <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Grid>
                     </flow:GlassButtonChrome>

@@ -30,7 +30,8 @@
                     </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.Background" Value="#30D158"/>
+                            <Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.Background" Value="{DynamicResource AccentBrush}"/>
+                            <Setter TargetName="SwitchThumb" Property="Background" Value="{DynamicResource AccentForegroundBrush}"/>
                         </Trigger>
                         <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.BorderBrush" Value="#70FFFFFF"/></Trigger>
                         <Trigger Property="IsPressed" Value="True"><Setter TargetName="SwitchTrack" Property="ctrl:TrayMotion.Scale" Value="0.94"/></Trigger>
@@ -57,9 +58,9 @@
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Segment" Property="ctrl:TrayMotion.Background" Value="#12FFFFFF"/></Trigger>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="Segment" Property="ctrl:TrayMotion.Background" Value="#24FFFFFF"/>
-                            <Setter TargetName="Segment" Property="ctrl:TrayMotion.BorderBrush" Value="#20FFFFFF"/>
-                            <Setter Property="Foreground" Value="{x:Static svc:UiPalette.PrimaryBrush}"/>
+                            <Setter TargetName="Segment" Property="ctrl:TrayMotion.Background" Value="{DynamicResource AccentSubtleBrush}"/>
+                            <Setter TargetName="Segment" Property="ctrl:TrayMotion.BorderBrush" Value="{DynamicResource AccentNavHoverBorderBrush}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource AccentBrushStrong}"/>
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True"><Setter TargetName="Segment" Property="ctrl:TrayMotion.Scale" Value="0.96"/></Trigger>
                         <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Segment" Property="ctrl:TrayMotion.BorderBrush" Value="#AAFFFFFF"/></Trigger>

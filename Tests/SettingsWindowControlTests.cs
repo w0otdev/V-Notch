@@ -1712,6 +1712,12 @@ public sealed class SettingsWindowControlTests
         Assert.Equal(1, window.SocialGitHub.Opacity);
         Assert.Equal(1, window.SocialFacebook.Opacity);
         Assert.Equal(1, window.SocialDiscord.Opacity);
+        foreach (var icon in new[] { window.SocialWebsite, window.SocialGitHub, window.SocialFacebook, window.SocialDiscord })
+        {
+            icon.ApplyTemplate();
+            var surface = Assert.IsType<GlassButtonChrome>(icon.Template.FindName("ButtonBorder", icon));
+            Assert.False(surface.IsGlassEnabled);
+        }
         Assert.Equal(new CornerRadius(24), window.MainShell.CornerRadius);
         Assert.Null(window.MainShell.Effect);
         await WpfFrameWaiter.UntilAsync(() => window.MainShellShadow.Effect is System.Windows.Media.Effects.DropShadowEffect { Opacity: 0.42 }, "settings entrance shadow", ct);

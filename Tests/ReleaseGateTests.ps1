@@ -42,6 +42,48 @@ try {
         if ($ignoreStatus -ne 1) { throw "Could not verify Git ignore rules for CI entrypoint: $entrypoint" }
     }
 
+    # Compatibility probes must never fall back to the production DLL: its test
+    # transport exports are intentionally absent.
+    $compatibilityAst = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $repository 'Tools/Assert-UpdateCompatibility.ps1'), [ref]$null, [ref]$null)
+    $candidateSelection = foreach ($variable in '$rustDllCandidates', '$rustDll') {
+        $assignment = $compatibilityAst.Find({ param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -eq $variable
+        }, $true)
+        if (-not $assignment) { throw "Compatibility DLL selection assignment missing: $variable" }
+        $assignment.Extent.Text
+    }
+    $selectCompatibilityDll = [scriptblock]::Create($candidateSelection -join "`n")
+    & {
+        $repository = Join-Path $temporary 'compatibility-native'
+        $production = Join-Path $repository 'artifacts/native/vnotch_rust.dll'
+        $hooks = Join-Path $repository 'artifacts/native-hooks/vnotch_rust.dll'
+        $override = Join-Path $repository 'override/vnotch_rust.dll'
+        foreach ($path in $production, $hooks, $override) {
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+        }
+        $previousHooks = $env:VNotchTestRustArtifactPath
+        $previousProduction = $env:VNotchRustArtifactPath
+        try {
+            $env:VNotchTestRustArtifactPath = ''
+            $env:VNotchRustArtifactPath = $production
+            Set-Content -LiteralPath $production -Value 'production fixture'
+            . $selectCompatibilityDll
+            if ($rustDll) { throw 'Compatibility probe selected a production DLL without test hooks.' }
+            Set-Content -LiteralPath $hooks -Value 'test hooks fixture'
+            . $selectCompatibilityDll
+            if ($rustDll -ne $hooks) { throw 'Compatibility probe did not select the test-hooks artifact.' }
+            Set-Content -LiteralPath $override -Value 'explicit test hooks fixture'
+            $env:VNotchTestRustArtifactPath = $override
+            . $selectCompatibilityDll
+            if ($rustDll -ne $override) { throw 'Compatibility probe ignored VNotchTestRustArtifactPath.' }
+        } finally {
+            $env:VNotchTestRustArtifactPath = $previousHooks
+            $env:VNotchRustArtifactPath = $previousProduction
+        }
+    }
+
     # Exercise the build script's actual argument initialization against MSBuild,
     # without publishing or touching the existing release output.
     $buildAst = [Management.Automation.Language.Parser]::ParseFile(

@@ -531,11 +531,17 @@ jobs:
           name: tested-native
           path: artifacts/native
 
+      - name: Download native compatibility test hooks
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks
+
       - name: Build
         id: dotnet-build
         env:
           VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
-          VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
+          VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
           VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
         run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m
 
@@ -589,6 +595,8 @@ jobs:
       - name: Verify gates, update compatibility & package audit in parallel
         id: gates
         shell: pwsh
+        env:
+          VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
         run: |
           $ErrorActionPreference = 'Stop'
           [xml]$project = Get-Content -LiteralPath V-Notch.csproj

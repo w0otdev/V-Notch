@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
+using VNotch.Controls;
 using VNotch.Services;
 using VNotch.Services.Translation;
 using Xunit;
@@ -193,7 +194,22 @@ public sealed class TranslationMenuTests
             Assert.Equal(8, bar.Width);
             Assert.Equal(FontWeights.Bold, combo.FontWeight);
             Assert.Contains("SF Pro Display", combo.FontFamily.Source);
-            Assert.Equal(System.Windows.Media.Color.FromRgb(15, 15, 18), Assert.IsType<SolidColorBrush>(surface.Background).Color);
+            Assert.Same(combo.FindResource("ComboOpenBackground"), surface.Background);
+            Assert.Same(combo.BorderBrush, surface.BorderBrush);
+            Assert.Equal(combo.BorderThickness, surface.BorderThickness);
+            var radius = (CornerRadius)combo.FindResource("SettingsInputCornerRadius");
+            Assert.Equal(new CornerRadius(0, 0, radius.BottomRight, radius.BottomLeft), surface.CornerRadius);
+            Assert.Equal(new Thickness(0), surface.Margin);
+            var root = Assert.IsType<Grid>(VisualTreeHelper.GetChild(combo, 0));
+            var toggle = Assert.IsType<ToggleButton>(root.Children[0]);
+            var header = Assert.IsType<Border>(toggle.Template.FindName("ComboBorder", toggle));
+            var hover = Assert.IsType<Border>(toggle.Template.FindName("ComboHoverOverlay", toggle));
+            Assert.Equal(new CornerRadius(radius.TopLeft, radius.TopRight, 0, 0), header.CornerRadius);
+            Assert.Equal(header.CornerRadius, hover.CornerRadius);
+            combo.IsDropDownOpen = false;
+            Assert.Equal(radius, header.CornerRadius);
+            Assert.Equal(radius, hover.CornerRadius);
+            combo.IsDropDownOpen = true;
             Assert.Equal(255, Assert.IsType<SolidColorBrush>(surface.Background).Color.A);
             Assert.True(scroll.ScrollableHeight > 0);
             Assert.InRange(surface.ActualHeight, 100, 320);
@@ -230,6 +246,95 @@ public sealed class TranslationMenuTests
             await WpfFrameWaiter.UntilAsync(() => !window.IsVisible, "dismiss closes translation and its dropdown", ct);
         }
         finally { window.Close(); AnimationConfig.SetReduceMotion(previous); }
+    });
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void DropdownHighlightRetargetsWithoutJumpingAndResetsOnReopen(bool reduced, bool clientAnimation) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        bool previous = AnimationConfig.ReduceMotion;
+        bool? previousClientAnimation = AnimationConfig.ClientAreaAnimationOverride;
+        AnimationConfig.SetReduceMotion(reduced);
+        AnimationConfig.ClientAreaAnimationOverride = clientAnimation;
+        var window = new TranslationWindow("auto", "vi") { Opacity = 0, ShowActivated = false };
+        BackgroundTestWindows.ProtectInput(window);
+        try
+        {
+            window.ShowSelection(new(1, "Hello world", new Rect(80, 80, 100, 20), IntPtr.Zero, false), true);
+            var combo = window.SourceLanguageCombo;
+            combo.SelectedIndex = 0;
+            combo.ApplyTemplate();
+            combo.IsDropDownOpen = true;
+            var surface = Assert.IsType<SettingsComboBoxSurface>(combo.Template.FindName("DropdownItemsSurface", combo));
+            var frame = Assert.IsType<Border>(combo.Template.FindName("DropdownBorder", combo));
+            var viewport = Assert.IsType<ScrollViewer>(frame.Child);
+            await WpfFrameWaiter.UntilAsync(() => surface.IsVisible && surface.ActiveRow != null && viewport.Opacity >= .99,
+                "dropdown opens with the selected row highlighted", ct);
+
+            ComboBoxItem Item(int index) => Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(index));
+            Border Row(int index) => Assert.IsType<Border>(Item(index).Template.FindName("ItemBorder", Item(index)));
+            void Highlight(int index, bool value) => typeof(ComboBoxItem).GetProperty(nameof(ComboBoxItem.IsHighlighted))!.SetValue(Item(index), value);
+            Rect Bounds() => surface.Highlight.TransformToAncestor(surface).TransformBounds(new Rect(surface.Highlight.RenderSize));
+
+            Highlight(0, true);
+            await WpfFrameWaiter.UntilAsync(() => !surface.SelectionMotion.IsMoving, "initial selection settles", ct);
+            window.UpdateLayout();
+            Rect before = Bounds();
+            Highlight(0, false);
+            Highlight(2, true);
+            Assert.Same(Row(2), surface.ActiveRow);
+            Assert.True(frame.RenderTransform.Value.IsIdentity);
+            Assert.Equal(1, surface.Highlight.Opacity);
+            if (!reduced && clientAnimation)
+            {
+                Assert.True(surface.SelectionMotion.IsMoving);
+                Assert.Equal(before, Bounds());
+                surface.SelectionMotion.Advance(.03);
+                Assert.InRange(surface.Highlight.RenderTransform.Value.M11, .99, 1.01);
+                Assert.InRange(surface.Highlight.RenderTransform.Value.M22, .98, 1.05);
+                var velocity = surface.SelectionMotion.Velocity;
+                Assert.True(velocity.TopVelocity > 0);
+                Rect moving = Bounds();
+                Highlight(2, false);
+                Highlight(1, true);
+                Assert.Equal(velocity, surface.SelectionMotion.Velocity);
+                Assert.Equal(moving, Bounds());
+                Highlight(1, false);
+                Highlight(combo.Items.Count - 1, true);
+                for (int step = 0; step < 120; step++)
+                {
+                    surface.SelectionMotion.Advance(1d / 120);
+                    Assert.InRange(surface.Highlight.RenderTransform.Value.M11, .99, 1.01);
+                    Assert.InRange(surface.Highlight.RenderTransform.Value.M22, .98, 1.05);
+                }
+            }
+            else
+            {
+                Assert.False(surface.SelectionMotion.IsMoving);
+                Assert.Equal(Row(2).TranslatePoint(new Point(), surface).Y, Bounds().Top, 5);
+                Assert.True(viewport.RenderTransform.Value.IsIdentity);
+            }
+
+            combo.IsDropDownOpen = false;
+            await WpfFrameWaiter.UntilAsync(() => !surface.IsVisible, "dropdown closes and releases its motion", ct);
+            Assert.False(surface.SelectionMotion.IsMoving);
+            Assert.Null(surface.ActiveRow);
+            Assert.Equal(0, surface.Highlight.Opacity);
+            combo.SelectedIndex = 1;
+            combo.IsDropDownOpen = true;
+            await WpfFrameWaiter.UntilAsync(() => surface.IsVisible && ReferenceEquals(Row(1), surface.ActiveRow) && !surface.SelectionMotion.IsMoving,
+                "reopened dropdown starts at the current selection", ct);
+            Assert.Equal(Row(1).TranslatePoint(new Point(), surface).Y, Bounds().Top, 5);
+            Assert.True(frame.RenderTransform.Value.IsIdentity);
+        }
+        finally
+        {
+            window.Close();
+            AnimationConfig.ClientAreaAnimationOverride = previousClientAnimation;
+            AnimationConfig.SetReduceMotion(previous);
+        }
     });
 
     private static void Capture(FrameworkElement visual, string path)

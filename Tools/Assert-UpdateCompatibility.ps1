@@ -98,15 +98,14 @@ try {
             Copy-Item -LiteralPath (Join-Path $repository "Interop/$interop.cs") -Destination $temporary
         }
         $rustDllCandidates = @(
-            $env:VNotchRustArtifactPath
-            (Join-Path $repository 'artifacts/native/vnotch_rust.dll')
-            (Join-Path $repository 'rust/target/release/vnotch_rust.dll')
-            (Join-Path $repository 'bin/Release/net10.0-windows10.0.19041.0/vnotch_rust.dll')
-            (Join-Path $repository 'bin/Debug/net10.0-windows10.0.19041.0/vnotch_rust.dll')
+            $env:VNotchTestRustArtifactPath
+            (Join-Path $repository 'artifacts/native-hooks/vnotch_rust.dll')
+            (Join-Path $repository 'rust/target/test-hooks/x86_64-pc-windows-msvc/release/vnotch_rust.dll')
+            (Join-Path $repository 'rust/target/test-hooks/release/vnotch_rust.dll')
         ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
         $rustDll = $rustDllCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
         if (-not $rustDll) {
-            throw 'The current updater native library (vnotch_rust.dll) is required.'
+            throw 'The compatibility probe requires vnotch_rust.dll built with --features test-hooks. Set VNotchTestRustArtifactPath or download tested-native-hooks to artifacts/native-hooks.'
         }
         Copy-Item -LiteralPath $rustDll -Destination (Join-Path $temporary 'vnotch_rust.dll')
     }
