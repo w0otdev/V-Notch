@@ -240,6 +240,7 @@ jobs:
 
       - name: Verify payload and prepare extraction module
         id: extractor
+        timeout-minutes: 15
         shell: pwsh
         run: ./scripts/Build-SignPathInstaller.ps1 -Stage PrepareExtractor
 
