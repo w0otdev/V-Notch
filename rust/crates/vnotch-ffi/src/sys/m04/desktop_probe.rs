@@ -593,8 +593,8 @@ fn should_keep_above_taskbar(window: HWND) -> bool {
 }
 
 fn non_topmost_desktop_anchor(anchor: HWND) -> i64 {
-    // SAFETY: User32 validates the HWND before reading its extended style.
     if anchor.is_null()
+        // SAFETY: User32 validates the HWND before reading its extended style.
         || unsafe { GetWindowLongW(anchor, GWL_EXSTYLE) }.cast_unsigned() & WS_EX_TOPMOST != 0
     {
         HWND_NOTOPMOST_RAW as i64
