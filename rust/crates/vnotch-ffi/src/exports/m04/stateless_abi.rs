@@ -815,7 +815,7 @@ pub extern "system" fn vn_desktop_edge_probe_notch_rect_obscured(
     })
 }
 
-/// Returns the desktop WorkerW/Progman Z-order anchor `HWND` (`HWND_BOTTOM = 1` fallback).
+/// Returns an anchor above the desktop or an unobscured overlapping taskbar (`HWND_NOTOPMOST` fallback).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_win32_get_desktop_layer_insert_after(
     window: i64,
@@ -838,7 +838,7 @@ pub extern "system" fn vn_win32_invalidate_desktop_host_cache() -> i32 {
     })
 }
 
-/// Checks whether `window` sits immediately above the desktop host layer and returns the anchor HWND.
+/// Checks placement above the desktop or an unobscured taskbar and returns the required anchor HWND.
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_win32_is_window_directly_above_desktop_v2(
     window: i64,

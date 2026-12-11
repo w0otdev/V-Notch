@@ -56,9 +56,16 @@ public sealed partial class ZOrderManager : IDisposable
     // foreground window, including while a desktop-mode notch is promoted for use.
     private void CheckShellLayer(object? sender, EventArgs e)
     {
-        if (_disposed || !_isEffectivelyVisible() || _isSuspended() || _stayBehindWindows()) return;
+        if (_disposed || !_isEffectivelyVisible() || _isSuspended()) return;
         IntPtr hwnd = _getHwnd();
         if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var notch)) return;
+        if (_stayBehindWindows())
+        {
+            // Taskbars are desktop surfaces too. Recheck even without foreground
+            // changes so moving/auto-hiding bars and overlapping apps update placement.
+            EnsureDesktopLayer(hwnd, force: false);
+            return;
+        }
         foreach (string className in ShellBarClasses)
         {
             for (IntPtr shellBar = FindWindowEx(IntPtr.Zero, IntPtr.Zero, className, null);

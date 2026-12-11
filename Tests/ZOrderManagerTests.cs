@@ -20,9 +20,9 @@ public sealed partial class ZOrderManagerTests
     {
         var notch = new BackgroundWindow { Width = 240, Height = 60, Left = -32000, Top = -32000 };
         using var bar = new ShellBar(className);
-        bool desktopLayer = false, suspended = false, visible = true;
+        bool suspended = false, visible = true;
         using var manager = new ZOrderManager(() => new WindowInteropHelper(notch).Handle,
-            () => visible, () => suspended, () => desktopLayer, _ => { });
+            () => visible, () => suspended, () => false, _ => { });
         try
         {
             notch.Show();
@@ -35,11 +35,6 @@ public sealed partial class ZOrderManagerTests
                 bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, flags));
             Assert.True(IsAbove(bar.Handle, hwnd));
 
-            // Desktop mode only yields to the shell when the notch is idle.
-            desktopLayer = true;
-            CheckShellLayer(manager);
-            Assert.True(IsAbove(bar.Handle, hwnd));
-            desktopLayer = false;
             suspended = true;
             CheckShellLayer(manager);
             Assert.True(IsAbove(bar.Handle, hwnd));
@@ -71,6 +66,55 @@ public sealed partial class ZOrderManagerTests
                 bounds.Right - bounds.Left, 40, SWP_NOACTIVATE | 0x0080 /* SWP_HIDEWINDOW */));
             CheckShellLayer(manager);
             Assert.True(IsAbove(bar.Handle, hwnd));
+        }
+        finally { manager.Dispose(); notch.Close(); }
+    });
+
+    [Theory]
+    [InlineData("Shell_TrayWnd")]
+    [InlineData("Shell_SecondaryTrayWnd")]
+    public void IdleDesktopNotchTreatsOverlappingTaskbarAsDesktop(string className) => SharedStaTestRunner.Run(() =>
+    {
+        var notch = new BackgroundWindow { Width = 240, Height = 60, Left = -32000, Top = -32000 };
+        using var bar = new ShellBar(className);
+        using var manager = new ZOrderManager(() => new WindowInteropHelper(notch).Handle,
+            () => true, () => false, () => true, _ => { });
+        try
+        {
+            notch.Show();
+            IntPtr hwnd = new WindowInteropHelper(notch).Handle;
+            Assert.True(GetWindowRect(hwnd, out var bounds));
+            uint flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            Assert.True(SetWindowPos(bar.Handle, HWND_TOPMOST, bounds.Left, bounds.Top,
+                bounds.Right - bounds.Left, 40, flags));
+
+            // Use the same desktop anchor as OverlayWindowController, even before hovering.
+            Assert.Equal(HWND_TOPMOST, GetDesktopLayerInsertAfter(hwnd));
+            manager.EnsureTopmost(force: true);
+            Assert.True(IsAbove(hwnd, bar.Handle));
+            Assert.True(IsWindowDirectlyAboveDesktop(hwnd, out _));
+
+            // Shell reassertions must also be handled after the notch has been demoted.
+            Assert.True(SetWindowPos(bar.Handle, HWND_TOPMOST, bounds.Left, bounds.Top,
+                bounds.Right - bounds.Left, 40, flags));
+            CheckShellLayer(manager);
+            Assert.True(IsAbove(hwnd, bar.Handle));
+
+            // Moving the taskbar away restores ordinary desktop placement without a focus change.
+            Assert.True(SetWindowPos(bar.Handle, HWND_TOPMOST, bounds.Left, bounds.Bottom,
+                bounds.Right - bounds.Left, 40, flags));
+            CheckShellLayer(manager);
+            Assert.Equal(0, GetWindowLong(hwnd, GWL_EXSTYLE) & 0x00000008 /* WS_EX_TOPMOST */);
+
+            Assert.True(SetWindowPos(bar.Handle, HWND_TOPMOST, bounds.Left, bounds.Top,
+                bounds.Right - bounds.Left, 40, flags));
+            CheckShellLayer(manager);
+            Assert.True(IsAbove(hwnd, bar.Handle));
+
+            Assert.True(SetWindowPos(bar.Handle, HWND_TOPMOST, bounds.Left, bounds.Top,
+                bounds.Right - bounds.Left, 40, SWP_NOACTIVATE | 0x0080 /* SWP_HIDEWINDOW */));
+            CheckShellLayer(manager);
+            Assert.Equal(0, GetWindowLong(hwnd, GWL_EXSTYLE) & 0x00000008);
         }
         finally { manager.Dispose(); notch.Close(); }
     });
