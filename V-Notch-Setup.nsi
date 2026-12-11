@@ -14,9 +14,9 @@
 !define DOTNET_INSTALLER_SHA512 "f838960962172f1a769c49fa600e6f60f56f8d08a28e3cb878890ffc2e3a7a2e1b65697588e23efa767b8b8e8523ec01f55e875120507dde16d9a0869102dab3"
 !define DOTNET_INSTALLER_ARGS "/install /quiet /norestart"
 
-; Passed from V-Notch.csproj by build-installer.ps1.
+; Passed from V-Notch.csproj by Build-SignPathInstaller.ps1.
 !ifndef APP_VERSION_FULL
-  !error "APP_VERSION_FULL must be supplied by build-installer.ps1"
+  !error "APP_VERSION_FULL must be supplied by Build-SignPathInstaller.ps1"
 !endif
 !ifndef APP_VERSION
   !define APP_VERSION "${APP_VERSION_FULL}"

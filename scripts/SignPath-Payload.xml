@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="V-Notch.exe">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="vnotch_rust.dll">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="uninstall.exe">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
