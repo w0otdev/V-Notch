@@ -114,7 +114,7 @@ struct LocaleCatalog {
 struct LocaleState {
     discovered: DiscoveredLocales,
     catalog: Arc<LocaleCatalog>,
-    reverse_index: Option<Arc<HashMap<String, Vec<String>>>>,
+    reverse_index: Option<Arc<TranslationIndex>>,
     generation: u64,
 }
 
@@ -319,7 +319,7 @@ impl LocaleService {
         find_translations_in_index(&index, text)
     }
 
-    fn get_or_build_reverse_index(&self) -> Arc<HashMap<String, Vec<String>>> {
+    fn get_or_build_reverse_index(&self) -> Arc<TranslationIndex> {
         let epoch = {
             let guard = self.state.read();
             if let Some(existing) = guard.reverse_index.as_ref() {
@@ -338,7 +338,14 @@ impl LocaleService {
         Arc::clone(guard.reverse_index.get_or_insert(built))
     }
 
-    fn build_full_translation_index(&self) -> HashMap<String, Vec<String>> {
+    /// Drops the reverse translation index; the next lookup rebuilds it.
+    pub fn release_translation_index(&self) {
+        let mut guard = self.state.write();
+        guard.reverse_index = None;
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+
+    fn build_full_translation_index(&self) -> TranslationIndex {
         let guard = self.state.read();
         let d = &guard.discovered;
         let mut ordered_codes = Vec::with_capacity(d.sources.len());
@@ -628,53 +635,92 @@ fn merge_locale_json_streaming<S: BuildHasher>(
 #[must_use]
 pub fn build_translation_index<S: BuildHasher>(
     tables: &[&HashMap<String, String, S>],
-) -> HashMap<String, Vec<String>> {
-    let mut by_key: BTreeMap<String, Vec<String>> = BTreeMap::new();
+) -> TranslationIndex {
+    // Each distinct string is stored once; groups and lists hold `u32` ids so that
+    // every spelling of a group shares one list instead of cloning its strings.
+    let mut pool: Vec<Box<str>> = Vec::new();
+    let mut pool_ids: HashMap<String, u32> = HashMap::new();
+    let mut by_key: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for table in tables {
         for (key, value) in *table {
             if value.trim().is_empty() {
                 continue;
             }
-            let list = by_key.entry(key.clone()).or_default();
-            if !list
+            let list = by_key.entry(key.as_str()).or_default();
+            if list
                 .iter()
-                .any(|existing| eq_icase_unicode(existing, value))
+                .any(|&id| eq_icase_unicode(&pool[id as usize], value))
             {
-                list.push(value.clone());
+                continue;
             }
+            let id = *pool_ids.entry(value.clone()).or_insert_with(|| {
+                pool.push(value.as_str().into());
+                u32::try_from(pool.len() - 1).unwrap_or(u32::MAX)
+            });
+            list.push(id);
         }
     }
+    drop(pool_ids);
 
-    let mut index: HashMap<String, Vec<String>> = HashMap::new();
+    let mut index = TranslationIndex {
+        pool,
+        ..TranslationIndex::default()
+    };
     for (_, group) in by_key {
-        for text in &group {
-            let norm = text.to_lowercase();
-            match index.get_mut(&norm) {
-                Some(existing) => {
-                    for candidate in &group {
-                        if !existing.iter().any(|e| eq_icase_unicode(e, candidate)) {
-                            existing.push(candidate.clone());
-                        }
-                    }
+        index.add_group(&group);
+    }
+    index.pool.shrink_to_fit();
+    index.lists.shrink_to_fit();
+    index.by_norm.shrink_to_fit();
+    index
+}
+
+/// Case-insensitive reverse translation index with interned strings.
+#[derive(Debug, Default)]
+pub struct TranslationIndex {
+    pool: Vec<Box<str>>,
+    lists: Vec<Box<[u32]>>,
+    by_norm: HashMap<Box<str>, u32>,
+}
+
+impl TranslationIndex {
+    fn add_group(&mut self, group: &[u32]) {
+        let group_list = u32::try_from(self.lists.len()).unwrap_or(u32::MAX);
+        self.lists.push(group.to_owned().into_boxed_slice());
+        for &text_id in group {
+            let norm: Box<str> = self.pool[text_id as usize].to_lowercase().into();
+            let Some(list_id) = self.by_norm.get(&norm).copied() else {
+                self.by_norm.insert(norm, group_list);
+                continue;
+            };
+            // Copy-on-write: other spellings may share the existing list.
+            let existing = &self.lists[list_id as usize];
+            let mut merged: Vec<u32> = existing.to_vec();
+            for &candidate in group {
+                if !merged.iter().any(|&e| {
+                    eq_icase_unicode(&self.pool[e as usize], &self.pool[candidate as usize])
+                }) {
+                    merged.push(candidate);
                 }
-                None => {
-                    index.insert(norm, group.clone());
-                }
+            }
+            if merged.len() != existing.len() {
+                self.lists.push(merged.into_boxed_slice());
+                let new_id = u32::try_from(self.lists.len() - 1).unwrap_or(u32::MAX);
+                self.by_norm.insert(norm, new_id);
             }
         }
     }
-    index
 }
 
 /// Queries a reverse index built by [`build_translation_index`].
 #[must_use]
-pub fn find_translations_in_index<S: BuildHasher>(
-    index: &HashMap<String, Vec<String>, S>,
-    text: &str,
-) -> Vec<String> {
+pub fn find_translations_in_index(index: &TranslationIndex, text: &str) -> Vec<String> {
     let norm = text.to_lowercase();
-    match index.get(&norm) {
-        Some(matches) if !matches.is_empty() => matches.clone(),
+    match index.by_norm.get(norm.as_str()) {
+        Some(&list_id) if !index.lists[list_id as usize].is_empty() => index.lists[list_id as usize]
+            .iter()
+            .map(|&id| index.pool[id as usize].to_string())
+            .collect(),
         _ => vec![text.to_owned()],
     }
 }
@@ -808,6 +854,27 @@ mod tests {
         );
         assert_eq!(extract_embedded_resource_code("VNotch.Locales..json"), None);
         assert_eq!(extract_embedded_resource_code("Other.en.json"), None);
+    }
+
+    #[test]
+    fn reverse_index_shares_one_list_across_spellings_and_merges_copy_on_write() {
+        let mut en = HashMap::new();
+        en.insert("a".to_owned(), "Close".to_owned());
+        en.insert("b".to_owned(), "Shut".to_owned());
+        let mut vi = HashMap::new();
+        vi.insert("a".to_owned(), "Đóng".to_owned());
+        vi.insert("b".to_owned(), "Close".to_owned());
+        vi.insert("c".to_owned(), "Open".to_owned());
+
+        let idx = build_translation_index(&[&en, &vi]);
+        // "Đóng" keeps the original group list; only "close" was widened.
+        assert_eq!(find_translations_in_index(&idx, "đóng"), vec!["Close", "Đóng"]);
+        assert_eq!(
+            find_translations_in_index(&idx, "close"),
+            vec!["Close", "Đóng", "Shut"]
+        );
+        assert_eq!(find_translations_in_index(&idx, "shut"), vec!["Shut", "Close"]);
+        assert_eq!(find_translations_in_index(&idx, "open"), vec!["Open"]);
     }
 
     #[test]

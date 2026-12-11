@@ -4284,10 +4284,14 @@
                                                             CornerRadius="12"
                                                             Padding="8"
                                                             Margin="0,6,0,0">
-                                                        <Image Source="/V-Notch;component/Assets/QR.PNG"
-                                                               FlowDirection="LeftToRight"
+                                                        <Image FlowDirection="LeftToRight"
                                                                Stretch="Uniform"
-                                                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                               RenderOptions.BitmapScalingMode="HighQuality">
+                                                            <!-- Frame shows 144px; decode at 3x (300% DPI) instead of the full 926px PNG. -->
+                                                            <Image.Source>
+                                                                <BitmapImage UriSource="/V-Notch;component/Assets/QR.PNG" DecodePixelWidth="432"/>
+                                                            </Image.Source>
+                                                        </Image>
                                                     </Border>
                                                     <TextBlock x:Name="DonatingBankHint"
                                                                Text="Scan this QR for domestic bank support."

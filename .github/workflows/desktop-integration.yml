@@ -42,6 +42,26 @@ jobs:
             packages.lock.json
             Tests/packages.lock.json
 
+      - name: Restore .NET Release build cache
+        id: dotnet-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-
+
+      - name: Restore unchanged .NET input timestamps
+        run: python .github/scripts/build_cache.py .cache/dotnet-inputs.json
+
       - name: Restore
         run: dotnet restore V-Notch.sln --locked-mode
 
@@ -64,7 +84,23 @@ jobs:
             Copy-Item $candidate artifacts/native/ -Force
           }
       - name: Build
+        id: dotnet-build
         run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror
+
+      - name: Save .NET Release build cache
+        if: ${{ !cancelled() && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ steps.dotnet-build-cache.outputs.cache-primary-key }}
 
       - name: Prepare desktop and audio prerequisites
         shell: pwsh

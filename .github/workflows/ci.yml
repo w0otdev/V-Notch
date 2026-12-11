@@ -130,6 +130,7 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_AUDIT_VERSION: '0.23.0'
+      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -137,11 +138,47 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           global-json-file: global.json
+          cache: true
+          cache-dependency-path: packages.lock.json
       - run: dotnet restore V-Notch.csproj --locked-mode -nologo -v:q
+      - name: Identify C++ build environment for cache
+        id: cpp-toolchain
+        shell: pwsh
+        run: |
+          $cmakeVersion = cmake --version
+          if ($LASTEXITCODE -ne 0) { throw 'Could not identify CMake.' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          if ($LASTEXITCODE -ne 0 -or !$visualStudio) { throw 'Could not identify the C++ toolchain.' }
+          $identity = @($env:ImageVersion, (Get-Location).Path, $visualStudio) + $cmakeVersion
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($identity -join "`n")
+          $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+      - name: Restore C++ chunk build cache
+        id: cpp-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            artifacts/chunk-tests
+            .cache/cpp-inputs.json
+          key: ${{ runner.os }}-${{ runner.arch }}-cpp-chunks-v1-${{ steps.cpp-toolchain.outputs.hash }}-${{ hashFiles('.github/scripts/build_cache.py', 'Tools/TranslationRuntime/CMakeLists.txt') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cpp-chunks-v1-${{ steps.cpp-toolchain.outputs.hash }}-${{ hashFiles('.github/scripts/build_cache.py', 'Tools/TranslationRuntime/CMakeLists.txt') }}-
+      - name: Restore unchanged C++ input timestamps
+        run: python .github/scripts/build_cache.py .cache/cpp-inputs.json Tools/TranslationRuntime Tests/TranslationChunkTests.cpp
       - name: Configure translation chunk tests
         run: cmake -S Tools/TranslationRuntime -B artifacts/chunk-tests -A x64 -DVNOTCH_CHUNK_TESTS_ONLY=ON
       - name: Build translation chunk tests
+        id: cpp-build
         run: cmake --build artifacts/chunk-tests --config Release --target VNotchTranslationChunkTests
+      - name: Save C++ chunk build cache
+        if: ${{ !cancelled() && steps.cpp-build.outcome != 'skipped' && steps.cpp-build-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            artifacts/chunk-tests
+            .cache/cpp-inputs.json
+          key: ${{ steps.cpp-build-cache.outputs.cache-primary-key }}
       - name: Run translation chunk tests
         run: ctest --test-dir artifacts/chunk-tests -C Release --output-on-failure --no-tests=error
       - name: Identify Rust toolchain for cache
@@ -275,6 +312,26 @@ jobs:
             packages.lock.json
             Tests/packages.lock.json
 
+      - name: Restore .NET test build cache
+        id: dotnet-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ runner.os }}-${{ runner.arch }}-dotnet-tests-portable-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-dotnet-tests-portable-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-
+
+      - name: Restore unchanged .NET input timestamps
+        run: python .github/scripts/build_cache.py .cache/dotnet-inputs.json
+
       - name: Restore test project
         run: dotnet restore Tests/VNotch.Tests.csproj --locked-mode -nologo -v:q
 
@@ -284,8 +341,25 @@ jobs:
           path: artifacts/native
 
       - name: Build test project
+        id: dotnet-build
         # Coverage needs application symbols; published Release builds intentionally omit them.
         run: dotnet build Tests/VNotch.Tests.csproj --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m -p:DebugType=portable -p:DebugSymbols=true
+
+      # Save before coverage can instrument assemblies; one shard publishes the shared cache.
+      - name: Save .NET test build cache
+        if: ${{ !cancelled() && matrix.shard == 0 && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ steps.dotnet-build-cache.outputs.cache-primary-key }}
 
       - name: Prepare native crash dump collection
         shell: pwsh
@@ -379,6 +453,26 @@ jobs:
             Tests/packages.lock.json
             Uninstall/packages.lock.json
 
+      - name: Restore .NET Release build cache
+        id: dotnet-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-
+
+      - name: Restore unchanged .NET input timestamps
+        run: python .github/scripts/build_cache.py .cache/dotnet-inputs.json
+
       - name: Restore
         run: dotnet restore V-Notch.sln --locked-mode -nologo -v:q
 
@@ -405,10 +499,26 @@ jobs:
           path: artifacts/native
 
       - name: Build
+        id: dotnet-build
         env:
           VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
           VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
         run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m
+
+      - name: Save .NET Release build cache
+        if: ${{ !cancelled() && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ steps.dotnet-build-cache.outputs.cache-primary-key }}
 
       # actions/download-artifact@v4.3.0
       - name: Download sharded coverage reports

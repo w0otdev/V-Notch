@@ -1073,6 +1073,7 @@ public sealed partial class M02_SecurityI18nLogBaselineTests : IDisposable
                 "vn_locale_get",
                 "vn_locale_available_languages",
                 "vn_locale_find_translations",
+                "vn_locale_release_translation_index",
                 "vn_sec_local_path_is_unc_utf8",
                 "vn_sec_safe_delete_path_utf8",
                 "vn_sec_safe_launcher_validate_url_utf8",

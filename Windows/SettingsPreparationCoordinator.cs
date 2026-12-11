@@ -67,7 +67,7 @@ internal sealed class SettingsPreparationCoordinator(Dispatcher dispatcher, Func
     private void RestartSettingsPreparationExpiry()
     {
         _settingsPreparationExpiry?.Dispose();
-        _settingsPreparationExpiry = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(30) };
+        _settingsPreparationExpiry = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(8) };
         _settingsPreparationExpiry.Tick += (_, _) => Release();
         _settingsPreparationExpiry.Start();
     }

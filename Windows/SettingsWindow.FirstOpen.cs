@@ -187,16 +187,8 @@ public partial class SettingsWindow
             }
             EnsureBackgroundInitializationStarted();
             EnsureVisualizerAudioDevicesLoaded();
-            if (!_isSearchMode && _searchRows.Count == 0)
-            {
-                // Prewarm the locale reverse-index off the UI thread before building search rows.
-                Task.Run(static () => { try { _ = Loc.GetAllTranslations("a"); } catch { } })
-                    .ContinueWith(_ => Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
-                    {
-                        if (_isClosing || Dispatcher.HasShutdownStarted || _isSearchMode || _searchRows.Count > 0) return;
-                        IndexSearchRows();
-                    }), TaskScheduler.Default);
-            }
+            // Search rows are indexed on first search focus/entry, not on open: indexing walks all
+            // panels and builds the all-locale reverse translation index.
         });
     }
 
