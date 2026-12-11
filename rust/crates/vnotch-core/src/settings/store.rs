@@ -1092,11 +1092,8 @@ impl SettingsStoreCore {
 
     fn protect_legacy_backup_files(&self, ctx: &StoreContext<'_>) -> Vec<String> {
         let mut warnings = Vec::new();
-        let entries = match fs::read_dir(&self.app_folder) {
-            Ok(entries) => entries,
-            Err(_) => {
-                return vec!["Failed enumerating settings backups for protection.".to_owned()];
-            }
+        let Ok(entries) = fs::read_dir(&self.app_folder) else {
+            return vec!["Failed enumerating settings backups for protection.".to_owned()];
         };
         for entry in entries {
             let result = entry
@@ -1704,9 +1701,9 @@ mod tests {
             inspector: &NoopInspector,
         };
         let mut store = SettingsStoreCore::new(&path.to_string_lossy()).unwrap();
-        assert!(!store.load(&ctx).warnings.is_empty());
+        assert_ne!(store.load(&ctx).warnings, [] as [String; 0]);
         ctx.protector = &TestProtector;
-        assert!(store.load(&ctx).warnings.is_empty());
+        assert_eq!(store.load(&ctx).warnings, [] as [String; 0]);
         assert!(
             !fs::read_to_string(backup)
                 .unwrap()
@@ -1740,7 +1737,7 @@ mod tests {
         assert_eq!(store.protect_legacy_backup_files(&ctx).len(), 1);
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         ctx.replacer = &StdReplacer;
-        assert!(store.protect_legacy_backup_files(&ctx).is_empty());
+        assert_eq!(store.protect_legacy_backup_files(&ctx), [] as [String; 0]);
         let protected: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         for key in ["YouTubeApiKey", "PaxSenixApiKey"] {
             assert!(is_encrypted(protected[key].as_str().unwrap()));
