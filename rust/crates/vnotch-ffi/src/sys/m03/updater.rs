@@ -2950,6 +2950,7 @@ mod tests {
             use_feed_cache: true,
         };
         let j1 = host.start_check_async(req.clone());
+        assert!(host.wait_events(2_000));
         let evs = host.drain_events(4);
         assert!(matches!(
             evs.as_slice(),

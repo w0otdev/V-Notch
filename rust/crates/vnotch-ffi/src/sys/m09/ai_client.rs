@@ -672,7 +672,8 @@ mod tests {
                 .unwrap();
             let mut request = [0_u8; 2048];
             assert!(stream.read(&mut request).unwrap() > 0);
-            let body = r#"{"balance_infos":[{"currency":"元","total_balance":"12.50"}]}"#;
+            // Unicode whitespace must survive UTF-8 decoding for the amount to parse.
+            let body = "{\"balance_infos\":[{\"currency\":\"CNY\",\"total_balance\":\"\u{2003}12.50\u{2003}\"}]}";
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -689,7 +690,7 @@ mod tests {
             .await
             .unwrap();
         server.join().unwrap();
-        assert_eq!(balance, "12.50 元");
+        assert_eq!(balance, "12.50 CNY");
     }
 
     #[test]
