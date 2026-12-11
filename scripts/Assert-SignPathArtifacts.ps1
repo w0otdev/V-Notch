@@ -39,15 +39,15 @@ try {
     # supplied self-signed certificate, so file hashes still must verify as Valid.
     if ($TestSigning) {
         if (-not $env:RUNNER_TEMP) { throw 'RUNNER_TEMP is required for temporary test certificate trust.' }
-        $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'CurrentUser')
+        $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
         $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
         if (-not ($store.Certificates | Where-Object { $_.Thumbprint -eq $certificate.Thumbprint })) {
             $certificatePath = Join-Path $env:RUNNER_TEMP ("vnotch-test-" + [guid]::NewGuid().ToString('N') + '.cer')
             [IO.File]::WriteAllBytes($certificatePath, $certificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
-            # X509Store.Add can display a root-trust dialog on an interactive hosted
-            # desktop. Force only this temporary test import to stay unattended.
-            Write-Host "Temporarily trusting the test certificate on this hosted runner ($($certificate.Thumbprint))."
-            Invoke-TestCertificateStoreCommand -Arguments @('-user', '-f', '-addstore', 'Root', $certificatePath)
+            # CurrentUser Root imports require desktop consent even with certutil -f.
+            # Use the disposable hosted runner's machine store to avoid that dialog.
+            Write-Host "Temporarily trusting the test certificate in this hosted runner's machine store ($($certificate.Thumbprint))."
+            Invoke-TestCertificateStoreCommand -Arguments @('-f', '-addstore', 'Root', $certificatePath)
             $addedCertificate = $true
         }
     }
@@ -66,7 +66,7 @@ try {
 } finally {
     try {
         if ($addedCertificate) {
-            Invoke-TestCertificateStoreCommand -Arguments @('-user', '-f', '-delstore', 'Root', $certificate.Thumbprint)
+            Invoke-TestCertificateStoreCommand -Arguments @('-f', '-delstore', 'Root', $certificate.Thumbprint)
         }
     } finally {
         if ($store) { $store.Dispose() }
