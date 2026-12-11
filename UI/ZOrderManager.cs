@@ -10,6 +10,7 @@ public sealed partial class ZOrderManager : IDisposable
 {
     private const long TopmostThrottleMs = 80;
     private const uint HidePolicyNone = 0u;
+    private static readonly string[] ShellBarClasses = ["MyFinderApp", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 
     private readonly Func<IntPtr> _getHwnd;
     private readonly Func<bool> _isEffectivelyVisible;
@@ -17,7 +18,7 @@ public sealed partial class ZOrderManager : IDisposable
     private readonly Func<bool> _stayBehindWindows;
     private readonly Action<IntPtr> _onForegroundChanged;
     private readonly Dispatcher _dispatcher;
-    private readonly DispatcherTimer _finderTimer;
+    private readonly DispatcherTimer _shellLayerTimer;
 
     [LibraryImport("user32.dll", EntryPoint = "FindWindowExW", StringMarshalling = StringMarshalling.Utf16)]
     private static partial IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string? title);
@@ -44,38 +45,42 @@ public sealed partial class ZOrderManager : IDisposable
         _stayBehindWindows = stayBehindWindows;
         _onForegroundChanged = onForegroundChanged;
         _dispatcher = Dispatcher.CurrentDispatcher;
-        _finderTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        _shellLayerTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
             Interval = TimeSpan.FromMilliseconds(500)
         };
-        _finderTimer.Tick += CheckFinderLayer;
+        _shellLayerTimer.Tick += CheckShellLayer;
     }
 
-    // Finder can raise its menu bar without changing the foreground window.
-    private void CheckFinderLayer(object? sender, EventArgs e)
+    // Finder and top-docked taskbars can raise their bars without changing the
+    // foreground window, including while a desktop-mode notch is promoted for use.
+    private void CheckShellLayer(object? sender, EventArgs e)
     {
         if (_disposed || !_isEffectivelyVisible() || _isSuspended() || _stayBehindWindows()) return;
         IntPtr hwnd = _getHwnd();
         if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var notch)) return;
-        for (IntPtr finder = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "MyFinderApp", null);
-             finder != IntPtr.Zero;
-             finder = FindWindowEx(IntPtr.Zero, finder, "MyFinderApp", null))
+        foreach (string className in ShellBarClasses)
         {
-            const int wsVisible = 0x10000000;
-            if ((GetWindowLong(finder, GWL_STYLE) & wsVisible) == 0 ||
-                !GetWindowRect(finder, out var bar) || bar.Bottom <= notch.Top || bar.Top >= notch.Bottom ||
-                bar.Right <= notch.Left || bar.Left >= notch.Right) continue;
+            for (IntPtr shellBar = FindWindowEx(IntPtr.Zero, IntPtr.Zero, className, null);
+                 shellBar != IntPtr.Zero;
+                 shellBar = FindWindowEx(IntPtr.Zero, shellBar, className, null))
+            {
+                const int wsVisible = 0x10000000;
+                if ((GetWindowLong(shellBar, GWL_STYLE) & wsVisible) == 0 ||
+                    !GetWindowRect(shellBar, out var bar) || bar.Bottom <= notch.Top || bar.Top >= notch.Bottom ||
+                    bar.Right <= notch.Left || bar.Left >= notch.Right) continue;
 
-            bool finderAbove = false;
-            EnumWindows((window, _) =>
-            {
-                finderAbove = window == finder;
-                return !finderAbove && window != hwnd;
-            }, IntPtr.Zero);
-            if (finderAbove)
-            {
-                EnsureTopmost(force: true);
-                return;
+                bool shellBarAbove = false;
+                EnumWindows((window, _) =>
+                {
+                    shellBarAbove = window == shellBar;
+                    return !shellBarAbove && window != hwnd;
+                }, IntPtr.Zero);
+                if (shellBarAbove)
+                {
+                    EnsureTopmost(force: true);
+                    return;
+                }
             }
         }
     }
@@ -168,7 +173,7 @@ public sealed partial class ZOrderManager : IDisposable
             AttachForegroundHook();
         }
 
-        _finderTimer.Start();
+        _shellLayerTimer.Start();
         AssertNow();
     }
 
@@ -184,7 +189,7 @@ public sealed partial class ZOrderManager : IDisposable
         cancellation?.Cancel();
         cancellation?.Dispose();
 
-        _finderTimer.Stop();
+        _shellLayerTimer.Stop();
         DetachForegroundHook();
     }
 
