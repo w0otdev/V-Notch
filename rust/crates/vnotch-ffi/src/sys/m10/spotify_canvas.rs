@@ -466,10 +466,10 @@ async fn query_find_tracks(
 async fn fetch_public_canvas(client: &Client, track_uri: &str) -> Option<String> {
     let canonical = normalize_track_uri(track_uri).ok()?;
     let track_id = canonical.strip_prefix("spotify:track:")?;
-    let track_url = format!("https://open.spotify.com/track/{track_id}");
+    let spotify_link = format!("https://open.spotify.com/track/{track_id}");
     let url = reqwest::Url::parse_with_params(
         "https://www.canvasdownloader.com/canvas",
-        &[("link", track_url.as_str())],
+        &[("link", spotify_link.as_str())],
     )
     .ok()?;
     let html = get_text_with_ua(client, url.as_str(), DESKTOP_UA).await?;
