@@ -914,6 +914,7 @@ impl NotchSettings {
     pub fn apply_property_constraints(&mut self) {
         self.extension_data.remove("SpotifySpDc");
         self.normalize_notch_appearance();
+        self.idle_opacity = clamp_double_fallback(self.idle_opacity, 0.0, 100.0, 100.0);
         self.interaction_sound_volume =
             clamp_double_fallback(self.interaction_sound_volume, 0.0, 1.0, 0.55);
         self.width = self.width.clamp(1, 8192);
@@ -1485,6 +1486,26 @@ mod tests {
         settings.idle_opacity = 140.0;
         settings.apply_property_constraints();
         assert!((settings.idle_opacity - 100.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn idle_opacity_constraints_handle_lower_bound_and_nonfinite_inputs() {
+        for (value, expected) in [
+            (-1.0, 0.0),
+            (0.0, 0.0),
+            (65.5, 65.5),
+            (100.0, 100.0),
+            (f64::NAN, 100.0),
+            (f64::INFINITY, 100.0),
+            (f64::NEG_INFINITY, 100.0),
+        ] {
+            let mut settings = NotchSettings {
+                idle_opacity: value,
+                ..NotchSettings::default()
+            };
+            settings.apply_property_constraints();
+            assert!((settings.idle_opacity - expected).abs() < f64::EPSILON);
+        }
     }
 
     #[test]
