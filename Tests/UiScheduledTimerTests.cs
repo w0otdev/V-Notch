@@ -31,6 +31,22 @@ public sealed class UiScheduledTimerTests
     });
 
     [Fact]
+    public void MovingEarliestDeadlineLaterRearmsForNextTimer() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var first = new UiScheduledTimer { Interval = TimeSpan.FromMilliseconds(5) };
+        using var second = new UiScheduledTimer { Interval = TimeSpan.FromMilliseconds(20) };
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int firstTicks = 0;
+        first.Tick += (_, _) => firstTicks++;
+        second.Tick += (_, _) => { second.Stop(); completed.TrySetResult(); };
+        first.Start();
+        second.Start();
+        first.Interval = TimeSpan.FromHours(1);
+        await completed.Task.WaitAsync(ct);
+        Assert.Equal(0, firstTicks);
+    });
+
+    [Fact]
     public void StopRestartAndIntervalChangesInvalidateQueuedCallbacks() => SharedStaTestRunner.RunAsync(async ct =>
     {
         using var timer = new UiScheduledTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromHours(1) };
