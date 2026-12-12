@@ -1802,6 +1802,13 @@ public partial class MainWindow : Window
 
     private void NotchBorder_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
+        if (_isAppNotificationBannerVisible && !_isAiQuotaNotification)
+        {
+            // The shell padding is outside the banner grid, but belongs to the same badge.
+            e.Handled = true;
+            AppNotificationBanner_MouseLeftButtonDown(sender, e);
+            return;
+        }
 
         if (_isDebugDraggable || _settings.AllowNotchDragging)
         {

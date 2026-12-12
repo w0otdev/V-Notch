@@ -12,8 +12,7 @@ pub const DUPLICATE_CONTENT_WINDOW_MS: i64 = 8_000;
 pub const MAX_NOTIFICATION_AGE_MS: i64 = 30_000;
 
 const MAX_APP_CHARS_U16: usize = 48;
-const MAX_TITLE_CHARS_U16: usize = 120;
-const MAX_BODY_CHARS_U16: usize = 220;
+const ASCII_SCRATCH_BYTES: usize = 220;
 
 const fn is_unicode_ws(ch: char) -> bool {
     matches!(
@@ -148,7 +147,7 @@ fn collapse_ascii_single_line_into(input: &str, cap: usize, out: &mut String) {
         out.push_str(input);
         return;
     }
-    let mut buf = [0u8; MAX_BODY_CHARS_U16];
+    let mut buf = [0u8; ASCII_SCRATCH_BYTES];
     let mut len = 0usize;
     let mut pending_space = false;
     for &b in bytes {
@@ -180,7 +179,7 @@ fn collapse_ascii_single_line_into(input: &str, cap: usize, out: &mut String) {
 /// Collapses runs of whitespace/newlines into single ASCII spaces, writing into `out`.
 pub fn collapse_single_line_into(input: &str, max_u16_units: usize, out: &mut String) {
     out.clear();
-    if input.is_ascii() && max_u16_units <= MAX_BODY_CHARS_U16 {
+    if max_u16_units <= ASCII_SCRATCH_BYTES && input.is_ascii() {
         collapse_ascii_single_line_into(input, max_u16_units, out);
         return;
     }
@@ -254,7 +253,7 @@ impl BodyNormState {
 }
 
 struct AsciiBodyBuf {
-    buf: [u8; MAX_BODY_CHARS_U16],
+    buf: [u8; ASCII_SCRATCH_BYTES],
     len: usize,
     pending_space: bool,
     pending_nl: bool,
@@ -264,7 +263,7 @@ struct AsciiBodyBuf {
 impl AsciiBodyBuf {
     const fn new() -> Self {
         Self {
-            buf: [0u8; MAX_BODY_CHARS_U16],
+            buf: [0u8; ASCII_SCRATCH_BYTES],
             len: 0,
             pending_space: false,
             pending_nl: false,
@@ -329,7 +328,7 @@ fn normalize_ascii_body_into(bytes: &[u8], cap: usize, out: &mut String) {
 /// Normalizes notification body text into `out`, keeping at most one `'\n'`.
 pub fn normalize_body_text_into(input: &str, max_u16_units: usize, out: &mut String) {
     out.clear();
-    if input.is_ascii() && max_u16_units <= MAX_BODY_CHARS_U16 {
+    if max_u16_units <= ASCII_SCRATCH_BYTES && input.is_ascii() {
         normalize_ascii_body_into(input.as_bytes(), max_u16_units, out);
         return;
     }
@@ -634,8 +633,8 @@ fn normalize_fields_into(input: NotificationEvalInput<'_>, out: &mut Notificatio
     if out.app.is_empty() {
         out.app = extract_friendly_app_name_from_aumid(input.app_id);
     }
-    collapse_single_line_into(input.title, MAX_TITLE_CHARS_U16, &mut out.title);
-    normalize_body_text_into(input.body, MAX_BODY_CHARS_U16, &mut out.body);
+    collapse_single_line_into(input.title, input.title.len(), &mut out.title);
+    normalize_body_text_into(input.body, input.body.len(), &mut out.body);
 
     strip_app_title_prefix(&out.app, &mut out.title, &out.body);
 
@@ -673,6 +672,23 @@ mod tests {
         {
             ProptestConfig::default()
         }
+    }
+
+    #[test]
+    fn long_notifications_keep_the_end_of_the_title_and_body() {
+        let title = "Thông báo ".repeat(20) + "🔔";
+        let body = "abcd ".repeat(100) + "last";
+        let result = SeenNotificationRing::new().evaluate_and_format(NotificationEvalInput {
+            notification_id: 1,
+            creation_unix_ms: 1,
+            now_unix_ms: 1,
+            app_id: "app",
+            app_name: "Mail",
+            title: &title,
+            body: &body,
+        });
+        assert_eq!(result.normalized_title, title);
+        assert_eq!(result.normalized_body, body);
     }
 
     #[test]
@@ -735,14 +751,14 @@ mod tests {
         #![proptest_config(miri_safe_proptest_config())]
 
         #[test]
-        fn normalized_texts_never_exceed_u16_bounds(s in "\\PC*") {
-            let line = collapse_single_line(&s, MAX_TITLE_CHARS_U16);
+        fn normalized_texts_never_exceed_u16_bounds(s in "\\PC*", limit in 0usize..400) {
+            let line = collapse_single_line(&s, limit);
             let u16_count: usize = line.chars().map(char::len_utf16).sum();
-            prop_assert!(u16_count <= MAX_TITLE_CHARS_U16);
+            prop_assert!(u16_count <= limit);
 
-            let body = normalize_body_text(&s, MAX_BODY_CHARS_U16);
+            let body = normalize_body_text(&s, limit);
             let body_u16: usize = body.chars().map(char::len_utf16).sum();
-            prop_assert!(body_u16 <= MAX_BODY_CHARS_U16);
+            prop_assert!(body_u16 <= limit);
             prop_assert!(body.matches('\n').count() <= 1);
         }
     }

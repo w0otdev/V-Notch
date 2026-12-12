@@ -24,7 +24,7 @@ public sealed partial class AppNotificationService
         }
     }
 
-    private ImageSource? ResolveCachedAppIcon(string appId, string normApp)
+    internal static ImageSource? ResolveCachedAppIcon(string appId, string normApp)
     {
         string cacheKey = string.IsNullOrEmpty(appId) ? normApp : $"{appId}\0{normApp}";
         if (!string.IsNullOrEmpty(cacheKey))
@@ -133,8 +133,11 @@ public sealed partial class AppNotificationService
     {
         string extension = Path.GetExtension(path);
         if (extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ||
             extension.Equals(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            return NormalizeAppIcon(FileIconProvider.GetEmbeddedAppIcon(path));
+        }
+        if (extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase))
         {
             return NormalizeAppIcon(FileIconProvider.GetAppIcon(path, small: false)
                 ?? FileIconProvider.GetFileIcon(path));

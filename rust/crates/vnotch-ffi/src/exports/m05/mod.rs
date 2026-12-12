@@ -728,8 +728,8 @@ mod tests {
             (String::new(), String::new())
         );
         assert_eq!(
-            join_toast_text_elements(&["Title", "B1", "B2"]),
-            ("Title".into(), "B1\nB2".into())
+            join_toast_text_elements(&["Title", "B1", "", "B2", "B3"]),
+            ("Title".into(), "B1\nB2\nB3".into())
         );
         assert_eq!(
             winrt_datetime_to_unix_ms(116_444_736_000_000_000 + 25_000_000),

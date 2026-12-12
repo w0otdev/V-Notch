@@ -27,6 +27,22 @@ public partial class MainWindow
     private bool ShouldStayOnDesktopLayer =>
         _settings.StayBehindWindows && !_isDesktopEdgePromoted;
 
+    private bool IsSystemNotificationBannerActive => IsAppNotificationBannerActive && !_isAiQuotaNotification;
+
+    private void RecheckDesktopLayerForNotification()
+    {
+        if (_cleanedUp || !_settings.StayBehindWindows) return;
+        if (!IsSystemNotificationBannerActive)
+        {
+            ScheduleDesktopLayerDemotionIfIdle();
+            return;
+        }
+        if (!IsEffectivelyNotchVisible || IsScreenCaptureActive) return;
+
+        CancelScheduledDesktopDemotion();
+        PromoteFromDesktopLayer();
+    }
+
     private void HoverService_MousePositionChangedForDesktopReveal(object? sender, Point point)
     {
         if (IsScreenCaptureActive) return;
@@ -63,7 +79,7 @@ public partial class MainWindow
 
     private bool IsDesktopNotchInteractionActive()
     {
-        if (IsScreenCaptureActive) return true;
+        if (IsSystemNotificationBannerActive || IsScreenCaptureActive) return true;
         // Keep the file tray above other windows until the user dismisses it.
         if (_isSecondaryView) return true;
 
@@ -326,6 +342,7 @@ public partial class MainWindow
             ConfigureOverlayWindow();
             TraceDesktopReveal("promoted-without-animation");
             SetDesktopRevealOpacityImmediate(1);
+            ScheduleDesktopLayerDemotionIfIdle();
             return;
         }
 

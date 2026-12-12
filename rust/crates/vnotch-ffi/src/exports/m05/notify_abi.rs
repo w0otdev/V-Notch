@@ -13,6 +13,32 @@ use crate::sys::m05::{NotificationMonitorHost, read_aumid_logo_bytes, resolve_ap
 
 static NOTIFY_HOSTS: HandleRegistry<NotificationMonitorHost> = HandleRegistry::new();
 
+/// Invokes the default action for the displayed Windows notification, identified by ID, source and time.
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "ABI entry validates the counted UTF-8 input and output pointer before dispatch"
+)]
+pub extern "system" fn vn_notify_activate_notification(
+    id: u32,
+    creation_unix_ms: i64,
+    app_id: *const u8,
+    app_id_len: u32,
+    out_activated: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_activated.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: The caller provides a counted UTF-8 slice for the duration of the call.
+        let source = unsafe { read_utf8_slice(app_id, app_id_len) }?;
+        let activated =
+            crate::sys::m05::toast_activation::activate_notification(id, creation_unix_ms, source);
+        // SAFETY: The caller supplies writable storage and we checked it before invoking the action.
+        unsafe { write_u8_flag(out_activated, activated) }
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BannerMetricsJsonRequest {

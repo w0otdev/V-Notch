@@ -103,6 +103,7 @@ update_settings.ps1
 /.agents
 # Ignore ad-hoc tools, retaining the reproducible benchmark/stress runners
 /Tools/*
+!/Tools/Remove-OldActionArtifacts.ps1
 !/Tools/Measure-RuntimeMemory.ps1
 !/Tools/Assert-Coverage.ps1
 !/Tools/Assert-NativeArtifact.ps1

@@ -391,29 +391,20 @@ pub const fn winrt_datetime_to_unix_ms(universal_time: i64) -> i64 {
     universal_time.saturating_sub(WINRT_EPOCH_TO_UNIX_100NS) / 10_000
 }
 
-/// Formats `ToastGeneric` text elements (`texts[0]` title, `texts[1]` + `texts[2]` body).
+/// Uses the first toast text element as the title and the remaining elements as the body.
 #[must_use]
 pub fn join_toast_text_elements(texts: &[&str]) -> (String, String) {
-    let Some(&first) = texts.first() else {
+    let Some((&title, lines)) = texts.split_first() else {
         return (String::new(), String::new());
     };
-    let title = first.to_owned();
-    let body = match texts.len() {
-        0 | 1 => String::new(),
-        2 => texts[1].to_owned(),
-        _ => {
-            let line1 = texts[1];
-            let line2 = texts[2];
-            if line1.is_empty() {
-                line2.to_owned()
-            } else if line2.is_empty() {
-                line1.to_owned()
-            } else {
-                format!("{line1}\n{line2}")
-            }
+    let mut body = String::new();
+    for &line in lines.iter().filter(|line| !line.is_empty()) {
+        if !body.is_empty() {
+            body.push('\n');
         }
-    };
-    (title, body)
+        body.push_str(line);
+    }
+    (title.to_owned(), body)
 }
 
 fn extract_winrt_creation_ms(notif: &UserNotification, fallback_ms: i64) -> i64 {
@@ -463,7 +454,7 @@ fn extract_winrt_toast_text(notif: &UserNotification) -> Option<(String, String)
         return Some((String::new(), String::new()));
     };
     let texts = binding.GetTextElements().ok()?;
-    let count = texts.Size().ok()?.min(3);
+    let count = texts.Size().ok()?;
     let mut owned = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     for idx in 0..count {
         let line = texts

@@ -31,6 +31,8 @@ pub mod network_wlan;
 pub mod notifications;
 pub mod power;
 pub mod privacy;
+pub mod toast_activation;
+mod toast_history;
 pub mod weather;
 pub mod wireless_battery;
 

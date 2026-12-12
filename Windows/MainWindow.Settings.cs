@@ -258,7 +258,7 @@ public partial class MainWindow
         if (oldSettings == null || oldSettings.StayBehindWindows != _settings.StayBehindWindows)
         {
             ResetDesktopEdgePromotionIfDisabled();
-            ScheduleDesktopLayerDemotionIfIdle();
+            RecheckDesktopLayerForNotification();
 
             // Reconfigure immediately so changing this option does not require a restart.
             if (_hwnd != IntPtr.Zero)

@@ -197,6 +197,35 @@ public sealed partial class MainWindowDesktopRevealTests
         Assert.Null(Field<EventHandler?>(window, "_desktopTransparentFrameHandler"));
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SystemNotificationRevealsDesktopNotchUntilTheLastBannerCloses(bool cancelImmediately) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var settings = Field<NotchSettings>(window, "_settings");
+        settings.StayBehindWindows = true;
+        settings.ShowSystemNotifications = true;
+        settings.AutoDismissNotifications = false;
+        window.ScreenCaptureActivityProbe = () => false;
+        Invoke(window, "DemoteToDesktopLayerWithFade");
+        Assert.False(Field<bool>(window, "_isDesktopEdgePromoted"));
+
+        window.ShowAppNotification(new AppNotificationInfo { Title = "First" });
+        Assert.True(Field<bool>(window, "_isDesktopEdgePromoted"));
+        window.DismissAppNotificationBanner();
+        window.ShowAppNotification(new AppNotificationInfo { Title = "Second" });
+        Invoke(window, "ScheduleDesktopLayerDemotionIfIdle");
+        Assert.False(Field<UiScheduledTimer?>(window, "_desktopDemotionDelayTimer")?.IsEnabled == true);
+
+        if (cancelImmediately) window.CancelAppNotificationBannerImmediate();
+        else window.DismissAppNotificationBanner();
+        await WpfFrameWaiter.UntilAsync(() => !window.IsAppNotificationBannerActive &&
+            !Field<bool>(window, "_isDesktopEdgePromoted"), "notch returns behind windows after the last badge closes", ct);
+        Assert.True(settings.StayBehindWindows);
+    });
+
     [Fact]
     public void StartupHoldPreventsScheduledDemotionAndDisablingDesktopModeClearsPendingWork() => SharedStaTestRunner.RunAsync(async ct =>
     {

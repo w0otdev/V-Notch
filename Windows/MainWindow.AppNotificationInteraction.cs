@@ -1,9 +1,9 @@
 using System;
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using VNotch.Interop;
+using VNotch.Models;
 using VNotch.Services;
 using static VNotch.Services.AnimationPrimitives;
 
@@ -17,6 +17,9 @@ public partial class MainWindow
     private Point _appNotificationLastPointer;
     private long _appNotificationLastPointerTime;
     private double _appNotificationPointerVelocity;
+    private int? _activatingNotificationGeneration;
+    internal Func<AppNotificationInfo, Task<bool>> OpenNotificationSourceAsync { private get; set; } =
+        AppNotificationService.OpenNotificationSourceAsync;
 
     internal void BeginAppNotificationInteraction(Point point, long timestamp)
     {
@@ -30,6 +33,7 @@ public partial class MainWindow
         _appNotificationPointerOrigin = _appNotificationLastPointer = point;
         _appNotificationLastPointerTime = timestamp;
         _appNotificationPointerVelocity = 0;
+        if (!_isAiQuotaNotification) PlayBadgeSpringBounce(AppNotificationBadgePulse);
         PauseAppNotificationDismiss();
         AnimateAppNotificationHoverFeedback();
     }
@@ -81,6 +85,11 @@ public partial class MainWindow
         SetAppNotificationValue(AppNotificationShadowTranslate, TranslateTransform.XProperty, res.Tx);
         SetAppNotificationValue(AppNotificationShellTranslate, TranslateTransform.YProperty, res.Ty);
         SetAppNotificationValue(AppNotificationShadowTranslate, TranslateTransform.YProperty, res.Ty);
+        if (!_isAiQuotaNotification)
+        {
+            double tilt = AnimationConfig.ReduceMotion ? 0 : Math.Clamp(res.Tx / 8, -8, 8);
+            SetAppNotificationValue(AppNotificationIconRotate, RotateTransform.AngleProperty, tilt);
+        }
         SetAppNotificationOpacity(AppNotificationBanner, res.Opacity);
         _liquidGlass?.SetLiveRegion(GetGlassCaptureRegion());
     }
@@ -105,6 +114,11 @@ public partial class MainWindow
         _ = PlatformShellNative.vn_shell_appnotify_eval_release_v2(&req, &res);
 
         ResetAppNotificationPointer();
+        if (res.IsClick != 0)
+        {
+            AnimateAppNotificationHoverFeedback();
+            return true;
+        }
         if (res.Dismiss != 0)
         {
             BeginAppNotificationDismiss(res.Dir);
@@ -118,7 +132,7 @@ public partial class MainWindow
             }
         }
 
-        return res.IsClick != 0;
+        return false;
     }
 
     private void SnapAppNotificationBack()
@@ -145,8 +159,8 @@ public partial class MainWindow
     {
         if (!_isAppNotificationBannerVisible || _isAppNotificationBannerExiting) return;
         e.Handled = true;
-        if (!_isAiQuotaNotification) AppNotificationBanner.Focus();
         BeginAppNotificationInteraction(e.GetPosition(this), Environment.TickCount64);
+        if (!_isAiQuotaNotification) AppNotificationBanner.Focus();
         if (!AppNotificationBanner.CaptureMouse())
         {
             CancelAppNotificationInteraction();
@@ -165,7 +179,8 @@ public partial class MainWindow
     {
         if (!_appNotificationPointerDown) return;
         e.Handled = true;
-        if (EndAppNotificationInteraction(e.GetPosition(this), Environment.TickCount64)) ActivateAppNotification();
+        if (EndAppNotificationInteraction(e.GetPosition(this), Environment.TickCount64))
+            ActivateAppNotificationAsync().SafeFireAndForget("APP-NOTIFY");
     }
 
     private void AppNotificationBanner_LostMouseCapture(object sender, MouseEventArgs e)
@@ -182,12 +197,34 @@ public partial class MainWindow
             ScheduleAppNotificationDismiss(_appNotificationRemainingMs, _appNotificationGeneration);
     }
 
-    private void ActivateAppNotification(bool keyboard = false)
+    internal async Task ActivateAppNotificationAsync(bool keyboard = false)
     {
-        var active = _activeAppNotification;
-        bool activateApp = !_isAiQuotaNotification;
-        BeginAppNotificationDismiss(0, keyboard);
-        if (activateApp && active != null) _ = AppNotificationService.TryActivateApp(active.AppId, active.AppName);
+        if (!_isAppNotificationBannerVisible || _isAppNotificationBannerExiting || _activeAppNotification is not { } active)
+            return;
+        if (_isAiQuotaNotification)
+        {
+            BeginAppNotificationDismiss(0, keyboard);
+            return;
+        }
+
+        int generation = _appNotificationGeneration;
+        if (_activatingNotificationGeneration == generation) return;
+        _activatingNotificationGeneration = generation;
+        if (keyboard) PlayBadgeSpringBounce(AppNotificationBadgePulse);
+        PauseAppNotificationDismiss();
+        try
+        {
+            bool opened = await OpenNotificationSourceAsync(active);
+            if (generation != _appNotificationGeneration) return;
+            if (opened) BeginAppNotificationDismiss(0, keyboard);
+            else RuntimeLog.Warn("APP-NOTIFY", $"Could not activate notification {active.Id}.");
+        }
+        finally
+        {
+            if (_activatingNotificationGeneration == generation) _activatingNotificationGeneration = null;
+            if (generation == _appNotificationGeneration && !_isAppNotificationHovered && AutoDismissAppNotification)
+                ScheduleAppNotificationDismiss(_appNotificationRemainingMs, generation);
+        }
     }
 
     private void AppNotificationBanner_KeyDown(object sender, KeyEventArgs e)
@@ -196,7 +233,7 @@ public partial class MainWindow
         else if (e.Key is Key.Enter or Key.Space)
         {
             e.Handled = true;
-            if (!e.IsRepeat) ActivateAppNotification(keyboard: true);
+            if (!e.IsRepeat) ActivateAppNotificationAsync(keyboard: true).SafeFireAndForget("APP-NOTIFY");
         }
     }
 }
