@@ -173,6 +173,29 @@ public sealed class SpotlightAiPresentationTests
     });
 
     [Theory]
+    [InlineData(8)]
+    [InlineData(400)]
+    public void StreamingRevealsOneWordPerTickRegardlessOfBacklog(int wordCount) => Run(false, _ =>
+    {
+        using var fixture = new SpotlightWindowFixture(Settings());
+        var window = fixture.Window;
+        using var request = new CancellationTokenSource();
+        using var timer = new UiScheduledTimer();
+        var view = new RichTextBox();
+        var renderer = new AiMarkdown.StreamRenderer();
+        string response = string.Join(" ", Enumerable.Repeat("word", wordCount));
+        Field<List<SpotlightAiMessage>>(window, "_aiHistory").Add(new("assistant", response));
+        Set(window, "_aiRequest", request);
+        try
+        {
+            Invoke(window, "RevealStreamText", request, view, renderer, timer, false);
+            Assert.Equal("word", new TextRange(view.Document.ContentStart, view.Document.ContentEnd).Text.Trim());
+        }
+        finally { Set(window, "_aiRequest", null!); }
+        return Task.CompletedTask;
+    });
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void StreamingConversationRendersBothTurnsAndResetsToWelcome(bool reducedMotion) => Run(reducedMotion, async ct =>

@@ -501,7 +501,7 @@ public partial class SpotlightWindow
         revealTimer.Interval = TimeSpan.FromMilliseconds(1000d / Math.Clamp(_settings.SpotlightAiWordsPerSecond, 2, 30));
         bool follow = AiTranscriptScroll.ScrollableHeight - AiTranscriptScroll.VerticalOffset < 32;
         bool instant = AnimationConfig.ReduceMotion;
-        int step = instant ? int.MaxValue : Math.Max(1, receivedText.Length / 120);
+        int step = instant ? int.MaxValue : 1;
         revealCaughtUp = streamRenderer.Advance(receivedText, step, instant ? 0 : Math.Min(240, revealTimer.Interval.TotalMilliseconds));
         if (!ReferenceEquals(liveView.Document, streamRenderer.Document)) liveView.Document = streamRenderer.Document;
         UpdateAiMetadata();
