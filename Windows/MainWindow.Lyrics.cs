@@ -263,10 +263,13 @@ public partial class MainWindow
         _spotifyCanvasPresenter?.FadeInBackgroundIfReady();
     }
 
+    private bool CanLoadSubtitles => _settings.EnableYouTubeSubtitles &&
+        _settings.AllowOnlineSubtitles && !_settings.EnableLocalOnlyMode;
+
     private async Task FetchSubtitlesForTrack(MediaInfo info, bool force = false)
     {
         if (!CanFetchSyncedText) return;
-        if (!_settings.EnableYouTubeSubtitles || _settings.EnableLocalOnlyMode)
+        if (!CanLoadSubtitles)
         {
             HideLyricsWidget();
             return;
@@ -1446,7 +1449,7 @@ public partial class MainWindow
             FetchLyricsForTrack(_currentMediaInfo).SafeFireAndForget("LYRICS-EXPAND");
             return;
         }
-        if (!_settings.EnableYouTubeSubtitles || _settings.EnableLocalOnlyMode) return;
+        if (!CanLoadSubtitles) return;
         if (_currentMediaInfo == null || !IsCurrentTrackYouTube(_currentMediaInfo)) return;
         if (_currentLyrics != null && _currentLyrics.Count > 0) return;
 

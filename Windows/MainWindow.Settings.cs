@@ -160,6 +160,7 @@ public partial class MainWindow
 
         if (string.IsNullOrEmpty(_lastKnownYouTubeVideoId)) return;
 
+        _subtitleRequestKey = null;
         _youtubeSubtitleService.Reset();
         _lyricsTrackKey = "";
         _syncedTextSource = SyncedTextSource.None;
