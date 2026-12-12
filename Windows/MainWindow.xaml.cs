@@ -2239,7 +2239,7 @@ public partial class MainWindow : Window
     {
         UpdateNotchClip();
         UpdateMediaBackgroundFootprint();
-        if (e.WidthChanged) RenderWirelessBatteryStrip();
+        if (e.WidthChanged && _wirelessDevicesButton == null) RenderWirelessBatteryStrip();
     }
 
     private void UpdateMediaBackgroundFootprint()
