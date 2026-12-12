@@ -594,6 +594,7 @@ public partial class MusicVisualizer : FrameworkElement
     protected override void OnRender(DrawingContext drawingContext) => RenderFrame(drawingContext);
 
     private readonly Rect[] _renderedBarBounds = new Rect[BarCount];
+    private double _renderedBarRadius;
     private bool _hasRenderedBars;
     private double _renderedWidth, _renderedHeight, _renderedOpacity;
     private DpiScale _renderedDpi;
@@ -749,12 +750,12 @@ public partial class MusicVisualizer : FrameworkElement
             _boxedBarBounds.Clear();
         }
 
+        bool radiusChanged = Math.Abs(_renderedBarRadius - frame.Radius) > 1e-6;
         for (int i = 0; i < BarCount; i++)
         {
             Rect bounds = new Rect(barRects[i * 4], barRects[i * 4 + 1], barRects[i * 4 + 2], barRects[i * 4 + 3]);
-            _renderedBarBounds[i] = bounds;
             var geometry = _barGeometries[i];
-            if (geometry.Rect != bounds)
+            if (_renderedBarBounds[i] != bounds)
             {
                 if (!_boxedBarBounds.TryGetValue(bounds, out var boxedBounds))
                 {
@@ -762,11 +763,16 @@ public partial class MusicVisualizer : FrameworkElement
                     _boxedBarBounds.Add(bounds, boxedBounds);
                 }
                 geometry.SetValue(RectangleGeometry.RectProperty, boxedBounds);
+                _renderedBarBounds[i] = bounds;
             }
-            if (Math.Abs(geometry.RadiusX - frame.Radius) > 1e-6) geometry.RadiusX = frame.Radius;
-            if (Math.Abs(geometry.RadiusY - frame.Radius) > 1e-6) geometry.RadiusY = frame.Radius;
+            if (radiusChanged)
+            {
+                geometry.RadiusX = frame.Radius;
+                geometry.RadiusY = frame.Radius;
+            }
             if (brushChanged) _barDrawings[i].Brush = gradientBrush;
         }
+        if (radiusChanged) _renderedBarRadius = frame.Radius;
         _hasRenderedBars = frame.MorphOpacity == 0;
         _renderedWidth = width;
         _renderedHeight = height;
