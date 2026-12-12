@@ -1,7 +1,7 @@
 # GitHub runner stages separated by SignPath signing requests.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Publish', 'PrepareExtractor', 'Package', 'Finalize')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('Publish', 'PrepareExtractor', 'Package', 'PackageUnsigned', 'Finalize')][string]$Stage,
     [switch]$SelfContained = ($env:BUILD_VARIANT -eq 'self-contained'),
     [switch]$TestSigning = ($env:SIGNING_POLICY -eq 'test-signing'),
     [switch]$LockedRestore,
@@ -113,10 +113,16 @@ try {
         return
     }
 
-    if ($Stage -eq 'Package') {
+    if ($Stage -in @('Package', 'PackageUnsigned')) {
         $nsisArguments = @('/V2', '/INPUTCHARSET', 'UTF8', "/DAPP_VERSION_FULL=$installerVersion", "/DAPP_VERSION=$ReleaseVersion")
         if ($SelfContained) { $nsisArguments += '/DSELF_CONTAINED' }
-        if (Test-Path -LiteralPath 'artifacts/signpath-extractor/extract-payload.exe') {
+        if ($Stage -eq 'PackageUnsigned') {
+            # This setup is retained only in the preparation artifact. Official
+            # signing must replace the inner payload before packaging it again.
+            foreach ($path in $payloadPaths) {
+                if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing prepared payload: $path" }
+            }
+        } elseif (Test-Path -LiteralPath 'artifacts/signpath-extractor/extract-payload.exe') {
             $packedPayload = [IO.Path]::GetFullPath('artifacts/signed-extractor/extract-payload.exe')
             & $verifyScript -Path ($payloadPaths + @($packedPayload)) -TestSigning:$TestSigning
             $nsisArguments += "/DPACKED_PAYLOAD=$packedPayload"
@@ -131,6 +137,15 @@ try {
         }
         & $NsisPath @nsisArguments 'V-Notch-Setup.nsi'
         if ($LASTEXITCODE -ne 0) { throw 'NSIS build failed.' }
+        if ($Stage -eq 'PackageUnsigned') {
+            $out = if ($SelfContained) { 'V-Notch-Setup-SelfContained.exe' } else { 'V-Notch-Setup.exe' }
+            New-Item -ItemType Directory -Path artifacts/prepared-release -Force | Out-Null
+            $destination = Join-Path 'artifacts/prepared-release' $out
+            Move-Item -LiteralPath 'installers/V-Notch-Setup.exe' -Destination $destination -Force
+            $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+            Set-Content -LiteralPath "$destination.sha256" -Value "$hash  $out"
+            Write-Host "Prepared unsigned setup: $destination. Production signing is still required."
+        }
         return
     }
 
