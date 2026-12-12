@@ -159,12 +159,21 @@ struct ReconcileState {
     startup_sync_until_utc: i64,
     last_url_key: String,
     last_url_title: String,
+    last_url_artist: String,
     last_youtube_id: String,
     media_props_seq: u64,
 }
 
 #[cfg(all(windows, not(miri)))]
 impl ReconcileState {
+    fn cached_video_id(&self, key: &str, title: &str, artist: &str) -> Option<&str> {
+        (!self.last_youtube_id.is_empty()
+            && self.last_url_key == key
+            && self.last_url_title == title
+            && self.last_url_artist == artist)
+            .then_some(self.last_youtube_id.as_str())
+    }
+
     fn clear_pending_switch(&mut self) {
         self.pending_best_key.clear();
         self.pending_started_utc = 0;
@@ -729,16 +738,19 @@ impl MediaEngineHost {
         if !self.browser_url_inspection_enabled() {
             return String::new();
         }
+        let artist = winner.artist.trim();
+        if let Some(id) =
+            self.reconcile
+                .lock()
+                .cached_video_id(&winner.session_key, clean_title, artist)
         {
-            let rec = self.reconcile.lock();
-            if rec.last_url_key == winner.session_key && rec.last_url_title == clean_title {
-                return rec.last_youtube_id.clone();
-            }
+            return id.to_owned();
         }
         let found = find_browser_url(windows, clean_title, youtube_url_id).unwrap_or_default();
         let mut rec = self.reconcile.lock();
         rec.last_url_key.clone_from(&winner.session_key);
         clean_title.clone_into(&mut rec.last_url_title);
+        artist.clone_into(&mut rec.last_url_artist);
         rec.last_youtube_id.clone_from(&found);
         found
     }
@@ -1245,6 +1257,23 @@ mod tests {
             playback_rate: 1.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn missing_browser_metadata_does_not_become_a_cache_hit() {
+        let mut state = ReconcileState {
+            last_url_key: "browser|1".into(),
+            last_url_title: "Song".into(),
+            last_url_artist: "Artist".into(),
+            ..Default::default()
+        };
+        assert_eq!(state.cached_video_id("browser|1", "Song", "Artist"), None);
+        state.last_youtube_id = "dQw4w9WgXcQ".into();
+        assert_eq!(
+            state.cached_video_id("browser|1", "Song", "Artist"),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(state.cached_video_id("browser|1", "Song", "Other"), None);
     }
 
     #[test]
