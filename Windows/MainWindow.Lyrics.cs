@@ -352,7 +352,7 @@ public partial class MainWindow
             },
             subtitles =>
             {
-                if (trackKey != _lyricsTrackKey) return;
+                if (!CanLoadSubtitles || trackKey != _lyricsTrackKey) return;
 
                 if (subtitles == null || subtitles.Count == 0)
                 {
@@ -381,8 +381,8 @@ public partial class MainWindow
         }
 
         string CurrentVideoId() =>
-            string.Equals(info.CurrentTrack, _currentMediaInfo?.CurrentTrack, StringComparison.Ordinal)
-                ? _currentMediaInfo?.YouTubeVideoId ?? ""
+            _currentMediaInfo is { } current && MediaUpdateQueue.SameTrack(info, current)
+                ? current.YouTubeVideoId ?? ""
                 : "";
 
         videoId = CurrentVideoId();

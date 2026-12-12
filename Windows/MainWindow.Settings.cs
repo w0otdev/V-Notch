@@ -149,6 +149,7 @@ public partial class MainWindow
     private void RefreshSubtitleSettings()
     {
         _youtubeSubtitleService.Reset();
+        _subtitleSearchController.Invalidate();
         _subtitleRequestKey = null;
         _subtitleFetchFailureCount = 0;
         _lastSubtitleFetchFailureTime = DateTime.MinValue;
