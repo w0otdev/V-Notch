@@ -72,6 +72,7 @@ public partial class MainWindow
             var bluetoothGlyph = new Viewbox
             {
                 Width = 15, Height = 15,
+                Opacity = 0.45,
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false,
                 Child = new Canvas

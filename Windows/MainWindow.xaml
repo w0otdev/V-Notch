@@ -1327,13 +1327,13 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <StackPanel x:Name="WirelessBatteryStrip" Grid.Column="0" Margin="2,0" Orientation="Horizontal"
+                            <StackPanel x:Name="WirelessBatteryStrip" Grid.Column="1" Margin="2,0" Orientation="Horizontal"
                                         VerticalAlignment="Center" Visibility="Collapsed" Opacity="0" IsHitTestVisible="False">
                                 <StackPanel.RenderTransform>
                                     <TranslateTransform x:Name="WirelessBatteryTranslate" Y="-4"/>
                                 </StackPanel.RenderTransform>
                             </StackPanel>
-                            <StackPanel x:Name="BatteryControlsHost" Grid.Column="1" Orientation="Horizontal"
+                            <StackPanel x:Name="BatteryControlsHost" Grid.Column="2" Orientation="Horizontal"
                                         Visibility="Collapsed" Opacity="0">
                                 <StackPanel.RenderTransform>
                                     <TranslateTransform x:Name="BatteryTranslate" Y="-4"/>
@@ -1350,7 +1350,7 @@
                                 <Border.RenderTransform>
                                     <ScaleTransform x:Name="BatterySectionScale" ScaleX="1" ScaleY="1"/>
                                 </Border.RenderTransform>
-                                <StackPanel Orientation="Horizontal">
+                                <StackPanel Orientation="Horizontal" Opacity="0.45">
                                     <Viewbox x:Name="LinkedDeviceBatteryIconView"
                                              Width="13.5" Height="13.5"
                                              Margin="0,0,4,0"
@@ -1436,7 +1436,7 @@
                             </ctrl:ActionBorder>
                             </StackPanel>
 
-                            <ctrl:ActionBorder x:Name="NetworkStatusButton" Margin="2,0" Grid.Column="2" AutomationProperties.Name="Network"
+                            <ctrl:ActionBorder x:Name="NetworkStatusButton" Margin="2,0" Grid.Column="3" AutomationProperties.Name="Network"
                                     Width="26" Height="26" HitTestPadding="4"
                                     CornerRadius="12"
                                     Background="Transparent"
@@ -1459,7 +1459,7 @@
                                          SnapsToDevicePixels="False"
                                          UseLayoutRounding="False">
                                     <Grid Width="24" Height="24">
-                                        <Canvas x:Name="NetworkWifiGlyph" Width="24" Height="24" Visibility="Visible">
+                                        <Canvas x:Name="NetworkWifiGlyph" Width="24" Height="24" Visibility="Visible" Opacity="0.45">
                                             <Path x:Name="NetworkWifiArc2"
                                                   Data="M 1.96 9.16 A 14.2 14.2 0 0 1 22.04 9.16 L 19.92 11.28 A 11.2 11.2 0 0 0 4.08 11.28 Z"
                                                   Fill="{x:Static svc:UiPalette.PrimaryBrush}"/>
@@ -1481,10 +1481,10 @@
                                         <Canvas x:Name="NetworkEthernetGlyph" Width="24" Height="24" Visibility="Collapsed">
                                             <Viewbox x:Name="EthernetIconView" Width="24" Height="24" Stretch="Uniform">
                                                 <Canvas Width="24" Height="24">
+                                                    <!-- Wireless battery icons use this thickness as their stroke reference. -->
                                                     <Path x:Name="NetworkEthernetPath" Canvas.Top="-1.7"
-                                                          Data="M3.5,8 H7 V7 Q7,5.5 8.5,5.5 H15.5 Q17,5.5 17,7 V8 H20.5 Q23.5,8 23.5,11 V18.9 Q23.5,21.9 20.5,21.9 H3.5 Q0.5,21.9 0.5,18.9 V11 Q0.5,8 3.5,8 Z M7,16.9 V21.9 M12,16.9 V21.9 M17,16.9 V21.9"
-                                                          Stroke="{x:Static svc:UiPalette.PrimaryBrush}" StrokeThickness="2.2"
-                                                          StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                                          Data="M4,7 H6 Q6,4.4 8.5,4.4 H15.5 Q18,4.4 18,7 H20 Q24,7 24,11 V19 Q24,23 20,23 H18 V17 A1,1 0 0 0 16,17 V23 H13 V17 A1,1 0 0 0 11,17 V23 H8 V17 A1,1 0 0 0 6,17 V23 H4 Q0,23 0,19 V11 Q0,7 4,7 Z"
+                                                          Fill="{x:Static svc:UiPalette.PrimaryBrush}" Opacity="0.45" StrokeThickness="2.2"/>
                                                 </Canvas>
                                             </Viewbox>
                                             <Path x:Name="NetworkEthernetNoInternetSlash"
@@ -1496,7 +1496,7 @@
                                                   StrokeEndLineCap="Round"/>
                                         </Canvas>
 
-                                        <Canvas x:Name="NetworkOfflineGlyph" Width="24" Height="24" Visibility="Collapsed">
+                                        <Canvas x:Name="NetworkOfflineGlyph" Width="24" Height="24" Visibility="Collapsed" Opacity="0.45">
                                             <Path Data="M 1.96 9.16 A 14.2 14.2 0 0 1 22.04 9.16 L 19.92 11.28 A 11.2 11.2 0 0 0 4.08 11.28 Z M 5.64 12.84 A 9.0 9.0 0 0 1 18.36 12.84 L 16.24 14.96 A 6.0 6.0 0 0 0 7.76 14.96 Z M 12.0 19.2 L 9.31 16.51 A 3.8 3.8 0 0 1 14.69 16.51 Z"
                                                   Fill="#A0FFFFFF"/>
                                             <Path Data="M 4.8 4.8 L 19.2 19.2"
@@ -1509,7 +1509,7 @@
                                 </Viewbox>
                             </ctrl:ActionBorder>
 
-                            <ctrl:ActionBorder x:Name="DisplayStatusButton" Margin="2,0" Grid.Column="3" AutomationProperties.Name="Display"
+                            <ctrl:ActionBorder x:Name="DisplayStatusButton" Margin="2,0" Grid.Column="4" AutomationProperties.Name="Display"
                                               Width="26" Height="26" CornerRadius="12" HitTestPadding="4"
                                               Background="#01FFFFFF" Cursor="Hand"
                                               Click="DisplayStatus_Click" MouseEnter="DisplayStatus_MouseEnter" MouseLeave="DisplayStatus_MouseLeave"
@@ -1521,19 +1521,17 @@
                                     </TransformGroup>
                                 </Border.RenderTransform>
                                 <Viewbox Width="18" Height="18" IsHitTestVisible="False">
-                                    <!-- Match RJ45's rendered stroke: 2.2 * 16 / 18. -->
                                     <Canvas Width="24" Height="24"><Path Canvas.Top="-0.5"
-                                        Data="M5.2,4.9 H18.8 Q20.6,4.9 20.6,6.7 V14.8 Q20.6,16.6 18.8,16.6 H5.2 Q3.4,16.6 3.4,14.8 V6.7 Q3.4,4.9 5.2,4.9 Z M12,16.6 V20.2 M8.2,20.2 H15.8"
-                                        Stroke="{x:Static svc:UiPalette.PrimaryBrush}" StrokeThickness="1.955555556"
-                                        StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/></Canvas>
+                                        Data="M5,4 H19 Q21.5,4 21.5,6.5 V15 Q21.5,17.5 19,17.5 H14.2 V19 Q14.2,19.7 15.3,20 H16 Q16.6,20 16.6,21 H7.4 Q7.4,20 8,20 H8.7 Q9.8,19.7 9.8,19 V17.5 H5 Q2.5,17.5 2.5,15 V6.5 Q2.5,4 5,4 Z"
+                                        Fill="{x:Static svc:UiPalette.PrimaryBrush}" Opacity="0.45"/></Canvas>
                                 </Viewbox>
                             </ctrl:ActionBorder>
 
-                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="5" AutomationProperties.Name="Update Available"
+                            <ctrl:ActionBorder x:Name="UpdateNotificationButton" Grid.Column="0" AutomationProperties.Name="Update Available"
                                     Width="24" Height="24" HitTestPadding="4"
                                     Background="Transparent"
                                     Cursor="Hand"
-                                    Margin="4,0,0,0"
+                                    Margin="3,0"
                                     Click="UpdateNotification_Click"
                                     MouseEnter="UpdateNotification_MouseEnter"
                                     MouseLeave="UpdateNotification_MouseLeave"
@@ -1551,7 +1549,7 @@
                                 <Viewbox Width="16" Height="16" Stretch="Uniform">
                                     <Canvas Width="512" Height="512">
 
-                                        <Path x:Name="UpdateIconPath"
+                                        <Path x:Name="UpdateIconPath" Opacity="0.45"
                                               Data="M503.58,126.2a16.85,16.85,0,0,0-27.07-4.55L425.36,172.8a11.15,11.15,0,0,1-15.66,0l-22.48-22.48a11.17,11.17,0,0,1,0-15.67L438.1,83.76a16.85,16.85,0,0,0-5.27-27.4c-39.71-17-89.08-7.45-120,23.29-26.81,26.61-34.83,68-22,113.7a11,11,0,0,1-3.16,11.1L114.77,365.1a56.76,56.76,0,1,0,80.14,80.18L357,272.08a11,11,0,0,1,10.9-3.17c45,12,86,4,112.43-22,15.2-15,25.81-36.17,29.89-59.71C514.05,165,511.63,142.76,503.58,126.2Z M437.33,378.41c-13.94-11.59-43.72-38.4-74.07-66.22L297.19,382.8c28.24,30,53.8,57.85,65,70.88l.07.08A30,30,0,0,0,383.72,464l1.1,0a30.11,30.11,0,0,0,21-8.62l.07-.07,33.43-33.37a29.46,29.46,0,0,0-2-43.53Z M118.54,214.55a20.48,20.48,0,0,0-3-10.76,2.76,2.76,0,0,1,2.62-4.22h.06c.84.09,5.33.74,11.7,4.61,4.73,2.87,18.23,12.08,41.73,35.54a34.23,34.23,0,0,0,7.22,22.12l66.23-61.55a33.73,33.73,0,0,0-21.6-9.2,2.65,2.65,0,0,1-.21-.26l-.65-.69L198.1,156.3a28.45,28.45,0,0,1-4-26.11,35.23,35.23,0,0,1,11.78-16.35c5.69-4.41,18.53-9.72,29.44-10.62a52.92,52.92,0,0,1,15.19.94,65.57,65.57,0,0,1,7.06,2.13,15.46,15.46,0,0,0,2.15.63,16,16,0,0,0,16.38-25.06c-.26-.35-1.32-1.79-2.89-3.73a91.85,91.85,0,0,0-9.6-10.36c-8.15-7.36-29.27-19.77-57-19.77a123.13,123.13,0,0,0-46.3,9C121.94,72.45,96.84,93.58,85.3,104.79l-.09.09A222.14,222.14,0,0,0,63.7,129.5,27,27,0,0,0,59,141.27a7.33,7.33,0,0,1-7.71,6.17c-.36,0-.73,0-1.09,0a20.65,20.65,0,0,0-14.59,5.9L6.16,182.05l-.32.32a20.89,20.89,0,0,0-.24,28.72c.19.2.37.39.57.58L53.67,258A21,21,0,0,0,68.32,264a20.65,20.65,0,0,0,14.59-5.9l29.46-28.79A20.51,20.51,0,0,0,118.54,214.55Z">
                                             <Path.Fill>
                                                 <SolidColorBrush x:Name="UpdateIconBrush" Color="{x:Static svc:UiPalette.PrimaryColor}"/>
@@ -1562,7 +1560,7 @@
                             </ctrl:ActionBorder>
 
                             <!-- Reserve the shared Settings action with balanced optical spacing. -->
-                            <ContentControl x:Name="SharedSettingsHost" Margin="2,0" Grid.Column="4"
+                            <ContentControl x:Name="SharedSettingsHost" Margin="2,0" Grid.Column="5"
                                             HorizontalAlignment="Right" VerticalAlignment="Top"
                                             Panel.ZIndex="202"
                                             HorizontalContentAlignment="Center" VerticalContentAlignment="Center">
@@ -1589,7 +1587,7 @@
                                         <TranslateTransform x:Name="SettingsTranslate" Y="-4"/>
                                     </TransformGroup>
                                 </Border.RenderTransform>
-                                <Viewbox Width="14" Height="14" Stretch="Uniform"
+                                <Viewbox Width="14" Height="14" Stretch="Uniform" Opacity="0.45"
                                          RenderTransformOrigin="0.5,0.5"
                                          SnapsToDevicePixels="False"
                                          UseLayoutRounding="False">

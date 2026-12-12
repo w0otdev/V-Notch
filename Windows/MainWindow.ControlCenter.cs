@@ -24,10 +24,12 @@ public partial class MainWindow
 
     private void ApplyControlCenterLayout(bool animate = false)
     {
-        var order = NotchSettings.NormalizeControlCenterOrder(_settings.ControlCenterOrder);
+        var order = NotchSettings.NormalizeControlCenterOrder(_settings.ControlCenterOrder).ToList();
+        int updateColumn = order.IndexOf("bluetooth");
+        order.Insert(updateColumn, "update");
         var cells = GetControlCenterCells();
         bool orderChanged = cells.Any(cell => Grid.GetColumn(cell.Control)
-            != Array.IndexOf(order, cell.Key));
+            != order.IndexOf(cell.Key));
         animate &= orderChanged && StatusBar.IsVisible && StatusBar.ActualWidth > 0
             && !AnimationConfig.ReduceMotion && AnimationConfig.ClientAreaAnimation;
         // Capture the rendered position, including an unfinished reorder, before
@@ -38,8 +40,8 @@ public partial class MainWindow
             : null;
         BatteryPercent.Visibility = _settings.ShowBatteryPercentage ? Visibility.Visible : Visibility.Collapsed;
         foreach (var cell in cells)
-            Grid.SetColumn(cell.Control, Array.IndexOf(order, cell.Key));
-        Grid.SetColumn(UpdateNotificationButton, order.Length);
+            Grid.SetColumn(cell.Control, order.IndexOf(cell.Key));
+        Grid.SetColumn(UpdateNotificationButton, updateColumn);
         if (!orderChanged) return; // A reveal/layout refresh must not restart an active slide.
 
         var duration = new Duration(TimeSpan.FromMilliseconds(360));

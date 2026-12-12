@@ -40,8 +40,7 @@ public sealed class ControlCenterDragTests
             var stationary = dragBattery ? (FrameworkElement)window.WirelessBatteryStrip : window.BatteryControlsHost;
             var controls = Controls(window).Where(cell => cell.Control.IsVisible)
                 .OrderBy(cell => Grid.GetColumn(cell.Control)).ToArray();
-            int stationarySlot = Grid.GetColumn(stationary);
-            int draggedSlot = Grid.GetColumn(dragged);
+            int stationarySlot = Array.FindIndex(controls, cell => cell.Control == stationary);
             Invoke(window, "ControlCenter_PreviewMouseLeftButtonDown", window.StatusBar,
                 new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
                 { RoutedEvent = UIElement.PreviewMouseLeftButtonDownEvent, Source = button });
@@ -52,8 +51,10 @@ public sealed class ControlCenterDragTests
             Assert.True(stationary.RenderTransform.Value.OffsetX * dragged.RenderTransform.Value.OffsetX <= 0,
                 "The other icon may shift to its next slot but must not travel with the dragged icon.");
             Invoke(window, "EndControlCenterDrag", true);
-            Assert.NotEqual(draggedSlot, Grid.GetColumn(dragged));
-            Assert.Equal(dragBattery ? stationarySlot : stationarySlot - 1, Grid.GetColumn(stationary));
+            var reordered = controls.OrderBy(cell => Grid.GetColumn(cell.Control)).ToArray();
+            Assert.Same(dragged, reordered[^1].Control);
+            Assert.Same(stationary, reordered[dragBattery ? stationarySlot : stationarySlot - 1].Control);
+            Assert.Equal(Grid.GetColumn(window.WirelessBatteryStrip) - 1, Grid.GetColumn(window.UpdateNotificationButton));
             Assert.NotEqual(Grid.GetColumn(window.BatteryControlsHost), Grid.GetColumn(window.WirelessBatteryStrip));
             var store = Field<ISettingsService>(window, "_settingsService");
             await WpfFrameWaiter.UntilAsync(() => store.Load().ControlCenterOrder == Settings(window).ControlCenterOrder,

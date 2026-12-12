@@ -125,6 +125,12 @@ public sealed class MainWindowBatterySourceTests
         var button = Assert.IsType<ActionBorder>(Assert.Single(window.WirelessBatteryStrip.Children.Cast<object>()));
         Assert.Equal(Loc.Get("battery.wireless.title"), AutomationProperties.GetName(button));
         var glyph = Assert.IsType<Viewbox>(button.Child);
+        Assert.Equal(0.45, glyph.Opacity);
+        Assert.Equal(0.45, window.BatterySection.Child.Opacity);
+        Assert.Equal(0.45, window.SettingsButton.Child.Opacity);
+        Assert.Equal(0.45, window.UpdateIconPath.Opacity);
+        Assert.Equal(0.45, window.NetworkWifiGlyph.Opacity);
+        Assert.Equal(0.45, window.NetworkOfflineGlyph.Opacity);
         var glyphCanvas = Assert.IsType<Canvas>(glyph.Child);
         var path = Assert.IsType<System.Windows.Shapes.Path>(Assert.Single(glyphCanvas.Children.Cast<object>()));
         Assert.Null(path.Fill);
@@ -135,8 +141,13 @@ public sealed class MainWindowBatterySourceTests
         var displayView = Assert.IsType<Viewbox>(window.DisplayStatusButton.Child);
         var displayCanvas = Assert.IsType<Canvas>(displayView.Child);
         var displayPath = Assert.IsType<System.Windows.Shapes.Path>(Assert.Single(displayCanvas.Children.Cast<object>()));
-        Assert.Null(displayPath.Fill);
-        Assert.Equal(referenceStroke, displayPath.StrokeThickness * displayView.Width / displayCanvas.Width, 6);
+        foreach (var icon in new[] { window.NetworkEthernetPath, displayPath })
+        {
+            Assert.Same(UiPalette.PrimaryBrush, icon.Fill);
+            Assert.Equal(0.45, icon.Opacity);
+            Assert.Null(icon.Stroke);
+            Assert.True(icon.Data.FillContains(new Point(12, 12)));
+        }
         Assert.Same(window.StatusBar, window.WirelessBatteryStrip.Parent);
         Assert.Same(window.BatterySection, Assert.Single(window.BatteryControlsHost.Children.Cast<object>()));
         window.UpdateLayout();
