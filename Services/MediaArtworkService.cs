@@ -244,7 +244,14 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         lock (_cropCacheLock)
         {
             _cropCache.Remove(cacheKey);
-            long retainedBytes = _cropCache.Values.Sum(entry => entry.Bytes);
+            long retainedBytes = 0;
+            foreach (var (key, entry) in _cropCache)
+            {
+                if (entry.Image.TryGetTarget(out _))
+                    retainedBytes += entry.Bytes;
+                else
+                    _cropCache.Remove(key);
+            }
             while (_cropCache.Count >= MaxCropCacheSize || retainedBytes + imageBytes > MaxCropCacheBytes)
             {
                 CropCacheKey oldestKey = default;
@@ -426,7 +433,11 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 lock (DecodeCacheLock)
                 {
                     if (!DecodedImages.ContainsKey(key) && DecodedImages.Count >= 4)
-                        DecodedImages.Remove(DecodedImages.Keys.First());
+                    {
+                        foreach (var (oldKey, entry) in DecodedImages)
+                            if (!entry.TryGetTarget(out _)) DecodedImages.Remove(oldKey);
+                        if (DecodedImages.Count >= 4) DecodedImages.Remove(DecodedImages.Keys.First());
+                    }
                     DecodedImages[key] = new(image);
                     _recentDecodedImage = image;
                 }
