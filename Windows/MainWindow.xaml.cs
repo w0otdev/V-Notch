@@ -332,6 +332,9 @@ public partial class MainWindow : Window
 
         _collapsedWidth = GetCollapsedWidth();
         _collapsedHeight = GetCollapsedHeight();
+        // Notifications can arrive before Loaded applies the collapsed layout.
+        NotchBorder.Width = _collapsedWidth;
+        NotchBorder.Height = _collapsedHeight;
         _expandedHeight = _settings.EnableDynamicIslandMode ? 154 : 147;
         _cornerRadiusCollapsed = GetCollapsedCornerRadius();
 

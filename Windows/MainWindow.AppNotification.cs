@@ -135,7 +135,7 @@ public partial class MainWindow
         PresentAppNotification(replacing);
         AnimateAppNotificationShell(
             _appNotificationBaseWidth, _appNotificationBaseHeight,
-            _appNotificationBaseCornerRadius, NotificationOpenMs);
+            _appNotificationBaseCornerRadius, NotificationOpenMs, replacing: replacing);
         if (isQuotaAlert) AiQuotaBannerContent.PlayEntrance();
         _appNotificationRemainingMs = dismissDurationMs;
         if (!_isAppNotificationHovered && AutoDismissAppNotification)

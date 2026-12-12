@@ -114,7 +114,7 @@ public partial class MainWindow
     }
 
     private void AnimateAppNotificationShell(double width, double height, double radius, int milliseconds,
-        Action? completed = null)
+        Action? completed = null, bool replacing = false)
     {
         int morph = ++_appNotificationMorphGeneration;
         double fromWidth = double.IsFinite(NotchBorder.Width) ? NotchBorder.Width : GetCollapsedWidth();
@@ -136,10 +136,9 @@ public partial class MainWindow
         IEasingFunction easing = closing ? _easeAppleInOut : _easeMoveSpring;
         int widthDelay = closing ? NotificationAxisLeadMs : 0;
         int heightDelay = closing ? 0 : NotificationAxisLeadMs;
-        var widthMotion = MakeAnim(fromWidth, width, TimeSpan.FromMilliseconds(milliseconds - widthDelay),
-            easing, TimeSpan.FromMilliseconds(widthDelay));
-        var heightMotion = MakeAnim(fromHeight, height, TimeSpan.FromMilliseconds(milliseconds - heightDelay),
-            easing, TimeSpan.FromMilliseconds(heightDelay));
+        // Hold the first frame inside the timeline so both axes are animated from the start.
+        var widthMotion = AppNotificationMotion(fromWidth, width, milliseconds - widthDelay, widthDelay, easing: easing);
+        var heightMotion = AppNotificationMotion(fromHeight, height, milliseconds - heightDelay, heightDelay, easing: easing);
         heightMotion.Completed += (_, _) =>
         {
             if (morph != _appNotificationMorphGeneration) return;
@@ -155,9 +154,22 @@ public partial class MainWindow
             completed?.Invoke();
         };
         BeginGlassHoverMotion(heightMotion);
-        NotchBorder.BeginAnimation(WidthProperty, widthMotion);
-        NotchBorder.BeginAnimation(HeightProperty, heightMotion);
+        StartShellMotion(WidthProperty, widthMotion);
+        StartShellMotion(HeightProperty, heightMotion);
         AnimateCornerRadius(radius, TimeSpan.FromMilliseconds(milliseconds));
+
+        void StartShellMotion(DependencyProperty property, AnimationTimeline motion)
+        {
+            if (!replacing)
+            {
+                NotchBorder.BeginAnimation(property, motion);
+                return;
+            }
+            var clock = motion.CreateClock();
+            NotchBorder.ApplyAnimationClock(property, clock);
+            // A replacement can read the current pose before the next rendering tick.
+            clock.Controller!.SeekAlignedToLastTick(TimeSpan.Zero, TimeSeekOrigin.BeginTime);
+        }
     }
 
     private void BeginAppNotificationDismiss(int direction, bool immediate = false)
