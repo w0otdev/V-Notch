@@ -48,6 +48,14 @@ public sealed class SettingsSwitchCrashTests
             Assert.False(thumb.IsFrozen);
             Assert.False(cap.IsFrozen);
             Assert.Equal(otherPosition, Thumb(other).X);
+
+            var hidden = window.StayBehindWindowsCheck;
+            hidden.IsChecked = true;
+            window.NavigateToSection("Behavior");
+            await WpfFrameWaiter.UntilAsync(() => hidden.IsVisible && hidden.IsArrangeValid, "behavior panel", ct);
+            Assert.True(Thumb(hidden).X > 0);
+            Assert.False(Thumb(hidden).IsFrozen);
+            Assert.False(ThumbCapScale(hidden).IsFrozen);
         }
         finally
         {
