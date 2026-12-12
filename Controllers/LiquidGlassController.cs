@@ -248,21 +248,17 @@ public sealed partial class LiquidGlassController : IDisposable
         }
     }
 
-    public int LastPresentedCaptureOriginX
-    {
-        get
-        {
-            lock (_sync)
-                return _hasPresentedGpuGeometry ? _lastPresentedGpuGeometry.CaptureOriginX : int.MinValue;
-        }
-    }
+    public int LastPresentedCaptureOriginX => LastPresentedCaptureOrigin.X;
+    public int LastPresentedCaptureOriginY => LastPresentedCaptureOrigin.Y;
 
-    public int LastPresentedCaptureOriginY
+    internal (int X, int Y) LastPresentedCaptureOrigin
     {
         get
         {
             lock (_sync)
-                return _hasPresentedGpuGeometry ? _lastPresentedGpuGeometry.CaptureOriginY : int.MinValue;
+                return _hasPresentedGpuGeometry
+                    ? (_lastPresentedGpuGeometry.CaptureOriginX, _lastPresentedGpuGeometry.CaptureOriginY)
+                    : (int.MinValue, int.MinValue);
         }
     }
 

@@ -517,8 +517,9 @@ public partial class SpotlightWindow
         if (Math.Abs(GlassBackdropImage.Height - sourceH / dpiScale) > 0.01)
             GlassBackdropImage.Height = sourceH / dpiScale;
 
+        var origin = lg.LastPresentedCaptureOrigin;
         fx.UpdateFrameGeometry(new(sourceW, sourceH), new(exactW, exactH), new(screenLeft, screenTop),
-            lg.LastPresentedCaptureOriginX, lg.LastPresentedCaptureOriginY, _lastGpuGeometry,
+            origin.X, origin.Y, _lastGpuGeometry,
             Shell.CornerRadius, dpiScale);
 
         var cfg = _settings.LiquidGlass ?? new LiquidGlassConfig();
