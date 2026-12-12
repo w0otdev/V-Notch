@@ -71,13 +71,14 @@ public partial class MainWindow
 
     private void WarmNetworkSnapshotCacheAsync()
     {
+        int menuVersion = _networkMenuRefreshVersion;
         Task.Run(() =>
         {
             var snap = QueryNetworkMenuSnapshot();
             if (_cleanedUp) return;
             _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
-                if (_cleanedUp) return;
+                if (_cleanedUp || menuVersion != _networkMenuRefreshVersion) return;
                 _cachedNetworkSnapshot = snap;
                 ApplyHeaderFromSnapshot(snap);
             }));
@@ -162,6 +163,7 @@ public partial class MainWindow
         if (_cleanedUp) return;
         if (Interlocked.Exchange(ref _networkHeaderRefreshQueued, 1) != 0) return;
 
+        int menuVersion = _networkMenuRefreshVersion;
         Task.Run(() =>
         {
             try
@@ -170,7 +172,7 @@ public partial class MainWindow
                 if (!ok || _cleanedUp) return;
                 Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
                 {
-                    if (_cleanedUp) return;
+                    if (_cleanedUp || menuVersion != _networkMenuRefreshVersion) return;
                     ApplyNetworkHeaderState(pod, title);
                 }));
             }
@@ -439,9 +441,6 @@ public partial class MainWindow
         var snapshot = await Task.Run(QueryNetworkMenuSnapshot).ConfigureAwait(true);
         if (_cleanedUp) return;
 
-        _cachedNetworkSnapshot = snapshot;
-        ApplyHeaderFromSnapshot(snapshot);
-
         if (refreshVer != _networkMenuRefreshVersion ||
             !ReferenceEquals(_networkConfigMenu, activeMenu) ||
             !ReferenceEquals(_networkConfigPopup, activePopup) ||
@@ -450,6 +449,8 @@ public partial class MainWindow
             return;
         }
 
+        _cachedNetworkSnapshot = snapshot;
+        ApplyHeaderFromSnapshot(snapshot);
         PopulateNetworkMenuItems(activeMenu, snapshot, out MenuItem latencyItem);
         if (measureLatency)
         {

@@ -91,7 +91,9 @@ struct NetworkListManagerVtbl {
     get_network: usize,
     get_network_connections: usize,
     get_network_connection: usize,
-    get_is_connected_to_internet: unsafe extern "system" fn(*mut c_void, *mut i16) -> i32,
+    get_is_connected_to_internet: usize,
+    get_is_connected: usize,
+    get_connectivity: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
 }
 
 #[repr(C)]
@@ -117,6 +119,20 @@ unsafe fn query_com_release(obj: *mut c_void) {
     }
 }
 
+#[test]
+fn internet_flags_accept_either_protocol_but_exclude_local_only() {
+    assert!(has_internet_connectivity(0x42));
+    assert!(has_internet_connectivity(0x400));
+    assert!(!has_internet_connectivity(0x110));
+    assert!(!has_internet_connectivity(0));
+}
+
+fn has_internet_connectivity(flags: i32) -> bool {
+    const NLM_CONNECTIVITY_IPV4_INTERNET: i32 = 0x40;
+    const NLM_CONNECTIVITY_IPV6_INTERNET: i32 = 0x400;
+    flags & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET) != 0
+}
+
 fn query_os_internet_connectivity() -> Option<bool> {
     let coinit = u32::try_from(COINIT_APARTMENTTHREADED).unwrap_or(2);
     // SAFETY: Initializes STA/MTA COM if not already initialized on this thread.
@@ -134,15 +150,15 @@ fn query_os_internet_connectivity() -> Option<bool> {
         )
     };
     let verdict = if hr >= 0 && !nlm.is_null() {
-        let mut connected: i16 = 0;
-        // SAFETY: `nlm` implements `INetworkListManager` whose slot 11 is `get_IsConnectedToInternet`.
+        let mut flags = 0;
+        // SAFETY: INetworkListManager slot 13 writes a 32-bit NLM_CONNECTIVITY mask.
         let call_hr = unsafe {
             let iface = &*nlm.cast::<RawComInterface>();
-            ((*iface.vtbl).get_is_connected_to_internet)(nlm, &raw mut connected)
+            ((*iface.vtbl).get_connectivity)(nlm, &raw mut flags)
         };
         // SAFETY: Releases `nlm` acquired from `CoCreateInstance`.
         unsafe { query_com_release(nlm) };
-        (call_hr >= 0).then_some(connected != 0)
+        (call_hr >= 0).then_some(has_internet_connectivity(flags))
     } else {
         None
     };
