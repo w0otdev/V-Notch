@@ -536,15 +536,16 @@ internal static unsafe partial class M05Native
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_notify_activate_notification(uint id, long creationUnixMs,
-        byte* appId, uint appIdLen, out byte activated);
+        VnNotifyActivateRequest* req, out byte activated);
 
     internal static bool ActivateNotification(uint id, long creationUnixMs, string appId) =>
         WithUtf8(appId, utf8 =>
         {
             fixed (byte* p = utf8)
             {
+                var req = new VnNotifyActivateRequest { AppIdUtf8 = (nint)p, IdLen = (uint)utf8.Length };
                 NativeResult.RequireSuccess(
-                    vn_notify_activate_notification(id, creationUnixMs, p, (uint)utf8.Length, out byte activated),
+                    vn_notify_activate_notification(id, creationUnixMs, &req, out byte activated),
                     nameof(vn_notify_activate_notification));
                 return activated != 0;
             }
