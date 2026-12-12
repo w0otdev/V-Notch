@@ -191,7 +191,7 @@
             </PathGeometry.Transform>
         </PathGeometry>
         <!-- SF Symbols: display (normalized to the menu 512px canvas). -->
-        <Geometry x:Key="DisplayMonitorIconGeometry" po:Freeze="True">F0 M5,4 H19 Q21.5,4 21.5,6.5 V15 Q21.5,17.5 19,17.5 H14.2 V19 Q14.2,19.7 15.3,20 H16 Q16.6,20 16.6,21 H7.4 Q7.4,20 8,20 H8.7 Q9.8,19.7 9.8,19 V17.5 H5 Q2.5,17.5 2.5,15 V6.5 Q2.5,4 5,4 Z M5.4,5.8 Q4.3,5.8 4.3,6.9 V14.6 Q4.3,15.7 5.4,15.7 H18.6 Q19.7,15.7 19.7,14.6 V6.9 Q19.7,5.8 18.6,5.8 Z</Geometry>
+        <Geometry x:Key="DisplayMonitorIconGeometry" po:Freeze="True">F0 M5,4 H19 Q21.5,4 21.5,6.5 V15 Q21.5,17.5 19,17.5 H14.2 V19 Q14.2,19.7 15.3,20 H16 Q16.6,20 16.6,21 H7.4 Q7.4,20 8,20 H8.7 Q9.8,19.7 9.8,19 V17.5 H5 Q2.5,17.5 2.5,15 V6.5 Q2.5,4 5,4 Z</Geometry>
         <!-- SF Symbols: moon.fill (normalized to the menu 512px canvas). -->
         <PathGeometry x:Key="DisplayNightLightIconGeometry" Figures="M 47.1796875,29.111328125 Q 49.822265625,29.111328125 52.0673828125,29.5732421875 Q 54.3125,30.03515625 55.923828125,30.572265625 Q 56.267578125,30.6796875 56.4931640625,30.72265625 Q 56.71875,30.765625 56.955078125,30.765625 Q 57.53515625,30.765625 57.986328125,30.3359375 Q 58.4375,29.90625 58.4375,29.17578125 Q 58.4375,28.982421875 58.3837890625,28.5849609375 Q 58.330078125,28.1875 58.158203125,27.736328125 Q 56.826171875,24.40625 54.3984375,21.5166015625 Q 51.970703125,18.626953125 48.6728515625,16.4248046875 Q 45.375,14.22265625 41.421875,12.9873046875 Q 37.46875,11.751953125 33.0859375,11.751953125 Q 28.423828125,11.751953125 24.212890625,13.169921875 Q 20.001953125,14.587890625 16.478515625,17.166015625 Q 12.955078125,19.744140625 10.376953125,23.2568359375 Q 7.798828125,26.76953125 6.380859375,30.9912109375 Q 4.962890625,35.212890625 4.962890625,39.853515625 Q 4.962890625,44.064453125 6.166015625,47.99609375 Q 7.369140625,51.927734375 9.5927734375,55.3330078125 Q 11.81640625,58.73828125 14.8994140625,61.3486328125 Q 17.982421875,63.958984375 21.720703125,65.484375 Q 22.107421875,65.65625 22.5048828125,65.7099609375 Q 22.90234375,65.763671875 23.1171875,65.763671875 Q 23.869140625,65.763671875 24.2666015625,65.291015625 Q 24.6640625,64.818359375 24.6640625,64.302734375 Q 24.6640625,64.130859375 24.62109375,63.8515625 Q 24.578125,63.572265625 24.384765625,63.1640625 Q 23.890625,61.9609375 23.50390625,60.392578125 Q 23.1171875,58.82421875 22.90234375,57.0625 Q 22.6875,55.30078125 22.6875,53.474609375 Q 22.6875,47.91015625 24.427734375,43.419921875 Q 26.16796875,38.9296875 29.390625,35.728515625 Q 32.61328125,32.52734375 37.125,30.8193359375 Q 41.63671875,29.111328125 47.1796875,29.111328125 Z"><PathGeometry.Transform><MatrixTransform Matrix="7.7760902581904965,0,0,-7.7760902581904965,9.4964200477326983,557.38424821002377"/></PathGeometry.Transform></PathGeometry>
         <!-- SF Symbols: circle.lefthalf.filled -->
@@ -200,7 +200,7 @@
         <!-- SF Symbols: airplane. Source: https://github.com/brendanballon/sfsymbols-svg/blob/master/symbols/airplane.svg -->
         <PathGeometry x:Key="NetMenuAirplaneIconGeometry" Figures="M 68.40625,39.4453125 Q 68.384765625,37.876953125 67.095703125,36.6416015625 Q 65.806640625,35.40625 63.6474609375,34.697265625 Q 61.48828125,33.98828125 58.91015625,33.98828125 L 47.8671875,33.98828125 Q 46.728515625,33.98828125 46.1484375,33.7412109375 Q 45.568359375,33.494140625 44.880859375,32.7421875 L 26.748046875,12.93359375 Q 25.8671875,11.966796875 24.70703125,11.966796875 L 21.548828125,11.966796875 Q 21.01171875,11.966796875 20.775390625,12.375 Q 20.5390625,12.783203125 20.796875,13.3203125 L 30.12109375,33.98828125 L 16.11328125,35.53515625 L 11.236328125,26.576171875 Q 10.935546875,26.08203125 10.5166015625,25.8564453125 Q 10.09765625,25.630859375 9.431640625,25.630859375 L 8.228515625,25.630859375 Q 7.69140625,25.630859375 7.3798828125,25.931640625 Q 7.068359375,26.232421875 7.068359375,26.76953125 L 7.068359375,52.12109375 Q 7.068359375,52.658203125 7.3798828125,52.958984375 Q 7.69140625,53.259765625 8.228515625,53.259765625 L 9.431640625,53.259765625 Q 10.09765625,53.259765625 10.5166015625,53.0341796875 Q 10.935546875,52.80859375 11.236328125,52.314453125 L 16.11328125,43.35546875 L 30.12109375,44.90234375 L 20.796875,65.5703125 Q 20.5390625,66.12890625 20.775390625,66.537109375 Q 21.01171875,66.9453125 21.548828125,66.9453125 L 24.70703125,66.9453125 Q 25.8671875,66.9453125 26.748046875,65.978515625 L 44.880859375,46.169921875 Q 45.568359375,45.41796875 46.1484375,45.16015625 Q 46.728515625,44.90234375 47.8671875,44.90234375 L 58.91015625,44.90234375 Q 61.48828125,44.90234375 63.6474609375,44.193359375 Q 65.806640625,43.484375 67.095703125,42.259765625 Q 68.384765625,41.03515625 68.40625,39.4453125 Z"><PathGeometry.Transform><MatrixTransform Matrix="7.3,0,0,-7.3,-19.45,544.43"/></PathGeometry.Transform></PathGeometry>
         <Geometry x:Key="NetMenuWifiIconGeometry">F1 M 256,410 L 198.7,352.7 A 81,81 0 0 1 313.3,352.7 Z M 120.2,274.2 A 192,192 0 0 1 391.8,274.2 L 346.5,319.5 A 128,128 0 0 0 165.5,319.5 Z M 41.7,195.7 A 303,303 0 0 1 470.3,195.7 L 425.0,241.0 A 239,239 0 0 0 87.0,241.0 Z</Geometry>
-        <Geometry x:Key="NetMenuEthernetIconGeometry">F0 M68,142 H146 V108 Q146,72 182,72 H330 Q366,72 366,108 V142 H444 Q488,142 488,186 V396 Q488,440 444,440 H68 Q24,440 24,396 V186 Q24,142 68,142 Z M82,188 Q70,188 70,200 V382 Q70,394 82,394 H130 V348 Q130,330 148,330 T166,348 V394 H238 V348 Q238,330 256,330 T274,348 V394 H346 V348 Q346,330 364,330 T382,348 V394 H430 Q442,394 442,382 V200 Q442,188 430,188 H337 Q322,188 322,173 V130 Q322,118 310,118 H202 Q190,118 190,130 V173 Q190,188 175,188 Z</Geometry>
+        <Geometry x:Key="NetMenuEthernetIconGeometry">F0 M68,142 H146 V108 Q146,72 182,72 H330 Q366,72 366,108 V142 H444 Q488,142 488,186 V396 Q488,440 444,440 H382 V348 A18,18 0 0 0 346,348 V440 H274 V348 A18,18 0 0 0 238,348 V440 H166 V348 A18,18 0 0 0 130,348 V440 H68 Q24,440 24,396 V186 Q24,142 68,142 Z</Geometry>
         <Geometry x:Key="NetMenuOfflineIconGeometry">F1 M 64,64 A 22,22 0 0 1 95.1,64 L 448,416.9 A 22,22 0 0 1 416.9,448 L 64,95.1 A 22,22 0 0 1 64,64 Z M 256,410 L 198.7,352.7 A 81,81 0 0 1 313.3,352.7 Z M 120.2,274.2 A 192,192 0 0 1 391.8,274.2 L 346.5,319.5 A 128,128 0 0 0 165.5,319.5 Z M 41.7,195.7 A 303,303 0 0 1 470.3,195.7 L 425.0,241.0 A 239,239 0 0 0 87.0,241.0 Z</Geometry>
         <Geometry x:Key="NetMenuCopyIconGeometry">F1 M 196,64 H 388 A 48,48 0 0 1 436,112 V 316 A 48,48 0 0 1 388,364 H 196 A 48,48 0 0 1 148,316 V 112 A 48,48 0 0 1 196,64 Z M 116,144 V 380 A 32,32 0 0 0 148,412 H 348 A 20,20 0 0 1 348,452 H 148 A 72,72 0 0 1 76,380 V 144 A 20,20 0 0 1 116,144 Z</Geometry>
         <Geometry x:Key="NetMenuInfoIconGeometry">F0 M 256,64 A 192,192 0 1 1 255.9,64 Z M 256,140 A 28,28 0 1 0 256.1,140 Z M 234,244 A 22,22 0 0 1 278,244 V 346 A 22,22 0 0 1 234,346 Z</Geometry>
@@ -506,7 +506,7 @@
                                     <Border x:Name="IconBadge" Width="24" Height="24" CornerRadius="12"
                                             VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5"
                                             ctrl:TrayMotion.Scale="1" ctrl:TrayMotion.Background="#20FFFFFF">
-                                        <Viewbox x:Name="MenuIcon" Width="14" Height="14" Stretch="Uniform"
+                                        <Viewbox x:Name="MenuIcon" ctrl:TrayMotion.Opacity="0.45" Width="14" Height="14" Stretch="Uniform"
                                                  RenderTransformOrigin="0.5,0.5"
                                                  VerticalAlignment="Center" HorizontalAlignment="Center">
                                             <Canvas Width="512" Height="512">
@@ -592,6 +592,7 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="MenuIcon" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                                 <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Background" Value="{DynamicResource AccentBrush}"/>
                                 <Setter TargetName="BadgeGlyph" Property="Fill" Value="{DynamicResource AccentForegroundBrush}"/>
                                 <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Scale" Value="1.06"/>
@@ -604,16 +605,19 @@
                                 <Setter Property="Foreground" Value="White"/>
                             </Trigger>
                             <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="MenuIcon" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                                 <Setter TargetName="MenuRow" Property="ctrl:FluidMenuSurface.IsRowActive" Value="True"/>
                                 <Setter Property="Foreground" Value="White"/>
                                 <Setter TargetName="MenuContent" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="MenuIcon" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                                 <Setter TargetName="MenuRow" Property="ctrl:FluidMenuSurface.IsRowActive" Value="True"/>
                                 <Setter Property="Foreground" Value="White"/>
                                 <Setter TargetName="MenuContent" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                             </Trigger>
                             <Trigger Property="IsSubmenuOpen" Value="True">
+                                <Setter TargetName="MenuIcon" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                                 <Setter TargetName="MenuRow" Property="ctrl:FluidMenuSurface.KeepsRowActive" Value="True"/>
                                 <Setter Property="Foreground" Value="White"/>
                                 <Setter TargetName="MenuContent" Property="ctrl:TrayMotion.Opacity" Value="1"/>
@@ -671,7 +675,7 @@
                                 <Border x:Name="IconBadge" Width="24" Height="24" CornerRadius="12"
                                         VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5"
                                         ctrl:TrayMotion.Scale="1" ctrl:TrayMotion.Background="#20FFFFFF">
-                                    <Viewbox x:Name="MenuIcon" Width="14" Height="14" Stretch="Uniform"
+                                    <Viewbox x:Name="MenuIcon" ctrl:TrayMotion.Opacity="0.45" Width="14" Height="14" Stretch="Uniform"
                                              HorizontalAlignment="Center" VerticalAlignment="Center">
                                         <Path x:Name="BadgeGlyph" Width="14" Height="14" Stretch="Uniform" Data="{TemplateBinding Icon}"
                                               Fill="{TemplateBinding Foreground}"/>
@@ -688,16 +692,19 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="MenuIcon" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                                 <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Background" Value="{DynamicResource AccentBrush}"/>
                                 <Setter TargetName="BadgeGlyph" Property="Fill" Value="{DynamicResource AccentForegroundBrush}"/>
                                 <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Scale" Value="1.06"/>
                                 <Setter Property="Foreground" Value="White"/>
                             </Trigger>
                             <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="MenuIcon" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                                 <Setter TargetName="MenuRow" Property="ctrl:FluidMenuSurface.IsRowActive" Value="True"/>
                                 <Setter Property="Foreground" Value="White"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="MenuIcon" Property="ctrl:TrayMotion.Opacity" Value="1"/>
                                 <Setter TargetName="MenuRow" Property="ctrl:FluidMenuSurface.IsRowActive" Value="True"/>
                                 <Setter Property="Foreground" Value="White"/>
                             </Trigger>
@@ -1454,12 +1461,12 @@
                                         <TranslateTransform x:Name="NetworkStatusTranslate" Y="-4"/>
                                     </TransformGroup>
                                 </Border.RenderTransform>
-                                <Viewbox Width="16" Height="16" Stretch="Uniform"
+                                <Viewbox Width="16" Height="16" Stretch="Uniform" Opacity="0.45"
                                          IsHitTestVisible="False"
                                          SnapsToDevicePixels="False"
                                          UseLayoutRounding="False">
                                     <Grid Width="24" Height="24">
-                                        <Canvas x:Name="NetworkWifiGlyph" Width="24" Height="24" Visibility="Visible" Opacity="0.45">
+                                        <Canvas x:Name="NetworkWifiGlyph" Width="24" Height="24" Visibility="Visible">
                                             <Path x:Name="NetworkWifiArc2"
                                                   Data="M 1.96 9.16 A 14.2 14.2 0 0 1 22.04 9.16 L 19.92 11.28 A 11.2 11.2 0 0 0 4.08 11.28 Z"
                                                   Fill="{x:Static svc:UiPalette.PrimaryBrush}"/>
@@ -1484,7 +1491,7 @@
                                                     <!-- Wireless battery icons use this thickness as their stroke reference. -->
                                                     <Path x:Name="NetworkEthernetPath" Canvas.Top="-1.7"
                                                           Data="M4,7 H6 Q6,4.4 8.5,4.4 H15.5 Q18,4.4 18,7 H20 Q24,7 24,11 V19 Q24,23 20,23 H18 V17 A1,1 0 0 0 16,17 V23 H13 V17 A1,1 0 0 0 11,17 V23 H8 V17 A1,1 0 0 0 6,17 V23 H4 Q0,23 0,19 V11 Q0,7 4,7 Z"
-                                                          Fill="{x:Static svc:UiPalette.PrimaryBrush}" Opacity="0.45" StrokeThickness="2.2"/>
+                                                          Fill="{x:Static svc:UiPalette.PrimaryBrush}" StrokeThickness="2.2"/>
                                                 </Canvas>
                                             </Viewbox>
                                             <Path x:Name="NetworkEthernetNoInternetSlash"
@@ -1496,7 +1503,7 @@
                                                   StrokeEndLineCap="Round"/>
                                         </Canvas>
 
-                                        <Canvas x:Name="NetworkOfflineGlyph" Width="24" Height="24" Visibility="Collapsed" Opacity="0.45">
+                                        <Canvas x:Name="NetworkOfflineGlyph" Width="24" Height="24" Visibility="Collapsed">
                                             <Path Data="M 1.96 9.16 A 14.2 14.2 0 0 1 22.04 9.16 L 19.92 11.28 A 11.2 11.2 0 0 0 4.08 11.28 Z M 5.64 12.84 A 9.0 9.0 0 0 1 18.36 12.84 L 16.24 14.96 A 6.0 6.0 0 0 0 7.76 14.96 Z M 12.0 19.2 L 9.31 16.51 A 3.8 3.8 0 0 1 14.69 16.51 Z"
                                                   Fill="#A0FFFFFF"/>
                                             <Path Data="M 4.8 4.8 L 19.2 19.2"
@@ -1520,10 +1527,10 @@
                                         <TranslateTransform x:Name="DisplayStatusTranslate" Y="-4"/>
                                     </TransformGroup>
                                 </Border.RenderTransform>
-                                <Viewbox Width="18" Height="18" IsHitTestVisible="False">
+                                <Viewbox Width="18" Height="18" IsHitTestVisible="False" Opacity="0.45">
                                     <Canvas Width="24" Height="24"><Path Canvas.Top="-0.5"
                                         Data="M5,4 H19 Q21.5,4 21.5,6.5 V15 Q21.5,17.5 19,17.5 H14.2 V19 Q14.2,19.7 15.3,20 H16 Q16.6,20 16.6,21 H7.4 Q7.4,20 8,20 H8.7 Q9.8,19.7 9.8,19 V17.5 H5 Q2.5,17.5 2.5,15 V6.5 Q2.5,4 5,4 Z"
-                                        Fill="{x:Static svc:UiPalette.PrimaryBrush}" Opacity="0.45"/></Canvas>
+                                        Fill="{x:Static svc:UiPalette.PrimaryBrush}"/></Canvas>
                                 </Viewbox>
                             </ctrl:ActionBorder>
 
@@ -1546,10 +1553,10 @@
                                         <TranslateTransform x:Name="UpdateNotificationTranslate" Y="-4"/>
                                     </TransformGroup>
                                 </Border.RenderTransform>
-                                <Viewbox Width="16" Height="16" Stretch="Uniform">
+                                <Viewbox Width="16" Height="16" Stretch="Uniform" Opacity="0.45">
                                     <Canvas Width="512" Height="512">
 
-                                        <Path x:Name="UpdateIconPath" Opacity="0.45"
+                                        <Path x:Name="UpdateIconPath"
                                               Data="M503.58,126.2a16.85,16.85,0,0,0-27.07-4.55L425.36,172.8a11.15,11.15,0,0,1-15.66,0l-22.48-22.48a11.17,11.17,0,0,1,0-15.67L438.1,83.76a16.85,16.85,0,0,0-5.27-27.4c-39.71-17-89.08-7.45-120,23.29-26.81,26.61-34.83,68-22,113.7a11,11,0,0,1-3.16,11.1L114.77,365.1a56.76,56.76,0,1,0,80.14,80.18L357,272.08a11,11,0,0,1,10.9-3.17c45,12,86,4,112.43-22,15.2-15,25.81-36.17,29.89-59.71C514.05,165,511.63,142.76,503.58,126.2Z M437.33,378.41c-13.94-11.59-43.72-38.4-74.07-66.22L297.19,382.8c28.24,30,53.8,57.85,65,70.88l.07.08A30,30,0,0,0,383.72,464l1.1,0a30.11,30.11,0,0,0,21-8.62l.07-.07,33.43-33.37a29.46,29.46,0,0,0-2-43.53Z M118.54,214.55a20.48,20.48,0,0,0-3-10.76,2.76,2.76,0,0,1,2.62-4.22h.06c.84.09,5.33.74,11.7,4.61,4.73,2.87,18.23,12.08,41.73,35.54a34.23,34.23,0,0,0,7.22,22.12l66.23-61.55a33.73,33.73,0,0,0-21.6-9.2,2.65,2.65,0,0,1-.21-.26l-.65-.69L198.1,156.3a28.45,28.45,0,0,1-4-26.11,35.23,35.23,0,0,1,11.78-16.35c5.69-4.41,18.53-9.72,29.44-10.62a52.92,52.92,0,0,1,15.19.94,65.57,65.57,0,0,1,7.06,2.13,15.46,15.46,0,0,0,2.15.63,16,16,0,0,0,16.38-25.06c-.26-.35-1.32-1.79-2.89-3.73a91.85,91.85,0,0,0-9.6-10.36c-8.15-7.36-29.27-19.77-57-19.77a123.13,123.13,0,0,0-46.3,9C121.94,72.45,96.84,93.58,85.3,104.79l-.09.09A222.14,222.14,0,0,0,63.7,129.5,27,27,0,0,0,59,141.27a7.33,7.33,0,0,1-7.71,6.17c-.36,0-.73,0-1.09,0a20.65,20.65,0,0,0-14.59,5.9L6.16,182.05l-.32.32a20.89,20.89,0,0,0-.24,28.72c.19.2.37.39.57.58L53.67,258A21,21,0,0,0,68.32,264a20.65,20.65,0,0,0,14.59-5.9l29.46-28.79A20.51,20.51,0,0,0,118.54,214.55Z">
                                             <Path.Fill>
                                                 <SolidColorBrush x:Name="UpdateIconBrush" Color="{x:Static svc:UiPalette.PrimaryColor}"/>

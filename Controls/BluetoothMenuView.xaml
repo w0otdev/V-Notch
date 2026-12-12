@@ -37,11 +37,11 @@
   <ScrollViewer MaxHeight="286" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
    <ItemsControl x:Name="DevicesList">
     <ItemsControl.ItemTemplate><DataTemplate>
-     <Border Padding="2,8" AutomationProperties.Name="{Binding Description}">
+     <Border x:Name="DeviceRow" Padding="2,8" Background="Transparent" AutomationProperties.Name="{Binding Description}">
       <Grid>
        <Grid.ColumnDefinitions><ColumnDefinition Width="36"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
        <Border x:Name="DeviceBadge" Width="30" Height="30" CornerRadius="15" Background="{DynamicResource AccentBrush}" VerticalAlignment="Center">
-        <Viewbox Width="17" Height="17"><Path x:Name="DeviceGlyph" Data="{Binding Icon}" Fill="{DynamicResource AccentForegroundBrush}" Stretch="Uniform"/></Viewbox>
+        <Viewbox x:Name="DeviceIcon" Width="17" Height="17" ctrl:TrayMotion.Opacity="0.45"><Path x:Name="DeviceGlyph" Data="{Binding Icon}" Fill="{DynamicResource AccentForegroundBrush}" Stretch="Uniform"/></Viewbox>
        </Border>
        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="7,0,9,0">
         <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
@@ -50,6 +50,11 @@
        <TextBlock Grid.Column="2" Text="{Binding Battery}" Foreground="{Binding BatteryBrush}" FontWeight="SemiBold" VerticalAlignment="Center"/>
       </Grid>
      </Border>
+     <DataTemplate.Triggers>
+      <Trigger SourceName="DeviceRow" Property="IsMouseOver" Value="True">
+       <Setter TargetName="DeviceIcon" Property="ctrl:TrayMotion.Opacity" Value="1"/>
+      </Trigger>
+     </DataTemplate.Triggers>
     </DataTemplate></ItemsControl.ItemTemplate>
    </ItemsControl>
   </ScrollViewer>

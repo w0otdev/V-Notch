@@ -8,6 +8,14 @@ namespace VNotch;
 
 public partial class MainWindow
 {
+    private void AttachControlCenterHover(Border button)
+    {
+        if (button.Child is not FrameworkElement glyph) return;
+        double idleOpacity = glyph.Opacity;
+        button.MouseEnter += (_, _) => AnimateIconOpacity(glyph, 1, animate: true);
+        button.MouseLeave += (_, _) => AnimateIconOpacity(glyph, idleOpacity, animate: true);
+    }
+
     private void ApplyControlCenterSettings(NotchSettings? previous)
     {
         EndControlCenterDrag(commit: false);

@@ -218,6 +218,11 @@ public partial class MainWindow : Window
         Func<AudioMixerService>? audioMixerFactory = null, Func<IVolumeService>? volumeFactory = null)
     {
         InitializeComponent();
+        AttachControlCenterHover(BatterySection);
+        AttachControlCenterHover(NetworkStatusButton);
+        AttachControlCenterHover(DisplayStatusButton);
+        AttachControlCenterHover(UpdateNotificationButton);
+        AttachControlCenterHover(SettingsButton);
         // The glyph follows the label in XAML, so a name lookup can miss the first opacity change.
         BatteryPercent.SetBinding(OpacityProperty,
             new System.Windows.Data.Binding(nameof(Opacity)) { Source = BatteryGlyph });
@@ -2210,18 +2215,9 @@ public partial class MainWindow : Window
         };
         Timeline.SetDesiredFrameRate(rotateAnim, fps);
 
-        var opacityAnim = new DoubleAnimation
-        {
-            To = isEnter ? 0.95 : 1.0,
-            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
-            EasingFunction = _easeQuadOut
-        };
-        Timeline.SetDesiredFrameRate(opacityAnim, fps);
-
         SettingsScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsRotate.BeginAnimation(RotateTransform.AngleProperty, rotateAnim, HandoffBehavior.SnapshotAndReplace);
-        SettingsButton.BeginAnimation(OpacityProperty, opacityAnim, HandoffBehavior.SnapshotAndReplace);
     }
 
     #endregion
