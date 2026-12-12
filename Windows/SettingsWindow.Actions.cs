@@ -109,6 +109,32 @@ public partial class SettingsWindow
         await SaveAsync(_settings, ct);
     }
 
+    internal NotchSettings CommitExpandedWidget(string widget)
+    {
+        var snapshot = CommitShellChange(settings => settings.ExpandedWidget = widget);
+        RepopulateWidgetComboPreservingSelection();
+        return snapshot;
+    }
+
+    internal NotchSettings CommitNavTabOrder(string order)
+    {
+        var snapshot = CommitShellChange(settings => settings.NavTabOrder = order);
+        PopulateNavTabsSettings();
+        return snapshot;
+    }
+
+    private NotchSettings CommitShellChange(Action<NotchSettings> update)
+    {
+        var baseline = _editSession.Baseline;
+        var applied = _editSession.Applied;
+        update(baseline);
+        update(applied);
+        update(_settings);
+        _editSession.Commit(baseline);
+        _editSession.Preview(applied);
+        return baseline;
+    }
+
     private bool _hasRevertedLivePreview;
 
     internal void Cancel_Click(object sender, RoutedEventArgs e)

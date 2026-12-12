@@ -103,7 +103,11 @@ public partial class MainWindow : IClockWidgetHost
     #region IClockWidgetHost (adapter onto the shared shell state)
 
     NotchSettings IClockWidgetHost.Settings => _settings;
-    void IClockWidgetHost.SaveSettings() => _settingsService.SaveAsync(_settings).SafeFireAndForget("SETTINGS-SAVE");
+    void IClockWidgetHost.SaveSettings()
+    {
+        var persisted = SettingsPreparation.Active?.CommitExpandedWidget(_settings.ExpandedWidget) ?? _settings;
+        _settingsService.SaveAsync(persisted).SafeFireAndForget("SETTINGS-SAVE");
+    }
 
     private int? _clockResizeGeneration;
     bool IClockWidgetHost.IsAnimating
