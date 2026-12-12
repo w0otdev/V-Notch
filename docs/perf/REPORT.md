@@ -1,3 +1,85 @@
+# Báo cáo hiệu năng — 12/12/2026
+
+- Bắt đầu lúc 17:04:30 UTC+7 trên `perf/overnight-loop` từ `development` tại `cd402de8`.
+- Lượt đầu dừng vì lỗi nền. Sau yêu cầu tiếp tục, đã sửa lỗi Rust và WPF rồi đo lại.
+- Chạy 1/12 vòng, hoàn tác 1 vòng vì vượt 15 phút. Lúc 19:01:33 còn dưới 15 phút.
+- Bản thử giảm thời gian dựng chỉ mục và tìm lần đầu từ 188,34 xuống 34,52 ms. Bản bàn giao dùng mã chỉ mục ban đầu.
+- Đã xác minh kết quả truy vấn trên 20.315 chuỗi. Phần kiểm chứng và theo dõi CI tiếp tục sau hạn tối ưu 19:04:30.
+
+## Đối chiếu trên Windows x64
+
+Số liệu là trung vị ± độ lệch chuẩn mẫu của năm lần đo. Cột cuối dùng bản đã hoàn tác. Xem [mốc đo](baseline.md) và [nhật ký](LOOP.md).
+
+| Chỉ số | Trước vòng 1 | Sau hoàn tác |
+|---|---:|---:|
+| Lần tìm đầu, gồm dựng chỉ mục (ms) | 188,34 ± 14,00 | 154,90 ± 3,24 |
+| 1.016 truy vấn có chỉ mục (ms) | 7,249 ± 0,238 | 5,811 ± 0,179 |
+| Phân tích CHANGELOG.md (ms) | 0,1223 ± 0,0136 | 0,1148 ± 0,0099 |
+| Đổi vi → en (ms) | 1,4818 ± 0,4841 | 0,6778 ± 0,0980 |
+| Loaded lần đầu trong testhost (ms) | 1102,81 ± 63,63 | 1154,66 ± 286,29 |
+| RAM đỉnh testhost (MiB) | 232,44 ± 2,49 | 237,91 ± 2,89 |
+| Trễ lần mở Settings đầu tiên (ms) | 34,00 ± 4,56 | 42,90 ± 10,43 |
+| Trễ lần mở Notch đầu tiên (ms) | 25,10 ± 5,89 | 28,30 ± 8,83 |
+| FFI mỗi truy vấn, tính cả giải phóng | 2 ± 0 | 2 ± 0 |
+| DLL Rust Release (byte) | 19402752 ± 0 | 19402752 ± 0 |
+| Build Rust Release có cache (ms) | 553,69 ± 48,49 | 487,44 ± 13,38 |
+
+Cả hai lần đo ABI dùng cùng DLL có SHA-256 bắt đầu bằng `578614B61182AB1D`. Chênh lệch giữa hai lần phản ánh độ biến động của máy. Phép đo WPF bao gồm testhost và khởi tạo cửa sổ trong tiến trình. RAM đỉnh tăng khoảng 2,35%, thời gian mở cửa sổ và độ trễ UI cũng tăng ở lần đo sau. Một mẫu Loaded lên tới 1.751 ms. Giữa hai lượt có sửa vòng đời Settings và khung thông báo. Các số đo này chưa tách được tác động từng bản sửa.
+
+## Vòng 1 và quyết định hoàn tác
+
+Bản Release đã bật mức tối ưu 3, thin LTO, một codegen unit và strip. Biên FFI cần unwind để chặn panic. Đo qua ABI cho thấy chi phí tập trung ở truy vấn đầu khi Settings dựng chỉ mục từ 17 bộ ngôn ngữ.
+
+Thử dùng lại dạng chữ thường Unicode trong lúc so sánh và gộp nhóm. Bản thử có lần tìm đầu 34,52 ± 0,79 ms, lô truy vấn nóng 7,604 ± 0,768 ms, DLL 19.401.728 byte, 2 lượt gọi FFI. Mã băm kết quả khớp trên tất cả truy vấn. Rust đạt 1.088 test kể cả ca Unicode mới. Hoàn tất đo sau 16 phút 14 giây. Đã đảo phần thay đổi chưa commit, gồm test riêng của thử nghiệm. Trung vị truy vấn nóng tăng 4,9%, nằm trong dao động của lô đo sau.
+
+## Các commit sửa nền được giữ
+
+- `82b89596` áp dụng cùng giới hạn độ mờ khi gán thuộc tính và khi tải cấu hình.
+- `db9d575f` rút gọn các hàm native và sửa cách diễn đạt assertion để qua Clippy nghiêm ngặt.
+- `fda3d37b` tôn trọng lựa chọn tắt quy đổi tiền tệ khi dịch trực tiếp.
+- `084b1dba` giữ nội dung soạn thảo Spotlight khi WPF đóng cửa sổ con trước cửa sổ chủ.
+- `170094aa` đợi cửa sổ chính có thể làm chủ trước khi tạo Settings ẩn.
+- `4540a3ec` khởi tạo kích thước và đồng bộ khung đầu của thông báo thay thế.
+- `fe6bcd8f` đồng bộ độ mờ của phần trăm pin và biểu tượng ngay khi khởi tạo.
+
+Commit `822fb4a0` chứa sáu tệp giao diện và test đã thay đổi trước lúc bắt đầu. Commit này đã có trên nhánh con khi sửa nền.
+
+## Kiểm chứng
+
+Lượt đầu lỗi giới hạn độ mờ tại `idle_options_survive_reload_and_follow_the_selected_mode`, Clippy và rustfmt. Sau khi sửa Rust, bộ .NET đạt 4.100/4.110. Tái hiện được cửa sổ Settings còn sót bằng cách chạy nhóm hover trước nhóm đóng Settings. Sau các bản sửa, cả 55 ca hồi quy đều đạt.
+
+Sau hoàn tác, bản Release Rust và bản test-hooks đều build thành công. 1.087 test Rust, Clippy (workspace và test-hooks), rustfmt, 93 test pipeline và kiểm tra export hai DLL đều đạt. Chạy lại ABI trên DLL vừa build cho cùng mã băm kết quả, lần tìm đầu 171,00 ± 5,69 ms.
+
+Lượt .NET tiếp theo đạt 4.111/4.112. Test độ mờ pin phát hiện nhãn giữ độ mờ 1 khi biểu tượng giảm còn 0,45. Đã tái hiện trước khung hình đầu, sửa liên kết WPF ở `fe6bcd8f` và xác nhận 15/15 test pin cùng 18/18 test Performance và ArchitectureScale đạt. Build .NET Release với cảnh báo coi như lỗi đạt 0 cảnh báo, 0 lỗi. Số đo WPF trong bảng được ghi trước khi sửa liên kết pin.
+
+## Cần duyệt
+
+Có thể dành một lượt riêng cho bản thử chỉ mục với phép đo xen kẽ hai DLL và đo RAM trong lúc dựng chỉ mục. Giữ nguyên mô hình khóa, thứ tự nhóm, quy tắc Unicode và cơ chế xử lý panic khi so sánh.
+
+## Chạy lại
+
+Từ thư mục gốc trên Windows x64, dùng cache đã restore của dự án, Python 3, PowerShell và các toolchain hiện có. Chạy riêng từng lệnh đo khi máy rảnh. Script WPF tạo thư mục tạm và registry riêng trong `artifacts/`.
+
+```powershell
+cargo build --offline --locked --manifest-path rust/Cargo.toml --release -p vnotch-ffi -p vnotch-uninstall
+cargo build --offline --locked --manifest-path rust/Cargo.toml --release -p vnotch-ffi --features test-hooks --target-dir rust/target/test-hooks -j 6 -q
+dotnet build Tools/TestSupport/PerfSandboxHook/PerfSandboxHook.csproj -c Release --no-restore
+dotnet build V-Notch.sln -c Release --no-restore -warnaserror -v:q -nr:false -p:DebugType=portable -p:DebugSymbols=true
+python docs/perf/measure_native.py
+& ./docs/perf/Measure-Window.ps1
+$durations = foreach ($sample in 1..5) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    cargo build --offline --locked --manifest-path rust/Cargo.toml --release -p vnotch-ffi -p vnotch-uninstall -q
+    if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+    $timer.Elapsed.TotalMilliseconds
+}
+$durations | ConvertTo-Json
+```
+
+Script Python nhận đường dẫn DLL tùy chọn để so sánh hai bản. Dùng giá trị giữa sau khi sắp xếp năm mẫu và độ lệch chuẩn với mẫu số 4.
+
+---
+
 # Báo cáo sửa nền và push — 09/12/2026
 
 ## Trạng thái hiện tại — tóm tắt 5 dòng
