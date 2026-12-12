@@ -13,6 +13,29 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class AppNotificationMotionTests
 {
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void MusicChangesHonorTheirOwnNotificationSwitch(bool enabled, bool pendingMetadata) => SharedStaTestRunner.RunAsync(async () =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var settings = Get<NotchSettings>(window, "_settings");
+        settings.ShowSystemNotifications = false;
+        settings.ShowMusicNotifications = enabled;
+        window.ApplyMediaUpdate(new MediaInfo { CurrentTrack = "First", CurrentArtist = "Artist", IsPlaying = true, IsAnyMediaPlaying = true });
+        Assert.False(window.IsAppNotificationBannerActive);
+        if (pendingMetadata)
+        {
+            window.ApplyMediaUpdate(new MediaInfo { IsMetadataPending = true, IsPlaying = true, IsAnyMediaPlaying = true });
+            Assert.False(window.IsAppNotificationBannerActive);
+        }
+        window.ApplyMediaUpdate(new MediaInfo { CurrentTrack = "Second", CurrentArtist = "Artist", IsPlaying = true, IsAnyMediaPlaying = true });
+        Assert.Equal(enabled, window.IsAppNotificationBannerActive);
+        if (enabled) Assert.Equal("Second", window.AppNotificationTitleText.Text);
+    });
+
     [Fact]
     public void ContentAppearsImmediatelyWithTheMainViewOpeningMotion() => SharedStaTestRunner.RunAsync(async ct =>
     {

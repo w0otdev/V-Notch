@@ -16,7 +16,7 @@ public partial class MainWindow
 {
     private const string ThumbAnimLogTag = "THUMB-ANIM";
     private readonly MediaUpdateQueue _mediaUpdates;
-
+    private string _lastMusicTrackIdentity = "";
     private ImageSource? _pendingFlipThumbnail;
     private int _thumbnailSwitchGeneration = 0;
     private int _compactThumbnailAnimationGeneration = 0;
@@ -131,8 +131,24 @@ public partial class MainWindow
         UpdateProgressTracking(info);
         UpdateMusicCompactMode(info);
 
-        MusicViz.TrackId = info?.GetSignature() ?? "";
-        MusicViz.IsPlaying = info?.IsPlaying ?? false;
+        MusicViz.TrackId = info.GetSignature();
+        MusicViz.IsPlaying = info.IsPlaying;
+
+        if (isThumbnailOnlyUpdate || info.IsMetadataPending) return;
+        string previousTrack = _lastMusicTrackIdentity;
+        _lastMusicTrackIdentity = result.HasRealTrack ? result.TrackIdentity : "";
+        if (previousTrack.Length > 0 && previousTrack != _lastMusicTrackIdentity &&
+            result.IsNewTrack && result.HasRealTrack && info.IsPlaying && _settings.ShowMusicNotifications)
+        {
+            PresentAppNotificationBanner(new AppNotificationInfo
+            {
+                AppId = info.SourceAppId,
+                AppName = result.RenderedSource,
+                Title = result.DisplayText.Title,
+                Body = result.DisplayText.Artist,
+                AppIcon = info.Thumbnail
+            }, isQuotaAlert: false, isMusic: true);
+        }
     }
 
     private bool TryMergeIncomingMediaState(MediaInfo info, bool isThumbnailOnlyUpdate)

@@ -26,8 +26,9 @@ public partial class MainWindow
     private UiScheduledTimer? _appNotificationDismissTimer;
     private long _appNotificationDismissDeadline;
     private int _appNotificationRemainingMs;
+    private bool _isMusicNotification;
     private bool _isAiQuotaNotification;
-    private bool AutoDismissAppNotification => _isAiQuotaNotification || _settings.AutoDismissNotifications;
+    private bool AutoDismissAppNotification => _isAiQuotaNotification || _isMusicNotification || _settings.AutoDismissNotifications;
 
     internal bool IsAppNotificationBannerActive => _isAppNotificationBannerVisible;
 
@@ -64,12 +65,14 @@ public partial class MainWindow
     }
 
     private void PresentAppNotificationBanner(AppNotificationInfo? notification, bool isQuotaAlert,
-        System.Collections.Generic.IReadOnlyList<VNotch.Models.AiQuotaAlert>? quotaAlerts = null)
+        System.Collections.Generic.IReadOnlyList<VNotch.Models.AiQuotaAlert>? quotaAlerts = null, bool isMusic = false)
     {
-        if (notification == null || _cleanedUp || (!isQuotaAlert && !_settings.ShowSystemNotifications)) return;
+        if (notification == null || _cleanedUp || (!isQuotaAlert && !isMusic && !_settings.ShowSystemNotifications)) return;
+        if (isMusic && _isAppNotificationBannerVisible && !_isMusicNotification) return;
         if (!_isNotchVisible || _isGreetingActive || _isExpanded || _isAnimating || IsCountdownCompletionVisualActive) return;
 
         _isAiQuotaNotification = isQuotaAlert;
+        _isMusicNotification = isMusic;
         WakeFromIdle();
         int generation = ++_appNotificationGeneration;
         bool replacing = _isAppNotificationBannerVisible;

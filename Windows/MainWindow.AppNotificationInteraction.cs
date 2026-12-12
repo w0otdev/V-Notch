@@ -201,7 +201,7 @@ public partial class MainWindow
     {
         if (!_isAppNotificationBannerVisible || _isAppNotificationBannerExiting || _activeAppNotification is not { } active)
             return;
-        if (_isAiQuotaNotification)
+        if (_isAiQuotaNotification || _isMusicNotification)
         {
             BeginAppNotificationDismiss(0, keyboard);
             return;
