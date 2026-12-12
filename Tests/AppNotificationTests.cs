@@ -12,6 +12,16 @@ namespace VNotch.Tests;
 public sealed class AppNotificationTests
 {
     [Fact]
+    public void DisabledNotificationsDoNotSubscribeAtStartup()
+    {
+        using var service = new AppNotificationService(() => false);
+        service.Start();
+        var subscription = typeof(AppNotificationService).GetField("_subscription",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.Null(subscription!.GetValue(service));
+    }
+
+    [Fact]
     public void NativeFilterNormalizesTextExtractsAumidAndDeduplicates()
     {
         AppNotificationService.ResetNativeState();

@@ -145,6 +145,9 @@ impl NotificationInner {
         else {
             return;
         };
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
         let now_ms = unix_now_ms();
         if !self.seeded.swap(true, Ordering::AcqRel) {
             self.seed_winrt_toasts(list, now_ms);
@@ -239,9 +242,11 @@ impl NotificationMonitorHost {
                 self.inner.wake.notify_one();
             }
         } else {
-            self.inner.seeded.store(false, Ordering::Release);
-            self.inner.ring.lock().reset();
-            self.inner.recent.lock().clear();
+            // Dropping the actor also removes its WinRT NotificationChanged handler.
+            if let Some(worker) = self.worker_abort.lock().take() {
+                worker.abort();
+            }
+            self.reset_state();
         }
     }
 
@@ -279,7 +284,7 @@ impl NotificationMonitorHost {
     /// Schedules a cancel-safe background `1100 ms` `UserNotificationListener` poll loop.
     pub fn try_schedule_restart(&self) {
         let mut guard = self.worker_abort.lock();
-        if guard.is_some() || self.cancel.is_cancelled() {
+        if !self.is_enabled() || guard.is_some() || self.cancel.is_cancelled() {
             return;
         }
         let Ok(rt) = shared_runtime() else {
@@ -662,4 +667,22 @@ fn try_read_aumid_logo(aumid: &str) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; usize::try_from(loaded).ok()?];
     reader.ReadBytes(&mut buf).ok()?;
     Some(buf)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_monitor_releases_the_worker_and_stays_idle() -> Result<(), vnotch_core::VnCoreError>
+    {
+        let monitor = NotificationMonitorHost::new();
+        let task = shared_runtime()?.spawn(std::future::pending::<()>());
+        *monitor.worker_abort.lock() = Some(task.abort_handle());
+        monitor.set_enabled(false);
+        assert!(monitor.worker_abort.lock().is_none());
+        monitor.try_schedule_restart();
+        assert!(monitor.worker_abort.lock().is_none());
+        Ok(())
+    }
 }

@@ -233,18 +233,16 @@ public sealed partial class AppNotificationService : IDisposable
         public bool IsMultilineBody { get; set; }
     }
 
-    public void Start()
+    public void Start() => SetEnabled(_isEnabledCheck());
+
+    internal void SetEnabled(bool enabled)
     {
         lock (_listenerGate)
         {
-            if (_disposed || _started)
-            {
-                return;
-            }
-
-            _started = true;
-            _subscription ??= _session.Subscribe(OnSessionEvent);
-            _handle.SetEnabled(true);
+            if (_disposed || _started == enabled) return;
+            if (enabled) _subscription ??= _session.Subscribe(OnSessionEvent);
+            _handle.SetEnabled(enabled);
+            _started = enabled;
         }
     }
 

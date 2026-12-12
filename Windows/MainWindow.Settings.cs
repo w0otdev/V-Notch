@@ -233,6 +233,8 @@ public partial class MainWindow
         _batteryModule.SelectSource(_settings.BatteryDeviceId);
         if (oldSettings == null || oldSettings.EnablePrivacyIndicators != _settings.EnablePrivacyIndicators)
             ApplyPrivacyIndicatorSettings();
+        if (oldSettings == null || oldSettings.ShowSystemNotifications != _settings.ShowSystemNotifications)
+            _appNotificationService?.SetEnabled(_settings.ShowSystemNotifications);
         _mediaService.KeepPinnedOnTrackChange = _settings.KeepMediaPinnedOnTrackChange;
         if (oldSettings == null || oldSettings.EnableBrowserUrlInspection != _settings.EnableBrowserUrlInspection)
         {
