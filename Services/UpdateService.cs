@@ -199,7 +199,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
 
         if (!_hasTestHttpHook && !NetworkPrivacy.Current.IsAllowed(NetworkFeature.Updates))
         {
-            NotifyUpdateCheckCompleted(null);
+            NotifyUpdateCheckCompleted(null, includePrereleases);
             return null;
         }
 
@@ -237,7 +237,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
                 _checkLock.Release();
             }
 
-            NotifyUpdateCheckCompleted(result);
+            NotifyUpdateCheckCompleted(result, includePrereleases);
         }
     }
 
@@ -738,7 +738,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
     }
 
-    private void NotifyUpdateCheckCompleted(UpdateInfo? result)
+    private void NotifyUpdateCheckCompleted(UpdateInfo? result, bool includePrereleases)
     {
         if (_disposed)
         {
@@ -752,6 +752,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
 
         UpdateInfo? arg = result is not null ? Clone(result) : null;
+        if (arg != null) arg.CheckedWithPrereleases = includePrereleases;
         foreach (Delegate d in handlers)
         {
             try

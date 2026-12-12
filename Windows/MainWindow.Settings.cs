@@ -27,13 +27,7 @@ public partial class MainWindow
         var settingsWindow = SettingsPreparation.Take();
         SettingsPreparation.Active = settingsWindow;
 
-        settingsWindow.UpdateDetected += (_, updateInfo) =>
-        {
-            Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
-            {
-                SetAvailableUpdate(updateInfo);
-            }));
-        };
+        settingsWindow.UpdateDetected += (_, updateInfo) => SetAvailableUpdate(updateInfo);
 
         settingsWindow.TranslationPreviewRequested += () => _liveTranslation?.OpenFromClipboard();
         if (showTranslation) settingsWindow.NavigateToTranslation();
@@ -49,10 +43,6 @@ public partial class MainWindow
             }
             PlayNotchReturnBounce();
             ScheduleDesktopLayerDemotionIfIdle();
-            if (_updateService?.LatestUpdateInfo is { IsNewerVersion: true } update)
-            {
-                SetAvailableUpdate(update);
-            }
             // Prepare again on hover/focus intent, not while returning to compact idle.
             ServicePrewarmer.ScheduleWorkingSetTrim();
         };
@@ -195,7 +185,9 @@ public partial class MainWindow
                 HideUpdateNotification();
             }
         }
-        if ((autoCheckUpdatesChanged || updateChannelChanged) && newSettings.AutoCheckUpdates)
+        if (autoCheckUpdatesChanged || oldSettings.EnableLocalOnlyMode != newSettings.EnableLocalOnlyMode)
+            System.Threading.Interlocked.Increment(ref _updateCheckGeneration);
+        if ((autoCheckUpdatesChanged || updateChannelChanged || oldSettings.EnableLocalOnlyMode != newSettings.EnableLocalOnlyMode) && newSettings.AutoCheckUpdates)
         {
             CheckForUpdatesAsync().SafeFireAndForget("SETTINGS-AUTOCHECK-ENABLED");
         }
