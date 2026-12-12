@@ -637,7 +637,7 @@ public partial class SpotlightWindow
         if (_aiMode) RefreshAiPanel();
     }
 
-    private void CancelAiRequest()
+    private void CancelAiRequest(bool saveHistory = true)
     {
         HideAiThinking();
         var cts = _aiRequest;
@@ -651,7 +651,7 @@ public partial class SpotlightWindow
             _aiHistory.RemoveAt(_aiHistory.Count - 1);
             if (string.IsNullOrEmpty(SearchBox.Text)) SearchBox.Text = pending.Content;
         }
-        SaveAiHistory();
+        if (saveHistory) SaveAiHistory();
         SetAiStatus("spotlight.ai.cancelled");
         RenderAiHistory();
         if (_aiMode) RefreshAiPanel();

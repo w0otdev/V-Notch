@@ -66,6 +66,31 @@ public sealed class SpotlightAiPresentationTests
             }
         });
 
+    [Fact]
+    public void ReenablingHistoryCancelsPrivateTurnWithoutPersistingIt() => Run(true, async ct =>
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var ai = new SpotlightAiService((_, token, _) => CancelStreamAsync(started, () => { }, token));
+        var settings = Settings();
+        using var fixture = new SpotlightWindowFixture(settings, ai);
+        var window = fixture.Window;
+        window.ShowSpotlight();
+        Invoke(window, "ToggleAiMode");
+        Set(window, "_aiConversationProvider", "OpenAI");
+        Set(window, "_aiConversationModel", "test-model");
+        Field<List<SpotlightAiMessage>>(window, "_aiHistory").Add(new("assistant", "private reply"));
+        window.SearchBox.Text = "private follow-up";
+        var sending = (Task)Invoke(window, "SendAiAsync")!;
+        await started.Task.WaitAsync(ct);
+        string id = Field<string>(window, "_chatId");
+        settings.SaveAiChatHistory = true;
+        window.ApplySettings(settings);
+        await sending.WaitAsync(ct);
+        await window.FlushPersistenceAsync();
+        Assert.Null(await fixture.ChatStore.LoadAsync(id));
+        Assert.Empty(Field<List<SpotlightAiMessage>>(window, "_aiHistory"));
+    });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
