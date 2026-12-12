@@ -662,9 +662,7 @@ impl MediaEngineHost {
         );
         let is_pinned = self.update_pin_on_winner(winner, same_session_switch);
         let yt_id = self.resolve_youtube_video_id(winner, (plat, &clean_title), windows);
-        let is_pip = windows.iter().any(|w| {
-            is_pip_title(&w.title) && matches_source_process(&winner.source_app_id, &w.process_name)
-        });
+        let is_pip = source_has_pip(&winner.source_app_id, windows);
         let mut snap = build_winner_snapshot(
             winner,
             plat,
@@ -1132,6 +1130,13 @@ fn apply_switch_hysteresis_idx(
 }
 
 #[cfg(all(windows, not(miri)))]
+fn source_has_pip(source_app_id: &str, windows: &[VisibleWindowInfo]) -> bool {
+    windows.iter().any(|window| {
+        is_pip_title(&window.title) && matches_source_process(source_app_id, &window.process_name)
+    })
+}
+
+#[cfg(all(windows, not(miri)))]
 fn detect_yt_windows(windows: &[VisibleWindowInfo], clean_title: &str) -> (bool, bool) {
     let has_yt = windows
         .iter()
@@ -1297,7 +1302,7 @@ mod tests {
         host.apply_winner_snapshot(&track, &[other], 638_700_000_000_000_000);
         let snap = host.snapshot.read();
         assert!(!snap.is_picture_in_picture);
-        assert!(snap.youtube_video_id.is_empty());
+        assert_eq!(snap.youtube_video_id, "");
         Ok(())
     }
 

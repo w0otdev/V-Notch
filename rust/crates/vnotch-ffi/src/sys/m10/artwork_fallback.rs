@@ -80,6 +80,15 @@ pub(crate) fn resolve_fallback_url_blocking(
     {
         return thumbnail_url(&id);
     }
+    resolve_online_artwork(req, platform, title, &windows)
+}
+
+fn resolve_online_artwork(
+    req: &ArtworkResolveRequest,
+    platform: MediaPlatform,
+    title: &str,
+    windows: &[super::VisibleWindowInfo],
+) -> String {
     let Ok(rt) = runtime() else {
         return String::new();
     };
@@ -92,7 +101,7 @@ pub(crate) fn resolve_fallback_url_blocking(
             .and_then(|key| rt.block_on(search_youtube(client, title, &req.artist, key)))
             .map_or_else(String::new, |id| thumbnail_url(&id));
     }
-    let browser_sc = find_browser_url(&windows, title, extract_track_url);
+    let browser_sc = find_browser_url(windows, title, extract_track_url);
     let primary_artist = strip_playlist_artist_suffix(req.artist.trim());
     rt.block_on(resolve_soundcloud_artwork(
         client,

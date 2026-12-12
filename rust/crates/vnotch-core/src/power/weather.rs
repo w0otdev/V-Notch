@@ -519,7 +519,7 @@ mod tests {
         assert_eq!(weather_icon(61, true), weather_icon(82, false));
         assert_ne!(weather_icon(61, true), weather_icon(75, true));
         assert_ne!(weather_icon(95, true), weather_icon(3, true));
-        assert!(!weather_icon(-1, false).is_empty());
+        assert_ne!(weather_icon(-1, false), "");
     }
 
     #[test]

@@ -319,7 +319,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_matching_sources_and_tab_titles_can_supply_urls() {
+    fn matches_the_source_executable_without_its_extension() {
+        assert!(matches_source_process("chrome.exe", "chrome"));
+        assert!(!matches_source_process("msedge.exe", "chrome"));
+    }
+
+    #[test]
+    fn only_matching_tab_titles_can_supply_urls() {
         let result = BrowserChromeResult {
             address: "https://youtu.be/aaaaaaaaaaa".into(),
             url: "https://youtu.be/aaaaaaaaaaa".into(),
@@ -337,8 +343,6 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(matches_source_process("chrome.exe", "chrome"));
-        assert!(!matches_source_process("msedge.exe", "chrome"));
         assert_eq!(
             unique_url(
                 result

@@ -160,26 +160,8 @@ impl YoutubeParseKind {
 #[must_use]
 pub fn extract_youtube_video_id_with_mode(input: &str, mode: i32) -> Option<String> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || (mode == 3 && !has_youtube_host(trimmed)) {
         return None;
-    }
-    if mode == 3 {
-        let address = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .unwrap_or(trimmed);
-        let (host, _) = address.split_once('/')?;
-        if !["youtube.com", "youtube-nocookie.com", "youtu.be"]
-            .into_iter()
-            .any(|domain| {
-                host == domain
-                    || host
-                        .strip_suffix(domain)
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-            })
-        {
-            return None;
-        }
     }
     if mode >= 2 && mode != 3 && is_valid_video_id(trimmed) {
         return Some(trimmed.to_string());
@@ -197,6 +179,24 @@ pub fn extract_youtube_video_id_with_mode(input: &str, mode: i32) -> Option<Stri
         }
     }
     None
+}
+
+fn has_youtube_host(input: &str) -> bool {
+    let address = input
+        .strip_prefix("https://")
+        .or_else(|| input.strip_prefix("http://"))
+        .unwrap_or(input);
+    let Some((host, _)) = address.split_once('/') else {
+        return false;
+    };
+    ["youtube.com", "youtube-nocookie.com", "youtu.be"]
+        .into_iter()
+        .any(|domain| {
+            host == domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
 }
 
 const fn youtube_url_prefixes(mode: i32) -> &'static [&'static str] {

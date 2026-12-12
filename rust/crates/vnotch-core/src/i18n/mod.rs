@@ -717,7 +717,8 @@ impl TranslationIndex {
 pub fn find_translations_in_index(index: &TranslationIndex, text: &str) -> Vec<String> {
     let norm = text.to_lowercase();
     match index.by_norm.get(norm.as_str()) {
-        Some(&list_id) if !index.lists[list_id as usize].is_empty() => index.lists[list_id as usize]
+        Some(&list_id) if !index.lists[list_id as usize].is_empty() => index.lists
+            [list_id as usize]
             .iter()
             .map(|&id| index.pool[id as usize].to_string())
             .collect(),
@@ -868,12 +869,18 @@ mod tests {
 
         let idx = build_translation_index(&[&en, &vi]);
         // "Đóng" keeps the original group list; only "close" was widened.
-        assert_eq!(find_translations_in_index(&idx, "đóng"), vec!["Close", "Đóng"]);
+        assert_eq!(
+            find_translations_in_index(&idx, "đóng"),
+            vec!["Close", "Đóng"]
+        );
         assert_eq!(
             find_translations_in_index(&idx, "close"),
             vec!["Close", "Đóng", "Shut"]
         );
-        assert_eq!(find_translations_in_index(&idx, "shut"), vec!["Shut", "Close"]);
+        assert_eq!(
+            find_translations_in_index(&idx, "shut"),
+            vec!["Shut", "Close"]
+        );
         assert_eq!(find_translations_in_index(&idx, "open"), vec!["Open"]);
     }
 
