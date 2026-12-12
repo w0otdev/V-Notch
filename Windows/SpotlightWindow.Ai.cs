@@ -358,7 +358,15 @@ public partial class SpotlightWindow
 
     private async Task SendAiAsync()
     {
-        await _historyLoadTask;
+        string submitted = SearchBox.Text;
+        if (!_aiMode || _aiRequest != null || string.IsNullOrWhiteSpace(submitted)) return;
+
+        string chatId = _chatId;
+        var historyLoad = _historyLoadTask;
+        int generation = _animationGeneration;
+        await historyLoad;
+        if (historyLoad != _historyLoadTask || chatId != _chatId || generation != _animationGeneration ||
+            _isClosing || SearchBox.Text != submitted) return;
         if (!TryPrepareAiTurn(out var settings, out string prompt, out var pending)) return;
 
         using var cts = _chatSession.BeginRequest();

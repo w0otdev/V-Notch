@@ -74,6 +74,32 @@ public sealed class SpotlightAiPresentationTests
             }
         });
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("first")]
+    public void PendingHistoryCannotSubmitEditedInput(string initial) => Run(true, async ct =>
+    {
+        bool sent = false;
+        using var ai = new SpotlightAiService((_, token, _) =>
+        {
+            sent = true;
+            return SingleChunkAsync("reply", token);
+        });
+        using var fixture = new SpotlightWindowFixture(Settings(), ai);
+        var window = fixture.Window;
+        window.ShowSpotlight();
+        Invoke(window, "ToggleAiMode");
+        var history = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Set(window, "_historyLoadTask", history.Task);
+        window.SearchBox.Text = initial;
+        var sending = (Task)Invoke(window, "SendAiAsync")!;
+        window.SearchBox.Text = "edited";
+        history.SetResult();
+        await sending.WaitAsync(ct);
+        Assert.False(sent);
+        Assert.Equal("edited", window.SearchBox.Text);
+    });
+
     [Fact]
     public void ReenablingHistoryCancelsPrivateTurnWithoutPersistingIt() => Run(true, async ct =>
     {
