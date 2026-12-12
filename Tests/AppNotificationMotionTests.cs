@@ -77,6 +77,37 @@ public sealed class AppNotificationMotionTests
     });
 
     [Fact]
+    public void EntranceSettlesWithoutOvershootingOrReversing() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        window.ShowAppNotification(Notification());
+        double targetWidth = Get<double>(window, "_appNotificationBaseWidth");
+        double targetHeight = Get<double>(window, "_appNotificationBaseHeight");
+        var shell = window.NotchBorder;
+        var scale = window.AppNotificationBannerScale;
+        var slide = window.AppNotificationBannerTranslate;
+        double width = shell.Width, height = shell.Height;
+        double scaleX = scale.ScaleX, scaleY = scale.ScaleY, offsetY = slide.Y;
+
+        await WpfFrameWaiter.UntilAsync(() =>
+        {
+            Assert.InRange(shell.Width, width, targetWidth);
+            Assert.InRange(shell.Height, height, targetHeight);
+            Assert.InRange(scale.ScaleX, scaleX, 1);
+            Assert.InRange(scale.ScaleY, scaleY, 1);
+            Assert.InRange(slide.Y, offsetY, 0);
+            width = shell.Width;
+            height = shell.Height;
+            scaleX = scale.ScaleX;
+            scaleY = scale.ScaleY;
+            offsetY = slide.Y;
+            return !DependencyPropertyHelper.GetValueSource(shell, FrameworkElement.WidthProperty).IsAnimated &&
+                width == targetWidth && height == targetHeight && scaleX == 1 && scaleY == 1 && offsetY == 0;
+        }, "notification shell and content reach their resting bounds together", ct);
+    });
+
+    [Fact]
     public void HoverDuringEntranceKeepsTheSameSizeAndNeverFloatsTheContent() => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = CreateFixture();
@@ -355,7 +386,7 @@ public sealed class AppNotificationMotionTests
             window.UpdateAppNotificationInteraction(new Point(28, 10), 200);
             Assert.Equal(0, window.AppNotificationIconRotate.Angle);
             var keyboard = new KeyEventArgs(Keyboard.PrimaryDevice, new TestPresentationSource(), 0, Key.Escape)
-                { RoutedEvent = Keyboard.KeyDownEvent };
+            { RoutedEvent = Keyboard.KeyDownEvent };
             window.AppNotificationBanner.RaiseEvent(keyboard);
             Assert.False(window.IsAppNotificationBannerActive);
             Assert.Equal(Visibility.Collapsed, window.AppNotificationBanner.Visibility);
@@ -407,7 +438,7 @@ public sealed class AppNotificationMotionTests
     });
 
     private static AppNotificationInfo Notification() => new()
-        { AppName = "Test notification app", Title = "Your download is ready", Body = "Open the application to continue." };
+    { AppName = "Test notification app", Title = "Your download is ready", Body = "Open the application to continue." };
     private static GreetingAcceptanceTests.MainWindowFixture CreateFixture(bool autoDismiss = false) => new("en", greeting: false,
         configureSettings: settings =>
         {

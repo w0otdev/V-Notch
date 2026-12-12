@@ -11,10 +11,15 @@ public partial class MainWindow
 {
     private const int NotificationFeedbackMs = 90;
     private const int NotificationTransitionMs = 240;
-    private const int NotificationOpenMs = 420;
+    private const int NotificationHoverLiftMs = 420;
+    // Match Control Center's 30/42 motion and opacity rates at its 200/350 playback speed.
+    // The Rust-backed critical spring covers 12 time constants over one WPF animation.
+    private const int NotificationOpenMs = 700;
+    private const int NotificationFadeInMs = 500;
     private const int NotificationCloseMs = 280;
     private const int NotificationAxisLeadMs = 32;
     private const double NotificationTuckedScale = .96;
+    private const double NotificationEntranceY = -4;
     private const double NotificationTuckedY = -8;
 
     private static DoubleAnimationUsingKeyFrames AppNotificationMotion(double from, double to, int milliseconds,
@@ -75,7 +80,7 @@ public partial class MainWindow
             SetAppNotificationOpacity(AppNotificationBanner, 0);
             if (!AnimationConfig.ReduceMotion)
             {
-                SetAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, NotificationTuckedY);
+                SetAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, NotificationEntranceY);
                 SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleXProperty, NotificationTuckedScale);
                 SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleYProperty, NotificationTuckedScale);
             }
@@ -86,8 +91,8 @@ public partial class MainWindow
             AppNotificationProgressReveal.BeginAnimation(ScaleTransform.ScaleXProperty, MakeCompactNotificationEntrance(0, 1));
         }
         if (!_isAiQuotaNotification) TransitionAppNotificationBlurCover(entering: true);
-        AnimateAppNotificationOpacity(AppNotificationBanner, 1, NotificationTransitionMs, easing: _easeAppleOut);
-        AnimateAppNotificationPose(1, 0, 360, _easeSoftSpring);
+        AnimateAppNotificationOpacity(AppNotificationBanner, 1, NotificationFadeInMs, easing: _easeMoveSpring);
+        AnimateAppNotificationPose(1, 0, NotificationOpenMs, _easeMoveSpring);
         AppNotificationHoverSurface.Visibility = Visibility.Visible;
         AnimateAppNotificationHoverFeedback();
     }
@@ -128,12 +133,13 @@ public partial class MainWindow
         }
         // Both axes land together. Width leads on the way out of the notch and trails on the way back in.
         bool closing = _isAppNotificationBannerExiting;
+        IEasingFunction easing = closing ? _easeAppleInOut : _easeMoveSpring;
         int widthDelay = closing ? NotificationAxisLeadMs : 0;
         int heightDelay = closing ? 0 : NotificationAxisLeadMs;
         var widthMotion = MakeAnim(fromWidth, width, TimeSpan.FromMilliseconds(milliseconds - widthDelay),
-            closing ? _easeAppleInOut : _easeSoftSpring, TimeSpan.FromMilliseconds(widthDelay));
+            easing, TimeSpan.FromMilliseconds(widthDelay));
         var heightMotion = MakeAnim(fromHeight, height, TimeSpan.FromMilliseconds(milliseconds - heightDelay),
-            closing ? _easeAppleInOut : _easeMoveSpring, TimeSpan.FromMilliseconds(heightDelay));
+            easing, TimeSpan.FromMilliseconds(heightDelay));
         heightMotion.Completed += (_, _) =>
         {
             if (morph != _appNotificationMorphGeneration) return;

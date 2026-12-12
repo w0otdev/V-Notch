@@ -307,7 +307,7 @@ public partial class MainWindow
         if (_isAiQuotaNotification) return;
 
         bool lifted = hovered && !pressed && !dragging && !AnimationConfig.ReduceMotion;
-        int motionMs = pressed || dragging ? NotificationFeedbackMs : lifted ? NotificationOpenMs : NotificationTransitionMs;
+        int motionMs = pressed || dragging ? NotificationFeedbackMs : lifted ? NotificationHoverLiftMs : NotificationTransitionMs;
         IEasingFunction ease = pressed || dragging ? _easeAppleOut : lifted ? _easeThumbSpring : _easeMoveSpring;
         double lightOpacity = pressed && !AnimationConfig.ReduceMotion ? .65 : lifted ? .35 : 0;
         AnimateAppNotificationOpacity(AppNotificationHoverLight, lightOpacity, fadeMs, easing: _easeUiOut);
