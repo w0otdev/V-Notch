@@ -639,7 +639,7 @@ impl Default for NotchSettings {
             interaction_sound_volume: 0.55,
             last_run_version: String::new(),
             accent_color: "default".to_owned(),
-            idle_widget: "time".to_owned(),
+            idle_widget: "none".to_owned(),
             notch_fill_color: DEFAULT_FILL.to_owned(),
             enable_notch_border: false,
             notch_border_color: DEFAULT_BORDER.to_owned(),
@@ -826,10 +826,10 @@ pub struct NotchAppearance {
 
 fn idle_widget(value: &str) -> &'static str {
     match value {
-        "none" => "none",
+        "time" => "time",
         "weather" => "weather",
         "both" => "both",
-        _ => "time",
+        _ => "none",
     }
 }
 
@@ -1417,7 +1417,7 @@ mod tests {
     #[test]
     fn idle_widget_modes_survive_preview() {
         let original = NotchSettings::from_plain_json_str("{}").unwrap();
-        assert_eq!(original.idle_widget, "time");
+        assert_eq!(original.idle_widget, "none");
         assert_eq!(original.notch_fill_color, "#000000");
         assert!(!original.enable_notch_border);
 
@@ -1431,7 +1431,7 @@ mod tests {
             mode.clone_into(&mut settings.idle_widget);
             let view = settings.notch_appearance();
             assert_eq!((view.show_time, view.show_weather), (clock, weather));
-            assert_eq!(settings.value_equals(&original), mode == "time");
+            assert_eq!(settings.value_equals(&original), mode == "none");
         }
     }
 

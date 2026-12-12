@@ -33,7 +33,7 @@ public partial class NotchSettings : IJsonOnDeserialized
     public string LastRunVersion { get; set; } = "";
 
     public string AccentColor { get; set; } = "default";
-    public string IdleWidget { get; set; } = "time";
+    public string IdleWidget { get; set; } = "none";
     public string NotchFillColor { get; set; } = "#000000";
     public bool EnableNotchBorder { get; set; }
     public string NotchBorderColor { get; set; } = "#D7D9DE";
