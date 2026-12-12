@@ -14,7 +14,8 @@ from ci_reuse import JOB_NAMES, OUTPUTS, api_get, output, relevant
 WORKFLOW = ".github/workflows/ci.yml"
 REUSE_FILES = {WORKFLOW, ".github/workflows/release.yml", ".github/scripts/reuse_native_artifacts.py",
                ".github/scripts/test_reuse_native_artifacts.py", "scripts/Assert-SignPathArtifacts.ps1",
-               ".github/scripts/test_signpath_artifacts.py"}
+               ".github/scripts/test_signpath_artifacts.py", "scripts/Build-SignPathInstaller.ps1",
+               ".github/scripts/prepared_release.py", ".github/scripts/test_prepared_release.py"}
 REUSE_STEPS = {"Resolve reusable native artifacts", "Select native validation outputs"}
 ARTIFACTS = {"tested-native", "tested-native-hooks"}
 TRUSTED_BRANCHES = {"development", "main", "master"}

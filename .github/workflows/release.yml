@@ -13,6 +13,13 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('SignPath insta
         description: Use the self-signed test certificate (never publish)
         type: boolean
         default: false
+      prepare-only:
+        description: Build and retain unsigned setup and complete payload; do not sign or publish
+        type: boolean
+        default: false
+      prepared-run-id:
+        description: Successful preparation run at this exact commit; skip application and native builds
+        type: string
       request-id:
         description: Correlation ID supplied by scripts/b.ps1
         type: string
@@ -130,6 +137,7 @@ jobs:
           persist-credentials: false
 
       - name: Require SignPath API token
+        if: ${{ !inputs.prepare-only }}
         shell: pwsh
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -140,6 +148,7 @@ jobs:
 
       # actions/setup-dotnet@v4.3.1
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        if: ${{ !inputs.prepared-run-id }}
         with:
           global-json-file: global.json
           cache: true
@@ -159,13 +168,13 @@ jobs:
 
       - name: Resolve tested native artifacts for a manual signing request
         id: manual-native-source
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.prepared-run-id
         env:
           GH_TOKEN: ${{ github.token }}
         run: python .github/scripts/reuse_native_artifacts.py resolve
 
       - name: Require tested native artifacts before signing
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.prepared-run-id
         shell: pwsh
         env:
           NATIVE_SOURCE_RUN: ${{ steps.manual-native-source.outputs.run-id }}
@@ -175,7 +184,7 @@ jobs:
           }
 
       - name: Download tested native artifacts for a manual signing request
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.prepared-run-id
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: tested-native
@@ -184,7 +193,34 @@ jobs:
           run-id: ${{ steps.manual-native-source.outputs.run-id }}
 
       - name: Reject updater test hooks in release DLL
+        if: ${{ !inputs.prepared-run-id }}
         run: python .github/scripts/check_ffi_exports.py --dll artifacts/native/vnotch_rust.dll
+
+      - name: Resolve immutable prepared release
+        id: prepared
+        if: inputs.prepared-run-id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARED_RUN_ID: ${{ inputs.prepared-run-id }}
+          PREPARE_ONLY: ${{ inputs.prepare-only }}
+        run: python .github/scripts/prepared_release.py resolve
+
+      - name: Download complete prepared release
+        if: inputs.prepared-run-id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ steps.prepared.outputs.artifact-name }}
+          path: artifacts/prepared-release
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.prepared-run-id }}
+
+      - name: Verify and restore prepared payload without rebuilding
+        if: inputs.prepared-run-id != ''
+        run: python .github/scripts/prepared_release.py restore
+
+      - name: Reject updater test hooks in prepared release DLL
+        if: inputs.prepared-run-id != ''
+        run: python .github/scripts/check_ffi_exports.py --dll release/vnotch_rust.dll
 
       - name: Restore NSIS portable cache
         id: nsis-cache
@@ -209,11 +245,33 @@ jobs:
           key: ${{ steps.nsis-cache.outputs.cache-primary-key }}
 
       - name: Publish installer payload (${{ matrix.variant }})
+        if: ${{ !inputs.prepared-run-id }}
         shell: pwsh
         run: ./scripts/Build-SignPathInstaller.ps1 -Stage Publish -LockedRestore
 
+      - name: Prepare unsigned setup
+        if: inputs.prepare-only
+        shell: pwsh
+        env:
+          NSIS_MAKENSIS: ${{ steps.nsis.outputs.makensis }}
+        run: ./scripts/Build-SignPathInstaller.ps1 -Stage PackageUnsigned
+
+      - name: Record complete prepared release and checksums
+        if: inputs.prepare-only
+        run: python .github/scripts/prepared_release.py record
+
+      - name: Retain complete release for later signing
+        if: inputs.prepare-only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prepared-release-${{ matrix.variant }}-${{ github.run_attempt }}
+          path: artifacts/prepared-release/
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Upload unsigned payload
         id: unsigned-payload
+        if: ${{ !inputs.prepare-only }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: unsigned-payload-${{ matrix.variant }}-${{ github.run_attempt }}
@@ -226,6 +284,7 @@ jobs:
 
       # signpath/github-action-submit-signing-request@v3; all signing stays in SignPath.
       - name: Sign payload
+        if: ${{ !inputs.prepare-only }}
         uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -241,6 +300,7 @@ jobs:
       - name: Verify payload and prepare extraction module
         id: extractor
         timeout-minutes: 15
+        if: ${{ !inputs.prepare-only }}
         shell: pwsh
         run: ./scripts/Build-SignPathInstaller.ps1 -Stage PrepareExtractor
 
@@ -269,6 +329,7 @@ jobs:
           output-artifact-directory: artifacts/signed-extractor
 
       - name: Package signed payload
+        if: ${{ !inputs.prepare-only }}
         shell: pwsh
         env:
           NSIS_MAKENSIS: ${{ steps.nsis.outputs.makensis }}
@@ -276,6 +337,7 @@ jobs:
 
       - name: Upload unsigned installer
         id: unsigned-installer
+        if: ${{ !inputs.prepare-only }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: unsigned-installer-${{ matrix.variant }}-${{ github.run_attempt }}
@@ -284,6 +346,7 @@ jobs:
           retention-days: 7
 
       - name: Sign installer
+        if: ${{ !inputs.prepare-only }}
         uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -298,11 +361,14 @@ jobs:
 
       - name: Verify packaged signatures and write checksums
         id: artifact
+        if: ${{ !inputs.prepare-only }}
         shell: pwsh
         run: ./scripts/Build-SignPathInstaller.ps1 -Stage Finalize
 
       # actions/upload-artifact@v4.6.2
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - name: Upload signed installer
+        if: ${{ !inputs.prepare-only }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ steps.artifact.outputs.name }}-${{ needs.verify-validation.outputs.tag }}
           path: |
@@ -314,7 +380,7 @@ jobs:
 
   sign-updates:
     needs: [verify-validation, build-installer]
-    if: needs.build-installer.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test-signing)
+    if: needs.build-installer.result == 'success' && !(github.event_name == 'workflow_dispatch' && (inputs.test-signing || inputs.prepare-only))
     runs-on: windows-latest
     timeout-minutes: 15
     environment: update-signing
