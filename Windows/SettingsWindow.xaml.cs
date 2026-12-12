@@ -342,10 +342,6 @@ public partial class SettingsWindow : Window
         LoadControlCenterOrder();
         PopulateBatterySources(preserveSelection: false);
         UpdateControlCenterOptions();
-        HideCameraCheck.Content = Loc.Get("settings.hideCamera");
-        HideCameraHint.Text = Loc.Get("settings.hideCamera.hint");
-        ClipboardHotkeyLabel.Text = Loc.Get("settings.clipboardHotkey");
-        ClipboardHotkeyHint.Text = _clipboardHotkeyError?.Invoke() ?? Loc.Get("settings.clipboardHotkey.hint");
         HideCameraCheck.IsChecked = _settings.HideCamera;
         ClipboardHotkeyBox.Text = _settings.ClipboardHotkey;
         LoadTrayAdvanced(_settings);
