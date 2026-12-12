@@ -9,6 +9,7 @@ namespace VNotch.Interop;
 internal sealed class M10SessionChannel : IDisposable
 {
     private const int HeadlessPollIntervalMs = 20;
+    internal static readonly TimeSpan JobTimeout = TimeSpan.FromSeconds(30);
 
     internal static readonly M10SessionChannel Shared = new();
 

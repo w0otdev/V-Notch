@@ -93,7 +93,12 @@ internal sealed class YouTubeSubtitleService : IDisposable
 
         try
         {
-            return await tcs.Task.ConfigureAwait(false);
+            return await tcs.Task.WaitAsync(M10SessionChannel.JobTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            RuntimeLog.Warn("SUBTITLES", "Timed out waiting for subtitle completion.");
+            return null;
         }
         finally
         {

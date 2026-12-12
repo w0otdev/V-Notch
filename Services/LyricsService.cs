@@ -83,7 +83,12 @@ internal sealed class LyricsService : IDisposable
 
         try
         {
-            return await tcs.Task.ConfigureAwait(false);
+            return await tcs.Task.WaitAsync(M10SessionChannel.JobTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            RuntimeLog.Warn("LYRICS", "Timed out waiting for lyrics completion.");
+            return null;
         }
         finally
         {
