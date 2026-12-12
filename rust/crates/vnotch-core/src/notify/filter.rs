@@ -524,6 +524,10 @@ impl SeenNotificationRing {
             input.creation_unix_ms
         };
         if self.is_duplicate(input.notification_id, content_hash, effective_time) {
+            if input.notification_id != 0 && !self.contains_id(input.notification_id) {
+                // Remember the rejected toast without extending the content window.
+                self.record(input.notification_id, 0, effective_time);
+            }
             return None;
         }
         self.record(input.notification_id, content_hash, effective_time);
@@ -669,6 +673,24 @@ mod tests {
         });
         assert_eq!(result.normalized_title, title);
         assert_eq!(result.normalized_body, body);
+    }
+
+    #[test]
+    fn rejected_duplicate_stays_rejected_after_content_window() {
+        let mut ring = SeenNotificationRing::new();
+        let input = |id, now| NotificationEvalInput {
+            notification_id: id,
+            creation_unix_ms: i64::from(id) * 1000,
+            now_unix_ms: now,
+            app_id: "mail",
+            app_name: "Mail",
+            title: "Inbox",
+            body: "Message",
+        };
+        assert!(ring.evaluate_and_format(input(1, 1000)).accepted);
+        assert!(!ring.evaluate_and_format(input(2, 2000)).accepted);
+        assert!(!ring.evaluate_and_format(input(2, 11000)).accepted);
+        assert!(ring.evaluate_and_format(input(11, 11000)).accepted);
     }
 
     #[test]
