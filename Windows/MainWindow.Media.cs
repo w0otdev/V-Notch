@@ -137,7 +137,7 @@ public partial class MainWindow
         if (isThumbnailOnlyUpdate || info.IsMetadataPending) return;
         string previousTrack = _lastMusicTrackIdentity;
         _lastMusicTrackIdentity = result.HasRealTrack ? result.TrackIdentity : "";
-        if (previousTrack.Length > 0 && previousTrack != _lastMusicTrackIdentity &&
+        if (!info.IsBrowserSession && previousTrack.Length > 0 && previousTrack != _lastMusicTrackIdentity &&
             result.IsNewTrack && result.HasRealTrack && info.IsPlaying && _settings.ShowMusicNotifications)
         {
             PresentAppNotificationBanner(new AppNotificationInfo

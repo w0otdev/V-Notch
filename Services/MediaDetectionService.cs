@@ -419,7 +419,6 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     {
         MediaInfo info = MapSnapshot(snap);
         bool isPinned = ReadBool(snap, "isPinned");
-        bool isBrowserSession = ReadBool(snap, "isBrowserSession");
         ulong mediaPropsSeq = ReadUInt64(snap, "mediaPropsSeq");
         string trackKey = BuildArtworkTrackKey(info);
 
@@ -427,7 +426,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
                 info,
                 isPinned,
                 trackKey,
-                isBrowserSession,
+                info.IsBrowserSession,
                 mediaPropsSeq,
                 isInitialSnapshot,
                 expectedEpoch,
@@ -864,6 +863,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         {
             SessionInstanceKey = ReadString(snap, "sessionKey"),
             SourceAppId = ReadString(snap, "sourceAppId"),
+            IsBrowserSession = ReadBool(snap, "isBrowserSession"),
             MediaSource = source,
             CurrentTrack = track,
             CurrentArtist = ReadString(snap, "artist"),

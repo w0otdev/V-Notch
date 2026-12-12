@@ -13,6 +13,27 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class AppNotificationMotionTests
 {
+    [Fact]
+    public void BrowserTrackChangesSkipMusicBanner() => SharedStaTestRunner.RunAsync(async () =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        Get<NotchSettings>(window, "_settings").ShowMusicNotifications = true;
+        foreach (string track in new[] { "First", "Second" })
+        {
+            window.ApplyMediaUpdate(new MediaInfo
+            {
+                SourceAppId = "chrome.exe",
+                IsBrowserSession = true,
+                CurrentTrack = track,
+                CurrentArtist = "Artist",
+                IsPlaying = true,
+                IsAnyMediaPlaying = true
+            });
+            Assert.False(window.IsAppNotificationBannerActive);
+        }
+    });
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]

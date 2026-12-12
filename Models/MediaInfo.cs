@@ -44,6 +44,7 @@ public class MediaInfo
         }
     }
     public string SourceAppId { get; set; } = "";
+    public bool IsBrowserSession { get; set; }
     public string SessionInstanceKey { get; set; } = "";
     public string? YouTubeVideoId { get; set; }
     public BitmapSource? Thumbnail { get; set; }
