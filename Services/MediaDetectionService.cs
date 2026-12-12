@@ -23,6 +23,8 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     private string _pinnedSessionKey = string.Empty;
     private bool _keepPinnedOnTrackChange;
     private bool _enableBrowserUrlInspection = true;
+    private bool _enableYouTubeApi;
+    private string _youTubeApiKey = string.Empty;
     private string _artworkTrackKey = string.Empty;
     private BitmapSource? _artworkBitmap;
     private ulong _artworkFingerprint;
@@ -46,6 +48,15 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     {
         get => Volatile.Read(ref _keepPinnedOnTrackChange);
         set => Volatile.Write(ref _keepPinnedOnTrackChange, value);
+    }
+
+    public void ConfigureYouTubeArtwork(bool enabled, string apiKey)
+    {
+        lock (_stateLock)
+        {
+            _enableYouTubeApi = enabled;
+            _youTubeApiKey = enabled ? apiKey : string.Empty;
+        }
     }
 
     public bool EnableBrowserUrlInspection
@@ -795,9 +806,18 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             return null;
         }
 
-        string url = await Task.Run(
-            () => engine.ResolveFallbackArtworkUrl(ctx.Track, ctx.Artist, ctx.YouTubeVideoId, ctx.SourceAppId, ctx.MediaSource),
-            ct).ConfigureAwait(false);
+        string url = await Task.Run(() =>
+        {
+            bool enabled;
+            string apiKey;
+            lock (_stateLock)
+            {
+                enabled = _enableYouTubeApi;
+                apiKey = _youTubeApiKey;
+            }
+            return engine.ResolveFallbackArtworkUrl(ctx.Track, ctx.Artist, ctx.YouTubeVideoId,
+                ctx.SourceAppId, ctx.MediaSource, enabled, apiKey);
+        }, ct).ConfigureAwait(false);
         if (string.IsNullOrEmpty(url) || ct.IsCancellationRequested)
         {
             return null;

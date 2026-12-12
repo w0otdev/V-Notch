@@ -308,7 +308,7 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
     }
 
     internal string ResolveFallbackArtworkUrl(string track, string artist, string? youtubeVideoId,
-        string sourceAppId, string mediaSource)
+        string sourceAppId, string mediaSource, bool enableYoutubeApi, string youtubeApiKey)
     {
         if (IsClosed || IsInvalid)
         {
@@ -322,6 +322,8 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
             youtubeVideoId = youtubeVideoId ?? string.Empty,
             sourceAppId,
             mediaSource,
+            enableYoutubeApi,
+            youtubeApiKey,
         });
 
         bool addedRef = false;
@@ -341,6 +343,7 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
         }
         finally
         {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(reqBytes);
             owned.Free();
             if (addedRef)
             {

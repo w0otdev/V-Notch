@@ -18,6 +18,7 @@ public sealed class FakeMediaDetectionService : IMediaDetectionService
 {
     public IMediaArtworkService ArtworkService { get; set; } = new FakeMediaArtworkService();
     public bool KeepPinnedOnTrackChange { get; set; }
+    public void ConfigureYouTubeArtwork(bool enabled, string apiKey) { }
     public string? PinnedSessionKey { get; private set; }
     public bool IsSessionPinned(string? sessionKey) => !string.IsNullOrEmpty(sessionKey) && sessionKey == PinnedSessionKey;
     public bool ToggleSessionPin(MediaInfo info)
