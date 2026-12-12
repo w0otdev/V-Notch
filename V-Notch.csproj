@@ -26,7 +26,9 @@
     <PublishReadyToRun>false</PublishReadyToRun>
 
     <TieredCompilation>true</TieredCompilation>
-    <TieredPGO>true</TieredPGO>
+    <!-- Keep quick first calls. Instrumenting WPF paths for dynamic PGO caused
+         long background recompilation bursts after opening Media and Settings. -->
+    <TieredPGO>false</TieredPGO>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
