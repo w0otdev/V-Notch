@@ -43,7 +43,6 @@ public partial class MainWindow
             bool needsInitialFrame = _liquidGlass?.HasPresentedFrame != true;
             _glassInitialFramePending = needsInitialFrame;
             NotchBackground.Opacity = 0;
-            ExpandedContent.Background = System.Windows.Media.Brushes.Transparent;
 
             // Opaque dark base behind the live glass image. The refraction image is
             GlassBackdropHost.Background = _glassBaseFill;
@@ -137,7 +136,6 @@ public partial class MainWindow
             }
 
             NotchBackground.Opacity = 1;
-            ExpandedContent.SetResourceReference(System.Windows.Controls.Panel.BackgroundProperty, "NotchGradient");
             RestoreNotchShadowDefaults();
             if (NotchShadowWrapper != null)
             {

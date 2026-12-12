@@ -2057,7 +2057,7 @@
                                                     <CheckBox x:Name="IdleHoverOnlyCheck" Checked="IdleOption_Changed" Unchecked="IdleOption_Changed"/>
                                                     <controls:ElasticSlider x:Name="IdleOpacitySlider" Unit="%"
                                                             Minimum="0" Maximum="100" Value="100" TickFrequency="5" IsSnapToTickEnabled="True"
-                                                            ValueChanged="IdleOption_Changed"/>
+                                                            ValueChanged="IdleOpacitySlider_ValueChanged"/>
                                                 </StackPanel>
                                             </StackPanel>
                                         </Border>

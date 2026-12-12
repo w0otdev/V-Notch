@@ -157,6 +157,15 @@ public sealed class MainWindowModulePresentationTests
         Assert.Equal(AccentTheme.ForegroundColor, Assert.IsType<SolidColorBrush>(window.IdleClock.Foreground).Color);
         Assert.Equal(Color.FromRgb(244, 244, 244), Assert.IsType<SolidColorBrush>(window.NotchBackground.Background).Color);
         Assert.True(window.NotchColorBorder.IsVisible);
+        Assert.True(System.Windows.Controls.Panel.GetZIndex(window.NotchBorder) >
+            System.Windows.Controls.Panel.GetZIndex(window.RightEar));
+        Assert.Equal(Colors.Transparent, Assert.IsType<SolidColorBrush>(window.ExpandedContent.Background).Color);
+        window.ExpandedContent.Visibility = Visibility.Visible;
+        window.ExpandedContent.Opacity = 0.5;
+        Assert.Same(window.Resources["NotchGradient"], window.NotchBackground.Background);
+        window.ExpandedContent.Visibility = Visibility.Collapsed;
+        window.ExpandedContent.Opacity = 0;
+        Assert.Same(window.Resources["IdleNotchFill"], window.NotchBackground.Background);
         Assert.Equal(Color.FromRgb(34, 85, 136), Assert.IsType<SolidColorBrush>(window.NotchColorBorder.BorderBrush).Color);
         Assert.False(window.IdleTemperature.IsVisible);
         window.WeatherWidgetView.ApplySettings(true);

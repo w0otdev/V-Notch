@@ -107,6 +107,9 @@ public partial class SettingsWindow
 
     private void IdleOption_Changed(object sender, RoutedEventArgs e) => PushLivePreview();
 
+    private void IdleOpacitySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) =>
+        PushLivePreview();
+
     private void NotchBorder_Changed(object sender, RoutedEventArgs e)
     {
         if (_isLoadingSettings) return;

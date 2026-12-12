@@ -215,6 +215,7 @@ public sealed class AccentThemeTests
                 window.IdleShowDateCheck.IsChecked = true;
                 window.IdleHoverOnlyCheck.IsChecked = true;
                 window.IdleOpacitySlider.Value = 65;
+                Assert.Equal(65, window.ReadSettingsFromUi().IdleOpacity);
                 window.EnableNotchBorderCheck.IsChecked = true;
                 window.NotchFillInput.Text = "#123abc";
                 window.NotchBorderChoices.Children.OfType<RadioButton>()
