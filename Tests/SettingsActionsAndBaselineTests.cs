@@ -150,6 +150,11 @@ public sealed class SettingsActionsAndBaselineTests
                 Assert.True(await window.ImportFileAsync("sample.vns", ct));
                 Assert.Equal(1, service.ApplyCount);
                 Assert.Equal(requiresRestart, window.RestartPromptBanner.Visibility == Visibility.Visible);
+                service.FailSave = true;
+                bool restarted = false;
+                await window.ApplyAndRestartAsync(() => restarted = true, _ => { });
+                Assert.False(restarted);
+                Assert.False(window.IsClosing);
             }
             finally { window.Close(); }
         });

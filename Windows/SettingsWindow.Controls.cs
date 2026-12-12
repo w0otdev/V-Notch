@@ -1433,10 +1433,12 @@ public partial class SettingsWindow
         RestartPromptTranslate.BeginAnimation(TranslateTransform.YProperty, slide);
     }
 
-    private void RestartNow_Click(object sender, RoutedEventArgs e)
+    private void RestartNow_Click(object sender, RoutedEventArgs e) =>
+        ApplyAndRestartAsync(() => App.RestartApplication()).SafeFireAndForget("SETTINGS-RESTART");
+
+    internal async Task ApplyAndRestartAsync(Action restart, Action<Exception>? showError = null)
     {
-        ApplySettingsFromUi(persist: true);
-        App.RestartApplication();
+        if (await ApplyWithoutClosingAsync(showError)) restart();
     }
 
     private void RestartLater_Click(object sender, RoutedEventArgs e)
