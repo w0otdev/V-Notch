@@ -282,6 +282,9 @@ public sealed class TranslationStartupTests
         Assert.Equal("hello", window.OriginalText.Text);
         Assert.Equal("vi result", window.ResultText.Text);
         Assert.Equal(1, engine.Calls);
+        var latest = typeof(LiveTranslationController).GetField("_selection",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(controller);
+        Assert.Equal(13, Assert.IsType<TranslationSelection>(latest).Id);
 
         window.Dismiss();
         await WpfFrameWaiter.UntilAsync(() => !window.IsVisible, "explicit dismissal finishes", ct);

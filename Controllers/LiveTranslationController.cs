@@ -234,7 +234,12 @@ internal sealed partial class LiveTranslationController : IDisposable
                 // Keep the result and the existing animation instead of restarting it.
                 if (selection != null && _selection != null && selection.Window == _selection.Window &&
                     selection.Text == _selection.Text && selection.Bounds == _selection.Bounds &&
-                    selection.CanReplace == _selection.CanReplace && selection.InputTruncated == _selection.InputTruncated) return;
+                    selection.CanReplace == _selection.CanReplace && selection.InputTruncated == _selection.InputTruncated)
+                {
+                    if (_selection.Id != selection.Id) _window.RefreshSelection(selection);
+                    _selection = selection;
+                    return;
+                }
                 // Empty Shift key-up snapshots must not close an explicitly opened
                 // popup while its source application is still in the foreground.
                 if (selection == null && _manualPresentationWindow != IntPtr.Zero &&
