@@ -660,7 +660,7 @@ impl MediaEngineHost {
             (plat, track_changed, same_session_switch, is_indeterminate),
             now_ticks,
         );
-        let is_pinned = self.update_pin_on_winner(winner, &clean_title);
+        let is_pinned = self.update_pin_on_winner(winner, same_session_switch);
         let yt_id = self.resolve_youtube_video_id(winner, (plat, &clean_title), windows);
         let is_pip = windows.iter().any(|w| is_pip_title(&w.title));
         let mut snap = build_winner_snapshot(
@@ -868,13 +868,11 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
-    fn update_pin_on_winner(&self, winner: &SmtcRawSession, clean_title: &str) -> bool {
+    fn update_pin_on_winner(&self, winner: &SmtcRawSession, same_session_switch: bool) -> bool {
         let mut pin = self.pin.lock();
-        let prev_track = self.snapshot.read().track.clone();
         if pin.pinned_key.as_deref() == Some(winner.session_key.as_str())
             && !pin.keep_on_change
-            && !prev_track.is_empty()
-            && prev_track != clean_title
+            && same_session_switch
         {
             pin.pinned_key = None;
         }
@@ -1262,6 +1260,25 @@ mod tests {
             playback_rate: 1.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn changing_pin_policy_applies_to_same_title_by_another_artist() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let mut track = mk_raw("Spotify.exe|1", 0, 200, 0);
+        let now = 638_700_000_000_000_000_i64;
+        host.apply_winner_snapshot(&track, &[], now);
+        assert!(host.toggle_pin(&track.session_key, true));
+        host.set_keep_pinned(false);
+        track.artist = "Different artist".into();
+        host.apply_winner_snapshot(&track, &[], now + TICKS_PER_SECOND);
+        assert!(!host.snapshot.read().is_pinned);
+        assert!(host.toggle_pin(&track.session_key, false));
+        host.set_keep_pinned(true);
+        track.title = "Another song".into();
+        host.apply_winner_snapshot(&track, &[], now + 2 * TICKS_PER_SECOND);
+        assert!(host.snapshot.read().is_pinned);
+        Ok(())
     }
 
     #[test]
