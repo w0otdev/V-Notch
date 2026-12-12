@@ -284,8 +284,10 @@ public partial class MainWindow : Window
         AnimationPrimitives.ApplyFpsToTree(this);
         _settingsService = settingsService;
         _settings = _settingsService.Load();
+        // WPF registers a new window before assigning Owner, which requires a live presentation source.
         SettingsPreparation = new(Dispatcher, () => _settings, CreateSettingsWindow,
-            () => spotlightController.IsHotkeyRegistered, () => _cleanedUp, () => _isAnimating);
+            () => spotlightController.IsHotkeyRegistered,
+            () => _cleanedUp || PresentationSource.FromVisual(this) == null, () => _isAnimating);
         UpdateInvisibleTrayVisibility();
         ResolveSettingsMonitor();
         _notchManager = new NotchManager(this, _settings);
