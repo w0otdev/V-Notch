@@ -92,7 +92,15 @@ public partial class SettingsWindow
 
     internal async Task ApplyImportedSettingsAsync(NotchSettings imported, CancellationToken ct = default)
     {
-        if (imported == null) throw new ArgumentNullException(nameof(imported));
+        LoadImportedSettings(imported);
+        _settings = ReadSettingsFromUi();
+        ApplyPreview(_settings);
+        await SaveAsync(_settings, ct);
+    }
+
+    private void LoadImportedSettings(NotchSettings imported)
+    {
+        ArgumentNullException.ThrowIfNull(imported);
 
         _livePreviewDebounce?.Stop();
         _hasRevertedLivePreview = false;
@@ -103,10 +111,6 @@ public partial class SettingsWindow
         UpdateSliderValues();
         UpdateSectionHeader();
         RefreshSearchRows();
-
-        _settings = ReadSettingsFromUi();
-        ApplyPreview(_settings);
-        await SaveAsync(_settings, ct);
     }
 
     internal NotchSettings CommitExpandedWidget(string widget)

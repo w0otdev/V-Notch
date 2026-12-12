@@ -1296,6 +1296,21 @@ public partial class SettingsWindow
         }
     }
 
+    internal async Task<bool> ImportFileAsync(string path, CancellationToken ct)
+    {
+        if (_isClosing || IsSaving) return false;
+        _settingsSaveCount++;
+        try
+        {
+            var (imported, _) = await _settingsAppService.ImportAsync(path, _editSession.Baseline, ct);
+            _editSession.Commit(imported);
+            LoadImportedSettings(imported);
+            ApplyPreview(imported);
+            return true;
+        }
+        finally { _settingsSaveCount--; }
+    }
+
     private void ImportSettings_Click(object sender, RoutedEventArgs e)
         => ImportSettingsFromDialogAsync().SafeFireAndForget("SETTINGS-IMPORT");
 
@@ -1312,8 +1327,7 @@ public partial class SettingsWindow
 
             if (dialog.ShowDialog(this) == true)
             {
-                var (imported, _) = await _settingsAppService.ImportAsync(dialog.FileName, _settings, _translationDownload?.Token ?? CancellationToken.None);
-                await ApplyImportedSettingsAsync(imported, _translationDownload?.Token ?? CancellationToken.None);
+                if (!await ImportFileAsync(dialog.FileName, _translationDownload?.Token ?? CancellationToken.None)) return;
 
                 if (BackupStatusText != null)
                 {
