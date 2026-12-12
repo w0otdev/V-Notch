@@ -33,6 +33,14 @@ public partial class NotchSettings : IJsonOnDeserialized
     public string LastRunVersion { get; set; } = "";
 
     public string AccentColor { get; set; } = "default";
+    public string IdleWidget { get; set; } = "none";
+    public bool IdleShowSeconds { get; set; }
+    public bool IdleShowDate { get; set; }
+    public bool IdleHoverOnly { get; set; }
+    public double IdleOpacity { get; set; } = 100;
+    public string NotchFillColor { get; set; } = "#000000";
+    public bool EnableNotchBorder { get; set; }
+    public string NotchBorderColor { get; set; } = "#D7D9DE";
 
     private int _width = 230;
     public int Width { get => _width; set => _width = ClampInt(value, 1, 8192); }

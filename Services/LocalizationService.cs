@@ -13,6 +13,7 @@ public static class Loc
     internal const long MaxExternalLocaleFileBytes = 2 * 1024 * 1024;
 
     private static readonly object _sync = new();
+    private static readonly Dictionary<string, string> _templates = new(StringComparer.Ordinal);
     private static readonly List<string> _externalDirs =
     [
         Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Locales"),
@@ -53,6 +54,7 @@ public static class Loc
             previous = _currentLanguage;
             next = _handle.ResolveCanonicalLanguage(language);
             string cultureTag = _handle.SetLanguage(next);
+            _templates.Clear();
             _currentLanguage = next;
             _currentCulture = ResolveCultureInfo(cultureTag);
         }
@@ -68,7 +70,18 @@ public static class Loc
     public static List<(string Code, string Name)> GetAvailableLanguages() =>
         _handle.GetAvailableLanguages();
 
-    public static string Get(string key) => _handle.Get(key);
+    public static string Get(string key)
+    {
+        lock (_sync)
+        {
+            if (_templates.TryGetValue(key, out var template)) return template;
+            template = _handle.Get(key);
+            // Bound retained text even when keys come from community locales.
+            if (_templates.Count < 2048 && key.Length <= 128 && template.Length <= 2048 && template != key)
+                _templates.Add(key, template);
+            return template;
+        }
+    }
 
     public static string Get(string key, params object[] args)
     {
@@ -105,6 +118,7 @@ public static class Loc
 
             _externalDirs.Add(dir);
             _handle.DiscoverDirectory(dir);
+            _templates.Clear();
             string active = _handle.ResolveCanonicalLanguage(_currentLanguage);
             string cultureTag = _handle.SetLanguage(active);
             _currentLanguage = active;

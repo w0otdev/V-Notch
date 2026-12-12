@@ -36,12 +36,12 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
         Action<string>? Preview = null);
 
     internal Task<TranslationResult> TranslateAsync(string text, string source, string target, CancellationToken ct) =>
-        TranslateCoreAsync(new TranslationRequest(text, source, target), sameLanguageChecked: false, ct);
+        TranslateCoreAsync(new TranslationRequest(text, source, target), controllerChecked: false, ct);
 
     internal Task<TranslationResult> TranslateAfterLanguageCheckAsync(
         in TranslationRequest request,
         CancellationToken ct) =>
-        TranslateCoreAsync(request, sameLanguageChecked: true, ct);
+        TranslateCoreAsync(request, controllerChecked: true, ct);
 
     internal TranslationResult? TryGetCachedResult(
         string text,
@@ -54,7 +54,8 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
             return null;
         }
 
-        string prepared = PrepareRequest(text, source, target, ct);
+        // The controller applies the user's currency preference before the cache lookup.
+        string prepared = PrepareRequest(text, source, target, currencyChecked: true, ct);
         TranslationResult? cached = rustEngine.TryLookupCache(prepared, source, target);
         return cached is null ? null : cached with { InputTruncated = prepared.Length < text.Length };
     }
@@ -148,10 +149,10 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
 
     private async Task<TranslationResult> TranslateCoreAsync(
         TranslationRequest request,
-        bool sameLanguageChecked,
+        bool controllerChecked,
         CancellationToken ct)
     {
-        string prepared = PrepareRequest(request.Text, request.Source, request.Target, ct);
+        string prepared = PrepareRequest(request.Text, request.Source, request.Target, controllerChecked, ct);
         bool truncated = prepared.Length < request.Text.Length;
         if (TranslationStructuredText.IsOnlyIcons(prepared))
         {
@@ -164,7 +165,7 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
             language = await TranslationLanguages.AnalyzeAsync(prepared, ct).ConfigureAwait(false);
         }
 
-        if (!sameLanguageChecked && TrySameLanguage(prepared, request.Source, request.Target, language) is { } unchanged)
+        if (!controllerChecked && TrySameLanguage(prepared, request.Source, request.Target, language) is { } unchanged)
         {
             ct.ThrowIfCancellationRequested();
             return unchanged with { InputTruncated = truncated };
@@ -212,12 +213,12 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
         }
     }
 
-    private string PrepareRequest(string text, string source, string target, CancellationToken ct)
+    private string PrepareRequest(string text, string source, string target, bool currencyChecked, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(_disposed, this);
         string prepared = TranslationInput.Prepare(text);
-        if (TranslationCurrencies.HasConflictingCurrency(prepared, source))
+        if (!currencyChecked && TranslationCurrencies.HasConflictingCurrency(prepared, source))
         {
             throw new TranslationException("translation.currencyAmbiguous");
         }

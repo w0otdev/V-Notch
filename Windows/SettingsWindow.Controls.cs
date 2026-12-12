@@ -1296,6 +1296,23 @@ public partial class SettingsWindow
         }
     }
 
+    internal async Task<bool> ImportFileAsync(string path, CancellationToken ct)
+    {
+        if (_isClosing || IsSaving) return false;
+        _settingsSaveCount++;
+        try
+        {
+            var (imported, requiresRestart) = await _settingsAppService.ImportAsync(path, _editSession.Baseline, ct);
+            _editSession.Commit(imported);
+            LoadImportedSettings(imported);
+            ApplyPreview(imported);
+            if (requiresRestart) ShowRestartBanner();
+            else HideRestartBanner();
+            return true;
+        }
+        finally { _settingsSaveCount--; }
+    }
+
     private void ImportSettings_Click(object sender, RoutedEventArgs e)
         => ImportSettingsFromDialogAsync().SafeFireAndForget("SETTINGS-IMPORT");
 
@@ -1312,8 +1329,7 @@ public partial class SettingsWindow
 
             if (dialog.ShowDialog(this) == true)
             {
-                var (imported, _) = await _settingsAppService.ImportAsync(dialog.FileName, _settings, _translationDownload?.Token ?? CancellationToken.None);
-                await ApplyImportedSettingsAsync(imported, _translationDownload?.Token ?? CancellationToken.None);
+                if (!await ImportFileAsync(dialog.FileName, _translationDownload?.Token ?? CancellationToken.None)) return;
 
                 if (BackupStatusText != null)
                 {
@@ -1341,9 +1357,6 @@ public partial class SettingsWindow
                     BackupStatusText.Tag = timer;
                     timer.Start();
                 }
-
-                // Show the restart banner so the user can immediately restart and refresh all subsystems
-                ShowRestartBanner();
             }
         }
         catch (Exception ex)
@@ -1420,10 +1433,12 @@ public partial class SettingsWindow
         RestartPromptTranslate.BeginAnimation(TranslateTransform.YProperty, slide);
     }
 
-    private void RestartNow_Click(object sender, RoutedEventArgs e)
+    private void RestartNow_Click(object sender, RoutedEventArgs e) =>
+        ApplyAndRestartAsync(() => App.RestartApplication()).SafeFireAndForget("SETTINGS-RESTART");
+
+    internal async Task ApplyAndRestartAsync(Action restart, Action<Exception>? showError = null)
     {
-        ApplySettingsFromUi(persist: true);
-        App.RestartApplication();
+        if (await ApplyWithoutClosingAsync(showError)) restart();
     }
 
     private void RestartLater_Click(object sender, RoutedEventArgs e)
@@ -1713,7 +1728,7 @@ public partial class SettingsWindow
         if (activeCard == null || activeTranslate == null || VNotch.Services.AnimationConfig.ReduceMotion)
         {
             ApplyLocalization();
-            if (IsVisible) LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
+            if (IsVisible && _deviceDiscoveryStarted) LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
             return;
         }
 
@@ -1738,7 +1753,7 @@ public partial class SettingsWindow
         fadeOut.Completed += (_, _) =>
         {
             ApplyLocalization();
-            if (IsVisible) LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
+            if (IsVisible && _deviceDiscoveryStarted) LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
 
             activeTranslate.Y = slideDist;
             var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut };

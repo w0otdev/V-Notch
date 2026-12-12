@@ -394,8 +394,8 @@ pub(crate) mod win32_sta {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EnumWindows, GA_ROOT, GetAncestor, GetMessageW,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG,
-        PeekMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        MSG, PeekMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
         TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT,
     };
     use windows_sys::core::BOOL;
@@ -590,13 +590,27 @@ pub(crate) mod win32_sta {
     }
 
     pub fn enumerate_visible_windows() -> Vec<VisibleWindowInfo> {
-        let mut results: Vec<VisibleWindowInfo> = Vec::new();
-        let ptr = (&raw mut results).cast::<c_void>() as LPARAM;
-        // SAFETY: `enum_windows_cb` reads `lparam` back as `&mut Vec<VisibleWindowInfo>` synchronously.
+        enumerate_windows(None)
+    }
+
+    struct WindowScan<'a> {
+        source_pids: Option<&'a [u32]>,
+        windows: Vec<VisibleWindowInfo>,
+    }
+
+    pub(in crate::sys::m10) fn enumerate_windows(
+        source_pids: Option<&[u32]>,
+    ) -> Vec<VisibleWindowInfo> {
+        let mut scan = WindowScan {
+            source_pids,
+            windows: Vec::new(),
+        };
+        let ptr = (&raw mut scan).cast::<c_void>() as LPARAM;
+        // SAFETY: EnumWindows borrows the stack scan context synchronously.
         unsafe {
             EnumWindows(Some(enum_windows_cb), ptr);
         }
-        results
+        scan.windows
     }
 
     unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -606,22 +620,25 @@ pub(crate) mod win32_sta {
                 if IsWindowVisible(hwnd) == 0 || GetAncestor(hwnd, GA_ROOT) != hwnd {
                     return;
                 }
-                let title = read_window_text(hwnd);
-                if title.is_empty() || !matches_platform_title(&title) {
-                    return;
-                }
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, &raw mut pid);
-                let proc_name = read_process_stem_pub(pid);
-                let vec_ptr = lparam as *mut Vec<VisibleWindowInfo>;
-                if let Some(list) = vec_ptr.as_mut() {
-                    list.push(VisibleWindowInfo {
-                        hwnd: hwnd as isize,
-                        pid,
-                        process_name: proc_name,
-                        title,
-                    });
+                // SAFETY: enumerate_windows supplies a live, exclusively borrowed WindowScan.
+                let scan = &mut *(lparam as *mut WindowScan<'_>);
+                if scan.source_pids.is_some_and(|pids| !pids.contains(&pid)) {
+                    return;
                 }
+                let title = read_window_text(hwnd);
+                if title.is_empty()
+                    || (scan.source_pids.is_none() && !matches_platform_title(&title))
+                {
+                    return;
+                }
+                scan.windows.push(VisibleWindowInfo {
+                    hwnd: hwnd as isize,
+                    pid,
+                    process_name: read_process_stem_pub(pid),
+                    title,
+                });
             }
         }));
         1
@@ -634,7 +651,9 @@ pub(crate) mod win32_sta {
         let hwnd = hwnd_val as HWND;
         // SAFETY: Win32 handles stale HWNDs safely in `ShowWindow` / `SetForegroundWindow`.
         unsafe {
-            ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
             SetForegroundWindow(hwnd) != 0
         }
     }

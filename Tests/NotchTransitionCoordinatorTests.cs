@@ -8,6 +8,31 @@ namespace VNotch.Tests;
 public class NotchTransitionCoordinatorTests
 {
     [Fact]
+    public void Snapshot_IsSharedUntilDispatchAndTracksReentrantCancellation()
+    {
+        using var coordinator = new NotchTransitionCoordinator();
+        var initial = coordinator.Snapshot;
+        Assert.Same(initial, coordinator.Snapshot);
+        bool requested = false;
+        coordinator.TransitionRequested += (_, _) => requested = true;
+        coordinator.StateChanged += (_, snapshot) =>
+        {
+            Assert.Same(snapshot, coordinator.Snapshot);
+            if (snapshot.IsTransitionActive)
+                coordinator.CancelTransition(snapshot.ActiveTransitionId, "Superseded");
+        };
+
+        Assert.False(coordinator.RequestView(NotchView.Timer, "Open"));
+        Assert.False(requested);
+        Assert.False(coordinator.IsTransitionActive);
+        Assert.Equal(NotchView.Compact, initial.TargetView);
+        coordinator.SetEffectivelyVisible(false, "Hidden");
+        Assert.False(coordinator.Snapshot.IsEffectivelyVisible);
+        coordinator.Dispose();
+        Assert.True(coordinator.Snapshot.IsEffectivelyVisible);
+    }
+
+    [Fact]
     public void RequestView_WhenDifferentView_FiresTransitionRequestedAndUpdatesTarget()
     {
         var coordinator = new NotchTransitionCoordinator();

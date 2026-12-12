@@ -28,6 +28,7 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
     internal const uint OpEditCommitCpp26NoticeSeen = 11;
     internal const uint OpEditEnsureCustomGlass = 12;
     internal const uint OpMigrate = 13;
+    private const uint OpNotchAppearance = 14;
 
     internal const uint PresetOpGetStatus = 0;
     internal const uint PresetOpPrepareSelect = 1;
@@ -322,6 +323,33 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
             return vn_settings_is_generated_backup_name_utf8(pPath, (uint)pathUtf8.Length, out byte matched) == (int)NativeStatus.Ok &&
                 matched != 0;
         }
+    }
+
+    internal sealed record NotchAppearance(
+        string IdleWidget, bool ShowTime, bool ShowWeather,
+        bool ShowIdleOptions, bool ShowSeconds, bool ShowDate, bool HoverOnly, double WidgetOpacity,
+        string Fill, string Border, bool ValidFill, bool ValidBorder,
+        bool DarkInk, string ActiveFill);
+
+    internal static NotchAppearance ResolveNotchAppearance(
+        NotchSettings settings, string? fill = null, string? border = null)
+    {
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            settings.IdleWidget,
+            settings.IdleShowSeconds,
+            settings.IdleShowDate,
+            settings.IdleHoverOnly,
+            settings.IdleOpacity,
+            settings.NotchStyle,
+            NotchFillColor = fill ?? settings.NotchFillColor,
+            NotchBorderColor = border ?? settings.NotchBorderColor
+        });
+        NativeResult.RequireSuccess(
+            TryExecuteStatelessCommand(OpNotchAppearance, payload, out string response),
+            nameof(ResolveNotchAppearance));
+        return JsonSerializer.Deserialize<NotchAppearance>(response)
+            ?? throw new JsonException("Missing notch appearance response.");
     }
 
     internal static unsafe int TryExecuteStatelessCommand(

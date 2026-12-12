@@ -331,6 +331,10 @@ public sealed class ControlCenterDragTests
         window.ShowNetworkCheck.IsChecked = false;
         window.ApplyPreview(window.ReadSettingsFromUi());
         var saved = window.CommitControlCenterOrder("settings,display,network,battery");
+        saved = window.CommitNavTabOrder("clock,music");
+        saved = window.CommitExpandedWidget("clock");
+        Assert.Equal("clock,music", saved.NavTabOrder);
+        Assert.Equal("clock", window.ReadSettingsFromUi().ExpandedWidget);
         Assert.True(saved.ShowNetworkIndicator);
         Assert.False(window.ReadSettingsFromUi().ShowNetworkIndicator);
         Assert.Equal("settings,display,network,bluetooth,battery", saved.ControlCenterOrder);
@@ -340,6 +344,8 @@ public sealed class ControlCenterDragTests
         Assert.NotNull(reverted);
         Assert.True(reverted.ShowNetworkIndicator);
         Assert.Equal(saved.ControlCenterOrder, reverted.ControlCenterOrder);
+        Assert.Equal("clock,music", reverted.NavTabOrder);
+        Assert.Equal("clock", reverted.ExpandedWidget);
     });
 
     private static GreetingAcceptanceTests.MainWindowFixture CreateMainFixture(string language = "en", bool hideNetwork = false) => new(language, false,

@@ -10,6 +10,7 @@ public sealed partial class LiquidGlassController
     private double _gpuLensScreenX, _gpuLensScreenY;
     private LiquidGlassRefractionEffect? _gpuLensEffect;
     private bool _gpuLensUpdateQueued;
+    private bool _gpuLensDirty;
     internal bool UsesNativeRefraction { get; private set; }
 
     /// <summary>
@@ -93,6 +94,12 @@ public sealed partial class LiquidGlassController
             _gpuLensEffect = fx;
             fx.Changed += OnGpuLensChanged;
         }
+        else if (!_gpuLensDirty && _hasGpuLens && screenX == _gpuLensScreenX && screenY == _gpuLensScreenY)
+        {
+            return false;
+        }
+
+        _gpuLensDirty = false;
         var frame = new D3DImageFramePresenter.GpuFrame();
         frame.Set(2, fx.NotchW); frame.Set(3, fx.NotchH);
         frame.Set(6, fx.BottomCornerR); frame.Set(7, fx.TopCornerR);
@@ -117,12 +124,14 @@ public sealed partial class LiquidGlassController
     {
         // Geometry changes several dependency properties in one UI pass. Publish
         // one complete snapshot, never the intermediate width/height/offsets.
+        _gpuLensDirty = true;
         if (_gpuLensUpdateQueued || _dispatcher.HasShutdownStarted) return;
         _gpuLensUpdateQueued = true;
         _dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, (Action)(() =>
         {
             _gpuLensUpdateQueued = false;
-            if (_gpuLensEffect is not { } fx) return;
+            // The window may already have published this pass synchronously.
+            if (!_gpuLensDirty || _gpuLensEffect is not { } fx) return;
             if (UpdateGpuLens(fx, _gpuLensScreenX, _gpuLensScreenY) && _isActive && _gpuMode)
                 ForceRefresh();
         }));
@@ -137,6 +146,7 @@ public sealed partial class LiquidGlassController
         }
         if (_gpuLensEffect != null) _gpuLensEffect.Changed -= OnGpuLensChanged;
         _gpuLensEffect = null;
+        _gpuLensDirty = false;
         _hasGpuLens = false;
     }
 

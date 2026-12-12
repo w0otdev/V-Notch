@@ -80,6 +80,13 @@ internal static class M08Postcard
         return writer.ToArray();
     }
 
+    internal static byte[] EncodeTicks(long ticks)
+    {
+        var writer = new Writer();
+        writer.WriteZigZagInt64(ticks);
+        return writer.ToArray();
+    }
+
     internal static byte[] EncodeIds(IReadOnlyList<Guid> ids)
     {
         var writer = new Writer();

@@ -9,6 +9,7 @@ namespace VNotch.Interop;
 internal sealed class M10SessionChannel : IDisposable
 {
     private const int HeadlessPollIntervalMs = 20;
+    internal static readonly TimeSpan JobTimeout = TimeSpan.FromSeconds(30);
 
     internal static readonly M10SessionChannel Shared = new();
 
@@ -123,7 +124,7 @@ internal sealed class M10SessionChannel : IDisposable
     {
         lock (_deliverGate)
         {
-            List<(string Kind, JsonElement Root)> events;
+            IReadOnlyList<(string Kind, JsonElement Root)> events;
             Action<string, JsonElement>[] snapshot;
 
             lock (_drainGate)
@@ -146,8 +147,9 @@ internal sealed class M10SessionChannel : IDisposable
                 return;
             }
 
-            foreach ((string kind, JsonElement root) in events)
+            for (int i = 0; i < events.Count; i++)
             {
+                var (kind, root) = events[i];
                 foreach (Action<string, JsonElement> subscriber in snapshot)
                 {
                     try

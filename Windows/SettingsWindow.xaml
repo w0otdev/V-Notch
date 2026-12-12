@@ -214,6 +214,7 @@
             </Setter>
         </Style>
         <Style x:Key="AccentSwatchStyle" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}"/>
             <Setter Property="Width" Value="40"/>
             <Setter Property="Height" Value="40"/>
             <Setter Property="Margin" Value="0,0,6,0"/>
@@ -225,7 +226,7 @@
                         <Grid Background="Transparent">
                             <Border x:Name="SwatchFeedback" CornerRadius="20" Background="Transparent"/>
                             <Ellipse Margin="7" Fill="{TemplateBinding Background}"/>
-                            <Path x:Name="Check" Data="M 0,4 L 3,7 L 9,0" Stroke="{DynamicResource AccentForegroundBrush}" StrokeThickness="2"
+                            <Path x:Name="Check" Data="M 0,4 L 3,7 L 9,0" Stroke="{TemplateBinding Foreground}" StrokeThickness="2"
                                   StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
                                   HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
                         </Grid>
@@ -1856,6 +1857,36 @@
                                             </StackPanel>
                                         </Border>
 
+                                        <Border Style="{StaticResource SettingRowBorder}">
+                                            <StackPanel>
+                                                <TextBlock x:Name="NotchFillLabel" Style="{StaticResource SettingTitleText}"/>
+                                                <TextBlock x:Name="NotchFillHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,0"/>
+                                                <WrapPanel x:Name="NotchFillChoices" Margin="-7,12,0,0"
+                                                           KeyboardNavigation.TabNavigation="Once" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                                <TextBox x:Name="NotchFillInput" Style="{StaticResource SettingsTextInput}" Margin="0,12,0,0"
+                                                         MaxLength="32" FlowDirection="LeftToRight" LostKeyboardFocus="NotchColor_Blur"/>
+                                                <TextBlock x:Name="NotchFillError" Style="{StaticResource SettingHintText}"
+                                                           Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <Border Style="{StaticResource SettingRowBorder}">
+                                            <StackPanel>
+                                                <CheckBox x:Name="EnableNotchBorderCheck" x:Uid="enableNotchBorder"
+                                                          Checked="NotchBorder_Changed" Unchecked="NotchBorder_Changed"/>
+                                                <controls:SettingsTreePanel x:Name="NotchBorderOptions">
+                                                    <StackPanel>
+                                                        <WrapPanel x:Name="NotchBorderChoices" Margin="-7,12,0,0"
+                                                                   KeyboardNavigation.TabNavigation="Once" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                                        <TextBox x:Name="NotchBorderInput" Style="{StaticResource SettingsTextInput}" Margin="0,12,0,0"
+                                                                 MaxLength="32" FlowDirection="LeftToRight" LostKeyboardFocus="NotchColor_Blur"/>
+                                                        <TextBlock x:Name="NotchBorderError" Style="{StaticResource SettingHintText}"
+                                                                   Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+                                                    </StackPanel>
+                                                </controls:SettingsTreePanel>
+                                            </StackPanel>
+                                        </Border>
+
                                         <!-- Navigation Tabs Order & Visibility -->
                                         <Border Style="{StaticResource SettingRowBorder}">
                                             <StackPanel>
@@ -2004,6 +2035,30 @@
                                                         Padding="12,6"
                                                         Margin="0,0,0,8"
                                                         Click="ResetTabOrderButton_Click"/>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <Border Style="{StaticResource SettingRowBorder}">
+                                            <StackPanel>
+                                                <TextBlock x:Name="IdleWidgetLabel" Style="{StaticResource SettingTitleText}"/>
+                                                <TextBlock x:Name="IdleWidgetHint" Style="{StaticResource SettingHintText}" Margin="0,4,0,8"/>
+                                                <ComboBox x:Name="IdleWidgetCombo" SelectedValuePath="Tag" SelectionChanged="IdleWidget_Changed"
+                                                          AutomationProperties.LabeledBy="{Binding ElementName=IdleWidgetLabel}">
+                                                    <ComboBoxItem x:Name="IdleWidgetNone" Tag="none"/>
+                                                    <ComboBoxItem x:Name="IdleWidgetTime" Tag="time"/>
+                                                    <ComboBoxItem x:Name="IdleWidgetWeather" Tag="weather"/>
+                                                    <ComboBoxItem x:Name="IdleWidgetBoth" Tag="both"/>
+                                                </ComboBox>
+                                                <StackPanel x:Name="IdleWidgetOptions" Visibility="Collapsed" Margin="0,4,0,0">
+                                                    <StackPanel x:Name="IdleClockOptions" Visibility="Collapsed">
+                                                        <CheckBox x:Name="IdleShowSecondsCheck" Checked="IdleOption_Changed" Unchecked="IdleOption_Changed"/>
+                                                        <CheckBox x:Name="IdleShowDateCheck" Checked="IdleOption_Changed" Unchecked="IdleOption_Changed"/>
+                                                    </StackPanel>
+                                                    <CheckBox x:Name="IdleHoverOnlyCheck" Checked="IdleOption_Changed" Unchecked="IdleOption_Changed"/>
+                                                    <controls:ElasticSlider x:Name="IdleOpacitySlider" Unit="%"
+                                                            Minimum="0" Maximum="100" Value="100" TickFrequency="5" IsSnapToTickEnabled="True"
+                                                            ValueChanged="IdleOpacitySlider_ValueChanged"/>
+                                                </StackPanel>
                                             </StackPanel>
                                         </Border>
 
@@ -2652,7 +2707,7 @@
                                                            Checked="EnableWeatherCheck_Changed"
                                                            Unchecked="EnableWeatherCheck_Changed"/>
                                                 <TextBlock x:Name="EnableWeatherHint"
-                                                           Text="Show current weather in the expanded notch. When enabled, your approximate location is resolved via IP."
+                                                           Text="Show current weather in the notch. When enabled, your approximate location is resolved via IP."
                                                            Style="{StaticResource SettingHintText}"
                                                            Margin="0,4,0,0"/>
                                                 <controls:SettingsTreePanel>

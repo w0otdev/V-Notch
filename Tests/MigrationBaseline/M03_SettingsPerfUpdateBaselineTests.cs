@@ -822,8 +822,16 @@ public sealed partial class M03_SettingsPerfUpdateBaselineTests
 
         var invisible = session.CommitInvisibleMode(true);
         Assert.True(invisible.InvisibleMode);
+        var beforeNotice = session.Baseline;
+        var pending = session.Applied;
+        pending.Width = beforeNotice.Width + 12;
+        session.Preview(pending);
         var cppNotice = session.CommitCpp26NoticeSeen();
         Assert.True(cppNotice.HasSeenCpp26Notice);
+        Assert.Equal(beforeNotice.Width, cppNotice.Width);
+        Assert.True(session.Applied.HasSeenCpp26Notice);
+        Assert.Equal(pending.Width, session.Applied.Width);
+        Assert.Equal(beforeNotice.Width, session.Revert().Width);
 
         session.EnsureCustomGlass(new LiquidGlassConfig { BlurAmount = 0.77 });
         Assert.NotNull(session.Applied.LiquidGlassCustom);

@@ -71,14 +71,12 @@ public partial class SpotlightWindow
     {
         CloseAiProviderMenu();
         bool languageChanged = !string.Equals(_settings.Language, settings.Language, StringComparison.Ordinal);
-        bool restoreSavedChats = !_settings.SaveAiChatHistory && settings.SaveAiChatHistory;
-        if (settings.EnableLocalOnlyMode || !settings.AllowOnlineAi)
-            CancelAiRequest();
-        if (_settings.SaveAiChatHistory != settings.SaveAiChatHistory)
+        bool historyChanged = _settings.SaveAiChatHistory != settings.SaveAiChatHistory;
+        if (historyChanged)
         {
-            // Start a fresh in-memory conversation; never persist an incognito chat on re-enable.
-            _settings.SaveAiChatHistory = settings.SaveAiChatHistory;
-            CancelAiRequest();
+            // Cancel before enabling persistence and discard the old conversation in both directions.
+            CancelAiRequest(saveHistory: false);
+            _lastDismissedQuery = null;
             _savedChats.Clear();
             _aiHistory.Clear();
             _chatId = Guid.NewGuid().ToString("N");
@@ -88,13 +86,17 @@ public partial class SpotlightWindow
             CloseAiHistory();
             RenderAiHistory();
         }
+        else if (settings.EnableLocalOnlyMode || !settings.AllowOnlineAi)
+        {
+            CancelAiRequest();
+        }
         bool aiSelectionChanged = !string.Equals(_settings.SpotlightAiProvider, settings.SpotlightAiProvider, StringComparison.Ordinal)
             || VNotch.Services.Spotlight.SpotlightAiService.Configuration(_settings, _settings.SpotlightAiProvider).Model
                 != VNotch.Services.Spotlight.SpotlightAiService.Configuration(settings, settings.SpotlightAiProvider).Model;
         if (aiSelectionChanged)
         {
             CancelAiRequest();
-            SaveAiHistory();
+            if (!historyChanged) SaveAiHistory();
             _aiSelectedProvider = null;
             _chatId = Guid.NewGuid().ToString("N");
             _messageOffset = 0;
@@ -102,12 +104,14 @@ public partial class SpotlightWindow
             _aiConversationProvider = settings.SpotlightAiProvider;
             _aiConversationModel = VNotch.Services.Spotlight.SpotlightAiService.Configuration(settings, settings.SpotlightAiProvider).Model;
             _aiDraftToRestore = null;
+            if (_aiMode) SearchBox.Clear();
+            _lastDismissedQuery = null;
             CloseAiHistory();
             RenderAiHistory();
         }
         _settings = settings.Clone();
         UpdateAiIdentity();
-        if (restoreSavedChats) LoadAiHistory();
+        if (!_historyInitialized || aiSelectionChanged || historyChanged) LoadAiHistory();
         _viewModel.HistoryEnabled = _settings.EnableSpotlightHistory;
         _gpuRefractionFailed = false;
         if (languageChanged)
@@ -517,8 +521,9 @@ public partial class SpotlightWindow
         if (Math.Abs(GlassBackdropImage.Height - sourceH / dpiScale) > 0.01)
             GlassBackdropImage.Height = sourceH / dpiScale;
 
+        var origin = lg.LastPresentedCaptureOrigin;
         fx.UpdateFrameGeometry(new(sourceW, sourceH), new(exactW, exactH), new(screenLeft, screenTop),
-            lg.LastPresentedCaptureOriginX, lg.LastPresentedCaptureOriginY, _lastGpuGeometry,
+            origin.X, origin.Y, _lastGpuGeometry,
             Shell.CornerRadius, dpiScale);
 
         var cfg = _settings.LiquidGlass ?? new LiquidGlassConfig();

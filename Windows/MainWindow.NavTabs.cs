@@ -576,7 +576,8 @@ public partial class MainWindow
             if (!string.Equals(_settings.NavTabOrder, newOrder, StringComparison.OrdinalIgnoreCase))
             {
                 _settings.NavTabOrder = newOrder;
-                _settingsService.SaveAsync(_settings).SafeFireAndForget("SETTINGS-SAVE");
+                var persisted = SettingsPreparation.Active?.CommitNavTabOrder(newOrder) ?? _settings;
+                _settingsService.SaveAsync(persisted).SafeFireAndForget("SETTINGS-SAVE");
             }
         }
     }

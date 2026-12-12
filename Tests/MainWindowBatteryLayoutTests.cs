@@ -14,6 +14,17 @@ namespace VNotch.Tests;
 public sealed class MainWindowBatteryLayoutTests
 {
     [Fact]
+    public void BatteryPercentageTracksTheGlyphBeforeTheFirstFrame() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", false,
+            settings => settings.EnableLocalOnlyMode = true,
+            services => services.AddSingleton<IMediaDetectionService>(new FakeMediaDetectionService()));
+        var window = fixture.Window;
+        window.BatteryGlyph.Opacity = .45;
+        Assert.Equal(window.BatteryGlyph.Opacity, window.BatteryPercent.Opacity, 8);
+    });
+
+    [Fact]
     public void BatteryPercentageAndGlyphUseTheSameRenderedBrightness() => SharedStaTestRunner.RunAsync(async () =>
     {
         await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", false,

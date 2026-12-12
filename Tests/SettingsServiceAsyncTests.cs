@@ -143,9 +143,10 @@ public sealed class SettingsServiceAsyncTests : IDisposable
         using var directory = new TempFolder();
         string path = Path.Combine(directory.Path, "settings.json");
         using var service = new SettingsService(path);
-        using var started = new ManualResetEventSlim();
+        using var submitted = new ManualResetEventSlim();
         using var mutex = new Mutex(true, SettingsService.CreateMutexName(path));
         var accepted = new Task[33];
+        Task? pendingSave = null;
         Task<Task> admission;
         try
         {
@@ -156,13 +157,14 @@ public sealed class SettingsServiceAsyncTests : IDisposable
             admission = Task.Factory.StartNew(() =>
             {
                 var last = new NotchSettings { Width = 500 };
-                started.Set();
-                Task save = service.SaveAsync(last);
+                pendingSave = service.SaveAsync(last);
                 last.Width = 600;
-                return save;
+                submitted.Set();
+                return pendingSave;
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
-            Assert.False(((IAsyncResult)admission).AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(200)));
+            Assert.True(submitted.Wait(TimeSpan.FromSeconds(2)));
+            Assert.NotNull(pendingSave);
+            Assert.False(pendingSave.IsCompleted);
         }
         finally
         {

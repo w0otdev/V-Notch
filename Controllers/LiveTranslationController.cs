@@ -234,7 +234,12 @@ internal sealed partial class LiveTranslationController : IDisposable
                 // Keep the result and the existing animation instead of restarting it.
                 if (selection != null && _selection != null && selection.Window == _selection.Window &&
                     selection.Text == _selection.Text && selection.Bounds == _selection.Bounds &&
-                    selection.CanReplace == _selection.CanReplace && selection.InputTruncated == _selection.InputTruncated) return;
+                    selection.CanReplace == _selection.CanReplace && selection.InputTruncated == _selection.InputTruncated)
+                {
+                    if (_selection.Id != selection.Id) _window.RefreshSelection(selection);
+                    _selection = selection;
+                    return;
+                }
                 // Empty Shift key-up snapshots must not close an explicitly opened
                 // popup while its source application is still in the foreground.
                 if (selection == null && _manualPresentationWindow != IntPtr.Zero &&
@@ -278,7 +283,10 @@ internal sealed partial class LiveTranslationController : IDisposable
         window.TranslateRequested += () => _ = TranslateAsync();
         window.SummarizeRequested += () => _ = SummarizeAsync();
         window.CancelRequested += () => { CancelRequest(); window.SetStatus("translation.cancelled"); };
-        window.ReplaceRequested += () => _ = ReplaceAsync();
+        window.ReplaceRequested += () =>
+        {
+            if (_selectionService != null) _ = ReplaceAsync(_selectionService.ReplaceAsync);
+        };
         window.ManageModelRequested += () => { window.Dismiss(); _manageModel(); };
         window.CurrenciesChanged += (source, target) =>
         {
@@ -363,7 +371,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             string text = TranslationInput.Prepare(_text), source = window.SourceLanguage, target = window.TargetLanguage;
             bool inputTruncated = _inputWasTruncated || text.Length < _text.Length;
             window.SetInputTruncated(inputTruncated);
-            if (TranslationCurrencies.HasConflictingCurrency(text, source)) throw new TranslationException("translation.currencyAmbiguous");
+            if (_settings.EnableCurrencyConversion && TranslationCurrencies.HasConflictingCurrency(text, source)) throw new TranslationException("translation.currencyAmbiguous");
             var token = request.Token;
             TranslationResult? result = null;
             TranslationLanguageAnalysis? language = null;
@@ -447,20 +455,29 @@ internal sealed partial class LiveTranslationController : IDisposable
         finally { activity.Stop(); if (ReferenceEquals(_request, request)) _request = null; }
     }
 
-    private async Task ReplaceAsync()
+    internal async Task ReplaceAsync(Func<TranslationSelection, string, CancellationToken, Task<bool>> replace)
     {
-        if (_selection == null || _selectionService == null || _window == null) return;
+        if (_selection == null || _window == null) return;
         var window = _window;
         var selection = _selection;
+        long version = _requestVersion;
+        bool IsCurrent() => !_disposed && version == _requestVersion &&
+            _selection?.Id == selection.Id && ReferenceEquals(_window, window);
         window.DisableReplacement();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try
         {
             if (!window.CanReplaceResult) return;
-            bool replaced = await _selectionService.ReplaceAsync(selection, window.OutputText, timeout.Token);
-            if (!_disposed) { if (replaced) window.Dismiss(); else window.SetStatus("translation.replaceUnavailable"); }
+            bool replaced = await replace(selection, window.OutputText, timeout.Token);
+            if (!IsCurrent()) return;
+            if (replaced) window.Dismiss();
+            else window.SetStatus("translation.replaceUnavailable");
         }
-        catch (Exception) { if (!_disposed) window.SetStatus("translation.replaceUnavailable"); }
+        catch (Exception ex)
+        {
+            RuntimeLog.Warn("TRANSLATION", $"Selection replacement failed ({ex.GetType().Name}).");
+            if (IsCurrent()) window.SetStatus("translation.replaceUnavailable");
+        }
     }
 
     private void CancelRequest()

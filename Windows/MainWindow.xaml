@@ -50,6 +50,23 @@
         </Storyboard>
 
         <SolidColorBrush x:Key="NotchGradient" Color="#000000"/>
+        <Style x:Key="NotchSurface" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource NotchGradient}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsVisible, ElementName=IdleWidgets}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource IdleNotchFill}"/>
+                </DataTrigger>
+                <!-- The incoming view can overlap the fading idle widgets. -->
+                <DataTrigger Binding="{Binding Visibility, ElementName=ExpandedContent}" Value="Visible">
+                    <Setter Property="Background" Value="{DynamicResource NotchGradient}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <GradientStopCollection x:Key="NotchHoverStops" po:Freeze="True">
+            <GradientStop Color="#28FFFFFF" Offset="0"/>
+            <GradientStop Color="#08FFFFFF" Offset="0.65"/>
+            <GradientStop Color="#00FFFFFF" Offset="1"/>
+        </GradientStopCollection>
 
         <SolidColorBrush x:Key="CardGradient" Color="Transparent"/>
         <SolidColorBrush x:Key="BatteryOutlineBrush" Color="#6C6C6C" po:Freeze="True"/>
@@ -66,6 +83,11 @@
             <Setter Property="TextOptions.TextHintingMode" Value="Animated"/>
             <Setter Property="UseLayoutRounding" Value="False"/>
             <Setter Property="SnapsToDevicePixels" Value="False"/>
+        </Style>
+
+        <Style x:Key="IdleWidgetText" TargetType="TextBlock" BasedOn="{StaticResource TitleText}">
+            <Setter Property="Foreground" Value="{DynamicResource IdleNotchInk}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
 
         <Style x:Key="SubtitleText" TargetType="TextBlock">
@@ -162,6 +184,12 @@
         <Geometry x:Key="TrayExitIconGeometry">F1 M 400,54.1 C 387.5,44.4 369.5,46.9 359.8,59.4 C 350.1,71.9 352.6,89.9 365.1,99.6 C 402.2,128.5 424,172.5 424,220 C 424,303.8 355.8,372 272,372 L 240,372 C 156.2,372 88,303.8 88,220 C 88,172.5 109.8,128.5 146.9,99.6 C 159.4,89.9 161.9,71.9 152.2,59.4 C 142.5,46.9 124.5,44.4 112,54.1 C 61.3,93.6 32,154.5 32,220 C 32,334.9 125.1,428 240,428 L 272,428 C 386.9,428 480,334.9 480,220 C 480,154.5 450.7,93.6 400,54.1 Z M 256,32 C 238.3,32 224,46.3 224,64 L 224,224 C 224,241.7 238.3,256 256,256 C 273.7,256 288,241.7 288,224 L 288,64 C 288,46.3 273.7,32 256,32 Z</Geometry>
         <Geometry x:Key="TrayCheckIconGeometry">F1 M 216,388 C 205.5,388 195.5,383.5 188.6,375.6 L 92.6,265.6 C 79.5,250.6 81.1,227.8 96.1,214.7 C 111.1,201.6 133.9,203.2 147.0,218.2 L 214.5,295.5 L 363.2,102.2 C 375.3,86.4 398.0,83.5 413.8,95.6 C 429.6,107.7 432.5,130.4 420.4,146.2 L 244.4,374.2 C 237.8,382.8 227.6,387.8 216,388 Z</Geometry>
 
+        <!-- SF Symbols: bell.fill. Source: https://raw.githubusercontent.com/brendanballon/sfsymbols-svg/master/symbols/bell.fill.svg -->
+        <PathGeometry x:Key="NotificationBellFillGeometry" po:Freeze="True" FillRule="Nonzero" Figures="M 9.7109375,23.76171875 Q 8.056640625,23.76171875 7.1005859375,24.5673828125 Q 6.14453125,25.373046875 6.14453125,26.705078125 Q 6.14453125,28.1015625 6.9287109375,29.390625 Q 7.712890625,30.6796875 8.8837890625,31.92578125 Q 10.0546875,33.171875 11.236328125,34.396484375 Q 12.03125,35.255859375 12.5146484375,36.48046875 Q 12.998046875,37.705078125 13.27734375,39.166015625 Q 13.556640625,40.626953125 13.728515625,42.1630859375 Q 13.900390625,43.69921875 14.029296875,45.181640625 Q 14.22265625,50.080078125 15.296875,53.947265625 Q 16.37109375,57.814453125 18.5732421875,60.45703125 Q 20.775390625,63.099609375 24.36328125,64.32421875 Q 25.072265625,67.07421875 27.0810546875,68.921875 Q 29.08984375,70.76953125 32.0546875,70.76953125 Q 34.998046875,70.76953125 37.017578125,68.921875 Q 39.037109375,67.07421875 39.74609375,64.32421875 Q 43.3125,63.099609375 45.525390625,60.45703125 Q 47.73828125,57.814453125 48.8125,53.947265625 Q 49.88671875,50.080078125 50.080078125,45.181640625 Q 50.208984375,43.69921875 50.3701171875,42.1630859375 Q 50.53125,40.626953125 50.8212890625,39.166015625 Q 51.111328125,37.705078125 51.5947265625,36.48046875 Q 52.078125,35.255859375 52.873046875,34.396484375 Q 54.0546875,33.171875 55.2255859375,31.92578125 Q 56.396484375,30.6796875 57.1806640625,29.390625 Q 57.96484375,28.1015625 57.96484375,26.705078125 Q 57.96484375,25.373046875 57.0087890625,24.5673828125 Q 56.052734375,23.76171875 54.376953125,23.76171875 Z M 32.0546875,13.255859375 Q 29.77734375,13.255859375 27.9833984375,14.244140625 Q 26.189453125,15.232421875 25.0830078125,16.84375 Q 23.9765625,18.455078125 23.76171875,20.345703125 L 40.34765625,20.345703125 Q 40.1328125,18.455078125 39.0263671875,16.84375 Q 37.919921875,15.232421875 36.1259765625,14.244140625 Q 34.33203125,13.255859375 32.0546875,13.255859375 Z">
+            <PathGeometry.Transform>
+                <MatrixTransform Matrix="1,0,0,-1,0,84.025390625"/>
+            </PathGeometry.Transform>
+        </PathGeometry>
         <!-- SF Symbols: display (normalized to the menu 512px canvas). -->
         <Geometry x:Key="DisplayMonitorIconGeometry" po:Freeze="True">F0 M5,4 H19 Q21.5,4 21.5,6.5 V15 Q21.5,17.5 19,17.5 H14.2 V19 Q14.2,19.7 15.3,20 H16 Q16.6,20 16.6,21 H7.4 Q7.4,20 8,20 H8.7 Q9.8,19.7 9.8,19 V17.5 H5 Q2.5,17.5 2.5,15 V6.5 Q2.5,4 5,4 Z M5.4,5.8 Q4.3,5.8 4.3,6.9 V14.6 Q4.3,15.7 5.4,15.7 H18.6 Q19.7,15.7 19.7,14.6 V6.9 Q19.7,5.8 18.6,5.8 Z</Geometry>
         <!-- SF Symbols: moon.fill (normalized to the menu 512px canvas). -->
@@ -859,20 +887,21 @@
                 <Path x:Name="LeftEar"
                       Grid.Column="0"
                       Data="M 0,0 L 11,0 L 11,10 C 11,4.4 6.2,0 0,0 Z"
-                      Fill="{StaticResource NotchGradient}"
+                      Fill="{Binding Background, ElementName=NotchBackground}"
                       Width="11" Height="10"
                       Margin="0,0,-1,0"
                       VerticalAlignment="Top"
                       RenderOptions.EdgeMode="Unspecified"/>
 
-                <Border x:Name="NotchBorder"
-                        Grid.Column="1"
+                <!-- Both ears overlap the shell by one DIP to seal the seam. -->
+                <ctrl:NotchLayerBorder x:Name="NotchBorder"
+                        Grid.Column="1" Panel.ZIndex="1"
                         Background="Transparent"
                         CornerRadius="0,0,20,20"
                         UseLayoutRounding="False"
                         SnapsToDevicePixels="False">
 
-                <Border x:Name="InnerClipBorder" CornerRadius="0,0,20,20" Background="Transparent" UseLayoutRounding="False" SnapsToDevicePixels="False">
+                <ctrl:NotchLayerBorder x:Name="InnerClipBorder" CornerRadius="0,0,20,20" Background="Transparent" UseLayoutRounding="False" SnapsToDevicePixels="False">
                     <Grid SnapsToDevicePixels="False">
 
                         <Border x:Name="ClipboardDropGlow" Panel.ZIndex="100"
@@ -889,8 +918,8 @@
                                   Width="12" Height="10" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
 
-                        <Border x:Name="NotchBackground"
-                                Background="{StaticResource NotchGradient}"
+                        <ctrl:NotchLayerBorder x:Name="NotchBackground"
+                                Style="{StaticResource NotchSurface}"
                                 IsHitTestVisible="False"
                                 CornerRadius="0,0,20,20"/>
 
@@ -1338,7 +1367,6 @@
                                                Style="{StaticResource SubtitleText}"
                                                FontSize="{Binding FontSize, ElementName=VolumeIndicatorPercentText}"
                                                Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
-                                               Opacity="{Binding Opacity, ElementName=BatteryGlyph}"
                                                Typography.NumeralAlignment="Tabular"
                                                Typography.NumeralStyle="Lining"
                                                Margin="0,1,4,0"
@@ -1782,11 +1810,62 @@
                         </StackPanel>
                     </Grid>
 
-                    <StackPanel x:Name="CollapsedContent"
-                                Orientation="Horizontal"
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center">
-                    </StackPanel>
+                    <Viewbox x:Name="CollapsedContent" Stretch="Uniform" StretchDirection="DownOnly"
+                             VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False">
+                        <Viewbox.Style>
+                            <Style TargetType="Viewbox">
+                                <Setter Property="Margin" Value="8,0"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Visibility, ElementName=PrivacyIndicatorPanel}" Value="Visible">
+                                        <Setter Property="Margin" Value="8,0,40,0"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Viewbox.Style>
+                        <StackPanel x:Name="IdleWidgets" Orientation="Horizontal" FlowDirection="LeftToRight">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Style.Triggers>
+                                        <MultiDataTrigger>
+                                            <MultiDataTrigger.Conditions>
+                                                <Condition Binding="{Binding Tag, RelativeSource={RelativeSource Self}}" Value="True"/>
+                                                <Condition Binding="{Binding IsMouseOver, ElementName=NotchWrapper}" Value="False"/>
+                                            </MultiDataTrigger.Conditions>
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </MultiDataTrigger>
+                                        <DataTrigger Binding="{Binding Visibility, ElementName=VolumeIndicatorContainer}" Value="Visible">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Visibility, ElementName=ClipboardCopiedText}" Value="Visible">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <ctrl:DigitalClock x:Name="IdleClock" Style="{StaticResource IdleWidgetText}" Visibility="Collapsed"/>
+                            <Grid x:Name="IdleWeather" Visibility="Collapsed"
+                                  DataContext="{Binding CompactWeather, ElementName=WeatherWidgetView}">
+                                <StackPanel Orientation="Horizontal" AutomationProperties.Name="{Binding Condition}">
+                                    <StackPanel.Style>
+                                        <Style TargetType="StackPanel">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Visibility, ElementName=IdleClock}" Value="Visible">
+                                                    <Setter Property="Margin" Value="14,0,0,0"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding}" Value="{x:Null}">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </StackPanel.Style>
+                                    <TextBlock x:Name="IdleWeatherIcon" Style="{StaticResource IdleWidgetText}"
+                                               Text="{Binding Icon}" FontFamily="{StaticResource IconFont}" Margin="0,0,4,0"/>
+                                    <ctrl:NumberFlowText x:Name="IdleTemperature" Style="{StaticResource IdleWidgetText}"
+                                                         Text="{Binding Temperature}"/>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Viewbox>
 
                     <StackPanel x:Name="PrivacyIndicatorPanel"
                                 Orientation="Horizontal"
@@ -2022,6 +2101,19 @@
                             Visibility="Collapsed"
                             IsHitTestVisible="False"
                             Panel.ZIndex="149"/>
+                    <Border x:Name="AppNotificationHoverLight"
+                            CornerRadius="{Binding CornerRadius, ElementName=NotchBorder}"
+                            Visibility="{Binding Visibility, ElementName=AppNotificationHoverSurface}"
+                            Opacity="0" IsHitTestVisible="False" Panel.ZIndex="149">
+                        <Border.Background>
+                            <RadialGradientBrush GradientStops="{StaticResource NotchHoverStops}"
+                                                 RadiusX="0.38" RadiusY="1.1">
+                                <RadialGradientBrush.RelativeTransform>
+                                    <TranslateTransform x:Name="AppNotificationLightOffset"/>
+                                </RadialGradientBrush.RelativeTransform>
+                            </RadialGradientBrush>
+                        </Border.Background>
+                    </Border>
 
                     <Grid x:Name="AppNotificationBanner"
                           Opacity="0"
@@ -2066,129 +2158,104 @@
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <Grid x:Name="AppNotificationIconHost" Grid.Column="0"
-                                    Width="42" Height="42" Margin="0,0,13,0"
-                                    VerticalAlignment="Center"
+                                    Width="42" Height="42" Margin="0,0,10,0"
+                                    VerticalAlignment="Top"
                                     RenderTransformOrigin="0.5,0.5">
                                 <Grid.RenderTransform>
                                     <TransformGroup>
                                         <ScaleTransform x:Name="AppNotificationIconScale"/>
+                                        <ScaleTransform x:Name="AppNotificationBadgePulse"/>
                                         <RotateTransform x:Name="AppNotificationIconRotate"/>
                                         <TranslateTransform x:Name="AppNotificationIconTranslate"/>
                                     </TransformGroup>
                                 </Grid.RenderTransform>
-                                <Border x:Name="AppNotificationAvatarCircle"
-                                        Width="40" Height="40"
-                                        CornerRadius="20"
-                                        Background="#6C6C72"
-                                        BorderBrush="#32FFFFFF"
-                                        BorderThickness="0.8"
-                                        HorizontalAlignment="Left"
-                                        VerticalAlignment="Center">
-                                    <TextBlock x:Name="AppNotificationAvatarInitialsText"
-                                               Text="VN"
-                                               Foreground="#FFFFFF"
-                                               FontFamily="{StaticResource SFProDisplay}"
-                                               FontSize="15"
-                                               FontWeight="Bold"
-                                               HorizontalAlignment="Center"
-                                               VerticalAlignment="Center"
-                                               Margin="0,0,0,0.5"/>
-                                </Border>
-                                <Grid Width="17" Height="17"
-                                      HorizontalAlignment="Right"
-                                      VerticalAlignment="Bottom"
-                                      Margin="0,0,-1,0">
-                                    <Image x:Name="AppNotificationIconImage"
-                                           Width="16" Height="16"
-                                           Stretch="Uniform"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center"
-                                           Visibility="Collapsed"
-                                           RenderOptions.BitmapScalingMode="HighQuality"/>
-                                    <Border x:Name="AppNotificationDefaultIcon"
-                                            Width="16" Height="16"
-                                            CornerRadius="8"
-                                            Background="#0A84FF"
-                                            HorizontalAlignment="Center"
-                                            VerticalAlignment="Center">
-                                        <Viewbox Width="9.5" Height="9.5" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                            <Canvas Width="24" Height="24">
-                                                <Path Fill="#FFFFFF"
-                                                      Data="M12,3C6.5,3,2,6.6,2,11c0,2.1,1,4.1,2.8,5.5C4.4,18.2,3.3,19.8,3.2,20c-0.2,0.2-0.2,0.5,0,0.8C3.3,20.9,3.5,21,3.7,21c2.1,0,4.1-0.9,5.4-1.8c0.9,0.2,1.9,0.3,2.9,0.3c5.5,0,10-3.6,10-8.5S17.5,3,12,3z"/>
-                                            </Canvas>
-                                        </Viewbox>
-                                    </Border>
-                                </Grid>
+                                <Image x:Name="AppNotificationIconImage"
+                                       Width="40" Height="40"
+                                       Stretch="Uniform"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       Visibility="Collapsed"
+                                       RenderOptions.BitmapScalingMode="HighQuality"/>
+                                <Path x:Name="AppNotificationDefaultIcon"
+                                      Width="32" Height="32"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center"
+                                      Stretch="Uniform" Fill="{DynamicResource AccentBrushStrong}"
+                                      Data="{StaticResource NotificationBellFillGeometry}"/>
                             </Grid>
-                            <Grid Grid.Column="1" VerticalAlignment="Center">
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="Auto"/>
-                                </Grid.RowDefinitions>
-                                <TextBlock x:Name="AppNotificationAppNameText"
-                                           Visibility="Collapsed"
-                                           Text=""
-                                           FontFamily="{StaticResource SFProDisplay}"
-                                           FontWeight="Bold">
-                                    <TextBlock.RenderTransform>
-                                        <TranslateTransform x:Name="AppNotificationAppNameTranslate"/>
-                                    </TextBlock.RenderTransform>
-                                </TextBlock>
-                                <Grid Grid.Row="0" VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="AppNotificationTitleText"
-                                               Grid.Column="0"
+                            <Grid x:Name="AppNotificationTextPanel" Grid.Column="1" VerticalAlignment="Center" Background="Transparent">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <TextBlock x:Name="AppNotificationAppNameText"
+                                               Visibility="Collapsed"
                                                Text=""
-                                               Foreground="#FFFFFF"
                                                FontFamily="{StaticResource SFProDisplay}"
-                                               FontSize="13.5"
-                                               FontWeight="Bold"
-                                               Padding="0,1,0,2"
-                                               VerticalAlignment="Center"
-                                               TextTrimming="CharacterEllipsis">
+                                               FontWeight="Bold">
                                         <TextBlock.RenderTransform>
-                                            <TranslateTransform x:Name="AppNotificationTitleTranslate"/>
+                                            <TranslateTransform x:Name="AppNotificationAppNameTranslate"/>
                                         </TextBlock.RenderTransform>
                                     </TextBlock>
-                                    <flow:NumberFlowText x:Name="AppNotificationTimeText"
-                                               Grid.Column="1"
-                                               Text="now"
-                                               Foreground="#A8A8B2"
+                                    <Grid Grid.Row="0" VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="AppNotificationTitleText"
+                                                   Grid.Column="0"
+                                                   Text=""
+                                                   Foreground="#FFFFFF"
+                                                   FontFamily="{StaticResource SFProDisplay}"
+                                                   FontSize="14.5"
+                                                   FontWeight="Bold"
+                                                   Padding="0,1,0,2"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap">
+                                            <TextBlock.RenderTransform>
+                                                <TranslateTransform x:Name="AppNotificationTitleTranslate"/>
+                                            </TextBlock.RenderTransform>
+                                        </TextBlock>
+                                        <flow:NumberFlowText x:Name="AppNotificationTimeText"
+                                                   Grid.Column="1"
+                                                   Text="now"
+                                                   Foreground="#A8A8B2"
+                                                   FontFamily="{StaticResource SFProDisplay}"
+                                                   FontSize="11.5"
+                                                   FontWeight="Bold"
+                                                   Margin="10,0,0,0"
+                                                   VerticalAlignment="Center"/>
+                                    </Grid>
+                                    <TextBlock x:Name="AppNotificationBodyText"
+                                               Grid.Row="1"
+                                               Text=""
+                                               Foreground="#D8D8DE"
                                                FontFamily="{StaticResource SFProDisplay}"
-                                               FontSize="11.5"
+                                               FontSize="13"
                                                FontWeight="Bold"
-                                               Margin="10,0,0,0"
-                                               VerticalAlignment="Center"/>
-                                </Grid>
-                                <TextBlock x:Name="AppNotificationBodyText"
-                                           Grid.Row="1"
-                                           Text=""
-                                           Foreground="#D8D8DE"
-                                           FontFamily="{StaticResource SFProDisplay}"
-                                           FontSize="12.5"
-                                           FontWeight="Bold"
-                                           Padding="0,1,0,2"
-                                           TextWrapping="Wrap"
-                                           TextTrimming="CharacterEllipsis"
-                                           LineHeight="16.5"
-                                           LineStackingStrategy="BlockLineHeight"
-                                           MaxHeight="37"
-                                           Margin="0,2,0,0">
-                                    <TextBlock.RenderTransform>
-                                        <TranslateTransform x:Name="AppNotificationBodyTranslate"/>
-                                    </TextBlock.RenderTransform>
-                                </TextBlock>
+                                               Padding="0,1,0,2"
+                                               TextWrapping="Wrap"
+                                               LineHeight="17"
+                                               LineStackingStrategy="MaxHeight"
+                                               Margin="0,2,0,0">
+                                        <TextBlock.RenderTransform>
+                                            <TranslateTransform x:Name="AppNotificationBodyTranslate"/>
+                                        </TextBlock.RenderTransform>
+                                    </TextBlock>
                             </Grid>
                         </Grid>
                         <Border x:Name="AppNotificationProgressTrack" Grid.Row="1"
-                                Height="2.5" Margin="2,10,2,0" CornerRadius="1.25"
+                                Height="3" Margin="2,8,2,0" CornerRadius="1.5"
+                                RenderTransformOrigin="0.5,0.5"
                                 Background="#1FFFFFFF" IsHitTestVisible="False">
-                            <Border Background="#98FFFFFF" CornerRadius="1.25" RenderTransformOrigin="0,0.5">
+                            <Border.RenderTransform>
+                                <ScaleTransform x:Name="AppNotificationProgressHover"/>
+                            </Border.RenderTransform>
+                            <Border x:Name="AppNotificationProgressFill" Background="#98FFFFFF"
+                                    CornerRadius="1.5" RenderTransformOrigin="0,0.5">
                                 <Border.RenderTransform>
-                                    <ScaleTransform x:Name="AppNotificationProgressScale" ScaleX="1"/>
+                                    <TransformGroup>
+                                        <ScaleTransform x:Name="AppNotificationProgressReveal"/>
+                                        <ScaleTransform x:Name="AppNotificationProgressScale"/>
+                                    </TransformGroup>
                                 </Border.RenderTransform>
                             </Border>
                         </Border>
@@ -2388,7 +2455,7 @@
                           Margin="8,2,8,8"
                           HorizontalAlignment="Center"
                           VerticalAlignment="Top"
-                          Background="{StaticResource NotchGradient}"
+                          Background="Transparent"
                           ClipToBounds="False"
                           RenderOptions.ClearTypeHint="Auto"
                           UseLayoutRounding="False"
@@ -3627,21 +3694,23 @@
                         </Grid>
                     </Grid>
 
-                    <Border x:Name="HoverGlow"
+                    <ctrl:NotchLayerBorder x:Name="HoverGlow"
                             CornerRadius="0,0,20,20"
                             Opacity="0"
                             IsHitTestVisible="False">
                         <Border.Background>
-                            <RadialGradientBrush GradientOrigin="0.5,0" Center="0.5,0" RadiusX="0.9" RadiusY="1.1">
-                                <GradientStop Color="#28FFFFFF" Offset="0"/>
-                                <GradientStop Color="#08FFFFFF" Offset="0.65"/>
-                                <GradientStop Color="#00FFFFFF" Offset="1"/>
-                            </RadialGradientBrush>
+                            <RadialGradientBrush GradientOrigin="0.5,0" Center="0.5,0" RadiusX="0.9" RadiusY="1.1"
+                                                 GradientStops="{StaticResource NotchHoverStops}"/>
                         </Border.Background>
-                    </Border>
+                    </ctrl:NotchLayerBorder>
                     </ctrl:GlassClipGrid>
                         </Grid>
                         </Grid>
+                    <ctrl:GlassContourBorder x:Name="NotchColorBorder" Panel.ZIndex="251"
+                                             Visibility="Collapsed" IsHitTestVisible="False"
+                                             CornerRadius="{Binding CornerRadius, ElementName=NotchBorder}"
+                                             PowerFactor="{Binding Path=(ctrl:GlassContourBorder.PowerFactor), ElementName=NotchShadowWrapper}"
+                                             BorderThickness="0.8" Opacity="0.65"/>
                     <Grid x:Name="GreetingOverlay"
                           HorizontalAlignment="Stretch"
                           VerticalAlignment="Stretch"
@@ -3878,13 +3947,13 @@
                     </Grid>
 
                 </Grid>
-            </Border>
-        </Border>
+            </ctrl:NotchLayerBorder>
+        </ctrl:NotchLayerBorder>
 
             <Path x:Name="RightEar"
                   Grid.Column="2"
                   Data="M 11,0 L 0,0 L 0,10 C 0,4.4 4.8,0 11,0 Z"
-                  Fill="{StaticResource NotchGradient}"
+                  Fill="{Binding Background, ElementName=NotchBackground}"
                   Width="11" Height="10"
                   Margin="-1,0,0,0"
                   VerticalAlignment="Top"

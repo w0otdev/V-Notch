@@ -43,7 +43,6 @@ public partial class MainWindow
             bool needsInitialFrame = _liquidGlass?.HasPresentedFrame != true;
             _glassInitialFramePending = needsInitialFrame;
             NotchBackground.Opacity = 0;
-            ExpandedContent.Background = System.Windows.Media.Brushes.Transparent;
 
             // Opaque dark base behind the live glass image. The refraction image is
             GlassBackdropHost.Background = _glassBaseFill;
@@ -137,7 +136,6 @@ public partial class MainWindow
             }
 
             NotchBackground.Opacity = 1;
-            ExpandedContent.Background = (System.Windows.Media.Brush)FindResource("NotchGradient");
             RestoreNotchShadowDefaults();
             if (NotchShadowWrapper != null)
             {
@@ -541,8 +539,9 @@ public partial class MainWindow
         if (!double.IsFinite(GlassBackdropImage.Height) || Math.Abs(GlassBackdropImage.Height - imageHeight) > 0.01)
             GlassBackdropImage.Height = imageHeight;
 
+        var origin = lg.LastPresentedCaptureOrigin;
         fx.UpdateFrameGeometry(new(sourceW, sourceH), new(exactW, exactH), new(screenLeft, screenTop),
-            lg.LastPresentedCaptureOriginX, lg.LastPresentedCaptureOriginY, _lastGpuGeometry,
+            origin.X, origin.Y, _lastGpuGeometry,
             NotchBorder.CornerRadius, dpiScale);
 
         var cfg = _settings.LiquidGlass ?? new Models.LiquidGlassConfig();
@@ -592,7 +591,7 @@ public partial class MainWindow
             fx.HighlightStrength = cfg.TouchLight;
         }
         lg.UpdateGpuLens(fx, screenLeft, screenTop);
-        AlignGpuBackdropToLiveNotch();
+        lg.AlignPresentedFrame(screenLeft, screenTop, exactW, exactH, dpiScale * scaleX, dpiScale * scaleY);
     }
 
     // Physical px of plain backdrop drawn around the lens while animating. Covers

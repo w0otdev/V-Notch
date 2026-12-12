@@ -135,6 +135,10 @@ public sealed partial class AppNotificationService : IDisposable
     public static bool TryActivateApp(string? appId, string? appName) =>
         _sharedHandle.Value.ActivateApp(appId, appName);
 
+    internal static Task<bool> OpenNotificationSourceAsync(AppNotificationInfo notification) =>
+        Task.Run(() => M05Native.ActivateNotification(notification.Id,
+            notification.CreationTime.ToUnixTimeMilliseconds(), notification.AppId));
+
     public static string? TryResolveAppIconSourcePath(string? appId, string? appName)
     {
         string path = M05Native.ResolveAppIconSource(appId, appName);
@@ -144,7 +148,9 @@ public sealed partial class AppNotificationService : IDisposable
     public static ImageSource? TryResolveAppIcon(string? appId, string? appName)
     {
         string? resolvedPath = TryResolveAppIconSourcePath(appId, appName);
-        return string.IsNullOrEmpty(resolvedPath) ? null : TryLoadAppIconSource(resolvedPath);
+        return resolvedPath is not null
+            ? TryLoadAppIconSource(resolvedPath)
+            : NormalizeAppIcon(FileIconProvider.GetRegisteredAppIcon(appId, AppIconDecodeSize));
     }
 
     internal static ImageSource? TryLoadAppLogoByAumid(string? aumid)
@@ -227,18 +233,16 @@ public sealed partial class AppNotificationService : IDisposable
         public bool IsMultilineBody { get; set; }
     }
 
-    public void Start()
+    public void Start() => SetEnabled(_isEnabledCheck());
+
+    internal void SetEnabled(bool enabled)
     {
         lock (_listenerGate)
         {
-            if (_disposed || _started)
-            {
-                return;
-            }
-
-            _started = true;
-            _subscription ??= _session.Subscribe(OnSessionEvent);
-            _handle.SetEnabled(true);
+            if (_disposed || _started == enabled) return;
+            if (enabled) _subscription ??= _session.Subscribe(OnSessionEvent);
+            _handle.SetEnabled(enabled);
+            _started = enabled;
         }
     }
 

@@ -48,12 +48,28 @@ public partial class SettingsWindow
 
     private void SettingsSwitch_Loaded(object sender, RoutedEventArgs e)
     {
-        if (sender is CheckBox check) UpdateSettingsSwitch(check, animate: false, isPressed: false);
+        if (sender is not CheckBox check) return;
+        check.IsVisibleChanged -= InitializeVisibleSwitch;
+        if (!check.IsVisible && VisualTreeHelper.GetChildrenCount(check) == 0)
+        {
+            // Collapsed panels receive Loaded before WPF needs their templates.
+            check.IsVisibleChanged += InitializeVisibleSwitch;
+            return;
+        }
+        UpdateSettingsSwitch(check, animate: false);
+    }
+
+    private static void InitializeVisibleSwitch(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is not CheckBox check || e.NewValue is not true) return;
+        check.IsVisibleChanged -= InitializeVisibleSwitch;
+        UpdateSettingsSwitch(check, animate: false);
     }
 
     private void SettingsSwitch_StateChanged(object sender, RoutedEventArgs e)
     {
-        if (sender is CheckBox { IsLoaded: true } check)
+        if (sender is CheckBox { IsLoaded: true } check &&
+            (check.IsVisible || VisualTreeHelper.GetChildrenCount(check) != 0))
             UpdateSettingsSwitch(check, animate: check.IsVisible, isPressed: false);
     }
 

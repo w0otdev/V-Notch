@@ -29,4 +29,5 @@ public class UpdateInfo
     public DateTime PublishedAt { get; set; }
     public bool IsNewerVersion { get; set; }
     public bool IsPrerelease { get; set; }
+    internal bool? CheckedWithPrereleases { get; set; }
 }

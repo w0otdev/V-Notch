@@ -29,6 +29,8 @@ pub const DEFAULT_LYRICS_PROVIDER_PRIORITY: &str = "BiniLyrics,BetterLyrics,Bett
 pub const DEFAULT_CODEX_COLOR: &str = "#00D491";
 /// Default AI Claude accent color.
 pub const DEFAULT_CLAUDE_COLOR: &str = "#D97757";
+const DEFAULT_FILL: &str = "#000000";
+const DEFAULT_BORDER: &str = "#D7D9DE";
 /// Floating-point equality tolerance matching `NotchSettings.DoubleEquals`.
 pub const DOUBLE_EQ_TOLERANCE: f64 = 0.0001;
 
@@ -258,6 +260,25 @@ pub struct NotchSettings {
     /// Accent color name or hex code.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub accent_color: String,
+    /// Compact content when the pill has no active presentation.
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub idle_widget: String,
+    /// Include seconds in the compact clock.
+    pub idle_show_seconds: bool,
+    /// Include the local date beside the compact clock.
+    pub idle_show_date: bool,
+    /// Reveal compact content only while hovering over the notch.
+    pub idle_hover_only: bool,
+    /// Compact widget opacity in percent.
+    pub idle_opacity: f64,
+    /// Solid skin background in #RRGGBB.
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub notch_fill_color: String,
+    /// Show a thin contour over the notch skin.
+    pub enable_notch_border: bool,
+    /// Contour color retained while the border is hidden.
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub notch_border_color: String,
     /// Notch base width `[1, 8192]` (normalized to `[100, 4000]`).
     pub width: i32,
     /// Dynamic Island pill width `[1, 8192]`.
@@ -626,6 +647,14 @@ impl Default for NotchSettings {
             interaction_sound_volume: 0.55,
             last_run_version: String::new(),
             accent_color: "default".to_owned(),
+            idle_widget: "none".to_owned(),
+            idle_show_seconds: false,
+            idle_show_date: false,
+            idle_hover_only: false,
+            idle_opacity: 100.0,
+            notch_fill_color: DEFAULT_FILL.to_owned(),
+            enable_notch_border: false,
+            notch_border_color: DEFAULT_BORDER.to_owned(),
             width: 230,
             dynamic_island_width: 220,
             dynamic_island_height: 40,
@@ -788,7 +817,90 @@ impl Default for NotchSettings {
     }
 }
 
+/// Presentation values shared by the Settings preview and the compact shell.
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent UI visibility and validation flags"
+)]
+pub struct NotchAppearance {
+    idle_widget: &'static str,
+    show_time: bool,
+    show_weather: bool,
+    show_idle_options: bool,
+    show_seconds: bool,
+    show_date: bool,
+    hover_only: bool,
+    widget_opacity: f64,
+    fill: String,
+    border: String,
+    valid_fill: bool,
+    valid_border: bool,
+    dark_ink: bool,
+    active_fill: String,
+}
+
+fn idle_widget(value: &str) -> &'static str {
+    match value {
+        "time" => "time",
+        "weather" => "weather",
+        "both" => "both",
+        _ => "none",
+    }
+}
+
 impl NotchSettings {
+    /// Resolve colors and widget selection before the UI creates brushes.
+    #[must_use]
+    pub fn notch_appearance(&self) -> NotchAppearance {
+        use crate::imaging::palette::get_contrast_ratio;
+
+        let mode = idle_widget(&self.idle_widget);
+        let fill = normalize_hex_color(self.notch_fill_color.trim(), DEFAULT_FILL);
+        let border = normalize_hex_color(self.notch_border_color.trim(), DEFAULT_BORDER);
+        let [_, r, g, b] = u32::from_str_radix(&fill[1..], 16)
+            .unwrap_or_default()
+            .to_be_bytes();
+        // Media and notifications use white text. Shade all channels together so
+        // neutral backgrounds stay neutral, unlike artwork palette accents.
+        let mut active = [r, g, b];
+        while get_contrast_ratio(active, [255; 3]) < 4.5 {
+            active = active.map(|channel| channel - channel.div_ceil(16));
+        }
+        let [ar, ag, ab] = active;
+        let show_time = matches!(mode, "time" | "both");
+        NotchAppearance {
+            idle_widget: mode,
+            show_time,
+            show_idle_options: mode != "none",
+            show_seconds: show_time && self.idle_show_seconds,
+            show_date: show_time && self.idle_show_date,
+            hover_only: mode != "none" && self.idle_hover_only,
+            widget_opacity: self.idle_opacity.clamp(0.0, 100.0) / 100.0,
+            show_weather: matches!(mode, "weather" | "both"),
+            valid_fill: fill.eq_ignore_ascii_case(self.notch_fill_color.trim()),
+            valid_border: border.eq_ignore_ascii_case(self.notch_border_color.trim()),
+            dark_ink: active != [r, g, b] && !self.notch_style.eq_ignore_ascii_case("liquidglass"),
+            active_fill: format!("#{ar:02X}{ag:02X}{ab:02X}"),
+            fill,
+            border,
+        }
+    }
+
+    pub(super) fn normalize_notch_appearance(&mut self) -> bool {
+        let mode = idle_widget(&self.idle_widget);
+        let fill = normalize_hex_color(self.notch_fill_color.trim(), DEFAULT_FILL);
+        let border = normalize_hex_color(self.notch_border_color.trim(), DEFAULT_BORDER);
+        let changed = mode != self.idle_widget
+            || fill != self.notch_fill_color
+            || border != self.notch_border_color;
+        mode.clone_into(&mut self.idle_widget);
+        self.notch_fill_color = fill;
+        self.notch_border_color = border;
+        changed
+    }
+
     /// Returns a clean clone with `is_dirty = false`, matching `NotchSettings.Clone()`.
     #[must_use]
     pub fn clone_clean(&self) -> Self {
@@ -801,6 +913,8 @@ impl NotchSettings {
     /// Enforces C# property-setter clamping and `OnDeserialized` extension-data stripping.
     pub fn apply_property_constraints(&mut self) {
         self.extension_data.remove("SpotifySpDc");
+        self.normalize_notch_appearance();
+        self.idle_opacity = clamp_double_fallback(self.idle_opacity, 0.0, 100.0, 100.0);
         self.interaction_sound_volume =
             clamp_double_fallback(self.interaction_sound_volume, 0.0, 1.0, 0.55);
         self.width = self.width.clamp(1, 8192);
@@ -965,6 +1079,10 @@ impl NotchSettings {
             && self.hover_collapse_delay == o.hover_collapse_delay
             && self.hover_zone_margin == o.hover_zone_margin
             && self.enable_shadow == o.enable_shadow
+            && self.enable_notch_border == o.enable_notch_border
+            && self.idle_show_seconds == o.idle_show_seconds
+            && self.idle_show_date == o.idle_show_date
+            && self.idle_hover_only == o.idle_hover_only
             && self.enable_dynamic_island_mode == o.enable_dynamic_island_mode
             && self.hide_on_exclusive_fullscreen == o.hide_on_exclusive_fullscreen
             && self.hide_on_windowed_fullscreen == o.hide_on_windowed_fullscreen
@@ -1041,6 +1159,7 @@ impl NotchSettings {
     fn floats_and_positions_eq(&self, o: &Self) -> bool {
         top_f64_eq(self.interaction_sound_volume, o.interaction_sound_volume)
             && top_f64_eq(self.opacity, o.opacity)
+            && top_f64_eq(self.idle_opacity, o.idle_opacity)
             && top_f64_eq(
                 self.media_blur_brightness_boost,
                 o.media_blur_brightness_boost,
@@ -1066,6 +1185,9 @@ impl NotchSettings {
     fn core_trans_strings_eq(&self, o: &Self) -> bool {
         str_bytes_eq(&self.last_run_version, &o.last_run_version)
             && str_bytes_eq(&self.accent_color, &o.accent_color)
+            && str_bytes_eq(&self.idle_widget, &o.idle_widget)
+            && str_bytes_eq(&self.notch_fill_color, &o.notch_fill_color)
+            && str_bytes_eq(&self.notch_border_color, &o.notch_border_color)
             && str_bytes_eq(&self.monitor_device_id, &o.monitor_device_id)
             && str_bytes_eq(&self.clipboard_hotkey, &o.clipboard_hotkey)
             && str_bytes_eq(&self.translation_model_id, &o.translation_model_id)
@@ -1231,6 +1353,10 @@ pub fn clamp_double_fallback(value: f64, min: f64, max: f64, fallback: f64) -> f
 /// Normalizes `#RRGGBB` AI usage hex colors to uppercase, falling back on invalid inputs.
 #[must_use]
 pub fn normalize_ai_usage_color(value: &str, fallback: &str) -> String {
+    normalize_hex_color(value, fallback)
+}
+
+fn normalize_hex_color(value: &str, fallback: &str) -> String {
     let bytes = value.as_bytes();
     if bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit) {
         value.to_ascii_uppercase()
@@ -1314,6 +1440,115 @@ mod tests {
         fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
             Ok(ciphertext.iter().map(|b| b ^ 0x5A).collect())
         }
+    }
+
+    #[test]
+    fn idle_widget_modes_survive_preview() {
+        let original = NotchSettings::from_plain_json_str("{}").unwrap();
+        assert_eq!(original.idle_widget, "none");
+        assert_eq!(original.notch_fill_color, "#000000");
+        assert!(!original.enable_notch_border);
+
+        for (mode, clock, weather) in [
+            ("none", false, false),
+            ("time", true, false),
+            ("weather", false, true),
+            ("both", true, true),
+        ] {
+            let mut settings = original.clone();
+            mode.clone_into(&mut settings.idle_widget);
+            let view = settings.notch_appearance();
+            assert_eq!((view.show_time, view.show_weather), (clock, weather));
+            assert_eq!(settings.value_equals(&original), mode == "none");
+        }
+    }
+
+    #[test]
+    fn idle_options_survive_reload_and_follow_the_selected_mode() {
+        let mut settings = NotchSettings {
+            idle_show_seconds: true,
+            idle_show_date: true,
+            idle_hover_only: true,
+            idle_opacity: 65.0,
+            ..NotchSettings::default()
+        };
+        assert!(!settings.notch_appearance().show_idle_options);
+        assert!(!settings.notch_appearance().show_seconds);
+        settings.idle_widget = "weather".to_owned();
+        assert!(settings.notch_appearance().show_idle_options);
+        assert!(!settings.notch_appearance().show_date);
+        settings.idle_widget = "both".to_owned();
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored = NotchSettings::from_plain_json_str(&json).unwrap();
+        let view = restored.notch_appearance();
+        assert!(view.show_seconds && view.show_date && view.hover_only);
+        assert!((view.widget_opacity - 0.65).abs() < f64::EPSILON);
+        settings.idle_opacity = 140.0;
+        settings.apply_property_constraints();
+        assert!((settings.idle_opacity - 100.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn idle_opacity_constraints_handle_lower_bound_and_nonfinite_inputs() {
+        for (value, expected) in [
+            (-1.0, 0.0),
+            (0.0, 0.0),
+            (65.5, 65.5),
+            (100.0, 100.0),
+            (f64::NAN, 100.0),
+            (f64::INFINITY, 100.0),
+            (f64::NEG_INFINITY, 100.0),
+        ] {
+            let mut settings = NotchSettings {
+                idle_opacity: value,
+                ..NotchSettings::default()
+            };
+            settings.apply_property_constraints();
+            assert!((settings.idle_opacity - expected).abs() < f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn notch_colors_survive_edit_and_reload() {
+        let original = NotchSettings::default();
+        let mut edited = original.clone();
+        edited.enable_notch_border = true;
+        assert!(!edited.value_equals(&original));
+        let mut colored = edited.clone();
+        "#abcdef".clone_into(&mut colored.notch_border_color);
+        assert!(!colored.value_equals(&edited));
+        let mut filled = colored.clone();
+        "#f0f0f0".clone_into(&mut filled.notch_fill_color);
+        assert!(!filled.value_equals(&colored));
+        let json = serde_json::to_string(&filled).unwrap();
+        let restored = NotchSettings::from_plain_json_str(&json).unwrap();
+        assert_eq!(restored.notch_border_color, "#ABCDEF");
+        assert_eq!(restored.notch_fill_color, "#F0F0F0");
+        assert!(restored.enable_notch_border);
+        let view = restored.notch_appearance();
+        assert!(view.dark_ink);
+        assert_ne!(view.active_fill, view.fill);
+        assert_eq!(&view.active_fill[1..3], &view.active_fill[3..5]);
+        assert_eq!(&view.active_fill[3..5], &view.active_fill[5..7]);
+        assert!(!original.notch_appearance().dark_ink);
+    }
+
+    #[test]
+    fn idle_appearance_rejects_invalid_colors_and_keeps_glass_ink_light() {
+        let mut settings = NotchSettings {
+            idle_widget: "unsupported".to_owned(),
+            notch_fill_color: "#12345".to_owned(),
+            notch_border_color: "#12345G".to_owned(),
+            ..NotchSettings::default()
+        };
+        let preview = settings.notch_appearance();
+        assert!(!preview.valid_fill && !preview.valid_border);
+        settings.apply_property_constraints();
+        assert!(settings.value_equals(&NotchSettings::default()));
+
+        "#FFFFFF".clone_into(&mut settings.notch_fill_color);
+        "liquidglass".clone_into(&mut settings.notch_style);
+        assert!(!settings.notch_appearance().dark_ink);
     }
 
     #[test]

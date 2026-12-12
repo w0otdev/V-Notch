@@ -253,6 +253,7 @@ public partial class SettingsWindow : Window
     {
         _isLoadingSettings = true;
         LoadAccentColor();
+        LoadNotchAppearance();
 
         WidthSlider.Value = _settings.Width;
         DynamicIslandWidthSlider.Value = _settings.DynamicIslandWidth;
@@ -342,10 +343,6 @@ public partial class SettingsWindow : Window
         LoadControlCenterOrder();
         PopulateBatterySources(preserveSelection: false);
         UpdateControlCenterOptions();
-        HideCameraCheck.Content = Loc.Get("settings.hideCamera");
-        HideCameraHint.Text = Loc.Get("settings.hideCamera.hint");
-        ClipboardHotkeyLabel.Text = Loc.Get("settings.clipboardHotkey");
-        ClipboardHotkeyHint.Text = _clipboardHotkeyError?.Invoke() ?? Loc.Get("settings.clipboardHotkey.hint");
         HideCameraCheck.IsChecked = _settings.HideCamera;
         ClipboardHotkeyBox.Text = _settings.ClipboardHotkey;
         LoadTrayAdvanced(_settings);
@@ -408,6 +405,7 @@ public partial class SettingsWindow : Window
         InvalidateSearchIndex();
         if (!fromLoad) PopulateBatterySources();
         LocalizeAccentColor();
+        LocalizeNotchAppearance();
         LocalizeTrayAdvanced();
         LocalizedPresentation.Apply(this);
 
@@ -618,7 +616,7 @@ public partial class SettingsWindow : Window
         CameraHint.Text = Loc.Get("settings.camera.hint");
         VisualizerAudioLabel.Text = Loc.Get("settings.visualizerAudio");
         VisualizerAudioHint.Text = Loc.Get("settings.visualizerAudio.hint");
-        if (IsLoaded)
+        if (IsLoaded && _deviceDiscoveryStarted)
             Dispatcher.BeginInvoke(new Action(() => LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-VIS-AUDIO")), DispatcherPriority.Background);
         else if (!fromLoad)
             SetVisualizerAudioDevicePlaceholder();

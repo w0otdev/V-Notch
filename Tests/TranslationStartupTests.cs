@@ -240,6 +240,76 @@ public sealed class TranslationStartupTests
     });
 
     [Fact]
+    public void EnabledConversionStopsConflictingCurrenciesBeforeTranslation() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var fixture = new ModelFixture();
+        using var engine = new PreparedEngine();
+        using var controller = new LiveTranslationController(Dispatcher.CurrentDispatcher, () => { }, fixture.Store, engine);
+        controller.ApplySettings(new NotchSettings
+        {
+            TranslationSourceLanguage = "en", TranslationTargetLanguage = "vi", EnableCurrencyConversion = true
+        });
+        var window = OpenHiddenWindow(controller);
+        controller.InputText = "Total is USD 50 EUR today";
+        window.ShowClipboard(controller.InputText);
+        await controller.TranslateAsync().WaitAsync(ct);
+        Assert.Equal(VNotch.Services.Loc.Get("translation.currencyAmbiguous"), window.StatusText.Text);
+        Assert.Equal(0, engine.Calls);
+    });
+
+    [Fact]
+    public void DisabledConversionLetsConflictingCurrenciesReachTranslation() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var fixture = new ModelFixture();
+        using var engine = new PreparedEngine();
+        using var controller = new LiveTranslationController(Dispatcher.CurrentDispatcher, () => { }, fixture.Store, engine);
+        controller.ApplySettings(new NotchSettings
+        {
+            TranslationSourceLanguage = "en", TranslationTargetLanguage = "vi", EnableCurrencyConversion = false
+        });
+        var window = OpenHiddenWindow(controller);
+        controller.InputText = "Total is USD 50 EUR today";
+        window.ShowClipboard(controller.InputText);
+        await controller.TranslateAsync().WaitAsync(ct);
+        Assert.Equal(1, engine.Calls);
+    });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LateReplacementDoesNotDismissOrDisableAReselectedRange(bool success) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var fixture = new ModelFixture();
+        using var engine = new PreparedEngine();
+        var foreground = new IntPtr(42);
+        using var controller = new LiveTranslationController(Dispatcher.CurrentDispatcher, () => { }, fixture.Store, engine, () => foreground);
+        controller.ApplySettings(new NotchSettings { TranslationSourceLanguage = "en", TranslationTargetLanguage = "vi" });
+        controller.AttachSelectionServiceForTest(new TranslationSelectionService(automaticWatching: false));
+        var window = OpenHiddenWindow(controller);
+        var selection = new TranslationSelection(1, "hello", new System.Windows.Rect(100, 100, 100, 20), foreground, true);
+        controller.PresentSelection(selection, true);
+        await WpfFrameWaiter.UntilAsync(() => window.ReplaceButton.IsEnabled, "first translation ready", ct);
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = controller.ReplaceAsync((_, _, _) => completion.Task);
+        Assert.False(window.ReplaceButton.IsEnabled);
+        controller.PresentSelection(selection with { Id = 2 }, true);
+        await WpfFrameWaiter.UntilAsync(() => window.ReplaceButton.IsEnabled, "replacement available for new snapshot", ct);
+        string status = window.StatusText.Text;
+        completion.SetResult(success);
+        await pending.WaitAsync(ct);
+        Assert.True(window.IsVisible);
+        Assert.True(window.ReplaceButton.IsEnabled);
+        Assert.Equal(status, window.StatusText.Text);
+        long? submittedId = null;
+        await controller.ReplaceAsync((snapshot, _, _) =>
+        {
+            submittedId = snapshot.Id;
+            return Task.FromResult(false);
+        });
+        Assert.Equal(2L, submittedId);
+    });
+
+    [Fact]
     public void RepeatedManualRequestsAndEmptyKeyUpSnapshotsKeepTheExistingPopupAndResult() => SharedStaTestRunner.RunAsync(async ct =>
     {
         using var fixture = new ModelFixture();
@@ -265,6 +335,9 @@ public sealed class TranslationStartupTests
         Assert.Equal("hello", window.OriginalText.Text);
         Assert.Equal("vi result", window.ResultText.Text);
         Assert.Equal(1, engine.Calls);
+        var latest = typeof(LiveTranslationController).GetField("_selection",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(controller);
+        Assert.Equal(13, Assert.IsType<TranslationSelection>(latest).Id);
 
         window.Dismiss();
         await WpfFrameWaiter.UntilAsync(() => !window.IsVisible, "explicit dismissal finishes", ct);

@@ -64,7 +64,6 @@ public partial class SettingsWindow
             RefreshSearchRows();
             ApplyEffectiveGpuPreference();
             ProcessPriorityPolicy.Apply(_settings.ProcessPriority);
-            RuntimeLog.MinimumLevel = _settings.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.Info;
             (Application.Current?.MainWindow as MainWindow)?.ToggleDebugMode(_settings.EnableDebugMode);
 
             ApplyPreview(ReadSettingsFromUi());
@@ -92,7 +91,15 @@ public partial class SettingsWindow
 
     internal async Task ApplyImportedSettingsAsync(NotchSettings imported, CancellationToken ct = default)
     {
-        if (imported == null) throw new ArgumentNullException(nameof(imported));
+        LoadImportedSettings(imported);
+        _settings = ReadSettingsFromUi();
+        ApplyPreview(_settings);
+        await SaveAsync(_settings, ct);
+    }
+
+    private void LoadImportedSettings(NotchSettings imported)
+    {
+        ArgumentNullException.ThrowIfNull(imported);
 
         _livePreviewDebounce?.Stop();
         _hasRevertedLivePreview = false;
@@ -103,10 +110,32 @@ public partial class SettingsWindow
         UpdateSliderValues();
         UpdateSectionHeader();
         RefreshSearchRows();
+    }
 
-        _settings = ReadSettingsFromUi();
-        ApplyPreview(_settings);
-        await SaveAsync(_settings, ct);
+    internal NotchSettings CommitExpandedWidget(string widget)
+    {
+        var snapshot = CommitShellChange(settings => settings.ExpandedWidget = widget);
+        RepopulateWidgetComboPreservingSelection();
+        return snapshot;
+    }
+
+    internal NotchSettings CommitNavTabOrder(string order)
+    {
+        var snapshot = CommitShellChange(settings => settings.NavTabOrder = order);
+        PopulateNavTabsSettings();
+        return snapshot;
+    }
+
+    private NotchSettings CommitShellChange(Action<NotchSettings> update)
+    {
+        var baseline = _editSession.Baseline;
+        var applied = _editSession.Applied;
+        update(baseline);
+        update(applied);
+        update(_settings);
+        _editSession.Commit(baseline);
+        _editSession.Preview(applied);
+        return baseline;
     }
 
     private bool _hasRevertedLivePreview;
@@ -154,7 +183,7 @@ public partial class SettingsWindow
         ApplyGpuPreference(GetEffectiveGpuPreference(baseline));
         InteractionSounds.Configure(baseline.EnableInteractionSounds, baseline.InteractionSoundVolume);
         ProcessPriorityPolicy.Apply(baseline.ProcessPriority);
-        RuntimeLog.MinimumLevel = baseline.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.Info;
+        RuntimeLog.MinimumLevel = baseline.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.None;
         _lastAppliedFps = baseline.AnimationFps;
         AnimationConfig.Configure(baseline.AnimationFps, baseline.AutoAnimationFps);
         (Application.Current?.MainWindow as MainWindow)?.ToggleDebugMode(baseline.EnableDebugMode);
@@ -495,6 +524,13 @@ public partial class SettingsWindow
     {
         var snapshot = _settings.Clone();
         snapshot.AccentColor = _selectedAccent;
+        snapshot.IdleWidget = IdleWidgetCombo.SelectedValue as string ?? snapshot.IdleWidget;
+        snapshot.IdleShowSeconds = IdleShowSecondsCheck.IsChecked == true;
+        snapshot.IdleShowDate = IdleShowDateCheck.IsChecked == true;
+        snapshot.IdleHoverOnly = IdleHoverOnlyCheck.IsChecked == true;
+        snapshot.IdleOpacity = IdleOpacitySlider.Value;
+        snapshot.EnableNotchBorder = EnableNotchBorderCheck.IsChecked == true;
+        ReadNotchColors(snapshot);
 
         snapshot.Width = (int)WidthSlider.Value;
         snapshot.DynamicIslandWidth = Math.Max(100, (int)DynamicIslandWidthSlider.Value);
@@ -615,6 +651,7 @@ public partial class SettingsWindow
         _hasRevertedLivePreview = false;
         var appliedSettings = _editSession.Applied;
         InteractionSounds.Configure(snapshot.EnableInteractionSounds, snapshot.InteractionSoundVolume);
+        RuntimeLog.MinimumLevel = snapshot.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.None;
         if (_lastAppliedFps != snapshot.AnimationFps || appliedSettings.AutoAnimationFps != snapshot.AutoAnimationFps)
         {
             _lastAppliedFps = snapshot.AnimationFps;

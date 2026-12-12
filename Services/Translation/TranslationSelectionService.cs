@@ -92,7 +92,7 @@ internal sealed class TranslationSelectionService : IDisposable
         }
 
         if (_disposed || handle is null || handle.IsClosed || handle.IsInvalid ||
-            _snapshot?.Id != selection.Id || !selection.CanReplace)
+            Volatile.Read(ref _snapshot)?.Id != selection.Id || !selection.CanReplace)
         {
             return Task.FromResult(false);
         }
@@ -100,7 +100,7 @@ internal sealed class TranslationSelectionService : IDisposable
         return Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
-            if (_disposed || handle.IsClosed || handle.IsInvalid)
+            if (Volatile.Read(ref _snapshot)?.Id != selection.Id || _disposed || handle.IsClosed || handle.IsInvalid)
             {
                 return false;
             }
@@ -110,7 +110,8 @@ internal sealed class TranslationSelectionService : IDisposable
                 bool replaced = handle.Replace(selection.Id, text);
                 if (replaced)
                 {
-                    _snapshot = null;
+                    var current = Volatile.Read(ref _snapshot);
+                    if (current?.Id == selection.Id) Interlocked.CompareExchange(ref _snapshot, null, current);
                 }
 
                 return replaced;
@@ -333,7 +334,7 @@ internal sealed class TranslationSelectionService : IDisposable
 
     private void PublishSnapshot(TranslationSelection? snapshot, bool isManual)
     {
-        _snapshot = snapshot;
+        Volatile.Write(ref _snapshot, snapshot);
         if (_disposed)
         {
             return;

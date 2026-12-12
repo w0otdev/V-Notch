@@ -36,8 +36,6 @@ use vnotch_core::media::session::{
     MediaSessionStateStore, SessionScoreInputs, SessionSwitchInputs, TimelineAdvanceResult,
     score_session, should_hold_current_session,
 };
-#[cfg(all(windows, not(miri)))]
-use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
 
 pub use super::http_shared::{
     MediaEvent, acquire_media_event_session, create_media_event_session,
@@ -52,6 +50,8 @@ pub use super::spotify_canvas::{SpotifyCanvasFetchRequestJson, SpotifyCanvasHost
 #[cfg(all(windows, not(miri)))]
 use super::uia_winevent::VisibleWindowInfo;
 use super::uia_winevent::{BrowserTabAction, StaUiaWorker};
+#[cfg(all(windows, not(miri)))]
+use super::window_scan::{find_browser_url, matches_source_process, youtube_url_id};
 #[cfg(all(windows, not(miri)))]
 use crate::events::EventQueue;
 
@@ -159,12 +159,21 @@ struct ReconcileState {
     startup_sync_until_utc: i64,
     last_url_key: String,
     last_url_title: String,
+    last_url_artist: String,
     last_youtube_id: String,
     media_props_seq: u64,
 }
 
 #[cfg(all(windows, not(miri)))]
 impl ReconcileState {
+    fn cached_video_id(&self, key: &str, title: &str, artist: &str) -> Option<&str> {
+        (!self.last_youtube_id.is_empty()
+            && self.last_url_key == key
+            && self.last_url_title == title
+            && self.last_url_artist == artist)
+            .then_some(self.last_youtube_id.as_str())
+    }
+
     fn clear_pending_switch(&mut self) {
         self.pending_best_key.clear();
         self.pending_started_utc = 0;
@@ -362,6 +371,11 @@ impl MediaEngineHost {
         });
     }
 
+    /// Changes the current pin policy without altering the selected source.
+    pub fn set_keep_pinned(&self, enabled: bool) {
+        self.pin.lock().keep_on_change = enabled;
+    }
+
     /// Toggles pinning for `session_key` (`keep_on_change` preserves pin across track switches).
     #[must_use]
     pub fn toggle_pin(&self, session_key: &str, keep_on_change: bool) -> bool {
@@ -380,9 +394,14 @@ impl MediaEngineHost {
         new_pinned
     }
 
-    /// Executes a browser tab activate or navigate-back action via the STA UIA worker.
+    /// Activates the published media source, or navigates back on the tracked window.
     #[must_use]
     pub fn browser_tab_action(&self, action: BrowserTabAction) -> bool {
+        #[cfg(all(windows, not(miri)))]
+        if action == BrowserTabAction::Activate {
+            let snapshot = self.snapshot.read().clone();
+            return super::uia_com::activate_media_source(&snapshot);
+        }
         self.uia.perform_browser_action(action)
     }
 
@@ -549,14 +568,17 @@ impl MediaEngineHost {
     #[cfg(all(windows, not(miri)))]
     fn reconcile_sessions(&self, sessions: &[SmtcRawSession]) {
         let now_ticks = current_utc_dotnet_ticks();
-        let windows = self.uia.scan_visible_windows();
-        let pids: Vec<u32> = windows.iter().take(4).map(|w| w.pid).collect();
-        self.uia.set_watched_pids(&pids);
-        if let Some(first) = windows.first() {
-            self.uia.set_last_media_hwnd(first.hwnd);
-        }
-        let chosen = self.select_winning_session(sessions, now_ticks);
-        if let Some(winner) = chosen {
+        if let Some(winner) = self.select_winning_session(sessions, now_ticks) {
+            let mut windows = self.uia.scan_visible_windows();
+            windows.retain(|w| matches_source_process(&winner.source_app_id, &w.process_name));
+            let pids: Vec<u32> = windows.iter().take(4).map(|w| w.pid).collect();
+            self.uia.set_watched_pids(&pids);
+            if let Some(window) = windows
+                .iter()
+                .find(|w| is_track_compatible_with_window_title(&winner.title, &w.title))
+            {
+                self.uia.set_last_media_hwnd(window.hwnd);
+            }
             self.apply_winner_snapshot(winner, &windows, now_ticks);
         } else {
             self.handle_empty_sessions(now_ticks);
@@ -638,9 +660,9 @@ impl MediaEngineHost {
             (plat, track_changed, same_session_switch, is_indeterminate),
             now_ticks,
         );
-        let is_pinned = self.update_pin_on_winner(winner, &clean_title);
+        let is_pinned = self.update_pin_on_winner(winner, same_session_switch);
         let yt_id = self.resolve_youtube_video_id(winner, (plat, &clean_title), windows);
-        let is_pip = windows.iter().any(|w| is_pip_title(&w.title));
+        let is_pip = source_has_pip(&winner.source_app_id, windows);
         let mut snap = build_winner_snapshot(
             winner,
             plat,
@@ -712,26 +734,28 @@ impl MediaEngineHost {
         (plat, clean_title): (MediaPlatform, &str),
         windows: &[VisibleWindowInfo],
     ) -> String {
-        if let Some(id) = extract_youtube_video_id_with_mode(&winner.album, 2)
-            .or_else(|| extract_youtube_video_id_with_mode(&winner.title, 2))
-        {
-            return id;
-        }
-        if !matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser)
-            || !self.browser_url_inspection_enabled()
-        {
+        if !matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser) {
             return String::new();
         }
-        {
-            let rec = self.reconcile.lock();
-            if rec.last_url_key == winner.session_key && rec.last_url_title == clean_title {
-                return rec.last_youtube_id.clone();
-            }
+        if let Some(id) = youtube_url_id(&winner.album).or_else(|| youtube_url_id(&winner.title)) {
+            return id;
         }
-        let found = inspect_browser_youtube_id(windows);
+        if !self.browser_url_inspection_enabled() {
+            return String::new();
+        }
+        let artist = winner.artist.trim();
+        if let Some(id) =
+            self.reconcile
+                .lock()
+                .cached_video_id(&winner.session_key, clean_title, artist)
+        {
+            return id.to_owned();
+        }
+        let found = find_browser_url(windows, clean_title, youtube_url_id).unwrap_or_default();
         let mut rec = self.reconcile.lock();
         rec.last_url_key.clone_from(&winner.session_key);
         clean_title.clone_into(&mut rec.last_url_title);
+        artist.clone_into(&mut rec.last_url_artist);
         rec.last_youtube_id.clone_from(&found);
         found
     }
@@ -844,13 +868,11 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
-    fn update_pin_on_winner(&self, winner: &SmtcRawSession, clean_title: &str) -> bool {
+    fn update_pin_on_winner(&self, winner: &SmtcRawSession, same_session_switch: bool) -> bool {
         let mut pin = self.pin.lock();
-        let prev_track = self.snapshot.read().track.clone();
         if pin.pinned_key.as_deref() == Some(winner.session_key.as_str())
             && !pin.keep_on_change
-            && !prev_track.is_empty()
-            && prev_track != clean_title
+            && same_session_switch
         {
             pin.pinned_key = None;
         }
@@ -1108,6 +1130,13 @@ fn apply_switch_hysteresis_idx(
 }
 
 #[cfg(all(windows, not(miri)))]
+fn source_has_pip(source_app_id: &str, windows: &[VisibleWindowInfo]) -> bool {
+    windows.iter().any(|window| {
+        is_pip_title(&window.title) && matches_source_process(source_app_id, &window.process_name)
+    })
+}
+
+#[cfg(all(windows, not(miri)))]
 fn detect_yt_windows(windows: &[VisibleWindowInfo], clean_title: &str) -> (bool, bool) {
     let has_yt = windows
         .iter()
@@ -1177,29 +1206,6 @@ fn build_progress_snapshot(
 }
 
 #[cfg(all(windows, not(miri)))]
-fn inspect_browser_youtube_id(windows: &[VisibleWindowInfo]) -> String {
-    for w in windows {
-        if !vnotch_core::media::platform::is_known_browser_process(&w.process_name) {
-            continue;
-        }
-        let firefox = w.process_name.eq_ignore_ascii_case("firefox");
-        if let Some(res) = super::window_scan::scan_browser_chrome(w.hwnd, firefox) {
-            if let Some(id) = extract_youtube_video_id_with_mode(&res.url, 2)
-                .or_else(|| extract_youtube_video_id_with_mode(&res.address, 2))
-            {
-                return id;
-            }
-            for tab in &res.tabs {
-                if let Some(id) = extract_youtube_video_id_with_mode(&tab.url, 2) {
-                    return id;
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-#[cfg(all(windows, not(miri)))]
 fn build_winner_snapshot(
     winner: &SmtcRawSession,
     plat: MediaPlatform,
@@ -1261,6 +1267,60 @@ mod tests {
             playback_rate: 1.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn changing_pin_policy_applies_to_same_title_by_another_artist() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let mut track = mk_raw("Spotify.exe|1", 0, 200, 0);
+        let now = 638_700_000_000_000_000_i64;
+        host.apply_winner_snapshot(&track, &[], now);
+        assert!(host.toggle_pin(&track.session_key, true));
+        host.set_keep_pinned(false);
+        track.artist = "Different artist".into();
+        host.apply_winner_snapshot(&track, &[], now + TICKS_PER_SECOND);
+        assert!(!host.snapshot.read().is_pinned);
+        assert!(host.toggle_pin(&track.session_key, false));
+        host.set_keep_pinned(true);
+        track.title = "Another song".into();
+        host.apply_winner_snapshot(&track, &[], now + 2 * TICKS_PER_SECOND);
+        assert!(host.snapshot.read().is_pinned);
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_pip_and_bare_metadata_do_not_identify_the_winner() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let mut track = mk_raw("Spotify.exe|1", 0, 200, 0);
+        track.album = "Thunderbird".into();
+        let other = VisibleWindowInfo {
+            title: "Picture-in-Picture".into(),
+            process_name: "chrome".into(),
+            hwnd: 0,
+            pid: 42,
+        };
+        host.apply_winner_snapshot(&track, &[other], 638_700_000_000_000_000);
+        let snap = host.snapshot.read();
+        assert!(!snap.is_picture_in_picture);
+        assert_eq!(snap.youtube_video_id, "");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_browser_metadata_does_not_become_a_cache_hit() {
+        let mut state = ReconcileState {
+            last_url_key: "browser|1".into(),
+            last_url_title: "Song".into(),
+            last_url_artist: "Artist".into(),
+            ..Default::default()
+        };
+        assert_eq!(state.cached_video_id("browser|1", "Song", "Artist"), None);
+        state.last_youtube_id = "dQw4w9WgXcQ".into();
+        assert_eq!(
+            state.cached_video_id("browser|1", "Song", "Artist"),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(state.cached_video_id("browser|1", "Song", "Other"), None);
     }
 
     #[test]

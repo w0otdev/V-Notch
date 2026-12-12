@@ -19,6 +19,7 @@ internal static class FileIconProvider
     private const uint KindBaseIcon = 1;
     private const uint KindExtractIcon = 2;
     private const uint KindThumbnail = 3;
+    private const uint SiigbfIconOnly = 0x0000_0004;
 
     private const uint CacheKeyFile = 0;
     private const uint CacheKeyAppSmall = 1;
@@ -214,6 +215,15 @@ internal static class FileIconProvider
 
     private static ImageSource? TryGetShellThumbnail(string filePath, int size) =>
         TryExtractNativeIcon(filePath, KindThumbnail, size, 0);
+
+    internal static ImageSource? GetRegisteredAppIcon(string? appId, int size)
+    {
+        if (string.IsNullOrWhiteSpace(appId)) return null;
+        return TryExtractNativeIcon($@"shell:AppsFolder\{appId}", KindThumbnail, size, SiigbfIconOnly);
+    }
+
+    internal static ImageSource? GetEmbeddedAppIcon(string path) =>
+        TryExtractNativeIcon(path, KindExtractIcon, 0, 0);
 
     private static ImageSource? TryGetDirectImage(string filePath)
     {

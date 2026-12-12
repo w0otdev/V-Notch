@@ -156,13 +156,14 @@ impl YoutubeParseKind {
 }
 
 /// Extracts a valid 11-character `YouTube` video ID using mode (`0` = watch/youtu.be, `1` = +embed, `2` = +shorts/live/v/bare).
+/// Mode `3` accepts the same URLs as mode `2` in unstructured metadata, excluding bare IDs.
 #[must_use]
 pub fn extract_youtube_video_id_with_mode(input: &str, mode: i32) -> Option<String> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || (mode == 3 && !has_youtube_host(trimmed)) {
         return None;
     }
-    if mode >= 2 && is_valid_video_id(trimmed) {
+    if mode >= 2 && mode != 3 && is_valid_video_id(trimmed) {
         return Some(trimmed.to_string());
     }
     if let Some(id) = extract_query_param_v(trimmed) {
@@ -178,6 +179,24 @@ pub fn extract_youtube_video_id_with_mode(input: &str, mode: i32) -> Option<Stri
         }
     }
     None
+}
+
+fn has_youtube_host(input: &str) -> bool {
+    let address = input
+        .strip_prefix("https://")
+        .or_else(|| input.strip_prefix("http://"))
+        .unwrap_or(input);
+    let Some((host, _)) = address.split_once('/') else {
+        return false;
+    };
+    ["youtube.com", "youtube-nocookie.com", "youtu.be"]
+        .into_iter()
+        .any(|domain| {
+            host == domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
 }
 
 const fn youtube_url_prefixes(mode: i32) -> &'static [&'static str] {
@@ -1559,6 +1578,24 @@ mod tests {
             Some("dQw4w9WgXcQ")
         );
         assert_eq!(extract_youtube_video_id("bad-url"), None);
+    }
+
+    #[test]
+    fn metadata_requires_a_youtube_url_while_explicit_ids_are_preserved() {
+        assert_eq!(extract_youtube_video_id_with_mode("Thunderbird", 3), None);
+        assert_eq!(
+            extract_youtube_video_id("Thunderbird").as_deref(),
+            Some("Thunderbird")
+        );
+        assert_eq!(
+            extract_youtube_video_id_with_mode("https://notyoutube.com/watch?v=dQw4w9WgXcQ", 3),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id_with_mode("https://music.youtube.com/watch?v=dQw4w9WgXcQ", 3)
+                .as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
     }
 
     #[test]

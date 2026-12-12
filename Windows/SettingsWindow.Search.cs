@@ -181,6 +181,7 @@ public partial class SettingsWindow
         _isSearchMode = true;
         if (_activeNav != NavSectionSearching)
             _navBeforeSearch = _activeNav;
+        EnsureSectionData(NavSectionSearching);
         IndexSearchRows();
         RefreshSearchRowsIfNeeded();
         _activeNav = NavSectionSearching;

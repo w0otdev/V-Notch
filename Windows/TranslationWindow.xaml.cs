@@ -714,6 +714,13 @@ public partial class TranslationWindow : Window
         else StopResultReveal();
     }
 
+    internal void RefreshSelection(TranslationSelection selection)
+    {
+        _selection = selection;
+        ReplaceButton.IsEnabled = CanReplaceResult;
+        UpdateReplacementHint();
+    }
+
     internal void DisableReplacement() => ReplaceButton.IsEnabled = false;
     internal void Dismiss()
     {

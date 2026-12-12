@@ -106,6 +106,11 @@ mod tests {
         assert_eq!(vn_privacy_create(0, 1000, null_mut()), VN_ERR_INVALID_ARG);
         assert_eq!(vn_privacy_destroy(-1), VN_ERR_INVALID_ARG);
         assert_eq!(vn_notify_create(0, 1, null_mut()), VN_ERR_INVALID_ARG);
+        let mut activated = 0u8;
+        assert_eq!(
+            vn_notify_activate_notification(1, 0, std::ptr::null(), &raw mut activated),
+            VN_ERR_INVALID_ARG
+        );
         assert_eq!(vn_notify_destroy(999_999), VN_ERR_INVALID_ARG);
         assert_eq!(vn_ai_usage_create(0, null_mut()), VN_ERR_INVALID_ARG);
         assert_eq!(vn_ai_usage_destroy(0), VN_ERR_INVALID_ARG);
@@ -728,8 +733,8 @@ mod tests {
             (String::new(), String::new())
         );
         assert_eq!(
-            join_toast_text_elements(&["Title", "B1", "B2"]),
-            ("Title".into(), "B1\nB2".into())
+            join_toast_text_elements(&["Title", "B1", "", "B2", "B3"]),
+            ("Title".into(), "B1\nB2\nB3".into())
         );
         assert_eq!(
             winrt_datetime_to_unix_ms(116_444_736_000_000_000 + 25_000_000),

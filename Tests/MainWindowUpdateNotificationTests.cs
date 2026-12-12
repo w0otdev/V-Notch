@@ -140,6 +140,13 @@ public sealed class MainWindowUpdateNotificationTests
         await backgroundCheck;
         Assert.False(Field<bool>(window, "_isUpdateAvailable"));
 
+        settings.IncludePrereleaseUpdates = true;
+        var oldChannel = NewRelease("9.5.8");
+        oldChannel.CheckedWithPrereleases = false;
+        service.RaiseUpdateCheckCompleted(oldChannel);
+        await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle, ct);
+        Assert.False(Field<bool>(window, "_isUpdateAvailable"));
+
         service.RaiseUpdateCheckCompleted(NewRelease("9.5.5"));
         await WpfFrameWaiter.UntilAsync(() => Field<bool>(window, "_isUpdateAvailable") && window.UpdateNotificationButton.Visibility == Visibility.Visible, "update notification shown via event", ct);
         Assert.Equal("9.5.5", Field<UpdateInfo>(window, "_availableUpdate").Version);
@@ -276,6 +283,9 @@ public sealed class MainWindowUpdateNotificationTests
         var pending = (Task)Invoke(fixture.Window, "CheckForUpdatesAsync")!;
         Assert.True(Assert.Single(service.Channels));
         settings.IncludePrereleaseUpdates = false;
+        service.RaiseUpdateCheckCompleted(NewRelease("99.1.0"));
+        await fixture.Window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle, ct);
+        Assert.False(Field<bool>(fixture.Window, "_isUpdateAvailable"));
         service.Requests[0].SetResult(new() { Version = "99.1.0-beta.1", IsNewerVersion = true, IsPrerelease = true });
         await pending;
         Assert.False(Field<bool>(fixture.Window, "_isUpdateAvailable"));

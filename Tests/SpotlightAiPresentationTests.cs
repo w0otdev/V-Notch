@@ -44,13 +44,21 @@ public sealed class SpotlightAiPresentationTests
                 var settings = Settings();
                 settings.EnableSpotlight = true;
                 settings.SaveAiChatHistory = true;
+                var prior = new SpotlightSavedChat
+                {
+                    Provider = "OpenAI",
+                    Model = "test-model",
+                    Messages = [new("user", "question"), new("assistant", "previous turn")]
+                };
+                await provider.GetRequiredService<IChatRepository>().SaveChatAsync(prior);
                 controller.Initialize(host, settings);
                 var window = provider.GetRequiredService<SpotlightWindow>();
                 window.SuppressForegroundActivationForTests = true;
                 BackgroundTestWindows.ProtectInput(window);
                 controller.ToggleSpotlight();
                 await Field<Task>(window, "_historyLoadTask").WaitAsync(ct);
-                Field<List<SpotlightAiMessage>>(window, "_aiHistory").Add(new("assistant", "previous turn"));
+                Assert.Equal(prior.Id, Field<string>(window, "_chatId"));
+                Assert.Equal(prior.Messages, Field<List<SpotlightAiMessage>>(window, "_aiHistory"));
                 Set(window, "_aiMode", true);
                 window.SearchBox.Text = "draft typed just before exit";
                 string id = Field<string>(window, "_chatId");
@@ -65,6 +73,127 @@ public sealed class SpotlightAiPresentationTests
                 host.Close();
             }
         });
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("first")]
+    public void PendingHistoryCannotSubmitEditedInput(string initial) => Run(true, async ct =>
+    {
+        bool sent = false;
+        using var ai = new SpotlightAiService((_, token, _) =>
+        {
+            sent = true;
+            return SingleChunkAsync("reply", token);
+        });
+        using var fixture = new SpotlightWindowFixture(Settings(), ai);
+        var window = fixture.Window;
+        window.ShowSpotlight();
+        Invoke(window, "ToggleAiMode");
+        var history = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Set(window, "_historyLoadTask", history.Task);
+        window.SearchBox.Text = initial;
+        var sending = (Task)Invoke(window, "SendAiAsync")!;
+        window.SearchBox.Text = "edited";
+        history.SetResult();
+        await sending.WaitAsync(ct);
+        Assert.False(sent);
+        Assert.Equal("edited", window.SearchBox.Text);
+    });
+
+    [Fact]
+    public void ReenablingHistoryCancelsPrivateTurnWithoutPersistingIt() => Run(true, async ct =>
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var ai = new SpotlightAiService((_, token, _) => CancelStreamAsync(started, () => { }, token));
+        var settings = Settings();
+        using var fixture = new SpotlightWindowFixture(settings, ai);
+        var window = fixture.Window;
+        window.ShowSpotlight();
+        Invoke(window, "ToggleAiMode");
+        Set(window, "_aiConversationProvider", "OpenAI");
+        Set(window, "_aiConversationModel", "test-model");
+        Field<List<SpotlightAiMessage>>(window, "_aiHistory").Add(new("assistant", "private reply"));
+        window.SearchBox.Text = "private follow-up";
+        var sending = (Task)Invoke(window, "SendAiAsync")!;
+        await started.Task.WaitAsync(ct);
+        string id = Field<string>(window, "_chatId");
+        settings.SaveAiChatHistory = true;
+        window.ApplySettings(settings);
+        await sending.WaitAsync(ct);
+        await window.FlushPersistenceAsync();
+        Assert.Null(await fixture.ChatStore.LoadAsync(id));
+        Assert.Empty(Field<List<SpotlightAiMessage>>(window, "_aiHistory"));
+    });
+
+    [Fact]
+    public void ControllerAppliesHistoryChangesAndRestoresDraftForSelectedModel() => Run(true, async ct =>
+    {
+        var settings = Settings();
+        settings.EnableSpotlight = true;
+        settings.SaveAiChatHistory = true;
+        settings.SpotlightDefaultAi = false;
+        using var fixture = new SpotlightWindowFixture(settings, saveChatHistory: true);
+        var window = fixture.Window;
+        await Field<Task>(window, "_historyLoadTask").WaitAsync(ct);
+        var host = new BackgroundWindow();
+        using var controller = new SpotlightController(() => window);
+        try
+        {
+            controller.Initialize(host, settings);
+            controller.ToggleSpotlight();
+            Invoke(window, "ToggleAiMode");
+            var history = Field<List<SpotlightAiMessage>>(window, "_aiHistory");
+            history.Add(new("assistant", "prior"));
+            Set(window, "_aiConversationProvider", "OpenAI");
+            Set(window, "_aiConversationModel", "test-model");
+            window.SearchBox.Text = "draft";
+            window.HideSpotlight();
+            await WpfFrameWaiter.UntilAsync(() => !window.IsSpotlightOpen, "Spotlight dismissed", ct);
+            Invoke(window, "SaveAiHistory");
+            await window.FlushPersistenceAsync();
+            window.ShowSpotlight();
+            Assert.False(Field<bool>(window, "_aiMode"));
+            Assert.Empty(window.SearchBox.Text);
+            Invoke(window, "SaveAiHistory");
+            await window.FlushPersistenceAsync();
+            var id = Field<string>(window, "_chatId");
+            Assert.Equal("draft", (await fixture.ChatStore.LoadAsync(id))!.Draft);
+            SpotlightAiService.Configure(settings, "OpenAI", "test-secret", "other-model");
+            controller.ApplySettings(settings);
+            SpotlightAiService.Configure(settings, "OpenAI", "test-secret", "test-model");
+            controller.ApplySettings(settings);
+            await Field<Task>(window, "_historyLoadTask").WaitAsync(ct);
+            Assert.Equal(id, Field<string>(window, "_chatId"));
+            settings.SaveAiChatHistory = false;
+            controller.ApplySettings(settings);
+            Assert.Empty(history);
+            Assert.False(Field<NotchSettings>(window, "_settings").SaveAiChatHistory);
+        }
+        finally { host.Close(); }
+    });
+
+    [Theory]
+    [InlineData(8)]
+    [InlineData(400)]
+    public void StreamingRevealsOneWordPerTickRegardlessOfBacklog(int wordCount) => Run(false, _ =>
+    {
+        using var fixture = new SpotlightWindowFixture(Settings());
+        var window = fixture.Window;
+        using var request = new CancellationTokenSource();
+        using var timer = new UiScheduledTimer();
+        var view = new RichTextBox();
+        var renderer = new AiMarkdown.StreamRenderer();
+        string response = string.Join(" ", Enumerable.Repeat("word", wordCount));
+        Field<List<SpotlightAiMessage>>(window, "_aiHistory").Add(new("assistant", response));
+        Set(window, "_aiRequest", request);
+        try
+        {
+            Invoke(window, "RevealStreamText", request, view, renderer, timer, false);
+            Assert.Equal("word", new TextRange(view.Document.ContentStart, view.Document.ContentEnd).Text.Trim());
+        }
+        finally { Set(window, "_aiRequest", null!); }
+        return Task.CompletedTask;
+    });
 
     [Theory]
     [InlineData(false)]

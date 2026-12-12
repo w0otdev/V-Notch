@@ -8,7 +8,7 @@ namespace VNotch.Services;
 internal static class ServicePrewarmer
 {
     private const string LogCategory = "PREWARM";
-    private static int _trimPending;
+    private static int _trimGeneration;
 
     public static Task Prewarm(IServiceProvider provider)
     {
@@ -61,29 +61,34 @@ internal static class ServicePrewarmer
 
     internal static void ScheduleWorkingSetTrim()
     {
-        if (System.Windows.Application.Current is not App { IsShutdownRequested: false })
+        if (System.Windows.Application.Current is not App { IsShutdownRequested: false } app)
         {
             return;
         }
 
-        if (System.Threading.Interlocked.CompareExchange(ref _trimPending, 1, 0) != 0)
-        {
-            return;
-        }
+        int generation = System.Threading.Interlocked.Increment(ref _trimGeneration);
+        TrimAfterIdleAsync(app, generation).SafeFireAndForget(LogCategory);
+    }
 
-        _ = Task.Run(async () =>
+    private static async Task TrimAfterIdleAsync(App app, int generation)
+    {
+        // Wait from the last close. A rapid reopen should not pay for a heap
+        // compaction and working-set trim during its entrance animation.
+        await Task.Delay(2000).ConfigureAwait(false);
+        if (generation != System.Threading.Volatile.Read(ref _trimGeneration) || app.Dispatcher.HasShutdownStarted)
+            return;
+
+        bool idle = await app.Dispatcher.InvokeAsync(() =>
         {
-            try
+            foreach (System.Windows.Window window in app.Windows)
             {
-                // WPF releases closed-window composition resources on later frames.
-                await Task.Delay(2000).ConfigureAwait(false);
-                TrimWorkingSetIfRunningApp();
+                if (window is SettingsWindow { IsVisible: true } or SpotlightWindow { IsSpotlightOpen: true }
+                    or MainWindow { IsAnimating: true }) return false;
             }
-            finally
-            {
-                System.Threading.Volatile.Write(ref _trimPending, 0);
-            }
-        });
+            return true;
+        }, System.Windows.Threading.DispatcherPriority.ApplicationIdle).Task.ConfigureAwait(false);
+        if (idle && generation == System.Threading.Volatile.Read(ref _trimGeneration))
+            TrimWorkingSetIfRunningApp();
     }
 
     internal static void TrimWorkingSetIfRunningApp()

@@ -120,7 +120,7 @@ public partial class SpotlightWindow : Window
         _viewModel.HistoryEnabled = _settings.EnableSpotlightHistory;
         _launcher = launcher;
         DataContext = viewModel;
-        LoadAiHistory();
+        if (settings != null) LoadAiHistory();
         RefreshLocalization();
         ApplyLiquidGlassSkin();
         SyncSearchIconState(animate: false);
@@ -257,7 +257,10 @@ public partial class SpotlightWindow : Window
         // An accidental dismissal (stray click, focus steal) should not cost
         bool restoreQuery = !string.IsNullOrEmpty(_lastDismissedQuery)
             && DateTime.UtcNow - _lastDismissedAtUtc < QueryRestoreWindow;
-        SearchBox.Text = restoreQuery ? _lastDismissedQuery : string.Empty;
+        SearchBox.Text = _aiMode && _aiDraftToRestore != null
+            ? _aiDraftToRestore
+            : restoreQuery ? _lastDismissedQuery : string.Empty;
+        if (_aiMode) _aiDraftToRestore = null;
         if (restoreQuery) SearchBox.SelectAll();
         else if (!_aiMode) _viewModel.SearchAsync(string.Empty).SafeFireAndForget("SPOTLIGHT-SEARCH");
 
@@ -487,6 +490,7 @@ public partial class SpotlightWindow : Window
         PlaySpotlightClickSfx();
         CloseResultContextMenu();
         CloseAiProviderMenu();
+        if (_aiMode) _aiDraftToRestore = SearchBox.Text;
         SaveAiHistory();
         StopAiActivity();
         _lastDismissedQuery = SearchBox.Text;
@@ -568,6 +572,9 @@ public partial class SpotlightWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        // WPF can close an owned window before the host's Closed handler flushes it.
+        if (!_allowClose && _aiMode && !_isParked)
+            _aiDraftToRestore = SearchBox.Text;
         DetachViewModelEvents();
         AnimationConfig.ReduceMotionChanged -= OnSearchMotionPreferenceChanged;
         _searchMotion.SetActive(false);

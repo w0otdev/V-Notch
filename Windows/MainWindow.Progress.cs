@@ -165,30 +165,32 @@ public partial class MainWindow
     }
 
 
-    private void UpdateProgressTimerState()
+    private void UpdateLyricsTimerState()
     {
-        bool isExpanded = _isExpanded || _isMusicExpanded;
-
-        bool shouldRunLyrics = _isExpanded && !_isMusicExpanded;
-        bool shouldRunVolumeSync = _isExpanded && _isMusicExpanded;
-
-        MediaPlayback.UpdateProgressTimerState();
-        if (shouldRunLyrics && !_lyricsTimer.IsEnabled)
-        {
+        if (_cleanedUp || _lyricsTimer == null) return;
+        var snapshot = _transitionCoordinator.Snapshot;
+        bool shouldRun = snapshot.CurrentView == NotchView.Media && snapshot.TargetView == NotchView.Media &&
+            snapshot.ShapeState == NotchShapeState.Expanded && _isLyricsActive &&
+            !_isLyricsSearchVisible && _currentLyrics is { Count: > 0 };
+        if (shouldRun && !_lyricsTimer.IsEnabled)
             _lyricsTimer.Interval = TimeSpan.FromMilliseconds(33);
-        }
-        SetTimerEnabled(_lyricsTimer, shouldRunLyrics);
-        if (!shouldRunLyrics) _lyricWords.Suspend();
-        SetTimerEnabled(_volumeSyncTimer, shouldRunVolumeSync);
+        SetTimerEnabled(_lyricsTimer, shouldRun);
+    }
 
-        if (isExpanded)
-        {
+    private void UpdateExpandedInputAndTimers(NotchTransitionSnapshot snapshot)
+    {
+        if (_volumeSyncTimer == null) return;
+        UpdateLyricsTimerState();
+        if (snapshot.IsTransitionActive) return;
+
+        bool expanded = snapshot.CurrentView != NotchView.Compact;
+        bool music = snapshot.ShapeState == NotchShapeState.MusicExpanded;
+        if (snapshot.CurrentView != NotchView.Media || music) _lyricWords.Suspend();
+        SetTimerEnabled(_volumeSyncTimer, expanded && music);
+        if (expanded)
             InputMonitorService.Start(_hwnd);
-        }
         else
-        {
             InputMonitorService.Stop();
-        }
     }
 
     private static void SetTimerEnabled(UiScheduledTimer timer, bool shouldRun)
