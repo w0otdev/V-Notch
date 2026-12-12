@@ -36,6 +36,21 @@ public sealed class ClipboardHistoryTests
     }
 
     [Fact]
+    public async Task SensitiveTickSkipsRetentionAndIdleTicksDoNotRaiseChanges()
+    {
+        using var fixture = new Fixture();
+        using var store = fixture.Store();
+        await store.InitializeAsync();
+        await store.ImportAsync(new ClipboardCapture { Text = "ordinary text" });
+        int changes = 0;
+        store.Changed += () => changes++;
+        await store.ExpireSensitiveAsync(DateTime.UtcNow.AddDays(90));
+        await store.PruneAsync(DateTime.UtcNow);
+        Assert.Equal(0, changes);
+        Assert.Single(store.Snapshot());
+    }
+
+    [Fact]
     public async Task CorruptImagesHaveStableDistinctFingerprintsAndDoNotBreakLaterImports()
     {
         using var fixture = new Fixture();

@@ -623,11 +623,14 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
         try
         {
             var now = DateTime.UtcNow;
-            await Store.ExpireSensitiveAsync(now);
             if (now >= _nextHistoryPruneUtc)
             {
                 await Store.PruneAsync(now);
                 _nextHistoryPruneUtc = now.AddHours(1);
+            }
+            else if (Store.AutoDeleteSensitive)
+            {
+                await Store.ExpireSensitiveAsync(now);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)

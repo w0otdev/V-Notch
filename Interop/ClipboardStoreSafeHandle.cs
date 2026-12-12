@@ -373,15 +373,8 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         }
     }
 
-    internal void Prune(long nowUtcTicks, bool clearPublicUnpinned)
-    {
-        UseHandle(rawHandle =>
-        {
-            int status = M08Native.vn_clipboard_store_prune(rawHandle, nowUtcTicks, clearPublicUnpinned ? (byte)1 : (byte)0);
-            ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_prune));
-            return 0;
-        });
-    }
+    internal bool Prune(long nowUtcTicks, bool sensitiveOnly) =>
+        Update(15, Guid.Empty, sensitiveOnly, M08Postcard.EncodeTicks(nowUtcTicks), static bytes => bytes[0] != 0);
 
     internal ClipboardEntry[] Snapshot(bool personal) =>
         Update(11, Guid.Empty, personal, [], M08Postcard.DecodeEntries);

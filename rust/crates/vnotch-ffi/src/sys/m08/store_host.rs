@@ -787,6 +787,18 @@ impl ClipboardStoreHost {
         if let Some(result) = self.read_abi(&cmd) {
             return result;
         }
+        if cmd.op == 15 {
+            let ticks: i64 = postcard::from_bytes(&cmd.payload)
+                .map_err(|_| VnCoreError::InvalidArg("invalid retention timestamp"))?;
+            let changed = if cmd.flag {
+                let deleted = self.run_write(move |store| store.expire_sensitive_at(ticks))?;
+                self.on_batch_deleted(&deleted);
+                !deleted.is_empty()
+            } else {
+                self.prune_at(ticks, false)? > 0
+            };
+            return Ok(vec![u8::from(changed)]);
+        }
         if cmd.op == 13 {
             let ids: Vec<EntryId> = postcard::from_bytes(&cmd.payload)
                 .map_err(|_| VnCoreError::InvalidArg("invalid confirmed IDs"))?;
@@ -1097,7 +1109,7 @@ fn pick_drop_image_url(req: &DropResolveInput<'_>) -> Option<String> {
 
 /// Request payload passed to [`ClipboardStoreHost::update_abi`].
 pub struct AbiUpdateRequest {
-    /// Update opcode (`0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`, `8=GetEntry`, `9=GetMetadata`, `10=BatchUpdate`, `11=Snapshot`, `12=EmptyTrayIds`, `13=DeleteConfirmed`, `14=CategoryCounts`).
+    /// Update opcode (`0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`, `8=GetEntry`, `9=GetMetadata`, `10=BatchUpdate`, `11=Snapshot`, `12=EmptyTrayIds`, `13=DeleteConfirmed`, `14=CategoryCounts`, `15=Prune`).
     pub op: u32,
     /// Target `EntryId`.
     pub id: EntryId,

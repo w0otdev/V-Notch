@@ -1965,6 +1965,17 @@ impl ClipboardStore {
     /// Returns [`VnCoreError`] on delete failure.
     pub fn purge_expired_at(&mut self, now_utc_ticks: i64) -> Result<Vec<EntryId>, VnCoreError> {
         let now_ticks = self.effective_ticks(now_utc_ticks);
+        let mut deleted = self.expire_sensitive_at(now_ticks)?;
+        self.prune_retention_quotas(now_ticks, &mut deleted)?;
+        Ok(deleted)
+    }
+
+    /// Expires only sensitive entries on the short retention timer.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] if a deletion fails.
+    pub fn expire_sensitive_at(&mut self, now_utc_ticks: i64) -> Result<Vec<EntryId>, VnCoreError> {
+        let now_ticks = self.effective_ticks(now_utc_ticks);
         let mut deleted = Vec::new();
         if self.policy.auto_delete_sensitive {
             let ttl_ticks = i64::from(self.policy.sensitive_ttl_seconds.max(0)) * TICKS_PER_SECOND;
@@ -1981,7 +1992,6 @@ impl ClipboardStore {
                 }
             }
         }
-        self.prune_retention_quotas(now_ticks, &mut deleted)?;
         Ok(deleted)
     }
 

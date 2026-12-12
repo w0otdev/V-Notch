@@ -503,16 +503,14 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         });
     }
 
-    public Task PruneAsync(DateTime nowUtc)
-    {
-        return RunWrite(() =>
-        {
-            EnsureOpen().Prune(nowUtc.ToUniversalTime().Ticks, clearPublicUnpinned: false);
-            NotifyStoreMutated();
-        });
-    }
+    public Task PruneAsync(DateTime nowUtc) => PruneAsync(nowUtc, sensitiveOnly: false);
 
-    public Task ExpireSensitiveAsync(DateTime nowUtc) => PruneAsync(nowUtc);
+    public Task ExpireSensitiveAsync(DateTime nowUtc) => PruneAsync(nowUtc, sensitiveOnly: true);
+
+    private Task PruneAsync(DateTime nowUtc, bool sensitiveOnly) => RunWrite(() =>
+    {
+        if (EnsureOpen().Prune(nowUtc.ToUniversalTime().Ticks, sensitiveOnly)) NotifyStoreMutated();
+    });
 
     public Task TrimMemoryCachesAsync(CancellationToken cancellation = default)
     {
