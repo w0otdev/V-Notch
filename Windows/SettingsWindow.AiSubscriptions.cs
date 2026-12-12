@@ -259,12 +259,12 @@ public partial class SettingsWindow
         UIElementAutomationPeer.FromElement(error)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 
-    private static void ClearAiUsageColorError(TextBox input, TextBlock error)
+    private static void ClearAiUsageColorError(TextBox input, TextBlock error, string hintKey = "aiUsage.colorHint")
     {
         input.Tag = null;
         error.Visibility = Visibility.Collapsed;
         AutomationProperties.SetItemStatus(input, "");
-        AutomationProperties.SetHelpText(input, Loc.Get("aiUsage.colorHint"));
+        AutomationProperties.SetHelpText(input, Loc.Get(hintKey));
     }
 
 }

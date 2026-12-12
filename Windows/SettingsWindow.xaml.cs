@@ -253,6 +253,7 @@ public partial class SettingsWindow : Window
     {
         _isLoadingSettings = true;
         LoadAccentColor();
+        LoadNotchAppearance();
 
         WidthSlider.Value = _settings.Width;
         DynamicIslandWidthSlider.Value = _settings.DynamicIslandWidth;
@@ -404,6 +405,7 @@ public partial class SettingsWindow : Window
         InvalidateSearchIndex();
         if (!fromLoad) PopulateBatterySources();
         LocalizeAccentColor();
+        LocalizeNotchAppearance();
         LocalizeTrayAdvanced();
         LocalizedPresentation.Apply(this);
 
