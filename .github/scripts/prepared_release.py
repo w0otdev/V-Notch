@@ -7,23 +7,28 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 
 from ci_reuse import api_get, output
+from reuse_native_artifacts import git_inputs
 
 
 DIRECTORY = Path("artifacts/prepared-release")
 METADATA = "prepared-release.json"
 VARIANTS = {"framework-dependent": "V-Notch-Setup.exe", "self-contained": "V-Notch-Setup-SelfContained.exe"}
+SIGNING_FILES = {".github/workflows/release.yml", ".github/scripts/prepared_release.py",
+                 ".github/scripts/test_prepared_release.py"}
 
 
 def identity(env):
-    if not re.fullmatch(r"[0-9a-f]{40}", env["GITHUB_SHA"]):
+    source = env.get("PREPARED_SOURCE_SHA") or env["GITHUB_SHA"]
+    if not re.fullmatch(r"[0-9a-f]{40}", source):
         raise ValueError("A complete preparation source commit is required.")
     variant = env["BUILD_VARIANT"]
     if variant not in VARIANTS:
         raise ValueError("Unknown prepared installer variant.")
     return {"schema": 1, "purpose": "unsigned-release", "repository": env["GITHUB_REPOSITORY"],
-            "sha": env["GITHUB_SHA"], "variant": variant, "version": env["RELEASE_VERSION"],
+            "sha": source, "variant": variant, "version": env["RELEASE_VERSION"],
             "windowsVersion": env["WINDOWS_VERSION"], "informationalVersion": env["INFORMATIONAL_VERSION"]}
 
 
@@ -72,7 +77,18 @@ def restore(env, directory=DIRECTORY, payload=Path("release")):
     print(f"Restored verified {expected['variant']} payload from {expected['sha']}; no application or Rust build.")
 
 
-def resolve(env, api=api_get):
+def matching_source(sha):
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return False
+    subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", sha], check=True)
+    # Signing orchestration can be corrected after preparation. Every other
+    # tracked input, including project versions, NSIS and native sources, stays fixed.
+    def inputs(revision):
+        return {path: value for path, value in git_inputs(revision).items() if path not in SIGNING_FILES}
+    return inputs(sha) == inputs("HEAD")
+
+
+def resolve(env, api=api_get, matches=matching_source):
     run_id = env.get("PREPARED_RUN_ID", "")
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("Prepared run ID must be a positive integer.")
@@ -84,9 +100,11 @@ def resolve(env, api=api_get):
     if (run.get("event") != "workflow_dispatch" or run.get("path") != ".github/workflows/release.yml"
             or run.get("head_repository", {}).get("full_name") != expected["repository"]
             or run.get("head_branch") not in {"development", "main", "master"}
-            or run.get("head_sha") != expected["sha"]
             or run.get("status") != "completed" or run.get("conclusion") != "success"):
-        raise ValueError("Preparation must be a successful trusted workflow at this exact signing commit.")
+        raise ValueError("Preparation must be a successful trusted workflow.")
+    source = run.get("head_sha", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", source) or (source != expected["sha"] and not matches(source)):
+        raise ValueError("Application, packaging or native sources changed since preparation.")
     attempt = str(run.get("run_attempt", ""))
     if not re.fullmatch(r"[1-9][0-9]*", attempt):
         raise ValueError("Missing preparation run attempt.")
@@ -96,7 +114,8 @@ def resolve(env, api=api_get):
                if artifact.get("name") == name and not artifact.get("expired", True)]
     if document.get("total_count", 0) > 100 or len(matches) != 1 or matches[0].get("size_in_bytes", 0) <= 0:
         raise ValueError("A unique, unexpired prepared release artifact is required.")
-    return name
+    return {"artifact-name": name, "source-sha": source,
+            "informational-version": f"{expected['version']}+build.{run_id}.{attempt}.sha.{source}"}
 
 
 def main():
@@ -104,7 +123,8 @@ def main():
     parser.add_argument("mode", choices=("record", "restore", "resolve"))
     args = parser.parse_args()
     if args.mode == "resolve":
-        output("artifact-name", resolve(os.environ))
+        for name, value in resolve(os.environ).items():
+            output(name, value)
     elif args.mode == "record":
         record(os.environ)
     else:

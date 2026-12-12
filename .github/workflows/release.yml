@@ -216,6 +216,9 @@ jobs:
 
       - name: Verify and restore prepared payload without rebuilding
         if: inputs.prepared-run-id != ''
+        env:
+          PREPARED_SOURCE_SHA: ${{ steps.prepared.outputs.source-sha }}
+          INFORMATIONAL_VERSION: ${{ steps.prepared.outputs.informational-version }}
         run: python .github/scripts/prepared_release.py restore
 
       - name: Reject updater test hooks in prepared release DLL

@@ -2,8 +2,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from prepared_release import METADATA, VARIANTS, inventory, record, resolve, restore
+from prepared_release import METADATA, SIGNING_FILES, VARIANTS, inventory, matching_source, record, resolve, restore
 from reuse_native_artifacts import native_inputs
 
 
@@ -87,14 +88,14 @@ class PreparedReleaseTests(unittest.TestCase):
                 restore(env, prepared, directory / "restored")
 
     def test_only_successful_trusted_preparation_at_exact_commit_is_accepted(self):
-        self.assertEqual("prepared-release-framework-dependent-1", resolve(self.env, self.api))
+        self.assertEqual("prepared-release-framework-dependent-1", resolve(self.env, self.api)["artifact-name"])
         for key, value in (("event", "pull_request"), ("path", ".github/workflows/other.yml"),
                            ("head_repository", {"full_name": "fork/repo"}), ("head_branch", "feature"),
                            ("head_sha", "b" * 40), ("status", "in_progress"), ("conclusion", "failure")):
             original = self.run[key]
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.run[key] = value
-                resolve(self.env, self.api)
+                resolve(self.env, self.api, lambda sha: False)
             self.run[key] = original
 
     def test_expired_missing_duplicate_or_paginated_artifacts_are_rejected(self):
@@ -119,6 +120,33 @@ class PreparedReleaseTests(unittest.TestCase):
                  ".github/scripts/prepared_release.py": "new", ".github/scripts/test_prepared_release.py": "new"}
         self.assertEqual(native_inputs(before), native_inputs(after))
         self.assertNotEqual(native_inputs(before), native_inputs({**after, "rust/src/lib.rs": "new"}))
+
+    def test_resume_preserves_original_build_metadata(self):
+        result = resolve(self.env, self.api)
+        self.assertEqual("2.6.1+build.123.1.sha." + "a" * 40, result["informational-version"])
+        self.assertEqual("a" * 40, result["source-sha"])
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            env, _, prepared = self.prepare(directory)
+            metadata = json.loads((prepared / METADATA).read_text())
+            metadata["identity"]["informationalVersion"] = result["informational-version"]
+            (prepared / METADATA).write_text(json.dumps(metadata))
+            signing = {**env, "GITHUB_SHA": "b" * 40, "PREPARED_SOURCE_SHA": result["source-sha"],
+                       "INFORMATIONAL_VERSION": result["informational-version"]}
+            restore(signing, prepared, directory / "restored")
+
+    def test_only_signing_orchestration_can_change_without_rebuilding(self):
+        baseline = {"V-Notch.csproj": "version-2.6.1", "App.cs": "app", "rust/src/lib.rs": "native",
+                    "V-Notch-Setup.nsi": "packaging", **{path: "old" for path in SIGNING_FILES}}
+        for path in baseline:
+            changed = {**baseline, path: "changed"}
+            with self.subTest(path=path), patch("prepared_release.subprocess.run"), patch(
+                    "prepared_release.git_inputs", side_effect=[baseline, changed]):
+                self.assertEqual(path in SIGNING_FILES, matching_source("b" * 40))
+        self.run["head_sha"] = "b" * 40
+        self.assertEqual("b" * 40, resolve(self.env, self.api, lambda sha: True)["source-sha"])
+        with self.assertRaisesRegex(ValueError, "sources changed"):
+            resolve(self.env, self.api, lambda sha: False)
 
 
 if __name__ == "__main__":
