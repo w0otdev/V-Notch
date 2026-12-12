@@ -572,6 +572,9 @@ public partial class SpotlightWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        // WPF can close an owned window before the host's Closed handler flushes it.
+        if (!_allowClose && _aiMode && !_isParked)
+            _aiDraftToRestore = SearchBox.Text;
         DetachViewModelEvents();
         AnimationConfig.ReduceMotionChanged -= OnSearchMotionPreferenceChanged;
         _searchMotion.SetActive(false);
