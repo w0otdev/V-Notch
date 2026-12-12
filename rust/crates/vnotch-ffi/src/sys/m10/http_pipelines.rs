@@ -662,7 +662,9 @@ impl MediaEngineHost {
         );
         let is_pinned = self.update_pin_on_winner(winner, same_session_switch);
         let yt_id = self.resolve_youtube_video_id(winner, (plat, &clean_title), windows);
-        let is_pip = windows.iter().any(|w| is_pip_title(&w.title));
+        let is_pip = windows.iter().any(|w| {
+            is_pip_title(&w.title) && matches_source_process(&winner.source_app_id, &w.process_name)
+        });
         let mut snap = build_winner_snapshot(
             winner,
             plat,
@@ -1278,6 +1280,24 @@ mod tests {
         track.title = "Another song".into();
         host.apply_winner_snapshot(&track, &[], now + 2 * TICKS_PER_SECOND);
         assert!(host.snapshot.read().is_pinned);
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_pip_and_bare_metadata_do_not_identify_the_winner() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let mut track = mk_raw("Spotify.exe|1", 0, 200, 0);
+        track.album = "Thunderbird".into();
+        let other = VisibleWindowInfo {
+            title: "Picture-in-Picture".into(),
+            process_name: "chrome".into(),
+            hwnd: 0,
+            pid: 42,
+        };
+        host.apply_winner_snapshot(&track, &[other], 638_700_000_000_000_000);
+        let snap = host.snapshot.read();
+        assert!(!snap.is_picture_in_picture);
+        assert!(snap.youtube_video_id.is_empty());
         Ok(())
     }
 
