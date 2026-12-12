@@ -363,7 +363,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             string text = TranslationInput.Prepare(_text), source = window.SourceLanguage, target = window.TargetLanguage;
             bool inputTruncated = _inputWasTruncated || text.Length < _text.Length;
             window.SetInputTruncated(inputTruncated);
-            if (TranslationCurrencies.HasConflictingCurrency(text, source)) throw new TranslationException("translation.currencyAmbiguous");
+            if (_settings.EnableCurrencyConversion && TranslationCurrencies.HasConflictingCurrency(text, source)) throw new TranslationException("translation.currencyAmbiguous");
             var token = request.Token;
             TranslationResult? result = null;
             TranslationLanguageAnalysis? language = null;
