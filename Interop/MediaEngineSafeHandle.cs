@@ -307,7 +307,8 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
         }
     }
 
-    internal string ResolveFallbackArtworkUrl(string track, string artist, string? youtubeVideoId)
+    internal string ResolveFallbackArtworkUrl(string track, string artist, string? youtubeVideoId,
+        string sourceAppId, string mediaSource)
     {
         if (IsClosed || IsInvalid)
         {
@@ -319,6 +320,8 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
             track,
             artist,
             youtubeVideoId = youtubeVideoId ?? string.Empty,
+            sourceAppId,
+            mediaSource,
         });
 
         bool addedRef = false;

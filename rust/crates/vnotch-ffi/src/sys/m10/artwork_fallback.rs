@@ -5,11 +5,14 @@ use std::time::Duration;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use vnotch_core::media::heuristics::is_likely_soundcloud_placeholder_url;
+use vnotch_core::media::platform::MediaPlatform;
 use vnotch_core::media::soundcloud::{
     SoundcloudCandidate, extract_track_url, extract_track_urls_from_search_html, is_oembed_match,
     sanitize_search_text, upgrade_artwork_url_high_res,
 };
 use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
+
+use super::window_scan::{find_browser_url, matches_source_process, youtube_url_id};
 
 use super::http_shared::{MAX_TEXT_RESPONSE_BYTES, http_client, read_limited_bytes, runtime};
 use super::uia_winevent::StaUiaWorker;
@@ -23,6 +26,8 @@ pub(crate) struct ArtworkResolveRequest {
     pub track: String,
     pub artist: String,
     pub youtube_video_id: String,
+    pub source_app_id: String,
+    pub media_source: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -42,16 +47,23 @@ pub(crate) fn resolve_fallback_url_blocking(
     if title.is_empty() {
         return String::new();
     }
-    if let Some(yt_id) = non_empty_yt_id(&req.youtube_video_id) {
-        return format!("https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg");
+    let platform = MediaPlatform::parse(&req.media_source);
+    if platform != MediaPlatform::SoundCloud
+        && let Some(id) = extract_youtube_video_id_with_mode(&req.youtube_video_id, 2)
+    {
+        return thumbnail_url(&id);
     }
-    let (browser_yt, browser_sc) = if inspect_browser_urls {
-        scan_browser_media_urls(uia)
-    } else {
-        (None, None)
-    };
-    if let Some(yt_id) = browser_yt {
-        return format!("https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg");
+    let mut windows = Vec::new();
+    if inspect_browser_urls {
+        windows = uia.scan_visible_windows();
+        windows.retain(|w| matches_source_process(&req.source_app_id, &w.process_name));
+    }
+    if matches!(
+        platform,
+        MediaPlatform::YouTube | MediaPlatform::Browser | MediaPlatform::Unknown
+    ) && let Some(id) = find_browser_url(&windows, title, youtube_url_id)
+    {
+        return thumbnail_url(&id);
     }
     let Ok(rt) = runtime() else {
         return String::new();
@@ -59,6 +71,10 @@ pub(crate) fn resolve_fallback_url_blocking(
     let Ok(client) = http_client() else {
         return String::new();
     };
+    if platform == MediaPlatform::YouTube {
+        return String::new();
+    }
+    let browser_sc = find_browser_url(&windows, title, extract_track_url);
     let primary_artist = strip_playlist_artist_suffix(req.artist.trim());
     rt.block_on(resolve_soundcloud_artwork(
         client,
@@ -69,52 +85,14 @@ pub(crate) fn resolve_fallback_url_blocking(
     .unwrap_or_default()
 }
 
-fn non_empty_yt_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() == 11 {
-        return Some(trimmed.to_owned());
-    }
-    extract_youtube_video_id_with_mode(trimmed, 2)
+fn thumbnail_url(id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
 }
 
 fn strip_playlist_artist_suffix(artist: &str) -> &str {
     artist
         .split_once(" in ")
         .map_or(artist, |(uploader, _)| uploader.trim())
-}
-
-#[cfg(all(windows, not(miri)))]
-fn scan_browser_media_urls(uia: &StaUiaWorker) -> (Option<String>, Option<String>) {
-    let windows = uia.scan_visible_windows();
-    let mut sc_found = None;
-    for w in &windows {
-        let firefox = w.process_name.eq_ignore_ascii_case("firefox");
-        let Some(res) = super::window_scan::scan_browser_chrome(w.hwnd, firefox) else {
-            continue;
-        };
-        if let Some(id) = extract_youtube_video_id_with_mode(&res.url, 2)
-            .or_else(|| extract_youtube_video_id_with_mode(&res.address, 2))
-        {
-            return (Some(id), None);
-        }
-        if sc_found.is_none() {
-            sc_found = extract_track_url(&res.url).or_else(|| extract_track_url(&res.address));
-        }
-        for tab in &res.tabs {
-            if let Some(id) = extract_youtube_video_id_with_mode(&tab.url, 2) {
-                return (Some(id), None);
-            }
-            if sc_found.is_none() {
-                sc_found = extract_track_url(&tab.url);
-            }
-        }
-    }
-    (None, sc_found)
-}
-
-#[cfg(not(all(windows, not(miri))))]
-fn scan_browser_media_urls(_uia: &StaUiaWorker) -> (Option<String>, Option<String>) {
-    (None, None)
 }
 
 async fn resolve_soundcloud_artwork(

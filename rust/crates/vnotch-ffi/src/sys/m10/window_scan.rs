@@ -1,10 +1,48 @@
 //! Win32 browser-URL UIA seam for media snapshot pipelines.
 
+use vnotch_core::media::heuristics::is_track_compatible_with_window_title;
+use vnotch_core::media::session::extract_process_name_candidates;
+use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
+
+pub(super) fn matches_source_process(source: &str, process: &str) -> bool {
+    !process.is_empty()
+        && extract_process_name_candidates(source)
+            .split(';')
+            .any(|name| name.trim().eq_ignore_ascii_case(process))
+}
+
+pub(super) fn youtube_url_id(url: &str) -> Option<String> {
+    extract_youtube_video_id_with_mode(url, 3)
+}
+
+pub(super) fn find_browser_url(
+    windows: &[super::VisibleWindowInfo],
+    track: &str,
+    extract: fn(&str) -> Option<String>,
+) -> Option<String> {
+    let matches = windows
+        .iter()
+        .filter(|w| vnotch_core::media::platform::is_known_browser_process(&w.process_name))
+        .filter_map(|w| {
+            let firefox = w.process_name.eq_ignore_ascii_case("firefox");
+            scan_browser_chrome(w.hwnd, firefox).map(|chrome| (w, chrome))
+        })
+        .flat_map(|(window, chrome)| chrome.matching_urls(track, &window.title, extract));
+    unique_url(matches)
+}
+
+fn unique_url(mut matches: impl Iterator<Item = String>) -> Option<String> {
+    let candidate = matches.next()?;
+    matches.all(|other| other == candidate).then_some(candidate)
+}
+
 /// Browser tab snapshot collected via UI Automation.
 #[derive(Debug, Clone, Default)]
 pub struct BrowserTabUrl {
     /// Extracted/normalized tab URL.
     pub url: String,
+    /// UI Automation name paired with this tab's URL.
+    pub title: String,
     /// Whether URL/title references Spotify.
     pub spotify: bool,
 }
@@ -22,6 +60,25 @@ pub struct BrowserChromeResult {
     pub tabs: Vec<BrowserTabUrl>,
     /// Whether address bar or any tab references Spotify.
     pub spotify: bool,
+}
+
+impl BrowserChromeResult {
+    fn matching_urls(
+        self,
+        track: &str,
+        window_title: &str,
+        extract: fn(&str) -> Option<String>,
+    ) -> impl Iterator<Item = String> {
+        // The address belongs to the selected tab. Other tabs need their own title match.
+        let address = is_track_compatible_with_window_title(track, window_title)
+            .then(|| extract(&self.address))
+            .flatten();
+        self.tabs
+            .into_iter()
+            .filter(move |tab| is_track_compatible_with_window_title(track, &tab.title))
+            .filter_map(move |tab| extract(&tab.url))
+            .chain(address)
+    }
 }
 
 /// Scans a browser window for address bar URL and open tab URLs via UI Automation.
@@ -213,7 +270,11 @@ mod win32_scan {
         };
         let spotify = norm.to_ascii_lowercase().contains("open.spotify.com")
             || name.to_ascii_lowercase().contains("spotify");
-        BrowserTabUrl { url: norm, spotify }
+        BrowserTabUrl {
+            url: norm,
+            title: name,
+            spotify,
+        }
     }
 
     fn prop_str(elem: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> String {
@@ -250,5 +311,51 @@ mod win32_scan {
         }
         out.spotify = spotify;
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_matching_sources_and_tab_titles_can_supply_urls() {
+        let result = BrowserChromeResult {
+            address: "https://youtu.be/aaaaaaaaaaa".into(),
+            url: "https://youtu.be/aaaaaaaaaaa".into(),
+            tabs: vec![
+                BrowserTabUrl {
+                    title: "Other".into(),
+                    url: "https://youtu.be/aaaaaaaaaaa".into(),
+                    ..Default::default()
+                },
+                BrowserTabUrl {
+                    title: "Wanted".into(),
+                    url: "https://youtu.be/bbbbbbbbbbb".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(matches_source_process("chrome.exe", "chrome"));
+        assert!(!matches_source_process("msedge.exe", "chrome"));
+        assert_eq!(
+            unique_url(
+                result
+                    .clone()
+                    .matching_urls("Wanted", "Other", youtube_url_id)
+            )
+            .as_deref(),
+            Some("bbbbbbbbbbb")
+        );
+        assert!(
+            unique_url(
+                result
+                    .clone()
+                    .matching_urls("Absent", "Other", youtube_url_id)
+            )
+            .is_none()
+        );
+        assert!(unique_url(result.matching_urls("Wanted", "Wanted", youtube_url_id)).is_none());
     }
 }

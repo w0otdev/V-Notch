@@ -796,7 +796,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         }
 
         string url = await Task.Run(
-            () => engine.ResolveFallbackArtworkUrl(ctx.Track, ctx.Artist, ctx.YouTubeVideoId),
+            () => engine.ResolveFallbackArtworkUrl(ctx.Track, ctx.Artist, ctx.YouTubeVideoId, ctx.SourceAppId, ctx.MediaSource),
             ct).ConfigureAwait(false);
         if (string.IsNullOrEmpty(url) || ct.IsCancellationRequested)
         {

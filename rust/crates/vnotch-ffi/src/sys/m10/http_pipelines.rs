@@ -36,8 +36,6 @@ use vnotch_core::media::session::{
     MediaSessionStateStore, SessionScoreInputs, SessionSwitchInputs, TimelineAdvanceResult,
     score_session, should_hold_current_session,
 };
-#[cfg(all(windows, not(miri)))]
-use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
 
 pub use super::http_shared::{
     MediaEvent, acquire_media_event_session, create_media_event_session,
@@ -52,6 +50,8 @@ pub use super::spotify_canvas::{SpotifyCanvasFetchRequestJson, SpotifyCanvasHost
 #[cfg(all(windows, not(miri)))]
 use super::uia_winevent::VisibleWindowInfo;
 use super::uia_winevent::{BrowserTabAction, StaUiaWorker};
+#[cfg(all(windows, not(miri)))]
+use super::window_scan::{find_browser_url, matches_source_process, youtube_url_id};
 #[cfg(all(windows, not(miri)))]
 use crate::events::EventQueue;
 
@@ -554,14 +554,17 @@ impl MediaEngineHost {
     #[cfg(all(windows, not(miri)))]
     fn reconcile_sessions(&self, sessions: &[SmtcRawSession]) {
         let now_ticks = current_utc_dotnet_ticks();
-        let windows = self.uia.scan_visible_windows();
-        let pids: Vec<u32> = windows.iter().take(4).map(|w| w.pid).collect();
-        self.uia.set_watched_pids(&pids);
-        if let Some(first) = windows.first() {
-            self.uia.set_last_media_hwnd(first.hwnd);
-        }
-        let chosen = self.select_winning_session(sessions, now_ticks);
-        if let Some(winner) = chosen {
+        if let Some(winner) = self.select_winning_session(sessions, now_ticks) {
+            let mut windows = self.uia.scan_visible_windows();
+            windows.retain(|w| matches_source_process(&winner.source_app_id, &w.process_name));
+            let pids: Vec<u32> = windows.iter().take(4).map(|w| w.pid).collect();
+            self.uia.set_watched_pids(&pids);
+            if let Some(window) = windows
+                .iter()
+                .find(|w| is_track_compatible_with_window_title(&winner.title, &w.title))
+            {
+                self.uia.set_last_media_hwnd(window.hwnd);
+            }
             self.apply_winner_snapshot(winner, &windows, now_ticks);
         } else {
             self.handle_empty_sessions(now_ticks);
@@ -720,7 +723,7 @@ impl MediaEngineHost {
         if !matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser) {
             return String::new();
         }
-        if let Some(id) = extract_youtube_video_id_with_mode(&winner.album, 3).or_else(|| extract_youtube_video_id_with_mode(&winner.title, 3)) {
+        if let Some(id) = youtube_url_id(&winner.album).or_else(|| youtube_url_id(&winner.title)) {
             return id;
         }
         if !self.browser_url_inspection_enabled() {
@@ -732,7 +735,7 @@ impl MediaEngineHost {
                 return rec.last_youtube_id.clone();
             }
         }
-        let found = inspect_browser_youtube_id(windows);
+        let found = find_browser_url(windows, clean_title, youtube_url_id).unwrap_or_default();
         let mut rec = self.reconcile.lock();
         rec.last_url_key.clone_from(&winner.session_key);
         clean_title.clone_into(&mut rec.last_url_title);
@@ -1178,29 +1181,6 @@ fn build_progress_snapshot(
         timestamp_utc_ticks: winner.last_updated_utc_ticks,
         sequence_number: 0,
     }
-}
-
-#[cfg(all(windows, not(miri)))]
-fn inspect_browser_youtube_id(windows: &[VisibleWindowInfo]) -> String {
-    for w in windows {
-        if !vnotch_core::media::platform::is_known_browser_process(&w.process_name) {
-            continue;
-        }
-        let firefox = w.process_name.eq_ignore_ascii_case("firefox");
-        if let Some(res) = super::window_scan::scan_browser_chrome(w.hwnd, firefox) {
-            if let Some(id) = extract_youtube_video_id_with_mode(&res.url, 2)
-                .or_else(|| extract_youtube_video_id_with_mode(&res.address, 2))
-            {
-                return id;
-            }
-            for tab in &res.tabs {
-                if let Some(id) = extract_youtube_video_id_with_mode(&tab.url, 2) {
-                    return id;
-                }
-            }
-        }
-    }
-    String::new()
 }
 
 #[cfg(all(windows, not(miri)))]
