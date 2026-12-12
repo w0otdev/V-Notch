@@ -437,7 +437,7 @@ public partial class MainWindow
 
     private void InitializeShellCornerRadiusSync()
     {
-        foreach (var layer in new[] { InnerClipBorder, NotchBackground, NotchBorderShadow, HoverGlow })
+        foreach (var layer in new Border[] { InnerClipBorder, NotchBackground, NotchBorderShadow, HoverGlow })
             layer.IsVisibleChanged += (_, _) =>
             {
                 if (layer.IsVisible) layer.CornerRadius = NotchBorder.CornerRadius;

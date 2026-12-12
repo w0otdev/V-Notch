@@ -876,14 +876,14 @@
                       VerticalAlignment="Top"
                       RenderOptions.EdgeMode="Unspecified"/>
 
-                <Border x:Name="NotchBorder"
+                <ctrl:NotchLayerBorder x:Name="NotchBorder"
                         Grid.Column="1"
                         Background="Transparent"
                         CornerRadius="0,0,20,20"
                         UseLayoutRounding="False"
                         SnapsToDevicePixels="False">
 
-                <Border x:Name="InnerClipBorder" CornerRadius="0,0,20,20" Background="Transparent" UseLayoutRounding="False" SnapsToDevicePixels="False">
+                <ctrl:NotchLayerBorder x:Name="InnerClipBorder" CornerRadius="0,0,20,20" Background="Transparent" UseLayoutRounding="False" SnapsToDevicePixels="False">
                     <Grid SnapsToDevicePixels="False">
 
                         <Border x:Name="ClipboardDropGlow" Panel.ZIndex="100"
@@ -900,7 +900,7 @@
                                   Width="12" Height="10" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
 
-                        <Border x:Name="NotchBackground"
+                        <ctrl:NotchLayerBorder x:Name="NotchBackground"
                                 Background="{StaticResource NotchGradient}"
                                 IsHitTestVisible="False"
                                 CornerRadius="0,0,20,20"/>
@@ -3626,7 +3626,7 @@
                         </Grid>
                     </Grid>
 
-                    <Border x:Name="HoverGlow"
+                    <ctrl:NotchLayerBorder x:Name="HoverGlow"
                             CornerRadius="0,0,20,20"
                             Opacity="0"
                             IsHitTestVisible="False">
@@ -3634,7 +3634,7 @@
                             <RadialGradientBrush GradientOrigin="0.5,0" Center="0.5,0" RadiusX="0.9" RadiusY="1.1"
                                                  GradientStops="{StaticResource NotchHoverStops}"/>
                         </Border.Background>
-                    </Border>
+                    </ctrl:NotchLayerBorder>
                     </ctrl:GlassClipGrid>
                         </Grid>
                         </Grid>
@@ -3874,8 +3874,8 @@
                     </Grid>
 
                 </Grid>
-            </Border>
-        </Border>
+            </ctrl:NotchLayerBorder>
+        </ctrl:NotchLayerBorder>
 
             <Path x:Name="RightEar"
                   Grid.Column="2"

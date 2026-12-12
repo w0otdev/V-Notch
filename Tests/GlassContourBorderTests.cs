@@ -16,6 +16,47 @@ public sealed class GlassContourBorderTests
     [InlineData(1.25)]
     [InlineData(1.5)]
     [InlineData(2)]
+    public void ResizingShellMatchesBorderPixelsLayoutAndHitTesting(double scale) => SharedStaTestRunner.Run(() =>
+    {
+        var brush = new LinearGradientBrush(Colors.White, Colors.SteelBlue, 60);
+        var reference = new Border { Background = brush, Child = new Grid() };
+        var layer = new NotchLayerBorder { Background = brush, Child = new Grid() };
+        foreach (var (width, height, radius) in new[]
+        {
+            (300d, 40d, new CornerRadius(0, 0, 20, 20)),
+            (312.75, 61.25, new CornerRadius(0, 0, 22.875, 22.875)),
+            (480, 256, new CornerRadius(0, 0, 32, 32)),
+            (240, 32, new CornerRadius(0, 0, 21, 21)),
+            (212, 36, new CornerRadius(18)),
+            (300, 40, new CornerRadius(0, 0, 20, 20))
+        })
+        {
+            var size = new Size(width, height);
+            byte[] Draw(Border border)
+            {
+                border.CornerRadius = radius;
+                border.Measure(size);
+                border.Arrange(new Rect(size));
+                var bitmap = new RenderTargetBitmap((int)Math.Ceiling(width * scale), (int)Math.Ceiling(height * scale),
+                    96 * scale, 96 * scale, PixelFormats.Pbgra32);
+                bitmap.Render(border);
+                var pixels = new byte[bitmap.PixelWidth * bitmap.PixelHeight * 4];
+                bitmap.CopyPixels(pixels, bitmap.PixelWidth * 4, 0);
+                return pixels;
+            }
+
+            Assert.True(Draw(reference).AsSpan().SequenceEqual(Draw(layer)), $"Scale {scale}, size {size}");
+            Assert.Equal(reference.Child.RenderSize, layer.Child.RenderSize);
+            foreach (var point in new[] { new Point(1, height - 1), new Point(1, 1), new Point(width / 2, height / 2) })
+                Assert.Equal(reference.InputHitTest(point) != null, layer.InputHitTest(point) != null);
+        }
+    });
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(1.25)]
+    [InlineData(1.5)]
+    [InlineData(2)]
     public void ReadabilityOverlayFillsAllFourSquircleCornersAtDisplayScale(double scale) => SharedStaTestRunner.Run(() =>
     {
         using var fixture = new SpotlightWindowFixture(new NotchSettings { NotchStyle = "liquidglass" });
