@@ -83,7 +83,7 @@ internal sealed class SettingsEditSession : IDisposable
     internal NotchSettings CommitCpp26NoticeSeen()
     {
         _baselineJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpCommitCpp26NoticeSeen);
-        _appliedJson = _baselineJson;
+        _appliedJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpGetApplied);
         return DeserializeFfi(_baselineJson);
     }
 

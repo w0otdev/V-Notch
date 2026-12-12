@@ -600,9 +600,9 @@ fn dispatch_edit_extended(
             unsafe { write_owned_json(out, &updated) }
         }
         11 => {
-            session.commit_cpp26_notice_seen();
+            let baseline = session.commit_cpp26_notice_seen();
             // SAFETY: `out` checked non-null.
-            unsafe { write_owned_json(out, &session.applied()) }
+            unsafe { write_owned_json(out, &baseline) }
         }
         12 => {
             let cfg: LiquidGlassConfig =
