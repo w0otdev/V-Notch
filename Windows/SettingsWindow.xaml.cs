@@ -614,7 +614,7 @@ public partial class SettingsWindow : Window
         CameraHint.Text = Loc.Get("settings.camera.hint");
         VisualizerAudioLabel.Text = Loc.Get("settings.visualizerAudio");
         VisualizerAudioHint.Text = Loc.Get("settings.visualizerAudio.hint");
-        if (IsLoaded)
+        if (IsLoaded && _deviceDiscoveryStarted)
             Dispatcher.BeginInvoke(new Action(() => LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-VIS-AUDIO")), DispatcherPriority.Background);
         else if (!fromLoad)
             SetVisualizerAudioDevicePlaceholder();

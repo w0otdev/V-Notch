@@ -18,8 +18,7 @@ public partial class SettingsWindow
 
     internal bool HasCompletedFirstShow => _firstShowState == FirstShowState.Shown;
     private FirstShowState _firstShowState;
-    private bool _backgroundInitializationStarted;
-    private bool _visualizerAudioDevicesStarted;
+    private bool _deviceDiscoveryStarted;
     private bool _postEntranceWorkScheduled;
     private bool _monitorChoicesRefreshDeferred;
 
@@ -185,36 +184,34 @@ public partial class SettingsWindow
                 _monitorChoicesRefreshDeferred = false;
                 RefreshMonitorChoices(preserveSelection: true);
             }
-            EnsureBackgroundInitializationStarted();
-            EnsureVisualizerAudioDevicesLoaded();
+            EnsureSectionData(_activeNav);
+            if (_settings.AutoCheckUpdates)
+            {
+                _updatePresenter.CheckForUpdatesAsync().SafeFireAndForget("SETTINGS-UPDATE-CHECK");
+            }
+            LoadRepoAnnouncementsAsync().SafeFireAndForget("SETTINGS-ANNOUNCEMENTS");
             // Search rows are indexed on first search focus/entry, not on open: indexing walks all
             // panels and builds the all-locale reverse translation index.
         });
     }
 
-    private void EnsureVisualizerAudioDevicesLoaded()
+    private void EnsureSectionData(string section)
     {
-        if (_visualizerAudioDevicesStarted || _isClosing) return;
-        _visualizerAudioDevicesStarted = true;
-        LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-AUDIO-DEVICES");
-    }
+        if (_isClosing || IsDeferringBackgroundInitialization) return;
 
-    private void EnsureBackgroundInitializationStarted()
-    {
-        if (_backgroundInitializationStarted || IsDeferringBackgroundInitialization) return;
-        _backgroundInitializationStarted = true;
-
-        LoadPerformancePresetsUi();
-        LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
-        if (!_translationHardwareStarted)
+        // Search can display live rows from any of these sections.
+        if (!_deviceDiscoveryStarted && section is NavSectionDevices or NavSectionSearching)
+        {
+            _deviceDiscoveryStarted = true;
+            LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
+            LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-AUDIO-DEVICES");
+        }
+        if (!_translationHardwareStarted && section is "Translation" or NavSectionSearching)
         {
             _translationHardwareStarted = true;
             DetectTranslationHardwareAsync().SafeFireAndForget("SETTINGS-TRANSLATION-HW");
         }
-        if (_settings.AutoCheckUpdates)
-        {
-            _updatePresenter.CheckForUpdatesAsync().SafeFireAndForget("SETTINGS-UPDATE-CHECK");
-        }
-        LoadRepoAnnouncementsAsync().SafeFireAndForget("SETTINGS-ANNOUNCEMENTS");
+        if (!_recommendedPerfPresetStarted && section is NavSectionPerformance or NavSectionSearching)
+            LoadPerformancePresetsUi();
     }
 }

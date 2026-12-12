@@ -1713,7 +1713,7 @@ public partial class SettingsWindow
         if (activeCard == null || activeTranslate == null || VNotch.Services.AnimationConfig.ReduceMotion)
         {
             ApplyLocalization();
-            if (IsVisible) LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
+            if (IsVisible && _deviceDiscoveryStarted) LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
             return;
         }
 
@@ -1738,7 +1738,7 @@ public partial class SettingsWindow
         fadeOut.Completed += (_, _) =>
         {
             ApplyLocalization();
-            if (IsVisible) LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
+            if (IsVisible && _deviceDiscoveryStarted) LoadCameraDevices().SafeFireAndForget("SETTINGS-CAMERA-DEVICES");
 
             activeTranslate.Y = slideDist;
             var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut };
