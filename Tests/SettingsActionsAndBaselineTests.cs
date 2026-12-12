@@ -260,7 +260,8 @@ public sealed class SettingsActionsAndBaselineTests
                     typeof(SettingsWindow).GetMethod("RevertLivePreviewIfNeeded", PrivateFlags)!.Invoke(window, null);
 
                     Assert.Equal("vi", Loc.CurrentLanguage);
-                    Assert.Equal(LogLevel.Info, RuntimeLog.MinimumLevel);
+                    Assert.Equal(LogLevel.None, RuntimeLog.MinimumLevel);
+                    Assert.False(RuntimeLog.IsDiskCaptureEnabled);
                     Assert.Equal(120, AnimationConfig.TargetFps);
                     Assert.Equal(ProcessPriorityClass.Normal, Process.GetCurrentProcess().PriorityClass);
                 }

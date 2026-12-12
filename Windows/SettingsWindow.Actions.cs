@@ -64,7 +64,6 @@ public partial class SettingsWindow
             RefreshSearchRows();
             ApplyEffectiveGpuPreference();
             ProcessPriorityPolicy.Apply(_settings.ProcessPriority);
-            RuntimeLog.MinimumLevel = _settings.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.Info;
             (Application.Current?.MainWindow as MainWindow)?.ToggleDebugMode(_settings.EnableDebugMode);
 
             ApplyPreview(ReadSettingsFromUi());
@@ -184,7 +183,7 @@ public partial class SettingsWindow
         ApplyGpuPreference(GetEffectiveGpuPreference(baseline));
         InteractionSounds.Configure(baseline.EnableInteractionSounds, baseline.InteractionSoundVolume);
         ProcessPriorityPolicy.Apply(baseline.ProcessPriority);
-        RuntimeLog.MinimumLevel = baseline.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.Info;
+        RuntimeLog.MinimumLevel = baseline.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.None;
         _lastAppliedFps = baseline.AnimationFps;
         AnimationConfig.Configure(baseline.AnimationFps, baseline.AutoAnimationFps);
         (Application.Current?.MainWindow as MainWindow)?.ToggleDebugMode(baseline.EnableDebugMode);
@@ -645,6 +644,7 @@ public partial class SettingsWindow
         _hasRevertedLivePreview = false;
         var appliedSettings = _editSession.Applied;
         InteractionSounds.Configure(snapshot.EnableInteractionSounds, snapshot.InteractionSoundVolume);
+        RuntimeLog.MinimumLevel = snapshot.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.None;
         if (_lastAppliedFps != snapshot.AnimationFps || appliedSettings.AutoAnimationFps != snapshot.AutoAnimationFps)
         {
             _lastAppliedFps = snapshot.AnimationFps;

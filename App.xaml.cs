@@ -153,6 +153,7 @@ public partial class App : Application
             SetServices(services.BuildServiceProvider());
             var mainSettingsService = Services.GetRequiredService<ISettingsService>();
             var mainSettings = mainSettingsService.Load();
+            RuntimeLog.MinimumLevel = mainSettings.EnableDiagnosticLogging ? LogLevel.Debug : LogLevel.None;
             _session = AppSessionCoordinator.Create(
                 language: mainSettings.Language,
                 appVersion: AppIntegrityService.GetAppVersion());
