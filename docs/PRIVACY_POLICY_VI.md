@@ -4,7 +4,7 @@
 
 **Bản công bố trước:** 24 tháng 10 năm 2026
 
-**Phạm vi:** Mã nguồn hiện tại ngày 16 tháng 11 năm 2026 (v2.4.0); tính năng khả dụng phụ thuộc bản cài đặt.
+**Phạm vi:** Bản thảo cập nhật ngày 12 tháng 12 năm 2026 dựa trên mã nguồn v2.6.1 đang phát triển. Tính năng tùy thuộc vào bản đã cài.
 
 **Nhà phát triển:** w0otdev & viper1aa  
 **Liên hệ:** [github.com/w0otdev/V-Notch/issues](https://github.com/w0otdev/V-Notch/issues)  
@@ -17,7 +17,7 @@ V-Notch là ứng dụng desktop miễn phí, mã nguồn mở dành cho Windows
 
 Chính sách bảo mật này giải thích chi tiết dữ liệu nào ứng dụng truy cập, tại sao truy cập, dữ liệu đó đi đâu, và được lưu giữ trong bao lâu. Nội dung phản ánh hành vi thực tế của mã nguồn được công khai tại [github.com/w0otdev/V-Notch](https://github.com/w0otdev/V-Notch).
 
-**Nguyên tắc cốt lõi:** V-Notch ưu tiên xử lý cục bộ trên thiết bị của bạn. Ứng dụng không có analytics, không telemetry, không quảng cáo, không theo dõi định danh người dùng, và không yêu cầu tài khoản V-Notch. Ứng dụng không vận hành bất kỳ máy chủ backend riêng nào. Các yêu cầu mạng ra ngoài chỉ phục vụ các mục đích chức năng hoặc tùy chọn cụ thể: kiểm tra cập nhật và xác minh mã băm bản phát hành, lấy ảnh bìa, lời bài hát, phụ đề hoặc Spotify Canvas cho bài hát bạn đang phát, quy đổi tỷ giá tiền tệ trong máy tính Spotlight, tải mô hình dịch cục bộ tùy chọn từ Hugging Face, và (nếu bạn chủ động bật) hiển thị dự báo thời tiết. Spotlight AI tùy chọn gửi tin nhắn và ngữ cảnh hội thoại tới nhà cung cấp bạn chọn, đồng thời có thể tra cứu số dư DeepSeek khi bạn yêu cầu. Tất cả kết nối mạng được mô tả chi tiết trong Mục 4.
+**Nguyên tắc cốt lõi:** V-Notch ưu tiên xử lý cục bộ trên thiết bị của bạn. Ứng dụng không có analytics, không telemetry, không quảng cáo, không theo dõi định danh người dùng, và không yêu cầu tài khoản V-Notch. Ứng dụng không vận hành bất kỳ máy chủ backend riêng nào. Các yêu cầu mạng ra ngoài chỉ phục vụ các mục đích chức năng hoặc tùy chọn cụ thể: kiểm tra cập nhật và xác minh mã băm bản phát hành, lấy ảnh bìa, lời bài hát, phụ đề hoặc Spotify Canvas cho bài hát bạn đang phát, quy đổi tỷ giá tiền tệ trong máy tính Spotlight, tải mô hình dịch cục bộ tùy chọn từ Hugging Face, và (nếu bạn chủ động bật) hiển thị dự báo thời tiết. Spotlight AI tùy chọn gửi tin nhắn và ngữ cảnh hội thoại tới nhà cung cấp bạn chọn, đồng thời có thể tra cứu số dư DeepSeek khi bạn yêu cầu. Control Center có thể đo độ trễ khi mở menu Mạng và tra cứu IP công khai theo yêu cầu (§4.10). Tất cả kết nối mạng được mô tả chi tiết trong Mục 4.
 
 Chính sách bảo mật này cần được đọc cùng với [Điều Khoản Dịch Vụ](TERMS_OF_SERVICE_VI.md) của chúng tôi, văn bản điều chỉnh việc sử dụng ứng dụng nói chung, bao gồm các tuyên bố miễn trừ trách nhiệm, giới hạn trách nhiệm pháp lý, và luật áp dụng cùng quy trình giải quyết tranh chấp áp dụng cho cả hai văn bản này.
 
@@ -36,13 +36,14 @@ Chính sách này dùng các thuật ngữ sau:
 |---|---|---|---|
 | **Phương tiện đang phát** | Tên bài, nghệ sĩ, album, ảnh bìa, vị trí phát, trạng thái (Windows SMTC) | Không (trừ tra cứu ảnh bìa/lời/phụ đề, xem §4) | Không (tạm thời trong bộ nhớ) |
 | **Tra cứu ảnh bìa album** | Tên bài + nghệ sĩ gửi đi như một truy vấn tìm kiếm | Có: YouTube/Google (`/results`, `/oembed`, `/youtube/v3/search`, `/youtube/v3/videos`), SoundCloud (`soundcloud.com`, `m.soundcloud.com`), Piped/Invidious | Có: ánh xạ nguồn có thể lưu cục bộ (§5.3); ảnh có thể được cache bởi thành phần hiển thị |
-| **Lời bài hát đồng bộ** | Tên bài + nghệ sĩ + thời lượng gửi đi như truy vấn | Có: music.163.com (NetEase), lyrics.kugou.com (Kugou), c.y.qq.com (QQ Music), lrclib.net, và api.lrcmux.dev | Không (tạm thời trong bộ nhớ) |
+| **Lời bài hát đồng bộ** | Tên bài, nghệ sĩ, album, thời lượng và mã bài hát hoặc video nếu có | Có, nhiều nguồn có thể nhận cùng truy vấn (§4.3) | Bộ nhớ đệm trong RAM |
+| **Control Center** | Thông tin mạng, màn hình, thiết bị Bluetooth và mức pin | Đo độ trễ, tra cứu IP công khai và dịch vụ DNS đã chọn (§4.10) | Tùy chọn ứng dụng và cấu hình Windows có thể được lưu. Kết quả sao chép có thể vào lịch sử clipboard. |
 | **Phụ đề YouTube / Captions** | Video ID + yêu cầu track phụ đề qua Android Innertube player (`com.google.android.youtube`) | Có: YouTube (`youtube.com/youtubei/v1/player`, `youtube.com/api/timedtext`) | Không (tạm thời trong bộ nhớ) |
 | **Spotify Canvas (tùy chọn)** | Phiên Spotify web (`sp_dc`), tên bài + nghệ sĩ | Có: Spotify, Musixmatch (dự phòng) | Phiên được mã hóa cục bộ bằng Windows DPAPI |
 | **Thời tiết (opt-in)** | Vị trí gần đúng dựa trên IP (`ipwho.is`) hoặc tên thành phố thủ công | Có: `ipwho.is`, Open-Meteo | Không (tạm thời trong bộ nhớ) |
 | **Kiểm tra, tải cập nhật & xác minh toàn vẹn** | Header HTTP tiêu chuẩn (`V-Notch-Updater`, `V-Notch-Integrity-Checker`) | Có: GitHub Releases API, Atom feed & máy chủ asset bản phát hành | Thông tin phiên bản trong bộ nhớ; bộ cài tải vào thư mục tạm khi cập nhật |
 | **Spotlight AI (tùy chọn)** | Tin nhắn gửi, ngữ cảnh gần đây, khóa API, model | Có: nhà cung cấp AI được chọn (§4.8) | Khóa và lịch sử chat mã hóa cục bộ (§5.6) |
-| **Dịch trực tiếp (tùy chọn)** | Văn bản được chọn qua UI Automation; clipboard chỉ khi bạn yêu cầu | Không gửi văn bản; tải model GGUF tùy chọn kết nối `huggingface.co` (`*.huggingface.co`, `*.hf.co`) | Chỉ model/cấu hình (xác minh SHA-256 cục bộ); cache bản dịch nằm trong RAM |
+| **Dịch trực tiếp và tóm tắt (tùy chọn)** | Văn bản được chọn qua UI Automation; clipboard chỉ khi bạn yêu cầu | Không gửi văn bản; tải model tùy chọn kết nối `huggingface.co` (`*.huggingface.co`, `*.hf.co`) | Chỉ model/cấu hình (xác minh SHA-256 cục bộ); cache bản dịch nằm trong RAM |
 | **Tìm kiếm & Launcher Spotlight** | Tên ứng dụng cục bộ, metadata tệp cục bộ (bộ lập chỉ mục tích hợp / Windows Search / Everything), biểu thức toán & tiền tệ | Không với tìm kiếm/toán cục bộ; quy đổi tiền tệ truy vấn `api.frankfurter.dev` khi trực tuyến (§4.6) | Lịch sử tần suất khởi chạy lưu cục bộ (tối đa 100 mục, xem §5) |
 | **Chụp nền hiệu ứng Liquid Glass** | Pixel màn hình ngay dưới vùng notch (DXGI / Magnification API) | Không | Không (xử lý theo từng frame trên GPU/CPU và giải phóng ngay) |
 | **Giám sát phần cứng hệ thống** | Tỷ lệ dùng CPU, mức RAM, tải GPU (Windows performance counters / DXGI) | Không | Không (tạm thời trong bộ nhớ) |
@@ -63,11 +64,12 @@ Chính sách này dùng các thuật ngữ sau:
 | Dịch vụ | Mục đích |
 | --- | --- |
 | GitHub Releases API & Máy chủ Asset (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) | Kiểm tra cập nhật (`V-Notch-Updater`) và xác minh tính toàn vẹn mã băm tệp nhị phân bản phát hành ở chế độ nền (`V-Notch-Integrity-Checker`) |
-| NetEase / Kugou / QQ Music / LRCLIB / lrc mux | Lời bài hát đồng bộ |
+| Các nguồn và dịch vụ tổng hợp lời bài hát (§4.3) | Tìm lời và mốc thời gian |
+| Cổng mạng, `1.1.1.1` và `api.ipify.org` | Đo độ trễ và tra cứu IP công khai (§4.10) |
 | YouTube / SoundCloud (`youtube.com`, `googleapis.com`, `soundcloud.com`, `m.soundcloud.com`) | Ảnh thu nhỏ, metadata video (`/youtube/v3/search`, `/youtube/v3/videos`), oEmbed/tìm kiếm SoundCloud, và phụ đề công khai (`com.google.android.youtube`) |
 | Spotify Web Services | Canvas thử nghiệm, mặc định tắt; yêu cầu chủ động bật; phiên được mã hóa bằng Windows DPAPI |
 | Open-Meteo / ipwho.is | Thời tiết tùy chọn |
-| Hugging Face (`huggingface.co`, `*.huggingface.co`, `*.hf.co`) | Tải mô hình dịch cục bộ GGUF theo yêu cầu kèm xác minh SHA-256 cục bộ |
+| Hugging Face (`huggingface.co`, `*.huggingface.co`, `*.hf.co`) | Tải mô hình dịch cục bộ theo yêu cầu kèm xác minh SHA-256 cục bộ |
 | Frankfurter API (`api.frankfurter.dev`) | Tra cứu tỷ giá quy đổi tiền tệ trực tiếp trong máy tính Spotlight |
 | OpenAI / Google Gemini / Anthropic Claude / DeepSeek | Tin nhắn và ngữ cảnh hội thoại AI tùy chọn; làm mới số dư DeepSeek khi có yêu cầu |
 
@@ -171,7 +173,7 @@ Nếu được bật, V-Notch dùng mô hình nhận diện đối tượng YOLO
 
 ## 4. Kết nối mạng
 
-V-Notch không có máy chủ backend và không thực hiện analytics, telemetry hay theo dõi người dùng. Ứng dụng chỉ thực hiện yêu cầu ra ngoài tới các dịch vụ bên thứ ba công khai sau đây, và **chỉ** cho các mục đích chức năng được mô tả. Không có định danh thiết bị hay mã theo dõi nào được đính kèm; tính năng Spotify Canvas tùy chọn chỉ dùng phiên Spotify của bạn như mô tả tại Mục 4.5.
+Các mục dưới đây mô tả những kết nối do V-Notch khởi tạo. Tùy tính năng, thiết bị có thể kết nối tới cổng mạng nội bộ, dịch vụ bên thứ ba hoặc nhà cung cấp do bạn chọn.
 
 ### 4.1 Kiểm tra, Tải bản cập nhật & Xác minh tính toàn vẹn bản phát hành (GitHub)
 
@@ -204,18 +206,17 @@ Khi SMTC không cung cấp ảnh bìa nhúng hoặc thiếu metadata đầy đ�
 
 **Dữ liệu gửi đi:** Tên bài và nghệ sĩ (như một truy vấn tìm kiếm thông thường), hoặc URL/ID video đã phân giải, cùng các header HTTP trình duyệt tiêu chuẩn. **Bên nhận có thể thấy địa chỉ IP kết nối; truy vấn bài hát có thể phản ánh sở thích nghe nhạc.** Ảnh tải về được lưu trong bộ nhớ để hiển thị và không được ghi xuống đĩa.
 
-### 4.3 Lời bài hát đồng bộ (NetEase, Kugou, QQ Music, LRCLIB và lrc mux)
+### 4.3 Lời bài hát đồng bộ
 
-V-Notch thử các nguồn lời bài hát theo thứ tự ưu tiên trong Cài đặt. App hiện lời theo dòng ngay khi tìm được, rồi tìm đồng bộ từng chữ ở các nguồn còn lại trong nền. Nếu có, app nâng cấp sang karaoke; nếu không, app kết thúc tìm kiếm và giữ lời theo dòng. AMLL TTML DB đứng đầu theo mặc định:
+Khi bật tra cứu trực tuyến, V-Notch có thể gửi yêu cầu song song theo thứ tự ưu tiên trong Cài đặt. Sau khi hiển thị lời theo dòng, ứng dụng có thể tiếp tục tìm mốc thời gian cho từng từ hoặc âm tiết. Nhiều dịch vụ có thể nhận thông tin bài hát dù bạn chỉ thấy một kết quả.
 
-- **AMLL TTML DB**: `https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/spotify-lyrics/{spotifyTrackId}.ttml`. App đọc cục bộ tên bài đang phát và liên kết bài tương ứng từ Spotify desktop qua Windows UI Automation. Chỉ Spotify track ID và HTTP header chuẩn được gửi tới GitHub; không cần API key, cookie Spotify, tìm theo tên hoặc so khớp thời lượng. Khi thiếu ID hoặc file cộng đồng, app thử nguồn tiếp theo. GitHub có thể thấy địa chỉ IP và ID bài được yêu cầu.
-- **LRCLIB**: `https://lrclib.net/api/get?...` (khớp chính xác) và endpoint tìm kiếm (khớp mờ). **Dữ liệu gửi đi:** tên bài, tên nghệ sĩ, và thời lượng bài hát làm tham số truy vấn, kèm `User-Agent` nhận diện V-Notch.
-- **NetEase (`music.163.com`)**: `https://music.163.com/api/cloudsearch/pc` (tìm bài hát) và `https://music.163.com/api/song/lyric` (lời bài hát đồng bộ theo chữ/dòng). **Dữ liệu gửi đi:** tên bài hát và nghệ sĩ, ID bài hát khớp, cùng HTTP header chuẩn (`User-Agent` và `Referer`).
-- **Kugou (`lyrics.kugou.com`)**: `https://lyrics.kugou.com/search` và `https://lyrics.kugou.com/download` (lời bài hát KRC đồng bộ theo từng chữ). **Dữ liệu gửi đi:** tên bài hát, nghệ sĩ, thời lượng (ms), ID/accesskey lời bài hát khớp và `User-Agent`.
-- **QQ Music (`c.y.qq.com`)**: `https://c.y.qq.com/soso/fcgi-bin/client_search_cp` và `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg` (lời bài hát đồng bộ). **Dữ liệu gửi đi:** tên bài hát và nghệ sĩ, `songmid` khớp, cùng HTTP header chuẩn (`User-Agent` và `Referer`).
-- **lrc mux**: `https://api.lrcmux.dev/get?...`, dùng làm nguồn tổng hợp dự phòng khi các nguồn trước chưa có kết quả khớp. **Dữ liệu gửi đi:** tên bài, tên nghệ sĩ, và thời lượng bài hát làm tham số truy vấn, kèm `User-Agent` nhận diện V-Notch. lrc mux là dịch vụ tổng hợp lời bài hát của bên thứ ba với các nguồn thượng nguồn riêng; V-Notch không kiểm soát nhà cung cấp thượng nguồn mà dịch vụ này truy vấn nội bộ.
+Tùy nguồn, yêu cầu có thể chứa tên bài, nghệ sĩ, album, thời lượng, mã bài hát hoặc video và thông tin HTTP thông thường. Dịch vụ nhận yêu cầu thấy địa chỉ IP kết nối. Các dịch vụ tổng hợp có thể chuyển truy vấn tới nguồn khác. Các địa chỉ mà ứng dụng có thể liên hệ gồm
 
-**Dữ liệu nhận về:** Các dòng lời bài hát đã đồng bộ thời gian, chỉ dùng tạm thời trong bộ nhớ để hiển thị và không bao giờ ghi xuống đĩa. Bên nhận thấy IP kết nối; truy vấn nghe nhạc có thể là dữ liệu cá nhân tùy ngữ cảnh.
+- BetterLyrics / Portato (`lyrics-api.boidu.dev`), BiniLyrics (`lyrics-api.binimum.org`), PaxSenix (`lyrics.paxsenix.org`), Qobuzify (`api.qobuzify.app`), Apple (`itunes.apple.com`).
+- LyricsPlus (`lyricsplus.prjktla.workers.dev`, `lyrics-plus-backend.vercel.app`), SimpMusic (`api-lyrics.simpmusic.org`), Unison (`unison.boidu.dev`, `unison.betterlyrics.org`).
+- KuGou (`lyrics.kugou.com`), LRCLIB (`lrclib.net`), Musixmatch (`apic-desktop.musixmatch.com`), Genius (`genius.com`), Megalobiz (`www.megalobiz.com`), YouTube Music (`music.youtube.com`), YouTube (§4.4).
+
+Ứng dụng lưu tạm lời và mốc thời gian trong RAM. Bạn có thể tắt tra cứu lời bài hát trực tuyến trong Cài đặt để ngừng các truy vấn mới.
 
 ### 4.4 Phụ đề & Captions YouTube (Innertube) và Xác minh tính toàn vẹn bản phát hành
 
@@ -237,7 +238,7 @@ Bạn có thể ngắt kết nối Spotify bất kỳ lúc nào trong Cài đặ
 
 ### 4.6 Tải mô hình dịch cục bộ & Quy đổi tỷ giá tiền tệ trực tiếp
 
-- **Tải mô hình dịch cục bộ (`huggingface.co`):** Khi bạn chủ động chọn tải mô hình dịch cục bộ định dạng GGUF trong Cài đặt, V-Notch tải trọng số mô hình qua HTTPS từ Hugging Face (`huggingface.co`, `*.huggingface.co`, `*.hf.co` tại `https://huggingface.co/{repo}/resolve/{rev}/{path}`). Phiên bản kho lưu trữ (revision), kích thước byte dự kiến và mã băm SHA-256 đều được cố định sẵn trong ứng dụng; V-Notch xác minh mã băm SHA-256 cục bộ trước khi cài đặt mô hình vào `%LOCALAPPDATA%\V-Notch\translation-models\<model-id>\`. Hugging Face nhận địa chỉ IP và các header HTTP tiêu chuẩn của bạn, không bao giờ nhận văn bản bạn chọn hay nội dung clipboard. Sau khi tải xong, toàn bộ quá trình nhận diện ngôn ngữ và suy luận dịch thuật chạy hoàn toàn ngoại tuyến trên thiết bị của bạn.
+- **Tải mô hình dịch cục bộ (`huggingface.co`):** Khi bạn chủ động chọn tải mô hình dịch cục bộ trong Cài đặt, V-Notch tải trọng số mô hình qua HTTPS từ Hugging Face (`huggingface.co`, `*.huggingface.co`, `*.hf.co` tại `https://huggingface.co/{repo}/resolve/{rev}/{path}`). Phiên bản kho lưu trữ (revision), kích thước byte dự kiến và mã băm SHA-256 đều được cố định sẵn trong ứng dụng; V-Notch xác minh mã băm SHA-256 cục bộ trước khi cài đặt mô hình vào `%LOCALAPPDATA%\V-Notch\translation-models\<model-id>\`. Hugging Face nhận địa chỉ IP và các header HTTP tiêu chuẩn của bạn, không bao giờ nhận văn bản bạn chọn hay nội dung clipboard. Sau khi tải xong, toàn bộ quá trình nhận diện ngôn ngữ và suy luận dịch thuật chạy hoàn toàn ngoại tuyến trên thiết bị của bạn. Mô hình khả dụng gồm SMaLL-100 INT8. Khi bạn chọn tóm tắt, ứng dụng xử lý văn bản gốc hoặc bản dịch trên máy.
 - **Tra cứu tỷ giá hối đoái trực tiếp (`api.frankfurter.dev`):** Khi bạn dùng tính năng quy đổi tiền tệ trong máy tính Spotlight hoặc công cụ dịch (ví dụ `100 USD to EUR`) và truy cập mạng được cho phép, V-Notch truy vấn tỷ giá hiện tại từ `https://api.frankfurter.dev/v2/rate/{from}/{to}` (`api.frankfurter.dev`). Chỉ mã tiền tệ ISO gồm ba chữ cái và các header HTTP tiêu chuẩn được gửi đi; số tiền cụ thể được nhân tính toán cục bộ trên máy của bạn. Bật chế độ hoàn toàn ngoại tuyến (`EnableLocalOnlyMode`) sẽ chặn cả việc tải mô hình từ Hugging Face lẫn tra cứu tỷ giá qua `api.frankfurter.dev`.
 
 ### 4.7 Thời tiết (Tùy chọn)
@@ -285,7 +286,17 @@ Không có dữ liệu hạn mức nào được tải lên máy chủ V-Notch h
 
 ### 4.9 Các bên thứ ba
 
-Các dịch vụ nêu trên (Spotify, GitHub, Google/YouTube, các instance Piped/Invidious, SoundCloud, LRCLIB, lrc mux, Hugging Face, Frankfurter API, ipwho.is, Open-Meteo, và nhà cung cấp AI bạn chọn) là các bên thứ ba độc lập với chính sách bảo mật riêng của họ. Khi V-Notch liên hệ với họ, địa chỉ IP của bạn sẽ hiển thị với dịch vụ đó, như với mọi yêu cầu web thông thường. V-Notch không kiểm soát hoạt động độc lập của các dịch vụ này; trách nhiệm pháp lý của từng bên phụ thuộc pháp luật và hoàn cảnh thực tế. Nếu muốn tránh các tra cứu này, bạn có thể tắt các tính năng ảnh bìa/lời bài hát/phụ đề/Canvas/thời tiết và kiểm tra cập nhật, tránh tải mô hình, quy đổi tiền tệ, gửi tin nhắn AI hoặc làm mới số dư (§4.8), hoặc bật Chế độ hoàn toàn ngoại tuyến (`EnableLocalOnlyMode`).
+Các dịch vụ nêu trên (Spotify, GitHub, Google/YouTube, các instance Piped/Invidious, SoundCloud, các nguồn lời bài hát ở §4.3, ipify, Hugging Face, Frankfurter API, ipwho.is, Open-Meteo, và nhà cung cấp AI bạn chọn) là các bên thứ ba độc lập với chính sách bảo mật riêng của họ. Khi V-Notch liên hệ với họ, địa chỉ IP của bạn sẽ hiển thị với dịch vụ đó, như với mọi yêu cầu web thông thường. V-Notch không kiểm soát hoạt động độc lập của các dịch vụ này; trách nhiệm pháp lý của từng bên phụ thuộc pháp luật và hoàn cảnh thực tế. Nếu muốn tránh các tra cứu này, bạn có thể tắt các tính năng ảnh bìa/lời bài hát/phụ đề/Canvas/thời tiết và kiểm tra cập nhật, tránh tải mô hình, quy đổi tiền tệ, gửi tin nhắn AI hoặc làm mới số dư (§4.8), hoặc bật Chế độ hoàn toàn ngoại tuyến (`EnableLocalOnlyMode`).
+
+### 4.10 Control Center
+
+**Dữ liệu trên máy.** Để hiển thị trạng thái, V-Notch đọc thông tin do Windows và thiết bị cung cấp, gồm tên và trạng thái bộ điều hợp mạng, mạng Wi-Fi lân cận, địa chỉ IP và MAC, cổng mạng, DNS, proxy, màn hình, tên thiết bị Bluetooth và mức pin từ thiết bị hoặc đầu thu USB tương thích.
+
+**Đo độ trễ.** Khi mở menu Mạng hoặc chọn đo lại, ứng dụng thử kết nối TCP tới cổng mạng nếu xác định được và tới `1.1.1.1` (Cloudflare). Bên nhận có thể thấy địa chỉ IP nguồn và thời điểm kết nối. Phép đo dùng thời gian thiết lập kết nối, không gửi danh sách mạng Wi-Fi hay tên thiết bị. Chế độ hoàn toàn ngoại tuyến bỏ qua `1.1.1.1` nhưng vẫn cho phép đo tới cổng mạng.
+
+**Sao chép IP công khai.** Chỉ khi bạn chọn lệnh này, V-Notch mới yêu cầu `https://api.ipify.org` trả về địa chỉ IP mà dịch vụ nhìn thấy. ipify nhận IP và thông tin yêu cầu HTTPS thông thường. Chế độ hoàn toàn ngoại tuyến chặn tra cứu này. Khi bạn sao chép địa chỉ hoặc kết quả đo, lịch sử clipboard và ứng dụng khác có thể lưu nội dung đó.
+
+**Cấu hình mạng.** Nếu bạn đổi DNS, Windows có thể gửi các tên miền cần phân giải đến dịch vụ đã chọn, gồm Cloudflare, Google, Quad9 hoặc AdGuard. Cấu hình này có thể tiếp tục áp dụng sau khi thoát V-Notch. Bạn có thể chọn lại DNS tự động hoặc khôi phục cấu hình trước đó trong Windows.
 
 ## 5. Lưu trữ dữ liệu cục bộ
 
@@ -386,10 +397,10 @@ Mục **Cài đặt -> Quyền riêng tư** cho phép kiểm soát độc lập 
 V-Notch cung cấp một mục **Quyền riêng tư** riêng biệt trong Cài đặt với các nút bật/tắt chi tiết giúp bạn chủ động cấu hình quyền riêng tư và hạn chế các kết nối mạng:
 
 - **Spotlight AI:** Xóa hội thoại trong lịch sử AI và xóa khóa trong cài đặt Spotlight. Các thao tác này riêng biệt với xóa lịch sử khởi chạy. Dữ liệu phía nhà cung cấp và thu hồi khóa cần công cụ của nhà cung cấp (§5.6).
-- **Chế độ hoàn toàn ngoại tuyến (`EnableLocalOnlyMode`):** Chặn các yêu cầu HTTP do ứng dụng quản lý, gồm cập nhật thủ công/tự động (`V-Notch-Updater`), kiểm tra tính toàn vẹn bản phát hành ở chế độ nền (`V-Notch-Integrity-Checker`), ảnh bìa/metadata, lời bài hát, phụ đề, Canvas, thời tiết, tải mô hình từ Hugging Face, tra cứu tỷ giá qua Frankfurter, tin nhắn AI và làm mới số dư. Chặn mở và đóng cửa sổ đăng nhập Spotify đang mở. Chặn mở liên kết trực tuyến qua ứng dụng. Yêu cầu và việc đọc phản hồi đang chạy nhận tín hiệu hủy khi thu hồi quyền. Không thể thu hồi dữ liệu đã gửi. Tính năng cục bộ và lựa chọn riêng vẫn được giữ. Đây là kiểm soát cấp ứng dụng, không phải tường lửa hệ điều hành: không bảo đảm chặn lưu lượng của Windows, ứng dụng khác hay kết nối nền tự phát của runtime/WebView; cần kiểm tra bản phát hành bằng công cụ theo dõi mạng.
+- **Chế độ hoàn toàn ngoại tuyến (`EnableLocalOnlyMode`):** Chặn các yêu cầu HTTP do ứng dụng quản lý, gồm cập nhật thủ công/tự động (`V-Notch-Updater`), kiểm tra tính toàn vẹn bản phát hành ở chế độ nền (`V-Notch-Integrity-Checker`), ảnh bìa/metadata, lời bài hát, phụ đề, Canvas, thời tiết, tải mô hình từ Hugging Face, tra cứu tỷ giá qua Frankfurter, tin nhắn AI và làm mới số dư. Chặn mở và đóng cửa sổ đăng nhập Spotify đang mở. Chặn mở liên kết trực tuyến qua ứng dụng. Yêu cầu và việc đọc phản hồi đang chạy nhận tín hiệu hủy khi thu hồi quyền. Không thể thu hồi dữ liệu đã gửi. Tính năng cục bộ và lựa chọn riêng vẫn được giữ. Đây là kiểm soát cấp ứng dụng, không phải tường lửa hệ điều hành: không bảo đảm chặn lưu lượng của Windows, ứng dụng khác hay kết nối nền tự phát của runtime/WebView; cần kiểm tra bản phát hành bằng công cụ theo dõi mạng. Xem §4.10 về phép đo tới cổng mạng và cấu hình DNS của Windows.
 - **Tự động kiểm tra bản cập nhật mới (`AutoCheckUpdates`):** Bật/tắt kiểm tra định kỳ bản phát hành mới (`V-Notch-Updater`) và xác minh tính toàn vẹn mã băm tệp nhị phân (`V-Notch-Integrity-Checker`) trên GitHub Releases ở chế độ nền.
 - **Tìm kiếm ảnh bìa album trực tuyến:** Bật/tắt tra cứu ảnh bìa từ YouTube, SoundCloud, Piped khi trình phát không có ảnh bìa nhúng.
-- **Tìm kiếm lời bài hát đồng bộ trực tuyến:** Bật/tắt tải lời bài hát đồng bộ từ NetEase, Kugou, QQ Music, LRCLIB và lrc mux cho bài hát đang phát.
+- **Lời bài hát trực tuyến:** Bạn có thể bật hoặc tắt tra cứu và sắp xếp thứ tự ưu tiên các nguồn (§4.3).
 - **Chấm thông báo quyền riêng tư:** Bật/tắt chấm màu cảnh báo sử dụng cảm biến phần cứng (Mic, Camera, Quay màn hình) trên notch nhỏ gọn.
 - **Đọc URL trình duyệt để nhận diện phương tiện:** Bật/tắt Windows UI Automation quét thanh địa chỉ trình duyệt để nhận diện nguồn phát chính xác.
 - **Ghi nhật ký chẩn đoán ra ổ đĩa (`EnableDiagnosticLogging`):** Bật/tắt việc ghi thông điệp gỡ lỗi vào tệp `vnotch-debug.log` và báo cáo lỗi chưa xử lý vào tệp `vnotch-crash.log` (kèm các bản xoay vòng `.old`) trên ổ đĩa cục bộ.
