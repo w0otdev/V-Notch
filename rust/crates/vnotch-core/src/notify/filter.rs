@@ -507,7 +507,10 @@ impl SeenNotificationRing {
         input: NotificationEvalInput<'_>,
         out: &mut NotificationEvalScratch,
     ) -> Option<u64> {
-        if is_self_notification(input.app_id, input.app_name) || is_stale_notification(&input) {
+        if is_self_notification(input.app_id, input.app_name)
+            || is_stale_notification(&input)
+            || (input.creation_unix_ms > 0 && input.creation_unix_ms <= self.seeded_watermark_ms)
+        {
             out.app.clear();
             out.title.clear();
             out.body.clear();
@@ -691,6 +694,24 @@ mod tests {
         assert!(!ring.evaluate_and_format(input(2, 2000)).accepted);
         assert!(!ring.evaluate_and_format(input(2, 11000)).accepted);
         assert!(ring.evaluate_and_format(input(11, 11000)).accepted);
+    }
+
+    #[test]
+    fn startup_watermark_excludes_evicted_seed_ids() {
+        let mut ring = SeenNotificationRing::new();
+        for id in 1..=80 {
+            ring.seed_existing_id(id, 1000 + i64::from(id));
+        }
+        let result = ring.evaluate_and_format(NotificationEvalInput {
+            notification_id: 1,
+            creation_unix_ms: 1001,
+            now_unix_ms: 1100,
+            app_id: "mail",
+            app_name: "Mail",
+            title: "old",
+            body: "",
+        });
+        assert!(!result.accepted);
     }
 
     #[test]
