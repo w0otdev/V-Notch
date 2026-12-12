@@ -257,7 +257,10 @@ public partial class SpotlightWindow : Window
         // An accidental dismissal (stray click, focus steal) should not cost
         bool restoreQuery = !string.IsNullOrEmpty(_lastDismissedQuery)
             && DateTime.UtcNow - _lastDismissedAtUtc < QueryRestoreWindow;
-        SearchBox.Text = restoreQuery ? _lastDismissedQuery : string.Empty;
+        SearchBox.Text = _aiMode && _aiDraftToRestore != null
+            ? _aiDraftToRestore
+            : restoreQuery ? _lastDismissedQuery : string.Empty;
+        if (_aiMode) _aiDraftToRestore = null;
         if (restoreQuery) SearchBox.SelectAll();
         else if (!_aiMode) _viewModel.SearchAsync(string.Empty).SafeFireAndForget("SPOTLIGHT-SEARCH");
 
@@ -487,6 +490,7 @@ public partial class SpotlightWindow : Window
         PlaySpotlightClickSfx();
         CloseResultContextMenu();
         CloseAiProviderMenu();
+        if (_aiMode) _aiDraftToRestore = SearchBox.Text;
         SaveAiHistory();
         StopAiActivity();
         _lastDismissedQuery = SearchBox.Text;

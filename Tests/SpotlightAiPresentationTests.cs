@@ -99,6 +99,53 @@ public sealed class SpotlightAiPresentationTests
         Assert.Empty(Field<List<SpotlightAiMessage>>(window, "_aiHistory"));
     });
 
+    [Fact]
+    public void ControllerAppliesHistoryChangesAndRestoresDraftForSelectedModel() => Run(true, async ct =>
+    {
+        var settings = Settings();
+        settings.EnableSpotlight = true;
+        settings.SaveAiChatHistory = true;
+        settings.SpotlightDefaultAi = false;
+        using var fixture = new SpotlightWindowFixture(settings, saveChatHistory: true);
+        var window = fixture.Window;
+        await Field<Task>(window, "_historyLoadTask").WaitAsync(ct);
+        var host = new BackgroundWindow();
+        using var controller = new SpotlightController(() => window);
+        try
+        {
+            controller.Initialize(host, settings);
+            controller.ToggleSpotlight();
+            Invoke(window, "ToggleAiMode");
+            var history = Field<List<SpotlightAiMessage>>(window, "_aiHistory");
+            history.Add(new("assistant", "prior"));
+            Set(window, "_aiConversationProvider", "OpenAI");
+            Set(window, "_aiConversationModel", "test-model");
+            window.SearchBox.Text = "draft";
+            window.HideSpotlight();
+            await WpfFrameWaiter.UntilAsync(() => !window.IsSpotlightOpen, "Spotlight dismissed", ct);
+            Invoke(window, "SaveAiHistory");
+            await window.FlushPersistenceAsync();
+            window.ShowSpotlight();
+            Assert.False(Field<bool>(window, "_aiMode"));
+            Assert.Empty(window.SearchBox.Text);
+            Invoke(window, "SaveAiHistory");
+            await window.FlushPersistenceAsync();
+            var id = Field<string>(window, "_chatId");
+            Assert.Equal("draft", (await fixture.ChatStore.LoadAsync(id))!.Draft);
+            SpotlightAiService.Configure(settings, "OpenAI", "test-secret", "other-model");
+            controller.ApplySettings(settings);
+            SpotlightAiService.Configure(settings, "OpenAI", "test-secret", "test-model");
+            controller.ApplySettings(settings);
+            await Field<Task>(window, "_historyLoadTask").WaitAsync(ct);
+            Assert.Equal(id, Field<string>(window, "_chatId"));
+            settings.SaveAiChatHistory = false;
+            controller.ApplySettings(settings);
+            Assert.Empty(history);
+            Assert.False(Field<NotchSettings>(window, "_settings").SaveAiChatHistory);
+        }
+        finally { host.Close(); }
+    });
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

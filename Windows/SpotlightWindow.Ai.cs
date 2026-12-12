@@ -165,8 +165,14 @@ public partial class SpotlightWindow
         _pendingLaunchQuery = null;
         _viewModel.CancelPendingSearch();
         ClearLaunchFailure();
+        if (_aiMode) _aiDraftToRestore = SearchBox.Text;
         _aiMode = !_aiMode;
-        if (_aiMode && _aiDraftToRestore != null) { SearchBox.Text = _aiDraftToRestore; _aiDraftToRestore = null; }
+        if (_aiMode)
+        {
+            if (string.IsNullOrEmpty(SearchBox.Text) && _aiDraftToRestore != null)
+                SearchBox.Text = _aiDraftToRestore;
+            _aiDraftToRestore = null;
+        }
         AiPanel.Visibility = _aiMode ? Visibility.Visible : Visibility.Collapsed;
         AutocompleteText.Visibility = Visibility.Collapsed;
         LocalizeAi();
@@ -465,6 +471,7 @@ public partial class SpotlightWindow
         pending = new SpotlightAiMessage("user", prompt);
         _aiHistory.Add(pending);
         AddAiMessage(pending, animate: true);
+        _aiDraftToRestore = null;
         SearchBox.Clear();
         UpdateAiActionState();
         UpdateAiWelcome();
@@ -680,6 +687,7 @@ public partial class SpotlightWindow
         CloseAiHistory();
         _aiHistory.Clear();
         RenderAiHistory();
+        _aiDraftToRestore = null;
         SearchBox.Clear();
         SetAiStatus("spotlight.ai.hint");
         RefreshAiPanel();
