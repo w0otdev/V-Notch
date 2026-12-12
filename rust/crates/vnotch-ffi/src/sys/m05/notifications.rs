@@ -58,9 +58,9 @@ pub struct AppNotificationEventPayload {
     pub app_id: String,
     /// Normalized application display name.
     pub normalized_app: String,
-    /// Normalized single-line toast title.
+    /// Toast title with normalized line breaks.
     pub normalized_title: String,
-    /// Normalized single- or two-line toast body.
+    /// Toast body with normalized line breaks.
     pub normalized_body: String,
 }
 

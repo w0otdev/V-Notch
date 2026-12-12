@@ -1154,6 +1154,7 @@
   "settings.performance.preset.statusRestored": "आपकी पिछली सेटिंग बहाल कर दी गई।",
   "notification.title": "सूचना",
   "notification.now": "अभी",
+  "notification.new": "आपके लिए एक नई सूचना है",
   "settings.buildVersion": "बिल्ड {0}",
   "translation.replaceHint": "संपादन योग्य फ़ील्ड में चुना हुआ पाठ बदलें",
   "media.artistName": "कलाकार का नाम",

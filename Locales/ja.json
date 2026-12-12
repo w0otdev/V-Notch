@@ -1154,6 +1154,7 @@
   "settings.performance.preset.statusRestored": "以前の設定を復元しました。",
   "notification.title": "通知",
   "notification.now": "今",
+  "notification.new": "新しい通知があります",
   "settings.buildVersion": "ビルド {0}",
   "translation.replaceHint": "編集可能な欄の選択テキストを置き換える",
   "media.artistName": "アーティスト名",

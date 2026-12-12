@@ -183,7 +183,7 @@ public sealed class AppNotificationTests
         Assert.Equal("Meet me at the cybernetics lab at 8 PM.", window.AppNotificationBodyText.Text);
         Assert.Same(window.AppNotificationIconHost, window.AppNotificationIconImage.Parent);
         Assert.True(window.AppNotificationIconImage.Width >= 40);
-        Assert.Equal("now", window.AppNotificationTimeText.Text);
+        Assert.Equal("Now", window.AppNotificationTimeText.Text);
         Assert.Equal(Visibility.Visible, window.AppNotificationProgressTrack.Visibility);
         Assert.Equal("SR", AppNotificationService.ExtractInitials("Sam Rivera", "Messages"));
         Assert.Equal("AG", AppNotificationService.ExtractInitials("The agent has a question for you:", "Antigravity"));

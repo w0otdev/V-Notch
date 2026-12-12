@@ -222,30 +222,17 @@ struct BodyNormState {
     u16_len: usize,
     pending_space: bool,
     pending_newline: bool,
-    newline_count: u32,
 }
 
 impl BodyNormState {
     fn flush_sep(&mut self, out: &mut String, max_u16: usize) -> bool {
-        if self.pending_newline {
+        if self.pending_newline || self.pending_space {
             if self.u16_len + 1 >= max_u16 {
                 return false;
             }
-            if self.newline_count < 1 {
-                out.push('\n');
-                self.newline_count += 1;
-            } else {
-                out.push(' ');
-            }
+            out.push(if self.pending_newline { '\n' } else { ' ' });
             self.u16_len += 1;
             self.pending_newline = false;
-            self.pending_space = false;
-        } else if self.pending_space {
-            if self.u16_len + 1 >= max_u16 {
-                return false;
-            }
-            out.push(' ');
-            self.u16_len += 1;
             self.pending_space = false;
         }
         true
@@ -257,7 +244,6 @@ struct AsciiBodyBuf {
     len: usize,
     pending_space: bool,
     pending_nl: bool,
-    has_nl: bool,
 }
 
 impl AsciiBodyBuf {
@@ -267,7 +253,6 @@ impl AsciiBodyBuf {
             len: 0,
             pending_space: false,
             pending_nl: false,
-            has_nl: false,
         }
     }
     #[inline]
@@ -276,12 +261,7 @@ impl AsciiBodyBuf {
             if self.len + 1 >= cap {
                 return false;
             }
-            self.buf[self.len] = if self.pending_nl && !self.has_nl {
-                self.has_nl = true;
-                b'\n'
-            } else {
-                b' '
-            };
+            self.buf[self.len] = if self.pending_nl { b'\n' } else { b' ' };
             self.len += 1;
             self.pending_nl = false;
             self.pending_space = false;
@@ -325,7 +305,7 @@ fn normalize_ascii_body_into(bytes: &[u8], cap: usize, out: &mut String) {
     }
 }
 
-/// Normalizes notification body text into `out`, keeping at most one `'\n'`.
+/// Preserves explicit line breaks between non-empty lines of notification text.
 pub fn normalize_body_text_into(input: &str, max_u16_units: usize, out: &mut String) {
     out.clear();
     if max_u16_units <= ASCII_SCRATCH_BYTES && input.is_ascii() {
@@ -335,7 +315,7 @@ pub fn normalize_body_text_into(input: &str, max_u16_units: usize, out: &mut Str
     let mut st = BodyNormState::default();
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\r' || ch == '\n' {
+        if matches!(ch, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
             if ch == '\r' && chars.peek() == Some(&'\n') {
                 let _ = chars.next();
             }
@@ -363,7 +343,7 @@ pub fn normalize_body_text_into(input: &str, max_u16_units: usize, out: &mut Str
     }
 }
 
-/// Normalizes notification body text, keeping at most one `'\n'` and collapsing extra runs to spaces.
+/// Normalizes whitespace and collapses consecutive blank lines into a single break.
 #[must_use]
 pub fn normalize_body_text(input: &str, max_u16_units: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_u16_units));
@@ -633,7 +613,7 @@ fn normalize_fields_into(input: NotificationEvalInput<'_>, out: &mut Notificatio
     if out.app.is_empty() {
         out.app = extract_friendly_app_name_from_aumid(input.app_id);
     }
-    collapse_single_line_into(input.title, input.title.len(), &mut out.title);
+    normalize_body_text_into(input.title, input.title.len(), &mut out.title);
     normalize_body_text_into(input.body, input.body.len(), &mut out.body);
 
     strip_app_title_prefix(&out.app, &mut out.title, &out.body);
@@ -733,6 +713,39 @@ mod tests {
     }
 
     #[test]
+    fn notification_lines_survive_normalization_and_title_promotion() {
+        assert_eq!(
+            normalize_body_text(" first\r\n \r\nsecond \n third\rlast ", 64),
+            "first\nsecond\nthird\nlast"
+        );
+        let result = SeenNotificationRing::new().evaluate_and_format(NotificationEvalInput {
+            notification_id: 1,
+            creation_unix_ms: 1,
+            now_unix_ms: 1,
+            app_id: "app",
+            app_name: "Mail",
+            title: "Mail",
+            body: "tin mới\r\nđã gửi\n\nđã nhận\u{2028}đã đọc",
+        });
+        assert_eq!(result.normalized_title, "tin mới");
+        assert_eq!(result.normalized_body, "đã gửi\nđã nhận\nđã đọc");
+    }
+
+    #[test]
+    fn multiline_toast_title_keeps_explicit_breaks() {
+        let result = SeenNotificationRing::new().evaluate_and_format(NotificationEvalInput {
+            notification_id: 1,
+            creation_unix_ms: 1,
+            now_unix_ms: 1,
+            app_id: "app",
+            app_name: "Mail",
+            title: "Mail: first\r\nsecond\nthird",
+            body: "",
+        });
+        assert_eq!(result.normalized_title, "first\nsecond\nthird");
+    }
+
+    #[test]
     fn vertical_tab_collapses_identically_in_ascii_and_unicode_paths() {
         assert_eq!(collapse_single_line("a\x0Bb", 64), "a b");
         assert_eq!(collapse_single_line("a\x0Bb\u{00A0}c", 64), "a b c");
@@ -759,7 +772,8 @@ mod tests {
             let body = normalize_body_text(&s, limit);
             let body_u16: usize = body.chars().map(char::len_utf16).sum();
             prop_assert!(body_u16 <= limit);
-            prop_assert!(body.matches('\n').count() <= 1);
+            prop_assert!(!body.contains("\n\n"));
+            prop_assert!(!body.contains('\r'));
         }
     }
 }

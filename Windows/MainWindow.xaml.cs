@@ -1663,8 +1663,14 @@ public partial class MainWindow : Window
         CloseBatteryMenu();
         RenderWirelessBatteryStrip(force: true);
         _clipboardTrayView?.ApplyLocalization();
-        if (_activeAppNotification != null && !_isAiQuotaNotification)
+        if (_activeAppNotification != null && !_isAiQuotaNotification && !_isAppNotificationBannerExiting)
+        {
+            ResetAppNotificationBlurCover();
             ApplyAppNotificationContent(_activeAppNotification);
+            if (Height < _appNotificationBaseHeight + 32) ResizeHostWindowHeight(_appNotificationBaseHeight);
+            AnimateAppNotificationShell(_appNotificationBaseWidth, _appNotificationBaseHeight,
+                _appNotificationBaseCornerRadius, NotificationTransitionMs);
+        }
         if (_currentMediaInfo is { IsMetadataPending: false } mediaInfo)
         {
             var text = MediaDisplayController.ResolveDisplayText(mediaInfo,

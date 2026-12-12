@@ -1154,6 +1154,7 @@
   "settings.performance.preset.statusRestored": "已恢复你之前的配置。",
   "notification.title": "通知",
   "notification.now": "现在",
+  "notification.new": "你有一条新通知",
   "settings.buildVersion": "构建版本 {0}",
   "translation.replaceHint": "替换可编辑字段中的选中文本",
   "media.artistName": "艺术家名称",

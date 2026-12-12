@@ -139,10 +139,10 @@ public partial class MainWindow
     {
         foreach (var translate in new[] { AppNotificationShellTranslate, AppNotificationShadowTranslate })
         {
-            AnimateAppNotificationValue(translate, TranslateTransform.XProperty, 0, NotificationTransitionMs);
-            AnimateAppNotificationValue(translate, TranslateTransform.YProperty, 0, NotificationTransitionMs);
+            RestoreAppNotificationOffset(translate, TranslateTransform.XProperty, animate: true);
+            RestoreAppNotificationOffset(translate, TranslateTransform.YProperty, animate: true);
         }
-        AnimateAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, 0, NotificationTransitionMs);
+        RestoreAppNotificationOffset(AppNotificationBannerTranslate, TranslateTransform.YProperty, animate: true);
         AnimateAppNotificationOpacity(AppNotificationBanner, 1, 180);
         AnimateAppNotificationHoverFeedback();
         BeginGlassHoverMotion(MakeAnim(0, TimeSpan.FromMilliseconds(NotificationTransitionMs), _easeSineInOut));

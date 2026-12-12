@@ -75,6 +75,9 @@ public sealed class AppNotificationMotionTests
         Assert.False(window.AppNotificationHoverSurface.IsHitTestVisible);
         Assert.True(window.AppNotificationIconScale.ScaleX > 1);
         Assert.Equal(window.AppNotificationIconScale.ScaleX, window.AppNotificationIconScale.ScaleY);
+        Assert.True(window.AppNotificationIconTranslate.Y < 0);
+        Assert.Equal(0, window.AppNotificationTitleTranslate.Y);
+        Assert.Equal(0, window.AppNotificationBodyTranslate.Y);
         Assert.Null(window.FindName("AppNotificationCloseButton"));
         Assert.Equal(Colors.White, Assert.IsType<SolidColorBrush>(window.AppNotificationHoverSurface.Background).Color);
         Assert.Equal(new Thickness(0), window.AppNotificationHoverSurface.BorderThickness);
@@ -84,9 +87,45 @@ public sealed class AppNotificationMotionTests
 
         window.AnimateAppNotificationHover(false);
         await WpfFrameWaiter.UntilAsync(() => window.AppNotificationHoverSurface.Opacity == 0 &&
-            window.AppNotificationIconScale.ScaleX == 1,
+            window.AppNotificationIconScale.ScaleX == 1 && window.AppNotificationIconTranslate.Y == 0 &&
+            window.AppNotificationHoverLight.Opacity == 0,
             "notification hover feedback returns to rest", ct);
         Assert.Equal(width, window.NotchBorder.Width);
+    });
+
+    [Fact]
+    public void HoverLightTracksThePointerAndClearsWhenDraggingOrDismissed() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        window.ShowAppNotification(Notification());
+        window.AnimateAppNotificationHover(true);
+        await WpfFrameWaiter.UntilAsync(() => window.AppNotificationHoverLight.Opacity > 0 &&
+            !DependencyPropertyHelper.GetValueSource(window.NotchBorder, FrameworkElement.HeightProperty).IsAnimated,
+            "notification hover light appears", ct);
+        var size = new Size(window.NotchBorder.Width, window.NotchBorder.Height);
+        window.NotchBorder.Measure(size);
+        window.NotchBorder.Arrange(new Rect(size));
+        window.NotchBorder.UpdateLayout();
+        var light = window.AppNotificationHoverLight;
+        Assert.False(light.IsHitTestVisible);
+        window.UpdateAppNotificationHoverLight(new Point(light.ActualWidth * .25, light.ActualHeight * .75));
+        Assert.Equal(-.25, window.AppNotificationLightOffset.X, 5);
+        Assert.Equal(.25, window.AppNotificationLightOffset.Y, 5);
+        window.UpdateAppNotificationHoverLight(new Point(light.ActualWidth * .75, 0));
+        Assert.Equal(.25, window.AppNotificationLightOffset.X, 5);
+        Assert.Equal(0, window.HoverGlow.Opacity);
+
+        window.BeginAppNotificationInteraction(new Point(0, 0), 0);
+        window.UpdateAppNotificationInteraction(new Point(28, 10), 200);
+        await WpfFrameWaiter.UntilAsync(() => light.Opacity == 0 && window.AppNotificationIconTranslate.Y == 0,
+            "drag takes over from hover", ct);
+        Assert.False(window.EndAppNotificationInteraction(new Point(28, 10), 400));
+        await WpfFrameWaiter.UntilAsync(() => light.Opacity > 0, "hover resumes after drag", ct);
+        window.CancelAppNotificationBannerImmediate();
+        Assert.Equal(0, light.Opacity);
+        Assert.Equal(0, window.AppNotificationLightOffset.X);
+        Assert.Equal(0, window.AppNotificationLightOffset.Y);
     });
 
     [Fact]
@@ -134,6 +173,8 @@ public sealed class AppNotificationMotionTests
         await Task.Delay(180, ct);
         Assert.Equal(progress, window.AppNotificationProgressScale.ScaleX, 5);
         Assert.True(window.AppNotificationProgressFill.Opacity < 1);
+        Assert.True(window.AppNotificationProgressHover.ScaleY > 1);
+        Assert.Equal(1, window.AppNotificationProgressHover.ScaleX);
         window.AnimateAppNotificationHover(false);
         Assert.NotNull(Get<object?>(window, "_appNotificationDismissTimer"));
         Assert.InRange(Get<int>(window, "_appNotificationRemainingMs"), remaining - 10, remaining);
@@ -142,6 +183,31 @@ public sealed class AppNotificationMotionTests
         Assert.Equal(1, window.AppNotificationProgressFill.Opacity);
         Assert.True(window.AppNotificationProgressScale.ScaleX < progress - .01,
             $"progress={progress}->{window.AppNotificationProgressScale.ScaleX}; hover={Get<bool>(window, "_isAppNotificationHovered")}; remaining={Get<int>(window, "_appNotificationRemainingMs")}; timer={Get<object?>(window, "_appNotificationDismissTimer") != null}");
+        await WpfFrameWaiter.UntilAsync(() => window.AppNotificationProgressHover.ScaleY == 1,
+            "progress bar returns to its normal thickness", ct);
+    });
+
+    [Fact]
+    public void ReplacementUnderThePointerKeepsTheHoverPoseAndPausesTheNewCountdown() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture(autoDismiss: true);
+        var window = fixture.Window;
+        window.ShowAppNotification(Notification());
+        window.AnimateAppNotificationHover(true);
+        await WpfFrameWaiter.UntilAsync(() => window.AppNotificationIconTranslate.Y < -1 &&
+            window.AppNotificationHoverLight.Opacity > 0 && window.AppNotificationProgressHover.ScaleY > 1,
+            "notification is lifting under the pointer", ct);
+        double light = window.AppNotificationHoverLight.Opacity;
+        double lift = window.AppNotificationIconTranslate.Y;
+        double thickness = window.AppNotificationProgressHover.ScaleY;
+        window.ShowAppNotification(new AppNotificationInfo { Title = "Next notification", Body = "New message" });
+        Assert.Equal(light, window.AppNotificationHoverLight.Opacity, 5);
+        Assert.Equal(lift, window.AppNotificationIconTranslate.Y, 5);
+        Assert.Equal(thickness, window.AppNotificationProgressHover.ScaleY, 5);
+        Assert.Equal(1, window.AppNotificationProgressScale.ScaleX);
+        Assert.Null(Get<object?>(window, "_appNotificationDismissTimer"));
+        window.AnimateAppNotificationHover(false);
+        Assert.NotNull(Get<object?>(window, "_appNotificationDismissTimer"));
     });
 
     [Fact]
@@ -254,6 +320,9 @@ public sealed class AppNotificationMotionTests
             Assert.Equal(0, window.AppNotificationBannerTranslate.Y);
             Assert.False(window.AppNotificationBannerScale.HasAnimatedProperties);
             Assert.Equal(0, window.AppNotificationTitleTranslate.Y);
+            Assert.Equal(0, window.AppNotificationIconTranslate.Y);
+            Assert.Equal(1, window.AppNotificationProgressHover.ScaleY);
+            Assert.Equal(0, window.AppNotificationHoverLight.Opacity);
             Assert.Equal(0, window.AppNotificationIconRotate.Angle);
             Assert.Equal(1, window.AppNotificationIconScale.ScaleX);
             window.BeginAppNotificationInteraction(new Point(0, 0), 0);

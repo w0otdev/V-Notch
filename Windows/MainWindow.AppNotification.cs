@@ -2,6 +2,7 @@ using System;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using VNotch.Controllers;
 using VNotch.Models;
 using VNotch.Services;
@@ -100,6 +101,7 @@ public partial class MainWindow
         AppNotificationBanner.Focusable = !isQuotaAlert;
         AppNotificationBanner.Cursor = isQuotaAlert ? Cursors.Arrow : Cursors.Hand;
         AppNotificationBanner.Visibility = Visibility.Visible;
+        AppNotificationBanner.VerticalAlignment = isQuotaAlert ? VerticalAlignment.Top : VerticalAlignment.Center;
         AppNotificationProgressTrack.Visibility = !isQuotaAlert && AutoDismissAppNotification ? Visibility.Visible : Visibility.Collapsed;
         int dismissDurationMs;
         if (isQuotaAlert)
@@ -108,36 +110,17 @@ public partial class MainWindow
             _appNotificationBaseWidth = Math.Max(380, GetCollapsedWidth());
             _appNotificationBaseCornerRadius = _settings.EnableDynamicIslandMode ? 22 : _cornerRadiusCollapsed;
             AppNotificationBanner.Width = _appNotificationBaseWidth - 36;
+            AppNotificationBanner.Height = double.NaN;
             double top = _settings.EnableDynamicIslandMode ? 8 : Math.Max(14, GetCollapsedHeight() - 6);
             AppNotificationBanner.Margin = new Thickness(0, top, 0, 10);
+            AppNotificationBanner.Measure(new Size(AppNotificationBanner.Width, double.PositiveInfinity));
+            _appNotificationBaseHeight = Math.Max(GetCollapsedHeight(), AppNotificationBanner.DesiredSize.Height);
             dismissDurationMs = 5000;
         }
         else
         {
-            ApplyAppNotificationContent(notification);
-            var metrics = AppNotificationService.ComputeBannerMetrics(
-                _collapsedWidth > 0 ? _collapsedWidth : GetCollapsedWidth(),
-                _collapsedHeight > 0 ? _collapsedHeight : GetCollapsedHeight(),
-                _expandedWidth, _cornerRadiusCollapsed, _cornerRadiusExpanded,
-                _settings.EnableDynamicIslandMode, AnimationConfig.ReduceMotion,
-                _settings.NotificationDuration, AppNotificationTitleText.Text, AppNotificationBodyText.Text);
-            _appNotificationBaseWidth = metrics.TargetWidth;
-            _appNotificationBaseCornerRadius = metrics.TargetCornerRadius;
-            AppNotificationBanner.Width = Math.Max(220, metrics.TargetWidth - 36);
-            AppNotificationBanner.Margin = new Thickness(0, 12, 0, 12);
-            var screen = MonitorSelection.Resolve(_settings);
-            double availableHeight = (screen.WorkingArea.Bottom - Math.Max(_fixedY, screen.WorkingArea.Top))
-                / MonitorSelection.GetScale(screen);
-            double reserved = AppNotificationBanner.Margin.Top + AppNotificationBanner.Margin.Bottom;
-            if (AppNotificationProgressTrack.Visibility == Visibility.Visible)
-                reserved += AppNotificationProgressTrack.Margin.Top + AppNotificationProgressTrack.Height;
-            AppNotificationTextScroll.MaxHeight = Math.Clamp(availableHeight - reserved, 1, 260);
-            AppNotificationTextScroll.ScrollToTop();
-            dismissDurationMs = metrics.DismissDurationMs;
+            dismissDurationMs = ApplyAppNotificationContent(notification);
         }
-        AppNotificationBanner.VerticalAlignment = isQuotaAlert ? VerticalAlignment.Top : VerticalAlignment.Center;
-        AppNotificationBanner.Measure(new Size(AppNotificationBanner.Width, double.PositiveInfinity));
-        _appNotificationBaseHeight = Math.Max(GetCollapsedHeight(), AppNotificationBanner.DesiredSize.Height);
         if (Height < _appNotificationBaseHeight + 32) ResizeHostWindowHeight(_appNotificationBaseHeight);
 
         AppNotificationBanner.IsHitTestVisible = true;
@@ -151,7 +134,7 @@ public partial class MainWindow
             ScheduleAppNotificationDismiss(_appNotificationRemainingMs, generation);
     }
 
-    private void ApplyAppNotificationContent(AppNotificationInfo notification)
+    private int ApplyAppNotificationContent(AppNotificationInfo notification)
     {
         string appName = string.IsNullOrWhiteSpace(notification.AppName) ? Loc.Get("notification.title") : notification.AppName;
         string rawTitle = notification.Title ?? string.Empty;
@@ -176,6 +159,9 @@ public partial class MainWindow
             displayBody = string.Empty;
         }
 
+        displayTitle = string.Equals(displayTitle, appName, StringComparison.OrdinalIgnoreCase)
+            ? appName : FormatNotificationText(displayTitle);
+        displayBody = FormatNotificationText(displayBody);
         AppNotificationAppNameText.Text = appName;
         AppNotificationTitleText.Text = displayTitle;
         AppNotificationBodyText.Text = displayBody;
@@ -187,17 +173,115 @@ public partial class MainWindow
         AppNotificationIconImage.Source = icon;
         AppNotificationIconImage.Visibility = icon != null ? Visibility.Visible : Visibility.Collapsed;
         AppNotificationDefaultIcon.Visibility = icon != null ? Visibility.Collapsed : Visibility.Visible;
+
+        var metrics = AppNotificationService.ComputeBannerMetrics(
+            _collapsedWidth > 0 ? _collapsedWidth : GetCollapsedWidth(),
+            _collapsedHeight > 0 ? _collapsedHeight : GetCollapsedHeight(),
+            _expandedWidth, _cornerRadiusCollapsed, _cornerRadiusExpanded,
+            _settings.EnableDynamicIslandMode, AnimationConfig.ReduceMotion,
+            _settings.NotificationDuration, displayTitle, displayBody);
+        _appNotificationBaseCornerRadius = metrics.TargetCornerRadius;
+        AppNotificationBanner.Margin = new Thickness(0, 12, 0, 12);
+        var screen = MonitorSelection.Resolve(_settings);
+        double scale = MonitorSelection.GetScale(screen);
+        double maxWidth = Math.Min(Math.Max(metrics.TargetWidth, _expandedWidth), screen.WorkingArea.Width / scale);
+        double availableHeight = (screen.WorkingArea.Bottom - Math.Max(_fixedY, screen.WorkingArea.Top)) / scale
+            - (_settings.EnableDynamicIslandMode ? DynamicIslandTopMargin : 0);
+
+        const double horizontalInset = 36;
+        double preferredContentWidth = metrics.TargetWidth - horizontalInset;
+        double maxContentWidth = Math.Max(0, maxWidth - horizontalInset);
+        var margin = AppNotificationBanner.Margin;
+        double verticalInset = margin.Top + margin.Bottom;
+        var contentSize = MeasureAppNotification(preferredContentWidth, maxContentWidth);
+        if (contentSize.Height + verticalInset > availableHeight || AppNotificationTextPanel.DesiredSize.Height > 260)
+        {
+            AppNotificationTitleText.Text = appName;
+            AppNotificationBodyText.Text = Loc.Get("notification.new");
+            AppNotificationBodyText.Visibility = Visibility.Visible;
+            contentSize = MeasureAppNotification(preferredContentWidth, maxContentWidth);
+        }
+
+        AppNotificationBanner.Width = contentSize.Width;
+        AppNotificationBanner.Height = contentSize.Height;
+        _appNotificationBaseWidth = contentSize.Width + horizontalInset;
+        _appNotificationBaseHeight = Math.Max(GetCollapsedHeight(), contentSize.Height + verticalInset);
+        return metrics.DismissDurationMs;
+    }
+
+    private static string FormatNotificationText(string value)
+    {
+        string text = value.Trim().ReplaceLineEndings("\n");
+        char[]? formatted = null;
+        bool sentenceStart = true;
+        var culture = Loc.GetCulture();
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == '\n' || (c is '.' or '!' or '?' or '…' && i + 1 < text.Length && char.IsWhiteSpace(text[i + 1])))
+            {
+                sentenceStart = true;
+                continue;
+            }
+            if (!sentenceStart) continue;
+            if (!char.IsLetterOrDigit(c) && c is not ('@' or '#' or '/' or '\\' or '_')) continue;
+
+            sentenceStart = false;
+            if (!char.IsLower(c) || !IsPlainNotificationWord(text.AsSpan(i))) continue;
+            formatted ??= text.ToCharArray();
+            formatted[i] = char.ToUpper(c, culture);
+        }
+        return formatted == null ? text : new string(formatted);
+    }
+
+    // Keep mixed-case names, addresses and paths as the sender wrote them.
+    private static bool IsPlainNotificationWord(ReadOnlySpan<char> text)
+    {
+        for (int i = 0; i < text.Length && !char.IsWhiteSpace(text[i]); i++)
+        {
+            char c = text[i];
+            if (char.IsUpper(c) || c is '/' or '\\' or '@' or '_') return false;
+            if (c == '.' && i + 1 < text.Length && char.IsLetterOrDigit(text[i + 1])) return false;
+        }
+        return true;
+    }
+
+    private Size MeasureAppNotification(double preferredWidth, double maxWidth)
+    {
+        // Measure natural width before wrapping. Repeating the same width in this
+        // layout pass can reuse the original message's cached height for its summary.
+        AppNotificationContent.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double naturalWidth = Math.Ceiling(AppNotificationContent.DesiredSize.Width);
+        double width = Math.Min(maxWidth, Math.Max(preferredWidth, naturalWidth));
+        AppNotificationContent.Measure(new Size(width, double.PositiveInfinity));
+        return new Size(width, Math.Ceiling(AppNotificationContent.DesiredSize.Height));
     }
 
     internal void AnimateAppNotificationHover(bool isHovered)
     {
-        if (!_isAppNotificationBannerVisible || _isAppNotificationBannerExiting) return;
+        if (!_isAppNotificationBannerVisible || _isAppNotificationBannerExiting || _isAppNotificationHovered == isHovered) return;
         _isAppNotificationHovered = isHovered;
-        if (isHovered) PauseAppNotificationDismiss();
+        if (isHovered)
+        {
+            PauseAppNotificationDismiss();
+            if (NotchWrapper.IsMouseOver)
+                UpdateAppNotificationHoverLight(Mouse.GetPosition(AppNotificationHoverLight));
+        }
         else if (!_appNotificationPointerDown && AutoDismissAppNotification)
             ScheduleAppNotificationDismiss(_appNotificationRemainingMs, _appNotificationGeneration);
 
         AnimateAppNotificationHoverFeedback();
+    }
+
+    internal void UpdateAppNotificationHoverLight(Point position)
+    {
+        if (AnimationConfig.ReduceMotion || _isAiQuotaNotification || !_isAppNotificationHovered || _appNotificationPointerDown) return;
+        var size = AppNotificationHoverLight.RenderSize;
+        if (size.Width <= 0 || size.Height <= 0) return;
+
+        // Move the brush directly so pointer events never queue animation clocks.
+        AppNotificationLightOffset.X = Math.Clamp(position.X / size.Width, 0, 1) - .5;
+        AppNotificationLightOffset.Y = Math.Clamp(position.Y / size.Height, 0, 1) - .5;
     }
 
     private void AnimateAppNotificationHoverFeedback()
@@ -206,22 +290,31 @@ public partial class MainWindow
         bool hovered = interactive && _isAppNotificationHovered;
         bool pressed = interactive && _appNotificationPointerDown && !_appNotificationDragging;
         bool dragging = interactive && _appNotificationDragging;
-        int duration = pressed || hovered ? NotificationFeedbackMs : 180;
-        AnimateAppNotificationOpacity(HoverGlow, 0, duration);
+        int fadeMs = pressed ? NotificationFeedbackMs : 180;
+        AnimateAppNotificationOpacity(HoverGlow, 0, fadeMs);
         AnimateAppNotificationOpacity(AppNotificationHoverSurface,
-            pressed ? .065 : hovered && !dragging ? .035 : 0, duration);
+            pressed ? .065 : hovered && !dragging ? .035 : 0, fadeMs);
         AnimateAppNotificationValue(AppNotificationPressTranslate, TranslateTransform.YProperty,
-            pressed && !AnimationConfig.ReduceMotion ? 1 : 0, duration, easing: _easeAppleOut);
+            pressed && !AnimationConfig.ReduceMotion ? 1 : 0, fadeMs, easing: _easeAppleOut);
         if (_isAiQuotaNotification) return;
 
-        if (AppNotificationProgressTrack.Visibility == Visibility.Visible)
-            AnimateAppNotificationOpacity(AppNotificationProgressFill, hovered || pressed || dragging ? .65 : 1, duration);
+        bool lifted = hovered && !pressed && !dragging && !AnimationConfig.ReduceMotion;
+        int motionMs = pressed || dragging ? NotificationFeedbackMs : lifted ? NotificationOpenMs : NotificationTransitionMs;
+        IEasingFunction ease = pressed || dragging ? _easeAppleOut : lifted ? _easeThumbSpring : _easeMoveSpring;
+        double lightOpacity = pressed && !AnimationConfig.ReduceMotion ? .65 : lifted ? .35 : 0;
+        AnimateAppNotificationOpacity(AppNotificationHoverLight, lightOpacity, fadeMs, easing: _easeUiOut);
 
-        double iconScale = 1;
-        if (!AnimationConfig.ReduceMotion && !dragging)
-            iconScale = pressed ? .94 : hovered ? 1.08 : 1;
-        AnimateAppNotificationValue(AppNotificationIconScale, ScaleTransform.ScaleXProperty, iconScale, duration);
-        AnimateAppNotificationValue(AppNotificationIconScale, ScaleTransform.ScaleYProperty, iconScale, duration);
+        if (AppNotificationProgressTrack.Visibility == Visibility.Visible)
+        {
+            AnimateAppNotificationOpacity(AppNotificationProgressFill, hovered || pressed || dragging ? .65 : 1, fadeMs);
+            AnimateAppNotificationValue(AppNotificationProgressHover, ScaleTransform.ScaleYProperty,
+                lifted ? 1.5 : 1, motionMs, easing: ease);
+        }
+
+        double iconScale = pressed && !AnimationConfig.ReduceMotion ? .94 : lifted ? 1.12 : 1;
+        AnimateAppNotificationValue(AppNotificationIconScale, ScaleTransform.ScaleXProperty, iconScale, motionMs, easing: ease);
+        AnimateAppNotificationValue(AppNotificationIconScale, ScaleTransform.ScaleYProperty, iconScale, motionMs, easing: ease);
+        AnimateAppNotificationValue(AppNotificationIconTranslate, TranslateTransform.YProperty, lifted ? -2 : 0, motionMs, easing: ease);
         if (!dragging && AppNotificationIconRotate.Angle != 0)
             AnimateAppNotificationValue(AppNotificationIconRotate, RotateTransform.AngleProperty, 0, NotificationTransitionMs);
     }
@@ -290,7 +383,7 @@ public partial class MainWindow
     }
 
     private void AppNotificationBanner_MouseEnter(object sender, MouseEventArgs e) => AnimateAppNotificationHover(true);
-    private void AppNotificationBanner_MouseLeave(object sender, MouseEventArgs e) => AnimateAppNotificationHover(false);
+    private void AppNotificationBanner_MouseLeave(object sender, MouseEventArgs e) => AnimateAppNotificationHover(NotchWrapper.IsMouseOver);
 
     private void AppNotificationBanner_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {

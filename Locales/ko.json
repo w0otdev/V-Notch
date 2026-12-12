@@ -1154,6 +1154,7 @@
   "settings.performance.preset.statusRestored": "이전 설정을 복원했습니다.",
   "notification.title": "알림",
   "notification.now": "지금",
+  "notification.new": "새 알림이 있습니다",
   "settings.buildVersion": "빌드 {0}",
   "translation.replaceHint": "편집 가능한 필드에서 선택한 텍스트 바꾸기",
   "media.artistName": "아티스트 이름",

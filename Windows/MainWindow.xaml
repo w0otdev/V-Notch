@@ -50,6 +50,11 @@
         </Storyboard>
 
         <SolidColorBrush x:Key="NotchGradient" Color="#000000"/>
+        <GradientStopCollection x:Key="NotchHoverStops" po:Freeze="True">
+            <GradientStop Color="#28FFFFFF" Offset="0"/>
+            <GradientStop Color="#08FFFFFF" Offset="0.65"/>
+            <GradientStop Color="#00FFFFFF" Offset="1"/>
+        </GradientStopCollection>
 
         <SolidColorBrush x:Key="CardGradient" Color="Transparent"/>
         <SolidColorBrush x:Key="BatteryOutlineBrush" Color="#6C6C6C" po:Freeze="True"/>
@@ -2028,6 +2033,19 @@
                             Visibility="Collapsed"
                             IsHitTestVisible="False"
                             Panel.ZIndex="149"/>
+                    <Border x:Name="AppNotificationHoverLight"
+                            CornerRadius="{Binding CornerRadius, ElementName=NotchBorder}"
+                            Visibility="{Binding Visibility, ElementName=AppNotificationHoverSurface}"
+                            Opacity="0" IsHitTestVisible="False" Panel.ZIndex="149">
+                        <Border.Background>
+                            <RadialGradientBrush GradientStops="{StaticResource NotchHoverStops}"
+                                                 RadiusX="0.38" RadiusY="1.1">
+                                <RadialGradientBrush.RelativeTransform>
+                                    <TranslateTransform x:Name="AppNotificationLightOffset"/>
+                                </RadialGradientBrush.RelativeTransform>
+                            </RadialGradientBrush>
+                        </Border.Background>
+                    </Border>
 
                     <Grid x:Name="AppNotificationBanner"
                           Opacity="0"
@@ -2095,10 +2113,7 @@
                                       Stretch="Uniform" Fill="{DynamicResource AccentBrushStrong}"
                                       Data="{StaticResource NotificationBellFillGeometry}"/>
                             </Grid>
-                            <ScrollViewer x:Name="AppNotificationTextScroll" Grid.Column="1"
-                                          VerticalAlignment="Center" Focusable="False"
-                                          HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                                <Grid Background="Transparent" MouseLeftButtonDown="AppNotificationBanner_MouseLeftButtonDown">
+                            <Grid x:Name="AppNotificationTextPanel" Grid.Column="1" VerticalAlignment="Center" Background="Transparent">
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>
@@ -2151,18 +2166,21 @@
                                                Padding="0,1,0,2"
                                                TextWrapping="Wrap"
                                                LineHeight="17"
-                                               LineStackingStrategy="BlockLineHeight"
+                                               LineStackingStrategy="MaxHeight"
                                                Margin="0,2,0,0">
                                         <TextBlock.RenderTransform>
                                             <TranslateTransform x:Name="AppNotificationBodyTranslate"/>
                                         </TextBlock.RenderTransform>
                                     </TextBlock>
-                                </Grid>
-                            </ScrollViewer>
+                            </Grid>
                         </Grid>
                         <Border x:Name="AppNotificationProgressTrack" Grid.Row="1"
                                 Height="3" Margin="2,8,2,0" CornerRadius="1.5"
+                                RenderTransformOrigin="0.5,0.5"
                                 Background="#1FFFFFFF" IsHitTestVisible="False">
+                            <Border.RenderTransform>
+                                <ScaleTransform x:Name="AppNotificationProgressHover"/>
+                            </Border.RenderTransform>
                             <Border x:Name="AppNotificationProgressFill" Background="#98FFFFFF"
                                     CornerRadius="1.5" RenderTransformOrigin="0,0.5">
                                 <Border.RenderTransform>
@@ -3613,11 +3631,8 @@
                             Opacity="0"
                             IsHitTestVisible="False">
                         <Border.Background>
-                            <RadialGradientBrush GradientOrigin="0.5,0" Center="0.5,0" RadiusX="0.9" RadiusY="1.1">
-                                <GradientStop Color="#28FFFFFF" Offset="0"/>
-                                <GradientStop Color="#08FFFFFF" Offset="0.65"/>
-                                <GradientStop Color="#00FFFFFF" Offset="1"/>
-                            </RadialGradientBrush>
+                            <RadialGradientBrush GradientOrigin="0.5,0" Center="0.5,0" RadiusX="0.9" RadiusY="1.1"
+                                                 GradientStops="{StaticResource NotchHoverStops}"/>
                         </Border.Background>
                     </Border>
                     </ctrl:GlassClipGrid>

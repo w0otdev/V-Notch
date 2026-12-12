@@ -40,7 +40,7 @@ public partial class MainWindow
         int milliseconds, int delay = 0, bool linear = false, IEasingFunction? easing = null)
     {
         double from = (double)target.GetValue(property);
-        if (AnimationConfig.ReduceMotion || milliseconds <= 0)
+        if (from == to || AnimationConfig.ReduceMotion || milliseconds <= 0)
         {
             SetAppNotificationValue(target, property, to);
             return;
@@ -58,7 +58,7 @@ public partial class MainWindow
     private static void AnimateAppNotificationOpacity(UIElement target, double to, int milliseconds, int delay = 0, IEasingFunction? easing = null)
     {
         double from = target.Opacity;
-        if (milliseconds <= 0)
+        if (from == to || milliseconds <= 0)
         {
             SetAppNotificationOpacity(target, to);
             return;
@@ -229,21 +229,27 @@ public partial class MainWindow
                      AppNotificationAppNameText, AppNotificationTitleText, AppNotificationBodyText })
             SetAppNotificationOpacity(element, 1);
         SetAppNotificationOpacity(HoverGlow, 0);
-        SetAppNotificationOpacity(AppNotificationHoverSurface, 0);
-        AppNotificationHoverSurface.Visibility = Visibility.Collapsed;
-        foreach (var translate in new[] { AppNotificationPressTranslate, AppNotificationIconTranslate, AppNotificationAppNameTranslate,
+        if (!preserveBannerPose || !_isAppNotificationHovered || _isAiQuotaNotification)
+        {
+            SetAppNotificationOpacity(AppNotificationHoverSurface, 0);
+            SetAppNotificationOpacity(AppNotificationHoverLight, 0);
+            AppNotificationLightOffset.X = AppNotificationLightOffset.Y = 0;
+            AppNotificationHoverSurface.Visibility = Visibility.Collapsed;
+            SetAppNotificationValue(AppNotificationIconTranslate, TranslateTransform.YProperty, 0);
+            SetAppNotificationValue(AppNotificationIconScale, ScaleTransform.ScaleXProperty, 1);
+            SetAppNotificationValue(AppNotificationIconScale, ScaleTransform.ScaleYProperty, 1);
+            SetAppNotificationOpacity(AppNotificationProgressFill, 1);
+            SetAppNotificationValue(AppNotificationProgressHover, ScaleTransform.ScaleYProperty, 1);
+        }
+        foreach (var translate in new[] { AppNotificationPressTranslate, AppNotificationAppNameTranslate,
                      AppNotificationTitleTranslate, AppNotificationBodyTranslate })
         {
             SetAppNotificationValue(translate, TranslateTransform.XProperty, 0);
             SetAppNotificationValue(translate, TranslateTransform.YProperty, 0);
         }
-        foreach (var scale in new[] { AppNotificationIconScale, AppNotificationBadgePulse })
-        {
-            SetAppNotificationValue(scale, ScaleTransform.ScaleXProperty, 1);
-            SetAppNotificationValue(scale, ScaleTransform.ScaleYProperty, 1);
-        }
+        SetAppNotificationValue(AppNotificationBadgePulse, ScaleTransform.ScaleXProperty, 1);
+        SetAppNotificationValue(AppNotificationBadgePulse, ScaleTransform.ScaleYProperty, 1);
         SetAppNotificationValue(AppNotificationIconRotate, RotateTransform.AngleProperty, 0);
-        SetAppNotificationOpacity(AppNotificationProgressFill, 1);
         SetAppNotificationValue(AppNotificationProgressReveal, ScaleTransform.ScaleXProperty, 1);
         SetAppNotificationValue(AppNotificationProgressScale, ScaleTransform.ScaleXProperty, 1);
     }

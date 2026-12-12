@@ -1154,6 +1154,7 @@
   "settings.performance.preset.statusRestored": "تمت استعادة إعداداتك السابقة.",
   "notification.title": "إشعار",
   "notification.now": "الآن",
+  "notification.new": "لديك إشعار جديد",
   "settings.buildVersion": "الإصدار المبني {0}",
   "translation.replaceHint": "استبدال النص المحدد في حقل قابل للتحرير",
   "media.artistName": "اسم الفنان",

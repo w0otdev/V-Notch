@@ -13,6 +13,28 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class AppNotificationTypographyTests
 {
+    [Fact]
+    public void PreviewCapitalizesSentencesAndKeepsLineBreaksAndOriginalText() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("vi", greeting: false,
+            configureSettings: s => { s.EnableLocalOnlyMode = true; s.ShowSystemNotifications = true; s.AutoDismissNotifications = false; },
+            configureServices: services => services.AddSingleton<IMediaDetectionService>(new FakeMediaDetectionService()));
+        var window = fixture.Window;
+        const string body = "đã gửi. bạn nhận được chưa?\r\n• đã lưu trên GitHub\n🔔 nhắc lại\niOS 27\nhttps://example.org/aB";
+        var notification = new AppNotificationInfo { AppName = "ChatGPT", Title = "tin mới", Body = body };
+        window.ShowAppNotification(notification);
+        Assert.Equal("Tin mới", window.AppNotificationTitleText.Text);
+        Assert.Equal("Bây giờ", window.AppNotificationTimeText.Text);
+        Assert.Equal("Đã gửi. Bạn nhận được chưa?\n• Đã lưu trên GitHub\n🔔 Nhắc lại\niOS 27\nhttps://example.org/aB",
+            window.AppNotificationBodyText.Text);
+        Assert.Equal("tin mới", notification.Title);
+        Assert.Equal(body, notification.Body);
+
+        window.ShowAppNotification(new AppNotificationInfo { AppName = "iMessage", Title = "đã nhận\nvừa xong" });
+        Assert.Equal("iMessage", window.AppNotificationTitleText.Text);
+        Assert.Equal("Đã nhận\nVừa xong", window.AppNotificationBodyText.Text);
+    });
+
     [Theory]
     [InlineData(96)]
     [InlineData(120)]
@@ -83,22 +105,75 @@ public sealed class AppNotificationTypographyTests
         }
     });
 
-    [Fact]
-    public void OversizedTextCanScrollToTheEndAndReplacementStartsAtTheTop() => SharedStaTestRunner.RunAsync(async ct =>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WrappedNotificationFitsAboveProgressAndShrinksForTheNextMessage(bool autoDismiss) => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("vi", greeting: false,
-            configureSettings: s => { s.EnableLocalOnlyMode = true; s.ShowSystemNotifications = true; s.AutoDismissNotifications = false; },
+            configureSettings: s => { s.EnableLocalOnlyMode = true; s.ShowSystemNotifications = true; s.AutoDismissNotifications = autoDismiss; },
             configureServices: services => services.AddSingleton<IMediaDetectionService>(new FakeMediaDetectionService()));
         var window = fixture.Window;
-        var longText = string.Join("\n", Enumerable.Repeat("Nội dung thông báo dài", 100));
-        window.ShowAppNotification(new AppNotificationInfo { Title = "Thông báo đầu", Body = longText });
-        var scroll = window.AppNotificationTextScroll;
-        await WpfFrameWaiter.UntilAsync(() => window.AppNotificationBanner.Opacity == 1 && scroll.ScrollableHeight > 0,
-            "long notification has a scrollable viewport", ct);
-        scroll.ScrollToBottom();
-        await WpfFrameWaiter.UntilAsync(() => scroll.VerticalOffset > 0 && scroll.VerticalOffset == scroll.ScrollableHeight,
-            "last notification line is reachable", ct);
-        window.ShowAppNotification(new AppNotificationInfo { Title = "Thông báo mới", Body = longText });
-        await WpfFrameWaiter.UntilAsync(() => scroll.VerticalOffset == 0, "replacement starts at its title", ct);
+        const string body = "Mình là Codex, đang chạy model GPT-6.3 Astra (gpt-6.3-astra).";
+        var message = string.Join("\n", Enumerable.Repeat(body, 4));
+        window.ShowAppNotification(new AppNotificationInfo { AppName = "ChatGPT", Title = "Bạn là ai", Body = message });
+        await WpfFrameWaiter.UntilAsync(() => window.AppNotificationBanner.Opacity == 1 &&
+            !DependencyPropertyHelper.GetValueSource(window.NotchBorder, FrameworkElement.HeightProperty).IsAnimated,
+            "wrapped notification reaches its full size", ct);
+        var size = new Size(window.NotchBorder.Width, window.NotchBorder.Height);
+        window.NotchBorder.Measure(size);
+        window.NotchBorder.Arrange(new Rect(size));
+        window.NotchBorder.UpdateLayout();
+        Assert.Equal(message, window.AppNotificationBodyText.Text);
+        var label = window.AppNotificationBodyText;
+        var textBottom = label.TranslatePoint(new Point(0, label.ActualHeight), window.AppNotificationBanner).Y;
+        double limit = autoDismiss
+            ? window.AppNotificationProgressTrack.TranslatePoint(new Point(), window.AppNotificationBanner).Y
+                - window.AppNotificationProgressTrack.Margin.Top
+            : window.AppNotificationBanner.ActualHeight;
+        Assert.True(textBottom <= limit + .1);
+        window.ShowAppNotification(new AppNotificationInfo { AppName = "ChatGPT", Title = "Xong", Body = "Đã gửi" });
+        await WpfFrameWaiter.UntilAsync(() => !DependencyPropertyHelper.GetValueSource(window.NotchBorder,
+            FrameworkElement.HeightProperty).IsAnimated, "short replacement settles", ct);
+        Assert.True(window.NotchBorder.Height < size.Height);
+        Assert.True(window.NotchBorder.Width < size.Width);
+    });
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void OversizedPreviewFitsItsSummaryAndActivatesTheOriginal(bool longTitle, bool autoDismiss) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("vi", greeting: false,
+            configureSettings: s => { s.EnableLocalOnlyMode = true; s.ShowSystemNotifications = true; s.AutoDismissNotifications = autoDismiss; },
+            configureServices: services => services.AddSingleton<IMediaDetectionService>(new FakeMediaDetectionService()));
+        var window = fixture.Window;
+        var longText = string.Join(" ", Enumerable.Repeat("Nội dung thông báo dài", 100));
+        var original = new AppNotificationInfo
+        {
+            AppName = "ChatGPT", Title = longTitle ? longText : "Bạn là ai", Body = longTitle ? "Trả lời" : longText
+        };
+        window.ShowAppNotification(original);
+        Assert.Equal("ChatGPT", window.AppNotificationTitleText.Text);
+        Assert.Equal("Bạn có thông báo mới", window.AppNotificationBodyText.Text);
+        await WpfFrameWaiter.UntilAsync(() => window.AppNotificationBanner.Opacity == 1 &&
+            !DependencyPropertyHelper.GetValueSource(window.NotchBorder, FrameworkElement.HeightProperty).IsAnimated,
+            "summary reaches its final size", ct);
+        var size = new Size(window.NotchBorder.Width, window.NotchBorder.Height);
+        window.NotchBorder.Measure(size);
+        window.NotchBorder.Arrange(new Rect(size));
+        window.NotchBorder.UpdateLayout();
+        FrameworkElement lastRow = autoDismiss ? window.AppNotificationProgressTrack : window.AppNotificationTextPanel;
+        var bottom = lastRow.TranslatePoint(new Point(0, lastRow.ActualHeight), window.NotchBorder).Y;
+        Assert.InRange(Math.Abs(size.Height - bottom - window.AppNotificationBanner.Margin.Bottom), 0, 1);
+
+        AppNotificationInfo? activated = null;
+        window.OpenNotificationSourceAsync = item => { activated = item; return Task.FromResult(true); };
+        await window.ActivateAppNotificationAsync(keyboard: true).WaitAsync(ct);
+        Assert.Same(original, activated);
+        window.ShowAppNotification(new AppNotificationInfo { Title = "Tin nhắn", Body = "Chào bạn" });
+        Assert.Equal("Chào bạn", window.AppNotificationBodyText.Text);
     });
 }
