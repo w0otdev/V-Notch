@@ -717,14 +717,13 @@ impl MediaEngineHost {
         (plat, clean_title): (MediaPlatform, &str),
         windows: &[VisibleWindowInfo],
     ) -> String {
-        if let Some(id) = extract_youtube_video_id_with_mode(&winner.album, 2)
-            .or_else(|| extract_youtube_video_id_with_mode(&winner.title, 2))
-        {
+        if !matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser) {
+            return String::new();
+        }
+        if let Some(id) = extract_youtube_video_id_with_mode(&winner.album, 3).or_else(|| extract_youtube_video_id_with_mode(&winner.title, 3)) {
             return id;
         }
-        if !matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser)
-            || !self.browser_url_inspection_enabled()
-        {
+        if !self.browser_url_inspection_enabled() {
             return String::new();
         }
         {

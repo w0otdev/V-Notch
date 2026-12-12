@@ -114,7 +114,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             return Task.FromResult<YouTubeLookupResult?>(null);
         }
 
-        string? id = M10Native.ExtractYouTubeVideoId(title);
+        string? id = M10Native.ExtractYouTubeVideoId(title, mode: 3);
         if (!string.IsNullOrEmpty(id))
         {
             return Task.FromResult<YouTubeLookupResult?>(new YouTubeLookupResult
