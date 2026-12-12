@@ -50,6 +50,18 @@ public sealed class M10_MediaLyricsBaselineTests : IDisposable
         }
     }
 
+    [Fact]
+    public void MediaEventsOwnTheirPayloadAfterNativeBufferRelease()
+    {
+        byte[] bytes = """[{"kind":"play","id":1},{},{"kind":"stop","id":2}]"""u8.ToArray();
+        var events = MediaEventsSafeHandle.ParseEvents(bytes);
+        Array.Clear(bytes);
+        Assert.Equal(2, events.Count);
+        Assert.Equal("play", events[0].Kind);
+        Assert.Equal(2, events[1].Root.GetProperty("id").GetInt32());
+        Assert.Empty(MediaEventsSafeHandle.ParseEvents("[]"u8));
+    }
+
     private static string GetGoldenPath(string fileName)
     {
         string? dir = AppContext.BaseDirectory;
