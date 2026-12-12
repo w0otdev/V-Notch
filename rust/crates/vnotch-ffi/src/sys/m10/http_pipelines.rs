@@ -380,9 +380,14 @@ impl MediaEngineHost {
         new_pinned
     }
 
-    /// Executes a browser tab activate or navigate-back action via the STA UIA worker.
+    /// Activates the published media source, or navigates back on the tracked window.
     #[must_use]
     pub fn browser_tab_action(&self, action: BrowserTabAction) -> bool {
+        #[cfg(all(windows, not(miri)))]
+        if action == BrowserTabAction::Activate {
+            let snapshot = self.snapshot.read().clone();
+            return super::uia_com::activate_media_source(&snapshot);
+        }
         self.uia.perform_browser_action(action)
     }
 
