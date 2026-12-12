@@ -240,6 +240,24 @@ public sealed class TranslationStartupTests
     });
 
     [Fact]
+    public void EnabledConversionStopsConflictingCurrenciesBeforeTranslation() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var fixture = new ModelFixture();
+        using var engine = new PreparedEngine();
+        using var controller = new LiveTranslationController(Dispatcher.CurrentDispatcher, () => { }, fixture.Store, engine);
+        controller.ApplySettings(new NotchSettings
+        {
+            TranslationSourceLanguage = "en", TranslationTargetLanguage = "vi", EnableCurrencyConversion = true
+        });
+        var window = OpenHiddenWindow(controller);
+        controller.InputText = "Total is USD 50 EUR today";
+        window.ShowClipboard(controller.InputText);
+        await controller.TranslateAsync().WaitAsync(ct);
+        Assert.Equal(VNotch.Services.Loc.Get("translation.currencyAmbiguous"), window.StatusText.Text);
+        Assert.Equal(0, engine.Calls);
+    });
+
+    [Fact]
     public void DisabledConversionLetsConflictingCurrenciesReachTranslation() => SharedStaTestRunner.RunAsync(async ct =>
     {
         using var fixture = new ModelFixture();
