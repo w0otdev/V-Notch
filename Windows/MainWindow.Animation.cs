@@ -1007,7 +1007,7 @@ public partial class MainWindow
 
         if (effectiveTarget == VNotch.Models.NotchView.Media)
         {
-            UpdateProgressTimerState();
+            MediaPlayback.UpdateProgressTimerState();
             UpdateCalendarInfo();
             ShowMediaBackground();
             FadeInLyricsBlurBackgroundIfActive();

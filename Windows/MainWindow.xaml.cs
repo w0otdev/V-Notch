@@ -720,6 +720,7 @@ public partial class MainWindow : Window
         DisposeSystemMonitorPresenter();
 
         InputMonitorService.MouseActionTriggered -= GlobalMouseHook_MouseLeftButtonDown;
+        InputMonitorService.Stop();
 
         _clipboardTrayView?.Dispose();
         if (_clipboardHistory != null) _clipboardHistory.DropImported -= PlayClipboardDropFeedback;
@@ -826,6 +827,7 @@ public partial class MainWindow : Window
         _isAudioView = snapshot.CurrentView == VNotch.Models.NotchView.AudioMixer;
         _isSecondaryView = snapshot.CurrentView == VNotch.Models.NotchView.Secondary;
         _isTimerView = snapshot.CurrentView == VNotch.Models.NotchView.Timer;
+        UpdateExpandedInputAndTimers(snapshot);
         UpdateGlassMotionState();
         SyncPrivacyDotVisibilityForCurrentView();
         UpdateSpotifyCanvasPresentationContext();

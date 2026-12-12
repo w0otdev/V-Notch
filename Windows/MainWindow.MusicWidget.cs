@@ -114,7 +114,7 @@ public partial class MainWindow
             if (generation != _transitionCoordinator.ActiveTransitionId) return;
             UpdateProgressSectionLayout();
             _transitionCoordinator.CompleteTransition(generation);
-            UpdateProgressTimerState();
+            MediaPlayback.UpdateProgressTimerState();
         });
 
         MediaPlayback.MediaControls.BeginAnimation(OpacityProperty, null);

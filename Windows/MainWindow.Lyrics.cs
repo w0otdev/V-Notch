@@ -148,6 +148,7 @@ public partial class MainWindow
         if (_isLyricsActive || _isExpanded)
         {
             _currentLyrics = null;
+            UpdateLyricsTimerState();
             _currentLyricIndex = -1;
             _lyricsProvider = "";
             ShowLyricsSearchState(isYouTube: false);
@@ -326,6 +327,7 @@ public partial class MainWindow
 
         // Reset current lyrics immediately so UpdateLyricsDisplay won't run old subtitles for the new track
         _currentLyrics = null;
+        UpdateLyricsTimerState();
         _currentLyricIndex = -1;
         _lyricsProvider = "";
 
@@ -399,6 +401,7 @@ public partial class MainWindow
             ++_lyricsLineTransitionVersion;
             if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
             _currentLyrics = null;
+            UpdateLyricsTimerState();
             _currentLyricIndex = -1;
             _lyricsProvider = "";
             ResetSpotifyCanvas();
@@ -489,6 +492,7 @@ public partial class MainWindow
 
             LyricsSearchText.Text = searchText;
             _isLyricsSearchVisible = true;
+            UpdateLyricsTimerState();
             int transitionVersion = ++_lyricsSearchTransitionVersion;
             TranslateTransform searchTranslate = GetLyricsSearchTransform();
             LyricsSearchPanel.BeginAnimation(OpacityProperty, null);
@@ -541,6 +545,7 @@ public partial class MainWindow
     private void HideLyricsSearchState(bool immediate = false)
     {
         _isLyricsSearchVisible = false;
+        UpdateLyricsTimerState();
         int transitionVersion = ++_lyricsSearchTransitionVersion;
         TranslateTransform searchTranslate = GetLyricsSearchTransform();
 
@@ -1227,6 +1232,7 @@ public partial class MainWindow
     {
         bool alreadyActive = _isLyricsActive;
         _isLyricsActive = true;
+        UpdateLyricsTimerState();
         UpdateSpotifyCanvasPresentationContext();
 
         Dispatcher.Invoke(() =>
@@ -1356,6 +1362,7 @@ public partial class MainWindow
             return;
         }
         _isLyricsActive = false;
+        UpdateLyricsTimerState();
         _isLyricsBlurFadeInProgress = false;
         UpdateSpotifyCanvasPresentationContext();
         _currentLyrics = null;
@@ -1463,6 +1470,7 @@ public partial class MainWindow
         _lastKnownYouTubeVideoId = "";
         _lyricsTrackKey = "";
         _currentLyrics = null;
+        UpdateLyricsTimerState();
         _currentLyricIndex = -1;
         _subtitleFetchFailureCount = 0;
         _lastSubtitleFetchFailureTime = DateTime.MinValue;

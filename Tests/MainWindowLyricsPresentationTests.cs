@@ -438,6 +438,29 @@ public sealed class MainWindowLyricsPresentationTests
     });
 
     [Fact]
+    public void LyricsTimerRunsOnlyForSyncedMediaAndResumesOnReopen() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var timer = Field<UiScheduledTimer>(window, "_lyricsTimer");
+        var media = new MediaInfo { CurrentTrack = "Song", Duration = TimeSpan.FromSeconds(50) };
+        Set(window, "_currentMediaInfo", media);
+        var nav = window.TransitionCoordinator;
+        nav.ForceState(NotchView.Media, NotchShapeState.Expanded, "Open");
+        Invoke(window, "ShowLyricsSearchState", false);
+        Assert.False(timer.IsEnabled);
+        Invoke(window, "ApplySyncedLines", new List<LyricLine> { new(TimeSpan.Zero, "Line") }, media, "Local");
+        await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_isLyricsSearchVisible"), "search fade", ct);
+        Assert.True(timer.IsEnabled);
+        nav.ForceState(NotchView.Compact, NotchShapeState.Collapsed, "Close");
+        Assert.False(timer.IsEnabled);
+        nav.ForceState(NotchView.Media, NotchShapeState.Expanded, "Reopen");
+        Assert.True(timer.IsEnabled);
+        Invoke(window, "HideLyricsWidget");
+        Assert.False(timer.IsEnabled);
+    });
+
+    [Fact]
     public void NoWidgetModeShrinksMediaViewToTitleAndExpandsWhenLyricsAreActive() => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = CreateFixture();
