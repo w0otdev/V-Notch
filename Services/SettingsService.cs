@@ -39,7 +39,8 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
     private readonly SettingsStoreSafeHandle _store;
     private readonly Lock _saveGate = new();
     private readonly Channel<SaveWorkItem> _saveChannel = Channel.CreateBounded<SaveWorkItem>(
-        new BoundedChannelOptions(32) { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
+        new BoundedChannelOptions(32) { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
+    private int _pendingAdmissions;
     private Task? _saveWorkerTask;
     private volatile bool _disposed;
 
@@ -97,18 +98,30 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
         lock (_saveGate)
         {
             ThrowIfDisposed();
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var item = new SaveWorkItem(settings.Clone(), keepExistingBackup, completion);
             _saveWorkerTask ??= Task.Run(ProcessSaveQueueAsync);
-            // Reserve capacity before cloning. Holding the producer gate keeps the snapshot
-            // at call time and lets the independent reader drain a saturated queue.
-            if (!_saveChannel.Writer.WaitToWriteAsync().AsTask().GetAwaiter().GetResult() ||
-                !_saveChannel.Writer.TryWrite(new SaveWorkItem(settings.Clone(), keepExistingBackup, tcs)))
-            {
-                throw new ObjectDisposedException(nameof(SettingsService));
-            }
-
-            return tcs.Task;
+            _pendingAdmissions++;
+            return EnqueueSaveAsync(item);
         }
+    }
+
+    private async Task EnqueueSaveAsync(SaveWorkItem item)
+    {
+        try
+        {
+            await _saveChannel.Writer.WriteAsync(item).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_saveGate)
+            {
+                _pendingAdmissions--;
+                if (_disposed && _pendingAdmissions == 0) _saveChannel.Writer.TryComplete();
+            }
+        }
+
+        await item.Completion.Task.ConfigureAwait(false);
     }
 
     private async Task ProcessSaveQueueAsync()
@@ -206,7 +219,7 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             }
 
             _disposed = true;
-            _saveChannel.Writer.TryComplete();
+            if (_pendingAdmissions == 0) _saveChannel.Writer.TryComplete();
             return _saveWorkerTask ?? Task.CompletedTask;
         }
     }
