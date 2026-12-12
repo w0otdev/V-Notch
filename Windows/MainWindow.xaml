@@ -1367,7 +1367,6 @@
                                                Style="{StaticResource SubtitleText}"
                                                FontSize="{Binding FontSize, ElementName=VolumeIndicatorPercentText}"
                                                Foreground="{x:Static svc:UiPalette.PrimaryBrush}"
-                                               Opacity="{Binding Opacity, ElementName=BatteryGlyph}"
                                                Typography.NumeralAlignment="Tabular"
                                                Typography.NumeralStyle="Lining"
                                                Margin="0,1,4,0"

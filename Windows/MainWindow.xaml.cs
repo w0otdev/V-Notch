@@ -218,6 +218,9 @@ public partial class MainWindow : Window
         Func<AudioMixerService>? audioMixerFactory = null, Func<IVolumeService>? volumeFactory = null)
     {
         InitializeComponent();
+        // The glyph follows the label in XAML, so a name lookup can miss the first opacity change.
+        BatteryPercent.SetBinding(OpacityProperty,
+            new System.Windows.Data.Binding(nameof(Opacity)) { Source = BatteryGlyph });
         InitializeShellCornerRadiusSync();
         MusicCompactContent.Loaded += (_, _) => { MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset; MusicCompactContent.LayoutUpdated += CacheCompactThumbnailRestOffset; };
         MusicCompactContent.Unloaded += (_, _) => MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset;
