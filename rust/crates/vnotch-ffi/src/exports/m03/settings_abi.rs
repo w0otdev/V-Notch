@@ -795,7 +795,7 @@ fn run_stateless_migrate(raw: &str, out: *mut VnOwnedBytes) -> Result<(), VnStat
     unsafe { write_owned_json(out, &resp) }
 }
 
-/// Executes stateless settings ops (`3=Export, 4=Import, 5=Normalize, 13=Migrate`) without a store handle.
+/// Executes stateless settings ops (`3=Export, 4=Import, 5=Normalize, 13=Migrate, 14=Notch appearance`) without a store handle.
 #[unsafe(no_mangle)]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
@@ -818,6 +818,12 @@ pub extern "system" fn vn_settings_stateless_command(
             4 => handle_import_op(&Win32SecretProtector, payload, out_resp_json),
             5 => handle_normalize_op(payload, out_resp_json),
             13 => run_stateless_migrate(payload, out_resp_json),
+            14 => {
+                let settings: NotchSettings =
+                    serde_json::from_str(payload).map_err(|_| VnStatus::InvalidArg)?;
+                // SAFETY: Output was checked above. The caller frees the owned JSON bytes.
+                unsafe { write_owned_json(out_resp_json, &settings.notch_appearance()) }
+            }
             _ => Err(VnStatus::InvalidArg),
         }
     })

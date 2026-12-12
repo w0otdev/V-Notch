@@ -67,6 +67,7 @@ public partial class SettingsWindow
     private bool IsAnyComboBoxDropDownOpen()
     {
         if (WidgetCombo?.IsDropDownOpen == true ||
+            IdleWidgetCombo?.IsDropDownOpen == true ||
             MonitorCombo?.IsDropDownOpen == true ||
             LanguageCombo?.IsDropDownOpen == true ||
             CameraCombo?.IsDropDownOpen == true ||

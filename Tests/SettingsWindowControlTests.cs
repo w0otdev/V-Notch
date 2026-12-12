@@ -1114,12 +1114,14 @@ public sealed class SettingsWindowControlTests
 
     [Theory]
     [InlineData("WidgetCombo", nameof(NotchSettings.ExpandedWidget))]
+    [InlineData("IdleWidgetCombo", nameof(NotchSettings.IdleWidget))]
     [InlineData("ClockPageStyleCombo", nameof(NotchSettings.ClockPageStyle))]
     public void EveryWidgetOptionSurvivesPreviewAndLocalization(string controlName, string settingName) => SharedStaTestRunner.Run(() =>
     {
         string Read(NotchSettings settings) => settingName switch
         {
             nameof(NotchSettings.ExpandedWidget) => settings.ExpandedWidget,
+            nameof(NotchSettings.IdleWidget) => settings.IdleWidget,
             nameof(NotchSettings.ClockPageStyle) => settings.ClockPageStyle,
             _ => throw new ArgumentOutOfRangeException(nameof(settingName))
         };
@@ -1133,6 +1135,7 @@ public sealed class SettingsWindowControlTests
             Assert.Equal(tag, Read(snapshot));
             fixture.Window.ApplyPreview(snapshot);
             if (controlName == "WidgetCombo") fixture.Window.RepopulateWidgetComboPreservingSelection();
+            else if (controlName == "IdleWidgetCombo") fixture.Window.ApplyLocalization();
             else fixture.Window.RepopulateClockPageStyleComboPreservingSelection();
             Assert.Equal(tag, Assert.IsType<ComboBoxItem>(combo.SelectedItem).Tag);
         }

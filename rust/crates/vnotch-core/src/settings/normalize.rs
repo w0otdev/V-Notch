@@ -174,6 +174,7 @@ fn normalize_extended_ranges(s: &mut NotchSettings, changed: &mut bool) {
 }
 
 fn normalize_text_policies(s: &mut NotchSettings, changed: &mut bool) {
+    *changed |= s.normalize_notch_appearance();
     let control_center_order = normalize_control_center_order(&s.control_center_order);
     if s.control_center_order != control_center_order {
         s.control_center_order = control_center_order;
