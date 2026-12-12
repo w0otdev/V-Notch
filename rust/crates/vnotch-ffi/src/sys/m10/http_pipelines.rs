@@ -371,6 +371,11 @@ impl MediaEngineHost {
         });
     }
 
+    /// Changes the current pin policy without altering the selected source.
+    pub fn set_keep_pinned(&self, enabled: bool) {
+        self.pin.lock().keep_on_change = enabled;
+    }
+
     /// Toggles pinning for `session_key` (`keep_on_change` preserves pin across track switches).
     #[must_use]
     pub fn toggle_pin(&self, session_key: &str, keep_on_change: bool) -> bool {

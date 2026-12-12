@@ -44,6 +44,9 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
         byte* outOk);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_media_engine_set_keep_pinned(MediaEngineSafeHandle engine, byte enabled);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_media_engine_toggle_pin(
         long engine,
         M10Native.VnTogglePinRequest* req,
@@ -100,6 +103,10 @@ internal sealed unsafe partial class MediaEngineSafeHandle : VNotchSafeHandle
             return new MediaEngineSafeHandle(checked((nint)rawHandle));
         }
     }
+
+    internal void SetKeepPinned(bool enabled) =>
+        NativeResult.RequireSuccess(vn_media_engine_set_keep_pinned(this, enabled ? (byte)1 : (byte)0),
+            nameof(vn_media_engine_set_keep_pinned));
 
     internal void SetBrowserUrlInspection(bool enabled)
     {

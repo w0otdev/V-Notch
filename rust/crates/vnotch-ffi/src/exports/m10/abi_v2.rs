@@ -473,6 +473,16 @@ pub extern "system" fn vn_media_events_set_wake_hwnd(events_handle: i64, hwnd: i
     })
 }
 
+/// Updates the policy of the currently pinned session without toggling the pin.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_media_engine_set_keep_pinned(engine: i64, enabled: u8) -> i32 {
+    ffi_guard(|| {
+        let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
+        host.set_keep_pinned(enabled != 0);
+        Ok(())
+    })
+}
+
 /// Toggles runtime browser URL inspection on a `MediaEngine` handle (`vn_media_engine_set_browser_url_inspection`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_media_engine_set_browser_url_inspection(engine: i64, enabled: u8) -> i32 {

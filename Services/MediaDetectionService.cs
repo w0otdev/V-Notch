@@ -47,7 +47,15 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     public bool KeepPinnedOnTrackChange
     {
         get => Volatile.Read(ref _keepPinnedOnTrackChange);
-        set => Volatile.Write(ref _keepPinnedOnTrackChange, value);
+        set
+        {
+            lock (_stateLock)
+            {
+                if (_keepPinnedOnTrackChange == value) return;
+                _engine?.SetKeepPinned(value);
+                Volatile.Write(ref _keepPinnedOnTrackChange, value);
+            }
+        }
     }
 
     public void ConfigureYouTubeArtwork(bool enabled, string apiKey)
@@ -106,16 +114,11 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             {
                 return false;
             }
-        }
-
-        string key = info.SessionInstanceKey ?? string.Empty;
-        bool pinned = engine.TogglePin(key, KeepPinnedOnTrackChange);
-        lock (_stateLock)
-        {
+            string key = info.SessionInstanceKey ?? string.Empty;
+            bool pinned = engine.TogglePin(key, KeepPinnedOnTrackChange);
             _pinnedSessionKey = pinned ? key : string.Empty;
+            return pinned;
         }
-
-        return pinned;
     }
 
     public Task<YouTubeLookupResult?> TryGetYouTubeVideoIdWithInfoAsync(string title, CancellationToken ct = default)
