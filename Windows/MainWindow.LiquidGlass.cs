@@ -137,7 +137,7 @@ public partial class MainWindow
             }
 
             NotchBackground.Opacity = 1;
-            ExpandedContent.Background = (System.Windows.Media.Brush)FindResource("NotchGradient");
+            ExpandedContent.SetResourceReference(System.Windows.Controls.Panel.BackgroundProperty, "NotchGradient");
             RestoreNotchShadowDefaults();
             if (NotchShadowWrapper != null)
             {

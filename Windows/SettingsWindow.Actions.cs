@@ -524,6 +524,9 @@ public partial class SettingsWindow
     {
         var snapshot = _settings.Clone();
         snapshot.AccentColor = _selectedAccent;
+        snapshot.IdleWidget = IdleWidgetCombo.SelectedValue as string ?? snapshot.IdleWidget;
+        snapshot.EnableNotchBorder = EnableNotchBorderCheck.IsChecked == true;
+        ReadNotchColors(snapshot);
 
         snapshot.Width = (int)WidthSlider.Value;
         snapshot.DynamicIslandWidth = Math.Max(100, (int)DynamicIslandWidthSlider.Value);

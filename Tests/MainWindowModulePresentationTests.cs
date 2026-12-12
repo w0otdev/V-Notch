@@ -137,6 +137,51 @@ public sealed class MainWindowModulePresentationTests
         finally { AnimationConfig.SetReduceMotion(previous); }
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IdleWidgetsShareWeatherAndYieldToCompactFeedback(bool island) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var settings = Field<NotchSettings>(window, "_settings");
+        settings.EnableDynamicIslandMode = island;
+        settings.IdleWidget = "both";
+        settings.NotchFillColor = "#F4F4F4";
+        settings.EnableNotchBorder = true;
+        settings.NotchBorderColor = "#225588";
+        window.ShowActivated = false;
+        window.Show();
+        await WpfFrameWaiter.UntilAsync(() => window.IdleClock.IsVisible && window.IdleClock.Text.Length > 0,
+            "compact clock visible", ct);
+        Assert.Equal(AccentTheme.ForegroundColor, Assert.IsType<SolidColorBrush>(window.IdleClock.Foreground).Color);
+        Assert.Equal(Color.FromRgb(244, 244, 244), Assert.IsType<SolidColorBrush>(window.NotchBackground.Background).Color);
+        Assert.True(window.NotchColorBorder.IsVisible);
+        Assert.Equal(Color.FromRgb(34, 85, 136), Assert.IsType<SolidColorBrush>(window.NotchColorBorder.BorderBrush).Color);
+        Assert.False(window.IdleTemperature.IsVisible);
+        window.WeatherWidgetView.ApplySettings(true);
+        window.WeatherWidgetView.Present(new WeatherInfo { Temperature = -4, WeatherCode = 71 });
+        await WpfFrameWaiter.UntilAsync(() => window.IdleTemperature.IsVisible && window.IdleTemperature.Text == "-4°",
+            "compact forecast visible", ct);
+        Assert.Equal(WeatherConditionFormatter.Icon(71, false), window.IdleWeatherIcon.Text);
+
+        window.CollapsedContent.Visibility = Visibility.Collapsed;
+        Assert.False(window.IdleClock.IsVisible);
+        Assert.False(window.IdleTemperature.IsVisible);
+        window.CollapsedContent.Visibility = Visibility.Visible;
+        Assert.True(window.IdleTemperature.IsVisible);
+        window.WeatherWidgetView.ApplySettings(false);
+        Assert.False(window.IdleTemperature.IsVisible);
+        Assert.True(window.IdleClock.IsVisible);
+
+        settings.IdleWidget = "none";
+        settings.EnableNotchBorder = false;
+        Invoke(window, "ApplyNotchAppearance");
+        Assert.False(window.IdleClock.IsVisible);
+        Assert.False(window.IdleWeather.IsVisible);
+        Assert.False(window.NotchColorBorder.IsVisible);
+    });
+
     [Fact]
     public void ClockStylesAreExclusiveWithoutOpeningCamera() => SharedStaTestRunner.Run(() =>
     {

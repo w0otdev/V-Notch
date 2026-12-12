@@ -14,6 +14,8 @@ internal static unsafe partial class M05Native
 
     internal const uint WeatherFormatDescription = 0;
     internal const uint WeatherFormatLocalizationKey = 1;
+    internal const uint WeatherFormatNightIcon = 2;
+    internal const uint WeatherFormatDayIcon = 3;
 
     internal const uint BtNotifyOpTryShow = 0;
     internal const uint BtNotifyOpMarkDismissed = 1;

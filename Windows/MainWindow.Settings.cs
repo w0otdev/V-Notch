@@ -4,6 +4,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using VNotch.Controllers;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using static VNotch.Services.AnimationPrimitives;
@@ -455,8 +456,25 @@ public partial class MainWindow
         NotchShadowScale.BeginAnimation(ScaleTransform.ScaleYProperty, pulse);
     }
 
+    private void ApplyNotchAppearance()
+    {
+        var appearance = SettingsStoreSafeHandle.ResolveNotchAppearance(_settings);
+        Resources["NotchGradient"] = AccentTheme.Brush((Color)ColorConverter.ConvertFromString(appearance.ActiveFill));
+        Resources["IdleNotchFill"] = AccentTheme.Brush((Color)ColorConverter.ConvertFromString(appearance.Fill));
+        Resources["IdleNotchInk"] = appearance.DarkInk ? AccentTheme.Brush(AccentTheme.ForegroundColor) : UiPalette.PrimaryBrush;
+        NotchColorBorder.BorderBrush = AccentTheme.Brush((Color)ColorConverter.ConvertFromString(appearance.Border));
+        NotchColorBorder.Visibility = _settings.EnableNotchBorder ? Visibility.Visible : Visibility.Collapsed;
+        IdleClock.Visibility = appearance.ShowTime ? Visibility.Visible : Visibility.Collapsed;
+        IdleWeather.Visibility = appearance.ShowWeather ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void ApplyVisualSurfaceSettings(NotchSettings? oldSettings)
     {
+        if (oldSettings == null || oldSettings.IdleWidget != _settings.IdleWidget ||
+            oldSettings.NotchFillColor != _settings.NotchFillColor || oldSettings.NotchStyle != _settings.NotchStyle ||
+            oldSettings.EnableNotchBorder != _settings.EnableNotchBorder || oldSettings.NotchBorderColor != _settings.NotchBorderColor)
+            ApplyNotchAppearance();
+
         if (oldSettings == null || Math.Abs(oldSettings.Opacity - _settings.Opacity) > 0.001)
             ApplyAppearanceOpacity();
 

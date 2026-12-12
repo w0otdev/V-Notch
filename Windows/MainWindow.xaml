@@ -50,6 +50,14 @@
         </Storyboard>
 
         <SolidColorBrush x:Key="NotchGradient" Color="#000000"/>
+        <Style x:Key="NotchSurface" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource NotchGradient}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsVisible, ElementName=IdleWidgets}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource IdleNotchFill}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
         <GradientStopCollection x:Key="NotchHoverStops" po:Freeze="True">
             <GradientStop Color="#28FFFFFF" Offset="0"/>
             <GradientStop Color="#08FFFFFF" Offset="0.65"/>
@@ -71,6 +79,11 @@
             <Setter Property="TextOptions.TextHintingMode" Value="Animated"/>
             <Setter Property="UseLayoutRounding" Value="False"/>
             <Setter Property="SnapsToDevicePixels" Value="False"/>
+        </Style>
+
+        <Style x:Key="IdleWidgetText" TargetType="TextBlock" BasedOn="{StaticResource TitleText}">
+            <Setter Property="Foreground" Value="{DynamicResource IdleNotchInk}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
 
         <Style x:Key="SubtitleText" TargetType="TextBlock">
@@ -870,7 +883,7 @@
                 <Path x:Name="LeftEar"
                       Grid.Column="0"
                       Data="M 0,0 L 11,0 L 11,10 C 11,4.4 6.2,0 0,0 Z"
-                      Fill="{StaticResource NotchGradient}"
+                      Fill="{Binding Background, ElementName=NotchBackground}"
                       Width="11" Height="10"
                       Margin="0,0,-1,0"
                       VerticalAlignment="Top"
@@ -901,7 +914,7 @@
                         </Border>
 
                         <ctrl:NotchLayerBorder x:Name="NotchBackground"
-                                Background="{StaticResource NotchGradient}"
+                                Style="{StaticResource NotchSurface}"
                                 IsHitTestVisible="False"
                                 CornerRadius="0,0,20,20"/>
 
@@ -1793,11 +1806,55 @@
                         </StackPanel>
                     </Grid>
 
-                    <StackPanel x:Name="CollapsedContent"
-                                Orientation="Horizontal"
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center">
-                    </StackPanel>
+                    <Viewbox x:Name="CollapsedContent" Stretch="Uniform" StretchDirection="DownOnly"
+                             VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False">
+                        <Viewbox.Style>
+                            <Style TargetType="Viewbox">
+                                <Setter Property="Margin" Value="8,0"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Visibility, ElementName=PrivacyIndicatorPanel}" Value="Visible">
+                                        <Setter Property="Margin" Value="8,0,40,0"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Viewbox.Style>
+                        <StackPanel x:Name="IdleWidgets" Orientation="Horizontal" FlowDirection="LeftToRight">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Visibility, ElementName=VolumeIndicatorContainer}" Value="Visible">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Visibility, ElementName=ClipboardCopiedText}" Value="Visible">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <ctrl:DigitalClock x:Name="IdleClock" Style="{StaticResource IdleWidgetText}" Visibility="Collapsed"/>
+                            <Grid x:Name="IdleWeather" Visibility="Collapsed"
+                                  DataContext="{Binding CompactWeather, ElementName=WeatherWidgetView}">
+                                <StackPanel Orientation="Horizontal" AutomationProperties.Name="{Binding Condition}">
+                                    <StackPanel.Style>
+                                        <Style TargetType="StackPanel">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Visibility, ElementName=IdleClock}" Value="Visible">
+                                                    <Setter Property="Margin" Value="14,0,0,0"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding}" Value="{x:Null}">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </StackPanel.Style>
+                                    <TextBlock x:Name="IdleWeatherIcon" Style="{StaticResource IdleWidgetText}"
+                                               Text="{Binding Icon}" FontFamily="{StaticResource IconFont}" Margin="0,0,4,0"/>
+                                    <ctrl:NumberFlowText x:Name="IdleTemperature" Style="{StaticResource IdleWidgetText}"
+                                                         Text="{Binding Temperature}"/>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Viewbox>
 
                     <StackPanel x:Name="PrivacyIndicatorPanel"
                                 Orientation="Horizontal"
@@ -2387,7 +2444,7 @@
                           Margin="8,2,8,8"
                           HorizontalAlignment="Center"
                           VerticalAlignment="Top"
-                          Background="{StaticResource NotchGradient}"
+                          Background="{DynamicResource NotchGradient}"
                           ClipToBounds="False"
                           RenderOptions.ClearTypeHint="Auto"
                           UseLayoutRounding="False"
@@ -3638,6 +3695,11 @@
                     </ctrl:GlassClipGrid>
                         </Grid>
                         </Grid>
+                    <ctrl:GlassContourBorder x:Name="NotchColorBorder" Panel.ZIndex="251"
+                                             Visibility="Collapsed" IsHitTestVisible="False"
+                                             CornerRadius="{Binding CornerRadius, ElementName=NotchBorder}"
+                                             PowerFactor="{Binding Path=(ctrl:GlassContourBorder.PowerFactor), ElementName=NotchShadowWrapper}"
+                                             BorderThickness="0.8" Opacity="0.65"/>
                     <Grid x:Name="GreetingOverlay"
                           HorizontalAlignment="Stretch"
                           VerticalAlignment="Stretch"
@@ -3880,7 +3942,7 @@
             <Path x:Name="RightEar"
                   Grid.Column="2"
                   Data="M 11,0 L 0,0 L 0,10 C 0,4.4 4.8,0 11,0 Z"
-                  Fill="{StaticResource NotchGradient}"
+                  Fill="{Binding Background, ElementName=NotchBackground}"
                   Width="11" Height="10"
                   Margin="-1,0,0,0"
                   VerticalAlignment="Top"

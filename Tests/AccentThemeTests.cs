@@ -202,6 +202,48 @@ public sealed class AccentThemeTests
         });
 
     [Fact]
+    public void NotchSwatchesAndCustomColorsPreviewAndReopenIndependently() =>
+        SharedStaTestRunner.Run(() =>
+        {
+            BackgroundTestWindows.EnsureApplicationResources();
+            var service = new RecordingService();
+            var window = new SettingsWindow(new NotchSettings(), service);
+            try
+            {
+                window.IdleWidgetCombo.SelectedValue = "both";
+                window.EnableNotchBorderCheck.IsChecked = true;
+                window.NotchFillInput.Text = "#123abc";
+                window.NotchBorderChoices.Children.OfType<RadioButton>()
+                    .Single(choice => (string)choice.Tag == "teal").IsChecked = true;
+                var preview = window.EditedSettings;
+                Assert.Equal("both", preview.IdleWidget);
+                Assert.False(preview.EnableWeather);
+                Assert.Equal("default", preview.AccentColor);
+                Assert.Equal("#123ABC", preview.NotchFillColor);
+                Assert.Equal("#88B4B5", preview.NotchBorderColor);
+                Assert.True(preview.EnableNotchBorder);
+                window.NotchFillInput.Text = "#oops";
+                Assert.True(window.ApplyWithoutClosingAsync().GetAwaiter().GetResult());
+                Assert.Equal("#123ABC", service.Applied!.NotchFillColor);
+            }
+            finally { window.Close(); }
+
+            var reopened = new SettingsWindow(service.Applied!, service);
+            try
+            {
+                Assert.Equal("both", reopened.IdleWidgetCombo.SelectedValue);
+                Assert.Equal("#123ABC", reopened.NotchFillInput.Text);
+                Assert.Equal("#88B4B5", reopened.NotchBorderInput.Text);
+                Assert.True(reopened.EnableNotchBorderCheck.IsChecked);
+                reopened.EnableNotchBorderCheck.IsChecked = false;
+                var snapshot = reopened.ReadSettingsFromUi();
+                Assert.False(snapshot.EnableNotchBorder);
+                Assert.Equal("#88B4B5", snapshot.NotchBorderColor);
+            }
+            finally { reopened.Close(); }
+        });
+
+    [Fact]
     public void ApplyCommitsColorAndReopeningKeepsTheSelection() =>
         SharedStaTestRunner.Run(() =>
         {
