@@ -1302,10 +1302,12 @@ public partial class SettingsWindow
         _settingsSaveCount++;
         try
         {
-            var (imported, _) = await _settingsAppService.ImportAsync(path, _editSession.Baseline, ct);
+            var (imported, requiresRestart) = await _settingsAppService.ImportAsync(path, _editSession.Baseline, ct);
             _editSession.Commit(imported);
             LoadImportedSettings(imported);
             ApplyPreview(imported);
+            if (requiresRestart) ShowRestartBanner();
+            else HideRestartBanner();
             return true;
         }
         finally { _settingsSaveCount--; }
@@ -1355,9 +1357,6 @@ public partial class SettingsWindow
                     BackupStatusText.Tag = timer;
                     timer.Start();
                 }
-
-                // Show the restart banner so the user can immediately restart and refresh all subsystems
-                ShowRestartBanner();
             }
         }
         catch (Exception ex)
