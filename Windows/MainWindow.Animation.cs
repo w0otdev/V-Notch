@@ -282,8 +282,8 @@ public partial class MainWindow
 
     private void CacheCompactThumbnailRestOffset(object? sender, EventArgs e)
     {
-        if (_isAnimating || _isExpanded || _isMusicExpanded ||
-            MusicCompactContent.Visibility == Visibility.Collapsed ||
+        if (MusicCompactContent.Visibility == Visibility.Collapsed ||
+            _isAnimating || _isExpanded || _isMusicExpanded ||
             !MusicCompactContent.IsArrangeValid || !CompactThumbnailBorder.IsArrangeValid) return;
         if (TryComputeCompactThumbnailRestOffset(out var offset))
         {
