@@ -50,17 +50,17 @@ public partial class MainWindow
             return;
 
         bool atRevealEdge = _notchManager.HoverService.IsPointInTopEdgeRevealZone(point);
-        bool inNotchHoverZone = _notchManager.HoverService.IsPointInHoverZone(point);
-        bool ownedWindowInteractionActive = HasActiveOwnedWindowInteraction();
-        _desktopPointerInHoverZone = inNotchHoverZone;
-        bool interactionActive = IsDesktopNotchInteractionActive();
-
-        if (atRevealEdge || ownedWindowInteractionActive)
+        _desktopPointerInHoverZone = _notchManager.HoverService.IsPointInHoverZone(point);
+        if (atRevealEdge || HasActiveOwnedWindowInteraction())
         {
             CancelScheduledDesktopDemotion();
             PromoteFromDesktopLayer();
+            return;
         }
-        else if (_desktopPromotionPending && !interactionActive)
+
+        if (!_desktopPromotionPending && !_isDesktopEdgePromoted) return;
+        bool interactionActive = HasNotchInteraction(point);
+        if (_desktopPromotionPending && !interactionActive)
         {
             // Allow pointer to move into notch once armed, avoiding frame
             // alternation from immediately cancelling outside the 3px edge strip.
@@ -77,7 +77,10 @@ public partial class MainWindow
         }
     }
 
-    private bool IsDesktopNotchInteractionActive()
+    private bool IsDesktopNotchInteractionActive() =>
+        HasNotchInteraction(null) || HasActiveOwnedWindowInteraction();
+
+    private bool HasNotchInteraction(Point? screenPoint)
     {
         if (IsSystemNotificationBannerActive || IsScreenCaptureActive) return true;
         // Keep the file tray above other windows until the user dismisses it.
@@ -86,24 +89,19 @@ public partial class MainWindow
         if (IsStartupHoldActive(_isGreetingActive, _startupHoldUntilUtc, DateTime.UtcNow))
             return true;
 
-        bool pointerOverNotch = NotchWrapper?.IsMouseOver == true || IsCursorInsideNotchVisual();
-        bool inputCapturedWithin = IsMouseCaptureWithin
-                                   || IsStylusCaptureWithin
-                                   || AreAnyTouchesCapturedWithin;
-        bool ownedWindowInteractionActive = HasActiveOwnedWindowInteraction();
-        bool keyboardFocusActive = HasActiveKeyboardFocusInteraction();
+        if (ShouldKeepDesktopPromotion(_desktopPointerInHoverZone, NotchWrapper?.IsMouseOver == true,
+                IsMouseCaptureWithin || IsStylusCaptureWithin || AreAnyTouchesCapturedWithin,
+                HasActiveKeyboardFocusInteraction(), false))
+            return true;
 
-        return ShouldKeepDesktopPromotion(
-            _desktopPointerInHoverZone,
-            pointerOverNotch,
-            inputCapturedWithin,
-            keyboardFocusActive,
-            ownedWindowInteractionActive);
+        return screenPoint is { } point
+            ? IsScreenPointInsideNotchVisual(new InputMonitorService.POINT { x = (int)point.X, y = (int)point.Y })
+            : IsCursorInsideNotchVisual();
     }
 
     private bool HasActiveKeyboardFocusInteraction() =>
-        DetermineActiveKeyboardFocusInteraction(
-            _isExpanded || _isMusicExpanded,
+        (_isExpanded || _isMusicExpanded) && DetermineActiveKeyboardFocusInteraction(
+            true,
             IsWindowOrOwnedWindowForeground(),
             _overlayWindow.IsKeyboardInputEnabled,
             System.Windows.Input.Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase or
