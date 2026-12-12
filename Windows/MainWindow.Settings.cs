@@ -75,8 +75,6 @@ public partial class MainWindow
         bool sizeChanged = HasNotchGeometryChanged(oldSettings, newSettings);
         bool languageChanged = !string.Equals(newSettings.Language, oldSettings.Language, StringComparison.Ordinal);
         _modeTransitionPending = newSettings.EnableDynamicIslandMode != oldSettings.EnableDynamicIslandMode;
-        bool oldIgnoreAuto = oldSettings.IgnoreYouTubeAutoSubtitles;
-        string oldSubtitlePriority = oldSettings.SubtitlePriority ?? "";
 
         _settings = newSettings.Clone();
         _clipboardHotkey?.Apply(_settings.ClipboardHotkey);
@@ -95,7 +93,7 @@ public partial class MainWindow
         ApplySettings(oldSettings, sizeChanged);
         if (runtimeChanges.Weather)
             WeatherWidgetView.ApplySettings(_settings.EnableWeather && !_settings.EnableLocalOnlyMode && _settings.AllowOnlineWeather);
-        if (runtimeChanges.Subtitles) RefetchSubtitlesIfPriorityChanged(oldSubtitlePriority, oldIgnoreAuto);
+        if (runtimeChanges.Subtitles) RefreshSubtitleSettings();
 
         if (languageChanged)
         {
@@ -148,28 +146,26 @@ public partial class MainWindow
         }
     }
 
-    private void RefetchSubtitlesIfPriorityChanged(string oldSubtitlePriority, bool oldIgnoreAuto)
+    private void RefreshSubtitleSettings()
     {
-        bool priorityChanged = !string.Equals(oldSubtitlePriority, _settings.SubtitlePriority, StringComparison.Ordinal);
-        bool ignoreAutoChanged = oldIgnoreAuto != _settings.IgnoreYouTubeAutoSubtitles;
-        if (!priorityChanged && !ignoreAutoChanged) return;
-
-        VNotch.Services.RuntimeLog.Log("SUBTITLE-PRIORITY",
-            $"Settings changed: priority='{oldSubtitlePriority}' -> '{_settings.SubtitlePriority}', ignoreAuto={_settings.IgnoreYouTubeAutoSubtitles} " +
-            $"hasMedia={_currentMediaInfo != null} videoId='{_lastKnownYouTubeVideoId}'");
-
-        if (string.IsNullOrEmpty(_lastKnownYouTubeVideoId)) return;
-
-        _subtitleRequestKey = null;
         _youtubeSubtitleService.Reset();
-        _lyricsTrackKey = "";
-        _syncedTextSource = SyncedTextSource.None;
-        var refetchInfo = _currentMediaInfo ?? new VNotch.Models.MediaInfo();
-        if (string.IsNullOrEmpty(refetchInfo.YouTubeVideoId))
+        _subtitleRequestKey = null;
+        _subtitleFetchFailureCount = 0;
+        _lastSubtitleFetchFailureTime = DateTime.MinValue;
+        if (_syncedTextSource == SyncedTextSource.YouTubeSubtitles ||
+            _lyricsTrackKey.StartsWith("yt:", StringComparison.Ordinal) ||
+            _lyricsTrackKey.StartsWith("yt-lrc:", StringComparison.Ordinal))
         {
-            refetchInfo.YouTubeVideoId = _lastKnownYouTubeVideoId;
+            _lyricsTrackKey = "";
+            _currentLyrics = null;
+            _syncedTextSource = SyncedTextSource.None;
+            HideLyricsSearchState(immediate: true);
+            HideLyricsWidget();
         }
-        FetchSubtitlesForTrack(refetchInfo, force: true).SafeFireAndForget("SUBTITLES");
+
+        if (CanLoadSubtitles && _currentMediaInfo is { } info &&
+            info.Platform != MediaPlatform.Spotify && IsCurrentTrackYouTube(info))
+            FetchSubtitlesForTrack(info, force: true).SafeFireAndForget("SUBTITLES");
     }
 
     private void RefreshUpdateCheckIfSettingsChanged(NotchSettings oldSettings, NotchSettings newSettings)
@@ -515,22 +511,8 @@ public partial class MainWindow
             }
         }
 
-        if (oldSettings == null || oldSettings.EnableYouTubeSubtitles != _settings.EnableYouTubeSubtitles)
-        {
-            if (!_settings.EnableYouTubeSubtitles)
-            {
-                if (_isLyricsActive && _syncedTextSource == SyncedTextSource.YouTubeSubtitles)
-                {
-                    _lyricsTrackKey = "";
-                    HideLyricsWidget();
-                }
-            }
-            else if (_currentMediaInfo != null && IsCurrentTrackYouTube(_currentMediaInfo) && !_isLyricsActive)
-            {
-                _lyricsTrackKey = "";
-                FetchSubtitlesForTrack(_currentMediaInfo, force: true).SafeFireAndForget("SUBTITLES");
-            }
-        }
+        if (oldSettings == null && CanLoadSubtitles && _currentMediaInfo != null && IsCurrentTrackYouTube(_currentMediaInfo))
+            FetchSubtitlesForTrack(_currentMediaInfo, force: true).SafeFireAndForget("SUBTITLES");
 
         bool smartCropChanged = oldSettings == null || oldSettings.EnableSmartCrop != _settings.EnableSmartCrop;
         if (smartCropChanged)
