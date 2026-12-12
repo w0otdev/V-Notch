@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -19,9 +20,10 @@ use vnotch_core::updater::{
 
 use super::win32::Win32FileReplacer;
 
-const ANNOUNCEMENTS_USER_AGENT: &str = "V-Notch/2.6.0";
+const ANNOUNCEMENTS_USER_AGENT: &str = "V-Notch/2.6.1";
 const FETCH_TIMEOUT_SECS: u64 = 15;
 const MAX_REDIRECT_HOPS: usize = 3;
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Request payload for [`fetch_unseen_announcements`].
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -79,12 +81,29 @@ pub fn fetch_unseen_announcements(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mut cache = cache_path.map_or_default(load_cache);
+    let cache = {
+        let _guard = CACHE_LOCK.lock();
+        cache_path.map_or_default(load_cache)
+    };
     let now_s = current_unix_seconds();
     if !req.force_refresh && cache.is_fresh(now_s, ANNOUNCEMENTS_CACHE_TTL_SECS) {
         return Ok(build_response(&cache, true));
     }
     let outcome = fetch_discussions_html(url, cache.etag.as_deref())?;
+    finish_fetch(cache_path, cache, outcome, now_s)
+}
+
+fn finish_fetch(
+    cache_path: Option<&str>,
+    mut cache: AnnouncementsCache,
+    outcome: FetchOutcome,
+    now_s: i64,
+) -> Result<FetchAnnouncementsResponse, VnCoreError> {
+    let _guard = CACHE_LOCK.lock();
+    // A dismissal may finish while the network request is in flight.
+    if let Some(path) = cache_path {
+        cache = load_cache(path);
+    }
     let from_cache = apply_fetch_outcome(&mut cache, outcome, now_s);
     if let Some(path) = cache_path {
         save_cache(path, &cache)?;
@@ -101,6 +120,7 @@ pub fn mark_announcements_seen(req: &MarkAnnouncementsSeenRequest) -> Result<u32
     if path.is_empty() {
         return Err(VnCoreError::InvalidArg("cachePath must not be empty"));
     }
+    let _guard = CACHE_LOCK.lock();
     let mut cache = load_cache(path);
     cache.seen_ids =
         merge_seen_announcement_ids(&cache.seen_ids, &req.ids, MAX_SEEN_ANNOUNCEMENT_IDS);
@@ -265,4 +285,58 @@ fn current_unix_seconds() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_dismissals_and_fetch_commit_preserve_seen_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "vnotch-announcements-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir
+            .join("announcements-cache.json")
+            .to_string_lossy()
+            .into_owned();
+        dismiss_announcements_concurrently(&path);
+        // The fetch began before these dismissals and must reload the cache before committing.
+        finish_fetch(
+            Some(&path),
+            AnnouncementsCache::default(),
+            FetchOutcome::NotModified,
+            current_unix_seconds(),
+        )
+        .unwrap();
+        let cache = load_cache(&path);
+        assert_eq!(cache.seen_ids.len(), 8);
+        for id in 0..8 {
+            assert!(cache.seen_ids.contains(&format!("discussion:{id}")));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn dismiss_announcements_concurrently(path: &str) {
+        let barrier = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            for id in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    mark_announcements_seen(&MarkAnnouncementsSeenRequest {
+                        cache_path: path.to_owned(),
+                        ids: vec![format!("discussion:{id}")],
+                    })
+                    .unwrap();
+                });
+            }
+        });
+    }
 }

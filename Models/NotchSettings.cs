@@ -190,13 +190,10 @@ public partial class NotchSettings : IJsonOnDeserialized
     public bool EnableSpotifyLyrics { get; set; } = true;
     public string LyricsProviderPriority { get; set; } = VNotch.Services.LyricsProviderOrder.Default;
 
-    public bool EnableSpotifyCanvas { get; set; } = false;
-    public int SpotifyCanvasConsentVersion { get; set; } = 0;
+    public bool EnableSpotifyCanvas { get; set; } = true;
+    public int SpotifyCanvasConsentVersion { get; set; } = Services.SpotifyCanvasConsent.CurrentNoticeVersion;
 
     public double SpotifyCanvasBrightness { get; set; } = 0.7;
-
-    [JsonConverter(typeof(VNotch.Services.DpapiJsonConverter))]
-    public string SpotifySpDc { get; set; } = "";
 
     public bool EnableYouTubeSubtitles { get; set; } = true;
     public bool IgnoreYouTubeAutoSubtitles { get; set; } = true;
@@ -230,7 +227,7 @@ public partial class NotchSettings : IJsonOnDeserialized
     public bool EnableLocalOnlyMode { get; set; } = false;
     public bool AllowOnlineAi { get; set; } = true;
     public bool AllowOnlineSubtitles { get; set; } = true;
-    public bool AllowOnlineCanvas { get; set; } = false;
+    public bool AllowOnlineCanvas { get; set; } = true;
     public bool AllowOnlineWeather { get; set; } = true;
     public bool SaveAiChatHistory { get; set; } = true;
     public bool AutoCheckUpdates { get; set; } = true;
@@ -247,6 +244,7 @@ public partial class NotchSettings : IJsonOnDeserialized
 
     public void OnDeserialized()
     {
+        ExtensionData?.Remove("SpotifySpDc");
         if (SettingsVersion <= Services.SettingsMigrator.CurrentVersion)
             ExtensionData = null;
     }
@@ -349,6 +347,7 @@ public partial class NotchSettings : IJsonOnDeserialized
         clone.ExtensionData = ExtensionData != null
             ? new Dictionary<string, JsonElement>(ExtensionData, StringComparer.Ordinal)
             : null;
+        clone.ExtensionData?.Remove("SpotifySpDc");
         return clone;
     }
 

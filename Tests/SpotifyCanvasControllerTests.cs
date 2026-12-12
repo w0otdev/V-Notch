@@ -17,8 +17,7 @@ public sealed class SpotifyCanvasControllerTests
     {
         EnableSpotifyCanvas = true,
         AllowOnlineCanvas = true,
-        SpotifyCanvasConsentVersion = SpotifyCanvasConsent.CurrentNoticeVersion,
-        SpotifySpDc = "dummy_sp_dc_cookie"
+        SpotifyCanvasConsentVersion = SpotifyCanvasConsent.CurrentNoticeVersion
     };
 
     private sealed class FakeSpotifyCanvasPresenter : ISpotifyCanvasPresenter
@@ -88,6 +87,23 @@ public sealed class SpotifyCanvasControllerTests
         return new SpotifyCanvasService(
             Path.Combine(Path.GetTempPath(), "vnotch-canvas-ctrl-" + Guid.NewGuid().ToString("N")),
             privacy);
+    }
+
+    [Fact]
+    public void UpdateTrack_WhenOptedInWithoutSpotifyCookie_StartsLookup()
+    {
+        var settings = OptedInSettings();
+        using var service = CreateTestService(settings);
+        using var controller = new SpotifyCanvasController(service, new FakeSpotifyCanvasPresenter(), action => action());
+        controller.UpdateSettings(settings);
+        controller.SetSurfaceVisibility(true);
+
+        controller.UpdateTrack("Track", "Artist", TimeSpan.FromMinutes(3), MediaPlatform.Spotify, isPlaying: true);
+
+        Assert.True(controller.HasPendingFetch);
+        controller.UpdateSettings(new NotchSettings { EnableSpotifyCanvas = false, AllowOnlineCanvas = false });
+        Assert.False(controller.HasPendingFetch);
+        Assert.Null(controller.CurrentUri);
     }
 
     [Fact]
@@ -166,7 +182,7 @@ public sealed class SpotifyCanvasControllerTests
         controller.SetSurfaceVisibility(true);
         controller.UpdateTrack("Track", "Artist", TimeSpan.FromMinutes(3), MediaPlatform.Spotify, isPlaying: true);
 
-        controller.UpdateSettings(new NotchSettings { SpotifyCanvasBrightness = 0.8 });
+        controller.UpdateSettings(new NotchSettings { EnableSpotifyCanvas = false, AllowOnlineCanvas = false, SpotifyCanvasBrightness = 0.8 });
 
         Assert.Null(controller.CurrentUri);
         Assert.False(controller.HasPendingFetch);
@@ -258,7 +274,7 @@ public sealed class SpotifyCanvasControllerTests
         denied.EnableLocalOnlyMode = true;
         using var service = CreateTestService(denied);
 
-        Uri? result = await service.FetchCanvasAsync("Track", "Artist", TimeSpan.FromMinutes(3), "dummy_sp_dc");
+        Uri? result = await service.FetchCanvasAsync("Track", "Artist", TimeSpan.FromMinutes(3));
         Assert.Null(result);
     }
 }

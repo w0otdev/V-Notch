@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.IO;
 using System.Text.Json;
 using VNotch.Interop;
 
@@ -10,15 +9,17 @@ namespace VNotch.Services;
 /// </summary>
 public sealed class SpotifyCanvasService : IDisposable
 {
+    private const int MaxVideoBytes = 16 * 1024 * 1024;
     private readonly object _handleLock = new();
     private readonly NetworkPrivacy _privacy;
     private readonly SpotifyCanvasSafeHandle _handle;
     private readonly IDisposable _subscription;
     private readonly ConcurrentDictionary<ulong, TaskCompletionSource<Uri?>> _pendingJobs = new();
+    private CanvasMemoryStream? _playback;
     private int _disposed;
 
     public SpotifyCanvasService()
-        : this(Path.Combine(AppPaths.LocalAppDataRoot, "CanvasMedia"), NetworkPrivacy.Current)
+        : this(string.Empty, NetworkPrivacy.Current)
     {
     }
 
@@ -33,7 +34,6 @@ public sealed class SpotifyCanvasService : IDisposable
         string trackName,
         string artistName,
         TimeSpan duration,
-        string? spDcCookie,
         CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0 ||
@@ -67,9 +67,7 @@ public sealed class SpotifyCanvasService : IDisposable
                         trackIdOrUri: null,
                         durationMs,
                         consentGranted: canvasAllowed,
-                        featureEnabled: canvasAllowed,
-                        bearerToken: null,
-                        sessionCookie: spDcCookie);
+                        featureEnabled: canvasAllowed);
                 }
             },
             id => _pendingJobs[id] = tcs);
@@ -91,7 +89,34 @@ public sealed class SpotifyCanvasService : IDisposable
 
         try
         {
-            return await tcs.Task.ConfigureAwait(false);
+            Uri? remote = await tcs.Task.ConfigureAwait(false);
+            if (remote == null) return null;
+            if (remote.Scheme != Uri.UriSchemeHttps || remote.Host != "canvaz.scdn.co" ||
+                !remote.IsDefaultPort || !string.IsNullOrEmpty(remote.UserInfo))
+            {
+                throw new InvalidOperationException("Canvas lookup returned an untrusted media URL.");
+            }
+
+            using var permitted = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+                _privacy.Acquire(NetworkFeature.Canvas));
+            byte[] video = await DownloadSafeHandle.DownloadAsync(remote.AbsoluteUri, 15000, MaxVideoBytes,
+                permitted.Token).ConfigureAwait(false);
+            permitted.Token.ThrowIfCancellationRequested();
+            var playback = new CanvasMemoryStream(video);
+            CanvasMemoryStream? previous;
+            lock (_handleLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || permitted.IsCancellationRequested)
+                {
+                    playback.Dispose();
+                    permitted.Token.ThrowIfCancellationRequested();
+                    return null;
+                }
+                previous = _playback;
+                _playback = playback;
+            }
+            previous?.Dispose();
+            return playback.Source;
         }
         finally
         {
@@ -106,7 +131,18 @@ public sealed class SpotifyCanvasService : IDisposable
             if (Volatile.Read(ref _disposed) == 0)
             {
                 _handle.ClearCache();
+                _playback?.Dispose();
+                _playback = null;
             }
+        }
+    }
+
+    internal void ReleasePlayback()
+    {
+        lock (_handleLock)
+        {
+            _playback?.Dispose();
+            _playback = null;
         }
     }
 
@@ -128,6 +164,8 @@ public sealed class SpotifyCanvasService : IDisposable
 
         lock (_handleLock)
         {
+            _playback?.Dispose();
+            _playback = null;
             _handle.Dispose();
         }
     }

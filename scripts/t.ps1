@@ -27,6 +27,15 @@ try {
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
 
     if (-not $NoBuild) {
+        & cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi --features test-hooks --target-dir rust/target/test-hooks
+        if ($LASTEXITCODE -ne 0) { throw "Native test hooks build failed with exit code $LASTEXITCODE" }
+        $hookCandidates = @(
+            'rust/target/test-hooks/x86_64-pc-windows-msvc/release/vnotch_rust.dll',
+            'rust/target/test-hooks/release/vnotch_rust.dll'
+        )
+        $hookArtifact = $hookCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if (-not $hookArtifact) { throw 'Missing native test hooks DLL.' }
+        $hookArtifact = (Resolve-Path -LiteralPath $hookArtifact).Path
         $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
         $buildArgs = @(
             "build", $testProject,
@@ -37,6 +46,7 @@ try {
             "-p:RunAnalyzers=false",
             "-p:EnforceCodeStyleInBuild=false",
             "-p:SkipShaderCompile=true"
+            "-p:VNotchTestRustArtifactPath=$hookArtifact"
         )
 
         Write-Host "[t] Incremental build..." -ForegroundColor Cyan

@@ -35,6 +35,39 @@ class PipelineChecks(unittest.TestCase):
             "--tests" in args or ("--test" in args and args[args.index("--test") + 1] == "native_download")
         ) for args in ffi), "native_download must run before the native artifact is uploaded")
 
+    def test_desktop_ci_uses_separate_production_and_test_artifacts(self):
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/desktop-integration.yml"
+        workflow = path.read_text(encoding="utf-8")
+        self.assertIn("VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll", workflow)
+        self.assertIn("VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll", workflow)
+        steps = [[line.strip() for line in step.splitlines()] for step in workflow.split("\n      - ")]
+        for artifact, directory in (("tested-native", "native"), ("tested-native-hooks", "native-hooks")):
+            with self.subTest(artifact=artifact):
+                download = next(step for step in steps if f"name: {artifact}" in step)
+                self.assertTrue(any(line.startswith("uses: actions/download-artifact@") for line in download))
+                self.assertIn("if: ${{ steps.reuse.outputs.hit != 'true' && (inputs.use-tested-native) }}", download)
+                self.assertIn(f"path: artifacts/{directory}", download)
+
+    def test_desktop_standalone_builds_hooks_in_an_isolated_directory(self):
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/desktop-integration.yml"
+        steps = path.read_text(encoding="utf-8").split("\n      - ")
+        production = next(step for step in steps if step.startswith("name: Build Rust native artifacts for standalone run\n"))
+        hooks = next(step for step in steps if step.startswith("name: Build isolated native test hooks for standalone run\n"))
+        self.assertNotIn("--features test-hooks", production)
+        self.assertIn("if: ${{ steps.reuse.outputs.hit != 'true' && (!inputs.use-tested-native) }}", hooks)
+        self.assertIn("--features test-hooks --target-dir rust/target/test-hooks", hooks)
+        for target in ("release", "x86_64-pc-windows-msvc/release"):
+            self.assertIn(f"rust/target/test-hooks/{target}/vnotch_rust.dll", hooks)
+        self.assertIn("Copy-Item -LiteralPath $source -Destination artifacts/native-hooks/vnotch_rust.dll", hooks)
+
+    def test_desktop_checks_the_copied_test_dll_before_running_tests(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/desktop-integration.yml").read_text(encoding="utf-8")
+        command = "python .github/scripts/check_ffi_exports.py --dll Tests/bin/Release/net10.0-windows10.0.19041.0/win-x64/vnotch_rust.dll --test-hooks"
+        self.assertIn(command, workflow)
+        self.assertLess(workflow.index("dotnet build V-Notch.sln"), workflow.index(command))
+        self.assertLess(workflow.index(command), workflow.index("dotnet test Tests/VNotch.Tests.csproj"))
+
     def test_known_docs_can_skip_windows(self):
         self.assertFalse(needs_windows(["README.md", "docs/setup.md"]))
         self.assertFalse(needs_windows(["README.md", "docs\\setup.md"]))

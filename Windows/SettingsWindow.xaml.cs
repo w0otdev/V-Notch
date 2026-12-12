@@ -288,9 +288,9 @@ public partial class SettingsWindow : Window
         UpdateLyricsProviderButtonStates();
         BrightenDarkLyricsBackgroundCheck.IsChecked = _settings.BrightenDarkLyricsBackground;
         UpdateLyricsDependentControls(_settings.EnableSpotifyLyrics);
-        EnableSpotifyCanvasCheck.IsChecked = _settings.EnableSpotifyCanvas;
+        EnableSpotifyCanvasCheck.IsChecked = _settings.EnableSpotifyCanvas && _settings.AllowOnlineCanvas &&
+            SpotifyCanvasConsent.HasAccepted(_settings);
         UpdateSpotifyCanvasDependentControls();
-        UpdateSpotifyCanvasConnectionStatus();
         EnableYouTubeSubtitlesCheck.IsChecked = _settings.EnableYouTubeSubtitles;
         IgnoreYouTubeAutoSubtitlesCheck.IsChecked = _settings.IgnoreYouTubeAutoSubtitles;
         UpdateYouTubeSubtitlesDependentControls(_settings.EnableYouTubeSubtitles);
@@ -558,11 +558,6 @@ public partial class SettingsWindow : Window
         EnableSpotifyCanvasHint.Text = Loc.Get("settings.enableSpotifyCanvas.hint");
         SpotifyCanvasBrightnessSlider.Label = Loc.Get("settings.spotifyCanvasBrightness");
         SpotifyCanvasBrightnessSlider.Description = Loc.Get("settings.spotifyCanvasBrightness.hint");
-        SpotifyCanvasAccountLabel.Text = Loc.Get("settings.spotifyCanvasAccount");
-        SpotifyCanvasAccountHint.Text = Loc.Get("settings.spotifyCanvasAccount.hint");
-        SpotifyConnectButton.Content = Loc.Get("settings.spotifyCanvas.connect");
-        SpotifyDisconnectButton.Content = Loc.Get("settings.spotifyCanvas.disconnect");
-        if (!fromLoad) UpdateSpotifyCanvasConnectionStatus();
         EnableYouTubeSubtitlesLabel.Text = Loc.Get("settings.enableYouTubeSubtitles");
         if (YouTubeSubtitlesExperimentalBadge != null) YouTubeSubtitlesExperimentalBadge.Text = Loc.Get(LocKeyBadgeExperimental);
         EnableYouTubeSubtitlesHint.Text = Loc.Get("settings.enableYouTubeSubtitles.hint");

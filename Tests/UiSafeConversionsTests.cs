@@ -165,13 +165,6 @@ public sealed class UiSafeConversionsTests
     [Fact]
     public void WindowPlacementAndManifestEntryValidatorsMatchParity()
     {
-        var region = SpotifyLoginWindow.CalculateRoundedWindowRegion(420, 640, 1.5);
-        Assert.Equal(27, region.Left);
-        Assert.Equal(27, region.Top);
-        Assert.Equal(603, region.Right);
-        Assert.Equal(933, region.Bottom);
-        Assert.Equal(72, region.CornerDiameter);
-
         var clamped = TranslationWindow.ClampPlacement(
             new Rect(100, 950, 80, 24),
             new Rect(0, 0, 1920, 1000),

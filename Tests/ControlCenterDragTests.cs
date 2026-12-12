@@ -155,6 +155,8 @@ public sealed class ControlCenterDragTests
             var store = Field<ISettingsService>(window, "_settingsService");
             await WpfFrameWaiter.UntilAsync(() => store.Load().ControlCenterOrder == string.Join(',', full), "control center order saved", ct);
             Assert.All(Controls(window), cell => Assert.Equal(zIndexes[cell.Control], Panel.GetZIndex(cell.Control)));
+            // Battery updates can re-enable motion; saving the order does not await the slide.
+            await WpfFrameWaiter.UntilAsync(() => Offsets(window).All(offset => offset.X == 0), "control center drop settled", ct);
             Assert.All(Offsets(window), offset => Assert.Equal(0, offset.X));
             Capture(window.StatusBar, $"notch-{language}-{reverse}-{hideNetwork}-{aiUsage}");
         }
@@ -192,6 +194,7 @@ public sealed class ControlCenterDragTests
             Assert.False(Field<bool>(window, "_isControlCenterDragging"));
             Assert.Equal(before, Settings(window).ControlCenterOrder);
             Assert.True(Field<NotchTransitionCoordinator>(window, "_transitionCoordinator").IsExpanded);
+            await WpfFrameWaiter.UntilAsync(() => Offsets(window).All(offset => offset.X == 0), "cancelled control center drag settled", ct);
             Assert.All(Offsets(window), offset => Assert.Equal(0, offset.X));
         }
         finally { AnimationConfig.SetReduceMotion(reduced); }

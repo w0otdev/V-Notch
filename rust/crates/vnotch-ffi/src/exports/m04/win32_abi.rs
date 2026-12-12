@@ -330,7 +330,8 @@ pub extern "system" fn vn_win32_get_display_frequency_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_hz)?;
-        let name = read_utf8(device_utf8, device_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let name = unsafe { read_utf8(device_utf8, device_len) }?;
         let wide;
         let opt = if name.is_empty() {
             None
@@ -854,8 +855,10 @@ pub extern "system" fn vn_win32_create_hard_link_utf8(
     ffi_guard(|| {
         write_opt_i32(out_last_error, 0)?;
         let r = read_req(req)?;
-        let dest = read_utf8(r.first_utf8, r.first_len)?;
-        let existing = read_utf8(r.second_utf8, r.second_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let dest = unsafe { read_utf8(r.first_utf8, r.first_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let existing = unsafe { read_utf8(r.second_utf8, r.second_len) }?;
         let dest_nul = utf8_to_wide_nul(dest, true)?;
         let existing_nul = utf8_to_wide_nul(existing, true)?;
         match create_hard_link(&dest_nul, &existing_nul) {
@@ -878,7 +881,8 @@ pub extern "system" fn vn_process_image_path_equals_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_equal)?;
-        let expected = read_utf8(expected_utf8, expected_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let expected = unsafe { read_utf8(expected_utf8, expected_len) }?;
         if expected.is_empty() || expected.contains('\0') {
             return Err(VnStatus::InvalidArg);
         }
@@ -899,7 +903,8 @@ pub extern "system" fn vn_file_create_delete_on_close_utf8(
     ffi_guard(|| {
         ensure_out_ptr(out_handle)?;
         write_opt_i32(out_last_error, 0)?;
-        let path = read_utf8(path_utf8, path_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let path = unsafe { read_utf8(path_utf8, path_len) }?;
         let nul = utf8_to_wide_nul(path, true)?;
         match create_delete_on_close_file(&nul) {
             Ok(h) => write_out(out_handle, h as i64),
@@ -920,7 +925,8 @@ pub extern "system" fn vn_win32_find_window_utf8(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_hwnd)?;
-        let class_name = read_utf8(class_utf8, class_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let class_name = unsafe { read_utf8(class_utf8, class_len) }?;
         let nul = utf8_to_wide_nul(class_name, true)?;
         write_out(out_hwnd, find_window_by_class(&nul))
     })

@@ -40,10 +40,7 @@ public static class Loc
             }
         });
 
-    public static void ReleaseTranslationIndex()
-    {
-        // Reverse translation index is managed and evicted inside Rust LocaleService.
-    }
+    public static void ReleaseTranslationIndex() => _handle.ReleaseTranslationIndex();
 
     public static void SetLanguage(string language)
     {

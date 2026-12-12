@@ -12,6 +12,7 @@ internal static class UiPalette
     public static readonly SolidColorBrush SecondaryBrush = CreateBrush(SecondaryColor);
     public static readonly SolidColorBrush TertiaryBrush = CreateBrush(TertiaryColor);
     public static readonly SolidColorBrush IconBrush = TertiaryBrush;
+    public static readonly SolidColorBrush ButtonSurfaceBrush = CreateBrush(Color.FromArgb(0x18, 255, 255, 255));
 
     private static SolidColorBrush CreateBrush(Color color)
     {

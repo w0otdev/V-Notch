@@ -116,7 +116,10 @@ pub(crate) fn read_req<T: Copy>(req: *const T) -> Result<T, VnStatus> {
     Ok(unsafe { ptr::read(req) })
 }
 
-pub(crate) fn read_utf8<'a>(ptr_u8: *const u8, len: u32) -> Result<&'a str, VnStatus> {
+///
+/// # Safety
+/// Non-empty input must be readable and immutable for the returned borrow lifetime.
+pub(crate) unsafe fn read_utf8<'a>(ptr_u8: *const u8, len: u32) -> Result<&'a str, VnStatus> {
     if len == 0 {
         return Ok("");
     }
@@ -128,14 +131,21 @@ pub(crate) fn read_utf8<'a>(ptr_u8: *const u8, len: u32) -> Result<&'a str, VnSt
     std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
 }
 
-pub(crate) fn read_opt_utf8<'a>(ptr_u8: *const u8, len: u32) -> Result<Option<&'a str>, VnStatus> {
+///
+/// # Safety
+/// Non-empty input must be readable and immutable for the returned borrow lifetime.
+pub(crate) unsafe fn read_opt_utf8<'a>(
+    ptr_u8: *const u8,
+    len: u32,
+) -> Result<Option<&'a str>, VnStatus> {
     if ptr_u8.is_null() {
         if len != 0 {
             return Err(VnStatus::InvalidArg);
         }
         return Ok(None);
     }
-    read_utf8(ptr_u8, len).map(Some)
+    // SAFETY: The caller guarantees readable, immutable input for the returned borrow lifetime.
+    unsafe { read_utf8(ptr_u8, len) }.map(Some)
 }
 
 pub(crate) fn write_out<T>(out: *mut T, value: T) -> Result<(), VnStatus> {
@@ -143,4 +153,20 @@ pub(crate) fn write_out<T>(out: *mut T, value: T) -> Result<(), VnStatus> {
     // SAFETY: `out` is verified non-null and aligned for `T`.
     unsafe { ptr::write(out, value) };
     Ok(())
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn utf8_reader_checks_empty_null_and_encoding() {
+        // SAFETY: Rejected null inputs are never dereferenced; byte literals have static storage.
+        unsafe {
+            assert_eq!(read_utf8(std::ptr::null(), 0), Ok(""));
+            assert_eq!(read_utf8(std::ptr::null(), 1), Err(VnStatus::InvalidArg));
+            assert_eq!(read_utf8(b"\xff".as_ptr(), 1), Err(VnStatus::InvalidArg));
+            assert_eq!(read_utf8(b"text".as_ptr(), 4), Ok("text"));
+        }
+    }
 }

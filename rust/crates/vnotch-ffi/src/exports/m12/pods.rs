@@ -2,6 +2,40 @@
 
 use core::mem::{align_of, size_of};
 
+/// Capture blur dimensions and radii for `vn_glass_blur_frame_v3` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnGlassBlurFrameReq {
+    /// Caller-owned blur radii, readable for `passes` elements.
+    pub radii: *const i32,
+    /// BGRA frame width in pixels.
+    pub width: i32,
+    /// BGRA frame height in pixels.
+    pub height: i32,
+    /// Number of blur passes.
+    pub passes: i32,
+    /// Explicit zero padding.
+    pub reserved: u32,
+}
+const _: () = assert!(size_of::<VnGlassBlurFrameReq>() == 24);
+const _: () = assert!(align_of::<VnGlassBlurFrameReq>() == 8);
+
+/// Extended optics for `vn_glass_build_refraction_map_v4` (168 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VnGlassMapRequestV4 {
+    /// Base refraction map geometry.
+    pub params: VnGlassMapParamsV2,
+    /// Superellipse power factor.
+    pub power_factor: f64,
+    /// Non-zero anchors distortion to the top center.
+    pub anchor_top_center: u8,
+    /// Explicit zero padding.
+    pub reserved: [u8; 7],
+}
+const _: () = assert!(size_of::<VnGlassMapRequestV4>() == 168);
+const _: () = assert!(align_of::<VnGlassMapRequestV4>() == 8);
+
 /// Native frame geometry + 32x4 lens constants matching `VnGpuFrame` (536 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

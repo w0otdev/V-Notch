@@ -741,6 +741,62 @@ public sealed class M11_TranslationBaselineTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("completed")]
+    [InlineData("cancelled")]
+    public async Task JobEventsWaitUntilSubmissionPublishesTheJob(string kind)
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var enteredSubmit = new ManualResetEventSlim();
+        using var releaseSubmit = new ManualResetEventSlim();
+        using var enteredDispatch = new ManualResetEventSlim();
+        using var handle = TranslationEngineSafeHandle.Create(1);
+        using var engine = new RustTranslationEngine(new TranslationModelStore(CreateSubDir("job-race")));
+        var ev = new TranslationEngineSafeHandle.EngineEventDto(
+            kind, 42, null, "{}", null, null, null, null, null, null);
+        Task<string> job = Task.Run(() => engine.SubmitAndAwaitJobAsync(handle, () =>
+        {
+            enteredSubmit.Set();
+            releaseSubmit.Wait(cancellation.Token);
+            return new TranslationEngineSafeHandle.SubmitOutcome(42, null);
+        }, default, cancellation.Token));
+        Task delivery = Task.CompletedTask;
+        try
+        {
+            await Task.Run(() => enteredSubmit.Wait(cancellation.Token));
+            delivery = Task.Run(() =>
+            {
+                enteredDispatch.Set();
+                engine.DispatchEvent(ev);
+            });
+            await Task.Run(() => enteredDispatch.Wait(cancellation.Token));
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                delivery.WaitAsync(TimeSpan.FromMilliseconds(100), cancellation.Token));
+            releaseSubmit.Set();
+            await delivery.WaitAsync(cancellation.Token);
+            if (kind == "completed") Assert.Equal("{}", await job.WaitAsync(cancellation.Token));
+            else await Assert.ThrowsAnyAsync<OperationCanceledException>(() => job);
+        }
+        finally
+        {
+            releaseSubmit.Set();
+            cancellation.Cancel();
+            try { await job; }
+            catch (OperationCanceledException) { }
+            await delivery;
+        }
+    }
+
+    [Fact]
+    public async Task CachedSubmissionCompletesWithoutWaitingForAnEvent()
+    {
+        using var handle = TranslationEngineSafeHandle.Create(1);
+        using var engine = new RustTranslationEngine(new TranslationModelStore(CreateSubDir("job-cache")));
+        string result = await engine.SubmitAndAwaitJobAsync(handle,
+            () => new TranslationEngineSafeHandle.SubmitOutcome(0, "cached"), default, CancellationToken.None);
+        Assert.Equal("cached", result);
+    }
+
     [Fact]
     public void Abi22SafeHandles_RoundTripErrorPathsAndLeakCheck()
     {

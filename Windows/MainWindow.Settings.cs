@@ -53,7 +53,8 @@ public partial class MainWindow
             {
                 SetAvailableUpdate(update);
             }
-            SettingsPreparation.Schedule();
+            // Prepare again on hover/focus intent, not while returning to compact idle.
+            ServicePrewarmer.ScheduleWorkingSetTrim();
         };
 
         settingsWindow.Owner = this;

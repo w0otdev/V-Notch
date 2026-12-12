@@ -58,6 +58,9 @@ internal sealed unsafe partial class SpotlightEngineHandle : VNotchSafeHandle
     private static partial int vn_spotlight_engine_cancel_query(long handle);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_spotlight_engine_cancel_query_generation(long handle, ulong generation);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_spotlight_engine_record_launch(
         long handle,
         byte* launchJsonUtf8,
@@ -206,6 +209,14 @@ internal sealed unsafe partial class SpotlightEngineHandle : VNotchSafeHandle
             NativeResult.RequireSuccess(
                 vn_spotlight_engine_cancel_query(rawHandle),
                 nameof(vn_spotlight_engine_cancel_query)));
+    }
+
+    internal void CancelQuery(ulong generation)
+    {
+        WithHandle(rawHandle =>
+            NativeResult.RequireSuccess(
+                vn_spotlight_engine_cancel_query_generation(rawHandle, generation),
+                nameof(vn_spotlight_engine_cancel_query_generation)));
     }
 
     internal void RecordLaunch(string launchJson)

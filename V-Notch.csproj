@@ -8,8 +8,8 @@
     <UseWPF>true</UseWPF>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <DisableImplicitNuGetFallbackFolder>true</DisableImplicitNuGetFallbackFolder>
-    <!-- Audit snapshots are not application source, XAML pages, or resources. -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);artifacts\**\*;.cache\**\*;Tests\**\*;Tools\**\*;rust\**\*</DefaultItemExcludes>
+    <!-- Audit snapshots and test reports are not application source, XAML pages, or resources. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);artifacts\**\*;.cache\**\*;TestResults\**\*;Tests\**\*;Tools\**\*;rust\**\*</DefaultItemExcludes>
 
     <CETCompat>false</CETCompat>
 
@@ -38,13 +38,14 @@
     <!-- Native libraries are already deployed beside the app. Avoid extracting
          another per-version copy, and share runtime DLLs with the uninstaller. -->
     <IncludeNativeLibrariesForSelfExtract>false</IncludeNativeLibrariesForSelfExtract>
-    <!-- Reduce the installed single-file executable without trimming WPF,
-         reflection, COM interop or CPU/GPU translation backends. -->
-    <EnableCompressionInSingleFile Condition="'$(Configuration)' == 'Release' And '$(SelfContained)' == 'true'">true</EnableCompressionInSingleFile>
+    <!-- NSIS/7-Zip compresses the payload once. Inner assembly compression
+         worsens setup compression and requires private decompression buffers
+         instead of memory-mapping assemblies from the installed executable. -->
+    <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
     <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
-    <Version>2.6.0</Version>
-    <AssemblyVersion>2.6.0.0</AssemblyVersion>
-    <FileVersion>2.6.0.0</FileVersion>
+    <Version>2.6.1</Version>
+    <AssemblyVersion>2.6.1.0</AssemblyVersion>
+    <FileVersion>2.6.1.0</FileVersion>
     <Authors>w0otdev, viper1aa</Authors>
     <Company>V-Notch</Company>
     <Product>V-Notch</Product>
@@ -71,14 +72,6 @@
     <PackageReference Include="LLamaSharp.Backend.Cpu" Version="0.27.0" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
     <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" GeneratePathProperty="true" ExcludeAssets="compile;runtime" />
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4078.44" />
-    <PackageReference Include="Vortice.Direct3D9" Version="3.8.3" />
-    <!-- Unreachable transitive managed packages excluded cleanly from .deps.json and single-file bundle -->
-    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.5" PrivateAssets="all" ExcludeAssets="all" />
-    <PackageReference Include="Microsoft.Bcl.Memory" Version="10.0.5" PrivateAssets="all" ExcludeAssets="all" />
-    <PackageReference Include="SharpGen.Runtime.COM" Version="2.4.2-beta" PrivateAssets="all" ExcludeAssets="all" />
-    <PackageReference Include="System.Interactive.Async" Version="7.0.0" PrivateAssets="all" ExcludeAssets="all" />
-    <PackageReference Include="System.Linq.Async" Version="7.0.0" PrivateAssets="all" ExcludeAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
@@ -205,26 +198,11 @@ public sealed class MinifyLocaleJsonTask : Task
       <Content Update="@(Content)" Condition="$([System.String]::Copy('%(Content.Identity)').Contains('LLamaSharpRuntimes'))" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     </ItemGroup>
   </Target>
-  <Target Name="ExcludeWebView2WinFormsPackageAssets" AfterTargets="ResolvePackageAssets" BeforeTargets="ResolveLockFileReferences;ResolveLockFileCopyLocalFiles">
-    <ItemGroup>
-      <ResolvedCompileFileDefinitions Remove="@(ResolvedCompileFileDefinitions)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
-      <RuntimeCopyLocalItems Remove="@(RuntimeCopyLocalItems)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
-      <RuntimeTargetsCopyLocalItems Remove="@(RuntimeTargetsCopyLocalItems)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
-      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.WinForms' Or '%(Identity)' == 'Microsoft.Web.WebView2.WinForms'" />
-    </ItemGroup>
-  </Target>
-  <Target Name="ExcludeWebView2WinFormsCopyLocal" AfterTargets="ResolveReferences" BeforeTargets="GenerateBuildDependencyFile;CopyFilesToOutputDirectory;ComputeFilesToPublish;ComputeResolvedFilesToPublishList">
-    <ItemGroup>
-      <ReferencePath Remove="@(ReferencePath)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
-      <ReferenceCopyLocalPaths Remove="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
-      <RuntimeCopyLocalItems Remove="@(RuntimeCopyLocalItems)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
-    </ItemGroup>
-  </Target>
   <Target Name="PruneUnusedPublishPayload" AfterTargets="ComputeFilesToPublish" BeforeTargets="_HandleFileConflictsForPublish;_ComputeFilesToBundle">
     <ItemGroup>
       <ResolvedFileToPublish Update="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'DirectML.dll' Or '%(Filename)%(Extension)' == 'onnxruntime.dll'" ExcludeFromSingleFile="true" />
-      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'DirectML.pdb' Or '%(Filename)%(Extension)' == 'DirectML.Debug.dll' Or '%(Filename)%(Extension)' == 'DirectML.Debug.pdb' Or '%(Filename)%(Extension)' == 'onnxruntime_providers_shared.dll' Or '%(Filename)%(Extension)' == 'Microsoft.Web.WebView2.WinForms.dll' Or $([System.String]::Copy('%(Filename)').StartsWith('Microsoft.ML.OnnxRuntime', System.StringComparison.OrdinalIgnoreCase))" />
-      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'mtmd.dll' Or '%(Extension)' == '.lib' Or '%(RelativePath)' == 'runtimes\win-x64\native\WebView2Loader.dll' Or $([System.String]::Copy('%(RelativePath)').StartsWith('runtimes\win-x64\native\avx\')) Or $([System.String]::Copy('%(RelativePath)').StartsWith('runtimes\win-x64\native\avx512\'))" />
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'DirectML.pdb' Or '%(Filename)%(Extension)' == 'DirectML.Debug.dll' Or '%(Filename)%(Extension)' == 'DirectML.Debug.pdb' Or '%(Filename)%(Extension)' == 'onnxruntime_providers_shared.dll' Or $([System.String]::Copy('%(Filename)').StartsWith('Microsoft.ML.OnnxRuntime', System.StringComparison.OrdinalIgnoreCase))" />
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'mtmd.dll' Or '%(Extension)' == '.lib' Or $([System.String]::Copy('%(RelativePath)').StartsWith('runtimes\win-x64\native\avx\')) Or $([System.String]::Copy('%(RelativePath)').StartsWith('runtimes\win-x64\native\avx512\'))" />
     </ItemGroup>
   </Target>
 

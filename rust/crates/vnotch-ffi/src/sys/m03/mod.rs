@@ -19,10 +19,11 @@ pub use perf::{
     sysmon_read_memory, sysmon_sample_cpu, sysmon_sample_network,
 };
 pub use updater::{
-    CachedCheckSnapshot, DownloadRawRequest, DownloadVerifyRequest, HttpTestHook,
-    HttpsProbeRequest, HttpsProbeResponse, SignatureTestHook, UpdateCheckRequest, UpdaterEvent,
-    UpdaterHost, UpdaterHostConfig, build_changelog_page_url,
+    CachedCheckSnapshot, DownloadRawRequest, DownloadVerifyRequest, UpdateCheckRequest,
+    UpdaterEvent, UpdaterHost, UpdaterHostConfig, build_changelog_page_url,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use updater::{HttpTestHook, HttpsProbeRequest, HttpsProbeResponse, SignatureTestHook};
 pub use win32::{
     Win32AuthenticodeVerifier, Win32Clock, Win32CrossProcessLock, Win32FileReplacer,
     Win32SecretProtector, Win32UnicodeNormalizer, to_wide_null, win_verify_trust_file,

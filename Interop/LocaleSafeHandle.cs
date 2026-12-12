@@ -64,6 +64,9 @@ internal sealed partial class LocaleSafeHandle : VNotchSafeHandle
         out VnOwnedBytes outJson);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_locale_release_translation_index(long handle);
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
     private static unsafe partial int vn_locale_discover_dir_utf8(
         long handle,
         byte* dirUtf8,
@@ -241,6 +244,23 @@ internal sealed partial class LocaleSafeHandle : VNotchSafeHandle
             {
                 DangerousRelease();
             }
+        }
+    }
+
+    internal void ReleaseTranslationIndex()
+    {
+        if (IsClosed || IsInvalid) return;
+        bool addedRef = false;
+        try
+        {
+            DangerousAddRef(ref addedRef);
+            NativeResult.RequireSuccess(
+                vn_locale_release_translation_index((long)DangerousGetHandle()),
+                nameof(vn_locale_release_translation_index));
+        }
+        finally
+        {
+            if (addedRef) DangerousRelease();
         }
     }
 

@@ -8,10 +8,15 @@ static DOWNLOADS: HandleRegistry<DownloadRequest> = HandleRegistry::new();
 
 /// Creates a single-use cancellable request from UTF-8 JSON.
 #[unsafe(no_mangle)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI callers retain readable input; UTF-8 and output pointer validation occur inside ffi_guard"
+)]
 pub extern "system" fn vn_download_create(json: *const u8, len: u32, out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         write_out(out_handle, 0)?;
-        let raw = read_utf8(json, len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let raw = unsafe { read_utf8(json, len) }?;
         let config: DownloadConfig = serde_json::from_str(raw).map_err(|_| VnStatus::InvalidArg)?;
         let request = DownloadRequest::new(config).map_err(to_status)?;
         let handle = DOWNLOADS.insert(request).map_err(to_status)?;

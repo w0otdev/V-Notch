@@ -25,6 +25,76 @@ mod tests {
         assert_eq!(size_of::<VnGlassPresenterRecreateRequest>(), 24);
         assert_eq!(size_of::<VnGlassPresenterOpenResult>(), 24);
         assert_eq!(size_of::<VnPixelUploadSlice>(), 16);
+        assert_eq!(size_of::<VnGlassBlurFrameReq>(), 24);
+        assert_eq!(size_of::<VnGlassMapRequestV4>(), 168);
+        assert_eq!(core::mem::offset_of!(VnGlassBlurFrameReq, passes), 16);
+        assert_eq!(
+            core::mem::offset_of!(VnGlassMapRequestV4, power_factor),
+            152
+        );
+        assert_eq!(
+            core::mem::offset_of!(VnGlassMapRequestV4, anchor_top_center),
+            160
+        );
+    }
+
+    #[test]
+    fn blur_frame_request_preserves_copy_and_rejects_invalid_buffers() {
+        let src = [1u8, 2, 3, 255];
+        let mut dst = [0u8; 4];
+        let mut scratch = [0u8; 4];
+        let radii = [0];
+        let req = VnGlassBlurFrameReq {
+            radii: radii.as_ptr(),
+            width: 1,
+            height: 1,
+            passes: 1,
+            reserved: 0,
+        };
+        assert_eq!(
+            vn_glass_blur_frame_v3(
+                &raw const req,
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                scratch.as_mut_ptr()
+            ),
+            0
+        );
+        assert_eq!(dst, src);
+        assert_eq!(
+            vn_glass_blur_frame_v3(
+                &raw const req,
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                dst.as_mut_ptr()
+            ),
+            VnStatus::InvalidArg as i32
+        );
+    }
+
+    #[test]
+    fn glass_frame_requests_reject_null_pointers() {
+        let src = [1u8, 2, 3, 255];
+        let mut dst = [0u8; 4];
+        let mut scratch = [0u8; 4];
+        assert_eq!(
+            vn_glass_blur_frame_v3(
+                core::ptr::null(),
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                scratch.as_mut_ptr()
+            ),
+            VnStatus::InvalidArg as i32
+        );
+        assert_eq!(
+            vn_glass_build_refraction_map_v4(
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut()
+            ),
+            VnStatus::InvalidArg as i32
+        );
     }
 
     #[test]
@@ -157,6 +227,7 @@ mod tests {
             vn_glass_build_refraction_map_v2(&raw const map_p, lut.as_ptr(), 64, map.as_mut_ptr()),
             0
         );
+        assert_default_refraction_map_matches(map_p, &lut, &map);
         let mut out_px = vec![0u8; 32 * 16 * 4];
         let r_req = VnGlassRefractRenderReq {
             src_stride: 64 * 4,
@@ -175,6 +246,31 @@ mod tests {
             ),
             0
         );
+    }
+
+    fn assert_default_refraction_map_matches(
+        params: VnGlassMapParamsV2,
+        lut: &[f64; 64],
+        map: &[i32],
+    ) {
+        let optics = vnotch_core::glass::GlassMapOpticsExt::default();
+        let req = VnGlassMapRequestV4 {
+            params,
+            power_factor: optics.power_factor,
+            anchor_top_center: u8::from(optics.anchor_top_center_distortion),
+            reserved: [0; 7],
+        };
+        let mut extended_map = vec![0i32; map.len()];
+        assert_eq!(
+            vn_glass_build_refraction_map_v4(
+                &raw const req,
+                lut.as_ptr(),
+                64,
+                extended_map.as_mut_ptr()
+            ),
+            0
+        );
+        assert_eq!(extended_map, map);
     }
 
     #[test]

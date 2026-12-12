@@ -164,13 +164,13 @@ public sealed class DataProtectionSettingsTests : IDisposable
             SettingsVersion = SettingsMigrator.CurrentVersion,
             Width = 533,
             YouTubeApiKey = "enc:invalid-base64",
-            SpotifySpDc = DataProtection.Protect("valid-cookie")
+            SpotlightClaudeApiKey = DataProtection.Protect("valid-key")
         }));
         using var service = new SettingsService(path, _ => { });
         var recovered = service.Load();
         Assert.Equal(533, recovered.Width);
         Assert.True(string.IsNullOrEmpty(recovered.YouTubeApiKey));
-        Assert.Equal("valid-cookie", recovered.SpotifySpDc);
+        Assert.Equal("valid-key", recovered.SpotlightClaudeApiKey);
         Assert.Single(Directory.GetFiles(_directory, "settings.corrupt-*.json"));
         recovered.Width = 540;
         service.Save(recovered);
@@ -272,38 +272,36 @@ public sealed class DataProtectionSettingsTests : IDisposable
     }
 
     [Fact]
-    public void Save_WithSpotifySpDc_IsEncryptedOnDisk()
+    public void Load_DiscardsRemovedSpotifyCookieWithoutDecryptingIt()
     {
-        const string cookie = "test-spotify-sp-dc-cookie";
         var path = Path.Combine(_directory, "settings-spotify.json");
-        var service = new SettingsService(path, _ => { });
-
-        service.Save(new NotchSettings { SpotifySpDc = cookie });
-
-        var raw = File.ReadAllText(path);
-        Assert.DoesNotContain(cookie, raw);
-        Assert.Contains("enc:", raw);
-
-        var loaded = service.Load();
-        Assert.Equal(cookie, loaded.SpotifySpDc);
+        File.WriteAllText(path, "{\"SettingsVersion\":15,\"Width\":533,\"SpotifySpDc\":\"enc:invalid-base64\"}");
+        using var service = new SettingsService(path, _ => { });
+        Assert.Equal(533, service.Load().Width);
+        Assert.DoesNotContain("SpotifySpDc", File.ReadAllText(path));
+        Assert.Empty(Directory.GetFiles(_directory, "settings.corrupt-*.json"));
     }
 
     [Fact]
-    public void ProtectFailure_WithSpotifySpDc_DoesNotCreateOrOverwriteSettingsContainingCookie()
+    public void Save_DiscardsRemovedSpotifyCookieFromForwardSettings()
     {
-        const string cookie = "sensitive-sp-dc-must-not-leak";
-        var path = Path.Combine(_directory, "settings-spotify-fail.json");
-        var original = "{\"SettingsVersion\":9,\"SpotifySpDc\":\"enc:existing-sp-dc\"}";
-        File.WriteAllText(path, original);
-        string? warning = null;
-        DataProtection.ProtectBytes = _ => throw new CryptographicException("simulated DPAPI failure");
-
-        using var service = new SettingsService(path, message => warning = message);
-        Assert.Throws<CryptographicException>(() => service.Save(new NotchSettings { SpotifySpDc = cookie }));
-
-        Assert.Equal(original, File.ReadAllText(path));
-        Assert.NotNull(warning);
-        Assert.DoesNotContain(cookie, File.ReadAllText(path));
+        var path = Path.Combine(_directory, "settings-spotify-forward.json");
+        using var document = JsonDocument.Parse("{\"cookie\":\"obsolete-session\",\"future\":true}");
+        var settings = new NotchSettings
+        {
+            SettingsVersion = SettingsMigrator.CurrentVersion + 1,
+            ExtensionData = new()
+            {
+                ["SpotifySpDc"] = document.RootElement.GetProperty("cookie").Clone(),
+                ["FuturePreference"] = document.RootElement.GetProperty("future").Clone()
+            }
+        };
+        using var service = new SettingsService(path, _ => { });
+        service.Save(settings);
+        var raw = File.ReadAllText(path);
+        Assert.DoesNotContain("SpotifySpDc", raw);
+        Assert.DoesNotContain("obsolete-session", raw);
+        Assert.Contains("FuturePreference", raw);
     }
 
     [Fact]

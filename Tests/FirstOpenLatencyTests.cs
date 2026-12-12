@@ -14,6 +14,25 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class FirstOpenLatencyTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData(120)]
+    [InlineData(144)]
+    public void SettingsEntranceContentHonorsConfiguredFrameRate(int fps) => SharedStaTestRunner.Run(() =>
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+        int configured = (int)typeof(AnimationConfig).GetField("_configuredFps", flags)!.GetValue(null)!;
+        bool automatic = (bool)typeof(AnimationConfig).GetField("_autoFps", flags)!.GetValue(null)!;
+        try
+        {
+            AnimationConfig.Configure(fps, autoFps: false);
+            var animation = Assert.IsType<System.Windows.Media.Animation.DoubleAnimation>(
+                typeof(SettingsWindow).GetMethod("CreateAnimation", flags)!.Invoke(null,
+                    [0d, 1d, 280, new System.Windows.Media.Animation.ExponentialEase()]));
+            Assert.Equal(fps, System.Windows.Media.Animation.Timeline.GetDesiredFrameRate(animation));
+        }
+        finally { AnimationConfig.Configure(configured, automatic); }
+    });
+
     [Fact]
     [Trait("Category", "Performance")]
     public void FirstSettingsOpenKeepsTheUiDispatcherResponsive() => SharedStaTestRunner.RunAsync(async ct =>
@@ -111,6 +130,37 @@ public sealed class FirstOpenLatencyTests(ITestOutputHelper output)
     });
 
     [Fact]
+    public void ClosingSettingsDoesNotPrepareAnotherWindowUntilTargetedAgain() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = Create();
+        var window = fixture.Window;
+        window.Show();
+        await WpfFrameWaiter.UntilAsync(() => !Animating(window) && window.CoreModulesStarted,
+            "notch startup finishes", ct);
+
+        window.OpenAppSettings(false);
+        var settings = Assert.IsType<SettingsWindow>(window.SettingsPreparation.Active);
+        settings.Close();
+        Assert.False(window.SettingsPreparation.HasPendingPreparation);
+        await WpfFrameWaiter.UntilAsync(() => !Animating(window), "settings return settles", ct);
+        await window.Dispatcher.InvokeAsync(static () => { }, DispatcherPriority.ApplicationIdle, ct);
+
+        Assert.Null(window.SettingsPreparation.Active);
+        Assert.Null(window.SettingsPreparation.Prepared);
+        Assert.False(window.SettingsPreparation.HasSnapshot);
+        Assert.False(window.SettingsPreparation.HasExpiry);
+        Assert.Empty(Application.Current.Windows.OfType<SettingsWindow>());
+
+        window.SettingsPreparation.Schedule();
+        await WpfFrameWaiter.UntilAsync(() =>
+            window.SettingsPreparation.Prepared is SettingsWindow { IsLoaded: true, IsVisible: false },
+            "targeting settings still prepares the next open", ct);
+        Assert.NotSame(settings, window.SettingsPreparation.Prepared);
+        window.OpenAppSettings(false);
+        Assert.True(window.SettingsPreparation.Active?.IsVisible);
+    });
+
+    [Fact]
     public void ExpiredSettingsPreparationReleasesTheWindowAndCanBePreparedAgain() => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = Create();
@@ -177,6 +227,61 @@ public sealed class FirstOpenLatencyTests(ITestOutputHelper output)
         window.SettingsPreparation.Release();
         Assert.True(standby.IsVisible);
     });
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void RepeatedSettingsOpenCloseDoesNotRetainClosedWindows(bool prepare, bool animated) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = Create();
+        var window = fixture.Window;
+        window.Show();
+        var closedWindows = new List<WeakReference>();
+        for (int cycle = 0; cycle < 8; cycle++)
+        {
+            if (prepare)
+            {
+                window.SettingsPreparation.Schedule();
+                await WpfFrameWaiter.UntilAsync(() =>
+                    window.SettingsPreparation.Prepared is SettingsWindow { IsLoaded: true, IsVisible: false },
+                    "settings preparation completes", ct);
+            }
+            closedWindows.Add(OpenAndCloseSettings(window, animated));
+            await WpfFrameWaiter.UntilAsync(() => window.SettingsPreparation.Active == null,
+                "settings close completes", ct);
+            await WpfFrameWaiter.NextAsync(ct);
+            Assert.Null(window.SettingsPreparation.Active);
+            Assert.Null(window.SettingsPreparation.Prepared);
+            Assert.False(window.SettingsPreparation.HasPendingPreparation);
+        }
+
+        for (int frame = 0; frame < 30 && closedWindows.Any(reference => reference.IsAlive); frame++)
+        {
+            await WpfFrameWaiter.NextAsync(ct);
+            await window.Dispatcher.InvokeAsync(static () => { }, DispatcherPriority.ApplicationIdle, ct);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+        Assert.Empty(Application.Current.Windows.OfType<SettingsWindow>());
+        Assert.All(closedWindows, reference => Assert.False(reference.IsAlive,
+            "Repeated Settings use must not retain earlier windows."));
+    });
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference OpenAndCloseSettings(MainWindow window, bool animated)
+    {
+        window.OpenAppSettings(false);
+        var settings = Assert.IsType<SettingsWindow>(window.SettingsPreparation.Active);
+        var reference = new WeakReference(settings);
+        if (animated)
+            settings.CloseWithAnimation();
+        else
+            settings.Close();
+        return reference;
+    }
 
     private static bool Animating(MainWindow window) =>
         window.IsAnimating;

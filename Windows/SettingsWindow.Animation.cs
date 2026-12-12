@@ -75,7 +75,7 @@ public partial class SettingsWindow
     {
         var easeOut = EntranceEaseOut;
         var easeOutStrong = EntranceEaseOutStrong;
-        int fps = Math.Min(60, VNotch.Services.AnimationConfig.TargetFps);
+        int fps = VNotch.Services.AnimationConfig.TargetFps;
 
         var totalDur = TimeSpan.FromMilliseconds(640);
 
@@ -238,7 +238,7 @@ public partial class SettingsWindow
     {
         PreviewMouseLeftButtonUp -= OnMouseReleasedBeforeShadow;
         if (_isClosing) return;
-        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => AttachEntranceShadow(Math.Min(60, AnimationConfig.TargetFps))));
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => AttachEntranceShadow(AnimationConfig.TargetFps)));
     }
 
     internal void ApplyWindowShadow(bool enabled)
@@ -354,7 +354,7 @@ public partial class SettingsWindow
     }
 
     private void RevealSettingsContent(IReadOnlyList<UIElement> notes, IReadOnlyList<UIElement>? versions) =>
-        ApplyProgressiveBlurCascade(notes, 0, direction: -1, isMenuList: false, Math.Min(60, AnimationConfig.TargetFps), parallelColumn: versions);
+        ApplyProgressiveBlurCascade(notes, 0, direction: -1, isMenuList: false, AnimationConfig.TargetFps, parallelColumn: versions);
 
     internal unsafe void ApplyProgressiveBlurCascade(
         IReadOnlyList<UIElement> items,
@@ -507,7 +507,7 @@ public partial class SettingsWindow
             EasingFunction = easing
         };
 
-        Timeline.SetDesiredFrameRate(animation, Math.Min(60, VNotch.Services.AnimationConfig.TargetFps));
+        Timeline.SetDesiredFrameRate(animation, VNotch.Services.AnimationConfig.TargetFps);
         return animation;
     }
 

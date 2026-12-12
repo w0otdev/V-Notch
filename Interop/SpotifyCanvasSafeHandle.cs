@@ -57,9 +57,7 @@ internal sealed unsafe partial class SpotifyCanvasSafeHandle : VNotchSafeHandle
         string? trackIdOrUri,
         long durationMs,
         bool consentGranted,
-        bool featureEnabled,
-        string? bearerToken,
-        string? sessionCookie)
+        bool featureEnabled)
     {
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
         byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(new
@@ -70,8 +68,6 @@ internal sealed unsafe partial class SpotifyCanvasSafeHandle : VNotchSafeHandle
             durationMs,
             consentGranted,
             featureEnabled,
-            bearerToken = bearerToken ?? string.Empty,
-            sessionCookie = sessionCookie ?? string.Empty,
         });
 
         bool addedRef = false;

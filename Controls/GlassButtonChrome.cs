@@ -5,7 +5,7 @@ using VNotch.Services;
 
 namespace VNotch.Controls;
 
-// Action buttons opt in; the rim blends with their fill without changing layout.
+// Action templates opt in to the pill silhouette and soft overhead lighting.
 public class GlassButtonChrome : Border
 {
     public static readonly DependencyProperty IsGlassEnabledProperty = DependencyProperty.RegisterAttached(
@@ -33,17 +33,26 @@ public class GlassButtonChrome : Border
         set => SetValue(RimOpacityProperty, value);
     }
 
+    public static CornerRadius PillCornerRadius { get; } = new(9999);
+
+    private static readonly Brush SurfaceLight = Freeze(new LinearGradientBrush(
+        new GradientStopCollection
+        {
+            new(Color.FromArgb(12, 255, 255, 255), 0),
+            new(Color.FromArgb(4, 255, 255, 255), 0.45),
+            new(Color.FromArgb(8, 0, 0, 0), 1)
+        }, new Point(0, 0), new Point(0, 1)));
+
     private static readonly Brush RimLight = Freeze(new LinearGradientBrush(
         new GradientStopCollection
         {
-            new(Color.FromArgb(128, 255, 255, 255), 0),
-            new(Color.FromArgb(88, 255, 255, 255), 0.18),
-            new(Color.FromArgb(32, 255, 255, 255), 0.55),
-            new(Color.FromArgb(72, 255, 255, 255), 1)
-        }, new Point(0, 0), new Point(1, 1)));
+            new(Color.FromArgb(40, 255, 255, 255), 0),
+            new(Color.FromArgb(18, 255, 255, 255), 0.35),
+            new(Color.FromArgb(6, 255, 255, 255), 0.7),
+            new(Color.FromArgb(2, 255, 255, 255), 1)
+        }, new Point(0, 0), new Point(0, 1)));
 
     private Size _geometrySize;
-    private CornerRadius _geometryRadius;
     private Geometry? _outline;
     private Geometry? _rim;
 
@@ -54,23 +63,19 @@ public class GlassButtonChrome : Border
             base.OnRender(dc);
             return;
         }
-        if (_outline == null || RenderSize != _geometrySize || CornerRadius != _geometryRadius)
+        if (_outline == null || RenderSize != _geometrySize)
         {
             _geometrySize = RenderSize;
-            _geometryRadius = CornerRadius;
-            _outline = GlassClipBuilder.CreateClip(RenderSize, CornerRadius);
-            _rim = GlassClipBuilder.CreateRing(RenderSize, CornerRadius, new Thickness(1.25));
+            _outline = GlassClipBuilder.CreateClip(RenderSize, PillCornerRadius);
+            _rim = GlassClipBuilder.CreateRing(RenderSize, PillCornerRadius, new Thickness(1));
         }
         if (_outline == null) return;
 
-        // Translucent light over the fill keeps the edge in the button's own hue.
+        // Translucency preserves selection indicators drawn behind the surface.
+        dc.DrawGeometry(UiPalette.ButtonSurfaceBrush, null, _outline);
         dc.DrawGeometry(Background, null, _outline);
-        // Accent fills need more edge light; dark and translucent surfaces stay quiet.
-        double fillIntensity = Background is SolidColorBrush fill
-            ? Math.Max(fill.Color.R, Math.Max(fill.Color.G, fill.Color.B)) / 255.0 *
-                (fill.Color.A / 255.0) * fill.Opacity
-            : 0;
-        dc.PushOpacity((0.35 + 0.65 * fillIntensity) * RimOpacity);
+        dc.DrawGeometry(SurfaceLight, null, _outline);
+        dc.PushOpacity(RimOpacity);
         dc.DrawGeometry(RimLight, null, _rim);
         dc.Pop();
     }

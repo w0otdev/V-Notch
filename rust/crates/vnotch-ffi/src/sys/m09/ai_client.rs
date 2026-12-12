@@ -654,6 +654,45 @@ fn map_reqwest_error(err: &reqwest::Error, received_delta: bool) -> (String, Str
 mod tests {
     use super::*;
 
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn balance_response_preserves_utf8_without_legacy_charset_decoder() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0_u8; 2048];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            // Unicode whitespace must survive UTF-8 decoding for the amount to parse.
+            let body = "{\"balance_infos\":[{\"currency\":\"CNY\",\"total_balance\":\"\u{2003}12.50\u{2003}\"}]}";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let balance = fetch_balance_async(&client, "test-key", &format!("http://{addr}/balance"))
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(balance, "12.50 CNY");
+    }
+
     #[test]
     fn http_date_parser_rejects_huge_year_overflow_and_accepts_imf_fixdate() {
         assert_eq!(

@@ -77,6 +77,10 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             ?? new LoadResponseDto(new NotchSettings { SettingsVersion = SettingsMigrator.CurrentVersion }, []);
         if (resp.Warnings.Count > 0)
         {
+            foreach (string warning in resp.Warnings)
+            {
+                RuntimeLog.Warn(nameof(SettingsService), warning);
+            }
             DispatchSaveWarning(Loc.Get("error.apiKeyEncrypt"));
         }
 

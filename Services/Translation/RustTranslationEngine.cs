@@ -43,7 +43,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         IProgress<double>? Progress = null,
         IProgress<TranslationDownloadProgress>? Details = null);
 
-    private readonly record struct JobAwaitOptions(
+    internal readonly record struct JobAwaitOptions(
         Action<string>? Preview = null,
         IProgress<TranslationDownloadProgress>? DownloadProgress = null,
         long TotalBytes = 0);
@@ -113,6 +113,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
     private readonly string _cacheDir;
     private readonly object _gate = new();
     private readonly object _drainGate = new();
+    private readonly object _dispatchGate = new();
     private readonly ConcurrentDictionary<ulong, PendingJob> _pendingJobs = new();
     private readonly TaskCompletionSource _disposeTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly M11WakeListener? _wakeListener;
@@ -169,8 +170,8 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
         TranslationEngineSafeHandle handle = await EnsureHandleAsync(ct).ConfigureAwait(false);
         _stage = TranslationStage.LoadingModel;
-        ulong jobId = handle.Prepare(ResolveRustModelId(_store.Profile));
-        _ = await AwaitJobAsync(handle, jobId, default, ct).ConfigureAwait(false);
+        _ = await SubmitAndAwaitJobAsync(handle,
+            () => handle.Prepare(ResolveRustModelId(_store.Profile)), default, ct).ConfigureAwait(false);
     }
 
     public Task<string> FitInputAsync(string text, CancellationToken ct) =>
@@ -203,10 +204,8 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
         string reqJson = BuildTranslateRequestJson(
             text, options.SourceLanguage, options.TargetLanguage, options.Language?.DetectedLanguage, options.BypassCache);
-        TranslationEngineSafeHandle.SubmitOutcome outcome = SubmitTranslate(handle, reqJson);
-        string outputJson = outcome.JobId == 0 && outcome.CachedJson != null
-            ? outcome.CachedJson
-            : await AwaitJobAsync(handle, outcome.JobId, new JobAwaitOptions(options.Preview), ct).ConfigureAwait(false);
+        string outputJson = await SubmitAndAwaitJobAsync(handle,
+            () => SubmitTranslate(handle, reqJson), new JobAwaitOptions(options.Preview), ct).ConfigureAwait(false);
 
         return ParseTranslationResult(outputJson, options.SourceLanguage, options.TargetLanguage, updateCpuFallback: true);
     }
@@ -248,8 +247,8 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             ResolveRustModelId(_store.Profile),
             false), JsonOptions);
 
-        ulong jobId = SubmitJob(handle, static (h, j) => h.Summarize(j), reqJson);
-        string outputJson = await AwaitJobAsync(handle, jobId, default, ct).ConfigureAwait(false);
+        string outputJson = await SubmitAndAwaitJobAsync(handle,
+            () => SubmitJob(handle, static (h, j) => h.Summarize(j), reqJson), default, ct).ConfigureAwait(false);
         var parsed = JsonSerializer.Deserialize<SummarizeOutputDto>(outputJson, JsonOptions);
         if (parsed == null || string.IsNullOrWhiteSpace(parsed.Summary))
         {
@@ -275,8 +274,8 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             request.TargetCurrency,
             request.OverrideCurrency ?? price.Currency), JsonOptions);
 
-        ulong jobId = SubmitJob(handle, static (h, j) => h.ConvertCurrency(j), reqJson);
-        string outputJson = await AwaitJobAsync(handle, jobId, default, ct).ConfigureAwait(false);
+        string outputJson = await SubmitAndAwaitJobAsync(handle,
+            () => SubmitJob(handle, static (h, j) => h.ConvertCurrency(j), reqJson), default, ct).ConfigureAwait(false);
         var parsed = JsonSerializer.Deserialize<CurrencyOutputDto>(outputJson, JsonOptions);
         if (parsed == null ||
             !decimal.TryParse(parsed.TargetAmount, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal targetAmount))
@@ -298,7 +297,6 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         using var engine = CreateStandalone(request.ModelsRoot, request.ModelId);
         TranslationEngineSafeHandle handle = await engine.EnsureHandleAsync(ct).ConfigureAwait(false);
         request.Details?.Report(new TranslationDownloadProgress(TranslationDownloadStage.Connecting, 0, request.TotalBytes));
-        ulong jobId = SubmitJob(handle, static (h, id) => h.DownloadModel(id), request.ModelId);
 
         var combinedProgress = new Progress<TranslationDownloadProgress>(state =>
         {
@@ -310,7 +308,8 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         });
 
         var options = new JobAwaitOptions(DownloadProgress: combinedProgress, TotalBytes: request.TotalBytes);
-        _ = await engine.AwaitJobAsync(handle, jobId, options, ct).ConfigureAwait(false);
+        _ = await engine.SubmitAndAwaitJobAsync(handle,
+            () => SubmitJob(handle, static (h, id) => h.DownloadModel(id), request.ModelId), options, ct).ConfigureAwait(false);
     }
 
     internal static async Task EnsureVulkanRuntimeAsync(
@@ -322,8 +321,8 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             new TranslationModelStore(Path.Combine(modelsRoot, LiteModelId)),
             runtimeDir: runtimeDir);
         TranslationEngineSafeHandle handle = await engine.EnsureHandleAsync(ct).ConfigureAwait(false);
-        ulong jobId = SubmitJob(handle, static (h, _) => h.EnsureVulkanRuntime(), string.Empty);
-        _ = await engine.AwaitJobAsync(handle, jobId, default, ct).ConfigureAwait(false);
+        _ = await engine.SubmitAndAwaitJobAsync(handle,
+            () => SubmitJob(handle, static (h, _) => h.EnsureVulkanRuntime(), string.Empty), default, ct).ConfigureAwait(false);
     }
 
     internal static Task<TranslationModelProfile> ImportCustomModelAsync(
@@ -484,7 +483,10 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             _drainCts = null;
         }
 
-        CancelPendingOnDispose(handle, drainCts);
+        lock (_dispatchGate)
+        {
+            CancelPendingOnDispose(handle, drainCts);
+        }
         handle?.Dispose();
         _wakeListener?.Dispose();
         _disposeTcs.TrySetResult();
@@ -624,9 +626,16 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         }
     }
 
-    private async Task<string> AwaitJobAsync(
+    private Task<string> SubmitAndAwaitJobAsync(
         TranslationEngineSafeHandle handle,
-        ulong jobId,
+        Func<ulong> submit,
+        JobAwaitOptions options,
+        CancellationToken ct) =>
+        SubmitAndAwaitJobAsync(handle, () => new TranslationEngineSafeHandle.SubmitOutcome(submit(), null), options, ct);
+
+    internal async Task<string> SubmitAndAwaitJobAsync(
+        TranslationEngineSafeHandle handle,
+        Func<TranslationEngineSafeHandle.SubmitOutcome> submit,
         JobAwaitOptions options,
         CancellationToken ct)
     {
@@ -639,7 +648,17 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
             progressHandler,
             options.TotalBytes,
             Stopwatch.StartNew());
-        _pendingJobs[jobId] = pending;
+        ulong jobId;
+        lock (_dispatchGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ct.ThrowIfCancellationRequested();
+            // Native work can finish before submit returns; publish its ID before dispatching events.
+            var outcome = submit();
+            if (outcome.JobId == 0 && outcome.CachedJson != null) return outcome.CachedJson;
+            jobId = outcome.JobId;
+            _pendingJobs[jobId] = pending;
+        }
         EnsureDrainRunning(handle);
 
         using CancellationTokenRegistration reg = RegisterJobCancellation(handle, jobId, ct);
@@ -783,11 +802,13 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         }
     }
 
-    private void DispatchEvent(TranslationEngineSafeHandle.EngineEventDto ev)
+    internal void DispatchEvent(TranslationEngineSafeHandle.EngineEventDto ev)
     {
-        if (!ev.JobId.HasValue || !_pendingJobs.TryGetValue(ev.JobId.Value, out PendingJob? pending))
+        PendingJob? pending;
+        lock (_dispatchGate)
         {
-            return;
+            if (!ev.JobId.HasValue || !_pendingJobs.TryGetValue(ev.JobId.Value, out pending)) return;
+            if (ev.Kind is "completed" or "failed" or "cancelled") _pendingJobs.TryRemove(ev.JobId.Value, out _);
         }
 
         switch (ev.Kind)
@@ -802,15 +823,12 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
                 ReportDownloadProgress(pending, ev);
                 break;
             case "completed":
-                _pendingJobs.TryRemove(ev.JobId.Value, out _);
                 pending.Completion.TrySetResult(ev.OutputJson ?? "{}");
                 break;
             case "failed":
-                _pendingJobs.TryRemove(ev.JobId.Value, out _);
                 pending.Completion.TrySetException(MapFailureEvent(ev.Status, ev.Code, ev.Detail));
                 break;
             case "cancelled":
-                _pendingJobs.TryRemove(ev.JobId.Value, out _);
                 pending.Completion.TrySetCanceled();
                 break;
         }

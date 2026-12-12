@@ -84,7 +84,8 @@ pub extern "system" fn vn_setup_install_with_callbacks(
         write_out(out_error, VnOwnedBytes::empty())?;
         let callback = callback.ok_or(VnStatus::InvalidArg)?;
         let config: Config =
-            serde_json::from_str(read_utf8(json, len)?).map_err(|_| VnStatus::InvalidArg)?;
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            serde_json::from_str(unsafe { read_utf8(json, len) }?).map_err(|_| VnStatus::InvalidArg)?;
         run(config, callback, out_error)
     })
 }

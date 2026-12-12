@@ -69,7 +69,8 @@ pub extern "system" fn vn_session_create(
         ensure_out_ptr(out_session)?;
         write_out(out_session, 0)?;
         let pod = read_req(init)?;
-        let init_json = read_opt_utf8(init_json_utf8, init_json_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let init_json = unsafe { read_opt_utf8(init_json_utf8, init_json_len) }?;
         let hwnd = isize::try_from(pod.notify_hwnd.cast_signed()).unwrap_or(0);
         let handle =
             AppSession::create(hwnd, pod.wake_msg, init_json).map_err(|ref e| to_status(e))?;
@@ -135,13 +136,12 @@ pub extern "system" fn vn_app_parse_cli(
         if !out_parsed_args_json.is_null() {
             write_out(out_parsed_args_json, VnOwnedBytes::empty())?;
         }
-        let argv_json = read_utf8(parsed_req.argv_json_utf8, parsed_req.argv_json_len)?;
-        let args: Vec<String> = if argv_json.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str(argv_json).map_err(|_| VnStatus::InvalidArg)?
-        };
-        let proc_path = read_opt_utf8(parsed_req.process_path_utf8, parsed_req.process_path_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let argv_json = unsafe { read_utf8(parsed_req.argv_json_utf8, parsed_req.argv_json_len) }?;
+        let args = parse_cli_args_json(argv_json)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let proc_path =
+            unsafe { read_opt_utf8(parsed_req.process_path_utf8, parsed_req.process_path_len) }?;
         let summary = parse_cli_summary(&args, proc_path);
         write_out(
             out_decision,
@@ -165,6 +165,14 @@ pub extern "system" fn vn_app_parse_cli(
     })
 }
 
+fn parse_cli_args_json(argv_json: &str) -> Result<Vec<String>, VnStatus> {
+    if argv_json.trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        serde_json::from_str(argv_json).map_err(|_| VnStatus::InvalidArg)
+    }
+}
+
 /// Migrates legacy `%LOCALAPPDATA%\VNotch` into `%LOCALAPPDATA%\V-Notch` (`vn_app_migrate_legacy_data`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_app_migrate_legacy_data(
@@ -172,7 +180,8 @@ pub extern "system" fn vn_app_migrate_legacy_data(
     override_len: u32,
 ) -> i32 {
     ffi_guard(|| {
-        let override_str = read_opt_utf8(local_appdata_override_utf8, override_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let override_str = unsafe { read_opt_utf8(local_appdata_override_utf8, override_len) }?;
         let base = match override_str {
             Some(s) if !s.trim().is_empty() => PathBuf::from(s),
             _ => PathBuf::from(query_known_setup_folders().local_app_data),
@@ -206,7 +215,8 @@ pub extern "system" fn vn_setup_validate_install_dir(
     ffi_guard(|| {
         ensure_out_ptr(out_normalized_utf8)?;
         write_out(out_normalized_utf8, VnOwnedBytes::empty())?;
-        let dir = read_utf8(dir_utf8, dir_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let dir = unsafe { read_utf8(dir_utf8, dir_len) }?;
         let normalized = match validation_mode {
             0 => validate_directory(dir, &Win32ReparseInspector, &is_network_drive),
             1 => validate_install_directory(dir, &Win32ReparseInspector, &is_network_drive),
@@ -233,7 +243,8 @@ pub extern "system" fn vn_setup_requires_admin(
         ensure_out_ptr(out_is_admin)?;
         write_out(out_requires_admin, 0)?;
         write_out(out_is_admin, 0)?;
-        let dir = read_utf8(dir_utf8, dir_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let dir = unsafe { read_utf8(dir_utf8, dir_len) }?;
         if dir.trim().is_empty() {
             return Err(VnStatus::InvalidArg);
         }
@@ -263,8 +274,10 @@ pub extern "system" fn vn_setup_validate_manifest_entry_utf8(
         write_out(out_valid, 0)?;
         let item = read_req(entry)?;
         let (Ok(rel), Ok(sha)) = (
-            read_utf8(item.rel_path_utf8, item.rel_path_len),
-            read_utf8(item.sha256_utf8, item.sha256_len),
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            unsafe { read_utf8(item.rel_path_utf8, item.rel_path_len) },
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            unsafe { read_utf8(item.sha256_utf8, item.sha256_len) },
         ) else {
             return Ok(());
         };
@@ -282,7 +295,8 @@ pub extern "system" fn vn_setup_plan_cleanup(
     ffi_guard(|| {
         ensure_out_ptr(out_plan_json)?;
         write_out(out_plan_json, VnOwnedBytes::empty())?;
-        let dir = read_utf8(install_dir_utf8, dir_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let dir = unsafe { read_utf8(install_dir_utf8, dir_len) }?;
         let temp_dir = std::env::temp_dir();
         let plan = plan_install_cleanup(
             Path::new(dir),
@@ -313,7 +327,8 @@ pub extern "system" fn vn_setup_execute_install(
         let Some(lease) = AppSession::acquire(session) else {
             return Err(VnStatus::InvalidArg);
         };
-        let raw = read_utf8(options_json_utf8, options_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let raw = unsafe { read_utf8(options_json_utf8, options_len) }?;
         let options: SetupInstallOptions =
             serde_json::from_str(raw).map_err(|_| VnStatus::InvalidArg)?;
         let job_id = lease
@@ -348,7 +363,8 @@ pub extern "system" fn vn_setup_execute_uninstall_steps(
         ensure_out_ptr(out_errors_json)?;
         write_out(out_has_warnings, 0)?;
         write_out(out_errors_json, VnOwnedBytes::empty())?;
-        let dir = read_utf8(install_dir_utf8, dir_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let dir = unsafe { read_utf8(install_dir_utf8, dir_len) }?;
         let mut host = Win32UninstallStepsHost;
         let outcome = execute_uninstall_cleanup_steps(dir, &mut host);
         write_out(out_has_warnings, u8::from(!outcome.warnings.is_empty()))?;
@@ -389,7 +405,8 @@ pub extern "system" fn vn_setup_build_dialog_model(
         if session != 0 && AppSession::acquire(session).is_none() {
             return Err(VnStatus::InvalidArg);
         }
-        let ctx_str = read_opt_utf8(parsed.context_json_utf8, parsed.context_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let ctx_str = unsafe { read_opt_utf8(parsed.context_json_utf8, parsed.context_len) }?;
         let ctx = match ctx_str {
             Some(s) if !s.trim().is_empty() => {
                 serde_json::from_str::<WizardModelContext>(s).map_err(|_| VnStatus::InvalidArg)?
@@ -422,7 +439,8 @@ pub extern "system" fn vn_setup_read_manifest(
     ffi_guard(|| {
         ensure_out_ptr(out_entries_json)?;
         write_out(out_entries_json, VnOwnedBytes::empty())?;
-        let dir = read_utf8(dir_utf8, dir_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let dir = unsafe { read_utf8(dir_utf8, dir_len) }?;
         let entries = read_manifest_from_dir(Path::new(dir), &Win32ReparseInspector)
             .map_err(|ref e| to_status(e))?;
         let json = serde_json::to_string(&entries).map_err(|_| VnStatus::Fail)?;
@@ -437,7 +455,8 @@ pub extern "system" fn vn_setup_read_manifest(
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_setup_cleanup_action(op: u32, dir_utf8: *const u8, dir_len: u32) -> i32 {
     ffi_guard(|| {
-        let opt_dir = read_opt_utf8(dir_utf8, dir_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let opt_dir = unsafe { read_opt_utf8(dir_utf8, dir_len) }?;
         match op {
             0 => {
                 let d = opt_dir.unwrap_or("");
@@ -478,7 +497,8 @@ pub extern "system" fn vn_app_file_cleanup_lease_v2(
 ) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_flag)?;
-        let path = read_utf8(path_utf8, path_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let path = unsafe { read_utf8(path_utf8, path_len) }?;
         write_out(out_flag, u8::from(manage_cleanup_lease(op, path)))
     })
 }
@@ -492,8 +512,10 @@ pub extern "system" fn vn_app_file_cleanup_is_safe_path_v2(
     ffi_guard(|| {
         ensure_out_ptr(out_safe)?;
         let item = read_req(pair)?;
-        let root = read_utf8(item.rel_path_utf8, item.rel_path_len)?;
-        let path = read_utf8(item.sha256_utf8, item.sha256_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let root = unsafe { read_utf8(item.rel_path_utf8, item.rel_path_len) }?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let path = unsafe { read_utf8(item.sha256_utf8, item.sha256_len) }?;
         write_out(out_safe, u8::from(is_safe_cleanup_path(root, path)))
     })
 }
@@ -511,7 +533,8 @@ pub extern "system" fn vn_app_file_cleanup_sweep_v2(
         ensure_out_ptr(out_bytes_deleted)?;
         write_out(out_files_deleted, 0)?;
         write_out(out_bytes_deleted, 0)?;
-        let raw = read_utf8(req_json_utf8, req_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let raw = unsafe { read_utf8(req_json_utf8, req_len) }?;
         let req: CleanupSweepRequest =
             serde_json::from_str(raw).map_err(|_| VnStatus::InvalidArg)?;
         let (files, bytes) = execute_cleanup_sweep(&req);

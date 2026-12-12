@@ -1,5 +1,59 @@
 ﻿# Changelog
 
+## [2.6.1] - Unreleased
+
+Changes since tag `v2.6`, through commit `bdfd8ee0`. V-Notch 2.6.1 expands Control Center, improves lyrics and Spotlight search, reduces memory use, and fixes playback, display, clipboard, and chat reliability issues.
+
+### Control Center and connected devices
+
+- Added a Network menu with Wi-Fi and Ethernet status, adapter details, IP address copying, DNS configuration, latency checks, and shortcuts for proxy, VPN, and Windows network settings. Connection controls include Wi-Fi, Ethernet, and Airplane Mode, with DNS flush and DHCP renewal tools.
+- Added a Display menu with brightness controls for supported monitors, Night Light strength and scheduling, a Dark Mode toggle, and a shortcut to Windows display settings.
+- Added a Bluetooth device menu and battery readings for supported Bluetooth and USB wireless receivers. Device support depends on the battery information exposed by the hardware.
+- Refined Control Center layout and menu transitions. Battery percentage is now off by default and can be enabled in Settings.
+- Fixed brightness controls becoming disabled after an unsuccessful write. The slider remains available for retry, and native brightness handling is more reliable.
+
+### Music, lyrics, and artwork
+
+- Expanded lyrics providers and their configurable priority order. Syllable-synced lyrics take precedence over line-synced results when available.
+- Fixed whole-second lyric timestamps and matching between different editions of a track.
+- Updated Spotify fetching after an upstream URL change.
+- Fixed ordinary videos incorrectly showing a LIVE progress indicator and a crash in native playback-progress handling.
+- Improved media controls, lyric transitions, and artwork presentation. Smart Crop avoids excessive zoom when subjects are near an image edge, and letterbox detection keeps valid inset covers.
+
+### Spotlight and translation
+
+- Removed the extra debounce delay for indexed searches and avoided repeated hashing while searching cached directory listings.
+- Fixed file-result ranking and a silent Spotlight crash. Improved result icons and presentation.
+- Fixed stale notch edges remaining visible when Spotlight reopens.
+- Refined Spotlight and Live Translation layouts, transitions, and rendering performance.
+- Chat-history deletion now reports disk errors instead of appearing to succeed when deletion fails.
+
+### Motion, glass, and settings
+
+- Improved notch, menu, dialog, widget, and Clipboard Tray animations, including layout behavior with right-to-left languages and different display scaling levels.
+- Refined Liquid Glass rendering and File Tray rendering. Resized blur snapshots remain visible beyond the previous layout bounds.
+- Fixed the opening animation running repeatedly when the notch is configured to stay behind other windows. Desktop reveal also handles content before its window template is attached.
+- Fixed visual glitches when selecting performance presets. The AI usage widget now follows the selected accent color.
+- Fixed Codex and Claude Code detection. Settings preparation is faster, and unused tooltips have been removed.
+
+### Memory and data reliability
+
+- Reduced memory retained by clipboard thumbnails, artwork streams, service warmup, and glass-rendering resources.
+- Clipboard history detects changed file contents even when the file size stays the same. Identical snapshots continue to reuse their existing entries.
+- Clipboard deletion, including Empty Tray, can be retried after a file lock is released. Atomic file replacement also handles paths beyond the traditional Windows path-length limit.
+- Chat saves report the result of their own disk write, shutdown waits for the final draft, and Gemini message parts survive reopening history.
+- Startup version updates preserve the selected monitor. Failed restart attempts keep the tray and modules active.
+- Settings saves use a bounded queue so rapid changes cannot accumulate unlimited pending snapshots.
+
+### Maintenance and verification
+
+- Moved additional service logic into Rust and split catalog parsing, provider selection, Spotify field classification, and Pathfinder traversal into focused modules while preserving the public API.
+- Updated Rust dependencies, expanded security and update-compatibility checks, and made installer builds stage and verify the Lite translation runtime. Release preflight now checks that changelog notes exist.
+- Added regression coverage for storage, display controls, desktop reveal, catalog selection, and native downloads. The download test server now reads the HTTP request before sending its response, fixing an intermittent cancellation-test failure without relaxing assertions.
+- Corrected duplicate locale keys while preserving their effective translations, and improved isolation of desktop-input, registry, and performance tests.
+
+[Full changelog since v2.6](https://github.com/w0otdev/V-Notch/compare/v2.6...bdfd8ee02d2fb5e20ac64e914343935fb578ed01)
+
 ## V-Notch 2.6.0
 
 This release expands Control Center with network, display, and Bluetooth controls, plus battery levels for supported wireless devices. It adds more lyrics providers and prioritizes syllable-synced lyrics for karaoke. It also reduces memory use, refines animations and Liquid Glass rendering, and fixes Codex and Claude Code detection, Spotify fetching, incorrect LIVE indicators, and artwork cropping.

@@ -158,10 +158,8 @@ public sealed partial class LiquidGlassController : IDisposable
     private readonly double[] _refractLut = new double[RefractionLutSize];
 
     [LibraryImport(NativeAbi.RustLibraryName)]
-    private static unsafe partial int vn_glass_build_refraction_map_v3(
-        M12Native.VnGlassMapParamsV2* paramsV2,
-        double powerFactor,
-        byte anchorTopCenter,
+    private static unsafe partial int vn_glass_build_refraction_map_v4(
+        M12Native.VnGlassMapRequestV4* request,
         double* lut,
         int lutLen,
         int* outMap);
@@ -217,8 +215,13 @@ public sealed partial class LiquidGlassController : IDisposable
                 lutPtr, RefractionLutSize);
             try
             {
-                _ = vn_glass_build_refraction_map_v3(
-                    &nativeParams, p.PowerFactor, 1, lutPtr, RefractionLutSize, mapPtr);
+                M12Native.VnGlassMapRequestV4 request = new()
+                {
+                    Params = nativeParams,
+                    PowerFactor = p.PowerFactor,
+                    AnchorTopCenter = 1
+                };
+                _ = vn_glass_build_refraction_map_v4(&request, lutPtr, RefractionLutSize, mapPtr);
             }
             catch (EntryPointNotFoundException)
             {

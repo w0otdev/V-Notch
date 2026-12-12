@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from release_version import changelog_notes, latest_stable_version, release_identity
+from release_version import changelog_notes, latest_stable_version, manual_identity, release_identity
 
 
 class ReleaseVersionTests(unittest.TestCase):
@@ -41,6 +41,25 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual("2.0.0", result["version"])
         self.assertEqual("2.0.0.0", result["windows_version"])
         self.assertEqual("false", result["prerelease"])
+
+    def test_manual_build_keeps_project_version_and_correlates_request(self):
+        result = manual_identity(self.project, "request-123", "a" * 40, "a" * 40, "123456", "1")
+        self.assertEqual("2.0.0", result["version"])
+        self.assertEqual("2.0.0.0", result["windows_version"])
+        self.assertEqual("manual-request-123", result["tag"])
+        self.assertEqual("true", result["eligible"])
+        self.assertIn("sha." + "a" * 40, result["informational_version"])
+
+    def test_manual_build_rejects_changed_source_and_output_injection(self):
+        with self.assertRaisesRegex(ValueError, "branch changed"):
+            manual_identity(self.project, "request-123", "b" * 40, "a" * 40, "123456", "1")
+        for request_id in ("x\neligible=false", "../release", "x" * 65):
+            with self.subTest(request_id=request_id), self.assertRaises(ValueError):
+                manual_identity(self.project, request_id, "", "a" * 40, "123456", "1")
+
+    def test_manual_ui_build_can_use_its_run_id(self):
+        result = manual_identity(self.project, "", "", "a" * 40, "123456", "1")
+        self.assertEqual("manual-123456", result["tag"])
 
     def test_checkout_contains_release_notes_for_project_version(self):
         root = Path(__file__).resolve().parents[2]

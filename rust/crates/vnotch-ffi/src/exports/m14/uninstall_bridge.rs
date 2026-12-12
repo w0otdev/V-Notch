@@ -53,7 +53,8 @@ pub extern "system" fn vn_setup_uninstall_with_callbacks(
     ffi_guard(|| {
         write_out(out, 0)?;
         let callback = callback.ok_or(VnStatus::InvalidArg)?;
-        let directory = read_utf8(directory, len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let directory = unsafe { read_utf8(directory, len) }?;
         let outcome = execute_uninstall_cleanup_steps(directory, &mut Host(callback));
         write_out(out, u8::from(outcome.succeeded))
     })

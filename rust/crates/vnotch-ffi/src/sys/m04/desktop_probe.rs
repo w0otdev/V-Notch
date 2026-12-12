@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
     GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 use windows_sys::core::BOOL;
 
@@ -31,6 +31,7 @@ const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 0x0000_0001;
 const FULLSCREEN_MIN_WIDTH: i32 = 480;
 const FULLSCREEN_MIN_HEIGHT: i32 = 320;
 const FULLSCREEN_MAX_WALK: usize = 24;
+const HWND_TOPMOST_RAW: isize = -1;
 const HWND_NOTOPMOST_RAW: isize = -2;
 
 static DESKTOP_HOST_CACHE: AtomicIsize = AtomicIsize::new(0);
@@ -548,49 +549,106 @@ pub fn invalidate_desktop_host_cache() {
     DESKTOP_HOST_CACHE.store(0, Ordering::Release);
 }
 
-/// Computes the `hWndInsertAfter` anchor placing `window` directly above the desktop icon layer.
+fn should_keep_above_taskbar(window: HWND) -> bool {
+    let mut notch_rect = empty_rect();
+    // SAFETY: User32 validates the HWND; `notch_rect` is a valid stack out-parameter.
+    if unsafe { IsWindow(window) == 0 || GetWindowRect(window, &raw mut notch_rect) == 0 } {
+        return false;
+    }
+
+    let mut overlaps_taskbar = false;
+    for class in [
+        windows_sys::w!("Shell_TrayWnd"),
+        windows_sys::w!("Shell_SecondaryTrayWnd"),
+    ] {
+        // SAFETY: `class` is a static NUL-terminated UTF-16 string.
+        let mut taskbar = unsafe { FindWindowExW(null_mut(), null_mut(), class, null()) };
+        while !taskbar.is_null() {
+            let mut bar_rect = empty_rect();
+            // SAFETY: User32 validates enumerated HWNDs; `bar_rect` is a valid out-parameter.
+            let visible = unsafe {
+                IsWindowVisible(taskbar) != 0
+                    && IsIconic(taskbar) == 0
+                    && GetWindowRect(taskbar, &raw mut bar_rect) != 0
+            };
+            if visible && rects_intersect(notch_rect, bar_rect) && !is_window_cloaked(taskbar) {
+                overlaps_taskbar = true;
+                // Only probe the taskbar strip. The host has transparent padding
+                // below it, which can overlap maximized apps without covering the notch.
+                let overlap = RECT {
+                    left: notch_rect.left.max(bar_rect.left),
+                    top: notch_rect.top.max(bar_rect.top),
+                    right: notch_rect.right.min(bar_rect.right),
+                    bottom: notch_rect.bottom.min(bar_rect.bottom),
+                };
+                if desktop_edge_probe_notch_rect_obscured(window as isize, overlap) {
+                    return false;
+                }
+            }
+            // SAFETY: `taskbar` is the previous sibling and `class` remains valid.
+            taskbar = unsafe { FindWindowExW(null_mut(), taskbar, class, null()) };
+        }
+    }
+    overlaps_taskbar
+}
+
+fn non_topmost_desktop_anchor(anchor: HWND) -> i64 {
+    if anchor.is_null()
+        // SAFETY: User32 validates the HWND before reading its extended style.
+        || unsafe { GetWindowLongW(anchor, GWL_EXSTYLE) }.cast_unsigned() & WS_EX_TOPMOST != 0
+    {
+        HWND_NOTOPMOST_RAW as i64
+    } else {
+        anchor as isize as i64
+    }
+}
+
+/// Places the notch above desktop surfaces, yielding only to overlapping application windows.
 #[must_use]
 pub fn get_desktop_layer_insert_after(window: i64) -> i64 {
+    let target = isize::try_from(window).unwrap_or(0) as HWND;
+    if should_keep_above_taskbar(target) {
+        return HWND_TOPMOST_RAW as i64;
+    }
     let host = get_cached_desktop_host();
     if host.is_null() {
         return HWND_NOTOPMOST_RAW as i64;
     }
     // SAFETY: `GetWindow(GW_HWNDPREV)` safely inspects Z-order sibling above `host`.
     let anchor = unsafe { GetWindow(host, GW_HWNDPREV) };
-    let target = isize::try_from(window).unwrap_or(0) as HWND;
     if anchor != target {
-        return if anchor.is_null() {
-            HWND_NOTOPMOST_RAW as i64
-        } else {
-            anchor as isize as i64
-        };
+        return non_topmost_desktop_anchor(anchor);
     }
     // SAFETY: Already directly above desktop; anchor to the window immediately above `target`.
     let prev = unsafe { GetWindow(target, GW_HWNDPREV) };
-    if prev.is_null() {
-        HWND_NOTOPMOST_RAW as i64
-    } else {
-        prev as isize as i64
-    }
+    non_topmost_desktop_anchor(prev)
 }
 
-/// Checks whether `window` is currently positioned directly above the Explorer desktop layer.
+/// Checks placement above the desktop or an unobscured taskbar occupying the notch strip.
 #[must_use]
 pub fn is_window_directly_above_desktop(window: i64) -> (bool, i64) {
+    let target = isize::try_from(window).unwrap_or(0) as HWND;
+    // SAFETY: User32 tolerates invalid HWNDs in style and sibling queries.
+    let is_topmost =
+        unsafe { GetWindowLongW(target, GWL_EXSTYLE) }.cast_unsigned() & WS_EX_TOPMOST != 0;
+    if should_keep_above_taskbar(target) {
+        // SAFETY: `GetWindow` reads the sibling above the validated notch HWND.
+        let is_above = is_topmost && unsafe { GetWindow(target, GW_HWNDPREV) }.is_null();
+        return (is_above, HWND_TOPMOST_RAW as i64);
+    }
     let host = get_cached_desktop_host();
     if host.is_null() {
         return (false, HWND_NOTOPMOST_RAW as i64);
     }
     // SAFETY: `GetWindow(GW_HWNDPREV)` inspects sibling above `host`.
     let anchor = unsafe { GetWindow(host, GW_HWNDPREV) };
-    let target = isize::try_from(window).unwrap_or(0) as HWND;
     if anchor == target {
-        return (true, window);
+        if !is_topmost {
+            return (true, window);
+        }
+        // SAFETY: `target` is a sibling of the validated desktop host.
+        let prev = unsafe { GetWindow(target, GW_HWNDPREV) };
+        return (false, non_topmost_desktop_anchor(prev));
     }
-    let required = if anchor.is_null() {
-        HWND_NOTOPMOST_RAW as i64
-    } else {
-        anchor as isize as i64
-    };
-    (false, required)
+    (false, non_topmost_desktop_anchor(anchor))
 }

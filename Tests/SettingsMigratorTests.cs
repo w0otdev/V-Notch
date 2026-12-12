@@ -22,16 +22,35 @@ public class SettingsMigratorTests
     }
 
     [Fact]
-    public void CanvasIsOffOnNewInstall()
+    public void CanvasIsOnByDefaultForNewSettingsAndMissingPreferences()
     {
         var settings = new NotchSettings();
-        Assert.False(settings.EnableSpotifyCanvas);
-        Assert.False(settings.AllowOnlineCanvas);
-        Assert.False(SpotifyCanvasConsent.HasAccepted(settings));
+        Assert.True(settings.EnableSpotifyCanvas);
+        Assert.True(settings.AllowOnlineCanvas);
+        Assert.True(SpotifyCanvasConsent.HasAccepted(settings));
+        foreach (int version in new[] { 0, 13, 14, SettingsMigrator.CurrentVersion })
+        {
+            var (loaded, _) = SettingsMigrator.Migrate(JsonSerializer.Serialize(new { SettingsVersion = version }));
+            Assert.True(loaded.EnableSpotifyCanvas);
+            Assert.True(loaded.AllowOnlineCanvas);
+            Assert.True(NetworkPrivacy.Allows(loaded, NetworkFeature.Canvas));
+        }
+    }
+
+    [Fact]
+    public void ExplicitCanvasOptOutSurvivesSaveAndReload()
+    {
+        var settings = new NotchSettings { SettingsVersion = SettingsMigrator.CurrentVersion };
+        SpotifyCanvasConsent.Revoke(settings);
+        var (loaded, _) = SettingsMigrator.Migrate(JsonSerializer.Serialize(settings));
+        Assert.False(loaded.EnableSpotifyCanvas);
+        Assert.False(loaded.AllowOnlineCanvas);
+        Assert.False(NetworkPrivacy.Allows(loaded, NetworkFeature.Canvas));
     }
 
     [Theory]
-    [InlineData(13, 1)] // Even an injected consent field in a legacy file is reset.
+    [InlineData(13, 0)]
+    [InlineData(13, 2)]
     [InlineData(14, 0)]
     [InlineData(14, 2)]
     [InlineData(15, 0)]
@@ -57,6 +76,35 @@ public class SettingsMigratorTests
         var (loaded, migrated) = SettingsMigrator.Migrate(JsonSerializer.Serialize(settings));
         Assert.False(migrated);
         Assert.True(NetworkPrivacy.Allows(loaded, NetworkFeature.Canvas));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void AcceptedCanvasPreferencesSurviveEverySupportedSchemaUpgrade(bool enabled, bool allowOnline)
+    {
+        for (int version = 0; version <= SettingsMigrator.CurrentVersion; version++)
+        {
+            var original = new NotchSettings
+            {
+                SettingsVersion = version,
+                EnableSpotifyCanvas = enabled,
+                AllowOnlineCanvas = allowOnline,
+                SpotifyCanvasConsentVersion = SpotifyCanvasConsent.CurrentNoticeVersion,
+                SpotifyCanvasBrightness = 0.45
+            };
+            var (upgraded, _) = SettingsMigrator.Migrate(JsonSerializer.Serialize(original));
+            var (reloaded, migratedAgain) = SettingsMigrator.Migrate(JsonSerializer.Serialize(upgraded));
+
+            Assert.Equal(enabled, reloaded.EnableSpotifyCanvas);
+            Assert.Equal(allowOnline, reloaded.AllowOnlineCanvas);
+            Assert.True(SpotifyCanvasConsent.HasAccepted(reloaded));
+            Assert.Equal(0.45, reloaded.SpotifyCanvasBrightness);
+            Assert.Equal(enabled && allowOnline, NetworkPrivacy.Allows(reloaded, NetworkFeature.Canvas));
+            Assert.False(migratedAgain);
+        }
     }
 
     [Fact]

@@ -193,7 +193,8 @@ pub extern "system" fn vn_setup_utility(json: *const u8, len: u32, out: *mut VnO
             return Err(VnStatus::LimitExceeded);
         }
         let request =
-            serde_json::from_str(read_utf8(json, len)?).map_err(|_| VnStatus::InvalidArg)?;
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            serde_json::from_str(unsafe { read_utf8(json, len) }?).map_err(|_| VnStatus::InvalidArg)?;
         let value = execute(request).map_err(|e| VnStatus::from(&e))?;
         write_out(
             out,
@@ -222,7 +223,8 @@ pub extern "system" fn vn_setup_copy_retry(
     ffi_guard(|| {
         write_out(out_error, 0)?;
         let request: Request =
-            serde_json::from_str(read_utf8(json, len)?).map_err(|_| VnStatus::InvalidArg)?;
+            // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+            serde_json::from_str(unsafe { read_utf8(json, len) }?).map_err(|_| VnStatus::InvalidArg)?;
         let result = crate::sys::setup_fs::copy_file_with_delay(
             Path::new(&request.source),
             Path::new(&request.destination),

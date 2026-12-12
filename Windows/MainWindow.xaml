@@ -393,7 +393,7 @@
 
         <Style x:Key="DisplayBrightnessSliderStyle" TargetType="ctrl:ElasticSlider">
             <Setter Property="Height" Value="32"/>
-            <Setter Property="Foreground" Value="#EEEEEE"/>
+            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
             <Setter Property="Background" Value="#353535"/>
             <Setter Property="FillToIndicator" Value="True"/>
             <Setter Property="IndicatorMinimumValue" Value="10"/>
@@ -482,7 +482,7 @@
                                                  RenderTransformOrigin="0.5,0.5"
                                                  VerticalAlignment="Center" HorizontalAlignment="Center">
                                             <Canvas Width="512" Height="512">
-                                                <Path Data="{Binding Icon, RelativeSource={RelativeSource TemplatedParent}}"
+                                                <Path x:Name="BadgeGlyph" Data="{Binding Icon, RelativeSource={RelativeSource TemplatedParent}}"
                                                       Fill="{TemplateBinding Foreground}"/>
                                             </Canvas>
                                         </Viewbox>
@@ -564,7 +564,8 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Background" Value="#247F83"/>
+                                <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Background" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="BadgeGlyph" Property="Fill" Value="{DynamicResource AccentForegroundBrush}"/>
                                 <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Scale" Value="1.06"/>
                                 <Setter TargetName="MenuRow" Property="ctrl:TrayMotion.Background" Value="{DynamicResource AccentSubtleBrush}"/>
                                 <Setter TargetName="MenuRow" Property="ctrl:TrayMotion.BorderBrush" Value="#22FFFFFF"/>
@@ -644,7 +645,7 @@
                                         ctrl:TrayMotion.Scale="1" ctrl:TrayMotion.Background="#20FFFFFF">
                                     <Viewbox x:Name="MenuIcon" Width="14" Height="14" Stretch="Uniform"
                                              HorizontalAlignment="Center" VerticalAlignment="Center">
-                                        <Path Width="14" Height="14" Stretch="Uniform" Data="{TemplateBinding Icon}"
+                                        <Path x:Name="BadgeGlyph" Width="14" Height="14" Stretch="Uniform" Data="{TemplateBinding Icon}"
                                               Fill="{TemplateBinding Foreground}"/>
                                     </Viewbox>
                                 </Border>
@@ -659,7 +660,8 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Background" Value="#247F83"/>
+                                <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Background" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="BadgeGlyph" Property="Fill" Value="{DynamicResource AccentForegroundBrush}"/>
                                 <Setter TargetName="IconBadge" Property="ctrl:TrayMotion.Scale" Value="1.06"/>
                                 <Setter Property="Foreground" Value="White"/>
                             </Trigger>

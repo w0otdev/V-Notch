@@ -42,10 +42,52 @@ try {
         if ($ignoreStatus -ne 1) { throw "Could not verify Git ignore rules for CI entrypoint: $entrypoint" }
     }
 
+    # Compatibility probes must never fall back to the production DLL: its test
+    # transport exports are intentionally absent.
+    $compatibilityAst = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $repository 'Tools/Assert-UpdateCompatibility.ps1'), [ref]$null, [ref]$null)
+    $candidateSelection = foreach ($variable in '$rustDllCandidates', '$rustDll') {
+        $assignment = $compatibilityAst.Find({ param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -eq $variable
+        }, $true)
+        if (-not $assignment) { throw "Compatibility DLL selection assignment missing: $variable" }
+        $assignment.Extent.Text
+    }
+    $selectCompatibilityDll = [scriptblock]::Create($candidateSelection -join "`n")
+    & {
+        $repository = Join-Path $temporary 'compatibility-native'
+        $production = Join-Path $repository 'artifacts/native/vnotch_rust.dll'
+        $hooks = Join-Path $repository 'artifacts/native-hooks/vnotch_rust.dll'
+        $override = Join-Path $repository 'override/vnotch_rust.dll'
+        foreach ($path in $production, $hooks, $override) {
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+        }
+        $previousHooks = $env:VNotchTestRustArtifactPath
+        $previousProduction = $env:VNotchRustArtifactPath
+        try {
+            $env:VNotchTestRustArtifactPath = ''
+            $env:VNotchRustArtifactPath = $production
+            Set-Content -LiteralPath $production -Value 'production fixture'
+            . $selectCompatibilityDll
+            if ($rustDll) { throw 'Compatibility probe selected a production DLL without test hooks.' }
+            Set-Content -LiteralPath $hooks -Value 'test hooks fixture'
+            . $selectCompatibilityDll
+            if ($rustDll -ne $hooks) { throw 'Compatibility probe did not select the test-hooks artifact.' }
+            Set-Content -LiteralPath $override -Value 'explicit test hooks fixture'
+            $env:VNotchTestRustArtifactPath = $override
+            . $selectCompatibilityDll
+            if ($rustDll -ne $override) { throw 'Compatibility probe ignored VNotchTestRustArtifactPath.' }
+        } finally {
+            $env:VNotchTestRustArtifactPath = $previousHooks
+            $env:VNotchRustArtifactPath = $previousProduction
+        }
+    }
+
     # Exercise the build script's actual argument initialization against MSBuild,
     # without publishing or touching the existing release output.
     $buildAst = [Management.Automation.Language.Parser]::ParseFile(
-        (Join-Path $repository 'scripts/b.ps1'), [ref]$null, [ref]$null)
+        (Join-Path $repository 'scripts/Build-SignPathInstaller.ps1'), [ref]$null, [ref]$null)
     $restoreAssignment = $buildAst.Find({ param($node)
         $node -is [Management.Automation.Language.AssignmentStatementAst] -and
         $node.Left.Extent.Text -eq '$restoreArguments'
@@ -147,17 +189,15 @@ try {
     Remove-Item -LiteralPath (Join-Path $modelDirectory 'yolo11n.onnx')
     [IO.File]::WriteAllBytes((Join-Path $modelDirectory 'yolox_nano.onnx'), [byte[]](0, 1, 2))
     Expect-Failure { & $modelScript -RootDirectory $modelRoot } 'checksum or length'
-    $buildScript = Join-Path $repository 'scripts/b.ps1'
-    $savedThumbprint = $env:VNOTCH_CODE_SIGNING_THUMBPRINT
+    $buildScript = Join-Path $repository 'scripts/Build-SignPathInstaller.ps1'
+    $savedActions = $env:GITHUB_ACTIONS
     try {
-        $env:VNOTCH_CODE_SIGNING_THUMBPRINT = $null
-        Expect-Failure { & $buildScript -RequireAuthenticode } 'thumbprint is required'
-        $env:VNOTCH_CODE_SIGNING_THUMBPRINT = '00 ' * 20
-        Expect-Failure { & $buildScript } 'configured release certificate was not found'
-        Expect-Failure { & $buildScript -CertificateThumbprint 'invalid' } '40 hexadecimal characters'
+        $env:GITHUB_ACTIONS = $null
+        Expect-Failure { & $buildScript -Stage Publish } 'GitHub-hosted runners'
     } finally {
-        $env:VNOTCH_CODE_SIGNING_THUMBPRINT = $savedThumbprint
+        $env:GITHUB_ACTIONS = $savedActions
     }
+    & (Join-Path $repository 'Tests/SignPathSigningTests.ps1')
 
     $signDirectory = Join-Path $temporary 'manifest-signing'
     New-Item -ItemType Directory -Path $signDirectory | Out-Null
@@ -192,13 +232,7 @@ try {
             throw "Expected .sha256 sidecar for $installerName to end with a trailing newline."
         }
     }
-    # Exercise the build's signing parameters with a release override, then verify
-    # the resulting signed metadata uses the same identity as the published app.
-    $signingParameters = $buildAst.Find({ param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-        $node.Left.Extent.Text -eq '$signParams'
-    }, $true)
-    if (-not $signingParameters) { throw 'Build manifest signing parameters were not found.' }
+    # Manifest versions must still follow the requested release identity.
     & {
         $projectVersion = '2.3.0'
         $ReleaseVersion = '2.3.1-beta'
@@ -207,9 +241,12 @@ try {
         Copy-Item -LiteralPath (Join-Path $signDirectory 'V-Notch-Setup.exe') -Destination $probeInstallers
         Push-Location $signDirectory
         try {
-            . ([scriptblock]::Create($signingParameters.Extent.Text))
-            $signParams.PrivateKeyPath = $privateKeyFile
-            $signParams.PublicKeyPath = $publicKeyFile
+            $signParams = @{
+                InstallerPath = 'installers/V-Notch-Setup.exe'
+                Version = $ReleaseVersion
+                PrivateKeyPath = $privateKeyFile
+                PublicKeyPath = $publicKeyFile
+            }
             & $signScript @signParams | Out-Null
             $manifest = Get-Content -LiteralPath ($signParams.InstallerPath + '.manifest.json') -Raw | ConvertFrom-Json
             if ($manifest.Version -cne $ReleaseVersion) {

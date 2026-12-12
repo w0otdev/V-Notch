@@ -40,7 +40,10 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
 use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId,
 };
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, TRUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    TRUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
@@ -49,6 +52,25 @@ use windows_sys::Win32::System::Threading::ResetEvent;
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl};
 
 const STRING_BUF_LEN: usize = 128;
+
+fn complete_pending_write<T>(
+    state: &mut T,
+    mut wait: impl FnMut(&mut T, Option<u32>) -> WinResult<usize>,
+    cancel: impl FnOnce(&mut T) -> WinResult<()>,
+) -> WinResult<usize> {
+    let result = wait(state, Some(1000));
+    if result == Err(WinError::WaitTimedOut) {
+        let cancellation = cancel(state);
+        // Cancellation is asynchronous; the buffer and OVERLAPPED must stay owned until completion.
+        let completion = wait(state, None);
+        cancellation?;
+        match completion {
+            Ok(_) | Err(WinError::Win32(Win32Error::Generic(ERROR_OPERATION_ABORTED))) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    result
+}
 
 pub struct HidApiBackend;
 impl HidApiBackend {
@@ -147,9 +169,22 @@ impl HidDeviceBackendBase for HidDevice {
         if res != TRUE {
             let err = Win32Error::last();
             ensure!(err == Win32Error::IoPending, Err(err.into()));
-            Ok(state
-                .overlapped
-                .get_result(&self.device_handle, Some(1000))?)
+            Ok(complete_pending_write(
+                &mut *state.overlapped,
+                |overlapped, timeout| overlapped.get_result(&self.device_handle, timeout),
+                |overlapped| {
+                    // SAFETY: The device and this write's stable OVERLAPPED remain alive until the wait below.
+                    if unsafe { CancelIoEx(self.device_handle.as_raw(), overlapped.as_raw()) } != 0
+                    {
+                        return Ok(());
+                    }
+                    match Win32Error::last() {
+                        // The write may have completed between the timeout and cancellation.
+                        Win32Error::Generic(ERROR_NOT_FOUND) => Ok(()),
+                        error => Err(error.into()),
+                    }
+                },
+            )?)
         } else {
             Ok(0)
         }
@@ -434,4 +469,59 @@ fn open_path(device_path: &CStr) -> HidResult<HidDevice> {
     };
 
     Ok(dev)
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn timed_out_write_is_cancelled_and_completed_before_reuse() {
+        let mut calls = Vec::new();
+        let result = complete_pending_write(
+            &mut calls,
+            |calls, timeout| {
+                calls.push(if timeout.is_some() { "wait" } else { "finish" });
+                if timeout.is_some() {
+                    Err(WinError::WaitTimedOut)
+                } else {
+                    Err(Win32Error::Generic(ERROR_OPERATION_ABORTED).into())
+                }
+            },
+            |calls| {
+                calls.push("cancel");
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(WinError::WaitTimedOut));
+        assert_eq!(calls, ["wait", "cancel", "finish"]);
+    }
+
+    #[test]
+    fn cancellation_failure_still_waits_for_the_pending_write() {
+        let mut completed = false;
+        let error = WinError::InvalidDeviceId;
+        let result = complete_pending_write(
+            &mut completed,
+            |completed, timeout| {
+                if timeout.is_some() {
+                    Err(WinError::WaitTimedOut)
+                } else {
+                    *completed = true;
+                    Ok(8)
+                }
+            },
+            |_| Err(error.clone()),
+        );
+        assert!(completed);
+        assert_eq!(result, Err(error));
+    }
+
+    #[test]
+    fn completed_write_does_not_cancel_or_wait_again() {
+        assert_eq!(
+            complete_pending_write(&mut (), |_, _| Ok(8), |_| panic!("already complete")),
+            Ok(8)
+        );
+    }
 }

@@ -1,6 +1,24 @@
 name: Release Installer
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('SignPath installer {0} {1}', inputs.variant, inputs.request-id || github.run_id) || format('Release {0}', github.event.workflow_run.head_sha) }}
 
 'on':
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Installer variant
+        type: choice
+        options: [framework-dependent, self-contained]
+        default: framework-dependent
+      test-signing:
+        description: Use the self-signed test certificate (never publish)
+        type: boolean
+        default: false
+      request-id:
+        description: Correlation ID supplied by scripts/b.ps1
+        type: string
+      expected-sha:
+        description: Expected source commit supplied by scripts/b.ps1
+        type: string
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -15,30 +33,33 @@ concurrency:
 jobs:
   verify-validation:
     if: >-
-      github.event.workflow_run.event == 'push' &&
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.conclusion == 'success' &&
-      (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'master' || startsWith(github.event.workflow_run.head_branch, 'v'))
+      (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'master' || startsWith(github.event.workflow_run.head_branch, 'v')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       actions: read
     outputs:
-      eligible: ${{ steps.validation.outputs.eligible }}
-      version: ${{ steps.identity.outputs.version }}
-      tag: ${{ steps.identity.outputs.tag }}
-      windows_version: ${{ steps.identity.outputs.windows_version }}
-      informational_version: ${{ steps.identity.outputs.informational_version }}
-      prerelease: ${{ steps.identity.outputs.prerelease }}
+      eligible: ${{ steps.validation.outputs.eligible || steps.manual.outputs.eligible }}
+      version: ${{ steps.identity.outputs.version || steps.manual.outputs.version }}
+      tag: ${{ steps.identity.outputs.tag || steps.manual.outputs.tag }}
+      windows_version: ${{ steps.identity.outputs.windows_version || steps.manual.outputs.windows_version }}
+      informational_version: ${{ steps.identity.outputs.informational_version || steps.manual.outputs.informational_version }}
+      prerelease: ${{ steps.identity.outputs.prerelease || steps.manual.outputs.prerelease }}
+      head_sha: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Require Windows validation of this release commit
         id: validation
+        if: github.event_name == 'workflow_run'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -62,6 +83,17 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: python .github/scripts/release_version.py
 
+      - name: Allocate manual build identity and check requested commit
+        id: manual
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          BUILD_REQUEST_ID: ${{ inputs.request-id }}
+          EXPECTED_SHA: ${{ inputs.expected-sha }}
+          HEAD_SHA: ${{ github.sha }}
+          RELEASE_RUN_ID: ${{ github.run_id }}
+          RELEASE_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: python .github/scripts/release_version.py --manual
+
       - name: Verify release notes before packaging
         if: steps.validation.outputs.eligible == 'true'
         env:
@@ -72,7 +104,7 @@ jobs:
     needs: verify-validation
     if: needs.verify-validation.outputs.eligible == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 120
     environment: code-signing
     permissions:
       contents: read
@@ -81,16 +113,30 @@ jobs:
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
       VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
+      BUILD_VARIANT: ${{ matrix.variant }}
+      SIGNING_POLICY: ${{ github.event_name == 'workflow_dispatch' && inputs.test-signing && 'test-signing' || 'release-signing' }}
+      RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
+      WINDOWS_VERSION: ${{ needs.verify-validation.outputs.windows_version }}
+      INFORMATIONAL_VERSION: ${{ needs.verify-validation.outputs.informational_version }}
     strategy:
       fail-fast: false
       matrix:
-        variant: [framework-dependent, self-contained]
+        variant: ${{ fromJSON(github.event_name == 'workflow_dispatch' && (inputs.variant == 'self-contained' && '["self-contained"]' || '["framework-dependent"]') || '["framework-dependent", "self-contained"]') }}
     steps:
       # actions/checkout@v4.2.2
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.verify-validation.outputs.head_sha }}
           persist-credentials: false
+
+      - name: Require SignPath API token
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+            throw 'SIGNPATH_API_TOKEN is required for SignPath signing.'
+          }
 
       # actions/setup-dotnet@v4.3.1
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
@@ -103,12 +149,42 @@ jobs:
 
       # actions/cache@v4; cache the publisher-verified portable archive only.
       - name: Download native artifact from successful CI run
+        if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: tested-native
           path: artifacts/native
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Resolve tested native artifacts for a manual signing request
+        id: manual-native-source
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/reuse_native_artifacts.py resolve
+
+      - name: Require tested native artifacts before signing
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          NATIVE_SOURCE_RUN: ${{ steps.manual-native-source.outputs.run-id }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NATIVE_SOURCE_RUN)) {
+            throw 'No verified native artifact matches this source. Complete CI before requesting signing.'
+          }
+
+      - name: Download tested native artifacts for a manual signing request
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-native
+          path: artifacts/native
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.manual-native-source.outputs.run-id }}
+
+      - name: Reject updater test hooks in release DLL
+        run: python .github/scripts/check_ffi_exports.py --dll artifacts/native/vnotch_rust.dll
 
       - name: Restore NSIS portable cache
         id: nsis-cache
@@ -132,61 +208,98 @@ jobs:
           path: .cache/nsis/nsis-3.12.zip
           key: ${{ steps.nsis-cache.outputs.cache-primary-key }}
 
-      - name: Build installer (${{ matrix.variant }})
+      - name: Publish installer payload (${{ matrix.variant }})
+        shell: pwsh
+        run: ./scripts/Build-SignPathInstaller.ps1 -Stage Publish -LockedRestore
+
+      - name: Upload unsigned payload
+        id: unsigned-payload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-payload-${{ matrix.variant }}-${{ github.run_attempt }}
+          path: |
+            release/V-Notch.exe
+            release/vnotch_rust.dll
+            release/uninstall.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      # signpath/github-action-submit-signing-request@v3; all signing stays in SignPath.
+      - name: Sign payload
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 41dba4b9-216a-4a61-8dc6-e706409c485c
+          project-slug: V-Notch
+          signing-policy-slug: ${{ env.SIGNING_POLICY }}
+          artifact-configuration-slug: initial
+          github-artifact-id: ${{ steps.unsigned-payload.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: artifacts/signed-payload
+
+      - name: Verify payload and prepare extraction module
+        id: extractor
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./scripts/Build-SignPathInstaller.ps1 -Stage PrepareExtractor
+
+      - name: Upload unsigned extraction module
+        id: unsigned-extractor
+        if: steps.extractor.outputs.extractor == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-extractor-${{ matrix.variant }}-${{ github.run_attempt }}
+          path: artifacts/signpath-extractor/extract-payload.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Sign extraction module
+        if: steps.extractor.outputs.extractor == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 41dba4b9-216a-4a61-8dc6-e706409c485c
+          project-slug: V-Notch
+          signing-policy-slug: ${{ env.SIGNING_POLICY }}
+          artifact-configuration-slug: extractor
+          github-artifact-id: ${{ steps.unsigned-extractor.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: artifacts/signed-extractor
+
+      - name: Package signed payload
         shell: pwsh
         env:
-          VNOTCH_CODE_SIGNING_PFX_BASE64: ${{ secrets.VNOTCH_CODE_SIGNING_PFX_BASE64 }}
-          VNOTCH_CODE_SIGNING_PASSWORD: ${{ secrets.VNOTCH_CODE_SIGNING_PASSWORD }}
-          VNOTCH_CODE_SIGNING_THUMBPRINT: ${{ vars.VNOTCH_CODE_SIGNING_THUMBPRINT || secrets.VNOTCH_CODE_SIGNING_THUMBPRINT }}
           NSIS_MAKENSIS: ${{ steps.nsis.outputs.makensis }}
-          RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
-          WINDOWS_VERSION: ${{ needs.verify-validation.outputs.windows_version }}
-          INFORMATIONAL_VERSION: ${{ needs.verify-validation.outputs.informational_version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $rawThumbprint = $env:VNOTCH_CODE_SIGNING_THUMBPRINT
-          $cleanThumbprint = if ($rawThumbprint) { ($rawThumbprint -replace '\s','' -replace '[^\da-fA-F]','') } else { '' }
-          if (-not $env:VNOTCH_CODE_SIGNING_PFX_BASE64 -or $cleanThumbprint -notmatch '^[a-fA-F0-9]{40}$') {
-            throw 'Publishing an installer requires VNOTCH_CODE_SIGNING_PFX_BASE64 and a 40-character VNOTCH_CODE_SIGNING_THUMBPRINT in the code-signing environment.'
-          }
+        run: ./scripts/Build-SignPathInstaller.ps1 -Stage Package
 
-          $certificateFile = Join-Path $env:RUNNER_TEMP 'vnotch-signing.pfx'
-          $imported = @()
-          try {
-            $buildArguments = @{
-              NsisPath = $env:NSIS_MAKENSIS; LockedRestore = $true
-              TestedNativeArtifactDirectory = 'artifacts/native'
-              ReleaseVersion = $env:RELEASE_VERSION; WindowsVersion = $env:WINDOWS_VERSION
-              InformationalVersion = $env:INFORMATIONAL_VERSION
-              RequireAuthenticode = $true; CertificateThumbprint = $cleanThumbprint
-            }
-            if ('${{ matrix.variant }}' -eq 'self-contained') { $buildArguments.SelfContained = $true }
+      - name: Upload unsigned installer
+        id: unsigned-installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-installer-${{ matrix.variant }}-${{ github.run_attempt }}
+          path: installers/V-Notch-Setup.exe
+          if-no-files-found: error
+          retention-days: 7
 
-            [IO.File]::WriteAllBytes($certificateFile, [Convert]::FromBase64String($env:VNOTCH_CODE_SIGNING_PFX_BASE64))
-            $password = ConvertTo-SecureString -String $env:VNOTCH_CODE_SIGNING_PASSWORD -AsPlainText -Force
-            $imported = @(Import-PfxCertificate -FilePath $certificateFile -CertStoreLocation Cert:\CurrentUser\My -Password $password)
-            ./scripts/b.ps1 @buildArguments
-            if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
-          } finally {
-            foreach ($certificate in $imported) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey -Force }
-            if (Test-Path -LiteralPath $certificateFile) { Remove-Item -LiteralPath $certificateFile -Force }
-          }
+      - name: Sign installer
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 41dba4b9-216a-4a61-8dc6-e706409c485c
+          project-slug: V-Notch
+          signing-policy-slug: ${{ env.SIGNING_POLICY }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: artifacts/signed-installer
 
-      - name: Name setup files
+      - name: Verify packaged signatures and write checksums
         id: artifact
         shell: pwsh
-        run: |
-          $out = if ('${{ matrix.variant }}' -eq 'self-contained') { 'V-Notch-Setup-SelfContained.exe' } else { 'V-Notch-Setup.exe' }
-          if ($out -ne 'V-Notch-Setup.exe') { Copy-Item 'installers\V-Notch-Setup.exe' "installers\$out" -Force }
-          $hash = (Get-FileHash -Algorithm SHA256 "installers\$out").Hash.ToLowerInvariant()
-          Set-Content -Path "installers\$out.sha256" -Value "$hash  $out`n" -NoNewline
-
-          $exeShaName = if ('${{ matrix.variant }}' -eq 'self-contained') { 'V-Notch-SelfContained.exe.sha256' } else { 'V-Notch.exe.sha256' }
-          $appExeHash = (Get-FileHash -Algorithm SHA256 "release\V-Notch.exe").Hash.ToLowerInvariant()
-          Set-Content -Path "installers\$exeShaName" -Value "$appExeHash  V-Notch.exe`n" -NoNewline
-
-          "name=$out" >> $env:GITHUB_OUTPUT
-          "app_checksum=$exeShaName" >> $env:GITHUB_OUTPUT
+        run: ./scripts/Build-SignPathInstaller.ps1 -Stage Finalize
 
       # actions/upload-artifact@v4.6.2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -201,7 +314,7 @@ jobs:
 
   sign-updates:
     needs: [verify-validation, build-installer]
-    if: needs.build-installer.result == 'success'
+    if: needs.build-installer.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test-signing)
     runs-on: windows-latest
     timeout-minutes: 15
     environment: update-signing
@@ -212,7 +325,7 @@ jobs:
       # Keep the signing secret in the protected update-signing environment.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.verify-validation.outputs.head_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -221,10 +334,20 @@ jobs:
           global-json-file: global.json
 
       - name: Download native artifact from successful CI run
+        if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: tested-native
           path: artifacts/native
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Download native compatibility test hooks
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ github.event.workflow_run.id }}
 
@@ -239,12 +362,17 @@ jobs:
         env:
           VNOTCH_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VNOTCH_UPDATE_SIGNING_KEY_PEM }}
           RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
+          MANUAL_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || '' }}
         run: |
-          foreach ($name in @('V-Notch-Setup.exe', 'V-Notch-Setup-SelfContained.exe')) {
+          $names = if ($env:MANUAL_VARIANT -eq 'self-contained') { @('V-Notch-Setup-SelfContained.exe') }
+            elseif ($env:MANUAL_VARIANT -eq 'framework-dependent') { @('V-Notch-Setup.exe') }
+            else { @('V-Notch-Setup.exe', 'V-Notch-Setup-SelfContained.exe') }
+          foreach ($name in $names) {
             ./scripts/Sign-UpdateManifest.ps1 -InstallerPath "signed-assets/$name" -Version $env:RELEASE_VERSION -RequireAuthenticode
           }
 
       - name: Verify signed release assets with the channel's updater
+        if: github.event_name == 'workflow_run'
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
@@ -252,14 +380,14 @@ jobs:
         run: ./Tools/Assert-UpdateCompatibility.ps1 -AssetsDirectory signed-assets -ReleaseVersion $env:RELEASE_VERSION -Prerelease:($env:IS_PRERELEASE -eq 'true')
 
       - name: Verify installed 2.2.0 clients can receive future official updates
-        if: needs.verify-validation.outputs.prerelease == 'false'
+        if: github.event_name == 'workflow_run' && needs.verify-validation.outputs.prerelease == 'false'
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
         run: ./Tools/Assert-ForwardUpdateCompatibility.ps1 -AssetsDirectory signed-assets -ReleaseVersion $env:RELEASE_VERSION
 
       - name: Verify beta clients can upgrade to the signed stable release
-        if: needs.verify-validation.outputs.prerelease == 'false'
+        if: github.event_name == 'workflow_run' && needs.verify-validation.outputs.prerelease == 'false'
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
@@ -274,14 +402,14 @@ jobs:
 
   release:
     needs: [verify-validation, sign-updates]
-    if: needs.sign-updates.result == 'success'
+    if: github.event_name == 'workflow_run' && needs.sign-updates.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.verify-validation.outputs.head_sha }}
           persist-credentials: false
 
       # actions/download-artifact@v4.3.0
@@ -319,5 +447,5 @@ jobs:
           RELEASE_TAG: ${{ needs.verify-validation.outputs.tag }}
           IS_PRERELEASE: ${{ needs.verify-validation.outputs.prerelease }}
           INFORMATIONAL_VERSION: ${{ needs.verify-validation.outputs.informational_version }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ needs.verify-validation.outputs.head_sha }}
 

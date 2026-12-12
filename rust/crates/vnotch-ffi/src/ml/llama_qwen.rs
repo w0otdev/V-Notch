@@ -125,6 +125,7 @@ type FnModelLoadFromFile = extern "C" fn(*const c_char, LlamaModelParams) -> Lla
 type FnModelFree = extern "C" fn(LlamaModelPtr);
 type FnInitFromModel = extern "C" fn(LlamaModelPtr, LlamaContextParams) -> LlamaContextPtr;
 type FnContextFree = extern "C" fn(LlamaContextPtr);
+type FnNBatch = extern "C" fn(LlamaContextPtr) -> u32;
 type FnGetMemory = extern "C" fn(LlamaContextPtr) -> *mut c_void;
 type FnMemoryClear = extern "C" fn(*mut c_void, bool);
 type FnKvCacheClear = extern "C" fn(LlamaContextPtr);
@@ -160,6 +161,7 @@ struct CoreLlamaProcs {
     model_free: FnModelFree,
     init_from_model: FnInitFromModel,
     context_free: FnContextFree,
+    n_batch: FnNBatch,
     model_get_vocab: FnModelGetVocab,
     vocab_is_eog: FnVocabIsEog,
     tokenize: FnTokenize,
@@ -190,6 +192,7 @@ impl CoreLlamaProcs {
                 model_free: resolve_proc(m, c"llama_model_free")?,
                 init_from_model: resolve_proc(m, c"llama_init_from_model")?,
                 context_free: resolve_proc(m, c"llama_free")?,
+                n_batch: resolve_proc(m, c"llama_n_batch")?,
                 model_get_vocab: resolve_proc(m, c"llama_model_get_vocab")?,
                 vocab_is_eog: resolve_proc(m, c"llama_vocab_is_eog")?,
                 tokenize: resolve_proc(m, c"llama_tokenize")?,
@@ -906,15 +909,17 @@ impl LlamaSession {
         cfg: &PrefillDecodeCfg<'_>,
         on_preview: &mut impl FnMut(&str),
     ) -> Result<String, VnCoreError> {
-        let prompt_len = i32::try_from(tokens.len()).unwrap_or(i32::MAX);
         // Always reset KV memory before decoding a fresh prompt on a reused context.
         self.api.clear_kv_cache(self.context);
-        let batch = (self.api.batch_get_one)(tokens.as_mut_ptr(), prompt_len);
-        if (self.api.decode)(self.context, batch) != 0 {
-            return Err(VnCoreError::Failure(
-                "llama_decode prompt failed".to_owned(),
-            ));
-        }
+        let batch_size = usize::try_from((self.api.n_batch)(self.context)).unwrap_or(0);
+        decode_prompt_batches(&mut tokens, batch_size, cfg.cancel, |chunk, start| {
+            let len = i32::try_from(chunk.len()).unwrap_or(0);
+            let mut batch = (self.api.batch_get_one)(chunk.as_mut_ptr(), len);
+            // Continue the same sequence across batches without clearing KV between chunks.
+            let mut positions: Vec<i32> = (start..start + len).collect();
+            batch.pos = positions.as_mut_ptr();
+            (self.api.decode)(self.context, batch)
+        })?;
         let sampler = self.build_sampler_chain(req);
         let ctx = DecodeLoopCtx {
             sampler,
@@ -1287,9 +1292,92 @@ struct DecodeLoopCtx<'a> {
     cancel: &'a AtomicBool,
 }
 
+fn decode_prompt_batches(
+    tokens: &mut [LlamaToken],
+    batch_size: usize,
+    cancel: &AtomicBool,
+    mut decode: impl FnMut(&mut [LlamaToken], i32) -> i32,
+) -> Result<(), VnCoreError> {
+    if batch_size == 0 || tokens.is_empty() || tokens.len() > i32::MAX as usize {
+        return Err(VnCoreError::InvalidArg("invalid prompt batch size"));
+    }
+    let mut position = 0;
+    for chunk in tokens.chunks_mut(batch_size) {
+        if cancel.load(Ordering::Acquire) {
+            return Err(VnCoreError::Translation(TranslationError::Cancelled));
+        }
+        if decode(chunk, position) != 0 {
+            return Err(VnCoreError::Failure(
+                "llama_decode prompt failed".to_owned(),
+            ));
+        }
+        position += i32::try_from(chunk.len()).unwrap_or(0);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_prefill_respects_batch_capacity_and_token_positions() {
+        let original: Vec<LlamaToken> = (0..777).collect();
+        for batch_size in [32, 256, 512, 1024] {
+            let mut tokens = original.clone();
+            let mut decoded = Vec::new();
+            decode_prompt_batches(
+                &mut tokens,
+                batch_size,
+                &AtomicBool::new(false),
+                |chunk, start| {
+                    assert!(chunk.len() <= batch_size);
+                    assert_eq!(usize::try_from(start).unwrap(), decoded.len());
+                    decoded.extend_from_slice(chunk);
+                    0
+                },
+            )
+            .unwrap();
+            assert_eq!(decoded, original);
+        }
+    }
+
+    #[test]
+    fn prompt_prefill_stops_on_cancellation_or_decode_failure() {
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = decode_prompt_batches(&mut [0; 100], 32, &cancel, |_, _| {
+            calls += 1;
+            cancel.store(true, Ordering::Release);
+            0
+        });
+        assert!(matches!(
+            result,
+            Err(VnCoreError::Translation(TranslationError::Cancelled))
+        ));
+        assert_eq!(calls, 1);
+
+        cancel.store(false, Ordering::Release);
+        calls = 0;
+        let result = decode_prompt_batches(&mut [0; 100], 32, &cancel, |_, _| {
+            calls += 1;
+            if calls == 2 { -1 } else { 0 }
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn prompt_prefill_rejects_zero_batch_size_without_decoding() {
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = decode_prompt_batches(&mut [0; 1], 0, &cancel, |_, _| {
+            calls += 1;
+            0
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 0);
+    }
 
     #[test]
     fn missing_llama_dll_returns_runtime_missing() {

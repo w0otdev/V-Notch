@@ -57,7 +57,8 @@ const MAX_PATH_UNITS: usize = 4096;
 // ---------------------------------------------------------------------------
 
 fn parse_loopback_device_id(req: VnLoopbackCreateReq) -> Result<Option<Vec<u16>>, VnStatus> {
-    let Some(s) = read_opt_utf8(req.device_id_utf8, req.device_id_len)? else {
+    // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+    let Some(s) = unsafe { read_opt_utf8(req.device_id_utf8, req.device_id_len) }? else {
         return Ok(None);
     };
     let units: Vec<u16> = s.encode_utf16().collect();
@@ -190,7 +191,9 @@ pub extern "system" fn vn_noise_create(
         ])?;
         write_out(out_handle, 0)?;
 
-        let prefs_dir = read_opt_utf8(prefs_dir_utf8, prefs_dir_len)?.map(PathBuf::from);
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+
+        let prefs_dir = unsafe { read_opt_utf8(prefs_dir_utf8, prefs_dir_len) }?.map(PathBuf::from);
         let handle = create_noise_session(prefs_dir, acquire_shell_event_session(session))
             .map_err(to_status)?;
         write_out(out_handle, handle)
@@ -326,7 +329,8 @@ pub extern "system" fn vn_sfx_spotlight_load_utf8(
             (out_hresult.addr(), size_of::<i32>()),
         ])?;
         write_out(out_hresult, 0)?;
-        let path_str = read_utf8(path_utf8, path_len)?;
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let path_str = unsafe { read_utf8(path_utf8, path_len) }?;
         if path_str.is_empty() {
             return Err(VnStatus::InvalidArg);
         }
@@ -552,7 +556,8 @@ pub extern "system" fn vn_audio_enumerate_devices_postcard(
 }
 
 fn encode_endpoint_id(ptr: *const u8, len: u32) -> Result<Vec<u16>, VnStatus> {
-    let id = read_utf8(ptr, len)?;
+    // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+    let id = unsafe { read_utf8(ptr, len) }?;
     if id.is_empty() {
         return Err(VnStatus::InvalidArg);
     }
@@ -658,7 +663,8 @@ pub extern "system" fn vn_visualizer_compute_hashes_v2(
             (sid_utf8.addr(), sid_bytes),
             (out_hashes.addr(), size_of::<VnVisualizerHashesPod>()),
         ])?;
-        let sid = read_opt_utf8(sid_utf8, sid_len)?.unwrap_or("");
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let sid = unsafe { read_opt_utf8(sid_utf8, sid_len) }?.unwrap_or("");
         let mut hashes = VnVisualizerHashesPod::default();
         compute_hashes_str(sid, &mut hashes.no_audio_hash, &mut hashes.floor_hash);
         write_out(out_hashes, hashes)
@@ -820,7 +826,8 @@ pub extern "system" fn vn_interaction_sounds_classify_action_v2(
             (action_utf8.addr(), action_bytes),
             (out_kind.addr(), size_of::<i32>()),
         ])?;
-        let action = read_opt_utf8(action_utf8, action_len)?.unwrap_or("");
+        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
+        let action = unsafe { read_opt_utf8(action_utf8, action_len) }?.unwrap_or("");
         let cue = classify_action_name(action, is_tab_item != 0);
         write_out(out_kind, cue as i32)
     })

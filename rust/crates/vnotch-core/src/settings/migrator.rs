@@ -164,6 +164,7 @@ pub fn migrate_json_str(
     let start_version = parse_start_version(&root)?;
     let is_forward_version = start_version > CURRENT_SETTINGS_VERSION;
     let mut migrated = run_schema_steps(&mut root, start_version, is_forward_version);
+    migrated |= root.remove("SpotifySpDc").is_some();
     if !is_forward_version {
         root.insert(
             "SettingsVersion".to_owned(),
@@ -329,9 +330,10 @@ fn migrate_v12(root: &mut Map<String, Value>) {
 }
 
 fn migrate_v13(root: &mut Map<String, Value>) {
-    root.insert("EnableSpotifyCanvas".to_owned(), json!(false));
-    root.insert("AllowOnlineCanvas".to_owned(), json!(false));
-    root.insert("SpotifyCanvasConsentVersion".to_owned(), json!(0));
+    // Schema upgrades must preserve the user's existing opt-in and opt-out choices.
+    ensure_prop(root, "EnableSpotifyCanvas", json!(true));
+    ensure_prop(root, "AllowOnlineCanvas", json!(true));
+    ensure_prop(root, "SpotifyCanvasConsentVersion", json!(1));
 }
 
 fn migrate_v14(root: &mut Map<String, Value>) {
@@ -382,6 +384,38 @@ mod tests {
     use super::*;
 
     struct XorProtector;
+
+    #[test]
+    fn schema_upgrades_preserve_accepted_canvas_preferences() {
+        let protector = XorProtector;
+        for version in 0..=CURRENT_SETTINGS_VERSION {
+            for (enabled, allow_online) in
+                [(true, true), (false, false), (true, false), (false, true)]
+            {
+                let raw = json!({
+                    "SettingsVersion": version,
+                    "EnableSpotifyCanvas": enabled,
+                    "AllowOnlineCanvas": allow_online,
+                    "SpotifyCanvasConsentVersion": 1,
+                    "SpotifyCanvasBrightness": 0.45
+                });
+                let upgraded = migrate_json_str(&raw.to_string(), &protector).unwrap();
+                let saved = serde_json::to_string(&upgraded.settings).unwrap();
+                let reloaded = migrate_json_str(&saved, &protector).unwrap();
+                assert_eq!(
+                    reloaded.settings.enable_spotify_canvas, enabled,
+                    "version={version}"
+                );
+                assert_eq!(
+                    reloaded.settings.allow_online_canvas, allow_online,
+                    "version={version}"
+                );
+                assert_eq!(reloaded.settings.spotify_canvas_consent_version, 1);
+                assert!((reloaded.settings.spotify_canvas_brightness - 0.45).abs() < f64::EPSILON);
+                assert!(!reloaded.migrated);
+            }
+        }
+    }
 
     impl SecretProtector for XorProtector {
         fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
@@ -444,7 +478,7 @@ mod tests {
         let out = migrate_json_str(json, &p).unwrap();
         assert!(out.migrated);
         assert_eq!(out.settings.you_tube_api_key.as_deref(), Some("plain-yt"));
-        assert_eq!(out.settings.spotify_sp_dc.as_deref(), Some("plain-spdc"));
+        assert!(!out.settings.extension_data.contains_key("SpotifySpDc"));
         assert!(!out.settings.enable_spotify_canvas);
         assert!(!out.settings.allow_online_canvas);
         assert_eq!(out.settings.spotify_canvas_consent_version, 0);

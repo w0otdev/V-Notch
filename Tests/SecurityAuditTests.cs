@@ -124,13 +124,12 @@ public sealed class SecurityAuditTests
         var localSettings = new NotchSettings
         {
             YouTubeApiKey = "SAFE-LOCAL-KEY",
-            SpotifySpDc = "SAFE-LOCAL-COOKIE"
         };
 
         var (imported, _) = SettingsService.ImportSettingsFromString(vnsWithCreds, localSettings);
 
         Assert.Equal("SAFE-LOCAL-KEY", imported.YouTubeApiKey);
-        Assert.Equal("SAFE-LOCAL-COOKIE", imported.SpotifySpDc);
+        Assert.False(imported.ExtensionData?.ContainsKey("SpotifySpDc") ?? false);
     }
 
     [Fact]

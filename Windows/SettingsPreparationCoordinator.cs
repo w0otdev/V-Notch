@@ -15,6 +15,7 @@ internal sealed class SettingsPreparationCoordinator(Dispatcher dispatcher, Func
     private UiScheduledTimer? _settingsPreparationExpiry;
 
     internal SettingsWindow? Prepared => _preparedSettingsWindow;
+    internal bool HasPendingPreparation => _settingsPreparationScheduled && _preparedSettingsWindow == null;
     internal bool HasSnapshot => _preparedSettingsSnapshot != null;
     internal bool HasExpiry => _settingsPreparationExpiry != null;
 
@@ -66,7 +67,7 @@ internal sealed class SettingsPreparationCoordinator(Dispatcher dispatcher, Func
     private void RestartSettingsPreparationExpiry()
     {
         _settingsPreparationExpiry?.Dispose();
-        _settingsPreparationExpiry = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(30) };
+        _settingsPreparationExpiry = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(8) };
         _settingsPreparationExpiry.Tick += (_, _) => Release();
         _settingsPreparationExpiry.Start();
     }

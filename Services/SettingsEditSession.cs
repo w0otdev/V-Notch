@@ -71,6 +71,15 @@ internal sealed class SettingsEditSession : IDisposable
         return DeserializeFfi(_baselineJson);
     }
 
+    internal void CommitCanvasPreference(NotchSettings settings)
+    {
+        var baseline = Baseline;
+        baseline.EnableSpotifyCanvas = settings.EnableSpotifyCanvas;
+        baseline.AllowOnlineCanvas = settings.AllowOnlineCanvas;
+        baseline.SpotifyCanvasConsentVersion = settings.SpotifyCanvasConsentVersion;
+        Commit(baseline);
+    }
+
     internal NotchSettings CommitCpp26NoticeSeen()
     {
         _baselineJson = _session.ExecuteCommand(SettingsEditSessionSafeHandle.OpCommitCpp26NoticeSeen);

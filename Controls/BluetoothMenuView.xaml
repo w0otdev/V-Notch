@@ -12,7 +12,7 @@
      </Border>
     </Border>
     <ControlTemplate.Triggers>
-     <Trigger Property="IsChecked" Value="True"><Setter TargetName="Track" Property="Background" Value="#247F83"/><Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/></Trigger>
+     <Trigger Property="IsChecked" Value="True"><Setter TargetName="Track" Property="Background" Value="{DynamicResource AccentBrush}"/><Setter TargetName="Thumb" Property="Fill" Value="{DynamicResource AccentForegroundBrush}"/><Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/></Trigger>
      <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Focus" Property="BorderBrush" Value="White"/></Trigger>
      <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
     </ControlTemplate.Triggers>
@@ -40,8 +40,8 @@
      <Border Padding="2,8" AutomationProperties.Name="{Binding Description}">
       <Grid>
        <Grid.ColumnDefinitions><ColumnDefinition Width="36"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-       <Border Width="30" Height="30" CornerRadius="15" Background="#247F83" VerticalAlignment="Center">
-        <Viewbox Width="17" Height="17"><Path Data="{Binding Icon}" Fill="White" Stretch="Uniform"/></Viewbox>
+       <Border x:Name="DeviceBadge" Width="30" Height="30" CornerRadius="15" Background="{DynamicResource AccentBrush}" VerticalAlignment="Center">
+        <Viewbox Width="17" Height="17"><Path x:Name="DeviceGlyph" Data="{Binding Icon}" Fill="{DynamicResource AccentForegroundBrush}" Stretch="Uniform"/></Viewbox>
        </Border>
        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="7,0,9,0">
         <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>

@@ -3,6 +3,8 @@
                     xmlns:controls="clr-namespace:VNotch.Controls">
     <SolidColorBrush x:Key="SettingsInputBackground" Color="#19191C"/>
     <CornerRadius x:Key="SettingsInputCornerRadius">12</CornerRadius>
+    <CornerRadius x:Key="SettingsInputTopCornerRadius">12,12,0,0</CornerRadius>
+    <CornerRadius x:Key="SettingsInputBottomCornerRadius">0,0,12,12</CornerRadius>
     <!-- Match the File Tray overflow menu's top-lit rim and neutral ink. -->
     <LinearGradientBrush x:Key="SettingsInputBorder" StartPoint="0,0" EndPoint="0,1">
         <GradientStop Color="#38FFFFFF" Offset="0"/>

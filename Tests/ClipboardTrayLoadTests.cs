@@ -73,6 +73,7 @@ public sealed class ClipboardTrayLoadTests
                     await System.IO.File.WriteAllTextAsync(filePath, $"file-{i}");
                     await store.ImportAsync(new ClipboardCapture { FilePaths = [filePath] });
                 }
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 int queued = CountBurst(tray, 10_000);
                 Assert.Equal(1, queued);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -86,6 +87,7 @@ public sealed class ClipboardTrayLoadTests
                 string nextPath = System.IO.Path.Combine(root, "After-the-burst.pdf");
                 await System.IO.File.WriteAllTextAsync(nextPath, "next-file");
                 await store.ImportAsync(new ClipboardCapture { FilePaths = [nextPath] });
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Assert.Equal(1, CountBurst(tray, 1));
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Field<UiScheduledTimer>(tray, "_searchTimer").Stop();
@@ -118,9 +120,16 @@ public sealed class ClipboardTrayLoadTests
         var changed = typeof(ClipboardTray).GetMethod("StoreChanged", BindingFlags.Instance | BindingFlags.NonPublic)!.CreateDelegate<Action>(tray);
         int queued = 0;
         void Posted(object? sender, DispatcherHookEventArgs args)
-        { if (args.Operation.Priority == DispatcherPriority.Background) queued++; }
+        {
+            // Background producers share this dispatcher but are not part of the synchronous burst.
+            if (tray.Dispatcher.CheckAccess() && args.Operation.Priority == DispatcherPriority.Background) queued++;
+        }
         tray.Dispatcher.Hooks.OperationPosted += Posted;
-        try { for (int i = 0; i < count; i++) changed(); }
+        try
+        {
+            using var processing = tray.Dispatcher.DisableProcessing();
+            for (int i = 0; i < count; i++) changed();
+        }
         finally { tray.Dispatcher.Hooks.OperationPosted -= Posted; }
         return queued;
     }

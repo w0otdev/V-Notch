@@ -13,6 +13,66 @@ namespace VNotch.Tests;
 public sealed class AccentControlCoverageTests
 {
     [Fact]
+    public void ActiveControlCenterControlsFollowAccentChangesWithoutReopening() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = new GreetingAcceptanceTests.MainWindowFixture("en", greeting: false);
+        var panel = new StackPanel();
+        var rows = new[] { "StatusBarMenuItemStyle", "DisplayControlMenuItemStyle" }.Select(key => new MenuItem
+        {
+            Style = (Style)fixture.Window.FindResource(key), Header = "Active", IsChecked = true,
+            Icon = Geometry.Parse("M0,0 L14,0 14,14 0,14 Z")
+        }).ToArray();
+        foreach (var row in rows) panel.Children.Add(row);
+        var bluetooth = new BluetoothMenuView();
+        bluetooth.SetRadio(new VNotch.Interop.BluetoothRadioNative.Snapshot(true, true, true));
+        bluetooth.SetDevices([new("Headphones", BluetoothDeviceType.Headphones, 80, null, false, false, null)]);
+        panel.Children.Add(bluetooth);
+        var nightLight = new NightLightOptionsView();
+        nightLight.ScheduleSwitch.IsChecked = true;
+        panel.Children.Add(nightLight);
+        var brightness = new ElasticSlider { Style = (Style)fixture.Window.FindResource("DisplayBrightnessSliderStyle"), Value = 50 };
+        panel.Children.Add(brightness);
+        var host = new BackgroundWindow { Content = panel, Width = 400, Height = 650 };
+        try
+        {
+            host.Show();
+            host.UpdateLayout();
+            var badges = rows.Select(row => Assert.IsType<Border>(row.Template.FindName("IconBadge", row))).ToArray();
+            var icons = rows.Select(row => Assert.IsType<System.Windows.Shapes.Path>(row.Template.FindName("BadgeGlyph", row))).ToArray();
+            var radioTrack = Assert.IsType<Border>(bluetooth.RadioToggle.Template.FindName("Track", bluetooth.RadioToggle));
+            var radioThumb = Assert.IsType<System.Windows.Shapes.Ellipse>(bluetooth.RadioToggle.Template.FindName("Thumb", bluetooth.RadioToggle));
+            var scheduleTrack = Assert.IsType<Border>(nightLight.ScheduleSwitch.Template.FindName("SwitchTrack", nightLight.ScheduleSwitch));
+            var scheduleThumb = Assert.IsType<Border>(nightLight.ScheduleSwitch.Template.FindName("SwitchThumb", nightLight.ScheduleSwitch));
+            nightLight.CustomMode.IsChecked = true;
+            nightLight.CustomMode.ApplyTemplate();
+            var scheduleChoice = Assert.IsType<Border>(nightLight.CustomMode.Template.FindName("Segment", nightLight.CustomMode));
+            var devicePresenter = Assert.IsType<ContentPresenter>(bluetooth.DevicesList.ItemContainerGenerator.ContainerFromIndex(0));
+            var deviceBadge = Assert.IsType<Border>(devicePresenter.ContentTemplate.FindName("DeviceBadge", devicePresenter));
+            var deviceIcon = Assert.IsType<System.Windows.Shapes.Path>(devicePresenter.ContentTemplate.FindName("DeviceGlyph", devicePresenter));
+            foreach (var swatch in AccentTheme.Swatches)
+            {
+                AccentTheme.Apply(swatch.Id);
+                await WpfFrameWaiter.UntilAsync(() => badges.All(badge => ((SolidColorBrush)badge.Background).Color == swatch.Color)
+                    && ((SolidColorBrush)scheduleTrack.Background).Color == swatch.Color
+                    && ((SolidColorBrush)scheduleChoice.Background).Color == Color.FromArgb(30, swatch.Color.R, swatch.Color.G, swatch.Color.B),
+                    "active Control Center accents update", ct);
+                Assert.Equal(swatch.Color, Assert.IsType<SolidColorBrush>(radioTrack.Background).Color);
+                Assert.Equal(swatch.Color, Assert.IsType<SolidColorBrush>(deviceBadge.Background).Color);
+                Assert.Equal(swatch.Color, Assert.IsType<SolidColorBrush>(brightness.Foreground).Color);
+                Assert.Equal(swatch.Strong, Assert.IsType<SolidColorBrush>(nightLight.CustomMode.Foreground).Color);
+                Assert.Equal(AccentTheme.ForegroundColor, Assert.IsType<SolidColorBrush>(radioThumb.Fill).Color);
+                Assert.Equal(AccentTheme.ForegroundColor, Assert.IsType<SolidColorBrush>(scheduleThumb.Background).Color);
+                foreach (var icon in icons.Append(deviceIcon))
+                    Assert.Equal(AccentTheme.ForegroundColor, Assert.IsType<SolidColorBrush>(icon.Fill).Color);
+            }
+            rows[0].IsChecked = false;
+            await WpfFrameWaiter.UntilAsync(() => ((SolidColorBrush)badges[0].Background).Color == Color.FromArgb(32, 255, 255, 255),
+                "inactive badges return to their neutral fill", ct);
+        }
+        finally { host.Close(); AccentTheme.Apply("default"); }
+    });
+
+    [Fact]
     public void WhiteNoiseChipsAndVolumeFollowAccentWhileAChipIsAlreadyActive() => SharedStaTestRunner.RunAsync(async ct =>
     {
         int previousKind = WhiteNoiseService.PlayingKind;

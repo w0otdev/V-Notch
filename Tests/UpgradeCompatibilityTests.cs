@@ -80,6 +80,46 @@ public sealed class UpgradeCompatibilityTests : IDisposable
         Assert.False(loaded.EnableSpotlight);
     }
 
+    [Theory]
+    [InlineData(13, true)]
+    [InlineData(13, false)]
+    [InlineData(14, true)]
+    [InlineData(15, true)]
+    public void UpgradeAndVersionSavePreserveAcceptedCanvasPreference(int version, bool enabled)
+    {
+        var path = Path.Combine(_directory, "settings.json");
+        var original = new NotchSettings
+        {
+            SettingsVersion = version,
+            LastRunVersion = "1.9.3",
+            EnableSpotifyCanvas = enabled,
+            AllowOnlineCanvas = enabled,
+            SpotifyCanvasConsentVersion = SpotifyCanvasConsent.CurrentNoticeVersion,
+            SpotifyCanvasBrightness = 0.45
+        };
+        File.WriteAllText(path, JsonSerializer.Serialize(original));
+        var originalBytes = File.ReadAllBytes(path);
+
+        SetupOperations.InitializeSettingsFile(path, "en");
+        Assert.Equal(originalBytes, File.ReadAllBytes(path));
+        using (var service = new SettingsService(path))
+        {
+            var upgraded = service.Load();
+            Assert.Equal(enabled, upgraded.EnableSpotifyCanvas);
+            Assert.Equal(enabled, upgraded.AllowOnlineCanvas);
+            upgraded.LastRunVersion = AppVersion.Current;
+            service.Save(upgraded);
+        }
+
+        using var reopened = new SettingsService(path);
+        var restored = reopened.Load();
+        Assert.Equal(enabled, restored.EnableSpotifyCanvas);
+        Assert.Equal(enabled, restored.AllowOnlineCanvas);
+        Assert.True(SpotifyCanvasConsent.HasAccepted(restored));
+        Assert.Equal(0.45, restored.SpotifyCanvasBrightness);
+        Assert.Equal(AppVersion.Current, restored.LastRunVersion);
+    }
+
     [Fact]
     public void SetupPreserves193SettingsThenApplicationMigratesWithConsentRequired()
     {
@@ -94,10 +134,12 @@ public sealed class UpgradeCompatibilityTests : IDisposable
             EnableSpotlight = false,
             EnableSpotifyCanvas = true,
             AllowOnlineCanvas = true,
-            YouTubeApiKey = apiKey,
-            SpotifySpDc = cookie
+            SpotifyCanvasConsentVersion = 0,
+            YouTubeApiKey = apiKey
         };
-        File.WriteAllText(path, JsonSerializer.Serialize(legacy));
+        var payload = JsonSerializer.SerializeToNode(legacy)!;
+        payload["SpotifySpDc"] = cookie;
+        File.WriteAllText(path, payload.ToJsonString());
         var original = File.ReadAllBytes(path);
 
         SetupOperations.InitializeSettingsFile(path, "en");
@@ -109,11 +151,11 @@ public sealed class UpgradeCompatibilityTests : IDisposable
         Assert.Equal(270, migrated.Width);
         Assert.False(migrated.EnableSpotlight);
         Assert.Equal(apiKey, migrated.YouTubeApiKey);
-        Assert.Equal(cookie, migrated.SpotifySpDc);
+        Assert.False(migrated.ExtensionData?.ContainsKey("SpotifySpDc") ?? false);
         Assert.False(NetworkPrivacy.Allows(migrated, NetworkFeature.Canvas));
         Assert.False(SpotifyCanvasConsent.HasAccepted(migrated));
         Assert.Equal("legacy-test-api-key", DataProtection.Unprotect(migrated.YouTubeApiKey));
-        Assert.Equal("legacy-test-cookie", DataProtection.Unprotect(migrated.SpotifySpDc));
+        Assert.DoesNotContain("SpotifySpDc", File.ReadAllText(path));
     }
 
     [Fact]
@@ -133,7 +175,10 @@ public sealed class UpgradeCompatibilityTests : IDisposable
         var settings = JsonSerializer.Deserialize<NotchSettings>(File.ReadAllText(path))!;
         Assert.Equal("vi", settings.Language);
         Assert.Equal(SettingsMigrator.CurrentVersion, settings.SettingsVersion);
-        Assert.False(NetworkPrivacy.Allows(settings, NetworkFeature.Canvas));
+        Assert.True(settings.EnableSpotifyCanvas);
+        Assert.True(settings.AllowOnlineCanvas);
+        Assert.True(SpotifyCanvasConsent.HasAccepted(settings));
+        Assert.True(NetworkPrivacy.Allows(settings, NetworkFeature.Canvas));
     }
 
     [Fact]

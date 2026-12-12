@@ -186,11 +186,25 @@ V-Notch runs on 64-bit Windows 10 build 19041 or later, or Windows 11. It requir
 
 The `Release Installer` workflow runs automatically via `workflow_run` after `CI` succeeds on `main`, `master`, or a stable tag matching `v<Version>` from `V-Notch.csproj`. For pushes to `main` or `master`, it publishes a beta release tag `v<version>-beta.<run>.<attempt>` containing both `V-Notch-Setup.exe` (framework-dependent) and `V-Notch-Setup-SelfContained.exe` (self-contained), plus `.sha256`, `.manifest.json`, `.sig`, and `checksums.txt`.
 
-Stable and beta installers published by GitHub Actions require a publicly trusted Authenticode code-signing certificate. Configure `VNOTCH_CODE_SIGNING_PFX_BASE64`, `VNOTCH_CODE_SIGNING_PASSWORD`, and `VNOTCH_CODE_SIGNING_THUMBPRINT` in the GitHub `code-signing` environment. Both the build job and the update-manifest job extract `vnotch_rust.dll` from each installer and verify that the installer and DLL have valid, timestamped signatures from the same certificate.
+Stable and beta installers use SignPath for Authenticode signing. Set `SIGNPATH_API_TOKEN` in repository Actions secrets (or the `code-signing` environment). Project `V-Notch` uses `release-signing` for production and `test-signing` for manual test builds. The production certificate must be issued before release signing can succeed. Keep `VNOTCH_UPDATE_SIGNING_KEY_PEM` in the protected `update-signing` environment: the app still requires its separate ECDSA update manifests.
 
-From `scripts`, run `./b` to build the stable version in `V-Notch.csproj`. The output is `installers\V-Notch-Setup.exe`. The builder uses the installed NSIS compiler or downloads the same checksum-verified version used by CI. For signed update manifests, keep the existing key at `..\VNotchReleaseKeys\update-2026-09-private.pem` relative to the repository root, or set `VNOTCH_UPDATE_SIGNING_KEY_PEM_PATH` to its location.
+Configure these ZIP artifact configurations in SignPath before running the workflow:
 
-Authenticode is optional for local builds. Windows Smart App Control can block an unsigned `vnotch_rust.dll` even when the update manifest is signed. To sign the Windows binaries locally, configure `VNOTCH_CODE_SIGNING_THUMBPRINT` for a publisher certificate in the current user's Personal store, or pass `-CertificatePath`.
+| Slug | Files to sign |
+| --- | --- |
+| `initial` | Import [SignPath-Payload.xml](scripts/SignPath-Payload.xml): app, DLL and uninstaller |
+| `extractor` | Import [SignPath-Extractor.xml](scripts/SignPath-Extractor.xml) |
+| `installer` | Import [SignPath-Installer.xml](scripts/SignPath-Installer.xml) |
+
+The workflow signs the payload, then the 7-Zip extraction module when available, then the NSIS installer. It verifies timestamped signatures and matching publishers, including the packaged files, before generating checksums. Test certificate trust is temporary and restricted to GitHub-hosted runners; test builds never enter the update-manifest or release-publication jobs.
+
+From `scripts`, run `./b` with Git and an authenticated GitHub CLI (`gh auth login`) available. It requires a clean working tree and a branch already pushed at the same commit. It dispatches `Release Installer`, waits for the build and any required SignPath/environment approvals, and downloads the signed installer, checksums and update manifests to `installers`. Use `./b -SelfContained` to bundle .NET, or `./b -TestSigning` for a test installer stored separately in `installers/test-signing`. These switches can be combined. The workflow must first exist on GitHub's default branch. The script never pushes or publishes a release, and it does not need a local compiler, PFX or SignPath token.
+
+The same manual options are available under **Actions → Release Installer → Run workflow**. Automatic releases still require the successful CI validation described above. SignPath approval is governed by its signing policy and is not bypassed by the script.
+
+CI pushes to `development`, `main`, and `master` reuse successful jobs when their tracked inputs, branch, runner image, and UTC day match. Each reuse verifies the original job's successful status through GitHub and checks hashes of its cached artifacts. Native artifacts, coverage, and other evidence are uploaded into the current run so downstream validation and release downloads keep working. The job summary links to the original run. Missing, invalid, or unverifiable evidence falls back to running the checks.
+
+An isolated test-class edit invalidates its own shard; shared helpers, fixtures, build configuration, ambiguous test classes, and application changes invalidate all affected managed checks. Native validation excludes managed C#/XAML inputs but includes locales, golden fixtures, scripts, and build metadata. Failed jobs do not save reusable results. Secret scanning and pipeline checks always run; pull requests, tags, and standalone desktop runs do not reuse job results. The first run after introducing this mechanism, or changing the workflow/reuse policy, establishes fresh evidence. Successful checks are revalidated at least once per UTC day. This reuses complete successful jobs, not individual passing tests inside a failed shard.
 
 </details>
 
@@ -239,4 +253,3 @@ V-Notch uses the Apache License 2.0. See [LICENSE](LICENSE) and [THIRD_PARTY_NOT
   <a href="https://www.facebook.com/rain.107/">Facebook</a> ·
   <a href="https://www.paypal.me/PhuocLe678">Donate</a>
 </p>
-

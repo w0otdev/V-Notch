@@ -642,6 +642,148 @@ public sealed class SettingsWindowControlTests
     });
 
     [Fact]
+    public void LyricsProviderRowsUseSettingsTypographyAndKeepSelectionBehindTheirContent() => SharedStaTestRunner.RunAsync(async () =>
+    {
+        bool previousMotion = AnimationConfig.ReduceMotion;
+        AnimationConfig.SetReduceMotion(true);
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        try
+        {
+            window.Show();
+            window.NavigateToSection(window.NavigationPanels.Single(pair => window.LyricsProviderList.IsDescendantOf(pair.Value)).Key);
+            window.LyricsProviderList.BringIntoView();
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            window.LyricsProviderList.SelectedIndex = 1;
+            window.UpdateLayout();
+            var row = Assert.IsType<ListBoxItem>(window.LyricsProviderList.ItemContainerGenerator.ContainerFromIndex(1));
+            var title = Assert.IsType<TextBlock>(row.Template.FindName("ProviderTitle", row));
+            var description = Assert.IsType<TextBlock>(row.Template.FindName("ProviderDescription", row));
+            Assert.Same(window.FindResource("SettingTitleText"), title.Style);
+            Assert.Same(window.FindResource("SettingHintText"), description.Style);
+            Assert.Equal(Colors.Transparent, Assert.IsType<SolidColorBrush>(row.Background).Color);
+            Assert.Equal(new Thickness(0), row.BorderThickness);
+            Assert.Equal(new Thickness(0), window.LyricsProviderSelectionIndicator.BorderThickness);
+            Assert.True(Panel.GetZIndex(window.LyricsProviderSelectionIndicator) < Panel.GetZIndex(window.LyricsProviderList));
+            var hover = Assert.IsType<Border>(row.Template.FindName("HoverOverlay", row));
+            var content = Assert.IsType<Border>(row.Template.FindName("RowBorder", row));
+            var layers = Assert.IsType<Grid>(VisualTreeHelper.GetParent(content));
+            Assert.True(layers.Children.IndexOf(hover) < layers.Children.IndexOf(content));
+            Panel.SetZIndex(row, 100);
+            Assert.Same(window.FindResource("SettingsInputBackground"), content.Background);
+            Panel.SetZIndex(row, 0);
+            Assert.Equal(Colors.Transparent, Assert.IsType<SolidColorBrush>(content.Background).Color);
+            Assert.True(SettingsWindow.TryResolveSettingsRowSlot(row, window.LyricsProviderList, out double top, out double height));
+            Assert.Equal(top, window.LyricsProviderSelectionTranslate.Y, 1);
+            Assert.Equal(height, window.LyricsProviderSelectionIndicator.Height, 1);
+            AccentTheme.Apply("purple");
+            Assert.Same(window.FindResource("AccentBrushStrong"), title.Foreground);
+            Assert.Same(window.FindResource("AccentSubtleBrush"), window.LyricsProviderSelectionIndicator.Background);
+        }
+        finally { AccentTheme.Apply("default"); AnimationConfig.SetReduceMotion(previousMotion); }
+    });
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public void LanguageDropdownOpensOnWholeRowsAfterRetainingAPartialScrollOffset(int selectedIndex) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.Show();
+        var combo = window.LanguageCombo;
+        window.NavigateToSection(window.NavigationPanels.Single(pair => combo.IsDescendantOf(pair.Value)).Key);
+        combo.BringIntoView();
+        window.UpdateLayout();
+        combo.SelectedIndex = selectedIndex < 0 ? combo.Items.Count - 1 : selectedIndex;
+        combo.IsDropDownOpen = true;
+        var scroll = Assert.IsType<ScrollViewer>(combo.Template.FindName("DropdownScrollViewer", combo));
+        await WpfFrameWaiter.UntilAsync(() => scroll.IsVisible && scroll.Opacity >= .99, "language dropdown finishes opening", ct);
+        scroll.ScrollToVerticalOffset(14);
+        scroll.UpdateLayout();
+        Assert.True(scroll.VerticalOffset > 0);
+        combo.IsDropDownOpen = false;
+        combo.IsDropDownOpen = true;
+        combo.IsDropDownOpen = false;
+        combo.IsDropDownOpen = true;
+        await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        await WpfFrameWaiter.UntilAsync(() => scroll.IsVisible && scroll.Opacity >= .99, "reopened dropdown restores full rows", ct);
+        var selected = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(combo.SelectedIndex));
+        Rect selectedBounds = selected.TransformToAncestor(scroll).TransformBounds(new Rect(selected.RenderSize));
+        Assert.True(selectedBounds.Top >= -.1);
+        Assert.True(selectedBounds.Bottom <= scroll.ViewportHeight + .1);
+        if (selectedIndex >= 0)
+        {
+            Assert.Equal(0, scroll.VerticalOffset);
+            var first = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(0));
+            Assert.True(first.TranslatePoint(new Point(), scroll).Y >= 0);
+        }
+        scroll.ScrollToEnd();
+        scroll.UpdateLayout();
+        Assert.Equal(scroll.ScrollableHeight, scroll.VerticalOffset);
+        combo.IsDropDownOpen = false;
+    });
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void LanguageDropdownOnlyBringsEdgeRowsIntoViewForKeyboardInput(bool keyboard, bool bottom) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        var inputDevice = typeof(InputManager).GetProperty(nameof(InputManager.MostRecentInputDevice))!;
+        var previousInputDevice = InputManager.Current.MostRecentInputDevice;
+        var combo = window.LanguageCombo;
+        try
+        {
+            window.Show();
+            window.NavigateToSection(window.NavigationPanels.Single(pair => combo.IsDescendantOf(pair.Value)).Key);
+            combo.BringIntoView();
+            window.UpdateLayout();
+            combo.SelectedIndex = 0;
+            combo.IsDropDownOpen = true;
+            var scroll = Assert.IsType<ScrollViewer>(combo.Template.FindName("DropdownScrollViewer", combo));
+            await WpfFrameWaiter.UntilAsync(() => scroll.IsVisible && scroll.Opacity >= .99, "language dropdown finishes opening", ct);
+            var first = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(0));
+            scroll.Height = first.ActualHeight * 4.5;
+            scroll.ScrollToVerticalOffset(first.ActualHeight / 4);
+            scroll.UpdateLayout();
+            double offset = scroll.VerticalOffset;
+            Assert.True(offset > 0);
+            var target = Assert.IsType<ComboBoxItem>(combo.ItemContainerGenerator.ContainerFromIndex(bottom ? 4 : 0));
+            Rect before = target.TransformToAncestor(scroll).TransformBounds(new Rect(target.RenderSize));
+            Assert.True(bottom ? before.Bottom > scroll.ViewportHeight : before.Top < 0);
+
+            inputDevice.SetValue(InputManager.Current, keyboard ? Keyboard.PrimaryDevice : Mouse.PrimaryDevice);
+            target.BringIntoView();
+            scroll.UpdateLayout();
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            if (keyboard)
+            {
+                Assert.NotEqual(offset, scroll.VerticalOffset);
+                Rect bounds = target.TransformToAncestor(scroll).TransformBounds(new Rect(target.RenderSize));
+                Assert.True(bounds.Top >= -.1);
+                Assert.True(bounds.Bottom <= scroll.ViewportHeight + .1);
+            }
+            else
+                Assert.Equal(offset, scroll.VerticalOffset);
+
+            double beforeScroll = scroll.VerticalOffset;
+            scroll.LineDown();
+            scroll.UpdateLayout();
+            Assert.True(scroll.VerticalOffset > beforeScroll);
+        }
+        finally
+        {
+            combo.IsDropDownOpen = false;
+            inputDevice.SetValue(InputManager.Current, previousInputDevice);
+        }
+    });
+
+    [Fact]
     public void InvisibleShortcutPersistsOnlyItsOwnChange() => SharedStaTestRunner.RunAsync(async ct =>
     {
         using var fixture = new Fixture();
@@ -1712,6 +1854,12 @@ public sealed class SettingsWindowControlTests
         Assert.Equal(1, window.SocialGitHub.Opacity);
         Assert.Equal(1, window.SocialFacebook.Opacity);
         Assert.Equal(1, window.SocialDiscord.Opacity);
+        foreach (var icon in new[] { window.SocialWebsite, window.SocialGitHub, window.SocialFacebook, window.SocialDiscord })
+        {
+            icon.ApplyTemplate();
+            var surface = Assert.IsType<GlassButtonChrome>(icon.Template.FindName("ButtonBorder", icon));
+            Assert.False(surface.IsGlassEnabled);
+        }
         Assert.Equal(new CornerRadius(24), window.MainShell.CornerRadius);
         Assert.Null(window.MainShell.Effect);
         await WpfFrameWaiter.UntilAsync(() => window.MainShellShadow.Effect is System.Windows.Media.Effects.DropShadowEffect { Opacity: 0.42 }, "settings entrance shadow", ct);
@@ -2384,6 +2532,130 @@ public sealed class SettingsWindowControlTests
         Assert.Equal(.8, previews[^1], 3);
         Assert.False(schedule.IsEnabled);
         Assert.Null(fixture.Service.Applied);
+    });
+
+    [Fact]
+    public void SearchModeKeepsSidebarHeightAndScrollExtentUnchanged() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.Show();
+        window.NavigateToSection("Privacy");
+        window.SyncNavIndicators(animate: false);
+        window.UpdateLayout();
+        var sidebarScroll = Assert.IsType<ScrollViewer>(window.NavItemsHost.Parent);
+        double originalHeight = window.NavItemsStack.ActualHeight;
+        double originalExtent = sidebarScroll.ExtentHeight;
+        var originalScrollbar = sidebarScroll.ComputedVerticalScrollBarVisibility;
+        var originalAppearanceSlot = LayoutInformation.GetLayoutSlot(window.NavAppearance);
+        int originalRowCount = window.NavItemsStack.Children.OfType<Border>()
+            .Count(row => row.Visibility == Visibility.Visible);
+
+        foreach (string query in new[] { "opacity", "zzzzzz-no-setting-12345" })
+        {
+            window.ExecuteSearch(query);
+            window.UpdateLayout();
+
+            Assert.Equal(Visibility.Collapsed, window.NavSearching.Visibility);
+            Assert.Equal(Visibility.Collapsed, window.NavActiveIndicator.Visibility);
+            Assert.False(window.SelectionMotion.IsMoving);
+            Assert.Equal(originalRowCount, window.NavItemsStack.Children.OfType<Border>()
+                .Count(row => row.Visibility == Visibility.Visible));
+            Assert.Equal(originalHeight, window.NavItemsStack.ActualHeight, 3);
+            Assert.Equal(originalExtent, sidebarScroll.ExtentHeight, 3);
+            Assert.Equal(originalScrollbar, sidebarScroll.ComputedVerticalScrollBarVisibility);
+            Assert.Equal(originalAppearanceSlot, LayoutInformation.GetLayoutSlot(window.NavAppearance));
+            Assert.Equal(window.NavSearchingText.Text, window.SectionHeroTitle.Text);
+        }
+
+        window.ExitSearchMode();
+        window.SyncNavIndicators(animate: false);
+        window.UpdateLayout();
+
+        Assert.Equal("Privacy", window.ActiveSection);
+        Assert.Equal(Visibility.Visible, window.NavActiveIndicator.Visibility);
+        Assert.Equal(Visibility.Collapsed, window.NavSearching.Visibility);
+        Assert.Equal(originalExtent, sidebarScroll.ExtentHeight, 3);
+        Assert.Equal(LayoutInformation.GetLayoutSlot(window.NavPrivacy).Y + window.NavPrivacy.Margin.Top,
+            window.NavActiveIndicatorTranslate.Y, 3);
+    });
+
+    [Fact]
+    public void ExpandSearchExcludesUnrelatedSettingsMentioningExpandedNotch() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        window.ExecuteSearch("expand");
+
+        Assert.NotEmpty(window.SearchResultsStack.Children);
+        Assert.True(window.SearchResultsStack.IsAncestorOf(window.HoverExpandCheck));
+        Assert.True(window.SearchResultsStack.IsAncestorOf(window.ExpandedWidgetLabel));
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.BatterySourceRow));
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.EnableWeatherCheck));
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.SpotifyLyricsRow));
+
+        window.ExecuteSearch("clock");
+        Assert.True(window.SearchResultsStack.IsAncestorOf(window.WidgetCombo));
+        window.ExecuteSearch("expand");
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.EnableWeatherCheck));
+        window.ExitSearchMode();
+        Assert.False(window.SearchResultsStack.IsAncestorOf(window.HoverExpandCheck));
+    });
+
+    [Fact]
+    public void HiddenTitleMatchesDoNotSuppressVisibleDescriptionResults() => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        var style = (Style)window.FindResource("SettingRowBorder");
+        var hidden = new StackPanel { Visibility = Visibility.Collapsed };
+        var titleMatch = new Border { Style = style, Child = new TextBlock { Text = "searchspecifictoken" } };
+        hidden.Children.Add(titleMatch);
+        var content = new StackPanel();
+        content.Children.Add(new TextBlock { Text = "Other setting" });
+        content.Children.Add(new TextBlock { Text = "Description searchspecifictoken" });
+        var visible = new Border { Style = style, Child = content };
+        window.PanelAppearance.Children.Add(hidden);
+        window.PanelAppearance.Children.Add(visible);
+
+        window.ExecuteSearch("searchspecifictoken");
+
+        Assert.Contains(visible, window.SearchResultsStack.Children.Cast<UIElement>());
+        Assert.DoesNotContain(titleMatch, window.SearchResultsStack.Children.Cast<UIElement>());
+        hidden.Visibility = Visibility.Visible;
+        window.ExecuteSearch("searchspecifictoken");
+        Assert.Contains(titleMatch, window.SearchResultsStack.Children.Cast<UIElement>());
+        Assert.DoesNotContain(visible, window.SearchResultsStack.Children.Cast<UIElement>());
+    });
+
+    [Theory]
+    [InlineData("label")]
+    [InlineData("toggle")]
+    [InlineData("slider")]
+    public void NestedSettingNamesRemainSearchableAlongsideTopLevelMatches(string kind) => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = new Fixture();
+        var window = fixture.Window;
+        var style = (Style)window.FindResource("SettingRowBorder");
+        FrameworkElement nested = kind switch
+        {
+            "label" => new TextBlock { Text = "nestedsearchlabel", Style = (Style)window.FindResource("SettingTitleText") },
+            "toggle" => new CheckBox { Content = "nestedsearchlabel" },
+            "slider" => new ElasticSlider { Label = "nestedsearchlabel" },
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+        var content = new StackPanel();
+        content.Children.Add(new TextBlock { Text = "Parent setting" });
+        content.Children.Add(nested);
+        var parentRow = new Border { Style = style, Child = content };
+        var directRow = new Border { Style = style, Child = new TextBlock { Text = "nestedsearchlabel" } };
+        window.PanelAppearance.Children.Add(parentRow);
+        window.PanelAppearance.Children.Add(directRow);
+
+        window.ExecuteSearch("nestedsearchlabel");
+
+        Assert.Contains(parentRow, window.SearchResultsStack.Children.Cast<UIElement>());
+        Assert.Contains(directRow, window.SearchResultsStack.Children.Cast<UIElement>());
     });
 
     [Fact]

@@ -70,7 +70,7 @@ pub struct VnAbiInfo {
     pub size: u32,
     /// Major ABI version (`2`).
     pub major: u32,
-    /// Minor ABI version (`2`).
+    /// Minor ABI version (currently `5`, including glass request structs).
     pub minor: u32,
     /// Target pointer size in bytes (`8` on x64).
     pub pointer_size: u32,
@@ -256,7 +256,7 @@ const ABI_CAPABILITIES_SIZE: u32 = 24;
 #[cfg(feature = "ffi-exports")]
 const ABI_MAJOR: u32 = 2;
 #[cfg(feature = "ffi-exports")]
-const ABI_MINOR: u32 = 4;
+const ABI_MINOR: u32 = 5;
 #[cfg(feature = "ffi-exports")]
 const REGISTRY_HANDLE_VERSION: u32 = 1;
 #[cfg(feature = "ffi-exports")]

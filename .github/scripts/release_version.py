@@ -81,6 +81,19 @@ def release_identity(project, branch, run_number, run_attempt, run_id, sha, late
     }
 
 
+def manual_identity(project, request_id, expected_sha, sha, run_id, run_attempt):
+    request_id = request_id or str(run_id)
+    if not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", request_id):
+        raise ValueError("Manual build request ID must contain only letters, digits and hyphens.")
+    if expected_sha and expected_sha != sha:
+        raise ValueError("The branch changed after dispatch; refusing to build a different commit.")
+    version = next((node.text.strip() for node in ET.parse(project).findall("./PropertyGroup/Version") if node.text), "")
+    identity = release_identity(project, "v" + version, run_id, run_attempt, run_id, sha, None)
+    identity["tag"] = "manual-" + request_id
+    identity["eligible"] = "true"
+    return identity
+
+
 def changelog_notes(changelog, version):
     core = version.split("-", 1)[0]
     numeric_version(core)
@@ -99,12 +112,18 @@ def changelog_notes(changelog, version):
 
 
 def main():
-    branch = os.environ["RELEASE_BRANCH"]
-    stable = latest_stable_version(os.environ["GH_REPO"], os.environ["GH_TOKEN"]) if branch in ("main", "master") else None
-    identity = release_identity(
-        Path("V-Notch.csproj"), branch, os.environ["RELEASE_RUN_NUMBER"],
-        os.environ["RELEASE_RUN_ATTEMPT"], os.environ["RELEASE_RUN_ID"], os.environ["HEAD_SHA"], stable,
-    )
+    if sys.argv[1:] == ["--manual"]:
+        identity = manual_identity(
+            Path("V-Notch.csproj"), os.getenv("BUILD_REQUEST_ID", ""), os.getenv("EXPECTED_SHA", ""),
+            os.environ["HEAD_SHA"], os.environ["RELEASE_RUN_ID"], os.environ["RELEASE_RUN_ATTEMPT"],
+        )
+    else:
+        branch = os.environ["RELEASE_BRANCH"]
+        stable = latest_stable_version(os.environ["GH_REPO"], os.environ["GH_TOKEN"]) if branch in ("main", "master") else None
+        identity = release_identity(
+            Path("V-Notch.csproj"), branch, os.environ["RELEASE_RUN_NUMBER"],
+            os.environ["RELEASE_RUN_ATTEMPT"], os.environ["RELEASE_RUN_ID"], os.environ["HEAD_SHA"], stable,
+        )
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
         for key, value in identity.items():
             stream.write(f"{key}={value}\n")

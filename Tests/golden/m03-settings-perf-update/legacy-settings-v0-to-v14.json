@@ -29,9 +29,9 @@
         "ManualCity": "",
         "EnableSpotlight": true,
         "EnableLocalOnlyMode": false,
-        "EnableSpotifyCanvas": false,
-        "AllowOnlineCanvas": false,
-        "SpotifyCanvasConsentVersion": 0,
+        "EnableSpotifyCanvas": true,
+        "AllowOnlineCanvas": true,
+        "SpotifyCanvasConsentVersion": 1,
         "NavTabOrder": "Media,Timer,AiUsage",
         "VisibleNavTabs": "Media,Secondary,AiUsage",
         "HasPaxSenixExtensionRemoved": true
@@ -214,7 +214,7 @@
       }
     },
     {
-      "name": "v13-revokes-legacy-canvas-consent",
+      "name": "v13-preserves-accepted-canvas-preference",
       "startVersion": 13,
       "input": {
         "SettingsVersion": 13,
@@ -225,9 +225,9 @@
       "expected": {
         "SettingsVersion": 15,
         "Migrated": true,
-        "EnableSpotifyCanvas": false,
-        "AllowOnlineCanvas": false,
-        "SpotifyCanvasConsentVersion": 0
+        "EnableSpotifyCanvas": true,
+        "AllowOnlineCanvas": true,
+        "SpotifyCanvasConsentVersion": 1
       }
     },
     {

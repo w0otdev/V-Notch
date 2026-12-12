@@ -11,6 +11,8 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <VNotchTestRustArtifactPath Condition="'$(VNotchTestRustArtifactPath)' == '' and Exists('$(MSBuildThisFileDirectory)..\rust\target\test-hooks\x86_64-pc-windows-msvc\release\vnotch_rust.dll')">$(MSBuildThisFileDirectory)..\rust\target\test-hooks\x86_64-pc-windows-msvc\release\vnotch_rust.dll</VNotchTestRustArtifactPath>
+    <VNotchTestRustArtifactPath Condition="'$(VNotchTestRustArtifactPath)' == ''">$(MSBuildThisFileDirectory)..\rust\target\test-hooks\release\vnotch_rust.dll</VNotchTestRustArtifactPath>
     <!-- xunit 2.9 ships analyzer rule xUnit2031 (prefer Assert.Single(collection, predicate)).
          It is style-only; remove this once the existing Where(...) + Assert.Single calls are migrated. -->
     <NoWarn>$(NoWarn);xUnit2031</NoWarn>
@@ -21,6 +23,7 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
     <PackageReference Include="NAudio.Core" Version="2.2.1" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="Vortice.Direct3D9" Version="3.8.3" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
@@ -44,8 +47,8 @@
     <None Update="Fixtures\agent-orb-details-golden.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <Target Name="CopyVNotchRustArtifact" AfterTargets="Build" Condition="Exists('$(MSBuildThisFileDirectory)..\rust\target\release\vnotch_rust.dll')">
-    <Copy SourceFiles="$(MSBuildThisFileDirectory)..\rust\target\release\vnotch_rust.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  <Target Name="CopyVNotchRustArtifact" AfterTargets="Build" Condition="Exists('$(VNotchTestRustArtifactPath)')">
+    <Copy SourceFiles="$(VNotchTestRustArtifactPath)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
 
 </Project>

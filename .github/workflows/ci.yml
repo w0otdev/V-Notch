@@ -13,6 +13,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   preflight:
@@ -29,6 +30,9 @@ jobs:
 
       - name: Test pipeline gates
         run: python -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: Check native export parameter limits
+        run: python .github/scripts/check_ffi_exports.py
 
       - name: Scan history for secrets (Gitleaks 8.30.1)
         shell: bash
@@ -88,12 +92,35 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fingerprint validation inputs
+        id: reuse-key
+        run: python .github/scripts/ci_reuse.py key sast
+
+      - name: Restore successful validation outputs
+        id: reuse-cache
+        if: steps.reuse-key.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.reuse-key.outputs.paths }}
+          key: ${{ steps.reuse-key.outputs.key }}
+
+      - name: Verify source job and cached artifact hashes
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
+          CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
+        run: python .github/scripts/ci_reuse.py check sast
+
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        if: steps.reuse.outputs.hit != 'true'
         with:
           global-json-file: global.json
 
       # github/codeql-action@v4; C# uses build-mode none.
       - uses: github/codeql-action/init@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2
+        if: steps.reuse.outputs.hit != 'true'
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build_mode }}
@@ -105,12 +132,14 @@ jobs:
               - .codegraph
 
       - name: Analyze and upload code scanning results
+        if: steps.reuse.outputs.hit != 'true'
         uses: github/codeql-action/analyze@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2
         with:
           category: /language:${{ matrix.language }}
           output: artifacts/codeql
 
       - name: Reject CodeQL security findings
+        if: steps.reuse.outputs.hit != 'true'
         run: python .github/scripts/check_sarif.py artifacts/codeql
 
       - name: Retain SAST evidence
@@ -122,31 +151,192 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Record successful validation evidence
+        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
+        env:
+          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
+        run: python .github/scripts/ci_reuse.py record sast
+
+      - name: Save successful validation outputs
+        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.reuse-key.outputs.paths }}
+          key: ${{ steps.reuse-key.outputs.key }}
+
   native-artifact:
     name: Build tested native artifact
     needs: preflight
     if: needs.preflight.outputs.windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      CARGO_AUDIT_VERSION: '0.23.0'
+      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+
+      - name: Fingerprint validation inputs
+        id: reuse-key
+        run: python .github/scripts/ci_reuse.py key native
+
+      - name: Restore successful validation outputs
+        id: reuse-cache
+        if: steps.reuse-key.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.reuse-key.outputs.paths }}
+          key: ${{ steps.reuse-key.outputs.key }}
+
+      - name: Verify source job and cached artifact hashes
+        id: cached-native
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
+          CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
+        run: python .github/scripts/ci_reuse.py check native
+
+      - name: Resolve reusable native artifacts
+        id: native-source
+        if: steps.cached-native.outputs.hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/reuse_native_artifacts.py resolve
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.native-source.outputs.run-id != ''
+        with:
+          name: tested-native
+          path: rust/target/release
+          run-id: ${{ steps.native-source.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.native-source.outputs.run-id != ''
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks
+          run-id: ${{ steps.native-source.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Select native validation outputs
+        id: reuse
+        env:
+          CACHED_NATIVE_HIT: ${{ steps.cached-native.outputs.hit }}
+          NATIVE_SOURCE_RUN: ${{ steps.native-source.outputs.run-id }}
+        run: python .github/scripts/reuse_native_artifacts.py select
+
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        if: steps.reuse.outputs.hit != 'true'
         with:
           global-json-file: global.json
+          cache: true
+          cache-dependency-path: packages.lock.json
       - run: dotnet restore V-Notch.csproj --locked-mode -nologo -v:q
-      - name: Configure translation chunk tests
-        run: cmake -S Tools/TranslationRuntime -B artifacts/chunk-tests -A x64 -DVNOTCH_CHUNK_TESTS_ONLY=ON
-      - name: Build translation chunk tests
-        run: cmake --build artifacts/chunk-tests --config Release --target VNotchTranslationChunkTests
-      - name: Run translation chunk tests
-        run: ctest --test-dir artifacts/chunk-tests -C Release --output-on-failure --no-tests=error
-      - name: Verify & build Rust native library & uninstaller
+        if: steps.reuse.outputs.hit != 'true'
+      - name: Identify C++ build environment for cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: cpp-toolchain
         shell: pwsh
         run: |
-          cargo install cargo-audit --version 0.23.0 --locked
+          $cmakeVersion = cmake --version
+          if ($LASTEXITCODE -ne 0) { throw 'Could not identify CMake.' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          if ($LASTEXITCODE -ne 0 -or !$visualStudio) { throw 'Could not identify the C++ toolchain.' }
+          $identity = @($env:ImageVersion, (Get-Location).Path, $visualStudio) + $cmakeVersion
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($identity -join "`n")
+          $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+      - name: Restore C++ chunk build cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: cpp-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            artifacts/chunk-tests
+            .cache/cpp-inputs.json
+          key: ${{ runner.os }}-${{ runner.arch }}-cpp-chunks-v1-${{ steps.cpp-toolchain.outputs.hash }}-${{ hashFiles('.github/scripts/build_cache.py', 'Tools/TranslationRuntime/CMakeLists.txt') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cpp-chunks-v1-${{ steps.cpp-toolchain.outputs.hash }}-${{ hashFiles('.github/scripts/build_cache.py', 'Tools/TranslationRuntime/CMakeLists.txt') }}-
+      - name: Restore unchanged C++ input timestamps
+        if: steps.reuse.outputs.hit != 'true'
+        run: python .github/scripts/build_cache.py .cache/cpp-inputs.json Tools/TranslationRuntime Tests/TranslationChunkTests.cpp
+      - name: Configure translation chunk tests
+        if: steps.reuse.outputs.hit != 'true'
+        run: cmake -S Tools/TranslationRuntime -B artifacts/chunk-tests -A x64 -DVNOTCH_CHUNK_TESTS_ONLY=ON
+      - name: Build translation chunk tests
+        if: steps.reuse.outputs.hit != 'true'
+        id: cpp-build
+        run: cmake --build artifacts/chunk-tests --config Release --target VNotchTranslationChunkTests
+      - name: Save C++ chunk build cache
+        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.cpp-build.outcome != 'skipped' && steps.cpp-build-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            artifacts/chunk-tests
+            .cache/cpp-inputs.json
+          key: ${{ steps.cpp-build-cache.outputs.cache-primary-key }}
+      - name: Run translation chunk tests
+        if: steps.reuse.outputs.hit != 'true'
+        run: ctest --test-dir artifacts/chunk-tests -C Release --output-on-failure --no-tests=error
+      - name: Identify Rust toolchain for cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $toolchain = rustc --verbose --version
+          if ($LASTEXITCODE -ne 0) { throw 'Could not identify the Rust toolchain.' }
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($toolchain -join "`n")
+          $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+      - name: Restore Rust build cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: rust-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            rust/target
+          # Each attempt can save newer artifacts, including work completed before a failed check.
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-
+            ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-
+      - name: Restore cargo-audit cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: cargo-audit-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/cargo-audit/bin/cargo-audit.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}-v1
+      - name: Install cargo-audit on cache miss
+        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true') }}
+        shell: pwsh
+        run: |
+          cargo install cargo-audit --version "$env:CARGO_AUDIT_VERSION" --locked --root "$env:RUNNER_TEMP/cargo-audit"
           if ($LASTEXITCODE -ne 0) { throw 'Could not install cargo-audit.' }
+      # Save before validation so a later lint or test failure does not lose the tool cache.
+      - name: Save cargo-audit cache
+        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/cargo-audit/bin/cargo-audit.exe
+          key: ${{ steps.cargo-audit-cache.outputs.cache-primary-key }}
+      - name: Verify & build Rust native library & uninstaller
+        if: steps.reuse.outputs.hit != 'true'
+        id: rust-verify
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:RUNNER_TEMP/cargo-audit/bin;$env:PATH"
           cargo audit --file rust/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Rust dependency audit failed.' }
           cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
@@ -169,6 +359,44 @@ jobs:
               Copy-Item $src $dst -Force
             }
           }
+      - name: Check production updater exports
+        if: steps.reuse.outputs.hit != 'true'
+        run: python .github/scripts/check_ffi_exports.py --dll rust/target/release/vnotch_rust.dll
+
+      - name: Build isolated native test hooks
+        if: steps.reuse.outputs.hit != 'true'
+        shell: pwsh
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi --features test-hooks --target-dir rust/target/test-hooks
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to build native test hooks.' }
+          cargo clippy --manifest-path rust/Cargo.toml -p vnotch-ffi --all-targets --features test-hooks --target-dir rust/target/test-hooks -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Native test hook lint failed.' }
+          $candidates = @('rust/target/test-hooks/x86_64-pc-windows-msvc/release/vnotch_rust.dll', 'rust/target/test-hooks/release/vnotch_rust.dll')
+          $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $source) { throw 'Missing native test hook artifact.' }
+          New-Item -ItemType Directory -Path artifacts/native-hooks -Force | Out-Null
+          Copy-Item -LiteralPath $source -Destination artifacts/native-hooks/vnotch_rust.dll
+          python .github/scripts/check_ffi_exports.py --dll artifacts/native-hooks/vnotch_rust.dll --test-hooks
+          if ($LASTEXITCODE -ne 0) { throw 'Native test hook export check failed.' }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks/vnotch_rust.dll
+          if-no-files-found: error
+          retention-days: 1
+      - name: Save Rust build cache
+        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.rust-verify.outcome != 'skipped' && steps.rust-build-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            rust/target
+          key: ${{ steps.rust-build-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tested-native
@@ -177,6 +405,20 @@ jobs:
             rust/target/release/vnotch-uninstall.exe
           if-no-files-found: error
           retention-days: 7
+
+      - name: Record successful validation evidence
+        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
+        env:
+          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
+        run: python .github/scripts/ci_reuse.py record native
+
+      - name: Save successful validation outputs
+        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.reuse-key.outputs.paths }}
+          key: ${{ steps.reuse-key.outputs.key }}
 
   desktop-integration:
     needs: [preflight, native-artifact]
@@ -196,6 +438,7 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     env:
+      VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
       DOTNET_NOLOGO: '1'
@@ -209,7 +452,30 @@ jobs:
           persist-credentials: false
 
       # actions/setup-dotnet@v4.3.1
+
+      - name: Fingerprint validation inputs
+        id: reuse-key
+        run: python .github/scripts/ci_reuse.py key windows-${{ matrix.shard }}
+
+      - name: Restore successful validation outputs
+        id: reuse-cache
+        if: steps.reuse-key.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.reuse-key.outputs.paths }}
+          key: ${{ steps.reuse-key.outputs.key }}
+
+      - name: Verify source job and cached artifact hashes
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
+          CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
+        run: python .github/scripts/ci_reuse.py check windows-${{ matrix.shard }}
+
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        if: steps.reuse.outputs.hit != 'true'
         with:
           global-json-file: global.json
           cache: true
@@ -217,19 +483,68 @@ jobs:
             packages.lock.json
             Tests/packages.lock.json
 
+      - name: Restore .NET test build cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: dotnet-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ runner.os }}-${{ runner.arch }}-dotnet-tests-portable-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-dotnet-tests-portable-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-
+
+      - name: Restore unchanged .NET input timestamps
+        if: steps.reuse.outputs.hit != 'true'
+        run: python .github/scripts/build_cache.py .cache/dotnet-inputs.json
+
       - name: Restore test project
+        if: steps.reuse.outputs.hit != 'true'
         run: dotnet restore Tests/VNotch.Tests.csproj --locked-mode -nologo -v:q
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.reuse.outputs.hit != 'true'
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.reuse.outputs.hit != 'true'
         with:
           name: tested-native
           path: artifacts/native
 
       - name: Build test project
+        if: steps.reuse.outputs.hit != 'true'
+        id: dotnet-build
         # Coverage needs application symbols; published Release builds intentionally omit them.
         run: dotnet build Tests/VNotch.Tests.csproj --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m -p:DebugType=portable -p:DebugSymbols=true
 
+      # Save before coverage can instrument assemblies; one shard publishes the shared cache.
+      - name: Save .NET test build cache
+        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && matrix.shard == 0 && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ steps.dotnet-build-cache.outputs.cache-primary-key }}
+
       - name: Prepare native crash dump collection
+        if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: |
           $directory = Join-Path $env:RUNNER_TEMP 'vnotch-procdump'
@@ -243,6 +558,7 @@ jobs:
           "PROCDUMP_PATH=$directory" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Run unit test shard ${{ matrix.shard }}
+        if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         env:
           # .NET's default crash collector does not capture native exceptions.
@@ -250,12 +566,12 @@ jobs:
         run: pwsh -NoProfile -File Tools/Invoke-TestShard.ps1 -ShardIndex ${{ matrix.shard }} -TotalShards 4 -ResultsDirectory TestResults/Coverage -CollectCoverage -BaseFilter 'Category!=DesktopIntegration&Category!=Performance&Category!=ArchitectureScale'
 
       - name: Check performance budgets without coverage instrumentation
-        if: matrix.shard == 0
+        if: ${{ steps.reuse.outputs.hit != 'true' && (matrix.shard == 0) }}
         # Measure latency and allocations without instrumentation; keep the original budgets.
         run: dotnet test Tests/VNotch.Tests.csproj --configuration Release --no-build --no-restore --filter 'Category=Performance' --blame-hang-timeout 60s --logger 'console;verbosity=normal'
 
       - name: Check architecture scale without coverage instrumentation
-        if: matrix.shard == 1
+        if: ${{ steps.reuse.outputs.hit != 'true' && (matrix.shard == 1) }}
         env:
           # .NET's default crash collector does not capture native exceptions.
           VSTEST_DUMP_FORCEPROCDUMP: '1'
@@ -293,6 +609,20 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Record successful validation evidence
+        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
+        env:
+          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
+        run: python .github/scripts/ci_reuse.py record windows-${{ matrix.shard }}
+
+      - name: Save successful validation outputs
+        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.reuse-key.outputs.paths }}
+          key: ${{ steps.reuse-key.outputs.key }}
+
   windows-validation:
     name: Windows validation
     needs: [preflight, windows-test, desktop-integration, native-artifact]
@@ -312,7 +642,30 @@ jobs:
           persist-credentials: false
 
       # actions/setup-dotnet@v4.3.1
+
+      - name: Fingerprint validation inputs
+        id: reuse-key
+        run: python .github/scripts/ci_reuse.py key validation
+
+      - name: Restore successful validation outputs
+        id: reuse-cache
+        if: steps.reuse-key.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.reuse-key.outputs.paths }}
+          key: ${{ steps.reuse-key.outputs.key }}
+
+      - name: Verify source job and cached artifact hashes
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
+          CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
+        run: python .github/scripts/ci_reuse.py check validation
+
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        if: steps.reuse.outputs.hit != 'true'
         with:
           global-json-file: global.json
           cache: true
@@ -321,14 +674,39 @@ jobs:
             Tests/packages.lock.json
             Uninstall/packages.lock.json
 
+      - name: Restore .NET Release build cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: dotnet-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-
+
+      - name: Restore unchanged .NET input timestamps
+        if: steps.reuse.outputs.hit != 'true'
+        run: python .github/scripts/build_cache.py .cache/dotnet-inputs.json
+
       - name: Restore
+        if: steps.reuse.outputs.hit != 'true'
         run: dotnet restore V-Notch.sln --locked-mode -nologo -v:q
 
       - name: Verify model provenance and distribution allowlist
+        if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: ./Tools/Assert-ModelAssets.ps1
 
       - name: Exercise x64 Desktop Runtime detection
+        if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: |
           $compiler = ./scripts/Initialize-Nsis.ps1 -CacheDirectory .cache/nsis -DestinationDirectory "$env:RUNNER_TEMP/nsis-detector"
@@ -339,21 +717,49 @@ jobs:
           if ($result.ExitCode) { throw "Desktop Runtime detector failed fixture $($result.ExitCode)." }
 
       - name: Validate all locale keys and format placeholders
+        if: steps.reuse.outputs.hit != 'true'
         run: python Tools/validate_locales.py
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.reuse.outputs.hit != 'true'
         with:
           name: tested-native
           path: artifacts/native
 
+      - name: Download native compatibility test hooks
+        if: steps.reuse.outputs.hit != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-native-hooks
+          path: artifacts/native-hooks
+
       - name: Build
+        if: steps.reuse.outputs.hit != 'true'
+        id: dotnet-build
         env:
           VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
+          VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
           VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
         run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m
 
+      - name: Save .NET Release build cache
+        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bin/**/V-Notch.*
+            bin/**/VNotch.*
+            obj
+            Tests/bin/**/VNotch.Tests.*
+            Tests/obj
+            Projects/*/bin
+            Projects/*/obj
+            .cache/dotnet-inputs.json
+          key: ${{ steps.dotnet-build-cache.outputs.cache-primary-key }}
+
       # actions/download-artifact@v4.3.0
       - name: Download sharded coverage reports
+        if: steps.reuse.outputs.hit != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: coverage-shard-*
@@ -362,10 +768,12 @@ jobs:
           merge-multiple: false
 
       - name: Assert code coverage
+        if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: pwsh -NoProfile -File Tools/Assert-Coverage.ps1 -ResultsDirectory TestResults/Coverage -MinimumLinePercent 70 -AllProductionAssemblies
 
       - name: Download architecture scale evidence
+        if: steps.reuse.outputs.hit != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: architecture-scale-shard-*
@@ -373,6 +781,7 @@ jobs:
           merge-multiple: true
 
       - name: Require both architecture scale fixtures
+        if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: |
           foreach ($size in 100, 1000) {
@@ -385,8 +794,11 @@ jobs:
           }
 
       - name: Verify gates, update compatibility & package audit in parallel
+        if: steps.reuse.outputs.hit != 'true'
         id: gates
         shell: pwsh
+        env:
+          VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
         run: |
           $ErrorActionPreference = 'Stop'
           [xml]$project = Get-Content -LiteralPath V-Notch.csproj
@@ -417,6 +829,20 @@ jobs:
           path: artifacts/package-audit.json
           if-no-files-found: error
           retention-days: 7
+
+      - name: Record successful validation evidence
+        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
+        env:
+          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
+        run: python .github/scripts/ci_reuse.py record validation
+
+      - name: Save successful validation outputs
+        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ steps.reuse-key.outputs.paths }}
+          key: ${{ steps.reuse-key.outputs.key }}
 
   # Preserve the original required-check name while aggregating every gate.
   validate:

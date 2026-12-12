@@ -748,6 +748,18 @@ pub extern "system" fn vn_locale_find_translations(
     })
 }
 
+/// Drops the cached reverse translation index; the next lookup rebuilds it.
+#[unsafe(no_mangle)]
+pub extern "system" fn vn_locale_release_translation_index(handle: i64) -> i32 {
+    ffi_guard(|| {
+        let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
+            return Err(VnStatus::InvalidArg);
+        };
+        service.release_translation_index();
+        Ok(())
+    })
+}
+
 /// Coarse UNC detection (`file://localhost/...` returns `1` matching `path-unc-cases.json`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_sec_local_path_is_unc_utf8(

@@ -39,6 +39,7 @@ internal sealed partial class SettingsSelectionMotion(Border indicator, Framewor
         out byte settled);
 
     private NavPillSpringState _state;
+    internal double StretchAmount { get; init; } = 1;
     internal (double TopVelocity, double BottomVelocity) Velocity => (_state.TopVelocity, _state.BottomVelocity);
     internal bool IsMoving { get; private set; }
     private double _targetY;
@@ -111,9 +112,10 @@ internal sealed partial class SettingsSelectionMotion(Border indicator, Framewor
                 Settle();
                 return;
             }
-            offset.Y = visual.TranslateY;
-            scale.ScaleX = visual.ScaleX;
-            scale.ScaleY = visual.ScaleY;
+            scale.ScaleX = 1 + (visual.ScaleX - 1) * StretchAmount;
+            scale.ScaleY = 1 + (visual.ScaleY - 1) * StretchAmount;
+            // Keep the spring's center trajectory when compact rows use less stretch.
+            offset.Y = visual.TranslateY + (visual.ScaleY - scale.ScaleY) * _height / 2;
             if (settled != 0) Settle();
         }
         catch (DllNotFoundException) { Settle(); }

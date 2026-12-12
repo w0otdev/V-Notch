@@ -20,10 +20,11 @@ use vnotch_core::glass::{
 use super::pods::{
     VnBackdropAnalyzeSamplesReq, VnBackdropSampleOpticsReq, VnCpuRimOpacitiesReq,
     VnCpuRimOpacitiesV2, VnDynamicFresnelStepReq, VnDynamicFresnelStepV2,
-    VnGlassBackdropOpticsOutV2, VnGlassBoxBlurReq, VnGlassClampOriginReq, VnGlassFrameCheckReq,
-    VnGlassFrameHistoryState, VnGlassGaussianRadiiReq, VnGlassHash128, VnGlassInteractionStateV2,
-    VnGlassMapParamsV2, VnGlassRefractRenderReq, VnGlassRefractionAmpReq, VnGlassRefractionLutReq,
-    VnGlassSamplingMarginReq, VnGlassSubmitFrameReq,
+    VnGlassBackdropOpticsOutV2, VnGlassBlurFrameReq, VnGlassBoxBlurReq, VnGlassClampOriginReq,
+    VnGlassFrameCheckReq, VnGlassFrameHistoryState, VnGlassGaussianRadiiReq, VnGlassHash128,
+    VnGlassInteractionStateV2, VnGlassMapParamsV2, VnGlassMapRequestV4, VnGlassRefractRenderReq,
+    VnGlassRefractionAmpReq, VnGlassRefractionLutReq, VnGlassSamplingMarginReq,
+    VnGlassSubmitFrameReq,
 };
 use crate::abi::{VnStatus, ffi_guard};
 use crate::exports::m07::ensure_disjoint_slices;
@@ -539,40 +540,25 @@ pub extern "system" fn vn_glass_box_blur_v2(
 
 /// Runs the capture blur passes using the caller's reusable BGRA buffers.
 #[unsafe(no_mangle)]
-pub extern "system" fn vn_glass_blur_frame_v2(
+pub extern "system" fn vn_glass_blur_frame_v3(
+    req: *const VnGlassBlurFrameReq,
     src: *const u8,
     dst: *mut u8,
     scratch: *mut u8,
-    w: i32,
-    h: i32,
-    radii: *const i32,
-    passes: i32,
 ) -> i32 {
-    use crate::exports::m07::{check_slice_ro, ensure_all_disjoint, read_slice_strict};
+    use crate::exports::m07::read_slice_strict;
 
     ffi_guard(|| {
-        if w <= 0 || h <= 0 || src.is_null() || dst.is_null() || scratch.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        let bytes = w
-            .checked_mul(h)
-            .and_then(|n| n.checked_mul(4))
-            .and_then(|count| usize::try_from(count).ok())
-            .ok_or(VnStatus::InvalidArg)?;
-        ensure_all_disjoint(&[
-            (src.addr(), bytes),
-            (dst.addr(), bytes),
-            (scratch.addr(), bytes),
-            (radii.addr(), check_slice_ro(radii, passes)?),
-        ])?;
+        let r = read_req(req)?;
+        let bytes = validate_blur_frame_buffers(&r, src, dst, scratch)?;
         let mut input = src;
-        let max_radius = (w.min(h) / 2).max(1);
-        for &requested in read_slice_strict(radii, passes)? {
+        let max_radius = (r.width.min(r.height) / 2).max(1);
+        for &requested in read_slice_strict(r.radii, r.passes)? {
             let radius = requested.clamp(0, max_radius);
             if radius == 0 {
                 continue;
             }
-            blur_capture_pass((input, scratch, dst), [w, h], radius)?;
+            blur_capture_pass((input, scratch, dst), [r.width, r.height], radius)?;
             input = dst;
         }
         if input == src {
@@ -581,6 +567,35 @@ pub extern "system" fn vn_glass_blur_frame_v2(
         }
         Ok(())
     })
+}
+
+fn validate_blur_frame_buffers(
+    req: &VnGlassBlurFrameReq,
+    src: *const u8,
+    dst: *mut u8,
+    scratch: *mut u8,
+) -> Result<usize, VnStatus> {
+    use crate::exports::m07::{check_slice_ro, ensure_all_disjoint};
+
+    if req.reserved != 0 {
+        return Err(VnStatus::InvalidArg);
+    }
+    if req.width <= 0 || req.height <= 0 || src.is_null() || dst.is_null() || scratch.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    let bytes = req
+        .width
+        .checked_mul(req.height)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or(VnStatus::InvalidArg)?;
+    ensure_all_disjoint(&[
+        (src.addr(), bytes),
+        (dst.addr(), bytes),
+        (scratch.addr(), bytes),
+        (req.radii.addr(), check_slice_ro(req.radii, req.passes)?),
+    ])?;
+    Ok(bytes)
 }
 
 fn blur_capture_pass(
@@ -621,21 +636,23 @@ pub extern "system" fn vn_glass_build_refraction_map_v2(
     })
 }
 
-/// Full-frame `rayon` refraction map builder with superellipse power and top-center distortion anchoring (`vn_glass_build_refraction_map_v3`).
+/// Full-frame `rayon` refraction map builder with extended optics (`vn_glass_build_refraction_map_v4`).
 #[unsafe(no_mangle)]
-pub extern "system" fn vn_glass_build_refraction_map_v3(
-    params: *const VnGlassMapParamsV2,
-    power_factor: f64,
-    anchor_top_center: u8,
+pub extern "system" fn vn_glass_build_refraction_map_v4(
+    req: *const VnGlassMapRequestV4,
     lut: *const f64,
     lut_len: i32,
     out_map: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        let p = map_params_from_v2(&read_req(params)?);
+        let r = read_req(req)?;
+        if r.reserved != [0; 7] {
+            return Err(VnStatus::InvalidArg);
+        }
+        let p = map_params_from_v2(&r.params);
         let ext = GlassMapOpticsExt {
-            power_factor,
-            anchor_top_center_distortion: anchor_top_center != 0,
+            power_factor: r.power_factor,
+            anchor_top_center_distortion: r.anchor_top_center != 0,
         };
         build_refraction_rows_inner_ext((&p, ext), (lut, lut_len), None, out_map)
     })
