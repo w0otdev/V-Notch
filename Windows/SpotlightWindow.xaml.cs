@@ -120,7 +120,7 @@ public partial class SpotlightWindow : Window
         _viewModel.HistoryEnabled = _settings.EnableSpotlightHistory;
         _launcher = launcher;
         DataContext = viewModel;
-        LoadAiHistory();
+        if (settings != null) LoadAiHistory();
         RefreshLocalization();
         ApplyLiquidGlassSkin();
         SyncSearchIconState(animate: false);

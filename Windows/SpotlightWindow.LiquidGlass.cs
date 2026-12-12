@@ -104,12 +104,14 @@ public partial class SpotlightWindow
             _aiConversationProvider = settings.SpotlightAiProvider;
             _aiConversationModel = VNotch.Services.Spotlight.SpotlightAiService.Configuration(settings, settings.SpotlightAiProvider).Model;
             _aiDraftToRestore = null;
+            if (_aiMode) SearchBox.Clear();
+            _lastDismissedQuery = null;
             CloseAiHistory();
             RenderAiHistory();
         }
         _settings = settings.Clone();
         UpdateAiIdentity();
-        if (historyChanged) LoadAiHistory();
+        if (!_historyInitialized || aiSelectionChanged || historyChanged) LoadAiHistory();
         _viewModel.HistoryEnabled = _settings.EnableSpotlightHistory;
         _gpuRefractionFailed = false;
         if (languageChanged)

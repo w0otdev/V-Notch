@@ -44,13 +44,21 @@ public sealed class SpotlightAiPresentationTests
                 var settings = Settings();
                 settings.EnableSpotlight = true;
                 settings.SaveAiChatHistory = true;
+                var prior = new SpotlightSavedChat
+                {
+                    Provider = "OpenAI",
+                    Model = "test-model",
+                    Messages = [new("user", "question"), new("assistant", "previous turn")]
+                };
+                await provider.GetRequiredService<IChatRepository>().SaveChatAsync(prior);
                 controller.Initialize(host, settings);
                 var window = provider.GetRequiredService<SpotlightWindow>();
                 window.SuppressForegroundActivationForTests = true;
                 BackgroundTestWindows.ProtectInput(window);
                 controller.ToggleSpotlight();
                 await Field<Task>(window, "_historyLoadTask").WaitAsync(ct);
-                Field<List<SpotlightAiMessage>>(window, "_aiHistory").Add(new("assistant", "previous turn"));
+                Assert.Equal(prior.Id, Field<string>(window, "_chatId"));
+                Assert.Equal(prior.Messages, Field<List<SpotlightAiMessage>>(window, "_aiHistory"));
                 Set(window, "_aiMode", true);
                 window.SearchBox.Text = "draft typed just before exit";
                 string id = Field<string>(window, "_chatId");

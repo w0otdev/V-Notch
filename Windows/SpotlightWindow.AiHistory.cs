@@ -37,7 +37,13 @@ public partial class SpotlightWindow
         return null;
     }
 
-    private void LoadAiHistory() => _historyLoadTask = LoadAiHistoryAsync();
+    private bool _historyInitialized;
+
+    private void LoadAiHistory()
+    {
+        _historyInitialized = true;
+        _historyLoadTask = LoadAiHistoryAsync();
+    }
 
     private async Task LoadAiHistoryAsync()
     {
