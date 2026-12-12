@@ -53,6 +53,11 @@ public partial class SettingsWindow
     {
         var appearance = SettingsStoreSafeHandle.ResolveNotchAppearance(_settings);
         IdleWidgetCombo.SelectedValue = appearance.IdleWidget;
+        IdleShowSecondsCheck.IsChecked = _settings.IdleShowSeconds;
+        IdleShowDateCheck.IsChecked = _settings.IdleShowDate;
+        IdleHoverOnlyCheck.IsChecked = _settings.IdleHoverOnly;
+        IdleOpacitySlider.Value = _settings.IdleOpacity;
+        UpdateIdleOptions(appearance, animate: false);
         EnableNotchBorderCheck.IsChecked = _settings.EnableNotchBorder;
         AnimateCollapsibleRow(NotchBorderOptions, _settings.EnableNotchBorder);
         PopulateSwatches(NotchFillChoices, nameof(NotchFillChoices), NotchColor_Checked);
@@ -69,6 +74,10 @@ public partial class SettingsWindow
         IdleWidgetTime.Content = Loc.Get("settings.widget.clock");
         IdleWidgetWeather.Content = Loc.Get("settings.widget.weather");
         IdleWidgetBoth.Content = Loc.Get("settings.idleWidget.both");
+        IdleShowSecondsCheck.Content = Loc.Get("settings.idleWidget.showSeconds");
+        IdleShowDateCheck.Content = Loc.Get("settings.idleWidget.showDate");
+        IdleHoverOnlyCheck.Content = Loc.Get("settings.idleWidget.hoverOnly");
+        IdleOpacitySlider.Label = Loc.Get("settings.opacity");
         NotchFillLabel.Text = Loc.Get("settings.notchFill");
         NotchFillHint.Text = Loc.Get("settings.notchFill.hint");
         EnableNotchBorderCheck.Content = Loc.Get("settings.notchBorder");
@@ -81,7 +90,22 @@ public partial class SettingsWindow
         }
     }
 
-    private void IdleWidget_Changed(object sender, SelectionChangedEventArgs e) => PushLivePreview();
+    private void UpdateIdleOptions(SettingsStoreSafeHandle.NotchAppearance appearance, bool animate)
+    {
+        AnimateCollapsibleRow(IdleClockOptions, appearance.ShowTime, animate);
+        AnimateCollapsibleRow(IdleWidgetOptions, appearance.ShowIdleOptions, animate);
+    }
+
+    private void IdleWidget_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isLoadingSettings || IdleWidgetCombo.SelectedValue is not string mode) return;
+        var preview = _settings.Clone();
+        preview.IdleWidget = mode;
+        UpdateIdleOptions(SettingsStoreSafeHandle.ResolveNotchAppearance(preview), animate: true);
+        PushLivePreview();
+    }
+
+    private void IdleOption_Changed(object sender, RoutedEventArgs e) => PushLivePreview();
 
     private void NotchBorder_Changed(object sender, RoutedEventArgs e)
     {

@@ -327,6 +327,7 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
 
     internal sealed record NotchAppearance(
         string IdleWidget, bool ShowTime, bool ShowWeather,
+        bool ShowIdleOptions, bool ShowSeconds, bool ShowDate, bool HoverOnly, double WidgetOpacity,
         string Fill, string Border, bool ValidFill, bool ValidBorder,
         bool DarkInk, string ActiveFill);
 
@@ -336,6 +337,10 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
         var payload = JsonSerializer.SerializeToUtf8Bytes(new
         {
             settings.IdleWidget,
+            settings.IdleShowSeconds,
+            settings.IdleShowDate,
+            settings.IdleHoverOnly,
+            settings.IdleOpacity,
             settings.NotchStyle,
             NotchFillColor = fill ?? settings.NotchFillColor,
             NotchBorderColor = border ?? settings.NotchBorderColor

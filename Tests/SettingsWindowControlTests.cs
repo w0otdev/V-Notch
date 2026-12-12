@@ -2751,12 +2751,15 @@ public sealed class SettingsWindowControlTests
         {
             var preparation = window.PrepareForFirstShowAsync();
             window.ActivatePreparedWindow(settings, snapshotMatches: true, isHotkeyRegistered: true);
+            Assert.Equal(0, window.MainShell.Opacity);
             window.Show();
             await preparation.WaitAsync(ct);
             Assert.True(window.IsVisible);
             Assert.Equal(expectedOpacity, window.Opacity);
             Assert.Equal(expectedActivation, window.ShowActivated);
+            await WpfFrameWaiter.UntilAsync(() => window.MainShell.Opacity > 0, "settings first frame", ct);
             Assert.True(window.HasCompletedFirstShow);
+            Assert.True(window.ShellScale.HasAnimatedProperties);
         }
         finally { window.Close(); }
     });

@@ -465,12 +465,17 @@ public partial class MainWindow
         NotchColorBorder.BorderBrush = AccentTheme.Brush((Color)ColorConverter.ConvertFromString(appearance.Border));
         NotchColorBorder.Visibility = _settings.EnableNotchBorder ? Visibility.Visible : Visibility.Collapsed;
         IdleClock.Visibility = appearance.ShowTime ? Visibility.Visible : Visibility.Collapsed;
+        IdleClock.SetDisplayOptions(appearance.ShowSeconds, appearance.ShowDate);
+        IdleWidgets.Tag = appearance.HoverOnly;
+        IdleWidgets.Opacity = appearance.WidgetOpacity;
         IdleWeather.Visibility = appearance.ShowWeather ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ApplyVisualSurfaceSettings(NotchSettings? oldSettings)
     {
         if (oldSettings == null || oldSettings.IdleWidget != _settings.IdleWidget ||
+            oldSettings.IdleShowSeconds != _settings.IdleShowSeconds || oldSettings.IdleShowDate != _settings.IdleShowDate ||
+            oldSettings.IdleHoverOnly != _settings.IdleHoverOnly || oldSettings.IdleOpacity != _settings.IdleOpacity ||
             oldSettings.NotchFillColor != _settings.NotchFillColor || oldSettings.NotchStyle != _settings.NotchStyle ||
             oldSettings.EnableNotchBorder != _settings.EnableNotchBorder || oldSettings.NotchBorderColor != _settings.NotchBorderColor)
             ApplyNotchAppearance();

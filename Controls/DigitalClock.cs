@@ -10,7 +10,17 @@ public class DigitalClock : NumberFlowText
 {
     private readonly UiScheduledTimer _timer;
     private bool _isRunning;
-    private int _lastRenderedMinute = -1;
+    private bool _showSeconds;
+    private bool _showDate;
+
+    internal void SetDisplayOptions(bool showSeconds, bool showDate)
+    {
+        if (_showSeconds == showSeconds && _showDate == showDate) return;
+        _showSeconds = showSeconds;
+        _showDate = showDate;
+        UpdateText();
+        if (_isRunning) ScheduleNextTick();
+    }
 
     public static readonly DependencyProperty IsStackedProperty =
         DependencyProperty.Register(
@@ -29,7 +39,6 @@ public class DigitalClock : NumberFlowText
     {
         if (d is DigitalClock clock)
         {
-            clock._lastRenderedMinute = -1;
             clock.UpdateText();
         }
     }
@@ -60,9 +69,8 @@ public class DigitalClock : NumberFlowText
     {
         if (_isRunning) return;
         _isRunning = true;
-        _lastRenderedMinute = -1;
         UpdateText();
-        ScheduleNextMinute();
+        ScheduleNextTick();
     }
 
     private void StopTimer()
@@ -76,13 +84,16 @@ public class DigitalClock : NumberFlowText
     {
         if (!_isRunning) return;
         UpdateText();
-        ScheduleNextMinute();
+        ScheduleNextTick();
     }
 
-    private void ScheduleNextMinute()
+    private void ScheduleNextTick()
     {
         _timer.Stop();
-        _timer.Interval = ComputeNextMinuteDelay(DateTime.Now);
+        DateTime now = DateTime.Now;
+        _timer.Interval = _showSeconds
+            ? TimeSpan.FromMilliseconds(1015 - now.Millisecond)
+            : ComputeNextMinuteDelay(now);
         _timer.Start();
     }
 
@@ -95,9 +106,6 @@ public class DigitalClock : NumberFlowText
     private void UpdateText()
     {
         DateTime now = DateTime.Now;
-        int minuteKey = now.Hour * 60 + now.Minute;
-        if (minuteKey == _lastRenderedMinute) return;
-        _lastRenderedMinute = minuteKey;
 
         if (IsStacked)
         {
@@ -105,7 +113,8 @@ public class DigitalClock : NumberFlowText
         }
         else
         {
-            Text = now.ToString("HH:mm");
+            string time = now.ToString(_showSeconds ? "HH:mm:ss" : "HH:mm");
+            Text = _showDate ? $"{time}  {now:d}" : time;
         }
     }
 }

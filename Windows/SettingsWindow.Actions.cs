@@ -525,6 +525,10 @@ public partial class SettingsWindow
         var snapshot = _settings.Clone();
         snapshot.AccentColor = _selectedAccent;
         snapshot.IdleWidget = IdleWidgetCombo.SelectedValue as string ?? snapshot.IdleWidget;
+        snapshot.IdleShowSeconds = IdleShowSecondsCheck.IsChecked == true;
+        snapshot.IdleShowDate = IdleShowDateCheck.IsChecked == true;
+        snapshot.IdleHoverOnly = IdleHoverOnlyCheck.IsChecked == true;
+        snapshot.IdleOpacity = IdleOpacitySlider.Value;
         snapshot.EnableNotchBorder = EnableNotchBorderCheck.IsChecked == true;
         ReadNotchColors(snapshot);
 

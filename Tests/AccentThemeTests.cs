@@ -211,6 +211,10 @@ public sealed class AccentThemeTests
             try
             {
                 window.IdleWidgetCombo.SelectedValue = "both";
+                window.IdleShowSecondsCheck.IsChecked = true;
+                window.IdleShowDateCheck.IsChecked = true;
+                window.IdleHoverOnlyCheck.IsChecked = true;
+                window.IdleOpacitySlider.Value = 65;
                 window.EnableNotchBorderCheck.IsChecked = true;
                 window.NotchFillInput.Text = "#123abc";
                 window.NotchBorderChoices.Children.OfType<RadioButton>()
@@ -232,6 +236,10 @@ public sealed class AccentThemeTests
             try
             {
                 Assert.Equal("both", reopened.IdleWidgetCombo.SelectedValue);
+                Assert.True(reopened.IdleShowSecondsCheck.IsChecked);
+                Assert.True(reopened.IdleShowDateCheck.IsChecked);
+                Assert.True(reopened.IdleHoverOnlyCheck.IsChecked);
+                Assert.Equal(65, reopened.IdleOpacitySlider.Value);
                 Assert.Equal("#123ABC", reopened.NotchFillInput.Text);
                 Assert.Equal("#88B4B5", reopened.NotchBorderInput.Text);
                 Assert.True(reopened.EnableNotchBorderCheck.IsChecked);

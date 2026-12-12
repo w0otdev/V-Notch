@@ -174,6 +174,21 @@ public sealed class MainWindowModulePresentationTests
         Assert.False(window.IdleTemperature.IsVisible);
         Assert.True(window.IdleClock.IsVisible);
 
+        settings.IdleShowSeconds = true;
+        settings.IdleShowDate = true;
+        settings.IdleOpacity = 65;
+        Invoke(window, "ApplyNotchAppearance");
+        Assert.Equal(0.65, window.IdleWidgets.Opacity, 6);
+        var parts = window.IdleClock.Text.Split("  ", StringSplitOptions.None);
+        Assert.Equal(2, parts.Length);
+        Assert.Equal(DateTime.Now.ToString("HH:mm:ss").Length, parts[0].Length);
+        Assert.Equal(DateTime.Now.ToString("d"), parts[1]);
+
+        settings.IdleHoverOnly = true;
+        Invoke(window, "ApplyNotchAppearance");
+        await WpfFrameWaiter.UntilAsync(() => window.IdleClock.IsVisible == window.NotchWrapper.IsMouseOver,
+            "compact clock follows notch hover", ct);
+
         settings.IdleWidget = "none";
         settings.EnableNotchBorder = false;
         Invoke(window, "ApplyNotchAppearance");

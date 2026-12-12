@@ -263,6 +263,14 @@ pub struct NotchSettings {
     /// Compact content when the pill has no active presentation.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub idle_widget: String,
+    /// Include seconds in the compact clock.
+    pub idle_show_seconds: bool,
+    /// Include the local date beside the compact clock.
+    pub idle_show_date: bool,
+    /// Reveal compact content only while hovering over the notch.
+    pub idle_hover_only: bool,
+    /// Compact widget opacity in percent.
+    pub idle_opacity: f64,
     /// Solid skin background in #RRGGBB.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub notch_fill_color: String,
@@ -640,6 +648,10 @@ impl Default for NotchSettings {
             last_run_version: String::new(),
             accent_color: "default".to_owned(),
             idle_widget: "none".to_owned(),
+            idle_show_seconds: false,
+            idle_show_date: false,
+            idle_hover_only: false,
+            idle_opacity: 100.0,
             notch_fill_color: DEFAULT_FILL.to_owned(),
             enable_notch_border: false,
             notch_border_color: DEFAULT_BORDER.to_owned(),
@@ -816,6 +828,11 @@ pub struct NotchAppearance {
     idle_widget: &'static str,
     show_time: bool,
     show_weather: bool,
+    show_idle_options: bool,
+    show_seconds: bool,
+    show_date: bool,
+    hover_only: bool,
+    widget_opacity: f64,
     fill: String,
     border: String,
     valid_fill: bool,
@@ -852,9 +869,15 @@ impl NotchSettings {
             active = active.map(|channel| channel - channel.div_ceil(16));
         }
         let [ar, ag, ab] = active;
+        let show_time = matches!(mode, "time" | "both");
         NotchAppearance {
             idle_widget: mode,
-            show_time: matches!(mode, "time" | "both"),
+            show_time,
+            show_idle_options: mode != "none",
+            show_seconds: show_time && self.idle_show_seconds,
+            show_date: show_time && self.idle_show_date,
+            hover_only: mode != "none" && self.idle_hover_only,
+            widget_opacity: self.idle_opacity.clamp(0.0, 100.0) / 100.0,
             show_weather: matches!(mode, "weather" | "both"),
             valid_fill: fill.eq_ignore_ascii_case(self.notch_fill_color.trim()),
             valid_border: border.eq_ignore_ascii_case(self.notch_border_color.trim()),
@@ -1056,6 +1079,9 @@ impl NotchSettings {
             && self.hover_zone_margin == o.hover_zone_margin
             && self.enable_shadow == o.enable_shadow
             && self.enable_notch_border == o.enable_notch_border
+            && self.idle_show_seconds == o.idle_show_seconds
+            && self.idle_show_date == o.idle_show_date
+            && self.idle_hover_only == o.idle_hover_only
             && self.enable_dynamic_island_mode == o.enable_dynamic_island_mode
             && self.hide_on_exclusive_fullscreen == o.hide_on_exclusive_fullscreen
             && self.hide_on_windowed_fullscreen == o.hide_on_windowed_fullscreen
@@ -1132,6 +1158,7 @@ impl NotchSettings {
     fn floats_and_positions_eq(&self, o: &Self) -> bool {
         top_f64_eq(self.interaction_sound_volume, o.interaction_sound_volume)
             && top_f64_eq(self.opacity, o.opacity)
+            && top_f64_eq(self.idle_opacity, o.idle_opacity)
             && top_f64_eq(
                 self.media_blur_brightness_boost,
                 o.media_blur_brightness_boost,
@@ -1433,6 +1460,31 @@ mod tests {
             assert_eq!((view.show_time, view.show_weather), (clock, weather));
             assert_eq!(settings.value_equals(&original), mode == "none");
         }
+    }
+
+    #[test]
+    fn idle_options_survive_reload_and_follow_the_selected_mode() {
+        let mut settings = NotchSettings {
+            idle_show_seconds: true,
+            idle_show_date: true,
+            idle_hover_only: true,
+            idle_opacity: 65.0,
+            ..NotchSettings::default()
+        };
+        assert!(!settings.notch_appearance().show_idle_options);
+        assert!(!settings.notch_appearance().show_seconds);
+        settings.idle_widget = "weather".to_owned();
+        assert!(settings.notch_appearance().show_idle_options);
+        assert!(!settings.notch_appearance().show_date);
+        settings.idle_widget = "both".to_owned();
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored = NotchSettings::from_plain_json_str(&json).unwrap();
+        let view = restored.notch_appearance();
+        assert!(view.show_seconds && view.show_date && view.hover_only);
+        assert!((view.widget_opacity - 0.65).abs() < f64::EPSILON);
+        settings.idle_opacity = 140.0;
+        settings.apply_property_constraints();
+        assert!((settings.idle_opacity - 100.0).abs() < f64::EPSILON);
     }
 
     #[test]

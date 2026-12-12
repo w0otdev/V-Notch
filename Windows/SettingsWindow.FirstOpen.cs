@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Automation.Peers;
+using System.Windows.Media;
 using System.Windows.Threading;
 using VNotch.Models;
 using VNotch.Services;
@@ -13,6 +14,7 @@ public partial class SettingsWindow
     {
         ReadyForRealShow,
         StandbyPrewarm,
+        AwaitingFrame,
         Shown
     }
 
@@ -151,6 +153,11 @@ public partial class SettingsWindow
 
     private void OnFirstShowVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
+        if (!IsVisible && _firstShowState == FirstShowState.AwaitingFrame)
+        {
+            CompositionTarget.Rendering -= StartEntranceOnFrame;
+            _firstShowState = FirstShowState.ReadyForRealShow;
+        }
         if (!IsVisible || _firstShowState != FirstShowState.ReadyForRealShow) return;
         if (IsLoaded)
         {
@@ -165,6 +172,15 @@ public partial class SettingsWindow
     private void CompleteFirstRealShow()
     {
         if (!IsVisible || _firstShowState != FirstShowState.ReadyForRealShow) return;
+        // Do not spend the entrance duration realizing templates or showing the HWND.
+        _firstShowState = FirstShowState.AwaitingFrame;
+        CompositionTarget.Rendering += StartEntranceOnFrame;
+    }
+
+    private void StartEntranceOnFrame(object? sender, EventArgs e)
+    {
+        CompositionTarget.Rendering -= StartEntranceOnFrame;
+        if (!IsVisible || _isClosing || _firstShowState != FirstShowState.AwaitingFrame) return;
         _firstShowState = FirstShowState.Shown;
         PlayEntranceAnimation();
     }

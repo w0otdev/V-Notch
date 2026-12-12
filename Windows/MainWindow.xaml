@@ -1822,6 +1822,13 @@
                             <StackPanel.Style>
                                 <Style TargetType="StackPanel">
                                     <Style.Triggers>
+                                        <MultiDataTrigger>
+                                            <MultiDataTrigger.Conditions>
+                                                <Condition Binding="{Binding Tag, RelativeSource={RelativeSource Self}}" Value="True"/>
+                                                <Condition Binding="{Binding IsMouseOver, ElementName=NotchWrapper}" Value="False"/>
+                                            </MultiDataTrigger.Conditions>
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </MultiDataTrigger>
                                         <DataTrigger Binding="{Binding Visibility, ElementName=VolumeIndicatorContainer}" Value="Visible">
                                             <Setter Property="Visibility" Value="Collapsed"/>
                                         </DataTrigger>
