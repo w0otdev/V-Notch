@@ -22,6 +22,7 @@ public partial class MainWindow
     private double _appNotificationBaseHeight;
     private double _appNotificationBaseCornerRadius;
     private AppNotificationInfo? _activeAppNotification;
+    private DateTimeOffset _latestSystemNotificationTime;
     private UiScheduledTimer? _appNotificationDismissTimer;
     private long _appNotificationDismissDeadline;
     private int _appNotificationRemainingMs;
@@ -56,7 +57,11 @@ public partial class MainWindow
     }
 
     internal void ShowAppNotification(AppNotificationInfo? notification)
-        => PresentAppNotificationBanner(notification, isQuotaAlert: false);
+    {
+        if (notification == null || notification.CreationTime < _latestSystemNotificationTime) return;
+        _latestSystemNotificationTime = notification.CreationTime;
+        PresentAppNotificationBanner(notification, isQuotaAlert: false);
+    }
 
     private void PresentAppNotificationBanner(AppNotificationInfo? notification, bool isQuotaAlert,
         System.Collections.Generic.IReadOnlyList<VNotch.Models.AiQuotaAlert>? quotaAlerts = null)

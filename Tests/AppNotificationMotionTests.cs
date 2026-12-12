@@ -362,6 +362,10 @@ public sealed class AppNotificationMotionTests
         Assert.Same(first, Assert.Single(activations));
         await window.ActivateAppNotificationAsync(keyboard: true);
         window.ShowAppNotification(second);
+        window.ShowAppNotification(new AppNotificationInfo
+        {
+            Id = 70, Title = "Delayed icon", CreationTime = second.CreationTime.AddSeconds(-1)
+        });
         pending.SetResult(true);
         await firstClick.WaitAsync(ct);
         Assert.True(window.IsAppNotificationBannerActive);
