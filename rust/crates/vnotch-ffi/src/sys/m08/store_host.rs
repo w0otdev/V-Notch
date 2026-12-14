@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::{SendTimeoutError, Sender, bounded};
 use parking_lot::{Mutex, RwLock};
@@ -361,12 +361,15 @@ impl ClipboardStoreHost {
                     .ok_or(VnCoreError::InvalidArg("preview image not found"))?;
                 (bytes, personal)
             };
-            if target_size.0 <= 0
-                && target_size.1 <= 0
-                && png.len() <= MAX_RAW_PREVIEW_ABSORB_BYTES
-                && let Some(mut wg) = self.store.try_write()
-            {
-                wg.absorb_preview_cache(id, is_personal, png.clone());
+            if target_size.0 <= 0 || target_size.1 <= 0 {
+                if target_size.0 <= 0
+                    && target_size.1 <= 0
+                    && png.len() <= MAX_RAW_PREVIEW_ABSORB_BYTES
+                    && let Some(mut wg) = self.store.try_write()
+                {
+                    wg.absorb_preview_cache(id, is_personal, png.clone());
+                }
+                return Ok(png);
             }
             return decode_optional_scaled_preview(&png, target_size);
         }
@@ -951,17 +954,10 @@ impl ClipboardStoreHost {
             drop(guard.tx.take());
             (guard.handle.take(), guard.done_rx.take())
         };
-        if let Some(rx) = done_rx {
-            let _ = rx.recv_timeout(WRITER_DRAIN_TIMEOUT);
-        }
-        if let Some(join) = handle {
-            let deadline = Instant::now() + WRITER_DRAIN_TIMEOUT;
-            while !join.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if join.is_finished() {
-                let _ = join.join();
-            }
+        let drained = done_rx
+            .is_none_or(|rx| rx.recv_timeout(WRITER_DRAIN_TIMEOUT) != Err(mpsc::RecvTimeoutError::Timeout));
+        if drained && let Some(join) = handle {
+            let _ = join.join();
         }
     }
 }

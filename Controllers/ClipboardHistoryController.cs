@@ -47,6 +47,8 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
     private bool _isWritingClipboard;
     private readonly SemaphoreSlim _clipboardWriteGate = new(1, 1);
     private volatile bool _disposed;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly CancellationToken _disposeToken;
     private readonly object _disposeGate = new();
     private Task? _disposeTask;
     private string[] _clipboardExportPaths = [];
@@ -90,6 +92,7 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
     {
         _dispatcher = dispatcher;
         _decodeOriginalImage = decodeOriginalImage;
+        _disposeToken = _disposeCts.Token;
         Store = store ?? new ClipboardHistoryStore();
         try
         {
@@ -219,7 +222,11 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
                 }
                 catch (ExternalException) when (retry < ClipboardRetry.RetryCount)
                 {
-                    await Task.Delay(ClipboardRetry.DelayMilliseconds(retry));
+                    await Task.Delay(ClipboardRetry.DelayMilliseconds(retry), _disposeToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (_disposed)
+                {
+                    return;
                 }
                 catch (Exception ex)
                 {
@@ -371,9 +378,9 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
                     await _dispatcher.InvokeAsync(() =>
                     {
                         if (!_disposed) ApprovalRequired?.Invoke(capture, result.ByteSize);
-                    }, DispatcherPriority.Background).Task.ConfigureAwait(false);
+                    }, DispatcherPriority.Background, _disposeToken).Task.ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (_dispatcher.HasShutdownStarted) { }
+                catch (OperationCanceledException) when (_disposed || _dispatcher.HasShutdownStarted) { }
             }
             if ((notifyDrop || capture.SeparateFiles) && entries.Count != 0)
                 Dispatch(() => DropImported?.Invoke());
@@ -765,6 +772,8 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
     private async Task DisposeCoreAsync()
     {
         _disposed = true;
+        try { _disposeCts.Cancel(); }
+        catch (ObjectDisposedException) { }
         SystemEvents.SessionSwitch -= SessionSwitch;
         SystemEvents.PowerModeChanged -= PowerModeChanged;
         _retentionTimer.Tick -= RetentionTick;
@@ -790,6 +799,8 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
     {
         _retentionTimer.Stop();
         _debounceTimer.Stop();
+        _retentionTimer.Dispose();
+        _debounceTimer.Dispose();
         ClearPersonalClipboard();
     }
 
@@ -810,7 +821,11 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
             {
                 await _clipboardWriteGate.WaitAsync().ConfigureAwait(false);
                 try { await Store.DisposeAsync().ConfigureAwait(false); }
-                finally { _clipboardWriteGate.Release(); }
+                finally
+                {
+                    _clipboardWriteGate.Release();
+                    _disposeCts.Dispose();
+                }
             }
         }
     }
