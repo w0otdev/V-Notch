@@ -327,6 +327,7 @@ public partial class MainWindow
 
         var downloadProgress = new Progress<double>(p =>
         {
+            if (_cleanedUp) return;
             if (p < 0)
             {
                 updateProgressWindow.SetIndeterminate(Loc.Get("update.downloading"));
@@ -342,6 +343,12 @@ public partial class MainWindow
         try
         {
             var installed = await _updateService.DownloadAndInstallUpdateAsync(_availableUpdate, downloadProgress, CancellationToken.None);
+            if (_cleanedUp)
+            {
+                try { updateProgressWindow.Close(); } catch (InvalidOperationException) { }
+                _isUpdateInstalling = false;
+                return;
+            }
 
             if (!installed)
             {
@@ -361,8 +368,9 @@ public partial class MainWindow
         catch (Exception ex)
         {
             RuntimeLog.Error("UPDATER", ex, "Update installation failed");
-            updateProgressWindow.Close();
+            try { updateProgressWindow.Close(); } catch (InvalidOperationException) { }
             _isUpdateInstalling = false;
+            if (_cleanedUp) return;
             UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate?.Version?.ToString() ?? "-");
             UpdateNotificationButton.Cursor = Cursors.Hand;
             UpdateNotificationButton.Opacity = 1.0;

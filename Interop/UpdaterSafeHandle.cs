@@ -1240,15 +1240,26 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
             message.Headers.TryAddWithoutValidation("User-Agent", "V-Notch-Updater");
         }
 
-        using HttpResponseMessage response = ctx.Client
-            .SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ctx.CancellationToken)
-            .GetAwaiter()
-            .GetResult();
+        if (SynchronizationContext.Current is null)
+        {
+            return SendAndSerializeHookAsync(ctx, message).GetAwaiter().GetResult();
+        }
 
-        return SerializeHttpHookResponse(response, ctx.CancellationToken);
+        return Task.Run(() => SendAndSerializeHookAsync(ctx, message)).GetAwaiter().GetResult();
     }
 
-    private static HookHttpResponseDto SerializeHttpHookResponse(
+    private static async Task<HookHttpResponseDto> SendAndSerializeHookAsync(
+        HttpHookContext ctx,
+        HttpRequestMessage message)
+    {
+        using HttpResponseMessage response = await ctx.Client
+            .SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ctx.CancellationToken)
+            .ConfigureAwait(false);
+
+        return await SerializeHttpHookResponseAsync(response, ctx.CancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<HookHttpResponseDto> SerializeHttpHookResponseAsync(
         HttpResponseMessage response,
         CancellationToken cancellationToken)
     {
@@ -1258,7 +1269,7 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         string? bodyBase64 = null;
         if (!IsRedirectStatus(response.StatusCode) && (!contentLength.HasValue || contentLength.Value <= MaxHookBodyBytes))
         {
-            bodyBase64 = ReadStreamAsBase64(response.Content, cancellationToken);
+            bodyBase64 = await ReadStreamAsBase64Async(response.Content, cancellationToken).ConfigureAwait(false);
         }
 
         return new HookHttpResponseDto(
@@ -1273,15 +1284,15 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
             BodyBase64: bodyBase64);
     }
 
-    private static string? ReadStreamAsBase64(HttpContent content, CancellationToken cancellationToken)
+    private static async Task<string?> ReadStreamAsBase64Async(HttpContent content, CancellationToken cancellationToken)
     {
-        using Stream stream = content.ReadAsStreamAsync(cancellationToken).GetAwaiter().GetResult();
+        await using Stream stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         using var memory = new MemoryStream();
         byte[] buffer = new byte[8192];
         int total = 0;
         while (true)
         {
-            int read = stream.ReadAsync(buffer, cancellationToken).AsTask().GetAwaiter().GetResult();
+            int read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             if (read == 0)
             {
                 break;

@@ -1780,6 +1780,13 @@ async fn run_download_task(ctx: DownloadTaskCtx<'_>, req: DownloadVerifyRequest)
         return dl_err(ctx.job_id, "UNTRUSTED_URL", "untrusted release asset URL");
     }
     if let Some(sha_override) = req.expected_sha256.as_deref().filter(|s| !s.is_empty()) {
+        if !cfg!(any(test, feature = "test-hooks")) {
+            return dl_err(
+                ctx.job_id,
+                "MANIFEST_REQUIRED",
+                "signed update manifest is required for production downloads",
+            );
+        }
         return stream_and_verify_installer(ctx, &req, sha_override, -1).await;
     }
     let manifest = match fetch_and_verify_manifest(&ctx, &req).await {
@@ -1790,6 +1797,13 @@ async fn run_download_task(ctx: DownloadTaskCtx<'_>, req: DownloadVerifyRequest)
 }
 
 async fn run_download_raw_task(ctx: DownloadTaskCtx<'_>, req: DownloadRawRequest) -> UpdaterEvent {
+    if !cfg!(any(test, feature = "test-hooks")) {
+        return dl_err(
+            ctx.job_id,
+            "RAW_DOWNLOAD_DISABLED",
+            "raw installer downloads are available only to test hooks",
+        );
+    }
     if !is_official_release_url(&req.download_url) {
         return dl_err(ctx.job_id, "UNTRUSTED_URL", "untrusted release asset URL");
     }
