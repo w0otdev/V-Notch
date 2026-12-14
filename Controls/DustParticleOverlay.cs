@@ -178,19 +178,18 @@ public sealed partial class DustParticleOverlay : FrameworkElement
 
         _reformProgress = 1.0;
         _particlesInitialized = false;
-        if (IsActive)
+        if (!IsActive)
         {
-            if (ActualWidth > 4 && ActualHeight > 4)
-            {
-                InitParticles(ActualWidth, ActualHeight);
-            }
-            ResetSiblingBlur(IsDissolved ? 0.0 : MaskedBlurRadius);
+            IsHitTestVisible = false;
+            UpdateRenderingState();
+            return;
         }
-        else
+        if (ActualWidth > 4 && ActualHeight > 4)
         {
-            ResetSiblingBlur(0.0);
+            InitParticles(ActualWidth, ActualHeight);
         }
-        IsHitTestVisible = IsActive && !IsDissolved;
+        ResetSiblingBlur(IsDissolved ? 0.0 : MaskedBlurRadius);
+        IsHitTestVisible = !IsDissolved;
         UpdateRenderingState();
         InvalidateVisual();
     }

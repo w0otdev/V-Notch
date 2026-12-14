@@ -382,7 +382,7 @@ public partial class ChangelogView : UserControl
         {
             Text = date.ToString("D", Loc.GetCulture()),
             FontSize = 13,
-            Foreground = new SolidColorBrush(Color.FromRgb(153, 153, 153)),
+            Foreground = ReleaseDateBrush,
             Margin = new Thickness(0, 4, 0, 0)
         });
 
@@ -419,7 +419,16 @@ public partial class ChangelogView : UserControl
         }
     }
 
+    private static readonly SolidColorBrush ReleaseDateBrush = CreateFrozenBrush(Color.FromRgb(153, 153, 153));
+    private static readonly SolidColorBrush EmptyNotesBrush = CreateFrozenBrush(Color.FromRgb(136, 136, 136));
     private static readonly MarkdownPanelOptions ChangelogMarkdownOptions = CreateChangelogMarkdownOptions();
+
+    private static SolidColorBrush CreateFrozenBrush(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
 
     private static MarkdownPanelOptions CreateChangelogMarkdownOptions()
     {
@@ -477,7 +486,7 @@ public partial class ChangelogView : UserControl
             {
                 Text = Loc.Get("changelog.noNotes"),
                 FontSize = 13,
-                Foreground = new SolidColorBrush(Color.FromRgb(136, 136, 136)),
+                Foreground = EmptyNotesBrush,
                 FontStyle = FontStyles.Italic
             };
             targetPanel.Children.Add(emptyText);

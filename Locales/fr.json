@@ -1289,9 +1289,17 @@
   "network.turnOffWifi": "Désactiver le Wi-Fi",
   "network.clickToEnable": "Inactif · Cliquer pour activer",
   "network.clickToDisable": "Actif · Cliquer pour désactiver",
-  "bluetooth.menu.devices": "Devices",
-  "bluetooth.menu.loading": "Checking…",
-  "bluetooth.menu.empty": "No connected wireless devices.",
-  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
-  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
+  "bluetooth.menu.devices": "Appareils",
+  "bluetooth.menu.loading": "Vérification…",
+  "bluetooth.menu.empty": "Aucun appareil sans fil connecté.",
+  "bluetooth.menu.noAdapter": "Aucun adaptateur Bluetooth n'est disponible.",
+  "bluetooth.menu.changeFailed": "Impossible de modifier le Bluetooth. Vérifiez les paramètres Bluetooth de Windows.",
+  "common.new": "NOUVEAU",
+  "common.close": "Fermer",
+  "setup.uninstall.invalidDir": "Ce dossier ne contient pas une installation valide de V-Notch.",
+  "settings.translation.modelDownloadProgress": "Progression du téléchargement du modèle",
+  "media.nowPlaying": "Lecture en cours",
+  "media.noMedia": "Aucun média en lecture",
+  "media.unknownArtist": "Artiste inconnu",
+  "update.preparingDownload": "Préparation du téléchargement..."
 }

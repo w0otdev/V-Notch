@@ -1289,9 +1289,17 @@
   "network.turnOffWifi": "Wifi uitschakelen",
   "network.clickToEnable": "Uit · Klik om in te schakelen",
   "network.clickToDisable": "Aan · Klik om uit te schakelen",
-  "bluetooth.menu.devices": "Devices",
-  "bluetooth.menu.loading": "Checking…",
-  "bluetooth.menu.empty": "No connected wireless devices.",
-  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
-  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
+  "bluetooth.menu.devices": "Apparaten",
+  "bluetooth.menu.loading": "Controleren…",
+  "bluetooth.menu.empty": "Geen draadloze apparaten verbonden.",
+  "bluetooth.menu.noAdapter": "Geen Bluetooth-adapter beschikbaar.",
+  "bluetooth.menu.changeFailed": "Kan Bluetooth niet wijzigen. Controleer de Windows Bluetooth-instellingen.",
+  "common.new": "NIEUW",
+  "common.close": "Sluiten",
+  "setup.uninstall.invalidDir": "Deze map bevat geen geldige V-Notch-installatie.",
+  "settings.translation.modelDownloadProgress": "Downloadvoortgang van model",
+  "media.nowPlaying": "Nu afspelend",
+  "media.noMedia": "Geen media actief",
+  "media.unknownArtist": "Onbekende artiest",
+  "update.preparingDownload": "Download voorbereiden..."
 }

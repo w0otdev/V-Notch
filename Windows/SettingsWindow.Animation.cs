@@ -57,6 +57,8 @@ public partial class SettingsWindow
 
     private readonly Dictionary<UIElement, TranslateTransform?> _activeBlurredElements = new();
     private readonly Dictionary<UIElement, TranslateTransform?> _activeMenuBlurredElements = new();
+    private readonly List<ClockGroup> _activeCascadeClocks = new();
+    private readonly List<ClockGroup> _activeMenuCascadeClocks = new();
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<UIElement, TranslateTransform> _componentSlides = new();
     private int _progressiveContentBlurVersion;
     private int _progressiveMenuBlurVersion;
@@ -320,6 +322,13 @@ public partial class SettingsWindow
             _progressiveContentBlurVersion++;
             StopComponentReveal();
         }
+        var clocks = isMenuList ? _activeMenuCascadeClocks : _activeCascadeClocks;
+        for (int i = 0; i < clocks.Count; i++)
+        {
+            clocks[i].Controller?.Stop();
+            clocks[i].Controller?.Remove();
+        }
+        clocks.Clear();
         var list = isMenuList ? _activeMenuBlurredElements : _activeBlurredElements;
         foreach (var (el, translate) in list)
         {
@@ -470,13 +479,22 @@ public partial class SettingsWindow
                 targets.Add((translate, TranslateTransform.YProperty));
             }
         }
-        var clock = (ClockGroup)batch.CreateClock();
+        var clock = (ClockGroup)batch.CreateClock(hasControllableRoot: true);
+        var clockList = isMenuList ? _activeMenuCascadeClocks : _activeCascadeClocks;
+        clockList.Add(clock);
+        clock.Completed += (_, _) =>
+        {
+            int currentVer = isMenuList ? _progressiveMenuBlurVersion : _progressiveContentBlurVersion;
+            if (version == currentVer) clockList.Remove(clock);
+        };
         if (trees.Count > 0)
         {
             // The connectors are parent-drawn. Sample the live label position and
             // opacity on the same ticks as the reveal, including its final frame.
             clock.CurrentTimeInvalidated += (_, _) =>
             {
+                int currentVer = isMenuList ? _progressiveMenuBlurVersion : _progressiveContentBlurVersion;
+                if (version != currentVer) return;
                 foreach (var tree in trees) tree.RefreshConnectors();
             };
         }

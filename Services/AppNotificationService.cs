@@ -271,22 +271,29 @@ public sealed partial class AppNotificationService : IDisposable
                 return;
             }
 
-            ImageSource? icon = ResolveCachedAppIcon(appId, normApp);
-            if (_disposed || !_isEnabledCheck())
+            try
             {
-                return;
-            }
+                ImageSource? icon = ResolveCachedAppIcon(appId, normApp);
+                if (_disposed || !_isEnabledCheck())
+                {
+                    return;
+                }
 
-            NotificationReceived?.Invoke(new AppNotificationInfo
+                NotificationReceived?.Invoke(new AppNotificationInfo
+                {
+                    Id = id,
+                    AppId = appId,
+                    AppName = normApp,
+                    Title = normTitle,
+                    Body = normBody,
+                    AppIcon = icon,
+                    CreationTime = DateTimeOffset.FromUnixTimeMilliseconds(Math.Max(0, creationMs)),
+                });
+            }
+            catch (Exception ex)
             {
-                Id = id,
-                AppId = appId,
-                AppName = normApp,
-                Title = normTitle,
-                Body = normBody,
-                AppIcon = icon,
-                CreationTime = DateTimeOffset.FromUnixTimeMilliseconds(Math.Max(0, creationMs)),
-            });
+                RuntimeLog.Error(LogTag, ex, "Notification icon resolution or dispatch failed");
+            }
         });
     }
 

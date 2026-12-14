@@ -41,7 +41,7 @@ public sealed class CountdownController : IDisposable
             SyncSnapshot(snap);
         }
 
-        _subscription = _channel.Subscribe(OnSessionEvent);
+        _subscription = _channel.Subscribe(OnSessionEvent, requireBackgroundPump: false);
     }
 
     public event EventHandler<CountdownCompletedEventArgs>? Completed;
@@ -67,6 +67,7 @@ public sealed class CountdownController : IDisposable
         _hasFiredCompletedForRun = false;
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpStart);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} started ({_viewModel.Duration})");
     }
 
@@ -80,6 +81,7 @@ public sealed class CountdownController : IDisposable
         Interlocked.Increment(ref _runSeq);
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpPause);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} paused (Remaining: {_viewModel.Remaining})");
         CompleteIfNeeded(snap);
     }
@@ -94,6 +96,7 @@ public sealed class CountdownController : IDisposable
         Interlocked.Increment(ref _runSeq);
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpResume);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} resumed");
     }
 
@@ -108,6 +111,7 @@ public sealed class CountdownController : IDisposable
         _hasFiredCompletedForRun = false;
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpReset);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         RuntimeLog.Log(LogTag, $"Countdown reset (Duration: {_viewModel.Duration})");
     }
 
@@ -139,6 +143,7 @@ public sealed class CountdownController : IDisposable
             M05Native.CountdownOpSetCustomTicks,
             duration.Ticks);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         return true;
     }
 
@@ -154,6 +159,7 @@ public sealed class CountdownController : IDisposable
             nowTicks ?? 0);
         long sequence = Volatile.Read(ref _runSeq);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         Tick?.Invoke(this, EventArgs.Empty);
         return !_disposed && sequence == Volatile.Read(ref _runSeq) && CompleteIfNeeded(snap);
     }

@@ -993,7 +993,6 @@ public sealed class SettingsWindowControlTests
     [InlineData("HideOnExclusiveFullscreenCheck", nameof(NotchSettings.HideOnExclusiveFullscreen))]
     [InlineData("HideOnWindowedFullscreenCheck", nameof(NotchSettings.HideOnWindowedFullscreen))]
     [InlineData("IdleAutoHideCheck", nameof(NotchSettings.EnableIdleAutoHide))]
-    [InlineData("MusicNotifyCheck", nameof(NotchSettings.ShowMusicNotifications))]
     [InlineData("SystemNotifyCheck", nameof(NotchSettings.ShowSystemNotifications))]
     [InlineData("HideCameraCheck", nameof(NotchSettings.HideCamera))]
     [InlineData("TrayTextCheck", nameof(NotchSettings.ClipboardCaptureText))]
@@ -1035,7 +1034,6 @@ public sealed class SettingsWindowControlTests
             nameof(NotchSettings.HideOnExclusiveFullscreen) => settings.HideOnExclusiveFullscreen,
             nameof(NotchSettings.HideOnWindowedFullscreen) => settings.HideOnWindowedFullscreen,
             nameof(NotchSettings.EnableIdleAutoHide) => settings.EnableIdleAutoHide,
-            nameof(NotchSettings.ShowMusicNotifications) => settings.ShowMusicNotifications,
             nameof(NotchSettings.ShowSystemNotifications) => settings.ShowSystemNotifications,
             nameof(NotchSettings.HideCamera) => settings.HideCamera,
             nameof(NotchSettings.ClipboardCaptureText) => settings.ClipboardCaptureText,

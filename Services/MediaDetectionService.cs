@@ -727,8 +727,16 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
                 continue;
             }
 
-            GlobalSystemMediaTransportControlsSessionMediaProperties? props =
-                await candidate.TryGetMediaPropertiesAsync().AsTask(ct).ConfigureAwait(false);
+            GlobalSystemMediaTransportControlsSessionMediaProperties? props;
+            try
+            {
+                props = await candidate.TryGetMediaPropertiesAsync().AsTask(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RuntimeLog.Debug("MEDIA-ARTWORK", $"SMTC session properties unavailable: {ex.GetType().Name}");
+                continue;
+            }
             if (props is null)
             {
                 continue;

@@ -124,7 +124,6 @@ public partial class MainWindow
         {
             CompactHoverInfo.Visibility = Visibility.Visible;
 
-            CompactHoverInfo.UpdateLayout();
             UpdateCompactMarquee();
 
             QueueCompactMarqueeRefresh();

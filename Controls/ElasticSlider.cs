@@ -499,9 +499,11 @@ public partial class ElasticSlider : Slider
                 continue;
             bool isMajor = (i % 5 == 0);
             bool isActive = fraction <= currentFraction + 0.001;
-            tick.Fill = isMajor
+            var brush = isMajor
                 ? (isActive ? ActiveMajorTickBrush : MajorTickBrush)
                 : (isActive ? ActiveMinorTickBrush : MinorTickBrush);
+            if (!ReferenceEquals(tick.Fill, brush))
+                tick.Fill = brush;
         }
     }
 

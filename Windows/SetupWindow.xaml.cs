@@ -1050,20 +1050,17 @@ public partial class SetupWindow : Window
         {
             if (i == currentStep)
             {
-                steps[i].Foreground = new System.Windows.Media.SolidColorBrush(
-                    System.Windows.Media.Color.FromRgb(220, 220, 220));
+                steps[i].Foreground = SetupPageUi.StepCurrentBrush;
                 steps[i].FontWeight = FontWeights.Bold;
             }
             else if (i < currentStep)
             {
-                steps[i].Foreground = new System.Windows.Media.SolidColorBrush(
-                    System.Windows.Media.Color.FromArgb(153, 255, 255, 255));
+                steps[i].Foreground = SetupPageUi.StepCompletedBrush;
                 steps[i].FontWeight = FontWeights.Bold;
             }
             else
             {
-                steps[i].Foreground = new System.Windows.Media.SolidColorBrush(
-                    System.Windows.Media.Color.FromArgb(136, 255, 255, 255));
+                steps[i].Foreground = SetupPageUi.StepPendingBrush;
                 steps[i].FontWeight = FontWeights.Bold;
             }
         }
@@ -1210,8 +1207,10 @@ public partial class SetupWindow : Window
 
             await _install(installOptions, progress =>
             {
+                if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
                 Dispatcher.Invoke(() =>
                 {
+                    if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
                     if (progress.IsIndeterminate)
                     {
                         _installProgressPage.ShowIndeterminate(progress.StatusText);
@@ -1299,7 +1298,7 @@ public class IntroductionPage : UserControl, ISetupAnimatedPage
             FontSize = 14,
             FontWeight = FontWeights.Medium,
             LineHeight = 21,
-            Foreground = new SolidColorBrush(Color.FromArgb(204, 255, 255, 255)),
+            Foreground = SetupPageUi.SecondaryTextBrush,
             FontFamily = SetupFonts.SFProDisplayFont,
             Margin = new Thickness(0, 0, 0, 18),
             TextWrapping = TextWrapping.Wrap
@@ -1341,7 +1340,7 @@ public class IntroductionPage : UserControl, ISetupAnimatedPage
             Text = text,
             FontSize = 11.5,
             FontWeight = FontWeights.Bold,
-            Foreground = new SolidColorBrush(Color.FromArgb(224, 255, 255, 255)),
+            Foreground = SetupPageUi.EyebrowBrush,
             FontFamily = SetupFonts.SFProDisplayFont
         };
         return new Border
@@ -1378,15 +1377,15 @@ public class IntroductionPage : UserControl, ISetupAnimatedPage
             FontWeight = FontWeights.Bold,
             LineHeight = 20,
             TextWrapping = TextWrapping.Wrap,
-            Foreground = new SolidColorBrush(Color.FromArgb(196, 255, 255, 255)),
+            Foreground = SetupPageUi.MutedBodyBrush,
             FontFamily = SetupFonts.SFProDisplayFont
         };
         stack.Children.Add(bodyBlock);
 
         return new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(255, 18, 18, 22)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(34, 255, 255, 255)),
+            Background = SetupPageUi.CardBackgroundBrush,
+            BorderBrush = SetupPageUi.CardBorderBrush,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(14),
             Padding = new Thickness(16, 14, 16, 14),
@@ -1403,13 +1402,47 @@ file static class SetupPageUi
     internal static readonly SolidColorBrush ContainerBorderBrush = CreateFrozenBrush(255, 60, 60, 60);
     internal static readonly SolidColorBrush AccentBlueBrush = CreateFrozenBrush(255, 10, 122, 255);
     internal static readonly SolidColorBrush SuccessGreenBrush = CreateFrozenBrush(255, 48, 209, 88);
+    internal static readonly SolidColorBrush FailureRedBrush = CreateFrozenBrush(255, 255, 69, 58);
+    internal static readonly SolidColorBrush StepCurrentBrush = CreateFrozenBrush(255, 220, 220, 220);
+    internal static readonly SolidColorBrush StepCompletedBrush = CreateFrozenBrush(153, 255, 255, 255);
+    internal static readonly SolidColorBrush StepPendingBrush = CreateFrozenBrush(136, 255, 255, 255);
+    internal static readonly SolidColorBrush EyebrowBrush = CreateFrozenBrush(224, 255, 255, 255);
+    internal static readonly SolidColorBrush MutedBodyBrush = CreateFrozenBrush(196, 255, 255, 255);
+    internal static readonly SolidColorBrush CardBackgroundBrush = CreateFrozenBrush(255, 18, 18, 22);
+    internal static readonly SolidColorBrush CardBorderBrush = CreateFrozenBrush(34, 255, 255, 255);
+    internal static readonly SolidColorBrush FinishBadgeStrokeBrush = CreateFrozenBrush(48, 48, 209, 88);
+    internal static readonly SolidColorBrush FinishRingBrush = CreateFrozenBrush(32, 255, 255, 255);
+    internal static readonly RadialGradientBrush FinishGlowBrush = CreateFrozenRadialGlow();
+    internal static readonly LinearGradientBrush FinishBadgeFillBrush = CreateFrozenBadgeFill();
+    internal static readonly Geometry FinishCheckGeometry = CreateFrozenGeometry("M 4 18 L 16 30 L 40 4");
     internal static readonly CubicEase EaseOutCubic = CreateFrozenCubicOut();
 
-    private static SolidColorBrush CreateFrozenBrush(byte a, byte r, byte g, byte b)
+    internal static SolidColorBrush CreateFrozenBrush(byte a, byte r, byte g, byte b)
     {
         var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
         brush.Freeze();
         return brush;
+    }
+
+    private static RadialGradientBrush CreateFrozenRadialGlow()
+    {
+        var brush = new RadialGradientBrush(Color.FromArgb(90, 48, 209, 88), Color.FromArgb(0, 48, 209, 88));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static LinearGradientBrush CreateFrozenBadgeFill()
+    {
+        var brush = new LinearGradientBrush(Color.FromArgb(255, 16, 34, 22), Color.FromArgb(255, 12, 23, 16), 90);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Geometry CreateFrozenGeometry(string data)
+    {
+        var geometry = Geometry.Parse(data);
+        geometry.Freeze();
+        return geometry;
     }
 
     private static CubicEase CreateFrozenCubicOut()
@@ -1764,7 +1797,7 @@ public class CancelSetupPage : UserControl, ISetupAnimatedPage
             FontSize = 13,
             FontWeight = FontWeights.Bold,
             LineHeight = 20,
-            Foreground = new SolidColorBrush(Color.FromArgb(196, 255, 255, 255)),
+            Foreground = SetupPageUi.MutedBodyBrush,
             FontFamily = SetupFonts.SFProDisplayFont,
             TextWrapping = TextWrapping.Wrap
         };
@@ -1772,8 +1805,8 @@ public class CancelSetupPage : UserControl, ISetupAnimatedPage
 
         return new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(255, 18, 18, 22)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(34, 255, 255, 255)),
+            Background = SetupPageUi.CardBackgroundBrush,
+            BorderBrush = SetupPageUi.CardBorderBrush,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(14),
             Padding = new Thickness(16, 14, 16, 14),
@@ -1846,7 +1879,7 @@ public class InstallProgressPage : UserControl, ISetupAnimatedPage
         _status.Text = status;
         _progressBar.IsIndeterminate = true;
         _progressBar.Value = 0;
-        _progressBar.Foreground = new SolidColorBrush(Color.FromArgb(255, 48, 209, 88));
+        _progressBar.Foreground = SetupPageUi.SuccessGreenBrush;
     }
 
     public void SetProgress(int current, int total, string status)
@@ -1856,7 +1889,7 @@ public class InstallProgressPage : UserControl, ISetupAnimatedPage
         _progressBar.Minimum = 0;
         _progressBar.Maximum = Math.Max(1, total);
         _progressBar.Value = Math.Min(Math.Max(0, current), _progressBar.Maximum);
-        _progressBar.Foreground = new SolidColorBrush(Color.FromArgb(255, 48, 209, 88));
+        _progressBar.Foreground = SetupPageUi.SuccessGreenBrush;
     }
 
     public void ShowFailure(string errorMessage)
@@ -1866,7 +1899,7 @@ public class InstallProgressPage : UserControl, ISetupAnimatedPage
         _progressBar.Minimum = 0;
         _progressBar.Maximum = 1;
         _progressBar.Value = 0;
-        _progressBar.Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 69, 58));
+        _progressBar.Foreground = SetupPageUi.FailureRedBrush;
     }
 }
 
@@ -1905,9 +1938,7 @@ public class FinishPage : UserControl, ISetupAnimatedPage
         {
             Width = 84,
             Height = 84,
-            Fill = new RadialGradientBrush(
-                Color.FromArgb(90, 48, 209, 88),
-                Color.FromArgb(0, 48, 209, 88)),
+            Fill = SetupPageUi.FinishGlowBrush,
             Opacity = 0
         };
         _icon.Children.Add(_glow);
@@ -1916,11 +1947,8 @@ public class FinishPage : UserControl, ISetupAnimatedPage
         {
             Width = 72,
             Height = 72,
-            Fill = new LinearGradientBrush(
-                Color.FromArgb(255, 16, 34, 22),
-                Color.FromArgb(255, 12, 23, 16),
-                90),
-            Stroke = new SolidColorBrush(Color.FromArgb(48, 48, 209, 88)),
+            Fill = SetupPageUi.FinishBadgeFillBrush,
+            Stroke = SetupPageUi.FinishBadgeStrokeBrush,
             StrokeThickness = 1.5,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
@@ -1931,7 +1959,7 @@ public class FinishPage : UserControl, ISetupAnimatedPage
         {
             Width = 62,
             Height = 62,
-            Stroke = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
+            Stroke = SetupPageUi.FinishRingBrush,
             StrokeThickness = 1,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
@@ -1950,8 +1978,8 @@ public class FinishPage : UserControl, ISetupAnimatedPage
 
         _checkPath = new System.Windows.Shapes.Path
         {
-            Data = Geometry.Parse("M 4 18 L 16 30 L 40 4"),
-            Stroke = new SolidColorBrush(Color.FromArgb(255, 48, 209, 88)),
+            Data = SetupPageUi.FinishCheckGeometry,
+            Stroke = SetupPageUi.SuccessGreenBrush,
             StrokeThickness = 5.5,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
@@ -1987,7 +2015,7 @@ public class FinishPage : UserControl, ISetupAnimatedPage
             Text = Loc.Get("setup.finish.description"),
             FontSize = 14,
             FontWeight = FontWeights.Bold,
-            Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(204, 255, 255, 255)),
+            Foreground = SetupPageUi.SecondaryTextBrush,
             FontFamily = SetupFonts.SFProDisplayFont,
             LineHeight = 22,
             TextWrapping = TextWrapping.Wrap,

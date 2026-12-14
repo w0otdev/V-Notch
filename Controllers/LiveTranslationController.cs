@@ -323,7 +323,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             _text = selection.Text;
             var window = EnsureWindow();
             window.ShowSelection(selection, true);
-            _ = TranslateAsync();
+            TranslateAsync().SafeFireAndForget("TRANSLATION");
         }, DispatcherPriority.Normal);
     }
 
@@ -332,18 +332,18 @@ internal sealed partial class LiveTranslationController : IDisposable
         if (_window != null) return _window;
         var window = new TranslationWindow(_settings.TranslationSourceLanguage, _settings.TranslationTargetLanguage);
         window.ConfigureFormatting(_settings.FormatTranslationText);
-        window.TranslateRequested += () => _ = TranslateAsync();
-        window.SummarizeRequested += () => _ = SummarizeAsync();
+        window.TranslateRequested += () => TranslateAsync().SafeFireAndForget("TRANSLATION");
+        window.SummarizeRequested += () => SummarizeAsync().SafeFireAndForget("TRANSLATION");
         window.CancelRequested += () => { CancelRequest(); window.SetStatus("translation.cancelled"); };
         window.ReplaceRequested += () =>
         {
-            if (_selectionService != null) _ = ReplaceAsync(_selectionService.ReplaceAsync);
+            if (_selectionService != null) ReplaceAsync(_selectionService.ReplaceAsync).SafeFireAndForget("TRANSLATION");
         };
         window.ManageModelRequested += () => { window.Dismiss(); _manageModel(); };
         window.CurrenciesChanged += (source, target) =>
         {
             _sourceCurrencyOverride = source; _targetCurrencyOverride = target;
-            if (_text.Length > 0 && window.IsVisible) _ = TranslateAsync();
+            if (_text.Length > 0 && window.IsVisible) TranslateAsync().SafeFireAndForget("TRANSLATION");
         };
         window.Dismissed += () => { CancelRequest(); _text = ""; _selection = null; _manualPresentationWindow = IntPtr.Zero; };
         window.Closed += (_, _) =>
@@ -356,7 +356,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             CancelRequest();
             _settings.TranslationSourceLanguage = source; _settings.TranslationTargetLanguage = target;
             _saveLanguages?.Invoke(source, target);
-            if (_text.Length > 0 && window.IsVisible) _ = TranslateAsync();
+            if (_text.Length > 0 && window.IsVisible) TranslateAsync().SafeFireAndForget("TRANSLATION");
         };
         _window = window;
         return window;
@@ -379,7 +379,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             var window = EnsureWindow();
             window.ShowClipboard(_text, _inputWasTruncated);
             if (_text.Length == 0) window.SetStatus("translation.noSelection");
-            else _ = TranslateAsync();
+            else TranslateAsync().SafeFireAndForget("TRANSLATION");
         }
         catch (System.Runtime.InteropServices.COMException)
         {
@@ -400,17 +400,18 @@ internal sealed partial class LiveTranslationController : IDisposable
         _request = request;
         var window = _window;
         bool convertingCurrency = false;
-        window.SetStatus("translation.working");
         var elapsed = new System.Diagnostics.Stopwatch();
-        var activity = new UiScheduledTimer(DispatcherPriority.Background, _dispatcher) { Interval = TimeSpan.FromSeconds(1) };
-        activity.Tick += (_, _) =>
+        using var activity = new UiScheduledTimer(DispatcherPriority.Background, _dispatcher) { Interval = TimeSpan.FromSeconds(1) };
+        void OnActivityTick(object? sender, EventArgs e)
         {
             if (_disposed || version != _requestVersion) { activity.Stop(); return; }
             window.ShowActivity(convertingCurrency ? TranslationStage.FetchingRates : _service.Stage, (int)elapsed.Elapsed.TotalSeconds,
                 !convertingCurrency && _service.IsCpuFallback);
-        };
+        }
+        activity.Tick += OnActivityTick;
         try
         {
+            window.SetStatus("translation.working");
             if (_disposed || version != _requestVersion || !window.IsVisible) return;
             request.CancelAfter(TimeSpan.FromSeconds(_settings.TranslationTimeoutSeconds));
             elapsed.Start();
@@ -519,7 +520,12 @@ internal sealed partial class LiveTranslationController : IDisposable
             }
             if (!_disposed && version == _requestVersion) window.SetStatus(request.IsCancellationRequested ? "translation.timedOut" : "translation.failed");
         }
-        finally { activity.Stop(); if (ReferenceEquals(_request, request)) _request = null; }
+        finally
+        {
+            activity.Tick -= OnActivityTick;
+            activity.Stop();
+            if (ReferenceEquals(_request, request)) _request = null;
+        }
     }
 
     internal async Task ReplaceAsync(Func<TranslationSelection, string, CancellationToken, Task<bool>> replace)
@@ -560,7 +566,7 @@ internal sealed partial class LiveTranslationController : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true; CancelRequest(); CancelPreparation(); StopWatcher(); _idle.Stop();
+        _disposed = true; CancelRequest(); CancelPreparation(); StopWatcher(); _idle.Dispose();
         _store.Changed -= ModelChanged;
         _window?.Close(); _window = null;
         _service.Dispose();

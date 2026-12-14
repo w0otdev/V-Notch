@@ -147,16 +147,25 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
     public void Configure(TranslationOptions options)
     {
-        _options = options;
         TranslationEngineSafeHandle? handle;
         lock (_gate)
         {
+            _options = options;
             handle = _handle;
         }
 
-        if (handle is { IsClosed: false, IsInvalid: false })
+        if (_disposed || handle is not { IsClosed: false, IsInvalid: false })
+        {
+            return;
+        }
+
+        try
         {
             ApplyOptions(handle, options);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Concurrent disposal during settings update.
         }
     }
 

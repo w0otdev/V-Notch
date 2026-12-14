@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using VNotch.Interop;
 
 namespace VNotch.Services;
@@ -16,6 +17,7 @@ public sealed unsafe class HoverDetectionService : IDisposable
     private const uint FlagUpdateBounds = 4u;
 
     private readonly ShellCoordinatorSafeHandle _coordinator = ShellCoordinatorSafeHandle.Create();
+    private readonly Dispatcher _dispatcher;
     private readonly UiScheduledTimer _pollTimer;
     private readonly UiScheduledTimer _hoverDelayTimer;
     private readonly Window? _inputWindow;
@@ -25,6 +27,8 @@ public sealed unsafe class HoverDetectionService : IDisposable
     private Rect _hoverZone;
     private bool _isHovering;
     private bool _isResponsive;
+    private bool _started;
+    private volatile bool _isSessionLocked;
     private bool _disposed;
     private int _lastPolledX = int.MinValue;
     private int _lastPolledY = int.MinValue;
@@ -42,7 +46,8 @@ public sealed unsafe class HoverDetectionService : IDisposable
         _hoverZoneMargin = hoverZoneMargin;
         _inputWindow = inputWindow;
         _mousePositionHandler = InputWindow_MousePositionChanged;
-        var dispatcher = inputWindow?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+        _dispatcher = inputWindow?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+        var dispatcher = _dispatcher;
 
         _coordinator.ConfigureHover(new PlatformShellNative.VnHoverConfigureRequest
         {
@@ -66,6 +71,8 @@ public sealed unsafe class HoverDetectionService : IDisposable
             _inputWindow.AddHandler(Mouse.MouseEnterEvent, _mousePositionHandler, handledEventsToo: true);
             _inputWindow.AddHandler(Mouse.MouseLeaveEvent, _mousePositionHandler, handledEventsToo: true);
         }
+
+        SystemEvents.SessionSwitch += OnSessionSwitch;
     }
 
     public void UpdateNotchBounds(double left, double top, double width, double height)
@@ -95,7 +102,13 @@ public sealed unsafe class HoverDetectionService : IDisposable
 
     public void Start()
     {
-        if (_disposed || _pollTimer.IsEnabled)
+        if (_disposed)
+        {
+            return;
+        }
+
+        _started = true;
+        if (_isSessionLocked || _pollTimer.IsEnabled)
         {
             return;
         }
@@ -108,6 +121,7 @@ public sealed unsafe class HoverDetectionService : IDisposable
 
     public void Stop()
     {
+        _started = false;
         _pollTimer.Stop();
         _hoverDelayTimer.Stop();
         _lastPolledX = int.MinValue;
@@ -183,6 +197,8 @@ public sealed unsafe class HoverDetectionService : IDisposable
             return;
         }
 
+        _disposed = true;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         Stop();
         if (_inputWindow != null)
         {
@@ -194,7 +210,52 @@ public sealed unsafe class HoverDetectionService : IDisposable
         _pollTimer.Dispose();
         _hoverDelayTimer.Dispose();
         _coordinator.Dispose();
-        _disposed = true;
+    }
+
+    private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (e.Reason == SessionSwitchReason.SessionLock)
+        {
+            _isSessionLocked = true;
+            if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+            {
+                _dispatcher.BeginInvoke(DispatcherPriority.Normal, PausePollingForSessionLock);
+            }
+        }
+        else if (e.Reason == SessionSwitchReason.SessionUnlock)
+        {
+            _isSessionLocked = false;
+            if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+            {
+                _dispatcher.BeginInvoke(DispatcherPriority.Normal, ResumePollingForSessionUnlock);
+            }
+        }
+    }
+
+    private void PausePollingForSessionLock()
+    {
+        _pollTimer.Stop();
+        _hoverDelayTimer.Stop();
+        _lastPolledX = int.MinValue;
+        _lastPolledY = int.MinValue;
+    }
+
+    private void ResumePollingForSessionUnlock()
+    {
+        if (_disposed || !_started || _isSessionLocked || _pollTimer.IsEnabled)
+        {
+            return;
+        }
+
+        _lastPolledX = int.MinValue;
+        _lastPolledY = int.MinValue;
+        _pollTimer.Start();
+        PollTimer_Tick(this, EventArgs.Empty);
     }
 
     internal void ProcessMousePosition(Point mousePoint, long now)

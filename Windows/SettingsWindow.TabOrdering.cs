@@ -102,6 +102,8 @@ public partial class SettingsWindow
         return orderTokens;
     }
 
+    private static readonly Geometry NavTabGripGeometry = CreateFrozenGeometry("M2 2.2h16v1.6H2zm0 3.8h16v1.6H2zm0 3.8h16v1.6H2z");
+
     private static Dictionary<string, (string LocKey, Geometry Icon)>? s_navTabDefinitions;
 
     private static Dictionary<string, (string LocKey, Geometry Icon)> GetNavTabDefinitions() =>
@@ -257,7 +259,7 @@ public partial class SettingsWindow
             };
             gripIcon.Child = new System.Windows.Shapes.Path
             {
-                Data = Geometry.Parse("M2 2.2h16v1.6H2zm0 3.8h16v1.6H2zm0 3.8h16v1.6H2z"),
+                Data = NavTabGripGeometry,
                 Fill = DragHandleGlyphBrush
             };
             dragHandle.Child = gripIcon;

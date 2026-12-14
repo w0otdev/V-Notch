@@ -179,21 +179,21 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 }
             }
 
-            RuntimeLog.Log("CROP-START",
+            RuntimeLog.Debug("CROP-START",
                 $"src={width}x{height} aspect={(double)width / height:F2} mediaSource='{mediaSource}' forceCenterCrop={forceCenterCrop} smartEnabled={EnableSmartCrop} smartAvail={_smartCropAvailable}");
 
             double srcAspect = (double)width / height;
             var artworkFrame = ArtworkFrameDetector.DetectFrame(source);
             if (artworkFrame == null && Math.Abs(srcAspect - 1.0) < 0.02 && !forceCenterCrop)
             {
-                RuntimeLog.Log(CropPathLogTag, $"already square ({width}x{height}) — skip crop");
+                RuntimeLog.Debug(CropPathLogTag, $"already square ({width}x{height}) — skip crop");
                 return CacheCropResult(cacheKey, source);
             }
 
             var contentRect = artworkFrame ?? DetectContentBounds(source, width, height);
             if (artworkFrame.HasValue)
             {
-                RuntimeLog.Log(CropPathLogTag,
+                RuntimeLog.Debug(CropPathLogTag,
                     $"inset-cover rect=({contentRect.X},{contentRect.Y},{contentRect.Width}x{contentRect.Height}) source={width}x{height}");
             }
             BitmapSource workingSource = source;
@@ -246,12 +246,18 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         {
             _cropCache.Remove(cacheKey);
             long retainedBytes = 0;
+            List<CropCacheKey>? deadKeys = null;
             foreach (var (key, entry) in _cropCache)
             {
                 if (entry.Image.TryGetTarget(out _))
                     retainedBytes += entry.Bytes;
                 else
-                    _cropCache.Remove(key);
+                    (deadKeys ??= new()).Add(key);
+            }
+            if (deadKeys != null)
+            {
+                foreach (var deadKey in deadKeys)
+                    _cropCache.Remove(deadKey);
             }
             while (_cropCache.Count >= MaxCropCacheSize || retainedBytes + imageBytes > MaxCropCacheBytes)
             {
@@ -300,20 +306,20 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
             var smartRect = _smartCrop.GetSmartCropRect(workingSource, squareSize, useObjectDetection: true);
             if (smartRect.HasValue)
             {
-                RuntimeLog.Log(CropPathLogTag, $"smart-crop OK rect=({smartRect.Value.X},{smartRect.Value.Y},{smartRect.Value.Width}x{smartRect.Value.Height})");
+                RuntimeLog.Debug(CropPathLogTag, $"smart-crop OK rect=({smartRect.Value.X},{smartRect.Value.Y},{smartRect.Value.Width}x{smartRect.Value.Height})");
                 return smartRect.Value;
             }
-            RuntimeLog.Log(CropPathLogTag, "smart-crop returned null -> fallback");
+            RuntimeLog.Debug(CropPathLogTag, "smart-crop returned null -> fallback");
         }
         else if (forceCenterCrop)
         {
             var centerRect = GetFallbackCropRect(width, height, squareSize);
-            RuntimeLog.Log(CropPathLogTag, $"force-center rect=({centerRect.X},{centerRect.Y},{centerRect.Width}x{centerRect.Height})");
+            RuntimeLog.Debug(CropPathLogTag, $"force-center rect=({centerRect.X},{centerRect.Y},{centerRect.Width}x{centerRect.Height})");
             return centerRect;
         }
 
         var fallbackRect = GetFallbackCropRect(width, height, squareSize);
-        RuntimeLog.Log(CropPathLogTag, $"fallback rect=({fallbackRect.X},{fallbackRect.Y},{fallbackRect.Width}x{fallbackRect.Height})");
+        RuntimeLog.Debug(CropPathLogTag, $"fallback rect=({fallbackRect.X},{fallbackRect.Y},{fallbackRect.Width}x{fallbackRect.Height})");
         return fallbackRect;
     }
 
@@ -435,8 +441,13 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
                 {
                     if (!DecodedImages.ContainsKey(key) && DecodedImages.Count >= 4)
                     {
+                        List<string>? deadKeys = null;
                         foreach (var (oldKey, entry) in DecodedImages)
-                            if (!entry.TryGetTarget(out _)) DecodedImages.Remove(oldKey);
+                            if (!entry.TryGetTarget(out _)) (deadKeys ??= new()).Add(oldKey);
+                        if (deadKeys != null)
+                        {
+                            foreach (var deadKey in deadKeys) DecodedImages.Remove(deadKey);
+                        }
                         if (DecodedImages.Count >= 4) DecodedImages.Remove(DecodedImages.Keys.First());
                     }
                     DecodedImages[key] = new(image);

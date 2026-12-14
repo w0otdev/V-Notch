@@ -298,14 +298,17 @@ public partial class TranslationWindow
         _resultRevealClock.Reset();
         BeginAnimation(ResultRevealTimeProperty, null);
         SetValue(ResultRevealTimeProperty, 0d);
-        foreach (FrameworkElement target in new FrameworkElement[] { ResultText, MarkdownResult })
-        {
-            double opacity = revealImmediately ? 1 : target.Opacity;
-            target.BeginAnimation(OpacityProperty, null);
-            target.Opacity = opacity;
-            target.OpacityMask = null;
-            target.Clip = null;
-        }
+        ClearRevealTarget(ResultText, revealImmediately);
+        ClearRevealTarget(MarkdownResult, revealImmediately);
+    }
+
+    private static void ClearRevealTarget(FrameworkElement target, bool revealImmediately)
+    {
+        double opacity = revealImmediately ? 1 : target.Opacity;
+        target.BeginAnimation(OpacityProperty, null);
+        target.Opacity = opacity;
+        target.OpacityMask = null;
+        target.Clip = null;
     }
 
     private void ResultRevealMotionChanged()

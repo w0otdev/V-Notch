@@ -56,12 +56,14 @@ public sealed class SpotifyCanvasController : IDisposable
         _presenter = presenter ?? throw new ArgumentNullException(nameof(presenter));
         _runOnUi = runOnUi ?? throw new ArgumentNullException(nameof(runOnUi));
 
-        _presenter.MediaFailed += (_, _) =>
-        {
-            _currentUri = null;
-            _lookupCompleted = true;
-            _service.ReleasePlayback();
-        };
+        _presenter.MediaFailed += OnPresenterMediaFailed;
+    }
+
+    private void OnPresenterMediaFailed(object? sender, string? e)
+    {
+        _currentUri = null;
+        _lookupCompleted = true;
+        _service.ReleasePlayback();
     }
 
     public void UpdateSettings(NotchSettings settings)
@@ -314,8 +316,8 @@ public sealed class SpotifyCanvasController : IDisposable
                 {
                     _fetchCts = null;
                 }
-                requestCts.Dispose();
             });
+            requestCts.Dispose();
         }
     }
 
@@ -345,6 +347,7 @@ public sealed class SpotifyCanvasController : IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        _presenter.MediaFailed -= OnPresenterMediaFailed;
         CancelFetch(retryWhenVisible: false);
         _service.ReleasePlayback();
         _runOnUi(() => _presenter.Dispose());

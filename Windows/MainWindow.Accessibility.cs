@@ -33,7 +33,8 @@ public partial class MainWindow
         {
             (SettingsButton, "tray.settings"),
             (HomeIconButton, "nav.media"), (ClipboardIconButton, "nav.clipboard"), (CameraIconButton, "nav.camera"),
-            (TimerIconButton, "nav.timer"), (AudioIconButton, "nav.audio"),
+            (TimerIconButton, "nav.timer"), (AudioIconButton, "nav.audio"), (AiUsageIconButton, "nav.aiUsage"),
+            (NetworkStatusButton, "network.title"), (AppNotificationBanner, "notification.title"),
             (CameraSection, "settings.camera"), (UpdateNotificationButton, "settings.downloadInstall"),
             (MediaPlayback.PrevButton, "media.previous"), (InlinePrevButton, "media.previous"),
             (MediaPlayback.NextButton, "media.next"), (InlineNextButton, "media.next"),

@@ -1319,9 +1319,12 @@ public partial class MainWindow
         // calls. Concurrent read/modify/write operations can otherwise lose clicks.
         _mediaVolumeWrites.Post($"mute:{request}", () =>
         {
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             if (!_mediaService.TryToggleCurrentSessionMute()) return;
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
                 _volumeInteractionVersion++;
                 if (_volumeReadInFlight)
                     _pendingMuteRefreshVersion = _volumeInteractionVersion;

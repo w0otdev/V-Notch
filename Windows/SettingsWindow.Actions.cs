@@ -590,7 +590,6 @@ public partial class SettingsWindow
         snapshot.HideOnWindowedFullscreen = HideOnWindowedFullscreenCheck.IsChecked ?? true;
         snapshot.EnableIdleAutoHide = IdleAutoHideCheck.IsChecked ?? false;
         snapshot.IdleAutoHideDelay = Math.Max(100, (int)Math.Round(IdleAutoHideDelaySlider.Value * 1000));
-        snapshot.ShowMusicNotifications = MusicNotifyCheck.IsChecked ?? true;
         snapshot.ShowSystemNotifications = SystemNotifyCheck.IsChecked ?? true;
         snapshot.AutoDismissNotifications = AutoDismissNotifyCheck.IsChecked ?? true;
         snapshot.NotificationDuration = Math.Clamp((int)Math.Round(NotificationDurationSlider.Value * 1000), 1500, 15000);

@@ -1293,5 +1293,13 @@
   "bluetooth.menu.loading": "Đang kiểm tra…",
   "bluetooth.menu.empty": "Chưa có thiết bị không dây kết nối.",
   "bluetooth.menu.noAdapter": "Không tìm thấy bộ thu Bluetooth.",
-  "bluetooth.menu.changeFailed": "Không đổi được trạng thái Bluetooth. Hãy kiểm tra cài đặt Bluetooth của Windows."
+  "bluetooth.menu.changeFailed": "Không đổi được trạng thái Bluetooth. Hãy kiểm tra cài đặt Bluetooth của Windows.",
+  "common.new": "MỚI",
+  "common.close": "Đóng",
+  "setup.uninstall.invalidDir": "Thư mục này không chứa bản cài đặt V-Notch hợp lệ.",
+  "settings.translation.modelDownloadProgress": "Tiến trình tải mô hình",
+  "media.nowPlaying": "Đang phát",
+  "media.noMedia": "Không có phương tiện đang phát",
+  "media.unknownArtist": "Nghệ sĩ không xác định",
+  "update.preparingDownload": "Đang chuẩn bị tải..."
 }

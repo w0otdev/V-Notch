@@ -34,7 +34,7 @@ public sealed class BluetoothNotificationController : IDisposable
     public BluetoothNotificationController()
     {
         _handle = PowerBtMonitorHandle.Create(_session.SessionId);
-        _subscription = _session.Subscribe(OnNativeEvent);
+        _subscription = _session.Subscribe(OnNativeEvent, requireBackgroundPump: false);
     }
 
     public bool IsVisible
@@ -111,6 +111,12 @@ public sealed class BluetoothNotificationController : IDisposable
                 if (!_disposed)
                 {
                     _session.DrainEvents();
+                    bool keepPump;
+                    lock (_gate)
+                    {
+                        keepPump = !_disposed && _isVisible;
+                    }
+                    _session.SetBackgroundPumpEnabled(keepPump);
                 }
             }
             catch (ObjectDisposedException)
@@ -134,6 +140,8 @@ public sealed class BluetoothNotificationController : IDisposable
             _isVisible = false;
             _ = _handle.NotificationCommand(M05Native.BtNotifyOpMarkDismissed, 0, 0);
         }
+
+        _session.SetBackgroundPumpEnabled(false);
     }
 
     public static Geometry GetIconGeometry(BluetoothDeviceType deviceType) => deviceType switch
@@ -223,6 +231,7 @@ public sealed class BluetoothNotificationController : IDisposable
             _isVisible = false;
         }
 
+        _session.SetBackgroundPumpEnabled(false);
         DismissRequested?.Invoke();
     }
 

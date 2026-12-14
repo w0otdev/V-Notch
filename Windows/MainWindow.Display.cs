@@ -33,25 +33,42 @@ public partial class MainWindow
     private bool _displayThemeChanging;
     private long _displayMenuInteractionUntilTick;
 
+    private bool _displayButtonHooked;
     private bool IsDisplayMenuOpen => _displayConfigPopup is { IsOpen: true }
         || Environment.TickCount64 < _displayMenuInteractionUntilTick;
 
     private void InitializeDisplayControls()
     {
-        DisplayStatusButton.AddHandler(Mouse.PreviewMouseDownEvent,
-            new MouseButtonEventHandler((_, e) =>
-            {
-                if (e.ChangedButton is not (MouseButton.Left or MouseButton.Right)) return;
-                e.Handled = true;
-                ToggleDisplayMenu();
-            }), handledEventsToo: true);
-        AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((_, e) =>
+        if (!_displayButtonHooked && DisplayStatusButton != null)
         {
-            if (_displayConfigPopup is not { IsOpen: true }) return;
-            if (IsStatusMenuTriggerUnderMouse()) return;
-            CloseDisplayConfigMenu();
-        }), handledEventsToo: true);
+            DisplayStatusButton.AddHandler(Mouse.PreviewMouseDownEvent,
+                new MouseButtonEventHandler((_, e) =>
+                {
+                    if (e.ChangedButton is not (MouseButton.Left or MouseButton.Right)) return;
+                    e.Handled = true;
+                    ToggleDisplayMenu();
+                }), handledEventsToo: true);
+            AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((_, e) =>
+            {
+                if (_displayConfigPopup is not { IsOpen: true }) return;
+                if (IsStatusMenuTriggerUnderMouse()) return;
+                CloseDisplayConfigMenu();
+            }), handledEventsToo: true);
+            _displayButtonHooked = true;
+        }
         RefreshDisplayAccessibleName();
+    }
+
+    private void DisposeDisplayControls()
+    {
+        _nightOptionsGate.Dispose();
+        _displayBrightnessGate.Dispose();
+    }
+
+    private static void ReleaseGateSafely(SemaphoreSlim gate)
+    {
+        try { gate.Release(); }
+        catch (ObjectDisposedException) { }
     }
 
     private void RefreshDisplayAccessibleName()
@@ -202,7 +219,8 @@ public partial class MainWindow
     private async Task SetDisplayBrightnessAsync(DisplayNative.BrightnessTarget target, int percent, int version, ItemsControl menu)
     {
         await Task.Delay(100);
-        await _displayBrightnessGate.WaitAsync();
+        try { await _displayBrightnessGate.WaitAsync(); }
+        catch (ObjectDisposedException) { return; }
         try
         {
             if (_cleanedUp || version != _displayBrightnessVersion) return;
@@ -219,7 +237,7 @@ public partial class MainWindow
             RuntimeLog.Warn("DISPLAY-BRIGHTNESS", "Windows could not confirm the brightness change; the slider remains available for retry.");
             _displayBrightnessSlider!.ToolTip = Loc.Get("display.brightnessUnavailable");
         }
-        finally { _displayBrightnessGate.Release(); }
+        finally { ReleaseGateSafely(_displayBrightnessGate); }
     }
 
     private async Task ToggleNightLightAsync()
@@ -264,7 +282,8 @@ public partial class MainWindow
             strengthVersion = ++_nightStrengthVersion;
             await Task.Delay(140);
         }
-        await _nightOptionsGate.WaitAsync();
+        try { await _nightOptionsGate.WaitAsync(); }
+        catch (ObjectDisposedException) { return; }
         try
         {
             if (_cleanedUp || !ReferenceEquals(owner, _nightLightOptionsView) || !owner.IsEnabled
@@ -273,7 +292,7 @@ public partial class MainWindow
             if (updated == null && ReferenceEquals(owner, _nightLightOptionsView))
                 owner.ShowFeedback(Loc.Get("display.nightSaveFailed"));
         }
-        finally { _nightOptionsGate.Release(); }
+        finally { ReleaseGateSafely(_nightOptionsGate); }
     }
 
     private void OpenDisplaySettings(string uri)

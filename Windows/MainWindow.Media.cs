@@ -16,7 +16,6 @@ public partial class MainWindow
 {
     private const string ThumbAnimLogTag = "THUMB-ANIM";
     private readonly MediaUpdateQueue _mediaUpdates;
-    private string _lastMusicTrackIdentity = "";
     private ImageSource? _pendingFlipThumbnail;
     private int _thumbnailSwitchGeneration = 0;
     private int _compactThumbnailAnimationGeneration = 0;
@@ -133,22 +132,6 @@ public partial class MainWindow
 
         MusicViz.TrackId = info.GetSignature();
         MusicViz.IsPlaying = info.IsPlaying;
-
-        if (isThumbnailOnlyUpdate || info.IsMetadataPending) return;
-        string previousTrack = _lastMusicTrackIdentity;
-        _lastMusicTrackIdentity = result.HasRealTrack ? result.TrackIdentity : "";
-        if (!info.IsBrowserSession && previousTrack.Length > 0 && previousTrack != _lastMusicTrackIdentity &&
-            result.IsNewTrack && result.HasRealTrack && info.IsPlaying && _settings.ShowMusicNotifications)
-        {
-            PresentAppNotificationBanner(new AppNotificationInfo
-            {
-                AppId = info.SourceAppId,
-                AppName = result.RenderedSource,
-                Title = result.DisplayText.Title,
-                Body = result.DisplayText.Artist,
-                AppIcon = info.Thumbnail
-            }, isQuotaAlert: false, isMusic: true);
-        }
     }
 
     private bool TryMergeIncomingMediaState(MediaInfo info, bool isThumbnailOnlyUpdate)
@@ -434,6 +417,17 @@ public partial class MainWindow
         return false;
     }
 
+    private static readonly QuinticEase ThumbSwitchQuintOut = CreateFrozenEase(new QuinticEase { EasingMode = EasingMode.EaseOut });
+    private static readonly CubicEase ThumbSwitchCubicOut = CreateFrozenEase(new CubicEase { EasingMode = EasingMode.EaseOut });
+    private static readonly CubicEase ThumbSwitchCubicIn = CreateFrozenEase(new CubicEase { EasingMode = EasingMode.EaseIn });
+    private static readonly SineEase ThumbSwitchSineInOut = CreateFrozenEase(new SineEase { EasingMode = EasingMode.EaseInOut });
+
+    private static T CreateFrozenEase<T>(T ease) where T : EasingFunctionBase
+    {
+        ease.Freeze();
+        return ease;
+    }
+
     private void AnimateThumbnailSwitchOnly(ImageSource newThumb, bool force = false)
     {
         if (DeferThumbnailSwitch(newThumb, force)) return;
@@ -455,10 +449,10 @@ public partial class MainWindow
         var overlap = TimeSpan.FromMilliseconds(220);
         var totalDur = overlap + inDur;
 
-        var quintOut = new QuinticEase { EasingMode = EasingMode.EaseOut };
-        var cubicOut = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var cubicIn = new CubicEase { EasingMode = EasingMode.EaseIn };
-        var sineInOut = new SineEase { EasingMode = EasingMode.EaseInOut };
+        var quintOut = ThumbSwitchQuintOut;
+        var cubicOut = ThumbSwitchCubicOut;
+        var cubicIn = ThumbSwitchCubicIn;
+        var sineInOut = ThumbSwitchSineInOut;
 
         ThumbnailImageNext.Source = newThumb;
         CompactThumbnailNext.Source = newThumb;

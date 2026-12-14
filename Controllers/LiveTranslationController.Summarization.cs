@@ -19,9 +19,9 @@ internal sealed partial class LiveTranslationController
         long version = _requestVersion;
         using var request = new CancellationTokenSource(TimeSpan.FromSeconds(_settings.TranslationTimeoutSeconds));
         _request = request;
-        window.SetStatus("translation.summaryWorking");
         try
         {
+            window.SetStatus("translation.summaryWorking");
             var service = _service;
             _idle.Start();
             var result = await Task.Run(() => service.SummarizeAsync(input, request.Token), request.Token).WaitAsync(request.Token);

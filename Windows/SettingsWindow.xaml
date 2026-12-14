@@ -2314,15 +2314,6 @@
                                                 </StackPanel>
                                             </Border>
                                         </controls:SettingsTreePanel>
-                                        <Border Style="{StaticResource SettingRowBorder}">
-                                            <StackPanel>
-                                                <CheckBox x:Name="MusicNotifyCheck" x:Uid="musicNotify" Content="Show music notifications"/>
-                                                <TextBlock x:Name="MusicNotifyHint" Text="Keep the media widget responsive to playback changes."
-                                                           Style="{StaticResource SettingHintText}"
-                                                           Margin="0,4,0,0"/>
-                                            </StackPanel>
-                                        </Border>
-
                                         <Border Style="{StaticResource SettingRowBorder}" Margin="0,0,0,4">
                                             <StackPanel>
                                                 <CheckBox x:Name="SystemNotifyCheck" x:Uid="systemNotify" Content="Show system notifications"

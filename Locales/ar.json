@@ -1289,9 +1289,17 @@
   "network.turnOffWifi": "إيقاف الواي فاي",
   "network.clickToEnable": "متوقف · انقر للتشغيل",
   "network.clickToDisable": "مفعّل · انقر للإيقاف",
-  "bluetooth.menu.devices": "Devices",
-  "bluetooth.menu.loading": "Checking…",
-  "bluetooth.menu.empty": "No connected wireless devices.",
-  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
-  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
+  "bluetooth.menu.devices": "الأجهزة",
+  "bluetooth.menu.loading": "جارٍ التحقق…",
+  "bluetooth.menu.empty": "لا توجد أجهزة لاسلكية متصلة.",
+  "bluetooth.menu.noAdapter": "لا يتوفر محوّل بلوتوث.",
+  "bluetooth.menu.changeFailed": "تعذر تغيير حالة البلوتوث. تحقق من إعدادات البلوتوث في Windows.",
+  "common.new": "جديد",
+  "common.close": "إغلاق",
+  "setup.uninstall.invalidDir": "لا يحتوي هذا المجلد على تثبيت صالح لبرنامج V-Notch.",
+  "settings.translation.modelDownloadProgress": "تقدم تنزيل النموذج",
+  "media.nowPlaying": "قيد التشغيل الآن",
+  "media.noMedia": "لا توجد وسائط قيد التشغيل",
+  "media.unknownArtist": "فنان غير معروف",
+  "update.preparingDownload": "جارٍ التحضير للتنزيل..."
 }

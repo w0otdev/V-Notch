@@ -13,48 +13,49 @@ namespace VNotch.Tests;
 [Collection("Localization")]
 public sealed class AppNotificationMotionTests
 {
-    [Fact]
-    public void BrowserTrackChangesSkipMusicBanner() => SharedStaTestRunner.RunAsync(async () =>
+    [Theory]
+    [InlineData("Spotify.exe", false, false)]
+    [InlineData("Spotify.exe", false, true)]
+    [InlineData("chrome.exe", true, false)]
+    public void MediaTrackChangesNeverShowNotificationBanner(string sourceAppId, bool isBrowserSession, bool pendingMetadata) => SharedStaTestRunner.RunAsync(async () =>
     {
         await using var fixture = CreateFixture();
         var window = fixture.Window;
-        Get<NotchSettings>(window, "_settings").ShowMusicNotifications = true;
-        foreach (string track in new[] { "First", "Second" })
+        var settings = Get<NotchSettings>(window, "_settings");
+        settings.ShowSystemNotifications = true;
+        settings.ShowMusicNotifications = true;
+        window.ApplyMediaUpdate(new MediaInfo
+        {
+            SourceAppId = sourceAppId,
+            IsBrowserSession = isBrowserSession,
+            CurrentTrack = "First",
+            CurrentArtist = "Artist",
+            IsPlaying = true,
+            IsAnyMediaPlaying = true
+        });
+        Assert.False(window.IsAppNotificationBannerActive);
+        if (pendingMetadata)
         {
             window.ApplyMediaUpdate(new MediaInfo
             {
-                SourceAppId = "chrome.exe",
-                IsBrowserSession = true,
-                CurrentTrack = track,
-                CurrentArtist = "Artist",
+                SourceAppId = sourceAppId,
+                IsBrowserSession = isBrowserSession,
+                IsMetadataPending = true,
                 IsPlaying = true,
                 IsAnyMediaPlaying = true
             });
             Assert.False(window.IsAppNotificationBannerActive);
         }
-    });
-
-    [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    public void MusicChangesHonorTheirOwnNotificationSwitch(bool enabled, bool pendingMetadata) => SharedStaTestRunner.RunAsync(async () =>
-    {
-        await using var fixture = CreateFixture();
-        var window = fixture.Window;
-        var settings = Get<NotchSettings>(window, "_settings");
-        settings.ShowSystemNotifications = false;
-        settings.ShowMusicNotifications = enabled;
-        window.ApplyMediaUpdate(new MediaInfo { CurrentTrack = "First", CurrentArtist = "Artist", IsPlaying = true, IsAnyMediaPlaying = true });
-        Assert.False(window.IsAppNotificationBannerActive);
-        if (pendingMetadata)
+        window.ApplyMediaUpdate(new MediaInfo
         {
-            window.ApplyMediaUpdate(new MediaInfo { IsMetadataPending = true, IsPlaying = true, IsAnyMediaPlaying = true });
-            Assert.False(window.IsAppNotificationBannerActive);
-        }
-        window.ApplyMediaUpdate(new MediaInfo { CurrentTrack = "Second", CurrentArtist = "Artist", IsPlaying = true, IsAnyMediaPlaying = true });
-        Assert.Equal(enabled, window.IsAppNotificationBannerActive);
-        if (enabled) Assert.Equal("Second", window.AppNotificationTitleText.Text);
+            SourceAppId = sourceAppId,
+            IsBrowserSession = isBrowserSession,
+            CurrentTrack = "Second",
+            CurrentArtist = "Artist",
+            IsPlaying = true,
+            IsAnyMediaPlaying = true
+        });
+        Assert.False(window.IsAppNotificationBannerActive);
     });
 
     [Fact]

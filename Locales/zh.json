@@ -1289,9 +1289,17 @@
   "network.turnOffWifi": "关闭 Wi-Fi",
   "network.clickToEnable": "已关 · 点击启用",
   "network.clickToDisable": "已开 · 点击停用",
-  "bluetooth.menu.devices": "Devices",
-  "bluetooth.menu.loading": "Checking…",
-  "bluetooth.menu.empty": "No connected wireless devices.",
-  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
-  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
+  "bluetooth.menu.devices": "设备",
+  "bluetooth.menu.loading": "正在检查…",
+  "bluetooth.menu.empty": "没有已连接的无线设备。",
+  "bluetooth.menu.noAdapter": "没有可用的蓝牙适配器。",
+  "bluetooth.menu.changeFailed": "无法更改蓝牙状态。请检查 Windows 蓝牙设置。",
+  "common.new": "新",
+  "common.close": "关闭",
+  "setup.uninstall.invalidDir": "此文件夹不包含有效的 V-Notch 安装。",
+  "settings.translation.modelDownloadProgress": "模型下载进度",
+  "media.nowPlaying": "正在播放",
+  "media.noMedia": "当前无媒体播放",
+  "media.unknownArtist": "未知艺术家",
+  "update.preparingDownload": "正在准备下载…"
 }

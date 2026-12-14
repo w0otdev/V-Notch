@@ -692,7 +692,10 @@ public partial class TranslationWindow : Window
         string literalStatus = result.LiteralsPreserved ? "" : Loc.Get("translation.checkFacts");
         StatusText.Text = !result.WeekdaysPreserved ? Loc.Get("translation.checkDates") : literalStatus;
         if (result.UsedCpuFallback && !result.IsCached)
-            StatusText.Text = string.Join(" · ", new[] { StatusText.Text, Loc.Get("translation.cpuFallback") }.Where(value => value.Length > 0));
+        {
+            string cpuNote = Loc.Get("translation.cpuFallback");
+            StatusText.Text = StatusText.Text.Length > 0 ? StatusText.Text + " · " + cpuNote : cpuNote;
+        }
         if (result.Currency is { } conversion)
         {
             ConfigureCurrencies(true, conversion.Price.Currency, conversion.Target);

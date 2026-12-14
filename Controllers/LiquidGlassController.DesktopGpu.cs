@@ -141,7 +141,7 @@ public sealed partial class LiquidGlassController
     {
         if (!_dispatcher.CheckAccess())
         {
-            if (!_dispatcher.HasShutdownStarted) _dispatcher.Invoke(ReleaseGpuLens);
+            if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished) _dispatcher.Invoke(ReleaseGpuLens);
             return;
         }
         if (_gpuLensEffect != null) _gpuLensEffect.Changed -= OnGpuLensChanged;

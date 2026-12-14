@@ -748,9 +748,10 @@ public partial class MainWindow : Window
         DisposeAiQuotaPreview();
         DisposeNetworkStatus();
         CloseDisplayConfigMenu(animate: false);
+        DisposeDisplayControls();
         CloseBatteryMenu();
         SetWirelessBatteryPolling(false);
-        CloseBluetoothMenu();
+        DisposeBluetoothMenu();
         ++_displayBrightnessVersion;
         _overlayWindow.Dispose();
         StopZOrderWatchdog();
@@ -794,8 +795,7 @@ public partial class MainWindow : Window
         _blurDissolveDebounce?.Dispose();
         _scrollSessionResetTimer?.Dispose();
         _glassGpuRetryTimer?.Dispose();
-        // No-op when the debug FPS overlay never subscribed.
-        CompositionTarget.Rendering -= CompositionTarget_Rendering_DebugFps;
+        CloseDebugWindowOnCleanup();
         DetachDesktopTransparentFrameHandler();
         SetDesktopRevealCloaked(false);
         DisposeIdleAutoHide();

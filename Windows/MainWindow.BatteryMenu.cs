@@ -152,7 +152,7 @@ public partial class MainWindow
 
     private void PopulateWirelessDevicesMenu(ItemsControl menu, ActionBorder anchor)
     {
-        AutomationProperties.SetName(menu, "Bluetooth");
+        AutomationProperties.SetName(menu, Loc.Get("spotlight.system.bluetooth"));
         var rows = new StackPanel();
         menu.Items.Add(new ScrollViewer
         {

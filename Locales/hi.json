@@ -1293,5 +1293,13 @@
   "bluetooth.menu.loading": "जाँच हो रही है…",
   "bluetooth.menu.empty": "कोई वायरलेस डिवाइस कनेक्ट नहीं है।",
   "bluetooth.menu.noAdapter": "कोई ब्लूटूथ एडॉप्टर उपलब्ध नहीं है।",
-  "bluetooth.menu.changeFailed": "ब्लूटूथ की स्थिति बदली नहीं जा सकी। Windows की ब्लूटूथ सेटिंग जाँचें।"
+  "bluetooth.menu.changeFailed": "ब्लूटूथ की स्थिति बदली नहीं जा सकी। Windows की ब्लूटूथ सेटिंग जाँचें।",
+  "common.new": "नया",
+  "common.close": "बंद करें",
+  "setup.uninstall.invalidDir": "इस फ़ोल्डर में V-Notch का मान्य इंस्टॉलेशन नहीं है।",
+  "settings.translation.modelDownloadProgress": "मॉडल डाउनलोड प्रगति",
+  "media.nowPlaying": "अभी चल रहा है",
+  "media.noMedia": "कोई मीडिया नहीं चल रहा है",
+  "media.unknownArtist": "अज्ञात कलाकार",
+  "update.preparingDownload": "डाउनलोड की तैयारी हो रही है..."
 }

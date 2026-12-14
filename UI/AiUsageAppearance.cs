@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -7,6 +8,9 @@ namespace VNotch.Services.AiUsage;
 
 internal sealed record AiUsageAppearance
 {
+    private const int MaxBrushCacheEntries = 64;
+    private static readonly ConcurrentDictionary<string, Brush> CustomFillCache = new(StringComparer.OrdinalIgnoreCase);
+
     internal static AiUsageAppearance Current { get; private set; } = new();
     internal static event Action? Changed;
     internal bool ShowCodex { get; init; } = true;
@@ -57,9 +61,13 @@ internal sealed record AiUsageAppearance
                 ?? AccentTheme.Brush(AccentTheme.GetSwatch("default").Color);
         }
         string hex = provider == "Claude" ? ClaudeColor : CodexColor;
+        if (CustomFillCache.TryGetValue(hex, out var cached))
+            return cached;
         var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
         brush.Freeze();
-        return brush;
+        if (CustomFillCache.Count >= MaxBrushCacheEntries)
+            CustomFillCache.Clear();
+        return CustomFillCache.GetOrAdd(hex, brush);
     }
 
     internal void BindFill(Border fill, string provider)

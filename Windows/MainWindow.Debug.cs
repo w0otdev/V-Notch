@@ -54,6 +54,7 @@ public partial class MainWindow
                     OnViewStateChanged = (state) => SetDebugViewState(state),
                     OnResetPosition = () => ResetNotchPosition()
                 });
+                _debugWindow.Closed += DebugWindow_Closed;
             }
             _debugWindow.Show();
             _debugWindow.Activate();
@@ -88,6 +89,36 @@ public partial class MainWindow
         }
 
         _collapsedWidth = GetCollapsedWidth();
+    }
+
+    private void DebugWindow_Closed(object? sender, EventArgs e)
+    {
+        if (sender is DebugWindow window)
+            window.Closed -= DebugWindow_Closed;
+        if (ReferenceEquals(_debugWindow, sender))
+            _debugWindow = null;
+
+        if (_cleanedUp || !_isDebugModeEnabled) return;
+        _settings.EnableDebugMode = false;
+        _settingsService.SaveAsync(_settings).SafeFireAndForget("SETTINGS-SAVE");
+        ToggleDebugMode(false);
+    }
+
+    internal void CloseDebugWindowOnCleanup()
+    {
+        if (_isDebugModeEnabled)
+            GpuMonitorService.Instance.Stop();
+
+        _isDebugModeEnabled = false;
+        _isDebugViewLocked = false;
+        _isDebugDraggable = false;
+        if (_debugWindow is { } window)
+        {
+            _debugWindow = null;
+            window.Closed -= DebugWindow_Closed;
+            window.Close();
+        }
+        CompositionTarget.Rendering -= CompositionTarget_Rendering_DebugFps;
     }
 
     private bool _isDebugViewLocked = false;

@@ -207,6 +207,10 @@ public partial class SpotlightWindow : Window
         {
             SearchBox.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, Loc.Get("spotlight.placeholder"));
         }
+        if (ResultsList != null)
+        {
+            ResultsList.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, Loc.Get("spotlight.results"));
+        }
         LocalizeAi();
         RefreshStatus();
         _viewModel.UpdateLocale();
@@ -743,7 +747,7 @@ public partial class SpotlightWindow : Window
 
     private void SearchBox_GotFocus(object sender, RoutedEventArgs e) => UpdateGlowingCaret();
 
-    private void SearchBox_LostFocus(object sender, RoutedEventArgs e) => GlowingCaret.Visibility = Visibility.Collapsed;
+    private void SearchBox_LostFocus(object sender, RoutedEventArgs e) => StopGlowingCaret();
 
     private void SearchBox_SelectionChanged(object sender, RoutedEventArgs e)
     {
@@ -751,11 +755,18 @@ public partial class SpotlightWindow : Window
         UpdateGlowingCaret();
     }
 
+    private void StopGlowingCaret()
+    {
+        GlowingCaret.BeginAnimation(OpacityProperty, null);
+        GlowingCaret.Opacity = 1.0;
+        GlowingCaret.Visibility = Visibility.Collapsed;
+    }
+
     private void UpdateGlowingCaret()
     {
         if (!SearchBox.IsFocused || !IsVisible || SearchBox.SelectionLength > 0)
         {
-            GlowingCaret.Visibility = Visibility.Collapsed;
+            StopGlowingCaret();
             return;
         }
 
@@ -1101,8 +1112,9 @@ public partial class SpotlightWindow : Window
 
     private static void InvalidateMeasureRecursive(DependencyObject? root)
     {
-        if (root is not UIElement element) return;
+        if (root is not UIElement element || element.Visibility == Visibility.Collapsed) return;
         element.InvalidateMeasure();
+        if (element is ListBoxItem or RichTextBox) return;
         int count = VisualTreeHelper.GetChildrenCount(element);
         for (int i = 0; i < count; i++)
         {
@@ -3181,6 +3193,7 @@ public partial class SpotlightWindow : Window
         ClearLaunchFailure();
         SetResultsDimmed(false, animate: false);
         UpdateSearchingGrace(false);
+        StopGlowingCaret();
         ResetSelectionGlide();
         SearchBox.Text = string.Empty;
         _viewModel.Reset();

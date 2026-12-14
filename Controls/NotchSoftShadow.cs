@@ -33,6 +33,10 @@ internal sealed class NotchSoftShadow : FrameworkElement
     private static readonly Brush RightBand = Band(new Point(1, 0.5), new Point(0, 0.5));
     private static readonly Brush TopBand = Band(new Point(0.5, 0), new Point(0.5, 1));
     private static readonly Brush BottomBand = Band(new Point(0.5, 1), new Point(0.5, 0));
+    private const int MaxCornerCacheEntries = 64;
+    private static readonly Dictionary<double, RadialGradientBrush> CornerBrushCache = new();
+    private static readonly Queue<double> CornerBrushOrder = new();
+    private readonly TranslateTransform[] _cornerTransforms = [new(), new(), new(), new()];
 
     public NotchSoftShadow()
     {
@@ -64,35 +68,58 @@ internal sealed class NotchSoftShadow : FrameworkElement
         dc.DrawRectangle(TopBand, null, Span(tl, top - Reach, w - tl - tr, band));
         dc.DrawRectangle(BottomBand, null, Span(bl, bottom - Inset, w - bl - br, band));
 
-        Corner(dc, new Point(tl, top + tl), tl, Span(-Reach, top - Reach, tl + Reach, tl + Reach));
-        Corner(dc, new Point(w - tr, top + tr), tr, Span(w - tr, top - Reach, tr + Reach, tr + Reach));
-        Corner(dc, new Point(w - br, bottom - br), br, Span(w - br, bottom - br, br + Reach, br + Reach));
-        Corner(dc, new Point(bl, bottom - bl), bl, Span(-Reach, bottom - bl, bl + Reach, bl + Reach));
+        Corner(dc, _cornerTransforms[0], new Point(tl, top + tl), tl, Span(-Reach, top - Reach, tl + Reach, tl + Reach));
+        Corner(dc, _cornerTransforms[1], new Point(w - tr, top + tr), tr, Span(w - tr, top - Reach, tr + Reach, tr + Reach));
+        Corner(dc, _cornerTransforms[2], new Point(w - br, bottom - br), br, Span(w - br, bottom - br, br + Reach, br + Reach));
+        Corner(dc, _cornerTransforms[3], new Point(bl, bottom - bl), bl, Span(-Reach, bottom - bl, bl + Reach, bl + Reach));
     }
 
     private static Rect Span(double x, double y, double width, double height) =>
         new(x, y, Math.Max(0, width), Math.Max(0, height));
 
-    private static void Corner(DrawingContext dc, Point centre, double radius, Rect area)
+    private static void Corner(DrawingContext dc, TranslateTransform transform, Point centre, double radius, Rect area)
     {
         if (area.Width <= 0 || area.Height <= 0) return;
-        double outer = radius + Reach;
-        var stops = new GradientStopCollection(Stops + 1);
-        for (int i = 0; i <= Stops; i++)
+        RadialGradientBrush brush = GetCornerBrush(radius);
+        transform.X = centre.X;
+        transform.Y = centre.Y;
+        dc.PushTransform(transform);
+        dc.DrawRectangle(brush, null, new Rect(area.X - centre.X, area.Y - centre.Y, area.Width, area.Height));
+        dc.Pop();
+    }
+
+    private static RadialGradientBrush GetCornerBrush(double radius)
+    {
+        lock (CornerBrushCache)
         {
-            double offset = (double)i / Stops;
-            stops.Add(new GradientStop(Shade(AlphaAt(offset * outer - radius)), offset));
+            if (CornerBrushCache.TryGetValue(radius, out var cached))
+                return cached;
+
+            double outer = radius + Reach;
+            var stops = new GradientStopCollection(Stops + 1);
+            for (int i = 0; i <= Stops; i++)
+            {
+                double offset = (double)i / Stops;
+                stops.Add(new GradientStop(Shade(AlphaAt(offset * outer - radius)), offset));
+            }
+            stops.Freeze();
+
+            var brush = new RadialGradientBrush(stops)
+            {
+                MappingMode = BrushMappingMode.Absolute,
+                Center = default,
+                GradientOrigin = default,
+                RadiusX = outer,
+                RadiusY = outer,
+            };
+            brush.Freeze();
+
+            if (CornerBrushCache.Count >= MaxCornerCacheEntries && CornerBrushOrder.TryDequeue(out double oldest))
+                CornerBrushCache.Remove(oldest);
+            CornerBrushCache[radius] = brush;
+            CornerBrushOrder.Enqueue(radius);
+            return brush;
         }
-        var brush = new RadialGradientBrush(stops)
-        {
-            MappingMode = BrushMappingMode.Absolute,
-            Center = centre,
-            GradientOrigin = centre,
-            RadiusX = outer,
-            RadiusY = outer,
-        };
-        brush.Freeze();
-        dc.DrawRectangle(brush, null, area);
     }
 
     /// <summary>A gradient across a band, from its outer edge (Reach outside) to Inset under the silhouette.</summary>

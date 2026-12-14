@@ -1293,5 +1293,13 @@
   "bluetooth.menu.loading": "Checking…",
   "bluetooth.menu.empty": "No connected wireless devices.",
   "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
-  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
+  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings.",
+  "common.new": "NEW",
+  "common.close": "Close",
+  "setup.uninstall.invalidDir": "This folder does not contain a valid V-Notch installation.",
+  "settings.translation.modelDownloadProgress": "Model download progress",
+  "media.nowPlaying": "Now playing",
+  "media.noMedia": "No media playing",
+  "media.unknownArtist": "Unknown artist",
+  "update.preparingDownload": "Preparing download..."
 }

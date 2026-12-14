@@ -1272,10 +1272,10 @@ public partial class MainWindow
         Task.Run(async () =>
         {
             await Task.Delay(1100).ConfigureAwait(false);
-            if (_cleanedUp) return;
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
-                if (_cleanedUp) return;
+                if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
                 row.InputGestureText = restoreDisplay;
             }));
         }).SafeFireAndForget("NETWORK-COPY-UI");
@@ -1287,14 +1287,25 @@ public partial class MainWindow
         row.InputGestureText = "...";
         Task.Run(() =>
         {
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             if (!NetworkNative.TryExecuteAction(NetworkNative.ActionFetchPublicIp, string.Empty, out string ip) ||
                 string.IsNullOrWhiteSpace(ip))
             {
-                _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => row.InputGestureText = Loc.Get("network.timeout")));
+                if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
+                _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+                {
+                    if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
+                    row.InputGestureText = Loc.Get("network.timeout");
+                }));
                 return;
             }
 
-            _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => CopyTextWithRowFeedback(row, ip, string.Empty)));
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+            {
+                if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
+                CopyTextWithRowFeedback(row, ip, string.Empty);
+            }));
         }).SafeFireAndForget("NETWORK-PUBLIC-IP");
     }
 
@@ -1304,19 +1315,24 @@ public partial class MainWindow
         row.InputGestureText = Loc.Get("network.measuring");
         Task.Run(() =>
         {
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             if (!NetworkNative.TryExecuteAction(NetworkNative.ActionPingTest, arg, out string ping) ||
                 string.IsNullOrWhiteSpace(ping) || ping == "timeout")
             {
+                if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
                 _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
                 {
+                    if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
                     _lastMeasuredLatencyText = Loc.Get("network.timeout");
                     row.InputGestureText = _lastMeasuredLatencyText;
                 }));
                 return;
             }
 
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
             {
+                if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
                 _lastMeasuredLatencyText = ping;
                 CopyTextWithRowFeedback(row, ping, ping);
             }));

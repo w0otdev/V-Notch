@@ -102,6 +102,8 @@ public sealed partial class LiquidGlassController : IDisposable
     private volatile bool _animating;
     private volatile bool _presentationPaused;
     private readonly AutoResetEvent _idleWakeEvent = new(false);
+    private readonly object _workerDisposeSync = new();
+    private bool _idleWakeEventDisposed;
     private int _disposed;
     private long _refreshVersion;
     private long _renderedRefreshVersion;
@@ -561,12 +563,16 @@ public sealed partial class LiquidGlassController : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         ReleaseGpuLens();
         Stop(retainGpuResources: false);
-        if (Volatile.Read(ref _worker) == null)
+        lock (_workerDisposeSync)
         {
-            ReleaseRenderTimerPeriod();
-            DisposeWaitableTimer();
-            try { _idleWakeEvent.Dispose(); }
-            catch { /* best-effort handle cleanup */ }
+            if (Volatile.Read(ref _worker) == null && !_idleWakeEventDisposed)
+            {
+                _idleWakeEventDisposed = true;
+                ReleaseRenderTimerPeriod();
+                DisposeWaitableTimer();
+                try { _idleWakeEvent.Dispose(); }
+                catch { /* best-effort handle cleanup */ }
+            }
         }
     }
 

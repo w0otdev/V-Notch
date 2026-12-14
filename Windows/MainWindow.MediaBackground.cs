@@ -742,6 +742,16 @@ public partial class MainWindow
         _blurDissolveDebounce.Start();
     }
 
+    private static readonly CubicEase BlurFadeEaseOut = CreateFrozenCubicEase(EasingMode.EaseOut);
+    private static readonly CubicEase BlurFadeEaseInOut = CreateFrozenCubicEase(EasingMode.EaseInOut);
+
+    private static CubicEase CreateFrozenCubicEase(EasingMode mode)
+    {
+        var ease = new CubicEase { EasingMode = mode };
+        ease.Freeze();
+        return ease;
+    }
+
     private bool _blurBackIsActive = false;
 
     private void CrossfadeBlurredBackground(BitmapSource blurred)
@@ -770,7 +780,7 @@ public partial class MainWindow
 
         bool oldAlreadyGone = activeOpacity < 0.05 || activeImg.Source == null;
         var dur = oldAlreadyGone ? TimeSpan.FromMilliseconds(350) : TimeSpan.FromMilliseconds(550);
-        var ease = new CubicEase { EasingMode = oldAlreadyGone ? EasingMode.EaseOut : EasingMode.EaseInOut };
+        var ease = oldAlreadyGone ? BlurFadeEaseOut : BlurFadeEaseInOut;
 
         var fadeIn = new DoubleAnimation { From = 0.0, To = 1.0, Duration = dur, EasingFunction = ease };
         var fadeOut = new DoubleAnimation { From = activeOpacity, To = 0.0, Duration = dur, EasingFunction = ease };

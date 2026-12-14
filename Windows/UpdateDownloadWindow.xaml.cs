@@ -13,7 +13,7 @@ public partial class UpdateDownloadWindow : Window
         Language = System.Windows.Markup.XmlLanguage.GetLanguage(Loc.GetCulture().IetfLanguageTag);
         Title = Loc.Get("update.installingTitle");
         TitleText.Text = Loc.Get("update.installingTitle");
-        StatusText.Text = Loc.Get("update.preparingDownload");
+        StatusText.Text = Loc.Get("update.preparing");
     }
 
     private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)

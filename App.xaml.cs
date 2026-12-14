@@ -414,9 +414,13 @@ public partial class App : Application
             try
             {
                 Task shutdownTask = spotlight.ShutdownAsync();
-                if (!shutdownTask.Wait(TimeSpan.FromSeconds(5)))
+                if (!WaitWithDispatcherPump(shutdownTask, TimeSpan.FromSeconds(5)))
                 {
                     RuntimeLog.Warn("SPOTLIGHT", "Timed out waiting for spotlight shutdown on exit.");
+                }
+                else
+                {
+                    shutdownTask.GetAwaiter().GetResult();
                 }
             }
             catch (Exception ex)
@@ -425,6 +429,28 @@ public partial class App : Application
             }
         }
         if (services is IDisposable disposable) disposable.Dispose();
+    }
+
+    private static bool WaitWithDispatcherPump(Task task, TimeSpan timeout)
+    {
+        if (task.IsCompleted) return true;
+
+        var dispatcher = System.Windows.Threading.Dispatcher.FromThread(Thread.CurrentThread);
+        if (dispatcher is not { HasShutdownStarted: false, HasShutdownFinished: false })
+            return task.Wait(timeout);
+
+        var frame = new System.Windows.Threading.DispatcherFrame();
+        using var timer = new System.Threading.Timer(
+            _ => dispatcher.BeginInvoke(() => frame.Continue = false),
+            null, timeout, Timeout.InfiniteTimeSpan);
+        _ = task.ContinueWith(
+            _ => dispatcher.BeginInvoke(() => frame.Continue = false),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        if (!task.IsCompleted)
+            System.Windows.Threading.Dispatcher.PushFrame(frame);
+        return task.IsCompleted;
     }
 
     protected override void OnExit(ExitEventArgs e)

@@ -320,7 +320,6 @@ public partial class SettingsWindow : Window
         IdleAutoHideDelaySlider.Value = Math.Max(IdleAutoHideDelaySlider.Minimum, _settings.IdleAutoHideDelay / 1000.0);
         IdleAutoHideDelaySlider.IsEnabled = _settings.EnableIdleAutoHide;
         IdleAutoHideDelaySlider.Opacity = _settings.EnableIdleAutoHide ? 1.0 : 0.4;
-        MusicNotifyCheck.IsChecked = _settings.ShowMusicNotifications;
         SystemNotifyCheck.IsChecked = _settings.ShowSystemNotifications;
         AutoDismissNotifyCheck.IsChecked = _settings.AutoDismissNotifications;
         bool autoDismissEnabled = _settings.ShowSystemNotifications && _settings.AutoDismissNotifications;
@@ -644,8 +643,6 @@ public partial class SettingsWindow : Window
         HideOnExclusiveFullscreenHint.Text = Loc.Get("settings.hideExclusiveFs.hint");
         HideOnWindowedFullscreenCheck.Content = Loc.Get("settings.hideWindowedFs");
         HideOnWindowedFullscreenHint.Text = Loc.Get("settings.hideWindowedFs.hint");
-        MusicNotifyCheck.Content = Loc.Get("settings.musicNotify");
-        MusicNotifyHint.Text = Loc.Get("settings.musicNotify.hint");
         SystemNotifyCheck.Content = Loc.Get("settings.systemNotify");
         SystemNotifyHint.Text = Loc.Get("settings.systemNotify.hint");
         AutoDismissNotifyCheck.Content = Loc.Get("settings.autoDismissNotify");

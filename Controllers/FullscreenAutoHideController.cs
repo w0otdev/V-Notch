@@ -1,4 +1,5 @@
 using System.Windows.Threading;
+using Microsoft.Win32;
 using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
@@ -25,11 +26,13 @@ public sealed class FullscreenAutoHideController : IDisposable
     private readonly Timer _pollTimer;
     private readonly Dispatcher _dispatcher;
     private readonly Action _applyPolledState;
+    private readonly object _timerSync = new();
     private int _pollRunning;
     private int _wakePending;
     private bool _pollActive;
+    private volatile bool _isSessionLocked;
     private bool _isHiddenByFullscreen;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public bool IsHiddenByFullscreen => _isHiddenByFullscreen;
 
@@ -51,6 +54,7 @@ public sealed class FullscreenAutoHideController : IDisposable
         _dispatcher = Dispatcher.CurrentDispatcher;
         _applyPolledState = ApplyPolledState;
         _pollTimer = new Timer(PollTimer_Tick, null, Timeout.Infinite, Timeout.Infinite);
+        SystemEvents.SessionSwitch += OnSessionSwitch;
         SyncTimerState();
     }
 
@@ -138,19 +142,46 @@ public sealed class FullscreenAutoHideController : IDisposable
 
     private void SyncTimerState()
     {
+        lock (_timerSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var settings = Volatile.Read(ref _settings);
+            bool enabled = !_isSessionLocked && (settings.HideOnExclusiveFullscreen || settings.HideOnWindowedFullscreen);
+            if (enabled == _pollActive)
+            {
+                return;
+            }
+
+            _pollActive = enabled;
+            _pollTimer.Change(enabled ? PollIntervalMs : Timeout.Infinite, enabled ? PollIntervalMs : Timeout.Infinite);
+        }
+    }
+
+    private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
+    {
         if (_disposed)
         {
             return;
         }
 
-        bool enabled = _settings.HideOnExclusiveFullscreen || _settings.HideOnWindowedFullscreen;
-        if (enabled == _pollActive)
+        if (e.Reason == SessionSwitchReason.SessionLock)
         {
-            return;
+            _isSessionLocked = true;
+            SyncTimerState();
         }
-
-        _pollActive = enabled;
-        _pollTimer.Change(enabled ? PollIntervalMs : Timeout.Infinite, enabled ? PollIntervalMs : Timeout.Infinite);
+        else if (e.Reason == SessionSwitchReason.SessionUnlock)
+        {
+            _isSessionLocked = false;
+            SyncTimerState();
+            if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+            {
+                _dispatcher.BeginInvoke(DispatcherPriority.Background, _applyPolledState);
+            }
+        }
     }
 
     private void PollTimer_Tick(object? state)
@@ -209,14 +240,19 @@ public sealed class FullscreenAutoHideController : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_timerSync)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _pollActive = false;
+            _pollTimer.Dispose();
         }
 
-        _disposed = true;
-        _pollActive = false;
-        _pollTimer.Dispose();
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         _coordinator.Dispose();
     }
 }

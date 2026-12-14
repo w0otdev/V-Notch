@@ -138,6 +138,9 @@ public partial class SettingsWindow
         DetachSearchObservers();
         _editSession.Dispose();
         _perfPresetSession.Dispose();
+        _seenTraySettings.Dispose();
+        ResetProgressiveBlurElements(isMenuList: true);
+        ResetProgressiveBlurElements(isMenuList: false);
         StopAndDisposeTagTimer(ClearLogButton);
         StopAndDisposeTagTimer(ClearSpotlightHistoryButton);
         StopAndDisposeTagTimer(BackupStatusText);

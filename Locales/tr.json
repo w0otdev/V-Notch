@@ -1289,9 +1289,17 @@
   "network.turnOffWifi": "Wi-Fi’yi Kapat",
   "network.clickToEnable": "Kapalı · Açmak için tıklayın",
   "network.clickToDisable": "Açık · Kapatmak için tıklayın",
-  "bluetooth.menu.devices": "Devices",
-  "bluetooth.menu.loading": "Checking…",
-  "bluetooth.menu.empty": "No connected wireless devices.",
-  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
-  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
+  "bluetooth.menu.devices": "Cihazlar",
+  "bluetooth.menu.loading": "Kontrol ediliyor…",
+  "bluetooth.menu.empty": "Bağlı kablosuz cihaz yok.",
+  "bluetooth.menu.noAdapter": "Kullanılabilir Bluetooth bağdaştırıcısı yok.",
+  "bluetooth.menu.changeFailed": "Bluetooth değiştirilemedi. Windows Bluetooth ayarlarını kontrol edin.",
+  "common.new": "YENİ",
+  "common.close": "Kapat",
+  "setup.uninstall.invalidDir": "Bu klasör geçerli bir V-Notch kurulumu içermiyor.",
+  "settings.translation.modelDownloadProgress": "Model indirme ilerlemesi",
+  "media.nowPlaying": "Şimdi çalıyor",
+  "media.noMedia": "Çalan medya yok",
+  "media.unknownArtist": "Bilinmeyen sanatçı",
+  "update.preparingDownload": "İndirme hazırlanıyor..."
 }

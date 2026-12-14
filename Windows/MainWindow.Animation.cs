@@ -1040,7 +1040,6 @@ public partial class MainWindow
         }
 
         CollapsedContent.Effect = null;
-        CollapsedContent.Effect = null;
         MusicCompactContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
         MusicCompactContentBlur.Radius = 0;
 
@@ -1964,7 +1963,6 @@ public partial class MainWindow
 
         ExpandedContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
         ExpandedContentBlur.Radius = 0;
-        CollapsedContent.Effect = null;
         CollapsedContent.Effect = null;
         MusicCompactContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
         MusicCompactContentBlur.Radius = 0;

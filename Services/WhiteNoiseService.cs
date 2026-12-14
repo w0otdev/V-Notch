@@ -25,7 +25,7 @@ internal static class WhiteNoiseService
 
     internal const float DefaultVolume = 0.3f;
     private const int NoneKind = -1;
-    private const int FailurePollIntervalMs = 100;
+    private const int FailurePollIntervalMs = 500;
     private const string NoiseFailedEventKind = "audioNoisePlaybackFailed";
 
     private static readonly object Sync = new();
@@ -355,7 +355,7 @@ internal static class WhiteNoiseService
 
         var cts = new CancellationTokenSource();
         _watcherCts = cts;
-        _ = Task.Run(() => WatchFailureEventsAsync(cts.Token));
+        _ = Task.Run(() => WatchFailureEventsAsync(cts));
     }
 
     private static void StopFailureWatcherLocked()
@@ -367,12 +367,19 @@ internal static class WhiteNoiseService
             return;
         }
 
-        cts.Cancel();
-        cts.Dispose();
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already completed and disposed by WatchFailureEventsAsync.
+        }
     }
 
-    private static async Task WatchFailureEventsAsync(CancellationToken token)
+    private static async Task WatchFailureEventsAsync(CancellationTokenSource cts)
     {
+        CancellationToken token = cts.Token;
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(FailurePollIntervalMs));
@@ -402,6 +409,14 @@ internal static class WhiteNoiseService
         catch (OperationCanceledException)
         {
             // Normal shutdown when playback stops or service shuts down.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Normal shutdown if cancelled/disposed concurrently.
+        }
+        finally
+        {
+            cts.Dispose();
         }
     }
 

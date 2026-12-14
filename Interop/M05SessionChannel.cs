@@ -20,6 +20,7 @@ internal sealed class M05SessionChannel : IDisposable
     private CancellationTokenSource? _pumpCts;
     private Task? _pumpTask;
     private nint _wakeHwnd;
+    private bool _backgroundPumpEnabled = true;
     private bool _disposed;
 
     internal M05SessionChannel()
@@ -39,6 +40,7 @@ internal sealed class M05SessionChannel : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             _handlers.Add(handler);
             _handlerSnapshot = [.. _handlers];
+            _backgroundPumpEnabled = requireBackgroundPump;
             if (requireBackgroundPump && _wakeHwnd == 0)
             {
                 EnsurePumpLocked();
@@ -46,6 +48,35 @@ internal sealed class M05SessionChannel : IDisposable
         }
 
         return new Subscription(this, handler);
+    }
+
+    internal void SetBackgroundPumpEnabled(bool enabled)
+    {
+        CancellationTokenSource? stopCts = null;
+        lock (_gate)
+        {
+            if (_disposed || _backgroundPumpEnabled == enabled)
+            {
+                return;
+            }
+
+            _backgroundPumpEnabled = enabled;
+            if (enabled)
+            {
+                if (_wakeHwnd == 0 && _handlers.Count > 0)
+                {
+                    EnsurePumpLocked();
+                }
+            }
+            else
+            {
+                stopCts = _pumpCts;
+                _pumpCts = null;
+                _pumpTask = null;
+            }
+        }
+
+        stopCts?.Cancel();
     }
 
     internal void AttachWakeHwnd(nint hwnd)
@@ -67,7 +98,7 @@ internal sealed class M05SessionChannel : IDisposable
                 _pumpTask = null;
                 shouldDrain = _handlers.Count > 0;
             }
-            else if (_handlers.Count > 0)
+            else if (_backgroundPumpEnabled && _handlers.Count > 0)
             {
                 EnsurePumpLocked();
             }

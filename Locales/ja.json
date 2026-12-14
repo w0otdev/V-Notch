@@ -1289,9 +1289,17 @@
   "network.turnOffWifi": "Wi-Fi をオフにする",
   "network.clickToEnable": "オフ · クリックで有効化",
   "network.clickToDisable": "オン · クリックで無効化",
-  "bluetooth.menu.devices": "Devices",
-  "bluetooth.menu.loading": "Checking…",
-  "bluetooth.menu.empty": "No connected wireless devices.",
-  "bluetooth.menu.noAdapter": "No Bluetooth adapter is available.",
-  "bluetooth.menu.changeFailed": "Could not change Bluetooth. Check Windows Bluetooth settings."
+  "bluetooth.menu.devices": "デバイス",
+  "bluetooth.menu.loading": "確認中…",
+  "bluetooth.menu.empty": "接続されたワイヤレスデバイスはありません。",
+  "bluetooth.menu.noAdapter": "利用可能な Bluetooth アダプターがありません。",
+  "bluetooth.menu.changeFailed": "Bluetooth を変更できませんでした。Windows の Bluetooth 設定を確認してください。",
+  "common.new": "新着",
+  "common.close": "閉じる",
+  "setup.uninstall.invalidDir": "このフォルダーには有効な V-Notch のインストールが含まれていません。",
+  "settings.translation.modelDownloadProgress": "モデルのダウンロード進捗",
+  "media.nowPlaying": "再生中",
+  "media.noMedia": "再生中のメディアはありません",
+  "media.unknownArtist": "不明なアーティスト",
+  "update.preparingDownload": "ダウンロードを準備中..."
 }
