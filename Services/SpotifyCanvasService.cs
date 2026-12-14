@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using VNotch.Interop;
 
@@ -14,7 +13,7 @@ public sealed class SpotifyCanvasService : IDisposable
     private readonly NetworkPrivacy _privacy;
     private readonly SpotifyCanvasSafeHandle _handle;
     private readonly IDisposable _subscription;
-    private readonly ConcurrentDictionary<ulong, TaskCompletionSource<Uri?>> _pendingJobs = new();
+    private readonly M10JobTracker<Uri, object?> _jobs = new();
     private CanvasMemoryStream? _playback;
     private int _disposed;
 
@@ -49,9 +48,8 @@ public sealed class SpotifyCanvasService : IDisposable
             return null;
         }
 
-        var tcs = new TaskCompletionSource<Uri?>(TaskCreationOptions.RunContinuationsAsynchronously);
         long durationMs = duration > TimeSpan.Zero ? (long)duration.TotalMilliseconds : 0;
-        ulong jobId = M10SessionChannel.Shared.SubmitJob(
+        Uri? remote = await _jobs.RunJobAsync(
             () =>
             {
                 lock (_handleLock)
@@ -70,58 +68,38 @@ public sealed class SpotifyCanvasService : IDisposable
                         featureEnabled: canvasAllowed);
                 }
             },
-            id => _pendingJobs[id] = tcs);
-
-        if (jobId == 0)
+            null,
+            cancellationToken,
+            M10SessionChannel.JobTimeout,
+            "CANVAS",
+            "Timed out waiting for Canvas completion.").ConfigureAwait(false);
+        if (remote == null) return null;
+        if (remote.Scheme != Uri.UriSchemeHttps || remote.Host != "canvaz.scdn.co" ||
+            !remote.IsDefaultPort || !string.IsNullOrEmpty(remote.UserInfo))
         {
-            return null;
+            throw new InvalidOperationException("Canvas lookup returned an untrusted media URL.");
         }
 
-        M10SessionChannel.Shared.DrainEvents();
-
-        using CancellationTokenRegistration reg = cancellationToken.Register(() =>
+        using var permitted = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+            _privacy.Acquire(NetworkFeature.Canvas));
+        byte[] video = await DownloadSafeHandle.DownloadAsync(remote.AbsoluteUri, 15000, MaxVideoBytes,
+            permitted.Token).ConfigureAwait(false);
+        permitted.Token.ThrowIfCancellationRequested();
+        var playback = new CanvasMemoryStream(video);
+        CanvasMemoryStream? previous;
+        lock (_handleLock)
         {
-            if (_pendingJobs.TryRemove(jobId, out TaskCompletionSource<Uri?>? pending))
+            if (Volatile.Read(ref _disposed) != 0 || permitted.IsCancellationRequested)
             {
-                pending.TrySetCanceled(cancellationToken);
+                playback.Dispose();
+                permitted.Token.ThrowIfCancellationRequested();
+                return null;
             }
-        });
-
-        try
-        {
-            Uri? remote = await tcs.Task.ConfigureAwait(false);
-            if (remote == null) return null;
-            if (remote.Scheme != Uri.UriSchemeHttps || remote.Host != "canvaz.scdn.co" ||
-                !remote.IsDefaultPort || !string.IsNullOrEmpty(remote.UserInfo))
-            {
-                throw new InvalidOperationException("Canvas lookup returned an untrusted media URL.");
-            }
-
-            using var permitted = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
-                _privacy.Acquire(NetworkFeature.Canvas));
-            byte[] video = await DownloadSafeHandle.DownloadAsync(remote.AbsoluteUri, 15000, MaxVideoBytes,
-                permitted.Token).ConfigureAwait(false);
-            permitted.Token.ThrowIfCancellationRequested();
-            var playback = new CanvasMemoryStream(video);
-            CanvasMemoryStream? previous;
-            lock (_handleLock)
-            {
-                if (Volatile.Read(ref _disposed) != 0 || permitted.IsCancellationRequested)
-                {
-                    playback.Dispose();
-                    permitted.Token.ThrowIfCancellationRequested();
-                    return null;
-                }
-                previous = _playback;
-                _playback = playback;
-            }
-            previous?.Dispose();
-            return playback.Source;
+            previous = _playback;
+            _playback = playback;
         }
-        finally
-        {
-            _pendingJobs.TryRemove(jobId, out _);
-        }
+        previous?.Dispose();
+        return playback.Source;
     }
 
     public void ClearCache()
@@ -154,13 +132,7 @@ public sealed class SpotifyCanvasService : IDisposable
         }
 
         _subscription.Dispose();
-        foreach (KeyValuePair<ulong, TaskCompletionSource<Uri?>> entry in _pendingJobs)
-        {
-            if (_pendingJobs.TryRemove(entry.Key, out TaskCompletionSource<Uri?>? pending))
-            {
-                pending.TrySetCanceled();
-            }
-        }
+        _jobs.CancelAll(setCanceled: true);
 
         lock (_handleLock)
         {
@@ -177,12 +149,8 @@ public sealed class SpotifyCanvasService : IDisposable
             return;
         }
 
-        if (!root.TryGetProperty("job_id", out JsonElement jobProp) || !jobProp.TryGetUInt64(out ulong jobId))
-        {
-            return;
-        }
-
-        if (!_pendingJobs.TryRemove(jobId, out TaskCompletionSource<Uri?>? tcs))
+        if (!M10JobTracker<Uri, object?>.TryReadJobId(root, out ulong jobId) ||
+            !_jobs.TryTake(jobId, out var pending))
         {
             return;
         }
@@ -195,6 +163,6 @@ public sealed class SpotifyCanvasService : IDisposable
             uri = parsed;
         }
 
-        tcs.TrySetResult(uri);
+        pending.Tcs.TrySetResult(uri);
     }
 }
