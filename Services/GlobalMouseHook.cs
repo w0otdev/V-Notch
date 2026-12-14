@@ -44,15 +44,39 @@ public static class InputMonitorService
         }
 
         source.Dispatcher.VerifyAccess();
+        if (_primarySource != null)
+        {
+            _primarySource.Disposed -= PrimarySource_Disposed;
+        }
+
         _primarySource = source;
+        _primarySource.Disposed += PrimarySource_Disposed;
         UpdateSource();
     }
 
     public static void Stop()
     {
         _primarySource?.Dispatcher.VerifyAccess();
-        _primarySource = null;
+        if (_primarySource != null)
+        {
+            _primarySource.Disposed -= PrimarySource_Disposed;
+            _primarySource = null;
+        }
+
         UpdateSource();
+    }
+
+    private static void PrimarySource_Disposed(object? sender, EventArgs e)
+    {
+        if (sender is HwndSource disposedSource)
+        {
+            disposedSource.Disposed -= PrimarySource_Disposed;
+            if (ReferenceEquals(_primarySource, disposedSource))
+            {
+                _primarySource = null;
+                UpdateSource();
+            }
+        }
     }
 
     internal static bool SetExcludedWindow(IntPtr excludedHwnd)

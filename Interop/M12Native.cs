@@ -645,7 +645,7 @@ internal static unsafe partial class M12Native
         };
         byte shouldSubmit = 0;
         int rc = vn_glass_should_submit_frame_v2(&req, &shouldSubmit);
-        return rc != (int)NativeStatus.Ok || shouldSubmit != 0;
+        return rc == (int)NativeStatus.Ok && shouldSubmit != 0;
     }
 
     internal static bool TryComputeCaptureIntervalMs(
@@ -682,7 +682,9 @@ internal static unsafe partial class M12Native
     }
 
     internal static void ComputeSquircleLut(double power, int segments, double* outPowCos, double* outPowSin) =>
-        _ = vn_glass_compute_squircle_lut_v2(power, segments, outPowCos, outPowSin);
+        NativeResult.RequireSuccess(
+            vn_glass_compute_squircle_lut_v2(power, segments, outPowCos, outPowSin),
+            nameof(vn_glass_compute_squircle_lut_v2));
 
     internal static void BuildRefractionLut(
         double fPower,
@@ -988,8 +990,8 @@ internal static unsafe partial class M12Native
 
     internal static bool ReadSystemTransparencySetting()
     {
-        byte enabled = 1;
-        return vn_glass_binder_read_system_transparency_v2(&enabled) != (int)NativeStatus.Ok || enabled != 0;
+        byte enabled = 0;
+        return vn_glass_binder_read_system_transparency_v2(&enabled) == (int)NativeStatus.Ok && enabled != 0;
     }
 
     internal static bool AdvanceInteraction(ref VnGlassInteractionStateV2 state, double deltaTime)

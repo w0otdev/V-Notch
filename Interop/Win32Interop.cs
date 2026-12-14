@@ -193,7 +193,13 @@ internal static unsafe partial class Win32Interop
 
     public static uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId)
     {
-        NativeGetWindowThreadProcessId(hWnd, out lpdwProcessId, out uint threadId);
+        int rc = NativeGetWindowThreadProcessId(hWnd, out lpdwProcessId, out uint threadId);
+        if (rc != (int)NativeStatus.Ok)
+        {
+            lpdwProcessId = 0;
+            return 0;
+        }
+
         return threadId;
     }
 
@@ -236,8 +242,8 @@ internal static unsafe partial class Win32Interop
 
     public static int DwmSetWindowAttributeInt(IntPtr hwnd, int dwAttribute, ref int pvAttribute)
     {
-        NativeDwmSetWindowAttributeInt(hwnd, dwAttribute, pvAttribute, out int hresult);
-        return hresult;
+        int rc = NativeDwmSetWindowAttributeInt(hwnd, dwAttribute, pvAttribute, out int hresult);
+        return rc == (int)NativeStatus.Ok ? hresult : unchecked((int)0x80004005);
     }
 
     public static bool DestroyIcon(IntPtr hIcon) => NativeDestroyIcon(hIcon) == 0;

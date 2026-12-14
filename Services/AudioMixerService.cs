@@ -473,8 +473,9 @@ public sealed class AudioMixerService : IDisposable
             {
                 return iconResolver(exePath ?? string.Empty, pid);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                RuntimeLog.Debug("AUDIO-MIXER", $"Custom icon resolver failed for '{exePath}': {ex.GetType().Name}");
                 return null;
             }
         }
@@ -488,8 +489,9 @@ public sealed class AudioMixerService : IDisposable
         {
             return FileIconProvider.GetAppIcon(exePath, small: true);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            RuntimeLog.Debug("AUDIO-MIXER", $"File icon lookup failed for '{exePath}': {ex.GetType().Name}");
             return null;
         }
     }

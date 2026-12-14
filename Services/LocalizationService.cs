@@ -35,9 +35,10 @@ public static class Loc
             {
                 _ = _handle.FindTranslations("a");
             }
-            catch
+            catch (Exception ex)
             {
                 // Best-effort prewarm; the next lookup retries automatically.
+                RuntimeLog.Debug("LOC", $"Translation index prewarm skipped: {ex.GetType().Name}");
             }
         });
 
@@ -90,8 +91,9 @@ public static class Loc
         {
             return string.Format(GetCulture(), template, args);
         }
-        catch
+        catch (FormatException ex)
         {
+            RuntimeLog.Warn("LOC", $"Invalid localization format for key '{key}': {ex.Message}");
             return template;
         }
     }
@@ -138,8 +140,9 @@ public static class Loc
             var info = new FileInfo(filePath);
             return info.Exists && info.Length > 0 && info.Length <= MaxExternalLocaleFileBytes;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or System.Security.SecurityException)
         {
+            RuntimeLog.Debug("LOC", $"External locale file rejected ('{filePath}'): {ex.GetType().Name}");
             return false;
         }
     }
@@ -155,9 +158,10 @@ public static class Loc
             {
                 return CultureInfo.GetCultureInfo(cultureTag);
             }
-            catch
+            catch (CultureNotFoundException ex)
             {
                 // Fall back to en-US when an external community file specifies an invalid culture tag.
+                RuntimeLog.Debug("LOC", $"Invalid culture tag '{cultureTag}', falling back to en-US: {ex.Message}");
             }
         }
 
