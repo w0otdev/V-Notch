@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
@@ -389,6 +390,29 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         Update(13, Guid.Empty, false, M08Postcard.EncodeIds(ids), static bytes => bytes[0] != 0);
 
     private delegate T DecodeResponse<T>(ReadOnlySpan<byte> bytes);
+
+    internal uint UpdateMany(
+        IReadOnlyList<Guid> ids,
+        bool? pinned = null,
+        bool? archived = null,
+        IReadOnlyList<string>? replaceGroups = null,
+        string? addGroup = null,
+        bool demotePersonal = false)
+    {
+        byte[] payload = M08Postcard.EncodeBatchEntryUpdate(
+            ids,
+            pinned,
+            archived,
+            replaceGroups,
+            addGroup,
+            demotePersonal);
+        return Update(
+            10,
+            Guid.Empty,
+            false,
+            payload,
+            static bytes => bytes.Length >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : 0u);
+    }
 
     internal byte[] Update(uint op, Guid id, bool flag, ReadOnlySpan<byte> payload) =>
         Update(op, id, flag, payload, static bytes => bytes.ToArray());

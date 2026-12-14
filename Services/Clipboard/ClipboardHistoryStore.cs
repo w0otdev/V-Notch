@@ -343,27 +343,25 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         bool? pinned = null,
         bool? archived = null,
         string? addGroup = null,
-        IEnumerable<string>? groups = null)
+        IEnumerable<string>? groups = null,
+        bool demotePersonal = false)
     {
         Guid[] idArray = ids.ToArray();
         if (idArray.Length == 0) return Task.CompletedTask;
         string[]? groupArray = groups?.ToArray();
         string? normalizedAddGroup = string.IsNullOrEmpty(addGroup) ? null : addGroup;
-        if (!pinned.HasValue && !archived.HasValue && groupArray == null && normalizedAddGroup == null)
+        if (!pinned.HasValue && !archived.HasValue && groupArray == null && normalizedAddGroup == null && !demotePersonal)
             return Task.CompletedTask;
 
         return RunWrite(() =>
         {
-            byte[] payload = M08Postcard.EncodeBatchEntryUpdate(
+            uint mutated = EnsureOpen().UpdateMany(
                 idArray,
                 pinned,
                 archived,
                 groupArray,
-                normalizedAddGroup);
-            byte[] resp = EnsureOpen().Update(10, Guid.Empty, false, payload);
-            uint mutated = resp.Length >= 4
-                ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(resp)
-                : 0u;
+                normalizedAddGroup,
+                demotePersonal);
             if (mutated > 0) NotifyStoreMutated();
         });
     }
@@ -522,7 +520,27 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         }, cancellation);
     }
 
-    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+    public void Dispose()
+    {
+        ValueTask disposeTask = DisposeAsync();
+        if (disposeTask.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        Task task = disposeTask.AsTask();
+        try
+        {
+            if (!Task.Run(async () => await task.ConfigureAwait(false)).Wait(TimeSpan.FromSeconds(5)))
+            {
+                RuntimeLog.Warn("CLIPBOARD-STORE", "Timed out waiting for clipboard store disposal.");
+            }
+        }
+        catch (AggregateException ex)
+        {
+            RuntimeLog.Error("CLIPBOARD-STORE", ex.GetBaseException(), "Clipboard store disposal failed");
+        }
+    }
 
     public ValueTask DisposeAsync()
     {

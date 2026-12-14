@@ -69,7 +69,8 @@ internal static class M08Postcard
         bool? pinned,
         bool? archived,
         IReadOnlyList<string>? replaceGroups,
-        string? addGroup)
+        string? addGroup,
+        bool demotePersonal = false)
     {
         var writer = new Writer();
         writer.WriteGuidList(ids);
@@ -77,6 +78,7 @@ internal static class M08Postcard
         writer.WriteOptionBool(archived);
         writer.WriteOptionStringList(replaceGroups);
         writer.WriteOptionString(addGroup);
+        writer.WriteBool(demotePersonal);
         return writer.ToArray();
     }
 

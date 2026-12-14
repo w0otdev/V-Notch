@@ -117,20 +117,27 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
             await Store.KeepClipboardExportsAsync(_clipboardExportPaths).ConfigureAwait(false);
             try { await Store.InitializeAsync().ConfigureAwait(false); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            { Report("clipboard.saveError"); }
+            {
+                RuntimeLog.Error("CLIPBOARD", $"Store initialization failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
+                Report("clipboard.saveError");
+            }
             await foreach (var pending in _captures.Reader.ReadAllAsync().ConfigureAwait(false))
             {
                 try { await ImportAsync(await pending.ConfigureAwait(false)).ConfigureAwait(false); }
                 catch (Exception ex)
                 {
-                    RuntimeLog.Error("CLIPBOARD", ex.GetType().Name);
+                    RuntimeLog.Error("CLIPBOARD", $"Capture commit failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
                     Report("clipboard.saveError");
                 }
                 finally { _captureSlots.Release(); }
             }
         }
         catch (ObjectDisposedException) { /* Intentionally ignored. */ }
-        catch (Exception ex) { RuntimeLog.Error("CLIPBOARD", ex.GetType().Name); Report("clipboard.error"); }
+        catch (Exception ex)
+        {
+            RuntimeLog.Error("CLIPBOARD", $"Consume loop failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
+            Report("clipboard.error");
+        }
     }
 
     public void NotifyClipboardUpdated()
@@ -218,7 +225,7 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
                 {
                     // Passive monitoring must not interrupt the user with a copy error.
                     // A later clipboard update starts a fresh capture automatically.
-                    RuntimeLog.Error("CLIPBOARD", ex.GetType().Name);
+                    RuntimeLog.Error("CLIPBOARD", $"Passive capture failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
                     return;
                 }
             }
@@ -413,7 +420,10 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
                         throw new InvalidOperationException("Clipboard is unavailable or Personal is locked.");
                     data.SetImage(bitmap);
                 }
-                finally { if (entry.IsPersonal || Store.GetEntry(entry.Id)?.IsPersonal != false) System.Security.Cryptography.CryptographicOperations.ZeroMemory(png); }
+                finally
+                {
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(png);
+                }
             }
             else
             {
@@ -511,6 +521,12 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
                 if (_disposed || personal && !Store.IsPersonalUnlocked)
                     throw new InvalidOperationException("Clipboard is unavailable or Personal is locked.");
             });
+            // Re-verify under _clipboardWriteGate in case LockPersonalAsync flipped unlock state during SetDataObject.
+            if (_disposed || personal && !Store.IsPersonalUnlocked)
+            {
+                ClearPersonalClipboard();
+                throw new InvalidOperationException("Clipboard is unavailable or Personal is locked.");
+            }
         }
         finally
         {
@@ -568,27 +584,53 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
                 await Store.MovePersonalAsync(entries[i].Id, true);
             return;
         }
+        bool demotePersonal = false;
         var ids = new Guid[entries.Count];
         for (int i = 0; i < entries.Count; i++)
         {
-            if (entries[i].IsPersonal)
-                await Store.MovePersonalAsync(entries[i].Id, false);
+            demotePersonal |= entries[i].IsPersonal;
             ids[i] = entries[i].Id;
         }
-        if (category == "Pin") await Store.UpdateManyAsync(ids, pinned: true);
-        else if (category == "Archive") await Store.UpdateManyAsync(ids, archived: true);
-        else if (Store.IsLabel(category)) await Store.UpdateManyAsync(ids, archived: false, addGroup: category);
-        else if (category == "All") await Store.UpdateManyAsync(ids, archived: false);
+        if (category == "Pin") await Store.UpdateManyAsync(ids, pinned: true, demotePersonal: demotePersonal);
+        else if (category == "Archive") await Store.UpdateManyAsync(ids, archived: true, demotePersonal: demotePersonal);
+        else if (Store.IsLabel(category)) await Store.UpdateManyAsync(ids, archived: false, addGroup: category, demotePersonal: demotePersonal);
+        else if (category == "All") await Store.UpdateManyAsync(ids, archived: false, demotePersonal: demotePersonal);
     }
 
     public async Task LockPersonalAsync()
     {
         var pending = Store.LockPersonalAsync();
-        ClearPersonalClipboard();
+        await _clipboardWriteGate.WaitAsync();
+        try
+        {
+            if (_dispatcher.CheckAccess())
+                ClearPersonalClipboard();
+            else if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+            {
+                try { await _dispatcher.InvokeAsync(ClearPersonalClipboard, DispatcherPriority.Send).Task; }
+                catch (OperationCanceledException) when (_dispatcher.HasShutdownStarted)
+                {
+                    _personalClipboardSequence = 0;
+                    ReleaseClipboardExports();
+                }
+            }
+            else
+            {
+                _personalClipboardSequence = 0;
+                ReleaseClipboardExports();
+            }
+        }
+        finally
+        {
+            _clipboardWriteGate.Release();
+        }
         PersonalLocked?.Invoke();
         try { await pending; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
-        { Report("clipboard.error"); }
+        {
+            RuntimeLog.Error("CLIPBOARD", $"LockPersonalAsync failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
+            Report("clipboard.error");
+        }
     }
     private void SessionSwitch(object sender, SessionSwitchEventArgs e)
     {
@@ -677,16 +719,42 @@ public sealed class ClipboardHistoryController : IDisposable, IAsyncDisposable
     private void ClearPersonalClipboard()
     {
         if (_personalClipboardSequence == 0) return;
-        if (_personalClipboardSequence != 0 && GetClipboardSequenceNumber() == _personalClipboardSequence)
+        if (GetClipboardSequenceNumber() == _personalClipboardSequence)
         {
             try { System.Windows.Clipboard.Clear(); }
-            catch (ExternalException) { Report("clipboard.error"); }
+            catch (ExternalException ex)
+            {
+                RuntimeLog.Error("CLIPBOARD", $"ClearPersonalClipboard failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
+                Report("clipboard.error");
+            }
         }
         _personalClipboardSequence = 0;
         ReleaseClipboardExports();
     }
     private void Dispatch(Action action) { if (!_disposed) _dispatcher.BeginInvoke(DispatcherPriority.Background, action); }
-    public void Dispose() => DisposeAsync().AsTask().SafeFireAndForget("CLIPBOARD-DISPOSE");
+    public void Dispose()
+    {
+        Task disposeTask = DisposeAsync().AsTask();
+        if (disposeTask.IsCompleted)
+        {
+            if (disposeTask.IsFaulted && disposeTask.Exception is { } fault)
+                RuntimeLog.Error("CLIPBOARD-DISPOSE", fault.GetBaseException(), "Clipboard controller disposal failed");
+            return;
+        }
+
+        try
+        {
+            if (!disposeTask.Wait(TimeSpan.FromSeconds(3)))
+            {
+                RuntimeLog.Warn("CLIPBOARD-DISPOSE", "Timed out waiting for clipboard controller disposal.");
+                disposeTask.SafeFireAndForget("CLIPBOARD-DISPOSE");
+            }
+        }
+        catch (AggregateException ex)
+        {
+            RuntimeLog.Error("CLIPBOARD-DISPOSE", ex.GetBaseException(), "Clipboard controller disposal failed");
+        }
+    }
 
     public ValueTask DisposeAsync()
     {

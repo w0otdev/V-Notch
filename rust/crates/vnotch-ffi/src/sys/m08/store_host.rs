@@ -1678,4 +1678,20 @@ mod tests {
         host.delete_batch(0, vec![image_id]).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn batch_entry_update_postcard_decodes_trailing_demote_personal_bool() {
+        // Matches M08Postcard.EncodeBatchEntryUpdate([], null, null, null, null, demotePersonal: true).
+        let wire = [0u8, 0, 0, 0, 0, 1];
+        let decoded: BatchEntryUpdate = postcard::from_bytes(&wire).unwrap();
+        assert!(matches!(decoded.ids.as_slice(), []));
+        assert!(decoded.demote_personal);
+
+        let batch = postcard::to_allocvec(&BatchEntryUpdate {
+            demote_personal: true,
+            ..BatchEntryUpdate::default()
+        })
+        .unwrap();
+        assert_eq!(batch, wire);
+    }
 }

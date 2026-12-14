@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use aes_gcm::aead::inout::InOutBuf;
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Nonce, Tag};
+use parking_lot::RwLock;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::VnCoreError;
@@ -45,7 +46,7 @@ pub struct RecordLog {
     abs_root: Option<PathBuf>,
     protector: Arc<dyn SecretProtector>,
     replacer: Option<Arc<dyn FileReplacer>>,
-    cipher: Option<Aes256Gcm>,
+    cipher: RwLock<Option<Aes256Gcm>>,
     encrypted_seen: bool,
     scratch: Zeroizing<Vec<u8>>,
 }
@@ -64,7 +65,7 @@ impl RecordLog {
             abs_root,
             protector,
             replacer,
-            cipher: None,
+            cipher: RwLock::new(None),
             encrypted_seen: false,
             scratch: Zeroizing::new(Vec::with_capacity(8192)),
         }
@@ -111,7 +112,7 @@ impl RecordLog {
 
     /// Preloads `.history-key.dpapi` if present so concurrent `read_shared` calls avoid DPAPI unprotect.
     pub fn warm_cipher_if_present(&mut self) {
-        if self.cipher.is_none() && self.root.join(".history-key.dpapi").exists() {
+        if self.cipher.get_mut().is_none() && self.root.join(".history-key.dpapi").exists() {
             let _ = self.ensure_cipher(false);
         }
     }
@@ -153,13 +154,20 @@ impl RecordLog {
         let (prefix_len, size) = prefix_and_size;
         let header = parse_header(&scratch[..prefix_len], size)?;
         let candidates = ordered_commits(&header, size)?;
-        if let Some(cipher) = self.cipher.as_ref() {
+        if let Some(cipher) = self.cipher.read().as_ref() {
             return read_first_valid_commit(file, scratch, cipher, (&header, candidates));
         }
-        let secret = self.load_or_create_key_bytes(&self.root.join(".history-key.dpapi"), false)?;
-        let cipher = Aes256Gcm::new_from_slice(&*secret)
-            .map_err(|_| VnCoreError::Failure("invalid AES-256 history key".to_owned()))?;
-        read_first_valid_commit(file, scratch, &cipher, (&header, candidates))
+        let mut guard = self.cipher.write();
+        let cipher = if let Some(c) = guard.as_ref() {
+            c
+        } else {
+            let secret =
+                self.load_or_create_key_bytes(&self.root.join(".history-key.dpapi"), false)?;
+            let c = Aes256Gcm::new_from_slice(&*secret)
+                .map_err(|_| VnCoreError::Failure("invalid AES-256 history key".to_owned()))?;
+            guard.insert(c)
+        };
+        read_first_valid_commit(file, scratch, cipher, (&header, candidates))
     }
 
     /// Reads and authenticates a record into `out_plain` (reusing caller buffer).
@@ -234,6 +242,7 @@ impl RecordLog {
         self.ensure_cipher(false)?;
         let cipher = self
             .cipher
+            .get_mut()
             .as_ref()
             .ok_or_else(|| VnCoreError::Failure("cipher uninitialized".to_owned()))?;
         read_first_valid_commit(&mut file, &mut self.scratch, cipher, (&header, candidates))
@@ -366,6 +375,7 @@ impl RecordLog {
             .map_err(|e| VnCoreError::Failure(format!("read existing commit: {e}")))?;
         let cipher = self
             .cipher
+            .get_mut()
             .as_ref()
             .ok_or_else(|| VnCoreError::Failure("cipher uninitialized".to_owned()))?;
         let res = decrypt_record_slice(cipher, header, commit, &mut self.scratch[..commit_size]);
@@ -473,6 +483,7 @@ impl RecordLog {
         let aad = build_record_aad(&header.file_id, RECORD_MAGIC, plain_len_u32, next_gen);
         let cipher = self
             .cipher
+            .get_mut()
             .as_ref()
             .ok_or_else(|| VnCoreError::Failure("cipher uninitialized".to_owned()))?;
         let nonce = Nonce::try_from(nonce_bytes.as_slice())
@@ -497,14 +508,14 @@ impl RecordLog {
     }
 
     fn ensure_cipher(&mut self, allow_create: bool) -> Result<(), VnCoreError> {
-        if self.cipher.is_some() {
+        if self.cipher.get_mut().is_some() {
             return Ok(());
         }
         let key_path = self.root.join(".history-key.dpapi");
         let secret = self.load_or_create_key_bytes(&key_path, allow_create)?;
         let cipher = Aes256Gcm::new_from_slice(&*secret)
             .map_err(|_| VnCoreError::Failure("invalid AES-256 history key".to_owned()))?;
-        self.cipher = Some(cipher);
+        *self.cipher.get_mut() = Some(cipher);
         Ok(())
     }
 
@@ -994,6 +1005,45 @@ mod tests {
             log.read(&legacy_path, false).unwrap(),
             RecordReadStatus::Authenticated(br#"{"Id":3}"#.to_vec())
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn read_shared_caches_dpapi_cipher_without_repeated_unprotect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProtector(AtomicUsize);
+        impl SecretProtector for CountingProtector {
+            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+                Ok(plaintext.iter().map(|b| b ^ 0xA5).collect())
+            }
+            fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(ciphertext.iter().map(|b| b ^ 0xA5).collect())
+            }
+        }
+
+        let mut nonce = [0u8; 8];
+        fill_random(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!("vnotch-rec-cache-{}", hex_8(nonce)));
+        let item_dir = root.join("items").join("00000000000000000000000000000003");
+        fs::create_dir_all(&item_dir).unwrap();
+        let rec_path = item_dir.join("entry.json");
+        let protector = Arc::new(CountingProtector(AtomicUsize::new(0)));
+        let mut writer = RecordLog::new(root.clone(), protector.clone(), None);
+        writer.append(&rec_path, br#"{"Id":4}"#).unwrap();
+
+        let cold_reader = RecordLog::new(root.clone(), protector.clone(), None);
+        assert_eq!(
+            cold_reader.read_shared(&rec_path).unwrap(),
+            RecordReadStatus::Authenticated(br#"{"Id":4}"#.to_vec())
+        );
+        assert_eq!(
+            cold_reader.read_shared(&rec_path).unwrap(),
+            RecordReadStatus::Authenticated(br#"{"Id":4}"#.to_vec())
+        );
+        assert_eq!(protector.0.load(Ordering::Relaxed), 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

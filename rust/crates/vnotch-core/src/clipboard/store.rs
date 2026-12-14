@@ -13,10 +13,11 @@ use zeroize::Zeroizing;
 
 use crate::error::VnCoreError;
 use crate::seam::{Clock, FileReparseInspector, FileReplacer, SecretProtector};
+use crate::security::paths::{SafeDeleteMode, safe_delete_path};
 
 use super::archive::{
-    HashingWriter, ScannedEntry, extract_archive_directory, metadata_modified_unix_secs,
-    pack_directory_entries,
+    HashingWriter, ScannedEntry, extract_archive_directory_with_reparse,
+    metadata_modified_unix_secs, pack_directory_entries,
 };
 use super::blob::{
     PublicBlobReader, copy_file_to_public_blob, copy_public_blob_to_plain_file,
@@ -109,6 +110,9 @@ pub struct BatchEntryUpdate {
     pub replace_groups: Option<Vec<String>>,
     /// Optional single group/label ID to add.
     pub add_group: Option<String>,
+    /// When `true`, demotes matching Personal entries to public storage atomically with updates.
+    #[serde(default)]
+    pub demote_personal: bool,
 }
 
 struct SearchContext<'a> {
@@ -303,6 +307,7 @@ pub struct ClipboardStore {
     search_cache: SearchTextCache,
     preview_cache: PreviewLruCache,
     labels: Vec<ClipboardLabel>,
+    pending_deleted_labels: Vec<String>,
     category_order: Vec<String>,
 }
 
@@ -333,6 +338,7 @@ impl ClipboardStore {
                 DEFAULT_PREVIEW_CACHE_BYTES,
             ),
             labels: Vec::new(),
+            pending_deleted_labels: Vec::new(),
             category_order: Vec::new(),
         }
     }
@@ -365,8 +371,9 @@ impl ClipboardStore {
             .map_err(|e| VnCoreError::Failure(format!("create personal dir: {e}")))?;
         self.record_log.warm_cipher_if_present();
         self.load_labels_from_disk()?;
+        self.load_pending_deleted_labels_from_disk()?;
         self.load_category_order_from_disk();
-        self.reconcile_interrupted_moves();
+        self.reconcile_interrupted_moves()?;
         self.load_entries_dir(&self.public_dir(), false);
         let _ = self.purge_expired()?;
         Ok(())
@@ -395,6 +402,7 @@ impl ClipboardStore {
         let res = self.vault.commit_prepared_unlock(prepared);
         if res.succeeded() {
             self.load_entries_dir(&self.personal_dir(), true);
+            self.reconcile_pending_deleted_labels()?;
         }
         Ok(res)
     }
@@ -411,6 +419,7 @@ impl ClipboardStore {
         let res = self.vault.unlock(pin, create_if_missing);
         if res.succeeded() {
             self.load_entries_dir(&self.personal_dir(), true);
+            self.reconcile_pending_deleted_labels()?;
         }
         Ok(res)
     }
@@ -432,10 +441,16 @@ impl ClipboardStore {
     pub fn reset_personal(&mut self) -> Result<(), VnCoreError> {
         self.lock_personal();
         self.vault.reset()?;
+        self.pending_deleted_labels.clear();
+        self.save_pending_deleted_labels_to_disk()?;
         let personal = self.personal_dir();
         if personal.exists() {
-            fs::remove_dir_all(&personal)
-                .map_err(|e| VnCoreError::Failure(format!("remove personal dir: {e}")))?;
+            if let Some(inspector) = self.reparse.as_deref() {
+                safe_delete_path(&personal, SafeDeleteMode::Directory, &[], inspector)?;
+            } else {
+                fs::remove_dir_all(&personal)
+                    .map_err(|e| VnCoreError::Failure(format!("remove personal dir: {e}")))?;
+            }
         }
         fs::create_dir_all(&personal)
             .map_err(|e| VnCoreError::Failure(format!("recreate personal dir: {e}")))?;
@@ -1052,30 +1067,41 @@ impl ClipboardStore {
                     .map_or(0, |v| i64::try_from(v.len()).unwrap_or(i64::MAX)),
             );
         for &raw in paths {
-            if !is_local_import_path(raw) {
-                return Err(VnCoreError::InvalidArg("disallowed import path"));
-            }
-            let p = Path::new(raw);
-            validate_reparse_entry(p, self.reparse.as_deref())?;
-            if let Ok(meta) = fs::metadata(p) {
-                if meta.is_file() {
-                    total = total.saturating_add(i64::try_from(meta.len()).unwrap_or(i64::MAX));
-                } else if meta.is_dir() {
-                    let max_entries =
-                        usize::try_from(self.policy.max_import_contents.max(1)).unwrap_or(100_000);
-                    let walked = walk_directory_entries(
-                        p,
-                        max_entries,
-                        self.reparse.as_deref(),
-                        Some(&self.root),
-                    )?;
-                    for item in walked {
-                        total = total.saturating_add(i64::try_from(item.size).unwrap_or(0));
-                    }
-                }
-            }
+            total = total.saturating_add(self.estimate_local_path_size(raw)?);
         }
         Ok(total)
+    }
+
+    fn estimate_local_path_size(&self, raw: &str) -> Result<i64, VnCoreError> {
+        if !is_local_import_path(raw) {
+            return Err(VnCoreError::InvalidArg("disallowed import path"));
+        }
+        let p = Path::new(raw);
+        validate_reparse_entry(p, self.reparse.as_deref())?;
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            return Ok(0);
+        };
+        if meta.file_type().is_symlink() {
+            return Err(VnCoreError::InvalidArg(
+                "symbolic links and junctions cannot be archived",
+            ));
+        }
+        validate_reparse_entry(p, self.reparse.as_deref())?;
+        if meta.is_file() {
+            return Ok(i64::try_from(meta.len()).unwrap_or(i64::MAX));
+        }
+        if meta.is_dir() {
+            let max_entries =
+                usize::try_from(self.policy.max_import_contents.max(1)).unwrap_or(100_000);
+            let walked =
+                walk_directory_entries(p, max_entries, self.reparse.as_deref(), Some(&self.root))?;
+            let mut sum = 0i64;
+            for item in walked {
+                sum = sum.saturating_add(i64::try_from(item.size).unwrap_or(0));
+            }
+            return Ok(sum);
+        }
+        Ok(0)
     }
 
     fn store_attachments<'a>(
@@ -1118,8 +1144,15 @@ impl ClipboardStore {
         &self,
         target: &AttachTarget<'_>,
     ) -> Result<(ClipboardFile, i64), VnCoreError> {
-        let meta = fs::metadata(target.src)
+        validate_reparse_entry(target.src, self.reparse.as_deref())?;
+        let meta = fs::symlink_metadata(target.src)
             .map_err(|e| VnCoreError::Failure(format!("stat attachment: {e}")))?;
+        if meta.file_type().is_symlink() {
+            return Err(VnCoreError::InvalidArg(
+                "symbolic links and junctions cannot be archived",
+            ));
+        }
+        validate_reparse_entry(target.src, self.reparse.as_deref())?;
         let is_dir = meta.is_dir();
         let (display_name, stored_name, disk_name) = attachment_names(target, is_dir);
         let dest = target.entry_dir.join(disk_name);
@@ -1149,6 +1182,7 @@ impl ClipboardStore {
         dest: &Path,
         to_personal: bool,
     ) -> Result<i64, VnCoreError> {
+        validate_reparse_entry(src, self.reparse.as_deref())?;
         let max_items = usize::try_from(self.policy.max_import_contents.max(1)).unwrap_or(100_000);
         let max_bytes =
             u64::try_from(self.policy.max_archive_extract_bytes.max(0)).unwrap_or(u64::MAX);
@@ -1496,11 +1530,11 @@ impl ClipboardStore {
             let _ = self.index.remove(id);
             self.search_cache.remove(id);
             self.preview_cache.remove(id, personal);
-            remove_pending_delete(&pending)?;
+            remove_pending_delete(&pending, self.reparse.as_deref())?;
             return Ok(true);
         }
         for base in [self.public_dir(), self.personal_dir()] {
-            if remove_pending_delete(&base.join(&pending_name))? {
+            if remove_pending_delete(&base.join(&pending_name), self.reparse.as_deref())? {
                 return Ok(true);
             }
         }
@@ -1545,9 +1579,16 @@ impl ClipboardStore {
             .replace_groups
             .as_deref()
             .map(|g| self.filter_valid_groups(g));
+        let valid_add_group = req
+            .add_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .and_then(|l| self.filter_valid_groups(&[l.to_owned()]).into_iter().next());
         let mut mutated = 0u32;
+        let group_patch = (filtered_groups.as_deref(), valid_add_group.as_deref());
         for &id in &req.ids {
-            if self.apply_single_batch_item(id, req, filtered_groups.as_deref())? {
+            if self.apply_single_batch_item(id, req, group_patch)? {
                 mutated = mutated.saturating_add(1);
             }
         }
@@ -1558,33 +1599,25 @@ impl ClipboardStore {
         &mut self,
         id: EntryId,
         req: &BatchEntryUpdate,
-        filtered_groups: Option<&[String]>,
+        group_patch: (Option<&[String]>, Option<&str>),
     ) -> Result<bool, VnCoreError> {
+        let (filtered_groups, valid_add_group) = group_patch;
         let Some(mut entry) = self.index.get(id).cloned() else {
             return Ok(false);
         };
-        if filtered_groups.is_some() && entry.is_personal && !self.is_vault_unlocked() {
+        if (filtered_groups.is_some() || valid_add_group.is_some() || req.demote_personal)
+            && entry.is_personal
+            && !self.is_vault_unlocked()
+        {
             return Err(VnCoreError::Unauthorized("Personal vault is locked"));
         }
-        let mut dirty = false;
-        if let Some(p) = req.pinned.filter(|&p| entry.is_pinned != p) {
-            entry.is_pinned = p;
-            dirty = true;
+        if req.demote_personal && entry.is_personal {
+            let _ = self.move_entry_scope_with_patch(id, false, |staged| {
+                let _ = apply_batch_entry_fields(staged, req, filtered_groups, valid_add_group);
+            })?;
+            return Ok(true);
         }
-        if let Some(a) = req.archived.filter(|&a| entry.is_archived != a) {
-            entry.is_archived = a;
-            dirty = true;
-        }
-        if let Some(groups) = filtered_groups.filter(|&g| entry.groups != g) {
-            entry.groups = groups.to_vec();
-            dirty = true;
-        }
-        if let Some(label) = req.add_group.as_deref().filter(|l| !l.is_empty())
-            && !entry.groups.iter().any(|g| g.eq_ignore_ascii_case(label))
-        {
-            entry.groups.push(label.to_owned());
-            dirty = true;
-        }
+        let dirty = apply_batch_entry_fields(&mut entry, req, filtered_groups, valid_add_group);
         if dirty {
             self.save_updated_entry(&entry)?;
         }
@@ -1630,6 +1663,18 @@ impl ClipboardStore {
         id: EntryId,
         to_personal: bool,
     ) -> Result<ClipboardEntry, VnCoreError> {
+        self.move_entry_scope_with_patch(id, to_personal, |_| {})
+    }
+
+    fn move_entry_scope_with_patch<F>(
+        &mut self,
+        id: EntryId,
+        to_personal: bool,
+        patch_entry: F,
+    ) -> Result<ClipboardEntry, VnCoreError>
+    where
+        F: FnOnce(&mut ClipboardEntry),
+    {
         if !self.is_vault_unlocked() {
             return Err(VnCoreError::Unauthorized("Personal vault is locked"));
         }
@@ -1643,13 +1688,14 @@ impl ClipboardStore {
         let dst_dir = self.entry_dir(id, to_personal);
         let content = self.read_content_from_dir(&src_dir, entry.is_personal)?;
         let stage_dir = self.prepare_move_stage(id, to_personal)?;
+        patch_entry(&mut entry);
         let dirs = MoveDirPair {
             src_dir: &src_dir,
             dst_dir: &stage_dir,
             to_personal,
         };
         if let Err(err) = self.write_moved_entry_files(&dirs, &mut entry, content) {
-            let _ = fs::remove_dir_all(&stage_dir);
+            let _ = remove_tree_for_store(&stage_dir, self.reparse.as_deref());
             return Err(err);
         }
         let _ = fs::remove_file(stage_dir.join(".moving"));
@@ -1658,6 +1704,7 @@ impl ClipboardStore {
             &dst_dir,
             &stage_dir,
             (&self.root.join("staging"), to_personal),
+            self.reparse.as_deref(),
         )?;
         self.preview_cache.remove(id, !to_personal);
         self.index.put(entry.clone());
@@ -1669,7 +1716,7 @@ impl ClipboardStore {
             .root
             .join("staging")
             .join(format!("move-{}", id.to_n_string()));
-        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = remove_tree_for_store(&stage_dir, self.reparse.as_deref());
         fs::create_dir_all(&stage_dir)
             .map_err(|e| VnCoreError::Failure(format!("create dest move dir: {e}")))?;
         let journal_bytes = serde_json::to_vec(&MovingJournal { to_personal })
@@ -1918,7 +1965,14 @@ impl ClipboardStore {
         if entry.is_personal {
             if lookup.is_directory {
                 let mut reader = self.vault.open_attachment_read(&src)?;
-                extract_archive_directory(&mut reader, dest_path, max_bytes, max_items).map(|_| ())
+                extract_archive_directory_with_reparse(
+                    &mut reader,
+                    dest_path,
+                    max_bytes,
+                    max_items,
+                    self.reparse.as_deref(),
+                )
+                .map(|_| ())
             } else {
                 self.vault.transform_file(&src, dest_path, false)
             }
@@ -1926,7 +1980,14 @@ impl ClipboardStore {
             let key = self.optional_public_blob_key()?;
             if lookup.is_directory {
                 let mut reader = PublicBlobReader::open(&src, key.as_deref())?;
-                extract_archive_directory(&mut reader, dest_path, max_bytes, max_items).map(|_| ())
+                extract_archive_directory_with_reparse(
+                    &mut reader,
+                    dest_path,
+                    max_bytes,
+                    max_items,
+                    self.reparse.as_deref(),
+                )
+                .map(|_| ())
             } else {
                 copy_public_blob_to_plain_file(&src, dest_path, key.as_deref()).map(|_| ())
             }
@@ -2159,11 +2220,29 @@ impl ClipboardStore {
         let affected: Vec<EntryId> = self
             .index
             .iter_ordered()
-            .filter(|e| e.groups.iter().any(|g| g == id))
+            .filter(|e| e.groups.iter().any(|g| g.eq_ignore_ascii_case(id)))
             .map(|e| e.id)
             .collect();
         for entry_id in affected {
             let _ = self.assign_label(entry_id, id, false)?;
+        }
+        if !self.is_vault_unlocked() {
+            if !self
+                .pending_deleted_labels
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(id))
+            {
+                self.pending_deleted_labels.push(id.to_owned());
+                self.save_pending_deleted_labels_to_disk()?;
+            }
+        } else if self
+            .pending_deleted_labels
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(id))
+        {
+            self.pending_deleted_labels
+                .retain(|existing| !existing.eq_ignore_ascii_case(id));
+            self.save_pending_deleted_labels_to_disk()?;
         }
         Ok(true)
     }
@@ -2244,7 +2323,77 @@ impl ClipboardStore {
         }
     }
 
-    fn reconcile_interrupted_moves(&self) {
+    fn load_pending_deleted_labels_from_disk(&mut self) -> Result<(), VnCoreError> {
+        let path = self.root.join("pending-deleted-labels.json");
+        if !path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read(&path)
+            .map_err(|e| VnCoreError::Failure(format!("read pending-deleted-labels.json: {e}")))?;
+        self.pending_deleted_labels = serde_json::from_slice(&raw)
+            .map_err(|e| VnCoreError::Failure(format!("parse pending-deleted-labels.json: {e}")))?;
+        Ok(())
+    }
+
+    fn save_pending_deleted_labels_to_disk(&self) -> Result<(), VnCoreError> {
+        let path = self.root.join("pending-deleted-labels.json");
+        if self.pending_deleted_labels.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(VnCoreError::Failure(format!(
+                        "remove pending-deleted-labels.json: {e}"
+                    )));
+                }
+            }
+        }
+        let bytes = serde_json::to_vec(&self.pending_deleted_labels).map_err(|e| {
+            VnCoreError::Failure(format!("serialize pending-deleted-labels.json: {e}"))
+        })?;
+        atomic_write_bytes(&path, &bytes)
+    }
+
+    fn reconcile_pending_deleted_labels(&mut self) -> Result<(), VnCoreError> {
+        if self.pending_deleted_labels.is_empty() {
+            return Ok(());
+        }
+        let pending = self.pending_deleted_labels.clone();
+        let personal_ids: Vec<EntryId> = self
+            .index
+            .iter_ordered()
+            .filter(|e| e.is_personal)
+            .filter(|e| {
+                e.groups
+                    .iter()
+                    .any(|g| pending.iter().any(|del| g.eq_ignore_ascii_case(del)))
+            })
+            .map(|e| e.id)
+            .collect();
+        for id in personal_ids {
+            if let Some(mut entry) = self.index.get(id).cloned() {
+                entry
+                    .groups
+                    .retain(|g| !pending.iter().any(|del| g.eq_ignore_ascii_case(del)));
+                self.save_updated_entry(&entry)?;
+            }
+        }
+        self.pending_deleted_labels.clear();
+        self.save_pending_deleted_labels_to_disk()
+    }
+
+    fn has_verified_personal_entry(&self, personal_entry_dir: &Path, id: EntryId) -> bool {
+        if !self.is_vault_unlocked() {
+            return false;
+        }
+        self.vault
+            .read_encrypted_bytes(&personal_entry_dir.join("entry.json.enc"))
+            .ok()
+            .and_then(|plain| serde_json::from_slice::<ClipboardEntry>(&plain).ok())
+            .is_some_and(|e| e.id == id && e.is_personal)
+    }
+
+    fn reconcile_interrupted_moves(&self) -> Result<(), VnCoreError> {
         let items_root = self.public_dir();
         let personal_root = self.personal_dir();
         for base in [&items_root, &personal_root] {
@@ -2254,33 +2403,61 @@ impl ClipboardStore {
             for item in iter.flatten() {
                 let path = item.path();
                 if pending_delete_id(&path).is_some() {
-                    // A sharing violation leaves the tombstone for the next retry.
-                    let _ = remove_pending_delete(&path);
+                    remove_pending_delete_tolerant(&path, self.reparse.as_deref())?;
                 } else if path.is_dir() && path.join(".moving").exists() {
-                    let _ = fs::remove_dir_all(&path);
+                    remove_dir_tolerant(&path, self.reparse.as_deref())?;
                 }
             }
         }
-        self.reconcile_staging_dir(&items_root, &personal_root);
-        if let Ok(iter) = fs::read_dir(&personal_root) {
-            for item in iter.flatten() {
-                let path = item.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if path.is_dir() && EntryId::parse_str(name).is_some() {
-                    let dup_public = items_root.join(name);
-                    if dup_public.is_dir() {
-                        let _ = fs::remove_dir_all(&dup_public);
-                    }
-                }
-            }
-        }
+        self.reconcile_staging_dir(&items_root, &personal_root)?;
+        self.reconcile_personal_move_duplicates(&items_root, &personal_root)
     }
 
-    fn reconcile_staging_dir(&self, items_root: &Path, personal_root: &Path) {
+    fn reconcile_personal_move_duplicates(
+        &self,
+        items_root: &Path,
+        personal_root: &Path,
+    ) -> Result<(), VnCoreError> {
+        let staging_dir = self.root.join("staging");
+        let Ok(iter) = fs::read_dir(personal_root) else {
+            return Ok(());
+        };
+        for item in iter.flatten() {
+            let path = item.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if path.is_dir()
+                && !path.join(".moving").exists()
+                && let Some(dir_id) = EntryId::parse_str(name)
+            {
+                let marker = staging_dir.join(format!("committed-personal-{name}"));
+                let dup_public = items_root.join(name);
+                if dup_public.is_dir()
+                    && (marker.is_file() || self.has_verified_personal_entry(&path, dir_id))
+                {
+                    remove_dir_tolerant(&dup_public, self.reparse.as_deref())?;
+                }
+                if marker.is_file()
+                    && let Err(e) = fs::remove_file(&marker)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(VnCoreError::Failure(format!(
+                        "remove move commit marker: {e}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_staging_dir(
+        &self,
+        items_root: &Path,
+        personal_root: &Path,
+    ) -> Result<(), VnCoreError> {
         let Ok(iter) = fs::read_dir(self.root.join("staging")) else {
-            return;
+            return Ok(());
         };
         for item in iter.flatten() {
             let path = item.path();
@@ -2295,15 +2472,16 @@ impl ClipboardStore {
                 if (!other.is_dir() || other.join(".moving").exists()) && !orig.exists() {
                     let _ = fs::rename(&path, &orig);
                 } else {
-                    let _ = fs::remove_dir_all(&path);
+                    remove_dir_tolerant(&path, self.reparse.as_deref())?;
                 }
             } else if name.starts_with("move-")
                 || name.starts_with("src-trash-")
                 || name.starts_with("dst-trash-")
             {
-                let _ = fs::remove_dir_all(&path);
+                remove_dir_tolerant(&path, self.reparse.as_deref())?;
             }
         }
+        Ok(())
     }
 
     fn load_entries_dir(&mut self, dir: &Path, is_personal: bool) {
@@ -2635,13 +2813,7 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 }
 
 fn hex_upper(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
+    crate::encode_hex_upper(bytes)
 }
 
 fn duplicate_import_result(entry: ClipboardEntry, counts: (i32, i32)) -> ClipboardImportResult {
@@ -2659,14 +2831,102 @@ fn pending_delete_id(path: &Path) -> Option<EntryId> {
     EntryId::parse_str(path.file_name()?.to_str()?.strip_prefix("delete-")?)
 }
 
-fn remove_pending_delete(path: &Path) -> Result<bool, VnCoreError> {
-    match fs::remove_dir_all(path) {
+enum RemoveTreeError {
+    Missing,
+    Locked,
+    Failure(VnCoreError),
+}
+
+fn is_sharing_or_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+fn remove_pending_delete(
+    path: &Path,
+    reparse: Option<&dyn FileReparseInspector>,
+) -> Result<bool, VnCoreError> {
+    match remove_tree_for_store(path, reparse) {
         Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(VnCoreError::Failure(format!(
-            "delete staged clipboard entry: {e}"
+        Err(RemoveTreeError::Missing) => Ok(false),
+        Err(RemoveTreeError::Locked) => Err(VnCoreError::Failure(format!(
+            "delete staged clipboard entry is locked: {}",
+            path.display()
         ))),
+        Err(RemoveTreeError::Failure(err)) => Err(err),
     }
+}
+
+fn remove_pending_delete_tolerant(
+    path: &Path,
+    reparse: Option<&dyn FileReparseInspector>,
+) -> Result<(), VnCoreError> {
+    match remove_tree_for_store(path, reparse) {
+        Ok(()) => Ok(()),
+        Err(RemoveTreeError::Missing | RemoveTreeError::Locked) => Ok(()),
+        Err(RemoveTreeError::Failure(err)) => Err(err),
+    }
+}
+
+fn remove_dir_tolerant(
+    path: &Path,
+    reparse: Option<&dyn FileReparseInspector>,
+) -> Result<(), VnCoreError> {
+    match remove_tree_for_store(path, reparse) {
+        Ok(()) => Ok(()),
+        Err(RemoveTreeError::Missing | RemoveTreeError::Locked) => Ok(()),
+        Err(RemoveTreeError::Failure(err)) => Err(err),
+    }
+}
+
+fn remove_tree_for_store(
+    path: &Path,
+    reparse: Option<&dyn FileReparseInspector>,
+) -> Result<(), RemoveTreeError> {
+    if let Some(inspector) = reparse {
+        return safe_delete_path(path, SafeDeleteMode::Directory, &[], inspector)
+            .map_err(RemoveTreeError::Failure);
+    }
+    fs::remove_dir_all(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            RemoveTreeError::Missing
+        } else if is_sharing_or_lock_error(&e) {
+            RemoveTreeError::Locked
+        } else {
+            RemoveTreeError::Failure(VnCoreError::Failure(format!(
+                "remove clipboard directory {}: {e}",
+                path.display()
+            )))
+        }
+    })
+}
+
+fn apply_batch_entry_fields(
+    entry: &mut ClipboardEntry,
+    req: &BatchEntryUpdate,
+    filtered_groups: Option<&[String]>,
+    valid_add_group: Option<&str>,
+) -> bool {
+    let mut dirty = false;
+    if let Some(p) = req.pinned.filter(|&p| entry.is_pinned != p) {
+        entry.is_pinned = p;
+        dirty = true;
+    }
+    if let Some(a) = req.archived.filter(|&a| entry.is_archived != a) {
+        entry.is_archived = a;
+        dirty = true;
+    }
+    if let Some(groups) = filtered_groups.filter(|&g| entry.groups != g) {
+        entry.groups = groups.to_vec();
+        dirty = true;
+    }
+    if let Some(label) = valid_add_group
+        && !entry.groups.iter().any(|g| g.eq_ignore_ascii_case(label))
+    {
+        entry.groups.push(label.to_owned());
+        dirty = true;
+    }
+    dirty
 }
 
 fn resolve_staging_trash_pair(
@@ -2692,6 +2952,7 @@ fn commit_staged_move(
     dst_dir: &Path,
     stage_dir: &Path,
     (staging_root, to_personal): (&Path, bool),
+    reparse: Option<&dyn FileReparseInspector>,
 ) -> Result<(), VnCoreError> {
     let raw_name = stage_dir
         .file_name()
@@ -2701,23 +2962,42 @@ fn commit_staged_move(
     let src_scope = if to_personal { "items" } else { "personal" };
     let src_trash = staging_root.join(format!("src-trash-{src_scope}-{id_suffix}"));
     let dst_trash = staging_root.join(format!("dst-trash-{id_suffix}"));
-    let _ = fs::remove_dir_all(&src_trash);
-    let _ = fs::remove_dir_all(&dst_trash);
+    for trash in [&src_trash, &dst_trash] {
+        match remove_tree_for_store(trash, reparse) {
+            Ok(()) | Err(RemoveTreeError::Missing) => {}
+            Err(RemoveTreeError::Locked) => {
+                return Err(VnCoreError::Failure(format!(
+                    "staged move directory is locked: {}",
+                    trash.display()
+                )));
+            }
+            Err(RemoveTreeError::Failure(err)) => return Err(err),
+        }
+    }
     if let Err(err) = fs::rename(src_dir, &src_trash) {
-        let _ = fs::remove_dir_all(stage_dir);
+        let _ = remove_tree_for_store(stage_dir, reparse);
         return Err(VnCoreError::Failure(format!(
             "remove source move dir: {err}"
         )));
     }
+    let commit_marker =
+        to_personal.then(|| staging_root.join(format!("committed-personal-{id_suffix}")));
     let had_dst = dst_dir.exists() && fs::rename(dst_dir, &dst_trash).is_ok();
     swap_stage_into_dest(
         stage_dir,
         dst_dir,
         had_dst.then_some(&dst_trash),
         (&src_trash, src_dir),
+        reparse,
     )?;
-    let _ = fs::remove_dir_all(&src_trash);
-    let _ = fs::remove_dir_all(&dst_trash);
+    if let Some(marker) = &commit_marker {
+        let _ = atomic_write_bytes(marker, b"1");
+    }
+    let _ = remove_tree_for_store(&src_trash, reparse);
+    let _ = remove_tree_for_store(&dst_trash, reparse);
+    if let Some(marker) = &commit_marker {
+        let _ = fs::remove_file(marker);
+    }
     Ok(())
 }
 
@@ -2726,6 +3006,7 @@ fn swap_stage_into_dest(
     dst_dir: &Path,
     dst_trash: Option<&PathBuf>,
     src_pair: (&Path, &Path),
+    reparse: Option<&dyn FileReparseInspector>,
 ) -> Result<(), VnCoreError> {
     if let Some(parent) = dst_dir.parent() {
         let _ = fs::create_dir_all(parent);
@@ -2735,7 +3016,7 @@ fn swap_stage_into_dest(
             let _ = fs::rename(dt, dst_dir);
         }
         let _ = fs::rename(src_pair.0, src_pair.1);
-        let _ = fs::remove_dir_all(stage_dir);
+        let _ = remove_tree_for_store(stage_dir, reparse);
         return Err(VnCoreError::Failure(format!("commit dest move dir: {err}")));
     }
     Ok(())
@@ -2779,6 +3060,7 @@ fn walk_directory_entries(
     if should_skip_walk_path(&ctx, root) {
         return Ok(out);
     }
+    validate_reparse_entry(root, reparse)?;
     walk_recursive(&ctx, root, &mut out)?;
     Ok(out)
 }
@@ -3607,6 +3889,7 @@ mod tests {
                 archived: None,
                 replace_groups: None,
                 add_group: Some(lbl.id.clone()),
+                demote_personal: false,
             })
             .unwrap();
         assert_eq!(mutated, 2);
@@ -3618,5 +3901,105 @@ mod tests {
         assert_eq!(deleted.len(), 2);
         assert_eq!(store.index.len(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn batch_group_filtering_and_label_purge_on_unlock() {
+        let root = temp_store_root("batch_label_purge");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let lbl = store.create_label("Keep").unwrap();
+        let p_entry = import_text_entry(&mut store, "personal secret", Some("Personal"));
+        assert_eq!(
+            store
+                .update_entries_batch(&BatchEntryUpdate {
+                    ids: vec![p_entry.id],
+                    add_group: Some(lbl.id.clone()),
+                    ..BatchEntryUpdate::default()
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .update_entries_batch(&BatchEntryUpdate {
+                    ids: vec![p_entry.id],
+                    add_group: Some("invalid-group-name".to_owned()),
+                    ..BatchEntryUpdate::default()
+                })
+                .unwrap(),
+            0
+        );
+        store.lock_personal();
+        assert!(store.delete_label(&lbl.id).unwrap());
+        assert!(store.unlock_personal("123456", false).unwrap().succeeded());
+        assert_eq!(
+            store.get_entry(p_entry.id).unwrap().groups,
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn batch_demote_personal_and_reconcile_requires_marker_or_verification() {
+        let root = temp_store_root("demote_reconcile");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let p_entry = import_text_entry(&mut store, "personal secret", Some("Personal"));
+        assert_eq!(
+            store
+                .update_entries_batch(&BatchEntryUpdate {
+                    ids: vec![p_entry.id],
+                    pinned: Some(true),
+                    add_group: Some("Work".to_owned()),
+                    demote_personal: true,
+                    ..BatchEntryUpdate::default()
+                })
+                .unwrap(),
+            1
+        );
+        let demoted = store.get_entry(p_entry.id).unwrap();
+        assert!(!demoted.is_personal && demoted.is_pinned);
+        assert!(demoted.groups.iter().any(|g| g == "Work"));
+        assert!(store.public_dir().join(p_entry.id.to_n_string()).is_dir());
+
+        let stray_personal = store.personal_dir().join(p_entry.id.to_n_string());
+        fs::create_dir_all(&stray_personal).unwrap();
+        store.lock_personal();
+        store.reconcile_interrupted_moves().unwrap();
+        assert!(store.public_dir().join(p_entry.id.to_n_string()).is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn store_dir_attachment_captures_into_personal_vault_cleanly() {
+        let parent = temp_store_root("personal_dir_att");
+        let (mut store, _) = make_test_store(parent.join("store"), ClipboardPolicy::default());
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let src_dir = parent.join("bundle");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("note.txt"), b"vault dir file").unwrap();
+        let cap = ClipboardCapture {
+            file_paths: vec![src_dir.to_string_lossy().into_owned()],
+            target_category: Some("Personal".to_owned()),
+            ..ClipboardCapture::default()
+        };
+        let imported = store.import(&cap, true).unwrap().entry.unwrap();
+        assert!(imported.is_personal && imported.file_count == 1);
+        let restored = parent.join("restored");
+        let lookup = AttachmentLookup {
+            id: imported.id,
+            stored_name: "0.zip",
+            is_directory: true,
+        };
+        store.materialize_attachment_to(&lookup, &restored).unwrap();
+        assert_eq!(
+            fs::read(restored.join("note.txt")).unwrap(),
+            b"vault dir file"
+        );
+        let _ = fs::remove_dir_all(&parent);
     }
 }
