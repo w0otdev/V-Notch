@@ -10,5 +10,8 @@
     <pe-file path="uninstall.exe">
       <authenticode-sign />
     </pe-file>
+    <pe-file path="translation/VNotch.Translation.dll">
+      <authenticode-sign />
+    </pe-file>
   </zip-file>
 </artifact-configuration>

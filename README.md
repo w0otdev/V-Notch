@@ -192,7 +192,7 @@ Configure these ZIP artifact configurations in SignPath before running the workf
 
 | Slug | Files to sign |
 | --- | --- |
-| `initial` | Import [SignPath-Payload.xml](scripts/SignPath-Payload.xml): app, DLL and uninstaller |
+| `initial` | Import [SignPath-Payload.xml](scripts/SignPath-Payload.xml): app, native DLL, uninstaller, and translation bridge DLL |
 | `extractor` | Import [SignPath-Extractor.xml](scripts/SignPath-Extractor.xml) |
 | `installer` | Import [SignPath-Installer.xml](scripts/SignPath-Installer.xml) |
 

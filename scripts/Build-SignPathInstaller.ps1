@@ -46,7 +46,7 @@ try {
     )
     $restoreArguments = @(if ($LockedRestore) { '-p:RestoreLockedMode=true' })
     $publishDir = 'release'
-    $payloadNames = @('V-Notch.exe', 'vnotch_rust.dll', 'uninstall.exe')
+    $payloadNames = @('V-Notch.exe', 'vnotch_rust.dll', 'uninstall.exe', 'translation/VNotch.Translation.dll')
     $payloadPaths = @($payloadNames | ForEach-Object { Join-Path $publishDir $_ })
     $verifyScript = Join-Path $scriptDir 'Assert-SignPathArtifacts.ps1'
 
@@ -87,7 +87,12 @@ try {
 
     if ($Stage -eq 'PrepareExtractor') {
         foreach ($name in $payloadNames) {
-            Copy-Item -LiteralPath "artifacts/signed-payload/$name" -Destination (Join-Path $publishDir $name) -Force
+            $destination = Join-Path $publishDir $name
+            $parentDir = Split-Path $destination -Parent
+            if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+                New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+            }
+            Copy-Item -LiteralPath "artifacts/signed-payload/$name" -Destination $destination -Force
         }
         & $verifyScript -Path $payloadPaths -TestSigning:$TestSigning
         $programFilesRoot = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }

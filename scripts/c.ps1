@@ -196,23 +196,48 @@ if ($startStep -le 1) {
         Write-TreeItem "Pipeline unit tests passed." -State "Success"
 
         if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
             $gitleaksCache = Join-Path $repository '.cache\gitleaks'
             $gitleaksZip = Join-Path $gitleaksCache 'gitleaks_8.30.1_windows_x64.zip'
             $gitleaksExe = Join-Path $gitleaksCache 'gitleaks.exe'
             $expectedGitleaksSha = 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e'
-            if (-not (Test-Path -LiteralPath $gitleaksExe)) {
-                New-Item -ItemType Directory -Path $gitleaksCache -Force | Out-Null
-                if (-not (Test-Path -LiteralPath $gitleaksZip)) {
-                    Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip' -OutFile $gitleaksZip -UseBasicParsing
-                }
+            New-Item -ItemType Directory -Path $gitleaksCache -Force | Out-Null
+            if (-not (Test-Path -LiteralPath $gitleaksZip) -or
+                ((Get-FileHash -LiteralPath $gitleaksZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedGitleaksSha)) {
+                Remove-Item -LiteralPath $gitleaksZip -Force -ErrorAction SilentlyContinue
+                Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip' -OutFile $gitleaksZip -UseBasicParsing
                 $actualGitleaksSha = (Get-FileHash -LiteralPath $gitleaksZip -Algorithm SHA256).Hash.ToLowerInvariant()
                 if ($actualGitleaksSha -ne $expectedGitleaksSha) {
                     Remove-Item -LiteralPath $gitleaksZip -Force -ErrorAction SilentlyContinue
                     throw 'Gitleaks 8.30.1 archive SHA-256 verification failed.'
                 }
+            }
+            $expectedExeSha = $null
+            $zipArchive = [IO.Compression.ZipFile]::OpenRead($gitleaksZip)
+            try {
+                $entry = $zipArchive.GetEntry('gitleaks.exe')
+                if (-not $entry) { throw 'Gitleaks 8.30.1 archive is missing gitleaks.exe.' }
+                $sha256 = [Security.Cryptography.SHA256]::Create()
+                $entryStream = $entry.Open()
+                try {
+                    $expectedExeSha = ([BitConverter]::ToString($sha256.ComputeHash($entryStream)) -replace '-', '').ToLowerInvariant()
+                } finally {
+                    $entryStream.Dispose()
+                    $sha256.Dispose()
+                }
+            } finally {
+                $zipArchive.Dispose()
+            }
+            if (-not (Test-Path -LiteralPath $gitleaksExe) -or
+                ((Get-FileHash -LiteralPath $gitleaksExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedExeSha)) {
+                Remove-Item -LiteralPath $gitleaksExe -Force -ErrorAction SilentlyContinue
                 Expand-Archive -LiteralPath $gitleaksZip -DestinationPath $gitleaksCache -Force
-                Remove-Item -LiteralPath $gitleaksZip -Force -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath (Join-Path $gitleaksCache 'LICENSE'), (Join-Path $gitleaksCache 'README.md') -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path -LiteralPath $gitleaksExe) -or
+                    ((Get-FileHash -LiteralPath $gitleaksExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedExeSha)) {
+                    Remove-Item -LiteralPath $gitleaksExe -Force -ErrorAction SilentlyContinue
+                    throw 'Gitleaks 8.30.1 binary SHA-256 verification failed.'
+                }
             }
             $scanGateOut = Invoke-CapturedNative { & python "$repository/.github/scripts/check_secret_scanner.py" $gitleaksExe }
             if ($LASTEXITCODE -ne 0) {
@@ -284,10 +309,12 @@ if ($startStep -le 3) {
         $assetsReady = (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) -and
             (Test-Path -LiteralPath (Join-Path $repository 'obj\project.assets.json')) -and
             (Test-Path -LiteralPath (Join-Path $repository 'Tests\obj\project.assets.json')) -and
-            (Test-Path -LiteralPath (Join-Path $repository 'Uninstall\obj\project.assets.json')) -and
+            (Test-Path -LiteralPath (Join-Path $repository 'Projects\Core\obj\project.assets.json')) -and
+            (Test-Path -LiteralPath (Join-Path $repository 'Projects\Application\obj\project.assets.json')) -and
             ((Get-Item -LiteralPath (Join-Path $repository 'obj\project.assets.json')).LastWriteTimeUtc -ge (Get-Item -LiteralPath (Join-Path $repository 'packages.lock.json')).LastWriteTimeUtc) -and
             ((Get-Item -LiteralPath (Join-Path $repository 'Tests\obj\project.assets.json')).LastWriteTimeUtc -ge (Get-Item -LiteralPath (Join-Path $repository 'Tests\packages.lock.json')).LastWriteTimeUtc) -and
-            ((Get-Item -LiteralPath (Join-Path $repository 'Uninstall\obj\project.assets.json')).LastWriteTimeUtc -ge (Get-Item -LiteralPath (Join-Path $repository 'Uninstall\packages.lock.json')).LastWriteTimeUtc)
+            ((Get-Item -LiteralPath (Join-Path $repository 'Projects\Core\obj\project.assets.json')).LastWriteTimeUtc -ge (Get-Item -LiteralPath (Join-Path $repository 'packages.lock.json')).LastWriteTimeUtc) -and
+            ((Get-Item -LiteralPath (Join-Path $repository 'Projects\Application\obj\project.assets.json')).LastWriteTimeUtc -ge (Get-Item -LiteralPath (Join-Path $repository 'packages.lock.json')).LastWriteTimeUtc)
         if ($assetsReady) {
             Write-TreeItem "Dependencies already up-to-date with lockfiles." -State "Success"
         } else {
@@ -312,7 +339,8 @@ if ($startStep -le 4) {
         $rustSw = [System.Diagnostics.Stopwatch]::StartNew()
         & (Join-Path $PSScriptRoot 'Trim-RustTarget.ps1') -PreferredProfile debug,release
         $rustCmd = Invoke-CapturedNative {
-            & cargo clippy --manifest-path "$repository/rust/Cargo.toml" --workspace --all-targets -- -D warnings
+            & cargo deny --manifest-path "$repository/rust/Cargo.toml" check
+            if ($LASTEXITCODE -eq 0) { & cargo clippy --manifest-path "$repository/rust/Cargo.toml" --workspace --all-targets -- -D warnings }
             if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-core --lib }
             if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-core --tests }
             if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-ffi --tests --locked }
@@ -370,6 +398,15 @@ if ($startStep -le 5) {
     if (Test-Path -LiteralPath $coverageResultsDir) {
         Remove-Item -LiteralPath $coverageResultsDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+    if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE -and $MinimumCoverage -gt 0) {
+        $covBldOut = Invoke-CapturedNative {
+            & dotnet build "$repository/Tests/VNotch.Tests.csproj" --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m -p:DebugType=portable -p:DebugSymbols=true
+        }
+        if ($LASTEXITCODE -ne 0) {
+            foreach ($l in @($covBldOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
+            throw "Coverage symbol build failed with warnings or errors."
+        }
+    }
     $testArgs = @(
         'test', "$repository/Tests/VNotch.Tests.csproj",
         '--configuration', 'Release', '--no-build', '--no-restore'
@@ -379,7 +416,8 @@ if ($startStep -le 5) {
     }
     $testArgs += @(
         '--blame-hang-timeout', '60s',
-        '--collect:XPlat Code Coverage',
+        '--settings', "$repository/Tests/CI.runsettings",
+        '--collect', 'Code Coverage',
         '--results-directory', $coverageResultsDir,
         '--logger', 'trx;LogFileName=unit-tests.trx',
         '--logger', 'console;verbosity=minimal'

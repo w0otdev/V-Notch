@@ -200,6 +200,34 @@ class PipelineChecks(unittest.TestCase):
             report.write_text(json.dumps(diagnostic_report), encoding="utf-8")
             self.assertEqual(1, check(directory))
 
+    def test_release_workflow_requires_ci_validation_and_compatibility_for_manual_signing(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        payload_xml = (root / "scripts/SignPath-Payload.xml").read_text(encoding="utf-8")
+        self.assertIn('path="translation/VNotch.Translation.dll"', payload_xml)
+        self.assertIn("release/translation/VNotch.Translation.dll", workflow)
+        self.assertIn("id: manual-validation", workflow)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && !inputs.test-signing && !inputs.prepare-only", workflow)
+        self.assertIn("ci_scope.py release", workflow.split("id: manual-validation", 1)[1].split("id: manual\n", 1)[0])
+        self.assertIn("ci_run_id: ${{ github.event.workflow_run.id || steps.manual-validation.outputs.run_id }}", workflow)
+        sign_updates = workflow.split("\n  sign-updates:\n", 1)[1].split("\n  release:\n", 1)[0]
+        self.assertEqual(2, sign_updates.count("run-id: ${{ needs.verify-validation.outputs.ci_run_id }}"))
+        self.assertNotIn("if: github.event_name == 'workflow_run'", sign_updates)
+        self.assertIn("./Tools/Assert-UpdateCompatibility.ps1 @params", sign_updates)
+        self.assertIn("./Tools/Assert-ForwardUpdateCompatibility.ps1 @params", sign_updates)
+
+    def test_ci_workflow_hardens_rust_cache_and_pins_audit_tools(self):
+        ci = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        native = ci.split("\n  native-artifact:\n", 1)[1].split("\n  desktop-integration:\n", 1)[0]
+        self.assertIn("~/.cargo/registry/cache", native)
+        self.assertNotIn("~/.cargo/registry/src", native)
+        self.assertIn("steps.rust-verify.outcome == 'success'", native)
+        self.assertNotIn("steps.rust-toolchain.outputs.hash }}-\n", native)
+        self.assertIn("CARGO_AUDIT_SHA256:", native)
+        self.assertIn("CARGO_DENY_SHA256:", native)
+        self.assertIn("cargo deny --manifest-path rust/Cargo.toml check", native)
+        self.assertNotIn("Uninstall/packages.lock.json", ci)
+
 
 if __name__ == "__main__":
     unittest.main()

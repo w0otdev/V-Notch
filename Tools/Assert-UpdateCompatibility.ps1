@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$AssetsDirectory, [string[]]$ReleaseVersion, [switch]$Prerelease, [string]$InstalledVersion, [string]$ClientRef)
+param([string]$AssetsDirectory, [string[]]$ReleaseVersion, [switch]$Prerelease, [string]$InstalledVersion, [string]$ClientRef, [ValidateSet('', 'framework-dependent', 'self-contained')][string]$Variant)
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
@@ -12,6 +12,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
     if ($Prerelease) { $pwshArgs += '-Prerelease' }
     if ($InstalledVersion) { $pwshArgs += '-InstalledVersion', $InstalledVersion }
     if ($ClientRef) { $pwshArgs += '-ClientRef', $ClientRef }
+    if ($Variant) { $pwshArgs += '-Variant', $Variant }
     & $pwsh.Source @pwshArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Assert-UpdateCompatibility.ps1 failed with exit code $LASTEXITCODE."
@@ -162,6 +163,7 @@ try {
         if ($Prerelease) { $arguments += '--prerelease' }
         if ($InstalledVersion) { $arguments += "--installed-version=$InstalledVersion" }
         if ($ClientRef) { $arguments += "--client-ref=$ClientRef" }
+        if ($AssetsDirectory -and $Variant) { $arguments += "--variant=$Variant" }
         & dotnet @arguments
         if ($LASTEXITCODE -ne 0) { throw 'The update compatibility check failed.' }
     }

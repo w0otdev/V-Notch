@@ -209,11 +209,31 @@ try {
         )
     }
 
+    function Remove-UntrackedDirectoryContents([string]$dirPath) {
+        if (-not (Test-Path -LiteralPath $dirPath)) { return }
+        $fullPath = [IO.Path]::GetFullPath($dirPath)
+        if (-not (Test-ContainsTrackedFile $fullPath)) {
+            Remove-SafeTarget $fullPath
+            return
+        }
+        $children = Get-ChildItem -LiteralPath $fullPath -Force -ErrorAction SilentlyContinue
+        foreach ($child in $children) {
+            if ($child.PSIsContainer) {
+                Remove-UntrackedDirectoryContents $child.FullName
+            } else {
+                Remove-SafeTarget $child.FullName
+            }
+        }
+    }
+
     Write-TreeStep "1/3" "Build & Release Artifacts"
     $beforeStep1 = $removedCount
     foreach ($relDir in $rootDirs) {
         $candidate = Join-Path $resolvedRepoRoot $relDir
         Remove-SafeTarget $candidate
+    }
+    if ($Deep) {
+        Remove-UntrackedDirectoryContents (Join-Path $resolvedRepoRoot '.github\context-mode')
     }
     if ($removedCount -eq $beforeStep1) {
         Write-TreeItem "Clean (nothing to remove)." -State "Info"

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
@@ -20,7 +21,11 @@ internal static class StartupHook
         Check(ORCreateHive(out var offline));
         try
         {
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;KA;;;WD)", 1, out var descriptor, IntPtr.Zero)) throw new Win32Exception();
+            using var identity = WindowsIdentity.GetCurrent();
+            string sid = identity.User?.Value
+                ?? throw new InvalidOperationException("Current user SID is unavailable.");
+            string sddl = $"D:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KA;;;{sid})";
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out var descriptor, IntPtr.Zero)) throw new Win32Exception();
             try { Check(ORSetKeySecurity(offline, 4, descriptor)); }
             finally { LocalFree(descriptor); }
             Check(ORSaveHive(offline, file, 6, 1));

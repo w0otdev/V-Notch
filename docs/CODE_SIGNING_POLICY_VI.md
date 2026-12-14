@@ -46,6 +46,7 @@ Trước khi ký, SignPath thực hiện xác minh đồng thời hệ thống b
 | `V-Notch.exe` | [`initial`](../scripts/SignPath-Payload.xml) | Ứng dụng desktop V-Notch chính trên Windows |
 | `vnotch_rust.dll` | [`initial`](../scripts/SignPath-Payload.xml) | Thư viện runtime Rust native |
 | `uninstall.exe` | [`initial`](../scripts/SignPath-Payload.xml) | Trình gỡ cài đặt ứng dụng |
+| `translation/VNotch.Translation.dll` | [`initial`](../scripts/SignPath-Payload.xml) | Thư viện cầu nối native cho dịch cục bộ |
 | `extract-payload.exe` | [`extractor`](../scripts/SignPath-Extractor.xml) | Mô-đun giải nén 7-Zip SFX (khi có sẵn trên runner GitHub) |
 | `V-Notch-Setup.exe`, `V-Notch-Setup-SelfContained.exe` | [`installer`](../scripts/SignPath-Installer.xml) | Trình cài đặt NSIS phát hành chính thức (bản cần .NET và bản đóng gói sẵn) |
 

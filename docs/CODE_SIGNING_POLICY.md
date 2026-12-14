@@ -44,6 +44,7 @@ Before signing, SignPath enforces both trusted build system verification (`GitHu
 | `V-Notch.exe` | [`initial`](../scripts/SignPath-Payload.xml) | Main V-Notch Windows desktop application |
 | `vnotch_rust.dll` | [`initial`](../scripts/SignPath-Payload.xml) | Native Rust runtime library |
 | `uninstall.exe` | [`initial`](../scripts/SignPath-Payload.xml) | Application uninstaller |
+| `translation/VNotch.Translation.dll` | [`initial`](../scripts/SignPath-Payload.xml) | Local offline translation native bridge library |
 | `extract-payload.exe` | [`extractor`](../scripts/SignPath-Extractor.xml) | 7-Zip self-extracting payload module (when built on the GitHub-hosted runner) |
 | `V-Notch-Setup.exe`, `V-Notch-Setup-SelfContained.exe` | [`installer`](../scripts/SignPath-Installer.xml) | NSIS release installers (framework-dependent and self-contained) |
 

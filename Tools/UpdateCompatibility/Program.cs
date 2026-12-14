@@ -22,13 +22,29 @@ if (installedArgument != null)
 string clientName = currentUpdater ? $"current updater ({installedVersion})" : "1.9.3";
 string? sourceArgument = args.FirstOrDefault(arg => arg.StartsWith("--client-ref=", StringComparison.Ordinal));
 if (sourceArgument != null) clientName = $"installed updater source {sourceArgument.Split('=', 2)[1]} ({installedVersion})";
+string? variantArgument = args.FirstOrDefault(arg => arg.StartsWith("--variant=", StringComparison.Ordinal));
+string? requestedVariant = variantArgument?.Split('=', 2)[1];
+string[] requiredNames = requestedVariant switch
+{
+    null => new[] { UpdateService.SetupName, UpdateService.SelfContainedSetupName },
+    "framework-dependent" => new[] { UpdateService.SetupName },
+    "self-contained" => new[] { UpdateService.SelfContainedSetupName },
+    _ => throw new ArgumentException("Unknown installer variant: " + requestedVariant)
+};
+bool[] bundledModes = requestedVariant switch
+{
+    null => new[] { false, true },
+    "framework-dependent" => new[] { false },
+    "self-contained" => new[] { true },
+    _ => throw new ArgumentException("Unknown installer variant: " + requestedVariant)
+};
 string? assetsDirectory = args.Skip(1).FirstOrDefault(arg => !arg.StartsWith("--", StringComparison.Ordinal));
 using var testKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 string publicKey = assetsDirectory == null ? testKey.ExportSubjectPublicKeyInfoPem() : SignedUpdateManifest.ReadPinnedPublicKey();
 var installers = new Dictionary<string, byte[]>(StringComparer.Ordinal);
 var manifests = new Dictionary<string, byte[]>(StringComparer.Ordinal);
 var signatures = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-foreach (string name in new[] { UpdateService.SetupName, UpdateService.SelfContainedSetupName })
+foreach (string name in requiredNames)
 {
     byte[] installer = assetsDirectory == null ? Encoding.UTF8.GetBytes("compatibility payload: " + name) : File.ReadAllBytes(Path.Combine(assetsDirectory, name));
     byte[] manifest = assetsDirectory == null
@@ -49,7 +65,7 @@ foreach (string name in new[] { UpdateService.SetupName, UpdateService.SelfConta
 }
 
 foreach (bool includePrereleases in installedArgument != null && !prerelease ? new[] { false, true } : new[] { prerelease })
-foreach (bool bundled in new[] { false, true })
+foreach (bool bundled in bundledModes)
 foreach (string scenario in new[] { "valid", "tampered-installer", "bad-signature", "missing-signature" })
 {
     string selectedName = bundled ? UpdateService.SelfContainedSetupName : UpdateService.SetupName;
@@ -157,7 +173,9 @@ foreach (string scenario in new[] { "valid", "tampered-installer", "bad-signatur
 }
 Console.WriteLine(assetsDirectory == null
     ? $"Protocol checks passed for the {clientName}; pinned production key unchanged. Payloads were synthetic and never executed."
-    : $"Both release installers verified by the {clientName} with the pinned production key. Nothing was executed.");
+    : requestedVariant == null
+        ? $"Both release installers verified by the {clientName} with the pinned production key. Nothing was executed."
+        : $"Release installer ({requestedVariant}) verified by the {clientName} with the pinned production key. Nothing was executed.");
 
 static Task<UpdateInfo?> CheckInstalledAsync(UpdateService updater, bool includePrereleases)
 {

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$AssetsDirectory, [string]$ReleaseVersion)
+param([string]$AssetsDirectory, [string]$ReleaseVersion, [ValidateSet('', 'framework-dependent', 'self-contained')][string]$Variant)
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path $PSScriptRoot -Parent
 $probe = Join-Path $PSScriptRoot 'Assert-UpdateCompatibility.ps1'
@@ -22,6 +22,7 @@ if ($LASTEXITCODE -eq 0) {
 if ($AssetsDirectory) {
     if (-not $ReleaseVersion) { throw '-ReleaseVersion is required with -AssetsDirectory.' }
     if ([version]($ReleaseVersion.Split('-')[0]) -gt [version]'2.2.0') {
-        & $probe -InstalledVersion '2.2.0' -ReleaseVersion $ReleaseVersion -AssetsDirectory $AssetsDirectory @baseline
+        $variantArgs = if ($Variant) { @{ Variant = $Variant } } else { @{} }
+        & $probe -InstalledVersion '2.2.0' -ReleaseVersion $ReleaseVersion -AssetsDirectory $AssetsDirectory @baseline @variantArgs
     }
 }

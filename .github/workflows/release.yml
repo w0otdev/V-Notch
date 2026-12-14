@@ -58,6 +58,7 @@ jobs:
       informational_version: ${{ steps.identity.outputs.informational_version || steps.manual.outputs.informational_version }}
       prerelease: ${{ steps.identity.outputs.prerelease || steps.manual.outputs.prerelease }}
       head_sha: ${{ github.event.workflow_run.head_sha || github.sha }}
+      ci_run_id: ${{ github.event.workflow_run.id || steps.manual-validation.outputs.run_id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -90,9 +91,48 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: python .github/scripts/release_version.py
 
+      - name: Require Windows validation of this release commit (manual signing)
+        id: manual-validation
+        if: github.event_name == 'workflow_dispatch' && !inputs.test-signing && !inputs.prepare-only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t run_ids < <(
+            gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&status=completed&per_page=100" |
+              jq -r --arg head_sha "$HEAD_SHA" --arg gh_repo "$GH_REPO" \
+                '.workflow_runs[] | select(.head_sha == $head_sha and .status == "completed" and .conclusion == "success" and .head_repository.full_name == $gh_repo and .path == ".github/workflows/ci.yml") | .id'
+          )
+          verified_run_id=""
+          for run_id in "${run_ids[@]}"; do
+            gh api "repos/$GH_REPO/actions/runs/$run_id/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/ci-jobs.json"
+            probe_out="$RUNNER_TEMP/ci-scope-$run_id.out"
+            : > "$probe_out"
+            if GITHUB_OUTPUT="$probe_out" python .github/scripts/ci_scope.py release "$RUNNER_TEMP/ci-jobs.json"; then
+              if grep -qx 'eligible=true' "$probe_out"; then
+                artifacts_json=$(gh api "repos/$GH_REPO/actions/runs/$run_id/artifacts?per_page=100")
+                has_native=$(jq -r '[.artifacts[] | select(.name == "tested-native" and .expired == false)] | length' <<< "$artifacts_json")
+                has_hooks=$(jq -r '[.artifacts[] | select(.name == "tested-native-hooks" and .expired == false)] | length' <<< "$artifacts_json")
+                if [[ "$has_native" -eq 1 && "$has_hooks" -eq 1 ]]; then
+                  verified_run_id="$run_id"
+                  break
+                fi
+              fi
+            fi
+          done
+          if [[ -z "$verified_run_id" ]]; then
+            echo "::error::Manual release signing requires a completed, passing CI Windows validation run at commit $HEAD_SHA with unexpired tested-native and tested-native-hooks artifacts." >&2
+            exit 1
+          fi
+          echo "run_id=$verified_run_id" >> "$GITHUB_OUTPUT"
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+
       - name: Allocate manual build identity and check requested commit
         id: manual
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && (inputs.test-signing || inputs.prepare-only || steps.manual-validation.outputs.eligible == 'true')
         env:
           BUILD_REQUEST_ID: ${{ inputs.request-id }}
           EXPECTED_SHA: ${{ inputs.expected-sha }}
@@ -282,6 +322,7 @@ jobs:
             release/V-Notch.exe
             release/vnotch_rust.dll
             release/uninstall.exe
+            release/translation/VNotch.Translation.dll
           if-no-files-found: error
           retention-days: 7
 
@@ -403,22 +444,20 @@ jobs:
           global-json-file: global.json
 
       - name: Download native artifact from successful CI run
-        if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: tested-native
           path: artifacts/native
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ needs.verify-validation.outputs.ci_run_id }}
 
       - name: Download native compatibility test hooks
-        if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: tested-native-hooks
           path: artifacts/native-hooks
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ needs.verify-validation.outputs.ci_run_id }}
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -441,26 +480,48 @@ jobs:
           }
 
       - name: Verify signed release assets with the channel's updater
-        if: github.event_name == 'workflow_run'
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
           IS_PRERELEASE: ${{ needs.verify-validation.outputs.prerelease }}
-        run: ./Tools/Assert-UpdateCompatibility.ps1 -AssetsDirectory signed-assets -ReleaseVersion $env:RELEASE_VERSION -Prerelease:($env:IS_PRERELEASE -eq 'true')
+          MANUAL_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || '' }}
+        run: |
+          $params = @{
+            AssetsDirectory = 'signed-assets'
+            ReleaseVersion = $env:RELEASE_VERSION
+            Prerelease = ($env:IS_PRERELEASE -eq 'true')
+          }
+          if ($env:MANUAL_VARIANT) { $params.Variant = $env:MANUAL_VARIANT }
+          ./Tools/Assert-UpdateCompatibility.ps1 @params
 
       - name: Verify installed 2.2.0 clients can receive future official updates
-        if: github.event_name == 'workflow_run' && needs.verify-validation.outputs.prerelease == 'false'
+        if: needs.verify-validation.outputs.prerelease == 'false'
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
-        run: ./Tools/Assert-ForwardUpdateCompatibility.ps1 -AssetsDirectory signed-assets -ReleaseVersion $env:RELEASE_VERSION
+          MANUAL_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || '' }}
+        run: |
+          $params = @{
+            AssetsDirectory = 'signed-assets'
+            ReleaseVersion = $env:RELEASE_VERSION
+          }
+          if ($env:MANUAL_VARIANT) { $params.Variant = $env:MANUAL_VARIANT }
+          ./Tools/Assert-ForwardUpdateCompatibility.ps1 @params
 
       - name: Verify beta clients can upgrade to the signed stable release
-        if: github.event_name == 'workflow_run' && needs.verify-validation.outputs.prerelease == 'false'
+        if: needs.verify-validation.outputs.prerelease == 'false'
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-validation.outputs.version }}
-        run: ./Tools/Assert-UpdateCompatibility.ps1 -AssetsDirectory signed-assets -ReleaseVersion $env:RELEASE_VERSION -InstalledVersion "$($env:RELEASE_VERSION)-beta.65534.65534+build.promotion-probe"
+          MANUAL_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || '' }}
+        run: |
+          $params = @{
+            AssetsDirectory = 'signed-assets'
+            ReleaseVersion = $env:RELEASE_VERSION
+            InstalledVersion = "$($env:RELEASE_VERSION)-beta.65534.65534+build.promotion-probe"
+          }
+          if ($env:MANUAL_VARIANT) { $params.Variant = $env:MANUAL_VARIANT }
+          ./Tools/Assert-UpdateCompatibility.ps1 @params
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

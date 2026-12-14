@@ -855,7 +855,7 @@ try {
     <div class="header">
         <div class="header-title">
             <h1>V-NOTCH PERFORMANCE BENCHMARK REPORT</h1>
-            <p>Release v$appVersion ($gitBranch @ $gitCommit) | C++26 Native-First &amp; WPF (.NET 10)</p>
+            <p>Release v$appVersion ($(ConvertTo-HtmlEncoded $gitBranch) @ $gitCommit) | C++26 Native-First &amp; WPF (.NET 10)</p>
         </div>
         <div class="header-meta">
             <div><strong>Generated:</strong> $reportTimestamp</div>

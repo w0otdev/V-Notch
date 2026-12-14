@@ -174,6 +174,9 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_AUDIT_VERSION: '0.23.0'
+      CARGO_AUDIT_SHA256: 'aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4'
+      CARGO_DENY_VERSION: '0.22.3'
+      CARGO_DENY_SHA256: '244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c'
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -303,43 +306,91 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             rust/target
-          # Each attempt can save newer artifacts, including work completed before a failed check.
+          # Cache only verified Rust dependency/target state keyed to the lockfile.
           key: ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-
-            ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-
-      - name: Restore cargo-audit cache
+      - name: Restore cargo-audit and cargo-deny archives
         if: steps.reuse.outputs.hit != 'true'
         id: cargo-audit-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ${{ runner.temp }}/cargo-audit/bin/cargo-audit.exe
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}-v1
-      - name: Install cargo-audit on cache miss
-        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true') }}
+          path: ${{ runner.temp }}/cargo-tools-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ env.CARGO_AUDIT_SHA256 }}-deny-${{ env.CARGO_DENY_VERSION }}-${{ env.CARGO_DENY_SHA256 }}-v1
+      - name: Download, verify SHA-256 and extract cargo-audit and cargo-deny
+        if: steps.reuse.outputs.hit != 'true'
+        id: cargo-tools-setup
         shell: pwsh
         run: |
-          cargo install cargo-audit --version "$env:CARGO_AUDIT_VERSION" --locked --root "$env:RUNNER_TEMP/cargo-audit"
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install cargo-audit.' }
-      # Save before validation so a later lint or test failure does not lose the tool cache.
-      - name: Save cargo-audit cache
-        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true') }}
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'cargo-tools-cache'
+          $binDir = Join-Path $env:RUNNER_TEMP 'cargo-tools/bin'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'cargo-tools-extract'
+          New-Item -ItemType Directory -Path $cacheDir, $binDir, $extractDir -Force | Out-Null
+          $refresh = $false
+
+          $auditName = "cargo-audit-x86_64-pc-windows-msvc-v$($env:CARGO_AUDIT_VERSION).zip"
+          $auditArchive = Join-Path $cacheDir $auditName
+          if (-not (Test-Path -LiteralPath $auditArchive -PathType Leaf) -or
+              ((Get-FileHash -LiteralPath $auditArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_AUDIT_SHA256)) {
+            Remove-Item -LiteralPath $auditArchive -Force -ErrorAction SilentlyContinue
+            $auditUrl = "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$($env:CARGO_AUDIT_VERSION)/$auditName"
+            Invoke-WebRequest -Uri $auditUrl -OutFile $auditArchive -UseBasicParsing
+            if ((Get-FileHash -LiteralPath $auditArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_AUDIT_SHA256) {
+              Remove-Item -LiteralPath $auditArchive -Force -ErrorAction SilentlyContinue
+              throw 'cargo-audit archive SHA-256 verification failed.'
+            }
+            $refresh = $true
+          }
+          $auditExtract = Join-Path $extractDir 'audit'
+          if (Test-Path -LiteralPath $auditExtract) { Remove-Item -LiteralPath $auditExtract -Recurse -Force }
+          Expand-Archive -LiteralPath $auditArchive -DestinationPath $auditExtract -Force
+          $auditExe = Get-ChildItem -Path $auditExtract -Filter 'cargo-audit.exe' -Recurse -File | Select-Object -First 1
+          if (-not $auditExe) { throw 'cargo-audit.exe missing from verified archive.' }
+          Copy-Item -LiteralPath $auditExe.FullName -Destination (Join-Path $binDir 'cargo-audit.exe') -Force
+
+          $denyName = "cargo-deny-$($env:CARGO_DENY_VERSION)-x86_64-pc-windows-msvc.tar.gz"
+          $denyArchive = Join-Path $cacheDir $denyName
+          if (-not (Test-Path -LiteralPath $denyArchive -PathType Leaf) -or
+              ((Get-FileHash -LiteralPath $denyArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_DENY_SHA256)) {
+            Remove-Item -LiteralPath $denyArchive -Force -ErrorAction SilentlyContinue
+            $denyUrl = "https://github.com/EmbarkStudios/cargo-deny/releases/download/$($env:CARGO_DENY_VERSION)/$denyName"
+            Invoke-WebRequest -Uri $denyUrl -OutFile $denyArchive -UseBasicParsing
+            if ((Get-FileHash -LiteralPath $denyArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_DENY_SHA256) {
+              Remove-Item -LiteralPath $denyArchive -Force -ErrorAction SilentlyContinue
+              throw 'cargo-deny archive SHA-256 verification failed.'
+            }
+            $refresh = $true
+          }
+          $denyExtract = Join-Path $extractDir 'deny'
+          if (Test-Path -LiteralPath $denyExtract) { Remove-Item -LiteralPath $denyExtract -Recurse -Force }
+          New-Item -ItemType Directory -Path $denyExtract -Force | Out-Null
+          tar -xzf $denyArchive -C $denyExtract
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract cargo-deny archive.' }
+          $denyExe = Get-ChildItem -Path $denyExtract -Filter 'cargo-deny.exe' -Recurse -File | Select-Object -First 1
+          if (-not $denyExe) { throw 'cargo-deny.exe missing from verified archive.' }
+          Copy-Item -LiteralPath $denyExe.FullName -Destination (Join-Path $binDir 'cargo-deny.exe') -Force
+
+          "refresh=$($refresh.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      # Save before validation so a later lint or test failure does not lose the verified archive cache.
+      - name: Save cargo-audit and cargo-deny archives
+        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true' || steps.cargo-tools-setup.outputs.refresh == 'true') }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ${{ runner.temp }}/cargo-audit/bin/cargo-audit.exe
+          path: ${{ runner.temp }}/cargo-tools-cache
           key: ${{ steps.cargo-audit-cache.outputs.cache-primary-key }}
       - name: Verify & build Rust native library & uninstaller
         if: steps.reuse.outputs.hit != 'true'
         id: rust-verify
         shell: pwsh
         run: |
-          $env:PATH = "$env:RUNNER_TEMP/cargo-audit/bin;$env:PATH"
+          $env:PATH = "$env:RUNNER_TEMP/cargo-tools/bin;$env:PATH"
           cargo audit --file rust/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Rust dependency audit failed.' }
+          cargo deny --manifest-path rust/Cargo.toml check
+          if ($LASTEXITCODE -ne 0) { throw 'Rust cargo-deny check failed.' }
           cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Rust clippy failed.' }
           cargo test --manifest-path rust/Cargo.toml -p vnotch-core --lib
@@ -387,13 +438,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Save Rust build cache
-        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.rust-verify.outcome != 'skipped' && steps.rust-build-cache.outputs.cache-hit != 'true') }}
+        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.rust-verify.outcome == 'success' && steps.rust-build-cache.outputs.cache-hit != 'true') }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             rust/target
@@ -673,7 +723,6 @@ jobs:
           cache-dependency-path: |
             packages.lock.json
             Tests/packages.lock.json
-            Uninstall/packages.lock.json
 
       - name: Restore .NET Release build cache
         if: steps.reuse.outputs.hit != 'true'
