@@ -253,19 +253,19 @@ pub const fn recommended_model_id(
     vram_gib: f64,
     logical_processors: i32,
 ) -> Option<&'static str> {
-    if ram_gib < 7.5 {
+    if !ram_gib.is_finite() || ram_gib < 7.5 {
         return None;
     }
-    if ram_gib >= 47.5 && vram_gib >= 23.5 {
+    if ram_gib >= 47.5 && vram_gib.is_finite() && vram_gib >= 23.5 {
         return Some("gemma4-31b");
     }
-    if ram_gib >= 31.5 && vram_gib >= 19.5 {
+    if ram_gib >= 31.5 && vram_gib.is_finite() && vram_gib >= 19.5 {
         return Some("gemma4-26b");
     }
-    if ram_gib >= 23.5 && vram_gib >= 11.5 && logical_processors >= 8 {
+    if ram_gib >= 23.5 && vram_gib.is_finite() && vram_gib >= 11.5 && logical_processors >= 8 {
         return Some("translategemma-12b");
     }
-    if ram_gib >= 15.5 && vram_gib >= 7.5 && logical_processors >= 8 {
+    if ram_gib >= 15.5 && vram_gib.is_finite() && vram_gib >= 7.5 && logical_processors >= 8 {
         return Some("hunyuan-mt-7b");
     }
     Some("translategemma-4b")
@@ -321,6 +321,25 @@ fn ends_with_icase(s: &str, suffix: &str) -> bool {
     s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+fn has_valid_dns_labels(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_valid_subdomain_of(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len() && ends_with_icase(host, suffix) && has_valid_dns_labels(host)
+}
+
 /// Returns `true` if a model download URL points to `huggingface.co` or `*.hf.co` over HTTPS default port with no userinfo.
 #[must_use]
 pub fn is_allowed_model_download_uri(
@@ -329,12 +348,17 @@ pub fn is_allowed_model_download_uri(
     is_default_port: bool,
     host: &str,
 ) -> bool {
-    if scheme != "https" || user_info_len != 0 || !is_default_port {
+    if !scheme.eq_ignore_ascii_case("https")
+        || user_info_len != 0
+        || !is_default_port
+        || host.contains('@')
+        || !has_valid_dns_labels(host)
+    {
         return false;
     }
     host.eq_ignore_ascii_case("huggingface.co")
-        || ends_with_icase(host, ".huggingface.co")
-        || ends_with_icase(host, ".hf.co")
+        || is_valid_subdomain_of(host, ".huggingface.co")
+        || is_valid_subdomain_of(host, ".hf.co")
 }
 
 /// Returns `true` if a runtime `NuPkg` URL points to `api.nuget.org` or `*.nuget.org` over HTTPS default port with no userinfo.
@@ -345,10 +369,15 @@ pub fn is_allowed_runtime_download_uri(
     is_default_port: bool,
     host: &str,
 ) -> bool {
-    if scheme != "https" || user_info_len != 0 || !is_default_port {
+    if !scheme.eq_ignore_ascii_case("https")
+        || user_info_len != 0
+        || !is_default_port
+        || host.contains('@')
+        || !has_valid_dns_labels(host)
+    {
         return false;
     }
-    host.eq_ignore_ascii_case("api.nuget.org") || ends_with_icase(host, ".nuget.org")
+    host.eq_ignore_ascii_case("api.nuget.org") || is_valid_subdomain_of(host, ".nuget.org")
 }
 
 /// Strips a trailing `.exe` suffix (ASCII case-insensitive).
@@ -881,5 +910,46 @@ mod tests {
             );
             assert!(matches!(res, Err(VnCoreError::InvalidArg(_))), "{bad}");
         }
+    }
+
+    #[test]
+    fn rejects_nan_ram_and_malformed_allowlist_hosts() {
+        assert_eq!(recommended_model_id(f64::NAN, 24.0, 16), None);
+        assert_eq!(recommended_model_id(f64::INFINITY, 24.0, 16), None);
+        assert_eq!(
+            recommended_model_id(48.0, f64::NAN, 16),
+            Some("translategemma-4b")
+        );
+
+        for bad_host in [
+            ".hf.co",
+            ".huggingface.co",
+            "foo..hf.co",
+            "-bad.hf.co",
+            "u@cdn.hf.co",
+        ] {
+            assert!(
+                !is_allowed_model_download_uri("https", 0, true, bad_host),
+                "{bad_host}"
+            );
+        }
+        assert!(is_allowed_model_download_uri(
+            "HTTPS",
+            0,
+            true,
+            "cdn-lfs.hf.co"
+        ));
+        assert!(!is_allowed_runtime_download_uri(
+            "https",
+            0,
+            true,
+            ".nuget.org"
+        ));
+        assert!(is_allowed_runtime_download_uri(
+            "HTTPS",
+            0,
+            true,
+            "dist.nuget.org"
+        ));
     }
 }

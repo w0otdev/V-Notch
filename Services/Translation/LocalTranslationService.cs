@@ -137,14 +137,34 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
         }
         finally
         {
+            ReleaseGate();
+        }
+    }
+
+    private void ReleaseGate()
+    {
+        try
+        {
             _gate.Release();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _disposed = true;
         engine.Dispose();
+        if (_gate.Wait(TimeSpan.FromSeconds(1)))
+        {
+            _gate.Dispose();
+        }
     }
 
     private async Task<TranslationResult> TranslateCoreAsync(
@@ -209,7 +229,7 @@ internal sealed class LocalTranslationService(ILocalTranslationEngine engine) : 
         }
         finally
         {
-            _gate.Release();
+            ReleaseGate();
         }
     }
 

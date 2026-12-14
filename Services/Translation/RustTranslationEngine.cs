@@ -471,6 +471,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         _disposed = true;
         TranslationEngineSafeHandle? handle;
         CancellationTokenSource? drainCts;
+        Task? drainTask;
         lock (_gate)
         {
             handle = _handle;
@@ -480,13 +481,31 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         lock (_drainGate)
         {
             drainCts = _drainCts;
+            drainTask = _drainTask;
             _drainCts = null;
+            _drainTask = null;
         }
 
         lock (_dispatchGate)
         {
             CancelPendingOnDispose(handle, drainCts);
         }
+
+        if (drainTask is { IsCompleted: false })
+        {
+            try
+            {
+                if (!drainTask.Wait(TimeSpan.FromSeconds(2)))
+                {
+                    RuntimeLog.Warn("TRANSLATION-DRAIN", "Timed out waiting for translation drain loop on dispose.");
+                }
+            }
+            catch (AggregateException ex)
+            {
+                RuntimeLog.Warn("TRANSLATION-DRAIN", $"Drain loop faulted during dispose: {ex.GetBaseException().Message}");
+            }
+        }
+
         handle?.Dispose();
         _wakeListener?.Dispose();
         _disposeTcs.TrySetResult();
