@@ -27,6 +27,9 @@ pub trait FileReparseInspector: Send + Sync {
     ///
     /// The Windows implementation overrides this with a handle-based delete. Test fakes and
     /// platform-neutral callers use the standard-library fallback.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::Failure`] if removal fails for reasons other than `NotFound`.
     fn remove_entry(&self, path: &Path, is_directory: bool) -> Result<(), VnCoreError> {
         let result = if is_directory {
             fs::remove_dir(path)

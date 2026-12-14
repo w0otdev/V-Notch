@@ -56,7 +56,7 @@ internal static unsafe partial class SetupInstallBridge
     {
         switch (op)
         {
-            case 0: callbacks.StopRunningInstances().GetAwaiter().GetResult(); break;
+            case 0: RunOffSyncContext(callbacks.StopRunningInstances); break;
             case 1: callbacks.CreateShortcuts(data[0].GetString()!, data[1].GetString()!); break;
             case 2: callbacks.ConfigureStartup(data[0].GetString()!, data[1].GetBoolean()); break;
             case 3: callbacks.RegisterUninstall(data[0].GetString()!, data[1].GetString()!); break;
@@ -70,5 +70,16 @@ internal static unsafe partial class SetupInstallBridge
                     data.GetProperty("isIndeterminate").GetBoolean()));
                 break;
         }
+    }
+
+    private static void RunOffSyncContext(Func<Task> action)
+    {
+        if (SynchronizationContext.Current is null)
+        {
+            action().GetAwaiter().GetResult();
+            return;
+        }
+
+        Task.Run(action).GetAwaiter().GetResult();
     }
 }

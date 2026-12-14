@@ -12,11 +12,9 @@ use vnotch_core::setup::cleanup::{
     CleanupCandidateMetrics, CleanupPolicySpec, CleanupSweepRequest, is_path_relation_protected,
     should_delete_candidate,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, GetFullPathNameW,
-};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, GetFullPathNameW};
 
-use super::setup_fs::delete_entry_by_handle;
+use super::setup_fs::{WalkScope, delete_entry_by_handle, pin_safe_ancestors};
 
 static ACTIVE_LEASES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
@@ -155,17 +153,10 @@ fn is_safe_norm_path(root: &str, path: &str) -> bool {
     if is_drive_root_or_unc(root) || !is_within_norm_root(root, path) {
         return false;
     }
-    let mut cur = Some(Path::new(path));
-    while let Some(p) = cur {
-        let Ok(meta) = fs::symlink_metadata(p) else {
-            return false;
-        };
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-        cur = p.parent().filter(|parent| !parent.as_os_str().is_empty());
-    }
-    true
+    matches!(
+        pin_safe_ancestors(Path::new(path), WalkScope::FullChainAnyReparse),
+        Ok(Some(_))
+    )
 }
 
 fn is_within_norm_root(root: &str, path: &str) -> bool {

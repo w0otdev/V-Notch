@@ -25,6 +25,8 @@ internal static class AppPaths
     {
         string parent = Path.GetFullPath(
             localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
-        _ = SecurityNative.MigrateLegacyLocalData(parent);
+        NativeResult.RequireSuccess(
+            SecurityNative.MigrateLegacyLocalData(parent),
+            nameof(SecurityNative.MigrateLegacyLocalData));
     }
 }

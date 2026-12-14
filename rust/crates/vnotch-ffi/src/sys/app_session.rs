@@ -272,6 +272,26 @@ fn allocate_unique_recovery_dir(temp_root: &Path, job_id: u64) -> PathBuf {
     }
 }
 
+fn forward_install_progress<'a>(
+    run: &'a InstallJobRun<'_>,
+    combined_cancel: &'a AtomicBool,
+) -> impl FnMut(SetupProgress) + 'a {
+    move |progress: SetupProgress| {
+        if run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire) {
+            combined_cancel.store(true, Ordering::Release);
+        }
+        let _ = run.queue.push(AppSessionEvent::InstallProgress {
+            job_id: run.job_id,
+            stage_code: progress.stage as u8,
+            status_key: progress.status_key,
+            detail: progress.detail,
+            current_step: progress.current_step,
+            total_steps: progress.total_steps,
+            is_indeterminate: progress.is_indeterminate,
+        });
+    }
+}
+
 fn run_install_job_blocking(run: &InstallJobRun<'_>) {
     let folders = query_known_setup_folders();
     let recovery_dir = allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id);
@@ -294,20 +314,8 @@ fn run_install_job_blocking(run: &InstallJobRun<'_>) {
         recovery_dir: &recovery_dir,
         cancel: Some(&combined_cancel),
     };
-    let res = execute_install(&req, &mut host, &mut |progress: SetupProgress| {
-        if run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire) {
-            combined_cancel.store(true, Ordering::Release);
-        }
-        let _ = run.queue.push(AppSessionEvent::InstallProgress {
-            job_id: run.job_id,
-            stage_code: progress.stage as u8,
-            status_key: progress.status_key,
-            detail: progress.detail,
-            current_step: progress.current_step,
-            total_steps: progress.total_steps,
-            is_indeterminate: progress.is_indeterminate,
-        });
-    });
+    let mut on_progress = forward_install_progress(run, &combined_cancel);
+    let res = execute_install(&req, &mut host, &mut on_progress);
     push_install_outcome(run.job_id, res, run.queue);
 }
 
