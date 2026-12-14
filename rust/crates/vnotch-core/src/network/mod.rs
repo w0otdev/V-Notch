@@ -272,14 +272,11 @@ pub fn format_mac_bytes(bytes: &[u8]) -> String {
         return String::new();
     }
     let mut out = String::with_capacity(bytes.len() * 3);
-    for (idx, byte) in bytes.iter().enumerate() {
+    for (idx, &byte) in bytes.iter().enumerate() {
         if idx > 0 {
             out.push(':');
         }
-        let hi = char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0');
-        let lo = char::from_digit(u32::from(byte & 0x0F), 16).unwrap_or('0');
-        out.push(hi.to_ascii_uppercase());
-        out.push(lo.to_ascii_uppercase());
+        out.push_str(&crate::encode_hex_upper(&[byte]));
     }
     out
 }
@@ -433,9 +430,12 @@ pub fn validate_interface_name(name: &str) -> Result<&str, VnCoreError> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
-        || trimmed
-            .chars()
-            .any(|c| c == '"' || c == '&' || c == '|' || c == ';' || c.is_control())
+        || trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '"' | '&' | '|' | ';' | '%' | '!' | '^' | '<' | '>' | '\r' | '\n'
+            ) || c.is_control()
+        })
     {
         return Err(VnCoreError::InvalidArg("invalid interface name"));
     }
@@ -745,5 +745,17 @@ mod tests {
         assert!(cmd.is_ok());
         let prio = build_netsh_route_priority_script("Ethernet", Some("Wi-Fi"), true);
         assert!(prio.is_ok());
+        for bad in [
+            "Eth%PATH%",
+            "Eth!PATH!",
+            "Eth^name",
+            "Eth<name",
+            "Eth>name",
+            "Eth\r\nname",
+            "Eth\"&whoami",
+        ] {
+            assert!(validate_interface_name(bad).is_err(), "{bad}");
+            assert!(build_netsh_dns_script(bad, 1).is_err(), "{bad}");
+        }
     }
 }

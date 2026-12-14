@@ -1047,8 +1047,8 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            RuntimeLog.Error("PRIVACY-CLEAR", ex.Message);
-            MessageBox.Show(this, Loc.Get("error.unexpected", ex.Message), Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            RuntimeLog.Error("PRIVACY-CLEAR", ex.GetType().Name);
+            MessageBox.Show(this, Loc.Get("error.unexpected", string.Empty), Title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -1064,8 +1064,8 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            RuntimeLog.Error("PRIVACY-CLEAR", ex.Message);
-            MessageBox.Show(this, Loc.Get("error.unexpected", ex.Message), Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            RuntimeLog.Error("PRIVACY-CLEAR", ex.GetType().Name);
+            MessageBox.Show(this, Loc.Get("error.unexpected", string.Empty), Title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 

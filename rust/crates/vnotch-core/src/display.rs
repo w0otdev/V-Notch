@@ -320,6 +320,17 @@ impl NightLightSettings {
     /// Returns [`VnCoreError::InvalidArg`] for out-of-range edits, unsupported stored fields,
     /// or invalid enabled schedules.
     pub fn apply(&mut self, p: &NightLightPatch) -> Result<(), VnCoreError> {
+        let mut staged = Self(Record {
+            modified: self.0.modified,
+            body: self.0.body.clone(),
+        });
+        staged.stage_patch_fields(p)?;
+        staged.validate_schedule_edit(p)?;
+        self.0.body = staged.0.body;
+        Ok(())
+    }
+
+    fn stage_patch_fields(&mut self, p: &NightLightPatch) -> Result<(), VnCoreError> {
         if let Some(v) = p.strength {
             if v > 100 {
                 return Err(invalid());
@@ -340,6 +351,10 @@ impl NightLightSettings {
         if let Some(v) = p.end_minutes {
             self.0.body.put_time(30, v)?;
         }
+        Ok(())
+    }
+
+    fn validate_schedule_edit(&self, p: &NightLightPatch) -> Result<(), VnCoreError> {
         let o = self.options(None)?;
         let schedule_edited = p.schedule_enabled.is_some()
             || p.sunset_to_sunrise.is_some()
@@ -518,5 +533,27 @@ mod tests {
             .body(0)
             .is_err()
         );
+    }
+
+    #[test]
+    fn night_light_apply_leaves_settings_unmutated_on_invalid_schedule() {
+        let raw = [
+            0x43, 0x42, 1, 0, 0x0a, 2, 1, 0, 0x2a, 0x2a, 0x2b, 0x0e, 5, 0x43, 0x42, 1, 0, 0, 0, 0,
+            0,
+        ];
+        let mut settings = super::NightLightSettings::parse(&raw).unwrap();
+        let before = settings.options(None).unwrap();
+        let err = settings.apply(&super::NightLightPatch {
+            strength: Some(75),
+            schedule_enabled: Some(true),
+            sunset_to_sunrise: Some(false),
+            start_minutes: Some(600),
+            end_minutes: Some(600),
+        });
+        assert!(err.is_err());
+        let after = settings.options(None).unwrap();
+        assert_eq!(after.strength, before.strength);
+        assert_eq!(after.schedule_enabled, before.schedule_enabled);
+        assert_eq!(after.start_minutes, before.start_minutes);
     }
 }

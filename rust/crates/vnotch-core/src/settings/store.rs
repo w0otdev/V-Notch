@@ -42,20 +42,7 @@ fn next_hex_id32(seed_ns: u64) -> String {
     hasher.update(seed_ns.to_le_bytes());
     hasher.update(seq.to_le_bytes());
     let digest = hasher.finalize();
-    let mut out = String::with_capacity(32);
-    for b in &digest[..16] {
-        out.push(hex_nibble(b >> 4));
-        out.push(hex_nibble(b & 0x0F));
-    }
-    out
-}
-
-const fn hex_nibble(n: u8) -> char {
-    match n {
-        0..=9 => (b'0' + n) as char,
-        10..=15 => (b'a' + (n - 10)) as char,
-        _ => '0',
-    }
+    crate::encode_hex_lower(&digest[..16])
 }
 
 /// Computes the Windows named-mutex name `Local\VNotch_Settings_<SHA256>` for `settings_path`.
@@ -65,13 +52,10 @@ pub fn create_mutex_name(settings_path: &str) -> String {
     let normalized = strip_windows_verbatim_prefix(&resolved);
     let upper = normalized.to_uppercase();
     let digest = Sha256::digest(upper.as_bytes());
-    let mut out = String::with_capacity("Local\\VNotch_Settings_".len() + 64);
-    out.push_str("Local\\VNotch_Settings_");
-    for b in digest {
-        out.push(upper_hex_nibble(b >> 4));
-        out.push(upper_hex_nibble(b & 0x0F));
-    }
-    out
+    format!(
+        "Local\\VNotch_Settings_{}",
+        crate::encode_hex_upper(&digest)
+    )
 }
 
 fn resolve_full_path_for_mutex(settings_path: &str) -> String {
@@ -100,14 +84,6 @@ fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(rest);
     }
     std::borrow::Cow::Borrowed(path)
-}
-
-const fn upper_hex_nibble(n: u8) -> char {
-    match n {
-        0..=9 => (b'0' + n) as char,
-        10..=15 => (b'A' + (n - 10)) as char,
-        _ => '0',
-    }
 }
 
 /// Validates a file path for safe settings persistence (rejects null bytes and `..` traversal).
@@ -578,7 +554,7 @@ impl PerformancePresetSession {
         let next_native = apply_preset(params.preset_id, perf_state)?;
         let captured = decision.should_backup_on_preset_select;
         if captured {
-            self.capture_user_backup(params.current_snapshot, params.app_version, clock);
+            self.capture_user_backup(params.current_snapshot, params.app_version, clock)?;
         }
         let mut candidate = params.current_snapshot.clone_clean();
         apply_perf_preset_state(next_native, &mut candidate);
@@ -666,21 +642,33 @@ impl PerformancePresetSession {
         snapshot: &NotchSettings,
         app_version: &str,
         clock: &dyn Clock,
-    ) {
-        self.backup_snapshot = Some(snapshot.clone_clean());
-        let unix_ms = ticks_to_unix_ms(clock.utc_ticks());
-        self.backup_saved_at_unix_ms = unix_ms;
-        self.backup_loaded_from_disk_envelope = false;
-        let Some(path) = self.resolve_backup_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+    ) -> Result<(), VnCoreError> {
         let iso = format_iso_utc_from_ticks(clock.utc_ticks());
-        if let Ok(json) = export_settings_to_string(snapshot, app_version, &iso) {
-            let _ = fs::write(&path, json);
+        let json = export_settings_to_string(snapshot, app_version, &iso)?;
+        if let Some(path) = self.resolve_backup_path() {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    VnCoreError::Failure(format!("create preset backup directory failed: {e}"))
+                })?;
+            }
+            let tmp_path = PathBuf::from(format!(
+                "{}.{}.tmp",
+                path.to_string_lossy(),
+                next_hex_id32(clock.monotonic_ms())
+            ));
+            let write_res = write_and_sync(&tmp_path, json.as_bytes()).and_then(|()| {
+                fs::rename(&tmp_path, &path)
+                    .map_err(|e| VnCoreError::Failure(format!("commit preset backup failed: {e}")))
+            });
+            if write_res.is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
+            write_res?;
         }
+        self.backup_snapshot = Some(snapshot.clone_clean());
+        self.backup_saved_at_unix_ms = ticks_to_unix_ms(clock.utc_ticks());
+        self.backup_loaded_from_disk_envelope = false;
+        Ok(())
     }
 }
 
@@ -1195,8 +1183,7 @@ fn replace_protected_backup(
 fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), VnCoreError> {
     let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(path)
         .map_err(|e| VnCoreError::Failure(format!("open temp file failed: {e}")))?;
     file.write_all(bytes)
@@ -1810,9 +1797,16 @@ mod tests {
     impl FileReparseInspector for NoopInspector {
         fn inspect_entry(
             &self,
-            _path: &Path,
+            path: &Path,
         ) -> Result<Option<crate::seam::FileEntryMeta>, VnCoreError> {
-            Ok(None)
+            match fs::symlink_metadata(path) {
+                Ok(meta) => Ok(Some(crate::seam::FileEntryMeta {
+                    attributes: if meta.is_dir() { 0x10 } else { 0 },
+                    reparse_tag: 0,
+                })),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(VnCoreError::Failure(err.to_string())),
+            }
         }
     }
 
@@ -2012,6 +2006,29 @@ mod tests {
         assert_eq!(m_existing, m_missing);
         assert!(m_existing.starts_with(r"Local\VNotch_Settings_"));
         assert_eq!(m_existing.len(), r"Local\VNotch_Settings_".len() + 64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn preset_session_propagates_backup_write_failures() {
+        let dir = temp_dir("preset-backup-fail");
+        let blocker = dir.join("blocked-backup-dir");
+        fs::create_dir_all(&blocker).unwrap();
+        let mut session = PerformancePresetSession::new(None);
+        session.set_backup_path_override(Some(blocker.to_string_lossy().into_owned()));
+        let clock = FakeClock(AtomicU64::new(10));
+        let settings = NotchSettings::default();
+        let params = PresetSelectParams {
+            preset_id: 0,
+            current_snapshot: &settings,
+            app_version: "1.0.0",
+        };
+        assert!(
+            session
+                .prepare_select(&params, &TestProtector, &clock)
+                .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

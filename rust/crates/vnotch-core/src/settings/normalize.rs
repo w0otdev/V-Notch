@@ -431,6 +431,7 @@ pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) ->
         return false;
     }
     match feature {
+        0 | 7 | 8 => true,
         1 => flags.enable_online_artwork_lookup,
         2 => flags.enable_online_lyrics,
         3 => flags.allow_online_subtitles,
@@ -442,7 +443,7 @@ pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) ->
         5 => flags.allow_online_weather,
         6 => flags.allow_online_ai,
         9 => flags.enable_currency_conversion,
-        _ => true,
+        _ => false,
     }
 }
 
@@ -530,5 +531,27 @@ mod tests {
         assert_eq!(clean_manual_city(&with_spaces), "A".repeat(98));
         let no_spaces = "B".repeat(150);
         assert_eq!(clean_manual_city(&no_spaces), "B".repeat(100));
+    }
+
+    #[test]
+    fn network_privacy_allows_known_online_features_and_fails_closed_on_unknown() {
+        let flags = NetworkPrivacyFlags {
+            enable_local_only_mode: false,
+            enable_online_artwork_lookup: true,
+            enable_online_lyrics: true,
+            allow_online_subtitles: true,
+            allow_online_canvas: true,
+            enable_spotify_canvas: true,
+            canvas_consent_accepted: true,
+            allow_online_weather: true,
+            allow_online_ai: true,
+            enable_currency_conversion: true,
+        };
+        assert!(network_privacy_allows(0, flags));
+        assert!(network_privacy_allows(7, flags));
+        assert!(network_privacy_allows(8, flags));
+        assert!(!network_privacy_allows(-1, flags));
+        assert!(!network_privacy_allows(10, flags));
+        assert!(!network_privacy_allows(99, flags));
     }
 }

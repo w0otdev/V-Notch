@@ -28,7 +28,8 @@ public class WeatherModule : NotchModuleBase
                (settings.AllowOnlineWeather ? FlagAllowOnline : 0));
 
     private readonly IWeatherService _weatherService;
-    private NotchSettings _settings;
+    private readonly ISettingsService _settingsService;
+    private NotchSettings? _settings;
     private bool _isFetching;
     private CancellationTokenSource? _cts;
     private int _requestVersion;
@@ -49,9 +50,10 @@ public class WeatherModule : NotchModuleBase
     {
         _random = random ?? Random.Shared.NextDouble;
         _weatherService = weatherService ?? throw new ArgumentNullException(nameof(weatherService));
-        ArgumentNullException.ThrowIfNull(settingsService);
-        _settings = settingsService.Load().Clone();
+        _settingsService = settingsService ?? throw new ArgumentNullException(nameof(settingsService));
     }
+
+    private NotchSettings EnsureSettings() => _settings ??= _settingsService.Load().Clone();
 
     public override string ModuleName => "Weather";
 
@@ -61,7 +63,7 @@ public class WeatherModule : NotchModuleBase
 
     public void RetryNow() => _ = RefreshAsync();
 
-    public bool IsManualCity => NormalizeCity(_settings.ManualCity).Length > 0;
+    public bool IsManualCity => NormalizeCity(EnsureSettings().ManualCity).Length > 0;
 
     public void RefreshLocalization()
     {
@@ -72,7 +74,7 @@ public class WeatherModule : NotchModuleBase
     {
         ArgumentNullException.ThrowIfNull(settings);
 
-        var previous = _settings;
+        var previous = EnsureSettings();
         string previousCity = previous.ManualCity ?? string.Empty;
         string newCity = settings.ManualCity ?? string.Empty;
         _settings = settings.Clone();
@@ -155,7 +157,7 @@ public class WeatherModule : NotchModuleBase
 
     private async System.Threading.Tasks.Task RefreshAsync()
     {
-        var settings = _settings;
+        var settings = EnsureSettings();
         byte flags = PackFlags(settings);
         var decision = M05Native.EvaluateWeatherModule(null, null, flags, flags, IsRunning, _isFetching);
         if (decision.CanRefresh == 0)
