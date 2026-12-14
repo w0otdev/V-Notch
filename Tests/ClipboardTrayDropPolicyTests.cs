@@ -7,13 +7,14 @@ namespace VNotch.Tests;
 public sealed class ClipboardTrayDropPolicyTests
 {
     [Theory]
-    [InlineData("Images", "photo.png", true)]
-    [InlineData("Files", "archive.zip", true)]
-    [InlineData("Images", "archive.zip", false)]
-    [InlineData("Files", "photo.png", false)]
-    [InlineData("Text", "archive.zip", false)]
-    [InlineData("All", "archive.zip", true)]
-    [InlineData("Receipts", "archive.zip", true)]
+    [InlineData("Images", @"C:\Temp\photo.png", true)]
+    [InlineData("Files", @"C:\Temp\archive.zip", true)]
+    [InlineData("Images", @"C:\Temp\archive.zip", false)]
+    [InlineData("Files", @"C:\Temp\photo.png", false)]
+    [InlineData("Text", @"C:\Temp\archive.zip", false)]
+    [InlineData("All", @"C:\Temp\archive.zip", true)]
+    [InlineData("Receipts", @"C:\Temp\archive.zip", true)]
+    [InlineData("All", @"relative\archive.zip", false)]
     public void ExternalDropsRespectDetectedKind(string category, string path, bool expected)
         => Assert.Equal(expected, ClipboardTray.CanDropCategory(category, [], [path]));
 

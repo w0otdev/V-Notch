@@ -16,6 +16,7 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
     private Task _pendingFlush = Task.CompletedTask;
     private Task? _disposeTask;
     private long _generation;
+    private long _clearEpoch;
     private bool _clearedSinceLaunch;
     private volatile bool _enabled = true;
     private int _disposeRequested;
@@ -74,8 +75,20 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
 
             _clearedSinceLaunch = false;
             long gen = ++_generation;
+            long clearEpoch = _clearEpoch;
             _pendingFlush = ChainWorkAsync(_pendingFlush, () =>
             {
+                bool shouldRecord;
+                lock (_flushGate)
+                {
+                    shouldRecord = !_disposed && !_clearedSinceLaunch && clearEpoch == _clearEpoch;
+                }
+
+                if (!shouldRecord)
+                {
+                    return;
+                }
+
                 SpotlightEngineHandle engine = ResolveEngine();
                 engine.RecordLaunch(payload);
                 bool shouldFlush;
@@ -94,6 +107,7 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
 
     public void ClearHistory()
     {
+        Task pending;
         lock (_flushGate)
         {
             if (_disposed || Volatile.Read(ref _disposeRequested) != 0)
@@ -103,14 +117,30 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
 
             _clearedSinceLaunch = true;
             _generation++;
-            Task pending = _pendingFlush;
-            _pendingFlush = ChainWorkAsync(pending, () =>
+            _clearEpoch++;
+            pending = _pendingFlush;
+        }
+
+        pending.GetAwaiter().GetResult();
+        try
+        {
+            _ioGate.Wait();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!_disposed && Volatile.Read(ref _disposeRequested) == 0)
             {
-                if (!_disposed && Volatile.Read(ref _disposeRequested) == 0)
-                {
-                    ResolveEngine().UsageCommand(M09Native.UsageOpClearHistory);
-                }
-            });
+                ResolveEngine().UsageCommand(M09Native.UsageOpClearHistory);
+            }
+        }
+        finally
+        {
+            _ioGate.Release();
         }
     }
 

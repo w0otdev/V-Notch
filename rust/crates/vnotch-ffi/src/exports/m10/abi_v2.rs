@@ -420,6 +420,9 @@ pub extern "system" fn vn_spotify_canvas_create(
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_spotify_canvas_destroy(canvas: i64) -> i32 {
     ffi_guard(|| {
+        if let Some(host) = SPOTIFY_CANVASES.acquire(canvas) {
+            host.cancel_in_flight();
+        }
         if !SPOTIFY_CANVASES.remove(canvas) {
             return Err(VnStatus::InvalidArg);
         }
