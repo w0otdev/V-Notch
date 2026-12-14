@@ -101,10 +101,50 @@ struct RawComInterface {
     vtbl: *const NetworkListManagerVtbl,
 }
 
+#[allow(
+    clippy::cast_lossless,
+    reason = "u16::from is not const inside const fn byte widening to UTF-16"
+)]
+const fn encode_ascii_u16<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const NAME_SERVER_W: [u16; b"NameServer\0".len()] = encode_ascii_u16(b"NameServer\0");
+const PROXY_ENABLE_W: [u16; b"ProxyEnable\0".len()] = encode_ascii_u16(b"ProxyEnable\0");
+const PROXY_SERVER_W: [u16; b"ProxyServer\0".len()] = encode_ascii_u16(b"ProxyServer\0");
+const INTERNET_SETTINGS_W: [u16; b"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0".len()] =
+    encode_ascii_u16(b"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0");
+
+#[derive(Clone, Copy)]
+struct AsciiIcaseStr<'a>(&'a str);
+
+impl PartialEq for AsciiIcaseStr<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiIcaseStr<'_> {}
+
+impl std::hash::Hash for AsciiIcaseStr<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for &b in self.0.as_bytes() {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+        state.write_u8(0xFF);
+    }
+}
+
 struct AdapterProbeMaps<'a> {
     wlan: &'a WlanSnapshot,
     media_map: &'a HashMap<u32, (bool, bool)>,
-    pnp_by_guid: &'a HashMap<String, PnpNetConnection>,
+    pnp_by_guid: &'a HashMap<AsciiIcaseStr<'a>, &'a PnpNetConnection>,
     include_details: bool,
 }
 
@@ -236,7 +276,6 @@ fn is_adapter_dns_dhcp(adapter_guid_ascii: &str) -> bool {
 }
 
 fn query_dns_name_server(hkey: HKEY) -> (u32, u32, [u16; 128]) {
-    let val_name = to_wide_null("NameServer");
     let mut kind = 0u32;
     let mut buf = [0u16; 128];
     let mut cb = u32::try_from(size_of::<[u16; 128]>()).unwrap_or(256);
@@ -244,7 +283,7 @@ fn query_dns_name_server(hkey: HKEY) -> (u32, u32, [u16; 128]) {
     let rc = unsafe {
         RegQueryValueExW(
             hkey,
-            val_name.as_ptr(),
+            NAME_SERVER_W.as_ptr(),
             ptr::null(),
             &raw mut kind,
             buf.as_mut_ptr().cast::<u8>(),
@@ -373,7 +412,7 @@ fn resolve_adapter_flags(
         is_up,
         item.IfType == IF_TYPE_ETHERNET || item.IfType == IF_TYPE_WIFI,
     ));
-    let pnp = ctx.pnp_by_guid.get(&guid_str.to_ascii_uppercase());
+    let pnp = ctx.pnp_by_guid.get(&AsciiIcaseStr(guid_str)).copied();
     AdapterStateFlags {
         admin_enabled: pnp.is_none_or(|c| c.admin_enabled),
         is_up,
@@ -461,10 +500,9 @@ fn enumerate_raw_adapters(wlan: &WlanSnapshot, include_details: bool) -> Vec<Raw
     } else {
         Vec::new()
     };
-    let pnp_by_guid: HashMap<String, PnpNetConnection> = pnp_list
+    let pnp_by_guid: HashMap<AsciiIcaseStr<'_>, &PnpNetConnection> = pnp_list
         .iter()
-        .cloned()
-        .map(|c| (c.guid.clone(), c))
+        .map(|c| (AsciiIcaseStr(c.guid.as_str()), c))
         .collect();
     let ctx = AdapterProbeMaps {
         wlan,
@@ -517,28 +555,26 @@ fn query_ip_helper_adapters(ctx: &AdapterProbeMaps<'_>) -> Vec<RawAdapterInput> 
 }
 
 fn read_proxy_values(hkey: HKEY) -> ProxyConfigInput {
-    let enable_name = to_wide_null("ProxyEnable");
     let mut enable_val = 0u32;
     let mut cb_dword = 4u32;
     // SAFETY: Reads 4-byte `ProxyEnable` DWORD from `hkey`.
     let _ = unsafe {
         RegQueryValueExW(
             hkey,
-            enable_name.as_ptr(),
+            PROXY_ENABLE_W.as_ptr(),
             ptr::null(),
             ptr::null_mut(),
             (&raw mut enable_val).cast::<u8>(),
             &raw mut cb_dword,
         )
     };
-    let server_name = to_wide_null("ProxyServer");
     let mut buf = [0u16; 256];
     let mut cb_str = u32::try_from(size_of::<[u16; 256]>()).unwrap_or(512);
     // SAFETY: Reads `ProxyServer` wide string into `buf`.
     let rc_str = unsafe {
         RegQueryValueExW(
             hkey,
-            server_name.as_ptr(),
+            PROXY_SERVER_W.as_ptr(),
             ptr::null(),
             ptr::null_mut(),
             buf.as_mut_ptr().cast::<u8>(),
@@ -556,13 +592,12 @@ fn read_proxy_values(hkey: HKEY) -> ProxyConfigInput {
 }
 
 fn query_system_proxy() -> ProxyConfigInput {
-    let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: Opens `HKCU` Internet Settings key for reading.
     if unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            subkey.as_ptr(),
+            INTERNET_SETTINGS_W.as_ptr(),
             0,
             KEY_READ,
             &raw mut hkey,
@@ -980,5 +1015,35 @@ pub fn execute_network_action(action: u32, arg: &str) -> Result<String, VnCoreEr
         NET_ACTION_SWITCH_TO_ETHERNET => switch_to_ethernet_direct(arg),
         NET_ACTION_SWITCH_TO_WIFI => switch_to_wifi_direct(arg),
         _ => Err(VnCoreError::InvalidArg("unknown network action")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pnp_guid_lookup_is_case_insensitive_and_wide_literals_match() {
+        let conn = PnpNetConnection {
+            guid: "{ABCDEF01-2345-6789-ABCD-EF0123456789}".to_owned(),
+            friendly_name: "Ethernet".to_owned(),
+            description: "Ethernet Adapter".to_owned(),
+            admin_enabled: true,
+            is_physical: true,
+        };
+        let mut map = HashMap::new();
+        map.insert(AsciiIcaseStr(conn.guid.as_str()), &conn);
+        assert_eq!(
+            map.get(&AsciiIcaseStr("{abcdef01-2345-6789-abcd-ef0123456789}"))
+                .map(|c| c.friendly_name.as_str()),
+            Some("Ethernet")
+        );
+        assert_eq!(NAME_SERVER_W.as_slice(), to_wide_null("NameServer"));
+        assert_eq!(PROXY_ENABLE_W.as_slice(), to_wide_null("ProxyEnable"));
+        assert_eq!(PROXY_SERVER_W.as_slice(), to_wide_null("ProxyServer"));
+        assert_eq!(
+            INTERNET_SETTINGS_W.as_slice(),
+            to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        );
     }
 }

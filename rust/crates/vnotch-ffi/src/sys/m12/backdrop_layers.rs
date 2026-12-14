@@ -136,6 +136,20 @@ impl LayerEnumState {
         }
     }
 
+    /// Resets per-pass enumeration buffers while preserving heap capacities for reuse.
+    pub fn reset(&mut self, area: RECT) {
+        self.area = area;
+        self.layers.clear();
+        self.self_rects.clear();
+        self.uncovered.clear();
+        let initial = rect_from_win32(area);
+        if initial.is_non_empty() {
+            self.uncovered.push(initial);
+        }
+        self.coverage_overflow = false;
+        self.unsupported = false;
+    }
+
     /// Returns `true` when collected opaque layers cover the entire strip without gaps.
     #[must_use]
     pub fn is_fully_covered(&self) -> bool {

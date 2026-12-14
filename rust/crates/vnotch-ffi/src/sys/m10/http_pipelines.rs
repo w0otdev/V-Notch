@@ -651,8 +651,8 @@ impl MediaEngineHost {
         if self.should_quarantine_youtube_ad(&ad_ref, windows, now_ticks) {
             return;
         }
-        let track_changed = self.has_track_or_session_changed(winner, &clean_title, &clean_artist);
-        let same_session_switch = track_changed && self.is_same_session_key(&winner.session_key);
+        let (track_changed, same_session_switch) =
+            self.session_transition_flags(winner, &clean_title, &clean_artist);
         let (is_indeterminate, is_timeline_pending) =
             self.classify_and_init_sync(winner, (plat, &clean_title, track_changed), now_ticks);
         let solved_pos = self.sync_progress_for_winner(
@@ -669,28 +669,22 @@ impl MediaEngineHost {
             (clean_title, clean_artist, yt_id),
             ((is_pinned, is_pip), (is_indeterminate, is_timeline_pending)),
         );
-        snap.media_props_seq = self.reconcile.lock().media_props_seq;
         snap.position_ticks = solved_pos;
         self.publish_snapshot_if_changed(snap, now_ticks);
     }
 
     #[cfg(all(windows, not(miri)))]
-    fn has_track_or_session_changed(
+    fn session_transition_flags(
         &self,
         winner: &SmtcRawSession,
         clean_title: &str,
         clean_artist: &str,
-    ) -> bool {
+    ) -> (bool, bool) {
         let prev = self.snapshot.read();
-        !prev.session_key.is_empty()
-            && (prev.session_key != winner.session_key
-                || prev.track != clean_title
-                || prev.artist != clean_artist)
-    }
-
-    #[cfg(all(windows, not(miri)))]
-    fn is_same_session_key(&self, session_key: &str) -> bool {
-        self.snapshot.read().session_key == session_key
+        let same_session = prev.session_key == winner.session_key;
+        let track_changed = !prev.session_key.is_empty()
+            && (!same_session || prev.track != clean_title || prev.artist != clean_artist);
+        (track_changed, track_changed && same_session)
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -797,8 +791,12 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
-    fn publish_snapshot_if_changed(&self, snap: MediaSnapshot, now_ticks: i64) {
-        let sync_until = self.reconcile.lock().startup_sync_until_utc;
+    fn publish_snapshot_if_changed(&self, mut snap: MediaSnapshot, now_ticks: i64) {
+        let (sync_until, media_props_seq) = {
+            let rec = self.reconcile.lock();
+            (rec.startup_sync_until_utc, rec.media_props_seq)
+        };
+        snap.media_props_seq = media_props_seq;
         let prev = self.snapshot.read();
         let should_pub = evaluate_should_publish(&MediaPublishInputs {
             force_refresh: prev.track.is_empty() && !snap.track.is_empty(),

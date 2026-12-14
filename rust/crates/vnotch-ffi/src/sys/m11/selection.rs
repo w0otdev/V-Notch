@@ -23,8 +23,8 @@ use windows::Win32::System::Com::{
     IGlobalInterfaceTable, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetElemsize, SafeArrayGetLBound,
-    SafeArrayGetUBound, SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::{
@@ -541,32 +541,49 @@ fn unite_bounds(acc: &mut [f64; 4], other: [f64; 4]) {
     acc[3] = bottom - acc[1];
 }
 
-fn accumulate_range_rects(range: &IUIAutomationTextRange, acc: &mut [f64; 4]) {
-    // SAFETY: Reads COM `SAFEARRAY` of `f64` bounding quads; `SafeArrayUnaccessData` pairs access.
-    let Ok(arr) = (unsafe { range.GetBoundingRectangles() }) else {
-        return;
-    };
-    if arr.is_null() {
-        return;
+struct OwnedSafeArray(*mut SAFEARRAY);
+
+impl Drop for OwnedSafeArray {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by COM and has not yet been destroyed.
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+        }
     }
-    // SAFETY: `arr` is non-null SAFEARRAY allocated by `GetBoundingRectangles`.
-    let (dim, elem_size) = unsafe { (SafeArrayGetDim(arr), SafeArrayGetElemsize(arr)) };
+}
+
+fn read_safearray_quads(arr: *mut SAFEARRAY, acc: &mut [f64; 4]) {
+    let owned = OwnedSafeArray(arr);
+    // SAFETY: `owned.0` is a non-null `SAFEARRAY` alive until `owned` drops.
+    let (dim, elem_size) = unsafe { (SafeArrayGetDim(owned.0), SafeArrayGetElemsize(owned.0)) };
     if dim != 1 || elem_size != u32::try_from(std::mem::size_of::<f64>()).unwrap_or(8) {
         return;
     }
     // SAFETY: Queries 1-D SAFEARRAY bounds and element data pointer.
     unsafe {
-        let low = SafeArrayGetLBound(arr, 1).unwrap_or(0);
-        let high = SafeArrayGetUBound(arr, 1).unwrap_or(-1);
+        let low = SafeArrayGetLBound(owned.0, 1).unwrap_or(0);
+        let high = SafeArrayGetUBound(owned.0, 1).unwrap_or(-1);
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        if high >= low && SafeArrayAccessData(arr, &raw mut ptr).is_ok() && !ptr.is_null() {
+        if high >= low && SafeArrayAccessData(owned.0, &raw mut ptr).is_ok() && !ptr.is_null() {
             let len = usize::try_from(high - low + 1).unwrap_or(0);
             let floats = std::slice::from_raw_parts(ptr.cast::<f64>(), len);
             for quad in floats.as_chunks::<4>().0 {
                 unite_bounds(acc, *quad);
             }
-            let _ = SafeArrayUnaccessData(arr);
+            let _ = SafeArrayUnaccessData(owned.0);
         }
+    }
+}
+
+fn accumulate_range_rects(range: &IUIAutomationTextRange, acc: &mut [f64; 4]) {
+    // SAFETY: `GetBoundingRectangles` transfers ownership of a COM `SAFEARRAY` freed by `OwnedSafeArray`.
+    let Ok(arr) = (unsafe { range.GetBoundingRectangles() }) else {
+        return;
+    };
+    if !arr.is_null() {
+        read_safearray_quads(arr, acc);
     }
 }
 
@@ -2952,5 +2969,26 @@ mod tests {
         assert!(LEGACY_SELECTIONS.acquire(id3).is_none());
         let mut drained = Vec::new();
         assert_eq!(events.drain_into(&mut drained, 16), 2);
+    }
+
+    #[test]
+    fn owned_safearray_reads_quads_and_destroys_backing_array() {
+        use windows::Win32::System::Ole::SafeArrayCreateVector;
+        use windows::Win32::System::Variant::VT_R8;
+
+        // SAFETY: Allocates a 1-D 4-element `f64` SAFEARRAY owned by `read_safearray_quads`.
+        let arr = unsafe { SafeArrayCreateVector(VT_R8, 0, 4) };
+        assert!(!arr.is_null());
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `arr` is a newly created 4-element `VT_R8` SAFEARRAY.
+        unsafe {
+            assert!(SafeArrayAccessData(arr, &raw mut ptr).is_ok());
+            std::slice::from_raw_parts_mut(ptr.cast::<f64>(), 4)
+                .copy_from_slice(&[10.0, 20.0, 100.0, 50.0]);
+            assert!(SafeArrayUnaccessData(arr).is_ok());
+        }
+        let mut acc = [0.0_f64; 4];
+        read_safearray_quads(arr, &mut acc);
+        assert_eq!(acc, [10.0, 20.0, 100.0, 50.0]);
     }
 }

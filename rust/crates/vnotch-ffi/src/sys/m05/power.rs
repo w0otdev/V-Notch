@@ -421,12 +421,23 @@ impl Drop for SingleFlightGuard {
 struct PowerBtInner {
     provider: Arc<dyn BluetoothPnPProvider>,
     cache: Mutex<CachedBtDevices>,
+    last_battery: Mutex<Option<BatterySnapshot>>,
     notify_state: Mutex<BtNotifyTracker>,
     bt_tracker: Mutex<BluetoothWatcherTracker>,
     watcher_enabled: AtomicBool,
     restart_attempts: Mutex<u32>,
     single_flight: Arc<SingleFlightPnP>,
     events: Arc<EventQueue<M05Event>>,
+}
+
+impl PowerBtInner {
+    fn publish_battery_if_changed(&self, snap: &BatterySnapshot) {
+        let mut last = self.last_battery.lock();
+        if last.as_ref() != Some(snap) {
+            *last = Some(snap.clone());
+            let _ = self.events.push(M05Event::BatteryChanged(snap.clone()));
+        }
+    }
 }
 
 /// Thread-safe host behind `PowerBtMonitorHandle`.
@@ -481,6 +492,7 @@ impl PowerBtMonitorHost {
                     devices: Vec::new(),
                     fetched_at: None,
                 }),
+                last_battery: Mutex::new(None),
                 notify_state: Mutex::new(BtNotifyTracker::default()),
                 bt_tracker: Mutex::new(BluetoothWatcherTracker::new()),
                 watcher_enabled: AtomicBool::new(false),
@@ -504,10 +516,7 @@ impl PowerBtMonitorHost {
     #[must_use]
     pub fn query_battery(&self, device_id: &str) -> BatterySnapshot {
         let sys = sample_system_battery();
-        let _ = self
-            .inner
-            .events
-            .push(M05Event::BatteryChanged(sys.clone()));
+        self.inner.publish_battery_if_changed(&sys);
         if device_id.is_empty() {
             return sys;
         }
@@ -1087,4 +1096,27 @@ fn attach_watcher_stopped(
             },
         ))
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_events_suppress_identical_consecutive_snapshots() {
+        let host = PowerBtMonitorHost::default();
+        let s1 = BatterySnapshot {
+            percentage: 80,
+            ..BatterySnapshot::default()
+        };
+        host.inner.publish_battery_if_changed(&s1);
+        host.inner.publish_battery_if_changed(&s1);
+        let mut drained = Vec::new();
+        assert_eq!(host.events().drain_into(&mut drained, 8), 1);
+
+        let mut s2 = s1;
+        s2.percentage = 79;
+        host.inner.publish_battery_if_changed(&s2);
+        assert_eq!(host.events().drain_into(&mut drained, 8), 1);
+    }
 }

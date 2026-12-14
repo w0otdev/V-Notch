@@ -502,14 +502,35 @@ impl PreparedSpotlightQuery {
     #[must_use]
     pub fn score_file_name(&self, name: &str, kind: SpotlightResultKind) -> f64 {
         let normalized = normalize(name, None);
-        self.score_normalized_file_name(name, &normalized, kind)
+        let mut scratch = Vec::new();
+        self.score_normalized_file_name_with_scratch((name, &normalized, kind), &mut scratch)
     }
 
-    pub(crate) fn score_normalized_file_name(
+    fn score_lexical_file_name<'a>(
+        query: &str,
+        normalized: &'a str,
+        scratch: &mut Vec<&'a str>,
+    ) -> f64 {
+        let ctx = QueryContext {
+            norm_query: query,
+            words: &[],
+            allow_fuzzy: false,
+        };
+        let mut score = calculate_lexical_score_ctx(normalized, "", &ctx, scratch);
+        if score <= 0.0 && query.contains(' ') {
+            let mut stack = [EMPTY_QUERY_WORD; 8];
+            let mut heap = Vec::new();
+            let words = prepare_query_words_into(query, &mut stack, &mut heap);
+            let ctx = QueryContext { words, ..ctx };
+            score = calculate_lexical_score_ctx(normalized, "", &ctx, scratch);
+        }
+        score
+    }
+
+    pub(crate) fn score_normalized_file_name_with_scratch<'a>(
         &self,
-        name: &str,
-        normalized: &str,
-        kind: SpotlightResultKind,
+        (name, normalized, kind): (&str, &'a str, SpotlightResultKind),
+        scratch: &mut Vec<&'a str>,
     ) -> f64 {
         let query = self.norm_query.as_str();
         if query.is_ascii()
@@ -519,20 +540,7 @@ impl PreparedSpotlightQuery {
         {
             return 0.0;
         }
-        let ctx = QueryContext {
-            norm_query: query,
-            words: &[],
-            allow_fuzzy: false,
-        };
-        let mut scratch = Vec::new();
-        let mut score = calculate_lexical_score_ctx(normalized, "", &ctx, &mut scratch);
-        if score <= 0.0 && query.contains(' ') {
-            let mut stack = [EMPTY_QUERY_WORD; 8];
-            let mut heap = Vec::new();
-            let words = prepare_query_words_into(query, &mut stack, &mut heap);
-            let ctx = QueryContext { words, ..ctx };
-            score = calculate_lexical_score_ctx(normalized, "", &ctx, &mut scratch);
-        }
+        let score = Self::score_lexical_file_name(query, normalized, scratch);
         if score <= 0.0 {
             return 0.0;
         }
@@ -1285,6 +1293,26 @@ mod tests {
                 &query,
             );
             prop_assert!(s.is_finite() && s >= 0.0);
+        }
+    }
+
+    #[test]
+    fn reused_scratch_produces_identical_multiword_file_scores() {
+        let q = PreparedSpotlightQuery::new("2026 quarterly report").unwrap();
+        let names = [
+            "report final quarterly 2026.pdf",
+            "quarterly_budget_2026_draft.xlsx",
+            "unrelated.txt",
+        ];
+        let norms: Vec<String> = names.iter().map(|n| normalize(n, None)).collect();
+        let mut shared_scratch = Vec::new();
+        for (name, norm) in names.iter().zip(&norms) {
+            let expected = q.score_file_name(name, SpotlightResultKind::File);
+            let actual = q.score_normalized_file_name_with_scratch(
+                (name, norm, SpotlightResultKind::File),
+                &mut shared_scratch,
+            );
+            assert!((expected - actual).abs() < 1e-9);
         }
     }
 }

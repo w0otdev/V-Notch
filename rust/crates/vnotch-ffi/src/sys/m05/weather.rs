@@ -163,10 +163,7 @@ impl WeatherEngineHost {
             *settings = next;
             action
         };
-        if spawn_actor && matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
-            self.try_schedule_restart();
-            self.inner.wake.notify_one();
-        }
+        self.apply_worker_action(action, spawn_actor);
         action
     }
 
@@ -187,9 +184,23 @@ impl WeatherEngineHost {
             *settings = next;
             (action, spawn)
         };
-        if spawn_actor && matches!(action, WeatherAction::Start | WeatherAction::Refresh) {
-            self.try_schedule_restart();
-            self.inner.wake.notify_one();
+        self.apply_worker_action(action, spawn_actor);
+    }
+
+    fn apply_worker_action(&self, action: WeatherAction, spawn_actor: bool) {
+        match action {
+            WeatherAction::Start | WeatherAction::Refresh if spawn_actor => {
+                self.try_schedule_restart();
+                self.inner.wake.notify_one();
+            }
+            WeatherAction::Disable => self.stop_worker(),
+            _ => {}
+        }
+    }
+
+    fn stop_worker(&self) {
+        if let Some(abort) = self.worker_abort.lock().take() {
+            abort.abort();
         }
     }
 
@@ -677,4 +688,31 @@ async fn fetch_weather_remote(
     let forecast = parse_forecast_json(&body, &geo.city)
         .map_err(|err| WeatherFetchError::no_cooldown(err, OPEN_METEO_FORECAST_HOST))?;
     Ok((forecast, fresh_ip))
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disable_aborts_and_clears_background_worker_and_reenable_restarts() {
+        let host = WeatherEngineHost::new();
+        let enable = WeatherHostSettings {
+            enable_weather: true,
+            allow_online: true,
+            ..WeatherHostSettings::default()
+        };
+        assert_eq!(host.apply_settings(enable.clone()), WeatherAction::Start);
+        assert!(host.worker_abort.lock().is_some());
+
+        let disable = WeatherHostSettings {
+            enable_weather: false,
+            ..enable.clone()
+        };
+        assert_eq!(host.apply_settings(disable), WeatherAction::Disable);
+        assert!(host.worker_abort.lock().is_none());
+
+        assert_eq!(host.apply_settings(enable), WeatherAction::Start);
+        assert!(host.worker_abort.lock().is_some());
+    }
 }

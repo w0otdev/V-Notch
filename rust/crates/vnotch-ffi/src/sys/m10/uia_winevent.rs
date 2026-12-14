@@ -32,15 +32,30 @@ impl WinEventCaptionFilter {
         }
     }
 
-    /// Updates up to 4 watched browser/Spotify PIDs (`0` clears unused slots).
-    pub fn set_watched_pids(&self, pids: &[u32]) {
-        for (idx, slot) in self.watched_pids.iter().enumerate() {
-            slot.store(pids.get(idx).copied().unwrap_or(0), Ordering::Release);
+    /// Updates up to 4 watched browser/Spotify PIDs (`0` clears unused slots), returning `true` if changed.
+    pub fn set_watched_pids(&self, pids: &[u32]) -> bool {
+        let mut next = [0u32; MAX_WATCHED_PIDS];
+        let mut len = 0usize;
+        for &pid in pids {
+            if pid != 0 && !next[..len].contains(&pid) {
+                next[len] = pid;
+                len += 1;
+                if len == MAX_WATCHED_PIDS {
+                    break;
+                }
+            }
         }
+        next[..len].sort_unstable();
+        if self.watched_pids_snapshot() == next {
+            return false;
+        }
+        for (slot, val) in self.watched_pids.iter().zip(next) {
+            slot.store(val, Ordering::Release);
+        }
+        true
     }
 
     /// Returns a snapshot of the 4 configured PIDs (`0` means empty slot).
-    #[cfg(all(windows, not(miri)))]
     #[must_use]
     pub fn watched_pids_snapshot(&self) -> [u32; MAX_WATCHED_PIDS] {
         [
@@ -193,9 +208,11 @@ impl StaUiaWorker {
         }
     }
 
-    /// Updates watched browser/Spotify PIDs and triggers per-PID `SetWinEventHook` rebinding.
+    /// Updates watched browser/Spotify PIDs and triggers per-PID `SetWinEventHook` rebinding when changed.
     pub fn set_watched_pids(&self, pids: &[u32]) {
-        self.filter.set_watched_pids(pids);
+        if !self.filter.set_watched_pids(pids) {
+            return;
+        }
         #[cfg(all(windows, not(miri)))]
         {
             let tid = self.thread_id.load(Ordering::Acquire);
@@ -760,7 +777,10 @@ mod tests {
     #[test]
     fn caption_filter_dedups_and_enforces_four_pid_cap() {
         let filter = WinEventCaptionFilter::new();
-        filter.set_watched_pids(&[10, 20, 30, 40, 50]);
+        assert!(filter.set_watched_pids(&[10, 20, 30, 40, 50]));
+        assert!(!filter.set_watched_pids(&[40, 20, 10, 30, 10]));
+        assert!(filter.set_watched_pids(&[10, 20, 30, 99]));
+        assert!(filter.set_watched_pids(&[10, 20, 30, 40, 50]));
         assert!(filter.accepts_pid(10));
         assert!(filter.accepts_pid(40));
         assert!(!filter.accepts_pid(50));

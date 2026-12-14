@@ -293,6 +293,7 @@ pub fn scan_cached_entries(
         return true;
     }
     let finder = (!explicit).then(|| memchr::memmem::Finder::new(norm_q.as_bytes()));
+    let mut scratch = Vec::new();
     let mut state = ScanAccum {
         finder: finder.as_ref(),
         prepared: prepared.as_ref(),
@@ -300,6 +301,7 @@ pub fn scan_cached_entries(
         explicit,
         subdirs: out_subdirs,
         matches: out_matches,
+        scratch: &mut scratch,
     };
     for (idx, entry) in ctx.entries.iter().enumerate() {
         if idx.trailing_zeros() >= 6 && ctx.should_stop() {
@@ -310,19 +312,20 @@ pub fn scan_cached_entries(
     true
 }
 
-struct ScanAccum<'a> {
+struct ScanAccum<'a, 's> {
     finder: Option<&'a memchr::memmem::Finder<'a>>,
     prepared: Option<&'a PreparedSpotlightQuery>,
     multiword: bool,
     explicit: bool,
     subdirs: &'a mut Vec<String>,
     matches: &'a mut Vec<SpotlightSearchItem>,
+    scratch: &'s mut Vec<&'a str>,
 }
 
-fn scan_single_cached_entry(
-    ctx: &ScanDirContext<'_>,
-    entry: &CachedDirectoryEntry,
-    accum: &mut ScanAccum<'_>,
+fn scan_single_cached_entry<'a>(
+    ctx: &ScanDirContext<'a>,
+    entry: &'a CachedDirectoryEntry,
+    accum: &mut ScanAccum<'a, '_>,
 ) {
     if entry.name == "." || entry.name == ".." || should_skip_entry(entry, accum.explicit) {
         return;
@@ -359,10 +362,10 @@ fn scan_single_cached_entry(
     }
 }
 
-fn cached_file_name_score(
-    entry: &CachedDirectoryEntry,
+fn cached_file_name_score<'a>(
+    entry: &'a CachedDirectoryEntry,
     kind: SpotlightResultKind,
-    accum: &ScanAccum<'_>,
+    accum: &mut ScanAccum<'a, '_>,
 ) -> f64 {
     if accum.explicit {
         return 0.0;
@@ -374,7 +377,10 @@ fn cached_file_name_score(
         return 0.0;
     }
     accum.prepared.map_or(0.0, |query| {
-        query.score_normalized_file_name(&entry.name, &entry.normalized, kind)
+        query.score_normalized_file_name_with_scratch(
+            (&entry.name, &entry.normalized, kind),
+            accum.scratch,
+        )
     })
 }
 
