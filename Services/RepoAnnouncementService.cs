@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using VNotch.Interop;
@@ -16,16 +17,33 @@ internal static class RepoAnnouncementService
 
     internal static string DefaultCachePath => Path.Combine(AppPaths.LocalAppDataRoot, CacheFileName);
 
-    internal static Task<IReadOnlyList<PinnedAnnouncementDto>> FetchUnseenAsync(
+    internal static async Task<IReadOnlyList<PinnedAnnouncementDto>> FetchUnseenAsync(
         bool forceRefresh = false,
         CancellationToken cancellationToken = default)
     {
-        return Task.Run<IReadOnlyList<PinnedAnnouncementDto>>(() =>
+        if (!NetworkPrivacy.Current.IsAllowed(NetworkFeature.Updates))
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            return [];
+        }
+
+        CancellationToken privacyToken;
+        try
+        {
+            privacyToken = NetworkPrivacy.Current.Acquire(NetworkFeature.Updates);
+        }
+        catch (HttpRequestException)
+        {
+            return [];
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, privacyToken);
+        return await Task.Run<IReadOnlyList<PinnedAnnouncementDto>>(() =>
+        {
+            linked.Token.ThrowIfCancellationRequested();
             var response = RepoAnnouncementsNative.FetchUnseen(DefaultCachePath, url: null, forceRefresh: forceRefresh);
+            linked.Token.ThrowIfCancellationRequested();
             return response.Announcements ?? [];
-        }, cancellationToken);
+        }, linked.Token).ConfigureAwait(false);
     }
 
     internal static void MarkSeen(string announcementId)

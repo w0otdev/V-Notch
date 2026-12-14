@@ -119,8 +119,9 @@ public static class CrashReporter
         {
             try
             {
-                Console.Error.WriteLine($"[CRASH-REPORTER-FATAL] Failed to write crash log: {ex.Message}");
-                Trace.TraceError("[CRASH-REPORTER-FATAL] Failed to write crash log: {0}", ex.Message);
+                string scrubbedMessage = SecurityNative.ScrubSensitiveText(ex.Message);
+                Console.Error.WriteLine($"[CRASH-REPORTER-FATAL] Failed to write crash log: {scrubbedMessage}");
+                Trace.TraceError("[CRASH-REPORTER-FATAL] Failed to write crash log: {0}", scrubbedMessage);
             }
             catch
             {

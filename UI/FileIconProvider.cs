@@ -12,6 +12,7 @@ internal static class FileIconProvider
 {
     private const int MaxCacheSlots = 256;
     private const int DirectDecodeMaxPixels = 48;
+    private const long MaxDirectImageBytes = 32L * 1024 * 1024;
     private const int ThumbnailSize = 64;
     private const int FolderThumbnailSize = 128;
 
@@ -97,7 +98,7 @@ internal static class FileIconProvider
 
     public static ImageSource? GetAppIcon(string exePath, bool small = true)
     {
-        if (string.IsNullOrEmpty(exePath))
+        if (string.IsNullOrEmpty(exePath) || !PlatformShellNative.CanProbeLocalPath(exePath))
         {
             return null;
         }
@@ -142,7 +143,15 @@ internal static class FileIconProvider
         try
         {
             string normalized = extension.StartsWith('.') ? extension : "." + extension;
-            ImageSource? icon = TryGetShellFileIcon(normalized, small);
+            if (normalized.Length < 2
+                || normalized.IndexOfAny(['\\', '/', ':', '\0']) >= 0
+                || normalized.Contains("..", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            uint flags = (small ? ShgfiSmallIcon : ShgfiLargeIcon) | ShgfiUseFileAttributes;
+            ImageSource? icon = TryExtractNativeIcon(normalized, KindFileInfo, 0, flags);
             return StoreSlot(keyKind, extension, icon, cacheNegative: true);
         }
         catch (Exception)
@@ -153,7 +162,7 @@ internal static class FileIconProvider
 
     public static ImageSource? GetFileIcon(string filePath)
     {
-        if (string.IsNullOrEmpty(filePath))
+        if (string.IsNullOrEmpty(filePath) || !PlatformShellNative.CanProbeLocalPath(filePath))
         {
             return null;
         }
@@ -184,12 +193,18 @@ internal static class FileIconProvider
         PlatformShellNative.CanProbeLocalPath(path);
 
     internal static ImageSource? TryGetMscIcon(string mscPath, bool small = false) =>
-        PlatformShellNative.TryResolveMscIconTarget(mscPath, out string targetFile, out int iconIndex)
+        PlatformShellNative.CanProbeLocalPath(mscPath)
+            && PlatformShellNative.TryResolveMscIconTarget(mscPath, out string targetFile, out int iconIndex)
             ? TryExtractNativeIcon(targetFile, KindExtractIcon, iconIndex, small ? 1u : 0u)
             : null;
 
     private static ImageSource? ResolveFileIcon(string filePath, PlatformShellNative.VnFileIconExtensionFlagsV2 flags)
     {
+        if (!PlatformShellNative.CanProbeLocalPath(filePath))
+        {
+            return null;
+        }
+
         bool isImage = flags.IsImage != 0;
         bool isVideo = flags.IsVideo != 0;
         ImageSource? result = null;
@@ -218,18 +233,42 @@ internal static class FileIconProvider
 
     internal static ImageSource? GetRegisteredAppIcon(string? appId, int size)
     {
-        if (string.IsNullOrWhiteSpace(appId)) return null;
+        if (string.IsNullOrWhiteSpace(appId)
+            || appId.IndexOfAny(['\\', '/', ':', '\0']) >= 0
+            || appId.Contains("..", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
         return TryExtractNativeIcon($@"shell:AppsFolder\{appId}", KindThumbnail, size, SiigbfIconOnly);
     }
 
     internal static ImageSource? GetEmbeddedAppIcon(string path) =>
-        TryExtractNativeIcon(path, KindExtractIcon, 0, 0);
+        PlatformShellNative.CanProbeLocalPath(path)
+            ? TryExtractNativeIcon(path, KindExtractIcon, 0, 0)
+            : null;
 
     private static ImageSource? TryGetDirectImage(string filePath)
     {
+        if (!PlatformShellNative.CanProbeLocalPath(filePath))
+        {
+            return null;
+        }
+
         try
         {
+            var fileInfo = new FileInfo(filePath);
+            if (!fileInfo.Exists || fileInfo.Length <= 0 || fileInfo.Length > MaxDirectImageBytes)
+            {
+                return null;
+            }
+
             using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length <= 0 || stream.Length > MaxDirectImageBytes)
+            {
+                return null;
+            }
+
             var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
             var frame = decoder.Frames[0];
             int width = frame.PixelWidth;
@@ -261,6 +300,11 @@ internal static class FileIconProvider
 
     private static ImageSource? TryGetAssociatedIcon(string filePath)
     {
+        if (!PlatformShellNative.CanProbeLocalPath(filePath))
+        {
+            return null;
+        }
+
         try
         {
             if (Directory.Exists(filePath))
@@ -289,6 +333,11 @@ internal static class FileIconProvider
 
     private static ImageSource? TryGetShellFileIcon(string filePath, bool small = false)
     {
+        if (!PlatformShellNative.CanProbeLocalPath(filePath))
+        {
+            return null;
+        }
+
         try
         {
             uint flags = small ? ShgfiSmallIcon : ShgfiLargeIcon;

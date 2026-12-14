@@ -7,7 +7,22 @@ namespace VNotch.Services;
 
 internal static class ArtworkAnalysisSource
 {
+    internal const long MaxBgra32ByteLength = 128L * 1024 * 1024;
     private static readonly ConditionalWeakTable<BitmapSource, Dictionary<(int, int), BitmapSource>> Samples = new();
+
+    internal static bool TryComputeBgra32BufferLayout(int width, int height, out int stride, out int totalBytes)
+    {
+        stride = 0;
+        totalBytes = 0;
+        if (width <= 0 || height <= 0) return false;
+
+        long total = (long)width * height * 4L;
+        if (total <= 0 || total > MaxBgra32ByteLength) return false;
+
+        stride = (int)((long)width * 4L);
+        totalBytes = (int)total;
+        return true;
+    }
 
     internal static void ClearCache()
     {
@@ -76,11 +91,14 @@ internal static class ArtworkAnalysisSource
 
         width = source.PixelWidth;
         height = source.PixelHeight;
-        if (width <= 0 || height <= 0) return false;
+        if (!TryComputeBgra32BufferLayout(width, height, out stride, out byteLen))
+        {
+            width = 0;
+            height = 0;
+            return false;
+        }
 
         BitmapSource formatted = GetBgra32(source);
-        stride = width * 4;
-        byteLen = height * stride;
         rented = ArrayPool<byte>.Shared.Rent(byteLen);
         try
         {

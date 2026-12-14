@@ -473,7 +473,7 @@ public partial class ChangelogView : UserControl
             TableCellForeground = Frozen(Color.FromRgb(214, 214, 214)),
             LinkForeground = Frozen(Color.FromRgb(0, 102, 255)),
             UnderlineLinks = false,
-            HttpsOnlyLinks = false,
+            HttpsOnlyLinks = true,
             LinkImages = true
         };
     }

@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -24,9 +25,7 @@ public partial class MainWindow
             if (_cleanedUp) return;
             if (e.Reason == SessionSwitchReason.SessionLock)
             {
-                _lastUnlockFeedbackTick = 0;
-                CompactUnlockFeedback.Stop();
-                ExpandedUnlockFeedback.Stop();
+                HandleSessionLock();
                 return;
             }
             long now = Environment.TickCount64;
@@ -36,6 +35,42 @@ public partial class MainWindow
             CompactUnlockFeedback.Play();
             ExpandedUnlockFeedback.Play();
         }));
+    }
+
+    private void HandleSessionLock()
+    {
+        _lastUnlockFeedbackTick = 0;
+        CompactUnlockFeedback.Stop();
+        ExpandedUnlockFeedback.Stop();
+        CancelAppNotificationBannerImmediate();
+        if (IsCameraPreviewLifecycleActive)
+        {
+            StopCameraPreviewForViewExit();
+        }
+        _hoverCollapseTimer.Stop();
+        _hoverThumbnailDelayTimer.Stop();
+        CollapseAll();
+        if (!_isDebugViewLocked && _transitionCoordinator.Snapshot.TargetView != VNotch.Models.NotchView.Compact)
+        {
+            _transitionCoordinator.RequestCollapse("SessionLock");
+        }
+        DismissOpenTranslationWindows();
+    }
+
+    private static void DismissOpenTranslationWindows()
+    {
+        if (Application.Current?.Windows is not { } windows)
+        {
+            return;
+        }
+
+        foreach (TranslationWindow translationWindow in windows.OfType<TranslationWindow>().ToArray())
+        {
+            if (translationWindow.IsVisible)
+            {
+                translationWindow.Dismiss();
+            }
+        }
     }
 
     private void DisposeSessionUnlockFeedback()

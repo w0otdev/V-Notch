@@ -54,9 +54,20 @@ public static class FastBlurService
         }
 
         int dstW = Math.Max(MinDownscaleWidth, downscaleWidth);
-        int dstH = Math.Max(1, (int)(srcH * ((double)dstW / srcW)));
-        int dstStride = dstW * 4;
-        int dstLen = dstH * dstStride;
+        double scaledHeight = srcH * ((double)dstW / srcW);
+        if (!double.IsFinite(scaledHeight) || scaledHeight > int.MaxValue)
+        {
+            ArrayPool<byte>.Shared.Return(srcPixels);
+            return null;
+        }
+
+        int dstH = Math.Max(1, (int)scaledHeight);
+        if (!ArtworkAnalysisSource.TryComputeBgra32BufferLayout(dstW, dstH, out int dstStride, out int dstLen))
+        {
+            ArrayPool<byte>.Shared.Return(srcPixels);
+            return null;
+        }
+
         byte[] dstPixels = ArrayPool<byte>.Shared.Rent(dstLen);
         try
         {

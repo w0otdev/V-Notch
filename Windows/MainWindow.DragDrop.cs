@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Threading;
+using VNotch.Interop;
 using VNotch.Models;
 using VNotch.Services;
 using VNotch.Services.Clipboard;
@@ -17,14 +18,22 @@ public partial class MainWindow
         _clipboardDragTimer?.Dispose();
         _clipboardDragTimer = null;
     }
+    private static bool CanAcceptClipboardDrop(IDataObject data)
+    {
+        if (data.GetDataPresent(DataFormats.FileDrop))
+        {
+            return data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files
+                && files.Length <= ClipboardHistoryStore.MaxImportItems
+                && files.All(PlatformShellNative.CanProbeLocalPath);
+        }
+
+        return ClipboardDropReader.Supports(data);
+    }
+
     private void NotchWrapper_DragEnter(object sender, DragEventArgs e)
     {
         if (_clipboardHistory?.IsDragging == true) return;
-        _clipboardDragCanDrop = ClipboardDropReader.Supports(e.Data);
-        if (e.Data.GetDataPresent(DataFormats.FileDrop))
-            _clipboardDragCanDrop = e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files
-                && files.Length <= ClipboardHistoryStore.MaxImportItems
-                && files.All(p => !string.IsNullOrWhiteSpace(p) && !p.StartsWith(@"\\", StringComparison.Ordinal));
+        _clipboardDragCanDrop = CanAcceptClipboardDrop(e.Data);
         e.Effects = _clipboardDragCanDrop ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true;
         if (!_clipboardDragCanDrop) return;
         SetClipboardDropHover(true);
@@ -83,7 +92,7 @@ public partial class MainWindow
     {
         CancelDragDropTimers(); _clipboardDragAutoExpanded = false; _clipboardDragCanDrop = false;
         e.Handled = true;
-        if (_clipboardHistory == null || _clipboardHistory.IsDragging || !ClipboardDropReader.Supports(e.Data))
+        if (_clipboardHistory == null || _clipboardHistory.IsDragging || !CanAcceptClipboardDrop(e.Data))
         { e.Effects = DragDropEffects.None; return; }
         e.Effects = DragDropEffects.Copy;
         _transitionCoordinator.RequestView(NotchView.Secondary, "ClipboardDrop");

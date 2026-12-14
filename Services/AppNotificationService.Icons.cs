@@ -11,6 +11,7 @@ namespace VNotch.Services;
 public sealed partial class AppNotificationService
 {
     private const int AppIconDecodeSize = 128;
+    private const long MaxAppIconFileBytes = 32L * 1024 * 1024;
     private const byte IconCropAlphaThreshold = 8;
     private const int MaxCachedAppIcons = 32;
     private static readonly object AppIconCacheLock = new();
@@ -131,6 +132,11 @@ public sealed partial class AppNotificationService
 
     private static ImageSource? TryLoadAppIconSource(string path)
     {
+        if (!PlatformShellNative.CanProbeLocalPath(path))
+        {
+            return null;
+        }
+
         string extension = Path.GetExtension(path);
         if (extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
             extension.Equals(".dll", StringComparison.OrdinalIgnoreCase))
@@ -148,6 +154,11 @@ public sealed partial class AppNotificationService
             // IconUri may point to PNG/ICO artwork. Shell file icons describe its
             // file type, so decode the artwork itself instead.
             using var stream = File.OpenRead(path);
+            if (stream.Length <= 0 || stream.Length > MaxAppIconFileBytes)
+            {
+                return null;
+            }
+
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
             bitmap.CacheOption = BitmapCacheOption.OnLoad;

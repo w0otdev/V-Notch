@@ -66,11 +66,22 @@ public static class SubjectAwareBlurService
         }
 
         int dstW = Math.Max(MinDownscaleWidth, downscaleWidth);
-        int dstH = Math.Max(1, (int)(srcH * ((double)dstW / srcW)));
+        double scaledHeight = srcH * ((double)dstW / srcW);
+        if (!double.IsFinite(scaledHeight) || scaledHeight > int.MaxValue)
+        {
+            ArrayPool<byte>.Shared.Return(srcPixels);
+            return null;
+        }
+
+        int dstH = Math.Max(1, (int)scaledHeight);
+        if (!ArtworkAnalysisSource.TryComputeBgra32BufferLayout(dstW, dstH, out int dstStride, out int dstLen))
+        {
+            ArrayPool<byte>.Shared.Return(srcPixels);
+            return null;
+        }
+
         backgroundBlurRadius = Math.Clamp(backgroundBlurRadius, MinBgRadius, MaxBgRadius);
         subjectBlurRadius = Math.Clamp(subjectBlurRadius, 0, backgroundBlurRadius);
-        int dstStride = dstW * 4;
-        int dstLen = dstH * dstStride;
         byte[] dstPixels = ArrayPool<byte>.Shared.Rent(dstLen);
         try
         {
