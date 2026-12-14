@@ -742,6 +742,7 @@ struct FinalizeVerifiedArgs<'a> {
 
 fn build_http_client(timeout_secs: u64) -> Result<Client, VnCoreError> {
     Client::builder()
+        .no_proxy()
         .redirect(Policy::none())
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(timeout_secs))
@@ -2641,7 +2642,10 @@ fn cached_release_list(cache: &UpdateCheckCache, req: &UpdateCheckRequest) -> Ve
         return Vec::new();
     }
     if !req.current_version.is_empty() {
-        rel.is_newer_version = compare_versions(&rel.version, &req.current_version) > 0;
+        rel.is_newer_version = compare_versions(&rel.version, &req.current_version) > 0
+            && is_approved_release_info(&rel);
+    } else if !is_approved_release_info(&rel) {
+        rel.is_newer_version = false;
     }
     vec![rel]
 }
@@ -2915,13 +2919,15 @@ mod tests {
     }
 
     fn sample_cached_release(version: &str) -> ReleaseInfo {
+        let base =
+            format!("https://github.com/w0otdev/V-Notch/releases/download/v{version}/{SETUP_NAME}");
         ReleaseInfo {
             version: version.to_owned(),
             release_tag: format!("v{version}"),
-            download_url: String::new(),
-            manifest_url: String::new(),
-            manifest_signature_url: String::new(),
-            installer_name: String::new(),
+            download_url: base.clone(),
+            manifest_url: format!("{base}{MANIFEST_SUFFIX}"),
+            manifest_signature_url: format!("{base}{SIGNATURE_SUFFIX}"),
+            installer_name: SETUP_NAME.to_owned(),
             release_notes: String::new(),
             published_at: String::new(),
             is_newer_version: false,

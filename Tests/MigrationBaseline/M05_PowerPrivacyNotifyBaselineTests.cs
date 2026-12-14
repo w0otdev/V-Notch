@@ -515,7 +515,7 @@ public sealed partial class M05_PowerPrivacyNotifyBaselineTests : IDisposable
         }
 
         // Claude bridge command encoding (ABI 2.2)
-        const string cmdPrefix = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ";
+        const string cmdPrefix = "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ";
         foreach (var item in root.GetProperty("claudeBridgeCommandCases").EnumerateArray())
         {
             string script = item.GetProperty("script").GetString()!;

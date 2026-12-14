@@ -299,7 +299,10 @@ mod tests {
         // SAFETY: `out` holds valid UTF-8 command bytes allocated above.
         let cmd = unsafe { std::slice::from_raw_parts(out.ptr, out.len as usize) };
         let cmd_str = std::str::from_utf8(cmd).unwrap();
-        assert!(cmd_str.starts_with("powershell.exe "));
+        assert!(
+            cmd_str
+                .starts_with(r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" "#)
+        );
         assert!(cmd_str.contains("-EncodedCommand "));
         vn_free_bytes(out.ptr, out.len);
 

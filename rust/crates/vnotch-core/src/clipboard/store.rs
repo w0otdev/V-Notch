@@ -9,7 +9,7 @@ use std::sync::Arc;
 use aes_gcm::{Aes256Gcm, KeyInit};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::VnCoreError;
 use crate::seam::{Clock, FileReparseInspector, FileReplacer, SecretProtector};
@@ -240,9 +240,12 @@ impl PreviewLruCache {
         self.entries.get(&(id, personal)).map(Vec::as_slice)
     }
 
-    fn insert(&mut self, id: EntryId, personal: bool, bytes: Vec<u8>) {
+    fn insert(&mut self, id: EntryId, personal: bool, mut bytes: Vec<u8>) {
         self.remove(id, personal);
         if bytes.len() > self.max_bytes || self.max_items == 0 {
+            if personal {
+                bytes.zeroize();
+            }
             return;
         }
         self.evict_until(
@@ -257,9 +260,12 @@ impl PreviewLruCache {
 
     fn remove(&mut self, id: EntryId, personal: bool) {
         let key = (id, personal);
-        if let Some(removed) = self.entries.remove(&key) {
+        if let Some(mut removed) = self.entries.remove(&key) {
             self.current_bytes = self.current_bytes.saturating_sub(removed.len());
             self.order.retain(|&k| k != key);
+            if personal {
+                removed.zeroize();
+            }
         }
     }
 
@@ -289,6 +295,16 @@ impl PreviewLruCache {
             && let Some((id, personal)) = self.order.front().copied()
         {
             self.remove(id, personal);
+        }
+    }
+}
+
+impl Drop for PreviewLruCache {
+    fn drop(&mut self) {
+        for ((_, personal), buf) in &mut self.entries {
+            if *personal {
+                buf.zeroize();
+            }
         }
     }
 }
@@ -1689,26 +1705,39 @@ impl ClipboardStore {
         let content = self.read_content_from_dir(&src_dir, entry.is_personal)?;
         let stage_dir = self.prepare_move_stage(id, to_personal)?;
         patch_entry(&mut entry);
-        let dirs = MoveDirPair {
-            src_dir: &src_dir,
-            dst_dir: &stage_dir,
-            to_personal,
-        };
-        if let Err(err) = self.write_moved_entry_files(&dirs, &mut entry, content) {
-            let _ = remove_tree_for_store(&stage_dir, self.reparse.as_deref());
-            return Err(err);
-        }
-        let _ = fs::remove_file(stage_dir.join(".moving"));
-        commit_staged_move(
-            &src_dir,
-            &dst_dir,
-            &stage_dir,
-            (&self.root.join("staging"), to_personal),
-            self.reparse.as_deref(),
+        self.write_and_commit_move(
+            &MovePaths {
+                src: &src_dir,
+                dst: &dst_dir,
+                stage: &stage_dir,
+            },
+            (&mut entry, content, to_personal),
         )?;
         self.preview_cache.remove(id, !to_personal);
         self.index.put(entry.clone());
         Ok(entry)
+    }
+
+    fn write_and_commit_move(
+        &mut self,
+        paths: &MovePaths<'_>,
+        (entry, content, to_personal): (&mut ClipboardEntry, ClipboardContent, bool),
+    ) -> Result<(), VnCoreError> {
+        let dirs = MoveDirPair {
+            src_dir: paths.src,
+            dst_dir: paths.stage,
+            to_personal,
+        };
+        if let Err(err) = self.write_moved_entry_files(&dirs, entry, content) {
+            let _ = remove_tree_for_store(paths.stage, self.reparse.as_deref());
+            return Err(err);
+        }
+        let _ = fs::remove_file(paths.stage.join(".moving"));
+        commit_staged_move(
+            paths,
+            (&self.root.join("staging"), to_personal),
+            self.reparse.as_deref(),
+        )
     }
 
     fn prepare_move_stage(&self, id: EntryId, to_personal: bool) -> Result<PathBuf, VnCoreError> {
@@ -1960,37 +1989,44 @@ impl ClipboardStore {
             return Err(VnCoreError::InvalidArg("entry not found"));
         };
         let src = self.resolve_attachment_source(lookup, entry)?;
-        let max_items = self.policy.max_import_contents.max(1);
-        let max_bytes = self.policy.max_archive_extract_bytes.max(0);
+        if lookup.is_directory {
+            return self.materialize_directory_attachment(&src, dest_path, entry.is_personal);
+        }
         if entry.is_personal {
-            if lookup.is_directory {
-                let mut reader = self.vault.open_attachment_read(&src)?;
-                extract_archive_directory_with_reparse(
-                    &mut reader,
-                    dest_path,
-                    max_bytes,
-                    max_items,
-                    self.reparse.as_deref(),
-                )
-                .map(|_| ())
-            } else {
-                self.vault.transform_file(&src, dest_path, false)
-            }
+            self.vault.transform_file(&src, dest_path, false)
         } else {
             let key = self.optional_public_blob_key()?;
-            if lookup.is_directory {
-                let mut reader = PublicBlobReader::open(&src, key.as_deref())?;
-                extract_archive_directory_with_reparse(
-                    &mut reader,
-                    dest_path,
-                    max_bytes,
-                    max_items,
-                    self.reparse.as_deref(),
-                )
-                .map(|_| ())
-            } else {
-                copy_public_blob_to_plain_file(&src, dest_path, key.as_deref()).map(|_| ())
-            }
+            copy_public_blob_to_plain_file(&src, dest_path, key.as_deref()).map(|_| ())
+        }
+    }
+
+    fn materialize_directory_attachment(
+        &self,
+        src: &Path,
+        dest_path: &Path,
+        is_personal: bool,
+    ) -> Result<(), VnCoreError> {
+        let max_items = self.policy.max_import_contents.max(1);
+        let max_bytes = self.policy.max_archive_extract_bytes.max(0);
+        if is_personal {
+            let mut reader = self.vault.open_attachment_read(src)?;
+            extract_archive_directory_with_reparse(
+                &mut reader,
+                dest_path,
+                (max_bytes, max_items),
+                self.reparse.as_deref(),
+            )
+            .map(|_| ())
+        } else {
+            let key = self.optional_public_blob_key()?;
+            let mut reader = PublicBlobReader::open(src, key.as_deref())?;
+            extract_archive_directory_with_reparse(
+                &mut reader,
+                dest_path,
+                (max_bytes, max_items),
+                self.reparse.as_deref(),
+            )
+            .map(|_| ())
         }
     }
 
@@ -2862,8 +2898,7 @@ fn remove_pending_delete_tolerant(
     reparse: Option<&dyn FileReparseInspector>,
 ) -> Result<(), VnCoreError> {
     match remove_tree_for_store(path, reparse) {
-        Ok(()) => Ok(()),
-        Err(RemoveTreeError::Missing | RemoveTreeError::Locked) => Ok(()),
+        Ok(()) | Err(RemoveTreeError::Missing | RemoveTreeError::Locked) => Ok(()),
         Err(RemoveTreeError::Failure(err)) => Err(err),
     }
 }
@@ -2873,8 +2908,7 @@ fn remove_dir_tolerant(
     reparse: Option<&dyn FileReparseInspector>,
 ) -> Result<(), VnCoreError> {
     match remove_tree_for_store(path, reparse) {
-        Ok(()) => Ok(()),
-        Err(RemoveTreeError::Missing | RemoveTreeError::Locked) => Ok(()),
+        Ok(()) | Err(RemoveTreeError::Missing | RemoveTreeError::Locked) => Ok(()),
         Err(RemoveTreeError::Failure(err)) => Err(err),
     }
 }
@@ -2947,22 +2981,18 @@ fn resolve_staging_trash_pair(
     None
 }
 
-fn commit_staged_move(
-    src_dir: &Path,
-    dst_dir: &Path,
-    stage_dir: &Path,
-    (staging_root, to_personal): (&Path, bool),
+struct MovePaths<'a> {
+    src: &'a Path,
+    dst: &'a Path,
+    stage: &'a Path,
+}
+
+fn clear_move_trash_dirs(
+    src_trash: &Path,
+    dst_trash: &Path,
     reparse: Option<&dyn FileReparseInspector>,
 ) -> Result<(), VnCoreError> {
-    let raw_name = stage_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("m");
-    let id_suffix = raw_name.strip_prefix("move-").unwrap_or(raw_name);
-    let src_scope = if to_personal { "items" } else { "personal" };
-    let src_trash = staging_root.join(format!("src-trash-{src_scope}-{id_suffix}"));
-    let dst_trash = staging_root.join(format!("dst-trash-{id_suffix}"));
-    for trash in [&src_trash, &dst_trash] {
+    for trash in [src_trash, dst_trash] {
         match remove_tree_for_store(trash, reparse) {
             Ok(()) | Err(RemoveTreeError::Missing) => {}
             Err(RemoveTreeError::Locked) => {
@@ -2974,22 +3004,34 @@ fn commit_staged_move(
             Err(RemoveTreeError::Failure(err)) => return Err(err),
         }
     }
-    if let Err(err) = fs::rename(src_dir, &src_trash) {
-        let _ = remove_tree_for_store(stage_dir, reparse);
+    Ok(())
+}
+
+fn commit_staged_move(
+    paths: &MovePaths<'_>,
+    (staging_root, to_personal): (&Path, bool),
+    reparse: Option<&dyn FileReparseInspector>,
+) -> Result<(), VnCoreError> {
+    let raw_name = paths
+        .stage
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("m");
+    let id_suffix = raw_name.strip_prefix("move-").unwrap_or(raw_name);
+    let src_scope = if to_personal { "items" } else { "personal" };
+    let src_trash = staging_root.join(format!("src-trash-{src_scope}-{id_suffix}"));
+    let dst_trash = staging_root.join(format!("dst-trash-{id_suffix}"));
+    clear_move_trash_dirs(&src_trash, &dst_trash, reparse)?;
+    if let Err(err) = fs::rename(paths.src, &src_trash) {
+        let _ = remove_tree_for_store(paths.stage, reparse);
         return Err(VnCoreError::Failure(format!(
             "remove source move dir: {err}"
         )));
     }
     let commit_marker =
         to_personal.then(|| staging_root.join(format!("committed-personal-{id_suffix}")));
-    let had_dst = dst_dir.exists() && fs::rename(dst_dir, &dst_trash).is_ok();
-    swap_stage_into_dest(
-        stage_dir,
-        dst_dir,
-        had_dst.then_some(&dst_trash),
-        (&src_trash, src_dir),
-        reparse,
-    )?;
+    let had_dst = paths.dst.exists() && fs::rename(paths.dst, &dst_trash).is_ok();
+    swap_stage_into_dest(paths, had_dst.then_some(&dst_trash), &src_trash, reparse)?;
     if let Some(marker) = &commit_marker {
         let _ = atomic_write_bytes(marker, b"1");
     }
@@ -3002,21 +3044,20 @@ fn commit_staged_move(
 }
 
 fn swap_stage_into_dest(
-    stage_dir: &Path,
-    dst_dir: &Path,
+    paths: &MovePaths<'_>,
     dst_trash: Option<&PathBuf>,
-    src_pair: (&Path, &Path),
+    src_trash: &Path,
     reparse: Option<&dyn FileReparseInspector>,
 ) -> Result<(), VnCoreError> {
-    if let Some(parent) = dst_dir.parent() {
+    if let Some(parent) = paths.dst.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Err(err) = fs::rename(stage_dir, dst_dir) {
+    if let Err(err) = fs::rename(paths.stage, paths.dst) {
         if let Some(dt) = dst_trash {
-            let _ = fs::rename(dt, dst_dir);
+            let _ = fs::rename(dt, paths.dst);
         }
-        let _ = fs::rename(src_pair.0, src_pair.1);
-        let _ = remove_tree_for_store(stage_dir, reparse);
+        let _ = fs::rename(src_trash, paths.src);
+        let _ = remove_tree_for_store(paths.stage, reparse);
         return Err(VnCoreError::Failure(format!("commit dest move dir: {err}")));
     }
     Ok(())

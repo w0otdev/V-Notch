@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::VnCoreError;
 
-const CMD_PREFIX: &str =
+const CMD_PREFIX: &str = r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "#;
+const LEGACY_CMD_PREFIX: &str =
     "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ";
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -362,6 +363,12 @@ fn has_custom_endpoint(settings: &serde_json::Map<String, serde_json::Value>) ->
         .is_some_and(|h| h.eq_ignore_ascii_case("api.anthropic.com"))
 }
 
+fn matches_legacy_bridge_command(existing: &str, expected_command: &str) -> bool {
+    expected_command
+        .strip_prefix(CMD_PREFIX)
+        .is_some_and(|payload| existing.strip_prefix(LEGACY_CMD_PREFIX) == Some(payload))
+}
+
 /// Inspects `~/.claude/settings.json` text against `expected_command`.
 #[must_use]
 pub fn inspect_claude_settings_json(
@@ -376,18 +383,57 @@ pub fn inspect_claude_settings_json(
     };
     let status_line = settings.get("statusLine").filter(|v| !v.is_null());
     let has_status_line = status_line.is_some();
-    let matches_bridge = status_line
+    let existing_cmd = status_line
         .and_then(serde_json::Value::as_object)
         .and_then(|obj| obj.get("command"))
-        .and_then(serde_json::Value::as_str)
-        == Some(expected_command);
+        .and_then(serde_json::Value::as_str);
+    let is_exact = existing_cmd == Some(expected_command);
+    let is_legacy =
+        existing_cmd.is_some_and(|cmd| matches_legacy_bridge_command(cmd, expected_command));
     ClaudeBridgeSetupStatus {
         has_settings_file: true,
         has_status_line,
-        matches_bridge_command: matches_bridge,
+        matches_bridge_command: is_exact || is_legacy,
         has_custom_api_endpoint: has_custom_endpoint(&settings),
-        needs_repair: false,
+        needs_repair: is_legacy,
     }
+}
+
+fn serialize_settings_pretty(
+    settings: serde_json::Map<String, serde_json::Value>,
+) -> Result<String, VnCoreError> {
+    let mut json = serde_json::to_string_pretty(&serde_json::Value::Object(settings))
+        .map_err(|_| VnCoreError::Failure("Failed to serialize Claude settings.".to_owned()))?;
+    json.push('\n');
+    Ok(json)
+}
+
+fn try_upgrade_legacy_status_line(
+    settings: &mut serde_json::Map<String, serde_json::Value>,
+    expected_command: &str,
+) -> Option<ClaudeBridgeSetup> {
+    let existing_cmd = settings
+        .get("statusLine")
+        .filter(|v| !v.is_null())?
+        .as_object()
+        .and_then(|obj| obj.get("command"))
+        .and_then(serde_json::Value::as_str);
+    if existing_cmd == Some(expected_command) {
+        return Some(ClaudeBridgeSetup::AlreadyInstalled);
+    }
+    if !existing_cmd.is_some_and(|cmd| matches_legacy_bridge_command(cmd, expected_command)) {
+        return Some(ClaudeBridgeSetup::ExistingStatusLine);
+    }
+    if let Some(obj) = settings
+        .get_mut("statusLine")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        obj.insert(
+            "command".to_owned(),
+            serde_json::Value::String(expected_command.to_owned()),
+        );
+    }
+    None
 }
 
 /// Patches `settings.json` to install the Claude bridge if no custom `statusLine` exists.
@@ -401,18 +447,14 @@ pub fn patch_claude_settings_install(
     expected_command: &str,
 ) -> Result<(ClaudeBridgeSetup, Option<String>), VnCoreError> {
     let mut settings = parse_settings_object(original)?;
-    if let Some(existing) = settings.get("statusLine").filter(|v| !v.is_null()) {
-        let matches = existing
-            .as_object()
-            .and_then(|obj| obj.get("command"))
-            .and_then(serde_json::Value::as_str)
-            == Some(expected_command);
-        let outcome = if matches {
-            ClaudeBridgeSetup::AlreadyInstalled
-        } else {
-            ClaudeBridgeSetup::ExistingStatusLine
-        };
-        return Ok((outcome, None));
+    if settings.get("statusLine").is_some_and(|v| !v.is_null()) {
+        if let Some(outcome) = try_upgrade_legacy_status_line(&mut settings, expected_command) {
+            return Ok((outcome, None));
+        }
+        return Ok((
+            ClaudeBridgeSetup::Installed,
+            Some(serialize_settings_pretty(settings)?),
+        ));
     }
 
     let mut line = serde_json::Map::new();
@@ -425,11 +467,10 @@ pub fn patch_claude_settings_install(
         serde_json::Value::String(expected_command.to_owned()),
     );
     settings.insert("statusLine".to_owned(), serde_json::Value::Object(line));
-
-    let mut json = serde_json::to_string_pretty(&serde_json::Value::Object(settings))
-        .map_err(|_| VnCoreError::Failure("Failed to serialize Claude settings.".to_owned()))?;
-    json.push('\n');
-    Ok((ClaudeBridgeSetup::Installed, Some(json)))
+    Ok((
+        ClaudeBridgeSetup::Installed,
+        Some(serialize_settings_pretty(settings)?),
+    ))
 }
 
 /// Removes the V-Notch `statusLine` entry from `settings.json` if it matches `expected_command`.
@@ -446,15 +487,14 @@ pub fn patch_claude_settings_remove(
         .and_then(serde_json::Value::as_object)
         .and_then(|obj| obj.get("command"))
         .and_then(serde_json::Value::as_str)
-        == Some(expected_command);
+        .is_some_and(|cmd| {
+            cmd == expected_command || matches_legacy_bridge_command(cmd, expected_command)
+        });
     if !matches {
         return Ok(None);
     }
     settings.remove("statusLine");
-    let mut json = serde_json::to_string_pretty(&serde_json::Value::Object(settings))
-        .map_err(|_| VnCoreError::Failure("Failed to serialize Claude settings.".to_owned()))?;
-    json.push('\n');
-    Ok(Some(json))
+    Ok(Some(serialize_settings_pretty(settings)?))
 }
 
 #[cfg(test)]
@@ -483,7 +523,7 @@ mod tests {
         let cmd = build_claude_bridge_command_utf8("");
         assert_eq!(
             cmd,
-            "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand JgAgACcAJwA="
+            r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand JgAgACcAJwA="#
         );
 
         let installed = patch_claude_settings_install(None, &cmd).unwrap();
@@ -492,9 +532,26 @@ mod tests {
         let st = inspect_claude_settings_json(Some(&json), &cmd);
         assert!(st.has_settings_file && st.has_status_line && st.matches_bridge_command);
         assert!(!st.has_custom_api_endpoint);
+        assert!(!st.needs_repair);
 
         let removed = patch_claude_settings_remove(&json, &cmd).unwrap();
         assert!(removed.is_some());
+
+        let legacy_json = r#"{"statusLine":{"type":"command","command":"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand JgAgACcAJwA="}}"#;
+        let legacy_status = inspect_claude_settings_json(Some(legacy_json), &cmd);
+        assert!(legacy_status.matches_bridge_command && legacy_status.needs_repair);
+
+        let upgraded = patch_claude_settings_install(Some(legacy_json), &cmd).unwrap();
+        assert_eq!(upgraded.0, ClaudeBridgeSetup::Installed);
+        let upgraded_json = upgraded.1.unwrap();
+        let upgraded_status = inspect_claude_settings_json(Some(&upgraded_json), &cmd);
+        assert!(upgraded_status.matches_bridge_command && !upgraded_status.needs_repair);
+
+        assert!(
+            patch_claude_settings_remove(legacy_json, &cmd)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

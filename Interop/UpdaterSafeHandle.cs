@@ -581,6 +581,7 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
             destinationPath,
             securityPolicy = new
             {
+                requireAuthenticode = securityPolicy.RequireAuthenticode,
                 allowedPublisherNames = securityPolicy.AllowedPublisherNames,
                 allowedCertificateThumbprints = securityPolicy.AllowedCertificateThumbprints
             },
@@ -820,6 +821,7 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
 
     internal static unsafe bool VerifyAuthenticode(
         string installerPath,
+        bool requireAuthenticode,
         IReadOnlySet<string> allowedPublisherNames,
         IReadOnlySet<string> allowedCertificateThumbprints,
         out string reason)
@@ -827,6 +829,7 @@ internal sealed partial class UpdaterSafeHandle : VNotchSafeHandle
         byte[] pathUtf8 = string.IsNullOrEmpty(installerPath) ? [] : Encoding.UTF8.GetBytes(installerPath);
         byte[] policyUtf8 = JsonSerializer.SerializeToUtf8Bytes(new
         {
+            requireAuthenticode,
             allowedPublisherNames,
             allowedCertificateThumbprints
         });

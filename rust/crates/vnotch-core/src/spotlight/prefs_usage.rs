@@ -610,7 +610,8 @@ impl SpotlightUsageModel {
     }
 
     fn reassign_remembered_query(&mut self, item_id: &str, query: &str) -> Vec<String> {
-        let mut norm_q = normalize(query, None);
+        let scrubbed = crate::security::scrubber::scrub(query);
+        let mut norm_q = normalize(&scrubbed, None);
         if norm_q.len() > 256 {
             norm_q = norm_q.chars().take(256).collect();
         }
@@ -875,5 +876,21 @@ mod tests {
             store.record_launch(&f, &format!("q{i}"), now);
         }
         assert_eq!(store.len(), MAX_USAGE_ENTRIES);
+    }
+
+    #[test]
+    fn usage_store_scrubs_secrets_from_remembered_queries() {
+        let mut store = SpotlightUsageModel::new();
+        let item = SpotlightSearchItem::new(
+            "app:term",
+            SpotlightResultKind::Application,
+            "Terminal",
+            r"C:\Windows\System32\wt.exe",
+        );
+        let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+        store.record_launch(&item, &format!("wt {secret}"), 1_000_000_000_000_000);
+        let json = serde_json::to_string(&store.entries).unwrap();
+        assert!(!json.contains(secret));
+        assert!(json.contains("redacted"));
     }
 }

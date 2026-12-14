@@ -245,15 +245,17 @@ pub fn extract_archive_directory<R: Read + Seek>(
     max_total_bytes: i64,
     max_entries: i32,
 ) -> Result<i64, VnCoreError> {
-    extract_archive_directory_with_reparse(input, destination, max_total_bytes, max_entries, None)
+    extract_archive_directory_with_reparse(input, destination, (max_total_bytes, max_entries), None)
 }
 
 /// Extracts a ZIP archive while rejecting blocked reparse points in the destination tree.
+///
+/// # Errors
+/// Returns [`VnCoreError`] on unsafe path, reparse point, quota exceeded, or I/O error.
 pub fn extract_archive_directory_with_reparse<R: Read + Seek>(
     input: R,
     destination: &Path,
-    max_total_bytes: i64,
-    max_entries: i32,
+    (max_total_bytes, max_entries): (i64, i32),
     reparse: Option<&dyn FileReparseInspector>,
 ) -> Result<i64, VnCoreError> {
     reject_blocked_reparse_points(destination, reparse)?;

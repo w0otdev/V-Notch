@@ -51,8 +51,12 @@ const fn is_public_ipv6(v6: Ipv6Addr) -> bool {
         return is_public_ipv4([b[12], b[13], b[14], b[15]]);
     }
     (b[0] & 0xE0) == 0x20
-        && !(b[0] == 0x20 && b[1] == 1 && b[2] == 0 && b[3] == 0)
-        && !(b[0] == 0x20 && b[1] == 1 && b[2] == 0x0D && b[3] == 0xB8)
+        && !(b[0] == 0x20 && b[1] == 0x02)
+        && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0)
+        && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0x02 && b[4] == 0 && b[5] == 0)
+        && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && (b[3] & 0xF0) == 0x10)
+        && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && (b[3] & 0xF0) == 0x20)
+        && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8)
 }
 
 const fn is_public_ipv4(b: [u8; 4]) -> bool {
@@ -63,7 +67,10 @@ const fn is_public_ipv4(b: [u8; 4]) -> bool {
         && !(b[0] == 100 && b[1] >= 64 && b[1] <= 127)
         && !(b[0] == 169 && b[1] == 254)
         && !(b[0] == 172 && b[1] >= 16 && b[1] <= 31)
-        && !(b[0] == 192 && (b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2))))
+        && !(b[0] == 192
+            && (b[1] == 168
+                || (b[1] == 0 && (b[2] == 0 || b[2] == 2))
+                || (b[1] == 88 && b[2] == 99)))
         && !(b[0] == 198 && (b[1] == 18 || b[1] == 19))
         && !(b[0] == 198 && b[1] == 51 && b[2] == 100)
         && !(b[0] == 203 && b[1] == 0 && b[2] == 113)
@@ -422,7 +429,12 @@ mod tests {
                 .unwrap()
         );
         assert!(is_public_ip_bytes(&[0; 3]).is_err());
+        assert!(is_public_ip_bytes(&[192, 0, 78, 24]).unwrap());
+        assert!(!is_public_ip_bytes(&[192, 0, 2, 1]).unwrap());
+    }
 
+    #[test]
+    fn device_paths_and_drop_parsers() {
         assert!(is_blocked_device_path(r"\\.\PhysicalDrive0"));
         assert!(is_blocked_device_path(r"C:\temp\LPT9:stream"));
         assert!(!is_blocked_device_path(r"C:\temp\com10.txt"));
@@ -442,10 +454,44 @@ mod tests {
             ),
             " Hello  World "
         );
-        assert!(is_public_ip_bytes(&[192, 0, 78, 24]).unwrap());
-        assert!(!is_public_ip_bytes(&[192, 0, 2, 1]).unwrap());
         assert!(!local_path_is_unc(r"C:\Việt\a.png"));
         assert!(local_path_is_unc(r" \\attacker\share\x"));
         assert_eq!(decode_html_entities("&éééééééé"), "&éééééééé");
+    }
+
+    #[test]
+    fn rejects_deprecated_6to4_bmwg_and_orchid_ips() {
+        assert!(!is_public_ip_bytes(&[192, 88, 99, 1]).unwrap());
+        assert!(is_public_ip_bytes(&[192, 88, 100, 1]).unwrap());
+        assert!(
+            !is_public_ip_bytes(&[
+                0x20, 0x02, 0x7F, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ])
+            .unwrap()
+        );
+        assert!(
+            !is_public_ip_bytes(&[
+                0x20, 0x01, 0x00, 0x02, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ])
+            .unwrap()
+        );
+        assert!(
+            is_public_ip_bytes(&[
+                0x20, 0x01, 0x00, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ])
+            .unwrap()
+        );
+        assert!(
+            !is_public_ip_bytes(&[0x20, 0x01, 0x00, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap()
+        );
+        assert!(
+            !is_public_ip_bytes(&[0x20, 0x01, 0x00, 0x2F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap()
+        );
+        assert!(
+            is_public_ip_bytes(&[0x20, 0x01, 0x00, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap()
+        );
     }
 }

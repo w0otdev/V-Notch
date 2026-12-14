@@ -75,6 +75,15 @@ struct VaultConfiguration {
     salt: String,
     pepper: String,
     verification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lockout: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedLockoutState {
+    failed_attempts: u32,
+    retry_after_utc_ticks: i64,
 }
 
 enum VaultState {
@@ -156,14 +165,16 @@ impl ClipboardVault {
         protector: Arc<dyn SecretProtector>,
         iterations: u32,
     ) -> Self {
+        let config_path = root.join("personal-key.json");
+        let lockout = load_persisted_lockout(&config_path, &*protector);
         Self {
-            config_path: root.join("personal-key.json"),
+            config_path,
             clock,
             protector,
             iterations: iterations.max(1),
             state: VaultState::Locked {
-                failed_attempts: 0,
-                retry_after_utc_ticks: 0,
+                failed_attempts: lockout.failed_attempts,
+                retry_after_utc_ticks: lockout.retry_after_utc_ticks,
                 epoch: 0,
             },
         }
@@ -352,6 +363,7 @@ impl ClipboardVault {
             key,
             epoch: next_epoch,
         };
+        clear_persisted_lockout(&self.config_path);
         ClipboardUnlockResult {
             status: ClipboardUnlockStatus::Success,
             retry_after_utc: UtcTicks(0),
@@ -380,6 +392,14 @@ impl ClipboardVault {
             retry_after_utc_ticks: retry_after,
             epoch,
         };
+        persist_lockout_state(
+            &self.config_path,
+            &*self.protector,
+            PersistedLockoutState {
+                failed_attempts: attempts,
+                retry_after_utc_ticks: retry_after,
+            },
+        );
         ClipboardUnlockResult {
             status: ClipboardUnlockStatus::InvalidPin,
             retry_after_utc: UtcTicks(retry_after),
@@ -453,6 +473,7 @@ impl ClipboardVault {
             salt: BASE64_STANDARD.encode(salt),
             pepper: format!("enc:{}", BASE64_STANDARD.encode(protected)),
             verification: String::new(),
+            lockout: None,
         })
     }
 
@@ -659,12 +680,7 @@ impl ClipboardVault {
                 return Ok(out);
             }
         }
-        drop(file);
-        let sealed = Zeroizing::new(
-            fs::read(source)
-                .map_err(|e| VnCoreError::Failure(format!("read sealed vault file: {e}")))?,
-        );
-        open_vault_bytes(cipher, &sealed)
+        read_sealed_vault_file(cipher, &mut file, file_len)
     }
 
     fn cipher(&self) -> Result<&Aes256Gcm, VnCoreError> {
@@ -685,6 +701,32 @@ impl ClipboardVault {
 struct DerivedUnlockKey {
     key: Zeroizing<[u8; 32]>,
     new_config_json: Option<Vec<u8>>,
+}
+
+fn read_sealed_vault_file(
+    cipher: &Aes256Gcm,
+    file: &mut File,
+    file_len: u64,
+) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
+    const MAX_SEALED_VAULT_BYTES: usize = 64 * 1024 * 1024;
+
+    if file_len > MAX_SEALED_VAULT_BYTES as u64 {
+        return Err(VnCoreError::LimitExceeded(
+            "sealed vault file exceeds limit",
+        ));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| VnCoreError::Failure(format!("seek sealed vault file: {e}")))?;
+    let mut sealed = Zeroizing::new(Vec::new());
+    file.take((MAX_SEALED_VAULT_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut sealed)
+        .map_err(|e| VnCoreError::Failure(format!("read sealed vault file: {e}")))?;
+    if sealed.len() > MAX_SEALED_VAULT_BYTES {
+        return Err(VnCoreError::LimitExceeded(
+            "sealed vault file exceeds limit",
+        ));
+    }
+    open_vault_bytes(cipher, &sealed)
 }
 
 fn derive_with_digits_from_paths(
@@ -754,7 +796,72 @@ fn create_initial_config_with(
         salt: BASE64_STANDARD.encode(salt),
         pepper: format!("enc:{}", BASE64_STANDARD.encode(protected)),
         verification: String::new(),
+        lockout: None,
     })
+}
+
+fn load_persisted_lockout(
+    config_path: &Path,
+    protector: &dyn SecretProtector,
+) -> PersistedLockoutState {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return PersistedLockoutState::default();
+    };
+    let Ok(config) = serde_json::from_str::<VaultConfiguration>(&raw) else {
+        return PersistedLockoutState::default();
+    };
+    let Some(token) = config.lockout.as_deref() else {
+        return PersistedLockoutState::default();
+    };
+    let Some(b64) = token.strip_prefix("enc:") else {
+        return PersistedLockoutState::default();
+    };
+    let Ok(protected) = BASE64_STANDARD.decode(b64) else {
+        return PersistedLockoutState::default();
+    };
+    let Ok(plain) = protector.unprotect(&protected) else {
+        return PersistedLockoutState::default();
+    };
+    serde_json::from_slice::<PersistedLockoutState>(&plain).unwrap_or_default()
+}
+
+fn persist_lockout_state(
+    config_path: &Path,
+    protector: &dyn SecretProtector,
+    state: PersistedLockoutState,
+) {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return;
+    };
+    let Ok(mut config) = serde_json::from_str::<VaultConfiguration>(&raw) else {
+        return;
+    };
+    let Ok(plain) = serde_json::to_vec(&state) else {
+        return;
+    };
+    let Ok(protected) = protector.protect(&plain) else {
+        return;
+    };
+    config.lockout = Some(format!("enc:{}", BASE64_STANDARD.encode(protected)));
+    if let Ok(json) = serde_json::to_vec(&config) {
+        let _ = atomic_write_bytes(config_path, &json);
+    }
+}
+
+fn clear_persisted_lockout(config_path: &Path) {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return;
+    };
+    let Ok(mut config) = serde_json::from_str::<VaultConfiguration>(&raw) else {
+        return;
+    };
+    if config.lockout.is_none() {
+        return;
+    }
+    config.lockout = None;
+    if let Ok(json) = serde_json::to_vec(&config) {
+        let _ = atomic_write_bytes(config_path, &json);
+    }
 }
 
 fn decode_pepper_with(
@@ -1251,6 +1358,80 @@ mod tests {
         std::io::Read::read_to_end(&mut reader, &mut roundtrip).unwrap();
         assert_eq!(roundtrip.len(), payload_len);
         assert!(roundtrip.iter().all(|&b| b == 0x5C));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn temp_vault_root(tag: &str) -> PathBuf {
+        let mut nonce = [0u8; 8];
+        fill_random(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "vnotch-vault-{tag}-{}",
+            super::super::blob::hex_8(nonce)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn pin_lockout_persists_across_vault_restart() {
+        let root = temp_vault_root("lockout");
+        let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000_000_000)));
+        let protector: Arc<dyn SecretProtector> = Arc::new(FakeProtector);
+
+        let mut v1 = ClipboardVault::with_iterations(&root, clock.clone(), protector.clone(), 100);
+        assert!(v1.unlock("246810", true).succeeded());
+        v1.lock();
+        assert_eq!(
+            v1.unlock("111111", false).status,
+            ClipboardUnlockStatus::InvalidPin
+        );
+        clock.0.fetch_add(2 * TICKS_PER_SECOND, Ordering::Relaxed);
+        let second_bad = v1.unlock("111111", false);
+        assert_eq!(second_bad.status, ClipboardUnlockStatus::InvalidPin);
+        assert_eq!(
+            second_bad.retry_after_utc.0,
+            clock.utc_ticks() + 2 * TICKS_PER_SECOND
+        );
+        drop(v1);
+
+        let mut v2 = ClipboardVault::with_iterations(&root, clock.clone(), protector, 100);
+        assert_eq!(
+            v2.unlock("246810", false).status,
+            ClipboardUnlockStatus::RateLimited
+        );
+        clock.0.fetch_add(3 * TICKS_PER_SECOND, Ordering::Relaxed);
+        let third_bad = v2.unlock("111111", false);
+        assert_eq!(third_bad.status, ClipboardUnlockStatus::InvalidPin);
+        assert_eq!(
+            third_bad.retry_after_utc.0,
+            clock.utc_ticks() + 4 * TICKS_PER_SECOND
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn pin_lockout_clears_after_unlock_and_legacy_config_loads() {
+        let root = temp_vault_root("lockout-clear");
+        let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000_000_000)));
+        let protector: Arc<dyn SecretProtector> = Arc::new(FakeProtector);
+
+        let mut v1 = ClipboardVault::with_iterations(&root, clock.clone(), protector.clone(), 100);
+        assert!(v1.unlock("246810", true).succeeded());
+        v1.lock();
+        assert_eq!(
+            v1.unlock("111111", false).status,
+            ClipboardUnlockStatus::InvalidPin
+        );
+        clock.0.fetch_add(2 * TICKS_PER_SECOND, Ordering::Relaxed);
+        assert!(v1.unlock("246810", false).succeeded());
+        drop(v1);
+
+        let mut v2 = ClipboardVault::with_iterations(&root, clock, protector, 100);
+        assert!(v2.unlock("246810", false).succeeded());
+        let raw = fs::read_to_string(root.join("personal-key.json")).unwrap();
+        assert!(!raw.contains("Lockout"));
         let _ = fs::remove_dir_all(&root);
     }
 }

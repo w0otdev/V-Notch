@@ -134,6 +134,37 @@ public class UpdateAndIntegritySecurityTests
         Assert.False(launcherCalled);
     }
 
+    [Fact]
+    public void Staging_CreatesOwnerSystemProtectedDirectoryUnderLocalAppData()
+    {
+        string localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA")
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string expectedRoot = Path.Combine(
+            localAppData,
+            "V-Notch",
+            "Updates",
+            "Staging");
+        var staging = VNotch.Interop.SetupUtilitiesNative.Execute<StagingResult>(
+            new { operation = "staging", name = UpdateService.SetupName });
+        try
+        {
+            Assert.True(Directory.Exists(staging.Directory));
+            Assert.StartsWith(expectedRoot + Path.DirectorySeparatorChar, staging.Directory, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(Path.Combine(staging.Directory, UpdateService.SetupName), staging.Path);
+            var acl = new DirectoryInfo(staging.Directory).GetAccessControl();
+            Assert.True(acl.AreAccessRulesProtected);
+        }
+        finally
+        {
+            if (Directory.Exists(staging.Directory))
+            {
+                Directory.Delete(staging.Directory, recursive: true);
+            }
+        }
+    }
+
+    private sealed record StagingResult(string Directory, string Path);
+
     private sealed class MockHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

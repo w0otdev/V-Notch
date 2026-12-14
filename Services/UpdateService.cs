@@ -39,11 +39,12 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
     private readonly NonOwningWaitHandle _wakeWaitHandle;
     private readonly RegisteredWaitHandle _wakeRegistration;
     private readonly ManualResetEvent _waitUnregistered = new(false);
+    private IDisposable? _retainedCleanupLease;
     private volatile bool _disposed;
 
     public UpdateService()
     {
-        _securityPolicy = new UpdateSecurityPolicy();
+        _securityPolicy = UpdateSecurityPolicy.ProductionDefault;
         _manifestPublicKey = SignedUpdateManifest.ReadPinnedPublicKey();
         string cachePath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -157,6 +158,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
             _jobMailboxes.Clear();
         }
 
+        Interlocked.Exchange(ref _retainedCleanupLease, null)?.Dispose();
         _updater.Dispose();
         _waitUnregistered.Dispose();
         _wakeWaitHandle.Dispose();
@@ -396,13 +398,20 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
         finally
         {
-            TryReleaseInstaller(jobId);
-            if (directory is not null && (!installerStarted || installerLauncher is not null))
+            if (!installerStarted || installerLauncher is not null)
             {
-                TryDeleteDirectory(directory);
-            }
+                TryReleaseInstaller(jobId);
+                if (directory is not null)
+                {
+                    TryDeleteDirectory(directory);
+                }
 
-            cleanupLease?.Dispose();
+                cleanupLease?.Dispose();
+            }
+            else if (cleanupLease is not null)
+            {
+                Interlocked.Exchange(ref _retainedCleanupLease, cleanupLease)?.Dispose();
+            }
         }
     }
 

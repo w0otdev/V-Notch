@@ -8,7 +8,7 @@ use vnotch_core::media::heuristics::is_likely_soundcloud_placeholder_url;
 use vnotch_core::media::platform::MediaPlatform;
 use vnotch_core::media::soundcloud::{
     SoundcloudCandidate, extract_track_url, extract_track_urls_from_search_html, is_oembed_match,
-    sanitize_search_text, upgrade_artwork_url_high_res,
+    is_trusted_artwork_url, sanitize_search_text, upgrade_artwork_url_high_res,
 };
 use vnotch_core::media::youtube::{
     YoutubeParseKind, extract_youtube_video_id_with_mode, is_valid_video_id,
@@ -210,7 +210,8 @@ async fn fetch_matching_oembed(
         return None;
     }
     let upgraded = upgrade_artwork_url_high_res(&dto.thumbnail_url);
-    (!upgraded.is_empty() && !is_likely_soundcloud_placeholder_url(&upgraded)).then_some(upgraded)
+    (is_trusted_artwork_url(&upgraded) && !is_likely_soundcloud_placeholder_url(&upgraded))
+        .then_some(upgraded)
 }
 
 async fn fetch_utf8(client: &Client, url: Url) -> Option<String> {

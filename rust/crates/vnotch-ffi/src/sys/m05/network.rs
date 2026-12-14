@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -118,7 +119,8 @@ const fn encode_ascii_u16<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
 const NAME_SERVER_W: [u16; b"NameServer\0".len()] = encode_ascii_u16(b"NameServer\0");
 const PROXY_ENABLE_W: [u16; b"ProxyEnable\0".len()] = encode_ascii_u16(b"ProxyEnable\0");
 const PROXY_SERVER_W: [u16; b"ProxyServer\0".len()] = encode_ascii_u16(b"ProxyServer\0");
-const INTERNET_SETTINGS_W: [u16; b"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0".len()] =
+const INTERNET_SETTINGS_W: [u16;
+    b"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0".len()] =
     encode_ascii_u16(b"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0");
 
 #[derive(Clone, Copy)]
@@ -966,28 +968,60 @@ fn measure_latency_summary(local_only: bool) -> String {
     }
 }
 
+async fn read_bounded_public_ip(mut resp: reqwest::Response) -> Result<String, VnCoreError> {
+    const MAX_PUBLIC_IP_BYTES: usize = 256;
+
+    if !resp.status().is_success() {
+        return Err(VnCoreError::Failure(format!(
+            "public ip status {}",
+            resp.status().as_u16()
+        )));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| !usize::try_from(len).is_ok_and(|n| n <= MAX_PUBLIC_IP_BYTES))
+    {
+        return Err(VnCoreError::LimitExceeded("public ip response too large"));
+    }
+    let mut buf = Vec::with_capacity(64);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| VnCoreError::Failure(format!("public ip body failed: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_PUBLIC_IP_BYTES {
+            return Err(VnCoreError::LimitExceeded("public ip response too large"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| VnCoreError::Failure("invalid public ip response".to_owned()))?;
+    let trimmed = text.trim();
+    let _ = trimmed
+        .parse::<IpAddr>()
+        .map_err(|_| VnCoreError::Failure("invalid public ip response".to_owned()))?;
+    Ok(trimmed.to_owned())
+}
+
 fn fetch_public_ip(local_only: bool) -> Result<String, VnCoreError> {
     if local_only {
         return Err(VnCoreError::InvalidArg("local-only mode active"));
     }
     super::shared_runtime()?.block_on(async {
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(crate::sys::m08::http::SsrfSafeDnsResolver))
             .timeout(Duration::from_secs(4))
             .build()
             .map_err(|e| VnCoreError::Failure(format!("http client error: {e}")))?;
-        let text = client
+        let resp = client
             .get("https://api.ipify.org")
             .send()
             .await
-            .map_err(|e| VnCoreError::Failure(format!("public ip fetch failed: {e}")))?
-            .text()
-            .await
-            .map_err(|e| VnCoreError::Failure(format!("public ip body failed: {e}")))?;
-        let trimmed = text.trim();
-        let _ = trimmed
-            .parse::<IpAddr>()
-            .map_err(|_| VnCoreError::Failure("invalid public ip response".to_owned()))?;
-        Ok(trimmed.to_owned())
+            .map_err(|e| VnCoreError::Failure(format!("public ip fetch failed: {e}")))?;
+        read_bounded_public_ip(resp).await
     })
 }
 

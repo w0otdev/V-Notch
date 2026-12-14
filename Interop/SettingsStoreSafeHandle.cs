@@ -125,6 +125,7 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
         internal nint Ctx;
     }
 
+    private readonly Lock _hookGate = new();
     private GCHandle _protectHookHandle;
 
     private SettingsStoreSafeHandle()
@@ -552,32 +553,37 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
     {
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
         bool addedRef = false;
+        GCHandle oldHandle = default;
+        GCHandle nextHandle = default;
+        bool committed = false;
         try
         {
-            DangerousAddRef(ref addedRef);
-            long rawStore = (long)DangerousGetHandle();
-            if (protectBytes is null)
+            lock (_hookGate)
             {
-                if (_protectHookHandle.IsAllocated)
+                DangerousAddRef(ref addedRef);
+                long rawStore = (long)DangerousGetHandle();
+                if (protectBytes is null)
                 {
-                    NativeResult.RequireSuccess(
-                        vn_settings_store_set_protect_hook(rawStore, null),
-                        nameof(vn_settings_store_set_protect_hook));
-                    FreeProtectHookHandle();
+                    if (_protectHookHandle.IsAllocated)
+                    {
+                        NativeResult.RequireSuccess(
+                            vn_settings_store_set_protect_hook(rawStore, null),
+                            nameof(vn_settings_store_set_protect_hook));
+                        oldHandle = _protectHookHandle;
+                        _protectHookHandle = default;
+                    }
+
+                    committed = true;
+                    return;
                 }
 
-                return;
-            }
+                if (_protectHookHandle.IsAllocated && ReferenceEquals(_protectHookHandle.Target, protectBytes))
+                {
+                    committed = true;
+                    return;
+                }
 
-            if (_protectHookHandle.IsAllocated && ReferenceEquals(_protectHookHandle.Target, protectBytes))
-            {
-                return;
-            }
-
-            GCHandle nextHandle = GCHandle.Alloc(protectBytes);
-            bool committed = false;
-            try
-            {
+                nextHandle = GCHandle.Alloc(protectBytes);
                 var hook = new VnSettingsProtectHook
                 {
                     TransformFn = (nint)(delegate* unmanaged[Stdcall]<nint, uint, byte*, uint, byte**, uint*, int>)&OnProtectHookTransform,
@@ -587,16 +593,9 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
                 NativeResult.RequireSuccess(
                     vn_settings_store_set_protect_hook(rawStore, &hook),
                     nameof(vn_settings_store_set_protect_hook));
-                FreeProtectHookHandle();
+                oldHandle = _protectHookHandle;
                 _protectHookHandle = nextHandle;
                 committed = true;
-            }
-            finally
-            {
-                if (!committed && nextHandle.IsAllocated)
-                {
-                    nextHandle.Free();
-                }
             }
         }
         finally
@@ -605,15 +604,30 @@ internal sealed partial class SettingsStoreSafeHandle : VNotchSafeHandle
             {
                 DangerousRelease();
             }
+
+            if (committed && oldHandle.IsAllocated)
+            {
+                oldHandle.Free();
+            }
+            else if (!committed && nextHandle.IsAllocated)
+            {
+                nextHandle.Free();
+            }
         }
     }
 
     private void FreeProtectHookHandle()
     {
-        if (_protectHookHandle.IsAllocated)
+        GCHandle oldHandle;
+        lock (_hookGate)
         {
-            _protectHookHandle.Free();
+            oldHandle = _protectHookHandle;
             _protectHookHandle = default;
+        }
+
+        if (oldHandle.IsAllocated)
+        {
+            oldHandle.Free();
         }
     }
 

@@ -223,10 +223,47 @@ fn invoke_callback(clsid: &GUID, app_id: &str, launch: &str) -> bool {
     }
 }
 
+const BLOCKED_PROTOCOL_SCHEMES: &[&str] = &[
+    "file",
+    "javascript",
+    "vbscript",
+    "data",
+    "ms-msdt",
+    "search-ms",
+    "ms-officecmd",
+    "ms-appinstaller",
+    "hta",
+    "wscript",
+];
+
+fn is_safe_toast_protocol_uri(raw: &str, scheme: &str) -> bool {
+    let trimmed_scheme = scheme.trim();
+    if raw.trim().is_empty()
+        || trimmed_scheme.is_empty()
+        || raw.chars().any(char::is_control)
+        || trimmed_scheme.chars().any(char::is_control)
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || raw.contains(r"\\")
+    {
+        return false;
+    }
+    !BLOCKED_PROTOCOL_SCHEMES
+        .iter()
+        .any(|blocked| trimmed_scheme.eq_ignore_ascii_case(blocked))
+}
+
 fn launch_protocol(uri: &HSTRING, target_family: &HSTRING) -> bool {
-    let Ok(uri) = Uri::CreateUri(uri) else {
+    let raw = uri.to_string_lossy();
+    let Ok(parsed) = Uri::CreateUri(uri) else {
         return false;
     };
+    let Ok(scheme) = parsed.SchemeName() else {
+        return false;
+    };
+    if !is_safe_toast_protocol_uri(&raw, &scheme.to_string_lossy()) {
+        return false;
+    }
     let Ok(options) = LauncherOptions::new() else {
         return false;
     };
@@ -237,7 +274,7 @@ fn launch_protocol(uri: &HSTRING, target_family: &HSTRING) -> bool {
     {
         return false;
     }
-    Launcher::LaunchUriWithOptionsAsync(&uri, &options)
+    Launcher::LaunchUriWithOptionsAsync(&parsed, &options)
         .and_then(|op| op.join())
         .unwrap_or(false)
 }
@@ -293,7 +330,7 @@ pub fn activate_notification(id: u32, creation_ms: i64, app_id: &str) -> bool {
         .as_deref()
         .and_then(default_action)
     {
-        Some(DefaultAction::Protocol { uri, target_family }) => {
+        Some(DefaultAction::Protocol { uri, target_family }) if !browser => {
             return launch_protocol(&uri, &target_family);
         }
         Some(DefaultAction::Foreground(launch)) if !browser || !launch.is_empty() => {
@@ -337,5 +374,37 @@ mod tests {
             );
         }
         assert!(default_action(br#"<toast activationType="background" launch="sync"/>"#).is_none());
+    }
+
+    #[test]
+    fn protocol_uri_filter_blocks_unsafe_schemes_unc_and_control_chars() {
+        for (raw, scheme) in [
+            ("file:///C:/Windows/win.ini", "file"),
+            ("javascript:alert(1)", "javascript"),
+            ("vbscript:msgbox(1)", "vbscript"),
+            ("data:text/html,hi", "data"),
+            ("ms-msdt:/id PCWDiagnostic", "ms-msdt"),
+            ("search-ms:query=secret", "search-ms"),
+            ("ms-officecmd:run", "ms-officecmd"),
+            (
+                "ms-appinstaller:?source=https://evil.test/a.msix",
+                "ms-appinstaller",
+            ),
+            ("hta:evil", "hta"),
+            ("wscript:evil", "wscript"),
+            (r"\\attacker\share\file", "file"),
+            ("https://example.com/\npath", "https"),
+            ("custom://host/\\\\share", "custom"),
+        ] {
+            assert!(
+                !is_safe_toast_protocol_uri(raw, scheme),
+                "should block {raw}"
+            );
+        }
+        assert!(is_safe_toast_protocol_uri(
+            "https://github.com/w0otdev/V-Notch",
+            "https"
+        ));
+        assert!(is_safe_toast_protocol_uri("slack://open?team=T1", "slack"));
     }
 }

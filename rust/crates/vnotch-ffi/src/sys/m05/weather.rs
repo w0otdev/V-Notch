@@ -128,6 +128,10 @@ impl WeatherEngineHost {
     #[must_use]
     pub fn for_session(session: i64) -> Self {
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(crate::sys::m08::http::SsrfSafeDnsResolver))
             .timeout(WEATHER_HTTP_TIMEOUT)
             .user_agent("V-Notch/2.6.1")
             .build()

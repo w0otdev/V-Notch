@@ -220,6 +220,7 @@ fn build_http_client() -> Result<reqwest::Client, VnCoreError> {
         }
     });
     reqwest::Client::builder()
+        .no_proxy()
         .https_only(true)
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
         .user_agent(ANNOUNCEMENTS_USER_AGENT)

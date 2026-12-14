@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     ActorCancel, M05Event, OwnedWinHandle, acquire_m05_session_queue, atomic_write_checked,
-    has_reparse_point, shared_runtime, to_wide_null,
+    csprng_u64, has_reparse_point, open_file_non_reparse_checked, shared_runtime, to_wide_null,
 };
 use crate::events::EventQueue;
 
@@ -473,12 +473,17 @@ pub fn check_ai_usage_path(path: &Path) -> Result<(), VnCoreError> {
 /// Returns [`VnCoreError::LimitExceeded`] when exceeding `max_bytes` or [`VnCoreError::Failure`] on I/O or reparse error.
 pub fn read_ai_usage_file(path: &Path, max_bytes: usize) -> Result<String, VnCoreError> {
     check_ai_usage_path(path)?;
-    let meta = std::fs::metadata(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VnCoreError::Failure(
+            "Usage files cannot follow symbolic links or non-files.".to_owned(),
+        ));
+    }
     let cap_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if meta.len() > cap_u64 {
         return Err(VnCoreError::LimitExceeded("Usage file too large."));
     }
-    let file = std::fs::File::open(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let file = open_file_non_reparse_checked(path, false)?;
     let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(cap_u64.saturating_add(1))
         .read_to_end(&mut raw)
@@ -499,14 +504,12 @@ pub fn write_ai_usage_file_atomic(path: &Path, content: &str) -> Result<(), VnCo
 }
 
 fn backup_claude_settings(settings_path: &Path, original: &str) -> Result<(), VnCoreError> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let nonce = csprng_u64()?;
     let file_name = settings_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("settings.json");
-    let backup_name = format!("{file_name}.v-notch-backup-{nanos:032x}");
+    let backup_name = format!("{file_name}.v-notch-backup-{nonce:016x}");
     let backup_path = settings_path.with_file_name(backup_name);
     atomic_write_checked(&backup_path, original.as_bytes())
 }
@@ -528,8 +531,11 @@ struct CachedClaudeBridge {
 static CLAUDE_BRIDGE_CACHE: Mutex<Option<CachedClaudeBridge>> = Mutex::new(None);
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    meta.is_file().then_some(FileStamp {
+    if has_reparse_point(path) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && !meta.file_type().is_symlink()).then_some(FileStamp {
         modified: meta.modified().ok()?,
         len: meta.len(),
     })
@@ -539,6 +545,11 @@ fn eq_ignore_crlf(a: &str, b: &str) -> bool {
     a.bytes()
         .filter(|&c| c != b'\r')
         .eq(b.bytes().filter(|&c| c != b'\r'))
+}
+
+fn script_matches_embedded(script_path: &Path) -> bool {
+    read_ai_usage_file(script_path, MAX_CLAUDE_SETTINGS_BYTES)
+        .is_ok_and(|script| eq_ignore_crlf(&script, CLAUDE_STATUSLINE_PS1))
 }
 
 /// Inspects Claude bridge state for explicit `(data_dir, settings_path)`.
@@ -565,9 +576,8 @@ pub fn inspect_claude_bridge_at(data_dir: &Path, settings_path: &Path) -> Claude
     let clean = strip_jsonc_comments_and_trailing_commas(&raw);
     let expected_cmd = build_claude_bridge_command_utf8(&script_path.to_string_lossy());
     let mut status = inspect_claude_settings_json(Some(&clean), &expected_cmd);
-    if status.matches_bridge_command {
-        status.needs_repair = !read_ai_usage_file(&script_path, MAX_CLAUDE_SETTINGS_BYTES)
-            .is_ok_and(|script| eq_ignore_crlf(&script, CLAUDE_STATUSLINE_PS1));
+    if status.matches_bridge_command && !status.needs_repair {
+        status.needs_repair = !script_matches_embedded(&script_path);
     }
     if let Some(s_stamp) = settings_stamp {
         *CLAUDE_BRIDGE_CACHE.lock() = Some(CachedClaudeBridge {
@@ -681,10 +691,7 @@ pub fn read_claude_bridge_sample(now_unix_sec: i64) -> AiAccountUsage {
     let Some(path) = claude_bridge_sample_path() else {
         return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
     };
-    if !path.is_file() || has_reparse_point(&path) {
-        return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
-    }
-    let Ok(file) = std::fs::File::open(&path) else {
+    let Ok(file) = open_file_non_reparse_checked(&path, false) else {
         return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
     };
     let mut bytes = Vec::with_capacity(MAX_CLAUDE_SAMPLE_BYTES);
@@ -776,9 +783,8 @@ fn find_desktop_codex_exe(local_app_data: &Path) -> Option<CodexLaunchSpec> {
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let candidate = entry.path().join("codex.exe");
-            let metadata = candidate.metadata().ok()?;
-            metadata
-                .is_file()
+            let metadata = candidate.symlink_metadata().ok()?;
+            (!metadata.file_type().is_symlink() && metadata.is_file())
                 .then(|| (metadata.modified().unwrap_or(UNIX_EPOCH), candidate))
         })
         .max()?;

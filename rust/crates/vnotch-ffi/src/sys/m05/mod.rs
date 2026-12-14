@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -14,8 +16,12 @@ use vnotch_core::power::{
     BatterySnapshot, BluetoothBatteryDevice, CountdownTickPod, WeatherForecast,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Registry::{HKEY, RegCloseKey};
 
@@ -258,7 +264,91 @@ pub fn has_reparse_point(path: &Path) -> bool {
     false
 }
 
-/// Atomically writes `bytes` to `target` using a sibling `.tmp` file after checking reparse points.
+/// Generates a 64-bit OS CSPRNG token via `BCryptGenRandom`.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] if `BCryptGenRandom` fails.
+pub fn csprng_u64() -> Result<u64, VnCoreError> {
+    let mut buf = [0u8; 8];
+    // SAFETY: `buf` is an 8-byte stack buffer populated by the system preferred RNG.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            8,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(VnCoreError::Failure("BCryptGenRandom failed".to_owned()));
+    }
+    Ok(u64::from_le_bytes(buf))
+}
+
+/// Opens `path` with `FILE_FLAG_OPEN_REPARSE_POINT` and verifies the opened handle is not a reparse point.
+///
+/// # Errors
+/// Returns [`VnCoreError::Failure`] on reparse-point violation or I/O failure.
+pub fn open_file_non_reparse_checked(
+    path: &Path,
+    create_new_write: bool,
+) -> Result<std::fs::File, VnCoreError> {
+    if has_reparse_point(path) {
+        return Err(VnCoreError::Failure(
+            "refusing I/O across NTFS reparse point".to_owned(),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    if create_new_write {
+        opts.write(true).create_new(true);
+    } else {
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(VnCoreError::Failure(
+                "refusing read on symlink or non-file".to_owned(),
+            ));
+        }
+        opts.read(true);
+    }
+    let file = opts
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain POD C struct safely zero-initialized.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file.as_raw_handle()` is a valid open file handle for the duration of this call.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &raw mut info) };
+    if ok == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(VnCoreError::Failure(
+            "refusing I/O on NTFS reparse handle".to_owned(),
+        ));
+    }
+    Ok(file)
+}
+
+fn write_csprng_tmp(target: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, VnCoreError> {
+    let stem = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vnotch");
+    let nonce = csprng_u64()?;
+    let tmp = target.with_file_name(format!("{stem}.{}.{nonce:016x}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), VnCoreError> {
+        let mut f = open_file_non_reparse_checked(&tmp, true)?;
+        f.write_all(bytes)
+            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        let _ = f.sync_all();
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(tmp)
+}
+
+/// Atomically writes `bytes` to `target` using a CSPRNG `create_new` temp file after checking reparse points.
 ///
 /// # Errors
 /// Returns [`VnCoreError::Failure`] on reparse-point violation or filesystem failure.
@@ -276,24 +366,19 @@ pub fn atomic_write_checked(target: &Path, bytes: &[u8]) -> Result<(), VnCoreErr
             ));
         }
     }
-    let tmp = target.with_extension("tmp");
-    if has_reparse_point(&tmp) {
+    let tmp = write_csprng_tmp(target, bytes)?;
+    if has_reparse_point(target)
+        || std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        let _ = std::fs::remove_file(&tmp);
         return Err(VnCoreError::Failure(
-            "refusing write to reparse temp path".to_owned(),
+            "refusing atomic replace across NTFS reparse point".to_owned(),
         ));
     }
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
-        f.write_all(bytes)
-            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
-        let _ = f.sync_all();
-    }
-    std::fs::rename(&tmp, target).map_err(|e| VnCoreError::Failure(e.to_string()))
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        VnCoreError::Failure(e.to_string())
+    })
 }
 
 /// Shared cancel flag + runtime abort helper for background actors.

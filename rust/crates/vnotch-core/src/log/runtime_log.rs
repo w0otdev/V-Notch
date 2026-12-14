@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 
-use super::crash_reporter::backup_path_for;
+use super::crash_reporter::{backup_path_for, is_safe_non_symlink_path};
 use crate::error::VnCoreError;
 use crate::security::scrubber;
 
@@ -371,8 +371,14 @@ fn prepare_log_file(log_path: &Path, force_rotate: bool) -> Result<(), VnCoreErr
     if log_path.as_os_str().is_empty() {
         return Err(VnCoreError::InvalidArg("log_path cannot be empty"));
     }
+    if !is_safe_non_symlink_path(log_path) {
+        return Err(VnCoreError::Failure("refusing symlink log path".to_owned()));
+    }
     if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    }
+    if !is_safe_non_symlink_path(log_path) {
+        return Err(VnCoreError::Failure("refusing symlink log path".to_owned()));
     }
     rotate_if_needed(log_path, force_rotate, 0);
     write_session_header(log_path, force_rotate)
@@ -508,6 +514,7 @@ fn flush_batch_to_disk(path: &Path, batch: &mut String, shared: &SharedState) {
     }
     let incoming = i32::try_from(batch.len()).unwrap_or(i32::MAX);
     if rotate_if_needed(path, false, incoming)
+        && is_safe_non_symlink_path(path)
         && let Ok(file) = OpenOptions::new().create(true).append(true).open(path)
     {
         let mut writer = BufWriter::new(file);
@@ -530,6 +537,9 @@ fn best_effort_clear_files(log_path: &Path, crash_path: Option<&Path>) {
 }
 
 fn write_session_header(log_path: &Path, force_rotate: bool) -> Result<(), VnCoreError> {
+    if !is_safe_non_symlink_path(log_path) {
+        return Err(VnCoreError::Failure("refusing symlink log path".to_owned()));
+    }
     let header = format!("[{}] [SYSTEM] New session started\r\n", format_utc_now());
     let mut file = OpenOptions::new()
         .create(true)
@@ -543,9 +553,12 @@ fn write_session_header(log_path: &Path, force_rotate: bool) -> Result<(), VnCor
 }
 
 fn rotate_if_needed(path: &Path, force_session_rotation: bool, incoming_bytes: i32) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return true;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return is_safe_non_symlink_path(path);
     };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
     let len = i64::try_from(meta.len()).unwrap_or(i64::MAX);
     if !should_rotate_log(
         force_session_rotation,
@@ -556,6 +569,9 @@ fn rotate_if_needed(path: &Path, force_session_rotation: bool, incoming_bytes: i
         return true;
     }
     let backup = backup_path_for(path);
+    if fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
     if backup.exists() && fs::remove_file(&backup).is_err() {
         return false;
     }

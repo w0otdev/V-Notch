@@ -88,4 +88,23 @@ public sealed class UpdateSecurityPolicyTests
         Assert.True(trusted);
         Assert.Contains("No additional Authenticode policy configured", reason);
     }
+
+    [Fact]
+    public void ProductionDefault_RequiresAuthenticodeAndSignPathPublisher()
+    {
+        UpdateSecurityPolicy prod = UpdateSecurityPolicy.ProductionDefault;
+        Assert.True(prod.RequireAuthenticode);
+        Assert.Contains("SignPath Foundation", prod.AllowedPublisherNames);
+        Assert.Empty(prod.AllowedCertificateThumbprints);
+        Assert.False(prod.IsTrustedSignature("nonexistent.exe", out string reason));
+        Assert.Contains("Authenticode signature is invalid", reason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void IsTrustedSignature_WhenRequireAuthenticodeTrueAndAllowlistEmpty_RejectsMissingOrUnsigned()
+    {
+        var policy = new UpdateSecurityPolicy { RequireAuthenticode = true };
+        Assert.False(policy.IsTrustedSignature("nonexistent.exe", out string reason));
+        Assert.False(string.IsNullOrWhiteSpace(reason));
+    }
 }

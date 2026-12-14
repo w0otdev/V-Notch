@@ -9,6 +9,14 @@ public sealed class UpdateSecurityPolicy
     private readonly IReadOnlySet<string> _allowedPublisherNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private readonly IReadOnlySet<string> _allowedCertificateThumbprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+    public bool RequireAuthenticode { get; init; }
+
+    public static UpdateSecurityPolicy ProductionDefault { get; } = new()
+    {
+        RequireAuthenticode = true,
+        AllowedPublisherNames = new HashSet<string> { "SignPath Foundation" }
+    };
+
     public IReadOnlySet<string> AllowedPublisherNames
     {
         get => _allowedPublisherNames;
@@ -35,6 +43,7 @@ public sealed class UpdateSecurityPolicy
     public bool IsTrustedSignature(string installerPath, out string reason) =>
         UpdaterSafeHandle.VerifyAuthenticode(
             installerPath,
+            RequireAuthenticode,
             AllowedPublisherNames,
             AllowedCertificateThumbprints,
             out reason);

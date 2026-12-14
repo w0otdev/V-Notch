@@ -226,10 +226,12 @@ public sealed class ClipboardHistoryTests
         await reopened.InitializeAsync();
         Assert.False(await UnlockAsync(reopened, "654321"));
         Assert.Empty(reopened.Snapshot(true));
-        // Another vault instance verifies integrity without waiting out the intentional retry delay.
+        // Cross-instance PIN lockout persists in DPAPI personal-key.json across restarts.
         using (var intact = fixture.Store())
         {
             await intact.InitializeAsync();
+            Assert.False(await UnlockAsync(intact, "123456"));
+            await Task.Delay(1100);
             Assert.True(await UnlockAsync(intact, "123456"));
             string content = Path.Combine(fixture.HistoryRoot, "personal", id.ToString("N"), "content.json.enc");
             byte[] bytes = await File.ReadAllBytesAsync(content);

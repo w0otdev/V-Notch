@@ -307,7 +307,9 @@ public sealed class ClaudeUsageBridgeTests
         var bridge = new ClaudeUsageBridge(directory, Path.Combine(temp.Path, "settings.json"));
         bridge.Install();
         string[] command = bridge.Command.Split(' ');
-        var start = new ProcessStartInfo(command[0])
+        string exe = Environment.ExpandEnvironmentVariables(command[0].Trim('"'));
+        Assert.True(Path.IsPathRooted(exe));
+        var start = new ProcessStartInfo(exe)
         {
             UseShellExecute = false,
             CreateNoWindow = true,

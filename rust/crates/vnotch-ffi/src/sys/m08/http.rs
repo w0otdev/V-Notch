@@ -17,7 +17,7 @@ const HTTP_TIMEOUT_SECS: u64 = 20;
 const MAX_REDIRECT_HOPS: usize = 5;
 const USER_AGENT: &str = "V-Notch-Clipboard/2.4";
 
-struct SsrfSafeDnsResolver;
+pub(crate) struct SsrfSafeDnsResolver;
 
 impl Resolve for SsrfSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
@@ -66,7 +66,7 @@ fn has_user_info(url: &reqwest::Url) -> bool {
 }
 
 fn validate_redirect_target(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
-    if attempt.previous().len() > MAX_REDIRECT_HOPS {
+    if attempt.previous().len() >= MAX_REDIRECT_HOPS {
         return attempt.error("too many redirects");
     }
     let url = attempt.url();

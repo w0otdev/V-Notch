@@ -228,7 +228,7 @@
     {
       "name": "empty-script",
       "script": "",
-      "expectedCommand": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand JgAgACcAJwA=",
+      "expectedCommand": "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand JgAgACcAJwA=",
       "expectedPayload": "& ''"
     },
     {

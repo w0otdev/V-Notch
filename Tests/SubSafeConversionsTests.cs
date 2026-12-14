@@ -24,7 +24,7 @@ public sealed class SubSafeConversionsTests
         var bridge = new ClaudeUsageBridge(dataDirectory: dir, settingsPath: @"C:\temp\settings.json");
         string script = System.IO.Path.Combine(dir, "claude-statusline.ps1");
         string invoke = "& '" + script.Replace("'", "''") + "'";
-        string expected = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+        string expected = "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
             Convert.ToBase64String(Encoding.Unicode.GetBytes(invoke));
 
         Assert.Equal(expected, bridge.Command);
