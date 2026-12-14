@@ -185,5 +185,35 @@ public class CompactPillArbiterTests : IDisposable
         Assert.Equal(2, b.Token);
     }
 
+    [Fact]
+    public void ActiveSlotAndCanAcquire_TrackRustCoordinatorAcrossPreemptReleaseAndForceClear()
+    {
+        var vol = _arbiter.TryAcquire(CompactPillSlot.Volume);
+        Assert.True(vol.Won);
+        Assert.Equal(CompactPillSlot.Volume, _arbiter.ActiveSlot);
+        Assert.False(_arbiter.CanAcquire(CompactPillSlot.Clipboard));
+        Assert.True(_arbiter.CanAcquire(CompactPillSlot.Volume));
+        Assert.True(_arbiter.CanAcquire(CompactPillSlot.Greeting));
+
+        var failedLow = _arbiter.TryAcquire(CompactPillSlot.Clipboard);
+        Assert.False(failedLow.Won);
+        Assert.Equal(CompactPillSlot.Volume, _arbiter.ActiveSlot);
+
+        var bt = _arbiter.TryAcquire(CompactPillSlot.Bluetooth);
+        Assert.True(bt.Won);
+        Assert.Equal(CompactPillSlot.Bluetooth, _arbiter.ActiveSlot);
+        Assert.False(_arbiter.CanAcquire(CompactPillSlot.Volume));
+        Assert.True(_arbiter.CanAcquire(CompactPillSlot.Bluetooth));
+
+        // Stale release must leave Bluetooth active in Rust coordinator state.
+        _arbiter.Release(vol.Token);
+        Assert.Equal(CompactPillSlot.Bluetooth, _arbiter.ActiveSlot);
+        Assert.False(_arbiter.CanAcquire(CompactPillSlot.Volume));
+
+        _arbiter.ForceClear();
+        Assert.Equal(CompactPillSlot.None, _arbiter.ActiveSlot);
+        Assert.True(_arbiter.CanAcquire(CompactPillSlot.Clipboard));
+    }
+
     #endregion
 }

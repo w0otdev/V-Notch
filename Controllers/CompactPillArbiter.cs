@@ -4,14 +4,8 @@ namespace VNotch.Controllers;
 
 public sealed class CompactPillArbiter : IDisposable
 {
-    private const uint OpTryAcquire = 0;
-    private const uint OpRelease = 1;
-    private const uint OpForceClear = 2;
-    private const uint OpCanRestoreMedia = 3;
-
     private readonly object _gate = new();
     private readonly ShellCoordinatorSafeHandle _coordinator = ShellCoordinatorSafeHandle.Create();
-    private CompactPillSlot _lastWinningSlot = CompactPillSlot.None;
     private bool _disposed;
 
     internal bool IsDisposed
@@ -31,7 +25,7 @@ public sealed class CompactPillArbiter : IDisposable
         {
             lock (_gate)
             {
-                return QueryStateLocked(0, out _).Rev;
+                return QueryStateLocked(0).Rev;
             }
         }
     }
@@ -42,8 +36,7 @@ public sealed class CompactPillArbiter : IDisposable
         {
             lock (_gate)
             {
-                QueryStateLocked(0, out var slot);
-                return slot;
+                return (CompactPillSlot)QueryStateLocked(0).ActiveSlot;
             }
         }
     }
@@ -54,7 +47,7 @@ public sealed class CompactPillArbiter : IDisposable
         {
             lock (_gate)
             {
-                return QueryStateLocked(0, out _).Token;
+                return QueryStateLocked(0).Token;
             }
         }
     }
@@ -63,7 +56,7 @@ public sealed class CompactPillArbiter : IDisposable
     {
         lock (_gate)
         {
-            return QueryStateLocked(revision, out _).Ok != 0;
+            return QueryStateLocked(revision).Ok != 0;
         }
     }
 
@@ -71,8 +64,7 @@ public sealed class CompactPillArbiter : IDisposable
     {
         lock (_gate)
         {
-            QueryStateLocked(0, out var activeSlot);
-            return activeSlot == slot;
+            return (CompactPillSlot)QueryStateLocked(0).ActiveSlot == slot;
         }
     }
 
@@ -85,8 +77,14 @@ public sealed class CompactPillArbiter : IDisposable
 
         lock (_gate)
         {
-            QueryStateLocked(0, out var activeSlot);
-            return activeSlot == CompactPillSlot.None || (int)slot >= (int)activeSlot;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var result = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
+            {
+                ExpectedRev = 0,
+                Op = PlatformShellNative.CompactPillOpCanAcquire,
+                SlotOrToken = (int)slot
+            });
+            return result.Ok != 0;
         }
     }
 
@@ -103,16 +101,10 @@ public sealed class CompactPillArbiter : IDisposable
             var result = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
             {
                 ExpectedRev = 0,
-                Op = OpTryAcquire,
+                Op = PlatformShellNative.CompactPillOpTryAcquire,
                 SlotOrToken = (int)slot
             });
-            bool won = result.Ok != 0;
-            if (won)
-            {
-                _lastWinningSlot = slot;
-            }
-
-            return new AcquireResult(won, (CompactPillSlot)result.Preempted, result.Token);
+            return new AcquireResult(result.Ok != 0, (CompactPillSlot)result.Preempted, result.Token);
         }
     }
 
@@ -126,16 +118,12 @@ public sealed class CompactPillArbiter : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            var result = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
+            _ = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
             {
                 ExpectedRev = 0,
-                Op = OpRelease,
+                Op = PlatformShellNative.CompactPillOpRelease,
                 SlotOrToken = token
             });
-            if (result.Token == 0)
-            {
-                _lastWinningSlot = CompactPillSlot.None;
-            }
         }
     }
 
@@ -147,10 +135,9 @@ public sealed class CompactPillArbiter : IDisposable
             _ = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
             {
                 ExpectedRev = 0,
-                Op = OpForceClear,
+                Op = PlatformShellNative.CompactPillOpForceClear,
                 SlotOrToken = 0
             });
-            _lastWinningSlot = CompactPillSlot.None;
         }
     }
 
@@ -163,7 +150,7 @@ public sealed class CompactPillArbiter : IDisposable
 
         lock (_gate)
         {
-            return token == QueryStateLocked(0, out _).Token;
+            return token == QueryStateLocked(0).Token;
         }
     }
 
@@ -181,26 +168,15 @@ public sealed class CompactPillArbiter : IDisposable
         }
     }
 
-    private PlatformShellNative.VnCompactPillOut QueryStateLocked(long expectedRevision, out CompactPillSlot activeSlot)
+    private PlatformShellNative.VnCompactPillOut QueryStateLocked(long expectedRevision)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var result = _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
+        return _coordinator.ExecuteCompactPillCommand(new PlatformShellNative.VnCompactPillRequest
         {
             ExpectedRev = expectedRevision,
-            Op = OpCanRestoreMedia,
+            Op = PlatformShellNative.CompactPillOpCanRestoreMedia,
             SlotOrToken = 0
         });
-        if (result.Token == 0)
-        {
-            _lastWinningSlot = CompactPillSlot.None;
-            activeSlot = CompactPillSlot.None;
-        }
-        else
-        {
-            activeSlot = _lastWinningSlot;
-        }
-
-        return result;
     }
 
     public readonly struct AcquireResult

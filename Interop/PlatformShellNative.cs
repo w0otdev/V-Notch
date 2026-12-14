@@ -158,6 +158,12 @@ internal static unsafe partial class PlatformShellNative
         internal int Shape;
     }
 
+    internal const uint CompactPillOpTryAcquire = 0;
+    internal const uint CompactPillOpRelease = 1;
+    internal const uint CompactPillOpForceClear = 2;
+    internal const uint CompactPillOpCanRestoreMedia = 3;
+    internal const uint CompactPillOpCanAcquire = 4;
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct VnCompactPillRequest
     {
@@ -173,13 +179,10 @@ internal static unsafe partial class PlatformShellNative
         internal int Preempted;
         internal int Token;
         internal byte Ok;
-        internal byte Reserved0;
-        internal byte Reserved1;
-        internal byte Reserved2;
-        internal byte Reserved3;
-        internal byte Reserved4;
-        internal byte Reserved5;
-        internal byte Reserved6;
+        internal byte _pad0;
+        internal byte _pad1;
+        internal byte _pad2;
+        internal int ActiveSlot;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1308,30 +1311,13 @@ internal static unsafe partial class PlatformShellNative
     }
 
     internal static ReadOnlySpan<byte> EncodeUtf8(string text, Span<byte> stackBuffer, out byte[]? rented) =>
-        EncodeUtf8(text.AsSpan(), stackBuffer, out rented);
+        Utf8Interop.Encode(text, stackBuffer, out rented);
 
-    internal static ReadOnlySpan<byte> EncodeUtf8(ReadOnlySpan<char> text, Span<byte> stackBuffer, out byte[]? rented)
-    {
-        int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
-        if (maxBytes <= stackBuffer.Length)
-        {
-            rented = null;
-            int len = Encoding.UTF8.GetBytes(text, stackBuffer);
-            return stackBuffer[..len];
-        }
+    internal static ReadOnlySpan<byte> EncodeUtf8(ReadOnlySpan<char> text, Span<byte> stackBuffer, out byte[]? rented) =>
+        Utf8Interop.Encode(text, stackBuffer, out rented);
 
-        rented = ArrayPool<byte>.Shared.Rent(maxBytes);
-        int written = Encoding.UTF8.GetBytes(text, rented);
-        return rented.AsSpan(0, written);
-    }
-
-    internal static void ReturnBuffer(byte[]? rented)
-    {
-        if (rented != null)
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
+    internal static void ReturnBuffer(byte[]? rented) =>
+        Utf8Interop.ReturnBuffer(rented);
 
     [LibraryImport(NativeAbi.RustLibraryName)]
     private static partial int vn_file_icon_cache_op_v2(
@@ -1365,7 +1351,10 @@ internal static unsafe partial class PlatformShellNative
         {
             ReadOnlySpan<byte> utf8 = EncodeUtf8(raw ?? string.Empty, stackalloc byte[512], out rented);
             uint packed = (op & 0xFFu) | ((kind & 0xFFu) << 8);
-            return vn_file_icon_cache_op_v2(packed, utf8, (uint)utf8.Length, out int slot) == 0 ? slot : -1;
+            NativeResult.RequireSuccess(
+                vn_file_icon_cache_op_v2(packed, utf8, (uint)utf8.Length, out int slot),
+                nameof(vn_file_icon_cache_op_v2));
+            return slot;
         }
         finally
         {
@@ -1375,13 +1364,20 @@ internal static unsafe partial class PlatformShellNative
 
     internal static void IconCacheInvalidate(string path, Span<int> outSlots3)
     {
+        if (outSlots3.Length < 3)
+        {
+            throw new ArgumentException("outSlots3 must have length >= 3.", nameof(outSlots3));
+        }
+
         byte[]? rented = null;
         try
         {
             ReadOnlySpan<byte> utf8 = EncodeUtf8(path, stackalloc byte[512], out rented);
             fixed (int* pSlots = outSlots3)
             {
-                _ = vn_file_icon_cache_invalidate_v2(utf8, (uint)utf8.Length, pSlots);
+                NativeResult.RequireSuccess(
+                    vn_file_icon_cache_invalidate_v2(utf8, (uint)utf8.Length, pSlots),
+                    nameof(vn_file_icon_cache_invalidate_v2));
             }
         }
         finally
@@ -1392,9 +1388,16 @@ internal static unsafe partial class PlatformShellNative
 
     internal static void IconCacheTrim(int maxEntries, Span<ulong> outMask4)
     {
+        if (outMask4.Length < 4)
+        {
+            throw new ArgumentException("outMask4 must have length >= 4.", nameof(outMask4));
+        }
+
         fixed (ulong* pMask = outMask4)
         {
-            _ = vn_file_icon_cache_trim_v2(maxEntries, pMask);
+            NativeResult.RequireSuccess(
+                vn_file_icon_cache_trim_v2(maxEntries, pMask),
+                nameof(vn_file_icon_cache_trim_v2));
         }
     }
 

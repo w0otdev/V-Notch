@@ -406,7 +406,7 @@ pub struct VnShellDispatchRequest {
 pub struct VnCompactPillRequest {
     /// Expected revision for restore checks.
     pub expected_rev: i64,
-    /// Opcode (`0=TryAcquire, 1=Release, 2=ForceClear, 3=CanRestoreMedia`).
+    /// Opcode (`0=TryAcquire, 1=Release, 2=ForceClear, 3=CanRestoreMedia, 4=CanAcquire`).
     pub op: u32,
     /// Slot discriminant or ownership token.
     pub slot_or_token: i32,
@@ -424,8 +424,10 @@ pub struct VnCompactPillOut {
     pub token: i32,
     /// Non-zero when operation succeeded.
     pub ok: u8,
-    /// Reserved alignment padding.
-    pub reserved: [u8; 7],
+    /// Explicit alignment padding before `active_slot` (`0`).
+    pub reserved: [u8; 3],
+    /// Current active `CompactPillSlot` discriminant (`0` = None).
+    pub active_slot: i32,
 }
 
 /// Request struct for `vn_shell_step_hover` (`24` bytes).
