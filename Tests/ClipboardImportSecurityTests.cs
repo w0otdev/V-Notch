@@ -27,6 +27,21 @@ public sealed class ClipboardImportSecurityTests
         Assert.NotNull((await store.ImportAsync(new ClipboardCapture { Text = "queue remains usable" })).Entry);
     }
 
+    [Theory]
+    [InlineData(@"..\secret.txt")]
+    [InlineData(@"C:secret.txt")]
+    [InlineData(@"\rooted\secret.txt")]
+    public async Task NonQualifiedPathsAreRejectedWithoutEnteringTheDiskQueue(string path)
+    {
+        using var fixture = new Fixture();
+        using var store = new ClipboardHistoryStore(fixture.History);
+        await store.InitializeAsync();
+        Task<ClipboardImportResult> import = store.ImportAsync(new ClipboardCapture { FilePaths = [path] }, true);
+        Assert.True(import.IsCompleted);
+        await Assert.ThrowsAsync<IOException>(() => import);
+        Assert.False(Directory.Exists(Path.Combine(fixture.History, "staging")));
+    }
+
     [Fact]
     public async Task LowDiskSpaceRejectsAnApprovedCopyBeforeCreatingStaging()
     {

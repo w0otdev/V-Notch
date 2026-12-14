@@ -465,14 +465,24 @@ impl ClipboardVault {
     }
 
     /// Locks and deletes `personal-key.json` + resets rate-limit state.
-    pub fn reset(&mut self) {
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::Failure`] if the key file cannot be removed.
+    pub fn reset(&mut self) -> Result<(), VnCoreError> {
         self.lock();
-        let _ = fs::remove_file(&self.config_path);
+        if let Err(err) = fs::remove_file(&self.config_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(VnCoreError::Failure(format!(
+                "remove personal vault key: {err}"
+            )));
+        }
         self.state = VaultState::Locked {
             failed_attempts: 0,
             retry_after_utc_ticks: 0,
             epoch: self.epoch().wrapping_add(1),
         };
+        Ok(())
     }
 
     /// Seals plaintext into `[nonce(12) | tag(16) | ciphertext]`.
@@ -918,8 +928,23 @@ mod tests {
         );
         clock.0.fetch_add(2 * TICKS_PER_SECOND, Ordering::Relaxed);
         assert!(vault.unlock("246810", false).succeeded());
-        vault.reset();
+        assert!(vault.reset().is_ok());
         assert!(!vault.is_configured());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reset_reports_key_removal_failure() {
+        let root =
+            std::env::temp_dir().join(format!("vnotch-vault-reset-error-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("personal-key.json")).unwrap();
+        let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000_000_000)));
+        let mut vault = ClipboardVault::with_iterations(&root, clock, Arc::new(FakeProtector), 100);
+
+        assert!(vault.reset().is_err());
+        assert!(root.join("personal-key.json").is_dir());
         let _ = fs::remove_dir_all(&root);
     }
 

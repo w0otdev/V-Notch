@@ -76,7 +76,10 @@ public sealed class AppFileCleanupService : IDisposable, IAsyncDisposable
     internal static IDisposable Protect(string path)
     {
         string normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        _ = M14Native.ManageFileCleanupLease(0, normalized);
+        if (!M14Native.ManageFileCleanupLease(0, normalized))
+        {
+            throw new IOException($"Unable to protect cleanup path '{normalized}'.");
+        }
         return new PathLease(normalized);
     }
 

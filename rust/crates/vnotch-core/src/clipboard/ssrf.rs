@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::error::VnCoreError;
-use crate::security::paths::local_path_is_unc;
+use crate::security::paths::{is_fully_qualified_windows_path, local_path_is_unc};
 
 use super::classifier::is_regex_word_char;
 
@@ -102,12 +102,13 @@ pub fn is_blocked_device_path(path: &str) -> bool {
     false
 }
 
-/// Returns `true` if `path` is a valid non-UNC, non-device local filesystem path.
+/// Returns `true` if `path` is a fully-qualified non-UNC, non-device local filesystem path.
 #[must_use]
 pub fn is_local_import_path(path: &str) -> bool {
     let trimmed = path.trim();
     !trimmed.is_empty()
         && !path.contains('\0')
+        && is_fully_qualified_windows_path(trimmed)
         && !local_path_is_unc(trimmed)
         && !is_blocked_device_path(trimmed)
 }
@@ -412,6 +413,11 @@ mod tests {
         assert!(is_blocked_device_path(r"\\.\PhysicalDrive0"));
         assert!(is_blocked_device_path(r"C:\temp\LPT9:stream"));
         assert!(!is_blocked_device_path(r"C:\temp\com10.txt"));
+        assert!(!is_local_import_path(r"relative\file.txt"));
+        assert!(!is_local_import_path(r"C:relative\file.txt"));
+        assert!(!is_local_import_path(r"\rooted\file.txt"));
+        assert!(is_local_import_path(r"C:\local\file.txt"));
+        assert!(!is_local_import_path(r"\\server\share\file.txt"));
 
         assert_eq!(
             extract_download_url_image("image/png:photo.png:https://example.com/photo.png"),

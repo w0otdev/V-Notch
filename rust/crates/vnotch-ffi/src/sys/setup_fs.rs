@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::mem::{ManuallyDrop, size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -24,9 +25,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CopyFileW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
-    FileDispositionInfo, GetDriveTypeW, GetFileInformationByHandleEx, OPEN_EXISTING,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
+    FileBasicInfo, FileDispositionInfo, GetDriveTypeW, GetFileInformationByHandleEx, OPEN_EXISTING,
     SetFileAttributesW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -85,8 +86,8 @@ impl AtomicVerifyDeleter for Win32AtomicVerifyDeleter {
     }
 }
 
-fn open_raw_verify_handle(wide: &[u16], access: u32) -> HANDLE {
-    // SAFETY: `wide` is NUL-terminated; opens with `FILE_SHARE_READ | FILE_FLAG_OPEN_REPARSE_POINT`.
+fn open_raw_handle(wide: &[u16], access: u32, flags: u32) -> HANDLE {
+    // SAFETY: `wide` is NUL-terminated and the flags request an ordinary Win32 file handle.
     unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -94,19 +95,23 @@ fn open_raw_verify_handle(wide: &[u16], access: u32) -> HANDLE {
             FILE_SHARE_READ,
             null(),
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             null_mut(),
         )
     }
 }
 
 fn open_for_verify_delete(wide: &[u16]) -> Result<Option<OwnedHandle>, VnCoreError> {
-    let mut raw = open_raw_verify_handle(wide, DELETE | GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+    let mut raw = open_raw_handle(
+        wide,
+        DELETE | GENERIC_READ | FILE_WRITE_ATTRIBUTES,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    );
     if (raw == INVALID_HANDLE_VALUE || raw.is_null())
         // SAFETY: Reads thread-local Win32 error code immediately after `CreateFileW`.
         && unsafe { GetLastError() } == ERROR_ACCESS_DENIED
     {
-        raw = open_raw_verify_handle(wide, DELETE | GENERIC_READ);
+        raw = open_raw_handle(wide, DELETE | GENERIC_READ, FILE_FLAG_OPEN_REPARSE_POINT);
     }
     if raw == INVALID_HANDLE_VALUE || raw.is_null() {
         // SAFETY: Reads thread-local Win32 error code immediately after `CreateFileW`.
@@ -119,6 +124,50 @@ fn open_for_verify_delete(wide: &[u16]) -> Result<Option<OwnedHandle>, VnCoreErr
         )));
     }
     Ok(Some(OwnedHandle(raw)))
+}
+
+/// Deletes one file or empty directory through an open handle.
+///
+/// Opening with `FILE_FLAG_OPEN_REPARSE_POINT` keeps a replacement final entry from being
+/// followed between validation and deletion. The caller is responsible for validating the path
+/// and its ancestors before calling this function.
+pub fn delete_entry_by_handle(path: &Path, is_directory: bool) -> Result<bool, VnCoreError> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    if wide.len() <= 1 || wide[..wide.len() - 1].contains(&0) {
+        return Err(VnCoreError::InvalidArg("path contains an invalid NUL"));
+    }
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if is_directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let access = DELETE | FILE_WRITE_ATTRIBUTES | if is_directory { 0 } else { GENERIC_READ };
+    let mut handle = open_raw_handle(&wide, access, flags);
+    if (handle == INVALID_HANDLE_VALUE || handle.is_null())
+        // SAFETY: Reads thread-local Win32 error code immediately after `CreateFileW`.
+        && unsafe { GetLastError() } == ERROR_ACCESS_DENIED
+    {
+        handle = open_raw_handle(&wide, DELETE, flags);
+    }
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        // SAFETY: Reads thread-local Win32 error code immediately after failed `CreateFileW`.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+            return Ok(false);
+        }
+        return Err(VnCoreError::Failure(format!(
+            "Cannot open entry for safe deletion (win32={code})."
+        )));
+    }
+    let handle = OwnedHandle(handle);
+    check_handle_reparse(handle.0)?;
+    mark_handle_for_deletion(handle.0)?;
+    Ok(true)
 }
 
 fn check_handle_reparse(handle: HANDLE) -> Result<(), VnCoreError> {
@@ -427,6 +476,23 @@ mod tests {
                 .unwrap()
         );
         assert!(file_b.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn handle_delete_removes_files_and_empty_directories() {
+        let base = std::env::temp_dir().join(format!("vnotch-handle-del-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("file.bin");
+        let empty = base.join("empty");
+        fs::write(&file, b"payload").unwrap();
+        fs::create_dir(&empty).unwrap();
+
+        assert!(delete_entry_by_handle(&file, false).unwrap());
+        assert!(!file.exists());
+        assert!(delete_entry_by_handle(&empty, true).unwrap());
+        assert!(!empty.exists());
         let _ = fs::remove_dir_all(&base);
     }
 

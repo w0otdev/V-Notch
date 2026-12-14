@@ -431,7 +431,7 @@ impl ClipboardStore {
     /// Returns [`VnCoreError`] if deleting or recreating the personal directory fails.
     pub fn reset_personal(&mut self) -> Result<(), VnCoreError> {
         self.lock_personal();
-        self.vault.reset();
+        self.vault.reset()?;
         let personal = self.personal_dir();
         if personal.exists() {
             fs::remove_dir_all(&personal)
@@ -2788,11 +2788,14 @@ fn walk_recursive(
     dir: &Path,
     out: &mut Vec<ScannedEntry>,
 ) -> Result<(), VnCoreError> {
-    let mut children: Vec<PathBuf> = fs::read_dir(dir)
+    let mut children = Vec::new();
+    for child in fs::read_dir(dir)
         .map_err(|e| VnCoreError::Failure(format!("read_dir {}: {e}", dir.display())))?
-        .filter_map(Result::ok)
-        .map(|d| d.path())
-        .collect();
+    {
+        let child = child
+            .map_err(|e| VnCoreError::Failure(format!("read entry {}: {e}", dir.display())))?;
+        children.push(child.path());
+    }
     children.sort();
     for path in children {
         if should_skip_walk_path(ctx, &path) {

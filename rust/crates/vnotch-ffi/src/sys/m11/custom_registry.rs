@@ -74,7 +74,8 @@ impl Registry {
     fn persist(&self, id: &str, manifest: &CustomManifest) -> Result<(), VnStatus> {
         let dir = self.root.join(id);
         validate_delete_path(&dir, &[], &Win32ReparseInspector).map_err(|e| VnStatus::from(&e))?;
-        let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&dir);
+        let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&dir)
+            .map_err(|e| VnStatus::from(&e))?;
         let json = serde_json::to_string(manifest).map_err(|_| VnStatus::Fail)?;
         super::super::m03::settings_transfer::write(
             &dir.join("verified.txt").to_string_lossy(),
