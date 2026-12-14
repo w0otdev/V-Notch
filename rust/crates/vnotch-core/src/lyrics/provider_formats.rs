@@ -176,10 +176,62 @@ fn parse_json_object_fallbacks(
     )
 }
 
+fn is_valid_public_ttml_host(host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.strip_suffix(".local").is_some()
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || !lower.contains('.')
+        || lower.starts_with('.')
+        || lower.ends_with('.')
+        || lower.contains("..")
+    {
+        return false;
+    }
+    lower.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_valid_ttml_redirect_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+    else {
+        return false;
+    };
+    if rest.contains(['\\', '@']) || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with('[') || authority.contains(['[', ']']) {
+        return false;
+    }
+    let host = if let Some((h, port)) = authority.split_once(':') {
+        if port != "443" {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    is_valid_public_ttml_host(host)
+}
+
 fn extract_ttml_redirect(map: &serde_json::Map<String, Value>) -> Option<String> {
     for key in ["lyricsUrl", "ttmlUrl", "url"] {
         if let Some(u) = map.get(key).and_then(Value::as_str).map(str::trim)
-            && u.starts_with("https://")
+            && is_valid_ttml_redirect_url(u)
         {
             return Some(u.to_owned());
         }
@@ -769,5 +821,18 @@ mod tests {
             parse_structured_lyrics_payload(line_only),
             ProviderPayloadResult::Parsed(LyricsSyncTier::Line, _)
         ));
+
+        for unsafe_redirect in [
+            br#"{"lyricsUrl":"https://127.0.0.1/secret.ttml"}"#.as_slice(),
+            br#"{"lyricsUrl":"https://localhost/secret.ttml"}"#,
+            br#"{"lyricsUrl":"https://user@lyrics-storage.binimum.org/x.ttml"}"#,
+            br#"{"lyricsUrl":"https://lyrics-storage.binimum.org:8443/x.ttml"}"#,
+            br#"{"lyricsUrl":"https://intranet.local/x.ttml"}"#,
+        ] {
+            assert_eq!(
+                parse_structured_lyrics_payload(unsafe_redirect),
+                ProviderPayloadResult::Empty
+            );
+        }
     }
 }

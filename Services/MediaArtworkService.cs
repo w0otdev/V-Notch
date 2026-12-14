@@ -108,7 +108,8 @@ public sealed partial class MediaArtworkService : IMediaArtworkService, IDisposa
         }
         catch (Exception ex)
         {
-            RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync failed for {url}: {ex.Message}");
+            string host = Uri.TryCreate(url, UriKind.Absolute, out Uri? parsed) ? parsed.Host : "<invalid>";
+            RuntimeLog.Log(ArtworkLogTag, $"DownloadImageAsync failed for host {host}: {ex.GetType().Name}");
             return null;
         }
     }

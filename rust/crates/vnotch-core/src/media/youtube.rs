@@ -181,19 +181,51 @@ pub fn extract_youtube_video_id_with_mode(input: &str, mode: i32) -> Option<Stri
     None
 }
 
+fn extract_youtube_host_from_authority(authority: &str) -> Option<String> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some((h, port)) = authority.split_once(':') {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
+        {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with('.') || lower.ends_with('.') || lower.contains("..") {
+        return None;
+    }
+    Some(lower)
+}
+
 fn has_youtube_host(input: &str) -> bool {
-    let address = input
-        .strip_prefix("https://")
-        .or_else(|| input.strip_prefix("http://"))
-        .unwrap_or(input);
-    let Some((host, _)) = address.split_once('/') else {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains(['\\', '\0']) || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let address = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+            return false;
+        }
+        rest
+    } else {
+        trimmed
+    };
+    let authority = address.split(['/', '?', '#']).next().unwrap_or("");
+    let Some(lower) = extract_youtube_host_from_authority(authority) else {
         return false;
     };
     ["youtube.com", "youtube-nocookie.com", "youtu.be"]
         .into_iter()
         .any(|domain| {
-            host == domain
-                || host
+            lower == domain
+                || lower
                     .strip_suffix(domain)
                     .is_some_and(|prefix| prefix.ends_with('.'))
         })
@@ -1643,5 +1675,29 @@ mod tests {
         assert_eq!(p.subtitle_tracks[0].name, "English");
         assert!(!p.subtitle_tracks[0].is_auto_generated);
         assert!(p.subtitle_tracks[1].is_auto_generated);
+    }
+
+    #[test]
+    fn youtube_host_parser_handles_case_ports_queries_and_rejects_userinfo() {
+        assert_eq!(
+            extract_youtube_video_id_with_mode(
+                "HTTPS://WWW.YOUTUBE.COM:443/watch?v=dQw4w9WgXcQ",
+                3
+            )
+            .as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_youtube_video_id_with_mode("https://youtube.com?v=dQw4w9WgXcQ", 3).as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_youtube_video_id_with_mode("https://evil@youtube.com/watch?v=dQw4w9WgXcQ", 3),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id_with_mode("javascript:youtube.com/watch?v=dQw4w9WgXcQ", 3),
+            None
+        );
     }
 }

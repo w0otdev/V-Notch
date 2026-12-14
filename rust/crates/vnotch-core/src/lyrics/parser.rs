@@ -755,8 +755,8 @@ fn compute_word_ticks(
         (word_start_ms * TICKS_PER_MS, word_end_ms * TICKS_PER_MS)
     } else {
         let word_start_ticks = i64::from(w_time_ms) * TICKS_PER_MS;
-        let end_ms = w_time_ms.wrapping_add(clamped_dur);
-        let raw_end_ticks = i64::from(end_ms) * TICKS_PER_MS;
+        let end_ms = i64::from(w_time_ms).saturating_add(i64::from(clamped_dur));
+        let raw_end_ticks = end_ms.saturating_mul(TICKS_PER_MS);
         (word_start_ticks, raw_end_ticks.max(word_start_ticks))
     }
 }
@@ -1582,5 +1582,12 @@ mod tests {
                 prop_assert!(text.is_char_boundary(end));
             }
         }
+    }
+
+    #[test]
+    fn compute_word_ticks_saturates_without_i32_wraparound() {
+        let (start, end) = compute_word_ticks(0, i32::MAX - 5, 100, false);
+        assert_eq!(start, i64::from(i32::MAX - 5) * TICKS_PER_MS);
+        assert!(end > start);
     }
 }

@@ -278,26 +278,56 @@ fn is_valid_base62_id(id: &str) -> bool {
     id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+fn is_trusted_canvas_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    let host = if let Some((h, port)) = authority.split_once(':') {
+        if port != "443" {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    let lower = host.to_ascii_lowercase();
+    let valid_labels = !lower.is_empty()
+        && !lower.starts_with('.')
+        && !lower.ends_with('.')
+        && !lower.contains("..")
+        && lower.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+                && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid_labels
+        && (lower == "canvaz.scdn.co"
+            || (lower.len() > ".scdn.co".len() && lower.ends_with(".scdn.co"))
+            || (lower.len() > ".spotifycdn.com".len() && lower.ends_with(".spotifycdn.com")))
+}
+
 /// Validates a Spotify Canvas media URL (HTTPS + trusted Spotify CDN + `.mp4`).
 #[must_use]
 pub fn is_valid_canvas_url(url: &str) -> bool {
     let trimmed = url.trim();
-    let Some(rest) = trimmed.strip_prefix("https://") else {
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+    else {
         return false;
     };
-    if rest.contains(['\\', '@', '#']) || rest.chars().any(char::is_control) {
+    if rest.contains(['\\', '@', '#']) || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return false;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority
-        .split(':')
+    let path_without_query = rest[authority.len()..]
+        .split(['?', '#'])
         .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let trusted_host =
-        host.ends_with(".scdn.co") || host.ends_with(".spotifycdn.com") || host == "canvaz.scdn.co";
-    let path_without_query = trimmed.split('?').next().unwrap_or("");
-    trusted_host
+        .unwrap_or("");
+    is_trusted_canvas_authority(authority)
         && !path_without_query.contains("..")
         && path_without_query.to_ascii_lowercase().ends_with(".mp4")
 }
@@ -599,5 +629,21 @@ mod tests {
             score_musixmatch_candidate(&list[0], "Never Gonna Give You Up", "Rick Astley", 213)
                 >= 90
         );
+    }
+
+    #[test]
+    fn canvas_url_validation_rejects_empty_subdomains_ports_and_userinfo() {
+        assert!(is_valid_canvas_url(
+            "HTTPS://canvaz.scdn.co:443/upload/v.mp4"
+        ));
+        assert!(!is_valid_canvas_url("https://.scdn.co/upload/v.mp4"));
+        assert!(!is_valid_canvas_url("https://.spotifycdn.com/upload/v.mp4"));
+        assert!(!is_valid_canvas_url(
+            "https://canvaz.scdn.co:8443/upload/v.mp4"
+        ));
+        assert!(!is_valid_canvas_url(
+            "https://user@canvaz.scdn.co/upload/v.mp4"
+        ));
+        assert!(!is_valid_canvas_url("https://evil.scdn.co/.mp4.."));
     }
 }

@@ -19,13 +19,14 @@ use vnotch_core::media::spotify::{
 
 use super::http_shared::{
     MAX_TEXT_RESPONSE_BYTES, MediaEvent, decode_base64, http_client, next_job_id,
-    read_limited_bytes, resolve_media_queue, runtime,
+    read_limited_bytes, resolve_media_queue, runtime, try_acquire_media_fetch_slot,
 };
 use crate::events::EventQueue;
 
 const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STEP_HTTP_TIMEOUT: Duration = Duration::from_millis(8000);
 const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CANVAS_REQUEST_BYTES: usize = 32 * 1024;
 
 const DEFAULT_TOTP_VER: &str = "61";
 const DEFAULT_TOTP_SECRET_B64: &str =
@@ -109,6 +110,9 @@ impl SpotifyCanvasHost {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] if request JSON is malformed or missing identifiers.
     pub fn fetch_async(self: &Arc<Self>, req_json: &[u8]) -> Result<u64, VnCoreError> {
+        if req_json.len() > MAX_CANVAS_REQUEST_BYTES {
+            return Err(VnCoreError::LimitExceeded("Canvas request exceeds 32 KiB"));
+        }
         let req: SpotifyCanvasFetchRequestJson = serde_json::from_slice(req_json)
             .map_err(|_| VnCoreError::InvalidArg("invalid Canvas fetch request JSON"))?;
         let key = build_canvas_key(&req)?;
@@ -125,8 +129,12 @@ impl SpotifyCanvasHost {
             return Ok(self.push_canvas_event(job_id, key, Some(hit)));
         }
         let rt = runtime()?;
+        let Some(fetch_slot) = try_acquire_media_fetch_slot() else {
+            return Ok(self.push_canvas_event(job_id, key, None));
+        };
         let this = Arc::clone(self);
         rt.spawn(async move {
+            let _fetch_slot = fetch_slot;
             let resolved = tokio::time::timeout(TOTAL_REQUEST_TIMEOUT, this.resolve_pipeline(&req))
                 .await
                 .ok()

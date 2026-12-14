@@ -51,8 +51,8 @@ const fn is_public_ipv6(v6: Ipv6Addr) -> bool {
         return is_public_ipv4([b[12], b[13], b[14], b[15]]);
     }
     (b[0] & 0xE0) == 0x20
-        && !(b[0] == 0x20 && b[1] == 2)
         && !(b[0] == 0x20 && b[1] == 1 && b[2] == 0 && b[3] == 0)
+        && !(b[0] == 0x20 && b[1] == 1 && b[2] == 0x0D && b[3] == 0xB8)
 }
 
 const fn is_public_ipv4(b: [u8; 4]) -> bool {
@@ -65,6 +65,8 @@ const fn is_public_ipv4(b: [u8; 4]) -> bool {
         && !(b[0] == 172 && b[1] >= 16 && b[1] <= 31)
         && !(b[0] == 192 && (b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2))))
         && !(b[0] == 198 && (b[1] == 18 || b[1] == 19))
+        && !(b[0] == 198 && b[1] == 51 && b[2] == 100)
+        && !(b[0] == 203 && b[1] == 0 && b[2] == 113)
 }
 
 /// Returns `true` if `path` targets a Win32/NT device namespace or reserved DOS device name.
@@ -405,8 +407,19 @@ mod tests {
         assert!(is_public_ip_bytes(&[8, 8, 8, 8]).unwrap());
         assert!(!is_public_ip_bytes(&[127, 0, 0, 1]).unwrap());
         assert!(!is_public_ip_bytes(&[169, 254, 169, 254]).unwrap());
+        assert!(!is_public_ip_bytes(&[192, 0, 0, 1]).unwrap());
+        assert!(is_public_ip_bytes(&[192, 0, 78, 24]).unwrap());
+        assert!(!is_public_ip_bytes(&[198, 19, 0, 1]).unwrap());
+        assert!(!is_public_ip_bytes(&[198, 51, 100, 1]).unwrap());
+        assert!(is_public_ip_bytes(&[198, 51, 101, 1]).unwrap());
+        assert!(!is_public_ip_bytes(&[203, 0, 113, 1]).unwrap());
+        assert!(is_public_ip_bytes(&[203, 0, 114, 1]).unwrap());
         assert!(
             is_public_ip_bytes(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 8, 8, 8, 8]).unwrap()
+        );
+        assert!(
+            !is_public_ip_bytes(&[0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap()
         );
         assert!(is_public_ip_bytes(&[0; 3]).is_err());
 

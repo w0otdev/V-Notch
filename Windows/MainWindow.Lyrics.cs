@@ -1231,6 +1231,23 @@ public partial class MainWindow
         }
     }
 
+    private void RunOnLyricsDispatcher(Action action)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        if (Dispatcher.CheckAccess())
+        {
+            action();
+            return;
+        }
+        try
+        {
+            Dispatcher.Invoke(action);
+        }
+        catch (OperationCanceledException) when (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        {
+        }
+    }
+
     private void ShowLyricsWidget()
     {
         bool alreadyActive = _isLyricsActive;
@@ -1238,7 +1255,7 @@ public partial class MainWindow
         UpdateLyricsTimerState();
         UpdateSpotifyCanvasPresentationContext();
 
-        Dispatcher.Invoke(() =>
+        RunOnLyricsDispatcher(() =>
         {
             int fps = VNotch.Services.AnimationConfig.TargetFps;
             // Enforce CalendarWidget hidden and LyricsWidget visible to resolve
@@ -1355,7 +1372,7 @@ public partial class MainWindow
         _subtitleSearchController.Invalidate();
         if (!_isLyricsActive)
         {
-            Dispatcher.Invoke(() =>
+            RunOnLyricsDispatcher(() =>
             {
                 ++_lyricsLineTransitionVersion;
                 if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
@@ -1372,7 +1389,7 @@ public partial class MainWindow
         _currentLyricIndex = -1;
         _lyricsProvider = "";
 
-        Dispatcher.Invoke(() =>
+        RunOnLyricsDispatcher(() =>
         {
             ++_lyricsLineTransitionVersion;
             if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
