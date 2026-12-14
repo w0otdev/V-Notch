@@ -12,6 +12,7 @@ use super::pods::{
     VnMagcapRect,
 };
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::exports::m07::{ensure_all_disjoint, ensure_disjoint_slices};
 use crate::sys::m12::backdrop_composite;
 use crate::sys::m12::magcap::{MagnifierSource, SOURCES};
 
@@ -41,6 +42,13 @@ fn read_req<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
     Ok(unsafe { ptr.read() })
 }
 
+fn checked_capture_bytes(width: i32, height: i32) -> Option<usize> {
+    usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+}
+
 pub(crate) fn magcap_capture_into_inner(
     handle: i64,
     (x, y, width, height): (i32, i32, i32, i32),
@@ -56,21 +64,16 @@ pub(crate) fn magcap_capture_into_inner(
     let (Some(req), false) = (rect_from_xywh(x, y, width, height), destination.is_null()) else {
         return Ok(());
     };
-    let Some(byte_len) = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|px| px.checked_mul(4))
-    else {
+    let Some(byte_len) = checked_capture_bytes(width, height) else {
         return Ok(());
     };
-    if let Some(cap) = dst_cap
-        && usize::try_from(cap).is_ok_and(|c| c < byte_len)
-    {
-        return Err(VnStatus::BufferTooSmall);
-    }
     if dst_cap.is_some_and(|c| c < 0) {
         return Err(VnStatus::InvalidArg);
     }
+    if dst_cap.is_some_and(|c| usize::try_from(c).is_ok_and(|u| u < byte_len)) {
+        return Err(VnStatus::BufferTooSmall);
+    }
+    ensure_disjoint_slices(destination.addr(), byte_len, out_ok.addr(), 1)?;
     // SAFETY: caller provides `byte_len` writable bytes at `destination`.
     let dst_slice = unsafe { core::slice::from_raw_parts_mut(destination, byte_len) };
     let ok = src.capture_into(req, dst_slice);
@@ -106,22 +109,65 @@ pub(crate) fn magcap_test_install_frame_inner(
     (pixels, pixel_bytes): (*const u8, i32),
 ) -> Result<(), VnStatus> {
     let src = SOURCES.acquire(handle).ok_or(VnStatus::InvalidArg)?;
-    if !(0..=MAX_MAGCAP_DIM).contains(&width) || !(0..=MAX_MAGCAP_DIM).contains(&height) {
+    if frame_age_ms < 0
+        || !(0..=MAX_MAGCAP_DIM).contains(&width)
+        || !(0..=MAX_MAGCAP_DIM).contains(&height)
+    {
         return Err(VnStatus::InvalidArg);
     }
-    let required = i64::from(width) * i64::from(height) * 4;
     let slice = if width > 0 && height > 0 {
+        let required = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(VnStatus::InvalidArg)?;
         let bytes_u = usize::try_from(pixel_bytes).map_err(|_| VnStatus::InvalidArg)?;
-        if pixels.is_null() || i64::from(pixel_bytes) < required {
+        if pixels.is_null() || bytes_u < required {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: caller passes `pixels` covering at least `bytes_u` readable bytes.
-        unsafe { core::slice::from_raw_parts(pixels, bytes_u) }
-    } else {
+        // SAFETY: caller passes `pixels` covering at least `required` readable bytes.
+        unsafe { core::slice::from_raw_parts(pixels, required) }
+    } else if width == 0 && height == 0 && pixel_bytes == 0 {
         &[]
+    } else {
+        return Err(VnStatus::InvalidArg);
     };
     src.install_test_frame((width, height), (ready, running, frame_age_ms), slice);
     Ok(())
+}
+
+fn validate_backdrop_composite_ptrs(
+    (width, height): (i32, i32),
+    (destination, publication): (*mut u32, *mut u64),
+    out_ok: *mut u8,
+) -> Result<usize, VnStatus> {
+    if out_ok.is_null()
+        || !valid_mut_ptr(destination)
+        || (!publication.is_null() && !publication.is_aligned())
+    {
+        return Err(VnStatus::InvalidArg);
+    }
+    let Some(px_count) = usize::try_from(width)
+        .ok()
+        .filter(|_| (1..=MAX_MAGCAP_DIM).contains(&width) && (1..=MAX_MAGCAP_DIM).contains(&height))
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+    else {
+        return Err(VnStatus::InvalidArg);
+    };
+    let dst_bytes = px_count
+        .checked_mul(core::mem::size_of::<u32>())
+        .ok_or(VnStatus::InvalidArg)?;
+    let pub_bytes = if publication.is_null() {
+        0
+    } else {
+        core::mem::size_of::<u64>()
+    };
+    ensure_all_disjoint(&[
+        (destination.addr(), dst_bytes),
+        (publication.addr(), pub_bytes),
+        (out_ok.addr(), 1),
+    ])?;
+    Ok(px_count)
 }
 
 pub(crate) fn backdrop_composite_frame_inner(
@@ -133,18 +179,10 @@ pub(crate) fn backdrop_composite_frame_inner(
     if out_ok.is_null() {
         return Err(VnStatus::InvalidArg);
     }
-    // SAFETY: `out_ok` is non-null and writable.
+    // SAFETY: `out_ok` is non-null and writable; zero upfront per baseline contract.
     unsafe { *out_ok = 0 };
-    if !valid_mut_ptr(destination) || (!publication.is_null() && !publication.is_aligned()) {
-        return Err(VnStatus::InvalidArg);
-    }
-    let Some(px_count) = usize::try_from(width)
-        .ok()
-        .filter(|_| (1..=MAX_MAGCAP_DIM).contains(&width) && (1..=MAX_MAGCAP_DIM).contains(&height))
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-    else {
-        return Err(VnStatus::InvalidArg);
-    };
+    let px_count =
+        validate_backdrop_composite_ptrs((width, height), (destination, publication), out_ok)?;
     // SAFETY: `destination` holds `px_count` aligned writable `u32` elements.
     let dest_slice = unsafe { core::slice::from_raw_parts_mut(destination, px_count) };
     // SAFETY: `publication` is null or aligned/writable for a single `u64`.

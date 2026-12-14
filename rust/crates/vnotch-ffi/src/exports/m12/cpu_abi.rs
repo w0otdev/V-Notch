@@ -189,6 +189,10 @@ pub(crate) fn compute_squircle_lut_inner(
         return Err(VnStatus::InvalidArg);
     }
     let len = usize::try_from(segments).unwrap_or(0);
+    let bytes = len
+        .checked_mul(core::mem::size_of::<f64>())
+        .ok_or(VnStatus::InvalidArg)?;
+    ensure_disjoint_slices(out_pow_cos.addr(), bytes, out_pow_sin.addr(), bytes)?;
     // SAFETY: caller provides `segments` writable aligned `f64` elements in both output buffers.
     let (cos_out, sin_out) = unsafe {
         (
@@ -227,6 +231,27 @@ pub(crate) fn build_refraction_rows_inner(
     )
 }
 
+fn check_refraction_disjoint(
+    params: &GlassMapParams,
+    (lut, lut_u): (*const f64, usize),
+    out_map: *mut i32,
+) -> Result<usize, VnStatus> {
+    let map_ints = params
+        .out_w
+        .checked_mul(params.out_h)
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_mul(6))
+        .ok_or(VnStatus::InvalidArg)?;
+    let lut_bytes = lut_u
+        .checked_mul(core::mem::size_of::<f64>())
+        .ok_or(VnStatus::InvalidArg)?;
+    let map_bytes = map_ints
+        .checked_mul(core::mem::size_of::<i32>())
+        .ok_or(VnStatus::InvalidArg)?;
+    ensure_disjoint_slices(lut.addr(), lut_bytes, out_map.addr(), map_bytes)?;
+    Ok(map_ints)
+}
+
 pub(crate) fn build_refraction_rows_inner_ext(
     (params, ext): (&GlassMapParams, GlassMapOpticsExt),
     (lut, lut_len): (*const f64, i32),
@@ -240,12 +265,7 @@ pub(crate) fn build_refraction_rows_inner_ext(
     if params.out_w <= 0 || params.out_h <= 0 || params.src_w <= 0 || params.src_h <= 0 {
         return Err(VnStatus::InvalidArg);
     }
-    let map_ints = params
-        .out_w
-        .checked_mul(params.out_h)
-        .and_then(|n| usize::try_from(n).ok())
-        .and_then(|n| n.checked_mul(6))
-        .ok_or(VnStatus::InvalidArg)?;
+    let map_ints = check_refraction_disjoint(params, (lut, lut_u), out_map)?;
     // SAFETY: `lut` holds `lut_u` floats and `out_map` holds `out_w * out_h * 6` ints.
     let (lut_s, map_s) = unsafe {
         (

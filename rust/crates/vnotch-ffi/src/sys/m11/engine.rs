@@ -225,6 +225,19 @@ struct SharedRuntimeConfig {
     options: TranslationOptions,
 }
 
+fn validate_model_id(model_id: &str) -> Result<(), VnCoreError> {
+    if model_id.is_empty()
+        || model_id == "."
+        || model_id == ".."
+        || !model_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(VnCoreError::InvalidArg("invalid modelId"));
+    }
+    Ok(())
+}
+
 impl SharedRuntimeConfig {
     fn from_dto(dto: &EngineConfigDto) -> Self {
         let base = std::env::temp_dir().join("vnotch-translation");
@@ -479,6 +492,9 @@ impl TranslationEngine {
             serde_json::from_str::<EngineConfigDto>(cfg_json)
                 .map_err(|_| VnCoreError::InvalidArg("invalid engine config JSON"))?
         };
+        if let Some(ref id) = dto.model_id {
+            validate_model_id(id)?;
+        }
         let target_hwnd = dto.target_hwnd.unwrap_or(0);
         let shared = Arc::new(EngineShared {
             config: Mutex::new(SharedRuntimeConfig::from_dto(&dto)),
@@ -546,6 +562,9 @@ impl TranslationEngine {
     pub fn configure(&self, options_json: &str) -> Result<(), VnCoreError> {
         let dto: EngineConfigureDto = serde_json::from_str(options_json)
             .map_err(|_| VnCoreError::InvalidArg("invalid configure JSON"))?;
+        if let Some(ref id) = dto.model_id {
+            validate_model_id(id)?;
+        }
         let mut cfg = self
             .shared
             .config
@@ -575,7 +594,6 @@ impl TranslationEngine {
     /// # Errors
     /// Returns `LimitExceeded` if queue is full or `Failure` if worker stopped.
     pub fn prepare(&self, model_id: &str) -> Result<u64, VnCoreError> {
-        let (job_id, cancel) = self.alloc_job();
         let resolved_id = if model_id.is_empty() {
             self.shared
                 .config
@@ -586,6 +604,8 @@ impl TranslationEngine {
         } else {
             model_id.to_owned()
         };
+        validate_model_id(&resolved_id)?;
+        let (job_id, cancel) = self.alloc_job();
         self.enqueue_ml(
             job_id,
             MlCommand::Prepare {
@@ -1537,6 +1557,7 @@ impl MlWorkerState {
             .as_deref()
             .unwrap_or(&cfg.model_id)
             .to_owned();
+        validate_model_id(&model_id)?;
         Self::validate_summarize_request(&job.req, &model_id)?;
         let _ = self.ensure_llama(&cfg, &model_id, &job.cancel)?;
         match self.run_summarize_attempt(&cfg, job) {
@@ -1565,6 +1586,7 @@ impl MlWorkerState {
             .as_deref()
             .unwrap_or(&cfg.model_id)
             .to_owned();
+        validate_model_id(&model_id)?;
         if model_id == "ct2-lite" {
             return self.execute_ct2_lite(&cfg, &model_id, args);
         }
@@ -1979,15 +2001,25 @@ fn handle_ensure_vulkan_cmd(io_rt: &IoRuntime<'_>, job_id: u64, cancel: &AtomicB
     io_rt.shared.finish_job(job_id);
 }
 
+pub(crate) fn verify_vulkan_assets_on_disk(runtime_dir: &Path) -> bool {
+    for asset in VULKAN_ASSETS {
+        let Ok(mut file) = crate::ml::open_locked_non_reparse_dll(&runtime_dir.join(asset.name))
+        else {
+            return false;
+        };
+        if crate::ml::verify_locked_dll_sha256(&mut file, asset.sha256_hex).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 fn run_ensure_vulkan_io(
     io_rt: &IoRuntime<'_>,
     runtime_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<serde_json::Value, VnCoreError> {
-    if VULKAN_ASSETS
-        .iter()
-        .all(|a| runtime_dir.join(a.name).is_file())
-    {
+    if verify_vulkan_assets_on_disk(runtime_dir) {
         return Ok(serde_json::json!({
             "runtimeDir": runtime_dir.to_string_lossy(),
             "alreadyPresent": true,
@@ -2196,20 +2228,26 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn ensure_vulkan_runtime_completes_when_assets_already_exist() {
-        let dir = std::env::temp_dir().join("vnotch-m11-vulkan-present");
+    fn verify_vulkan_assets_on_disk_rejects_dummy_bytes() {
+        let dir = std::env::temp_dir().join("vnotch-m11-vulkan-tamper");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for asset in VULKAN_ASSETS {
-            std::fs::write(dir.join(asset.name), b"stub").unwrap();
+            std::fs::write(dir.join(asset.name), [1_u8, 2, 3, 4]).unwrap();
         }
-        let cfg = serde_json::json!({ "runtimeDir": dir.to_string_lossy() }).to_string();
-        let engine = TranslationEngine::create(&cfg).unwrap();
-        assert!(engine.ensure_vulkan_runtime().is_ok());
-        assert!(wait_for_event_substring(
-            &engine,
-            r#"alreadyPresent\":true"#
-        ));
+        assert!(!verify_vulkan_assets_on_disk(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_model_id_rejects_traversal_and_invalid_chars() {
+        assert!(validate_model_id("translategemma-4b").is_ok());
+        assert!(validate_model_id("custom-0123456789abcdef0123456789abcdef").is_ok());
+        assert!(validate_model_id("ct2-lite").is_ok());
+        for bad in [
+            "", ".", "..", "../evil", r"a\b", "a/b", "C:foo", "bad\0id", "bad id",
+        ] {
+            assert!(validate_model_id(bad).is_err(), "{bad}");
+        }
     }
 }

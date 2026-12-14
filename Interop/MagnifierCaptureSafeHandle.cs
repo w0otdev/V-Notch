@@ -290,7 +290,13 @@ internal sealed unsafe partial class MagnifierCaptureSafeHandle : VNotchSafeHand
         ReadOnlySpan<byte> pixels,
         long frameAgeMs)
     {
-        if (!TryAcquireRawHandle(out long rawHandle, out bool addedRef))
+        const int maxDim = 16_384;
+        if (frameAgeMs < 0 ||
+            width < 0 || width > maxDim ||
+            height < 0 || height > maxDim ||
+            ((width == 0 || height == 0) && (width != 0 || height != 0 || !pixels.IsEmpty)) ||
+            (width > 0 && height > 0 && (long)pixels.Length < (long)width * height * 4) ||
+            !TryAcquireRawHandle(out long rawHandle, out bool addedRef))
         {
             return;
         }

@@ -630,18 +630,31 @@ fn eval_tray_op(pod: &VnClipboardTrayReq) -> Result<VnClipboardTrayResp, VnStatu
 fn eval_reconcile_pod(pod: &VnClipboardTrayReq) -> Result<i32, VnStatus> {
     let desired_len = usize::try_from(pod.desired_count).map_err(|_| VnStatus::InvalidArg)?;
     let existing_len = usize::try_from(pod.existing_count).map_err(|_| VnStatus::InvalidArg)?;
+    let desired_bytes = desired_len
+        .checked_mul(std::mem::size_of::<i32>())
+        .ok_or(VnStatus::InvalidArg)?;
+    if desired_len > 0
+        && (pod.desired_to_existing_ptr.is_null() || !pod.desired_to_existing_ptr.is_aligned())
+    {
+        return Err(VnStatus::InvalidArg);
+    }
+    if existing_len > 0 && pod.out_survivor_mask_ptr.is_null() {
+        return Err(VnStatus::InvalidArg);
+    }
+    crate::exports::m07::ensure_disjoint_slices(
+        pod.desired_to_existing_ptr.addr(),
+        desired_bytes,
+        pod.out_survivor_mask_ptr.addr(),
+        existing_len,
+    )?;
     let desired = if desired_len == 0 {
         &[][..]
-    } else if pod.desired_to_existing_ptr.is_null() || !pod.desired_to_existing_ptr.is_aligned() {
-        return Err(VnStatus::InvalidArg);
     } else {
         // SAFETY: Caller passed non-null, 4-byte aligned `desired_to_existing_ptr` valid for `desired_count` elements.
         unsafe { slice::from_raw_parts(pod.desired_to_existing_ptr, desired_len) }
     };
     let mask = if existing_len == 0 {
         &mut [][..]
-    } else if pod.out_survivor_mask_ptr.is_null() {
-        return Err(VnStatus::InvalidArg);
     } else {
         // SAFETY: Caller passed non-null `out_survivor_mask_ptr` valid for `existing_count` bytes.
         unsafe { slice::from_raw_parts_mut(pod.out_survivor_mask_ptr, existing_len) }

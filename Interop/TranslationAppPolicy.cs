@@ -40,13 +40,26 @@ internal sealed unsafe class TranslationAppPolicy
         return result;
     }
 
+    private static bool IsProtectedSystemProcess(string normalizedName) =>
+        string.Equals(normalizedName, "LogonUI", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(normalizedName, "CredentialUIBroker", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(normalizedName, "LockApp", StringComparison.OrdinalIgnoreCase);
+
     internal static bool ShouldBlock(
         bool ignoreFullscreen,
         bool fullscreen,
         IEnumerable<string> apps,
-        string processName) =>
-        (ignoreFullscreen && fullscreen) ||
-        apps.Contains(NormalizeName(processName), StringComparer.OrdinalIgnoreCase);
+        string processName)
+    {
+        if (ignoreFullscreen && fullscreen)
+        {
+            return true;
+        }
+
+        string normalized = NormalizeName(processName);
+        return IsProtectedSystemProcess(normalized) ||
+            apps.Contains(normalized, StringComparer.OrdinalIgnoreCase);
+    }
 
     internal bool IsBlocked(IntPtr window)
     {
@@ -57,7 +70,7 @@ internal sealed unsafe class TranslationAppPolicy
 
         Rules rules = Volatile.Read(ref _rules);
         bool fullscreen = rules.IgnoreFullscreen && FullscreenDetector.IsForegroundWindowFullscreen(window, IntPtr.Zero);
-        string name = !fullscreen && rules.ExcludedApps.Count > 0 ? FullscreenDetector.TryGetProcessName(window) : string.Empty;
+        string name = !fullscreen ? FullscreenDetector.TryGetProcessName(window) : string.Empty;
         return ShouldBlock(rules.IgnoreFullscreen, fullscreen, rules.ExcludedApps, name);
     }
 

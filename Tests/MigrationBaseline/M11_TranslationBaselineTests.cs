@@ -458,6 +458,9 @@ public sealed class M11_TranslationBaselineTests : IDisposable
         var apps = TranslationAppPolicy.ParseApps("code.exe; Slack.EXE");
         Assert.True(TranslationAppPolicy.ShouldBlock(false, false, apps, "CODE.exe"));
         Assert.False(TranslationAppPolicy.ShouldBlock(false, false, apps, "notepad.exe"));
+        Assert.True(TranslationAppPolicy.ShouldBlock(false, false, apps, "LogonUI.exe"));
+        Assert.True(TranslationAppPolicy.ShouldBlock(false, false, apps, "CredentialUIBroker.exe"));
+        Assert.True(TranslationAppPolicy.ShouldBlock(false, false, apps, "LockApp.exe"));
 
         var emptyStore = new TranslationModelStore(CreateSubDir("missing-model"), profile: TranslationModelProfile.Small100);
         for (int i = 0; i < 3; i++)
@@ -961,12 +964,39 @@ public sealed class M11_TranslationBaselineTests : IDisposable
     {
         string modelsDir = CreateSubDir("vulkan-models");
         string runtimeDir = CreateSubDir("vulkan-runtime");
-        foreach (string assetName in new[] { "llama.dll", "ggml-vulkan.dll", "ggml-base.dll", "ggml.dll" })
+        foreach (string assetName in new[] { "llama.dll", "ggml-vulkan.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml.dll" })
         {
             await File.WriteAllBytesAsync(Path.Combine(runtimeDir, assetName), [1, 2, 3, 4]);
         }
 
-        await RustTranslationEngine.EnsureVulkanRuntimeAsync(modelsDir, CancellationToken.None, runtimeDir);
+        string modelFolder = Path.Combine(modelsDir, "translategemma-4b");
+        Directory.CreateDirectory(modelFolder);
+        byte[] dummyGguf = new byte[32];
+        "GGUF"u8.CopyTo(dummyGguf);
+        BinaryPrimitives.WriteUInt32LittleEndian(dummyGguf.AsSpan(4, 4), 3);
+        BinaryPrimitives.WriteUInt64LittleEndian(dummyGguf.AsSpan(8, 8), 1);
+        await File.WriteAllBytesAsync(Path.Combine(modelFolder, "translategemma-4b-it-Q4_K_M.gguf"), dummyGguf);
+
+        string cfgJson = JsonSerializer.Serialize(new
+        {
+            modelsRoot = modelsDir,
+            runtimeDir,
+            modelId = "translategemma-4b",
+            targetHwnd = 0L,
+        });
+        using (var engine = TranslationEngineSafeHandle.Create(1, cfgJson))
+        {
+            ulong jobId = engine.Prepare("translategemma-4b");
+            TranslationEngineSafeHandle.EngineEventDto? failedEvent = null;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (failedEvent is null && DateTime.UtcNow < deadline)
+            {
+                failedEvent = engine.DrainEvents().FirstOrDefault(e => e.JobId == jobId && e.Kind == "failed");
+                if (failedEvent is null) Thread.Sleep(10);
+            }
+            Assert.NotNull(failedEvent);
+            Assert.Equal("translation.runtimeMissing", failedEvent!.Code);
+        }
 
         using var canceledCts = new CancellationTokenSource();
         canceledCts.Cancel();

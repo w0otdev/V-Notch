@@ -64,25 +64,27 @@ pub fn box_blur_vertical_parallel_fast(
     region: VerticalBlurRegion,
 ) -> Result<(), VnCoreError> {
     #[cfg(not(miri))]
-    if region.x1 - region.x0 >= VERT_PAR_THRESHOLD_COLS
-        && region.h >= 32
-        && i64::from(region.x1 - region.x0) * i64::from(region.h) >= VERT_PAR_THRESHOLD_PIXELS
     {
         let b = validate_vert_blur_bounds(src.len(), dst.len(), region)?;
-        let band_count =
-            usize::try_from((region.x1 - region.x0 + VERT_PAR_BAND_COLS - 1) / VERT_PAR_BAND_COLS)
-                .unwrap_or(0);
-        let dst_sync = SyncMutSlice(dst.as_mut_ptr(), PhantomData);
-        crate::sys::runtime::with_glass_pool(|| {
-            (0..band_count).into_par_iter().for_each(|band_idx| {
-                let bx0 = region.x0 + i32::try_from(band_idx).unwrap_or(0) * VERT_PAR_BAND_COLS;
-                let bx1 = (bx0 + VERT_PAR_BAND_COLS).min(region.x1);
-                let col_start = usize::try_from(bx0).unwrap_or(0) * 4;
-                let col_end = usize::try_from(bx1).unwrap_or(0) * 4;
-                box_blur_vertical_band(src, &dst_sync, &b, (col_start, col_end, region.radius));
+        if let Some(cols) = region.x1.checked_sub(region.x0)
+            && cols >= VERT_PAR_THRESHOLD_COLS
+            && region.h >= 32
+            && i64::from(cols) * i64::from(region.h) >= VERT_PAR_THRESHOLD_PIXELS
+        {
+            let band_count =
+                usize::try_from((cols + VERT_PAR_BAND_COLS - 1) / VERT_PAR_BAND_COLS).unwrap_or(0);
+            let dst_sync = SyncMutSlice(dst.as_mut_ptr(), PhantomData);
+            crate::sys::runtime::with_glass_pool(|| {
+                (0..band_count).into_par_iter().for_each(|band_idx| {
+                    let bx0 = region.x0 + i32::try_from(band_idx).unwrap_or(0) * VERT_PAR_BAND_COLS;
+                    let bx1 = (bx0 + VERT_PAR_BAND_COLS).min(region.x1);
+                    let col_start = usize::try_from(bx0).unwrap_or(0) * 4;
+                    let col_end = usize::try_from(bx1).unwrap_or(0) * 4;
+                    box_blur_vertical_band(src, &dst_sync, &b, (col_start, col_end, region.radius));
+                });
             });
-        });
-        return Ok(());
+            return Ok(());
+        }
     }
     box_blur_vertical_fast(src, dst, region)
 }

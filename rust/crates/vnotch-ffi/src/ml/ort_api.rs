@@ -12,6 +12,19 @@ fn ort_fail(msg: &str) -> VnCoreError {
 
 use parking_lot::Mutex;
 use vnotch_core::VnCoreError;
+#[cfg(windows)]
+use vnotch_core::seam::{AuthenticodeVerifier, FileReparseInspector};
+#[cfg(windows)]
+use vnotch_core::translation::policy::{ORT_DIRECTML_ASSETS, find_asset_sha256};
+
+#[cfg(windows)]
+use crate::ml::{
+    open_locked_non_reparse_dll, validate_allowed_runtime_dir, verify_locked_dll_sha256,
+};
+#[cfg(windows)]
+use crate::sys::fs::Win32ReparseInspector;
+#[cfg(windows)]
+use crate::sys::m03::Win32AuthenticodeVerifier;
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -752,10 +765,13 @@ fn self_module_dir() -> Option<&'static Path> {
 fn load_onnxruntime_from_dirs(dir_hint: Option<&Path>) -> Result<(usize, OrtVtable), VnCoreError> {
     let mut candidates = Vec::with_capacity(4);
     if let Some(dir) = dir_hint {
+        validate_allowed_runtime_dir(dir, false)
+            .map_err(|_| ort_fail("onnxruntime directory hint disallowed"))?;
         push_candidate_paths(dir, &mut candidates);
     }
     if let Some(self_dir) = self_module_dir()
         && dir_hint != Some(self_dir)
+        && validate_allowed_runtime_dir(self_dir, false).is_ok()
     {
         push_candidate_paths(self_dir, &mut candidates);
     }
@@ -793,7 +809,57 @@ fn push_candidate_paths(base_dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[cfg(windows)]
+fn verify_ort_or_microsoft_signature(
+    file: &mut std::fs::File,
+    path: &Path,
+    asset_name: &str,
+) -> bool {
+    if let Some(expected_sha) = find_asset_sha256(&ORT_DIRECTML_ASSETS, asset_name)
+        && verify_locked_dll_sha256(file, expected_sha).is_ok()
+    {
+        return true;
+    }
+    let Some(path_str) = path.to_str() else {
+        return false;
+    };
+    let Ok(sig) = Win32AuthenticodeVerifier.inspect_signature(path_str) else {
+        return false;
+    };
+    sig.is_valid_signature
+        && sig.is_chain_valid
+        && sig.publisher.to_ascii_lowercase().contains("microsoft")
+}
+
+#[cfg(windows)]
+enum SiblingDml {
+    Missing,
+    Locked { _file: std::fs::File },
+}
+
+#[cfg(windows)]
+fn lock_sibling_directml(dll_path: &Path) -> Option<SiblingDml> {
+    let Some(parent) = dll_path.parent() else {
+        return Some(SiblingDml::Missing);
+    };
+    let dml_path = parent.join("DirectML.dll");
+    match Win32ReparseInspector.inspect_entry(&dml_path) {
+        Ok(Some(_)) => {
+            let mut f = open_locked_non_reparse_dll(&dml_path).ok()?;
+            verify_ort_or_microsoft_signature(&mut f, &dml_path, "DirectML.dll")
+                .then_some(SiblingDml::Locked { _file: f })
+        }
+        Ok(None) => Some(SiblingDml::Missing),
+        Err(_) => None,
+    }
+}
+
+#[cfg(windows)]
 fn try_load_ort_dll(dll_path: &Path) -> Option<(usize, OrtVtable)> {
+    let mut ort_lock = open_locked_non_reparse_dll(dll_path).ok()?;
+    if !verify_ort_or_microsoft_signature(&mut ort_lock, dll_path, "onnxruntime.dll") {
+        return None;
+    }
+    let dml_lock = lock_sibling_directml(dll_path)?;
     let mut wide: Vec<u16> = dll_path
         .as_os_str()
         .to_string_lossy()
@@ -811,6 +877,8 @@ fn try_load_ort_dll(dll_path: &Path) -> Option<(usize, OrtVtable)> {
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     };
+    drop(dml_lock);
+    drop(ort_lock);
     if hmod.is_null() {
         return None;
     }

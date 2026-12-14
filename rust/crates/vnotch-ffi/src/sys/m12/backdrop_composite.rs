@@ -814,7 +814,12 @@ fn compose_with_screen(
         .enum_state
         .take()
         .unwrap_or_else(|| LayerEnumState::new(area, false));
-    let ok = compose_layer_passes(scratch, &mut state, (screen, area, width, height), (out, out_metrics));
+    let ok = compose_layer_passes(
+        scratch,
+        &mut state,
+        (screen, area, width, height),
+        (out, out_metrics),
+    );
     scratch.enum_state = Some(state);
     ok
 }
@@ -1257,19 +1262,28 @@ struct AsyncPrintJob {
 }
 
 fn print_worker_tx() -> Option<&'static crossbeam_channel::Sender<AsyncPrintJob>> {
+    const PRINT_WORKER_COUNT: usize = 2;
     static TX: OnceLock<Option<crossbeam_channel::Sender<AsyncPrintJob>>> = OnceLock::new();
     TX.get_or_init(|| {
         let (tx, rx) = crossbeam_channel::bounded::<AsyncPrintJob>(MAX_WINDOWS);
-        std::thread::Builder::new()
-            .name("VNotchPrint".into())
-            .spawn(move || {
-                let mut temp = Scratch::default();
-                while let Ok(job) = rx.recv() {
-                    run_async_print_worker(&mut temp, &job);
-                }
-            })
-            .ok()
-            .map(|_| tx)
+        let mut spawned = 0_usize;
+        // Two bounded MPMC workers ensure a single hung legacy PrintWindow call cannot stall all refreshes.
+        for idx in 0..PRINT_WORKER_COUNT {
+            let worker_rx = rx.clone();
+            if std::thread::Builder::new()
+                .name(format!("VNotchPrint-{idx}"))
+                .spawn(move || {
+                    let mut temp = Scratch::default();
+                    while let Ok(job) = worker_rx.recv() {
+                        run_async_print_worker(&mut temp, &job);
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        (spawned > 0).then_some(tx)
     })
     .as_ref()
 }

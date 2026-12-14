@@ -16,7 +16,9 @@ use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path, validate_delete_path};
+use vnotch_core::security::paths::{
+    SafeDeleteMode, has_blocked_reparse_point, safe_delete_path, validate_delete_path,
+};
 use vnotch_core::translation::currency::RateWindowInput;
 use vnotch_core::translation::{
     BUILTIN_GGUF_CATALOG, MAX_RUNTIME_NUPKG_BYTES, PromptKind, VULKAN_ASSETS,
@@ -78,7 +80,7 @@ fn is_redirect_hop_allowed(
 /// Returns [`VnCoreError::Failure`] if `reqwest::Client` construction fails.
 pub fn build_m11_http_client() -> Result<reqwest::Client, VnCoreError> {
     let policy = Policy::custom(|attempt| {
-        if attempt.previous().len() > MAX_REDIRECT_HOPS {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
             return attempt.error("too many redirects");
         }
         let initial = attempt.previous().first().unwrap_or(attempt.url());
@@ -1265,13 +1267,61 @@ fn validate_runtime_asset_name(name: &str) -> Result<(), VnCoreError> {
     Ok(())
 }
 
+fn csprng_hex_8() -> Result<String, VnCoreError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = [0_u8; 8];
+    // SAFETY: Passing `NULL` algorithm handle with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` and an 8-byte stack buffer.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            u32::try_from(bytes.len()).unwrap_or(8),
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(VnCoreError::Failure("BCryptGenRandom failed".to_owned()));
+    }
+    let mut hex = String::with_capacity(16);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn open_checked_atomic_tmp(
+    runtime_dir: &Path,
+    dst: &Path,
+    name: &str,
+) -> Result<(PathBuf, File), VnCoreError> {
+    if has_blocked_reparse_point(runtime_dir, &Win32ReparseInspector)? {
+        return Err(VnCoreError::Unauthorized(
+            "runtime directory contains a reparse point",
+        ));
+    }
+    if has_blocked_reparse_point(dst, &Win32ReparseInspector)? {
+        return Err(VnCoreError::Unauthorized(
+            "runtime asset target contains a reparse point",
+        ));
+    }
+    let pid = std::process::id();
+    let rand_hex = csprng_hex_8()?;
+    let tmp = runtime_dir.join(format!("{name}.{pid}.{rand_hex}.tmp"));
+    let out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| VnCoreError::Failure(format!("create runtime tmp asset failed: {e}")))?;
+    Ok((tmp, out))
+}
+
 fn write_asset_atomic(runtime_dir: &Path, name: &str, bytes: &[u8]) -> Result<(), VnCoreError> {
     use std::io::Write;
     validate_runtime_asset_name(name)?;
     let dst = runtime_dir.join(name);
-    let tmp = runtime_dir.join(format!("{name}.tmp"));
-    let mut out = File::create(&tmp)
-        .map_err(|e| VnCoreError::Failure(format!("create runtime tmp asset failed: {e}")))?;
+    let (tmp, mut out) = open_checked_atomic_tmp(runtime_dir, &dst, name)?;
     if let Err(e) = out.write_all(bytes).and_then(|()| out.sync_all()) {
         drop(out);
         let _ = fs::remove_file(&tmp);

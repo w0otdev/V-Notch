@@ -15,7 +15,7 @@ use super::pods::{
     ensure_out_u8, read_req, read_utf8_opt, to_status, write_out, write_out_bool,
     write_owned_str_or_empty,
 };
-use crate::abi::{VnOwnedBytes, ffi_guard};
+use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 
 /// Checks whether `code_utf8` is a supported ISO currency (`vn_currency_supported_v2`).
 #[unsafe(no_mangle)]
@@ -77,6 +77,43 @@ pub extern "system" fn vn_selected_price_has_conflicting_currency_v2(
     })
 }
 
+fn write_parsed_price_out(
+    out_parsed: *mut VnSelectedPriceParseOut,
+    amount: String,
+    currency: String,
+    assumed_currency: bool,
+) -> Result<(), VnStatus> {
+    let amount_utf8 = VnOwnedBytes::from_string(amount).map_err(to_status)?;
+    let currency_utf8 = match VnOwnedBytes::from_string(currency) {
+        Ok(owned) => owned,
+        Err(err) => {
+            // SAFETY: `amount_utf8` was allocated above and has not been transferred.
+            unsafe {
+                let _ = crate::abi::free_owned_bytes(amount_utf8.ptr, amount_utf8.len);
+            }
+            return Err(to_status(err));
+        }
+    };
+    if let Err(err) = write_out(
+        out_parsed,
+        VnSelectedPriceParseOut {
+            amount_utf8,
+            currency_utf8,
+            assumed_currency: u8::from(assumed_currency),
+            ok: 1,
+            reserved: [0; 6],
+        },
+    ) {
+        // SAFETY: Neither allocation has been transferred when `write_out` fails.
+        unsafe {
+            let _ = crate::abi::free_owned_bytes(amount_utf8.ptr, amount_utf8.len);
+            let _ = crate::abi::free_owned_bytes(currency_utf8.ptr, currency_utf8.len);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Parses selected price (`s0=text, s1=source, s2=local_dollar, s3=override`) (`vn_selected_price_try_parse_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_selected_price_try_parse_v2(
@@ -95,17 +132,11 @@ pub extern "system" fn vn_selected_price_try_parse_v2(
         else {
             return Ok(());
         };
-        let amount_utf8 = VnOwnedBytes::from_string(parsed.amount).map_err(to_status)?;
-        let currency_utf8 = VnOwnedBytes::from_string(parsed.currency).map_err(to_status)?;
-        write_out(
+        write_parsed_price_out(
             out_parsed,
-            VnSelectedPriceParseOut {
-                amount_utf8,
-                currency_utf8,
-                assumed_currency: u8::from(parsed.assumed_currency),
-                ok: 1,
-                reserved: [0; 6],
-            },
+            parsed.amount,
+            parsed.currency,
+            parsed.assumed_currency,
         )
     })
 }

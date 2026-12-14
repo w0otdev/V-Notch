@@ -281,7 +281,7 @@ pub extern "system" fn vn_notify_evaluate_and_format_v2(
     out_res_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req_len == 0 {
+        if out_res_json.is_null() || !out_res_json.is_aligned() || req_len == 0 {
             return Err(VnStatus::InvalidArg);
         }
         let host = NOTIFY_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;

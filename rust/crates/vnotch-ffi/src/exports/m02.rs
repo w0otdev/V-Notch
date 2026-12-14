@@ -299,6 +299,26 @@ pub extern "system" fn vn_sec_scrub_utf8(
 }
 
 /// # Safety
+/// `req.out_buf` must be writable for `req.out_cap` bytes if non-null.
+unsafe fn disjoint_out_slice_mut<'a>(
+    input: &str,
+    req: &VnBufferTransformRequest,
+) -> Result<Option<&'a mut [u8]>, VnStatus> {
+    let cap = usize::try_from(req.out_cap).unwrap_or(0);
+    if req.out_buf.is_null() || cap == 0 {
+        return Ok(None);
+    }
+    crate::exports::m07::ensure_disjoint_slices(
+        input.as_ptr().addr(),
+        input.len(),
+        req.out_buf.addr(),
+        cap,
+    )?;
+    // SAFETY: Caller provides `req.out_buf` writable for `cap` bytes and disjoint from `input`.
+    Ok(Some(unsafe { slice::from_raw_parts_mut(req.out_buf, cap) }))
+}
+
+/// # Safety
 /// `out_len` and `out_changed` must be non-null; `req.out_buf` must be writable for `req.out_cap` bytes if non-null.
 unsafe fn scrub_utf8_into_buf(
     input: &str,
@@ -306,13 +326,10 @@ unsafe fn scrub_utf8_into_buf(
     out_len: *mut u32,
     out_changed: *mut u8,
 ) -> Result<(), VnStatus> {
-    let cap = usize::try_from(req.out_cap).unwrap_or(0);
+    // SAFETY: `disjoint_out_slice_mut` validates disjointness and caller guarantees writable `out_buf`.
+    let mut out_opt = unsafe { disjoint_out_slice_mut(input, req)? };
     let mut required = 0usize;
     let mut cursor = 0usize;
-    let mut out_opt = (!req.out_buf.is_null() && cap > 0).then(|| {
-        // SAFETY: Caller provides `req.out_buf` writable for `cap` bytes.
-        unsafe { slice::from_raw_parts_mut(req.out_buf, cap) }
-    });
     let changed = scrub_chunks(input, |chunk| {
         let src = chunk.as_bytes();
         let end = required.saturating_add(src.len());

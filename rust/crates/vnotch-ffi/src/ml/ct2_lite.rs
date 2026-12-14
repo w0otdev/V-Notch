@@ -4,12 +4,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use vnotch_core::translation::policy::CT2_RUNTIME_ASSETS;
 use vnotch_core::{TranslationError, VnCoreError};
 
 use crate::abi::VnStatus;
 use crate::ml::{
-    OwnedModule, current_module_dir, load_library_restricted, resolve_proc, runtime_missing,
-    to_wide_null,
+    OwnedModule, current_module_dir, load_library_restricted, open_locked_non_reparse_dll,
+    resolve_proc, runtime_missing, to_wide_null, verify_first_party_dll_matches_self_signature,
+    verify_locked_dll_sha256,
 };
 
 /// ABI signature of `VnTranslationCancelled` in `LiteTranslationAbi.h`.
@@ -46,8 +48,20 @@ struct Ct2Api {
 
 impl Ct2Api {
     fn load_from_path(dll_path: &Path) -> Result<Self, VnCoreError> {
+        let dir = dll_path
+            .parent()
+            .ok_or_else(|| runtime_missing("ct2 runtime directory unknown"))?;
+        let mut locks = Vec::with_capacity(1 + CT2_RUNTIME_ASSETS.len());
+        locks.push(open_locked_non_reparse_dll(dll_path)?);
+        verify_first_party_dll_matches_self_signature(dll_path)?;
+        for spec in CT2_RUNTIME_ASSETS {
+            let mut dep_file = open_locked_non_reparse_dll(&dir.join(spec.name))?;
+            verify_locked_dll_sha256(&mut dep_file, spec.sha256_hex)?;
+            locks.push(dep_file);
+        }
         let wide = to_wide_null(&dll_path.to_string_lossy());
         let module = load_library_restricted(&wide)?;
+        drop(locks);
         // SAFETY: Symbol signatures strictly match `Native/Services/Translation/LiteTranslationAbi.h`.
         unsafe {
             Ok(Self {
