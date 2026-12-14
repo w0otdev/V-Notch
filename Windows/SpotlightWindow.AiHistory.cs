@@ -124,10 +124,24 @@ public partial class SpotlightWindow
         if (!_allowClose) SetAiStatus("spotlight.ai.saveError");
     }
 
-    internal async Task FlushPersistenceAsync()
+    private Task? _persistenceFlushTask;
+
+    internal Task FlushPersistenceAsync() => _persistenceFlushTask ??= FlushPersistenceCoreAsync();
+
+    private async Task FlushPersistenceCoreAsync()
     {
-        await _chatSession.FlushAsync().ConfigureAwait(false);
-        await _chatStore.FlushAsync().ConfigureAwait(false);
+        try
+        {
+            await _chatSession.FlushAsync().ConfigureAwait(false);
+            await _chatStore.FlushAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_ownsChatStore && _chatStore is IDisposable disposableStore)
+            {
+                disposableStore.Dispose();
+            }
+        }
     }
 
     private void AiHistory_Click(object sender, RoutedEventArgs e) =>

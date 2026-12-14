@@ -119,30 +119,37 @@ public partial class SpotlightWindow
 
         msgCopyBtn.Click += async (_, _) =>
         {
-            string contentToCopy = getLiveContent?.Invoke() ?? message.Content;
-            if (string.IsNullOrEmpty(contentToCopy)) return;
-            if (TryCopyToClipboard(contentToCopy))
+            try
             {
-                msgCopyBtn.Content = new TextBlock
+                string contentToCopy = getLiveContent?.Invoke() ?? message.Content;
+                if (string.IsNullOrEmpty(contentToCopy)) return;
+                if (TryCopyToClipboard(contentToCopy))
                 {
-                    Text = "\u2713",
-                    FontFamily = sfPro,
-                    FontSize = 11,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = UiPalette.PrimaryBrush
-                };
-                if (!AnimationConfig.ReduceMotion)
-                {
-                    var pop = new DoubleAnimation(1.3, 1.0, TimeSpan.FromMilliseconds(180))
+                    msgCopyBtn.Content = new TextBlock
                     {
-                        EasingFunction = new QuarticEase { EasingMode = EasingMode.EaseOut }
+                        Text = "\u2713",
+                        FontFamily = sfPro,
+                        FontSize = 11,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = UiPalette.PrimaryBrush
                     };
-                    msgCopyBtn.RenderTransform = new ScaleTransform();
-                    msgCopyBtn.RenderTransform.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
-                    msgCopyBtn.RenderTransform.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
+                    if (!AnimationConfig.ReduceMotion)
+                    {
+                        var pop = new DoubleAnimation(1.3, 1.0, TimeSpan.FromMilliseconds(180))
+                        {
+                            EasingFunction = new QuarticEase { EasingMode = EasingMode.EaseOut }
+                        };
+                        msgCopyBtn.RenderTransform = new ScaleTransform();
+                        msgCopyBtn.RenderTransform.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
+                        msgCopyBtn.RenderTransform.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
+                    }
+                    await Task.Delay(1800, CancellationToken.None);
+                    msgCopyBtn.Content = copyPath;
                 }
-                await Task.Delay(1800, CancellationToken.None);
-                msgCopyBtn.Content = copyPath;
+            }
+            catch (Exception ex)
+            {
+                VNotch.Services.RuntimeLog.Error("SPOTLIGHT-AI", ex, "Failed to copy AI message");
             }
         };
 

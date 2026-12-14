@@ -104,10 +104,10 @@ public partial class SpotlightWindow : Window
     internal event EventHandler? OpenStateChanged;
 
     internal SpotlightWindow(SpotlightViewModel viewModel, SpotlightLauncher launcher, NotchSettings? settings = null,
-        SpotlightAiService? aiService = null, IChatRepository? chatStore = null)
+        SpotlightAiService? aiService = null, IChatRepository? chatStore = null, bool? ownsChatStore = null)
     {
         _ownsAiService = aiService == null;
-        _ownsChatStore = chatStore == null;
+        _ownsChatStore = ownsChatStore ?? (chatStore == null);
         _aiService = aiService ?? new SpotlightAiService();
         _chatStore = chatStore ?? new SpotlightChatStore();
         _chatSession = new VNotch.ApplicationServices.ChatSession(_chatStore);
@@ -541,7 +541,7 @@ public partial class SpotlightWindow : Window
         _liquidGlass = null;
         _viewModel.Dispose();
         if (_ownsAiService) _aiService.Dispose();
-        if (_ownsChatStore && _chatStore is IDisposable disposableStore) disposableStore.Dispose();
+        FlushPersistenceAsync().SafeFireAndForget("SPOTLIGHT-CHAT");
         Close();
     }
 

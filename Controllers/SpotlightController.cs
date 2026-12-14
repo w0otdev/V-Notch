@@ -143,7 +143,20 @@ internal sealed class SpotlightController : ISpotlightController, IAsyncDisposab
         return _windowFlush;
     }
 
-    public void Dispose() => ShutdownAsync().Wait(TimeSpan.FromSeconds(5));
+    public void Dispose()
+    {
+        try
+        {
+            if (!ShutdownAsync().Wait(TimeSpan.FromSeconds(5)))
+            {
+                RuntimeLog.Warn("SPOTLIGHT", "Timed out waiting for spotlight persistence flush during dispose.");
+            }
+        }
+        catch (AggregateException ex)
+        {
+            RuntimeLog.Error("SPOTLIGHT", ex.GetBaseException(), "Spotlight shutdown failed during dispose");
+        }
+    }
 
     public ValueTask DisposeAsync() => new(ShutdownAsync());
 

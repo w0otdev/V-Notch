@@ -409,7 +409,21 @@ public partial class App : Application
     internal static void DisposeServicesOnExit(IServiceProvider services)
     {
         // Direct WPF exit can bypass ShutdownCoreAsync and the main window's asynchronous cleanup.
-        services.GetService<Controllers.ISpotlightController>()?.ShutdownAsync().GetAwaiter().GetResult();
+        if (services.GetService<Controllers.ISpotlightController>() is { } spotlight)
+        {
+            try
+            {
+                Task shutdownTask = spotlight.ShutdownAsync();
+                if (!shutdownTask.Wait(TimeSpan.FromSeconds(5)))
+                {
+                    RuntimeLog.Warn("SPOTLIGHT", "Timed out waiting for spotlight shutdown on exit.");
+                }
+            }
+            catch (Exception ex)
+            {
+                RuntimeLog.Error("SPOTLIGHT", ex, "Spotlight shutdown failed during exit");
+            }
+        }
         if (services is IDisposable disposable) disposable.Dispose();
     }
 
