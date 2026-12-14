@@ -192,6 +192,34 @@ public sealed class AuditWave1RegressionTests : IDisposable
     });
 
     [Fact]
+    public void SpotlightWindow_PreShutdownFlushDoesNotDisposeStoreOrSkipShutdownFlush() => SharedStaTestRunner.RunAsync(async () =>
+    {
+        var events = new List<string>();
+        using var repo = new RecordingChatRepository(events);
+        using var channel = new SpotlightSessionChannel();
+        using var search = new SpotlightSearchService(channel);
+        using var usage = new SpotlightUsageStore(Path.Combine(_tempDir, "usage.json"));
+        using var launcher = new SpotlightLauncher(search);
+        var vm = new SpotlightViewModel(search, usage, Dispatcher.CurrentDispatcher);
+
+        var window = new SpotlightWindow(
+            vm,
+            launcher,
+            new NotchSettings { SaveAiChatHistory = true },
+            aiService: null,
+            chatStore: repo,
+            ownsChatStore: true);
+
+        await window.FlushPersistenceAsync();
+        Assert.Equal(["flush"], events);
+
+        window.Shutdown();
+        await window.FlushPersistenceAsync();
+
+        Assert.Equal(["flush", "flush", "dispose"], events);
+    });
+
+    [Fact]
     public void ClipboardHistoryController_ZeroizesPersonalImageOnLockRaceAndDisposesSafely() => SharedStaTestRunner.RunAsync(async () =>
     {
         string historyRoot = Path.Combine(_tempDir, "clipboard");

@@ -105,8 +105,8 @@ public sealed partial class ClipboardTray
     {
         while (source != null && source != SelectionSurface)
         {
-            if (source == SearchSurface || source == CategoryScroll ||
-                source is ButtonBase or TextBoxBase or PasswordBox or ScrollBar or MenuItem) return true;
+            if (source == SearchSurface || source == CategoryScroll || source == ClipboardHeaderActions ||
+                source is ButtonBase or ActionBorder or TextBoxBase or PasswordBox or ScrollBar or MenuItem) return true;
             source = source is Visual ? VisualTreeHelper.GetParent(source) : LogicalTreeHelper.GetParent(source);
         }
         return false;

@@ -597,6 +597,72 @@ public sealed class ClipboardTrayInteractionTests
         Assert.Equal(Color.FromRgb(0x12, 0x12, 0x16), ((SolidColorBrush)hoverFg.Value).Color);
     });
 
+    [Fact]
+    public void ClickingHostedSettingsActionBorderDoesNotStartLassoAndInvokesClick() => SharedStaTestRunner.RunAsync(async () =>
+    {
+        using var tray = new ClipboardTray();
+        var cards = Field<ObservableCollection<ClipboardCardViewModel>>(tray, "_cards");
+        cards.Add(new ClipboardCardViewModel(new ClipboardEntry { Title = "item" }));
+
+        var glyph = new Border { Width = 14, Height = 14, Background = Brushes.White };
+        var iconHost = new Viewbox { Width = 14, Height = 14, Child = glyph };
+        int clicks = 0;
+        var settingsButton = new ActionBorder
+        {
+            Width = 28,
+            Height = 28,
+            CornerRadius = new CornerRadius(14),
+            Background = Brushes.Transparent,
+            Child = iconHost
+        };
+        settingsButton.Click += (_, e) =>
+        {
+            e.Handled = true;
+            clicks++;
+        };
+
+        var host = (ContentControl)tray.FindName("SettingsButtonHost");
+        host.Content = settingsButton;
+        host.Visibility = Visibility.Visible;
+
+        var window = new BackgroundWindow { Content = tray, Width = 888, Height = 320 };
+        try
+        {
+            window.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            tray.UpdateLayout();
+
+            var cardsList = (ClipboardCardListBox)tray.FindName("Cards");
+            Assert.Equal(Visibility.Visible, cardsList.Visibility);
+
+            SetField(tray, "_copyOnRelease", true);
+            var previewDown = Press(glyph);
+            Assert.False(previewDown.Handled);
+            Assert.True(Field<bool>(tray, "_copyOnRelease"));
+            Assert.Null(Field<Point?>(tray, "_selectionStart"));
+            Assert.True((bool)Invoke(tray, "IsSelectionControl", glyph)!);
+            Assert.True((bool)Invoke(tray, "IsSelectionControl", settingsButton)!);
+            Assert.True((bool)Invoke(tray, "IsSelectionControl", host)!);
+
+            var bubbleDown = new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = Mouse.MouseDownEvent,
+                Source = glyph
+            };
+            glyph.RaiseEvent(bubbleDown);
+            Assert.True(bubbleDown.Handled);
+
+            settingsButton.InvokeAction();
+            Assert.Equal(1, clicks);
+        }
+        finally
+        {
+            Invoke(tray, "EndSelection");
+            host.Content = null;
+            window.Close();
+        }
+    });
+
     private static MouseButtonEventArgs Press(UIElement element)
     {
         var press = new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)

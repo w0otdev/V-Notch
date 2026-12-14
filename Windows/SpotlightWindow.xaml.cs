@@ -36,7 +36,7 @@ public partial class SpotlightWindow : Window
     private readonly SpotlightLauncher _launcher;
     private readonly bool _ownsAiService;
     private readonly bool _ownsChatStore;
-    private bool _allowClose;
+    private volatile bool _allowClose;
     private bool _isClosing;
     private int _animationGeneration;
     private bool _launchInFlight;

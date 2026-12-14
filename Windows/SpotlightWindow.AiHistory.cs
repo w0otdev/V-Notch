@@ -124,11 +124,23 @@ public partial class SpotlightWindow
         if (!_allowClose) SetAiStatus("spotlight.ai.saveError");
     }
 
-    private Task? _persistenceFlushTask;
+    private readonly object _persistenceFlushGate = new();
+    private Task? _shutdownPersistenceFlushTask;
 
-    internal Task FlushPersistenceAsync() => _persistenceFlushTask ??= FlushPersistenceCoreAsync();
+    internal Task FlushPersistenceAsync()
+    {
+        if (!_allowClose)
+        {
+            return FlushPersistenceCoreAsync(disposeOwnedStore: false);
+        }
 
-    private async Task FlushPersistenceCoreAsync()
+        lock (_persistenceFlushGate)
+        {
+            return _shutdownPersistenceFlushTask ??= FlushPersistenceCoreAsync(disposeOwnedStore: true);
+        }
+    }
+
+    private async Task FlushPersistenceCoreAsync(bool disposeOwnedStore)
     {
         try
         {
@@ -137,7 +149,7 @@ public partial class SpotlightWindow
         }
         finally
         {
-            if (_ownsChatStore && _chatStore is IDisposable disposableStore)
+            if (disposeOwnedStore && _ownsChatStore && _chatStore is IDisposable disposableStore)
             {
                 disposableStore.Dispose();
             }
