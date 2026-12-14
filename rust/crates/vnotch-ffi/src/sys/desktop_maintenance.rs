@@ -7,7 +7,11 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::Path;
-use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path, validate_delete_path};
+use vnotch_core::seam::FileReparseInspector as _;
+use vnotch_core::security::paths::{
+    SafeDeleteMode, is_directory_attr, is_reparse_point_attr, safe_delete_path,
+    validate_delete_path,
+};
 
 struct Notices {
     path: String,
@@ -79,6 +83,8 @@ pub(crate) fn execute(request: Request) -> Result<serde_json::Value, VnStatus> {
         Request::FileExists { path } => Ok(json!(Path::new(&path).is_file())),
         Request::DirectoryExists { path } => Ok(json!(Path::new(&path).is_dir())),
         Request::EnsureDirectory { path } => {
+            validate_delete_path(Path::new(&path), &[], &Win32ReparseInspector)
+                .map_err(|e| VnStatus::from(&e))?;
             std::fs::create_dir_all(path).map_err(|_| VnStatus::Fail)?;
             Ok(json!(true))
         }
@@ -97,7 +103,11 @@ pub(crate) fn execute(request: Request) -> Result<serde_json::Value, VnStatus> {
 }
 
 fn delete_file(path: &Path) -> bool {
-    path.is_file()
+    let Ok(Some(meta)) = Win32ReparseInspector.inspect_entry(path) else {
+        return false;
+    };
+    !is_reparse_point_attr(meta.attributes)
+        && !is_directory_attr(meta.attributes)
         && safe_delete_path(path, SafeDeleteMode::File, &[], &Win32ReparseInspector).is_ok()
 }
 
@@ -114,27 +124,45 @@ fn clear_directories(root: &Path) -> u32 {
     .sum()
 }
 
+fn is_safe_non_reparse_dir(path: &Path) -> bool {
+    let Ok(Some(meta)) = Win32ReparseInspector.inspect_entry(path) else {
+        return false;
+    };
+    !is_reparse_point_attr(meta.attributes) && is_directory_attr(meta.attributes)
+}
+
+fn clear_tree_entry(path: &Path) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(Some(win_meta)) = Win32ReparseInspector.inspect_entry(path) else {
+        return 0;
+    };
+    if is_reparse_point_attr(win_meta.attributes) {
+        return 0;
+    }
+    let Ok(meta) = path.symlink_metadata() else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || (meta.file_attributes() & 0x400) != 0 {
+        return 0;
+    }
+    if is_directory_attr(win_meta.attributes) || meta.is_dir() {
+        clear_tree(path)
+    } else {
+        u32::from(delete_file(path))
+    }
+}
+
 fn clear_tree(root: &Path) -> u32 {
-    if validate_delete_path(root, &[], &Win32ReparseInspector).is_err() {
+    if validate_delete_path(root, &[], &Win32ReparseInspector).is_err()
+        || !is_safe_non_reparse_dir(root)
+    {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
     };
-    let mut count = 0;
-    for entry in entries.flatten() {
-        use std::os::windows::fs::MetadataExt;
-        let Ok(meta) = entry.path().symlink_metadata() else {
-            continue;
-        };
-        if meta.file_attributes() & 0x400 != 0 {
-            continue;
-        }
-        count += if meta.is_dir() {
-            clear_tree(&entry.path())
-        } else {
-            u32::from(delete_file(&entry.path()))
-        };
-    }
-    count
+    entries
+        .flatten()
+        .map(|entry| clear_tree_entry(&entry.path()))
+        .sum()
 }

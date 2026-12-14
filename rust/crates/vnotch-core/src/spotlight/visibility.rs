@@ -179,15 +179,32 @@ pub fn is_under_any_hidden_root(target: &str, hidden_roots: &[String]) -> bool {
     })
 }
 
+fn sanitize_everything_query_terms(query: &str) -> String {
+    let replaced = query.replace(['<', '>', '|'], " ");
+    let mut out = String::with_capacity(replaced.len());
+    for term in replaced.split_whitespace() {
+        let stripped = term.trim_start_matches('!');
+        if stripped.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(stripped);
+    }
+    out
+}
+
 /// Builds the Everything IPC query string with hidden root/directory/extension exclusions.
 #[must_use]
 pub fn build_everything_query(query: &str, hidden_roots: &[String]) -> String {
     if is_explicit_path(query) || is_file_name_query(query) {
         return query.to_owned();
     }
-    let mut out = String::with_capacity(query.len() + 512);
+    let sanitized = sanitize_everything_query_terms(query);
+    let mut out = String::with_capacity(sanitized.len() + 512);
     out.push('<');
-    out.push_str(query);
+    out.push_str(&sanitized);
     out.push('>');
     for root in hidden_roots {
         let trimmed = root.trim_end_matches(['\\', '/']);
@@ -357,6 +374,15 @@ mod tests {
                 is_under_hidden_root: true
             }
         ));
+    }
+
+    #[test]
+    fn everything_query_sanitizes_operators_before_exclusions() {
+        let q = build_everything_query("budget> | !secret !!test<x", &[r"C:\Hidden".to_owned()]);
+        assert!(q.starts_with("<budget secret test x> "));
+        assert!(q.contains(r#"!"C:\Hidden\""#));
+        assert!(!q[1..q.find('>').unwrap()].contains('<'));
+        assert!(!q[1..q.find('>').unwrap()].contains('|'));
     }
 
     proptest! {

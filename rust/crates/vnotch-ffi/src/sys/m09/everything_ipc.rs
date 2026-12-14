@@ -38,7 +38,7 @@ const EVERYTHING_COOLDOWN_MS: u64 = 15_000;
 const WM_STOP_RECEIVER: u32 = WM_APP + 0x42;
 static NEXT_BRIDGE_ID: AtomicU64 = AtomicU64::new(1);
 
-type PendingReply = Option<(u32, oneshot::Sender<Vec<u8>>)>;
+type PendingReply = Option<(u32, isize, oneshot::Sender<Vec<u8>>)>;
 
 struct PendingClearGuard<'a> {
     state: &'a ReceiverState,
@@ -64,21 +64,22 @@ impl ReceiverState {
         }
     }
 
-    fn set_pending(&self, nonce: u32, tx: oneshot::Sender<Vec<u8>>) {
-        *self.pending.lock() = Some((nonce, tx));
+    fn set_pending(&self, nonce: u32, target_hwnd: isize, tx: oneshot::Sender<Vec<u8>>) {
+        *self.pending.lock() = Some((nonce, target_hwnd, tx));
     }
 
     fn clear_pending(&self, nonce: u32) {
         let mut guard = self.pending.lock();
-        if guard.as_ref().is_some_and(|(id, _)| *id == nonce) {
+        if guard.as_ref().is_some_and(|(id, _, _)| *id == nonce) {
             *guard = None;
         }
     }
 
-    fn complete_if_matching(&self, nonce: u32, payload: Vec<u8>) -> bool {
+    fn complete_if_matching(&self, nonce: u32, sender_hwnd: usize, payload: Vec<u8>) -> bool {
         let mut guard = self.pending.lock();
-        if guard.as_ref().is_some_and(|(id, _)| *id == nonce)
-            && let Some((_, tx)) = guard.take()
+        if guard.as_ref().is_some_and(|(id, target_hwnd, _)| {
+            *id == nonce && *target_hwnd != 0 && sender_hwnd == target_hwnd.cast_unsigned()
+        }) && let Some((_, _, tx)) = guard.take()
         {
             let _ = tx.send(payload);
             return true;
@@ -206,7 +207,7 @@ impl EverythingIpcClient {
                 "everything receiver closed".to_owned(),
             ));
         }
-        let nonce = next_csprng_nonce();
+        let nonce = next_csprng_nonce()?;
         let hdr = EverythingIpcQueryHeader {
             reply_hwnd: reply_hwnd as i64,
             query_id: nonce,
@@ -215,7 +216,7 @@ impl EverythingIpcClient {
         };
         let packet = pack_everything_ipc_query_vec(hdr, req.query)?;
         let (tx, rx) = oneshot::channel();
-        self.state.set_pending(nonce, tx);
+        self.state.set_pending(nonce, target, tx);
         let _pending_guard = PendingClearGuard {
             state: &self.state,
             nonce,
@@ -362,7 +363,7 @@ fn send_copydata(target: isize, reply_hwnd: isize, packet: &[u8]) -> Result<(), 
     }
 }
 
-fn next_csprng_nonce() -> u32 {
+fn next_csprng_nonce() -> Result<u32, VnCoreError> {
     let mut buf = [0u8; 4];
     // SAFETY: Writes 4 random bytes from Windows preferred CSPRNG into stack buffer `buf`.
     let status = unsafe {
@@ -373,15 +374,14 @@ fn next_csprng_nonce() -> u32 {
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
     };
-    let mut val = if status == 0 {
-        u32::from_le_bytes(buf)
-    } else {
-        u32::try_from(NEXT_BRIDGE_ID.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF).unwrap_or(1)
-    };
-    if val == 0 {
-        val = 1;
+    if status != 0 {
+        return Err(VnCoreError::Failure(format!(
+            "BCryptGenRandom failed (status=0x{:08x})",
+            status.cast_unsigned()
+        )));
     }
-    val
+    let val = u32::from_le_bytes(buf);
+    Ok(if val == 0 { 1 } else { val })
 }
 
 fn receiver_thread_main(
@@ -491,7 +491,7 @@ fn receiver_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             1
         }
         WM_COPYDATA => {
-            if handle_copydata_msg(hwnd, lparam) {
+            if handle_copydata_msg(hwnd, wparam, lparam) {
                 return 1;
             }
             // SAFETY: Default window procedure fallback.
@@ -525,7 +525,10 @@ fn receiver_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
     }
 }
 
-fn handle_copydata_msg(hwnd: HWND, lparam: LPARAM) -> bool {
+fn handle_copydata_msg(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
+    if wparam == 0 {
+        return false;
+    }
     // SAFETY: Retrieves `ReceiverState` pointer stored in `GWLP_USERDATA` until `WM_DESTROY`.
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
     let cds_ptr = lparam as *const COPYDATASTRUCT;
@@ -548,5 +551,5 @@ fn handle_copydata_msg(hwnd: HWND, lparam: LPARAM) -> bool {
     };
     // SAFETY: `raw` is a live `Arc<ReceiverState>` until `WM_DESTROY` clears `GWLP_USERDATA`.
     let state = unsafe { &*(raw as *const ReceiverState) };
-    state.complete_if_matching(nonce, bytes)
+    state.complete_if_matching(nonce, wparam, bytes)
 }

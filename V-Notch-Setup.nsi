@@ -116,6 +116,7 @@ Section "Install"
     StrCpy $WizardRunning 1
     GetDlgItem $2 $HWNDPARENT 2
     EnableWindow $2 0
+    SetOutPath "$PLUGINSDIR"
     ExecWait '"$PLUGINSDIR\payload\${APP_EXE}" --setup --setup-source "$PLUGINSDIR\payload" --installer-path "$EXEPATH" $UpdateArguments' $0
     StrCpy $WizardRunning 0
     EnableWindow $2 1
@@ -143,7 +144,9 @@ Function CheckAndInstallDotNet
 
     do_install:
     InitPluginsDir
-    StrCpy $R3 "$PLUGINSDIR\windowsdesktop-runtime-10-win-x64.exe"
+    SetOutPath "$PLUGINSDIR"
+    CreateDirectory "$PLUGINSDIR\dotnet-runtime"
+    StrCpy $R3 "$PLUGINSDIR\dotnet-runtime\windowsdesktop-runtime-10-win-x64.exe"
     File /oname=$PLUGINSDIR\verify-dotnet-runtime.ps1 "Setup\Verify-DotNetRuntime.ps1"
 
     DetailPrint "Downloading .NET 10 Desktop Runtime..."
@@ -153,24 +156,29 @@ Function CheckAndInstallDotNet
     Pop $1
     StrCmp $0 "0" download_ok
 
+    RMDir /r "$PLUGINSDIR\dotnet-runtime"
     MessageBox MB_OK|MB_ICONEXCLAMATION \
         "Failed to download .NET 10 Desktop Runtime.$\nPlease install it manually from:$\nhttps://dotnet.microsoft.com/download/dotnet/10.0"
     ExecShell "open" "https://dotnet.microsoft.com/download/dotnet/10.0"
     Abort
 
     download_ok:
+    SetOutPath "$PLUGINSDIR"
     nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\verify-dotnet-runtime.ps1" -InstallerPath "$R3" -ExpectedSha512 "${DOTNET_INSTALLER_SHA512}"'
     Pop $0
     Pop $1
     StrCmp $0 "0" runtime_verified
     Delete "$R3"
+    RMDir "$PLUGINSDIR\dotnet-runtime"
     MessageBox MB_OK|MB_ICONSTOP "Runtime verification failed. No downloaded executable was run. Please install .NET 10 Desktop Runtime from dotnet.microsoft.com."
     Abort
 
     runtime_verified:
     DetailPrint "Installing verified .NET 10 Desktop Runtime..."
+    SetOutPath "$PLUGINSDIR"
     ExecWait '"$R3" ${DOTNET_INSTALLER_ARGS}' $0
     Delete "$R3"
+    RMDir "$PLUGINSDIR\dotnet-runtime"
 
     ${If} $0 == 0
     ${OrIf} $0 == 3010

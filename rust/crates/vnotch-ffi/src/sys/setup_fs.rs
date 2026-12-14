@@ -15,22 +15,30 @@ use vnotch_core::security::paths::{is_blocked_reparse_tag, is_reparse_point_attr
 use vnotch_core::setup::cleanup::AtomicVerifyDeleter;
 use vnotch_core::setup::manifest::hash_reader_sha256_upper;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, MAX_PATH,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinBuiltinAdministratorsSid,
+    CheckTokenMembership, CreateWellKnownSid, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CopyFileW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
-    FileDispositionInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    BY_HANDLE_FILE_INFORMATION, CopyFileW, CreateDirectoryW, CreateFileW, DELETE,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
     OPEN_ALWAYS, OPEN_EXISTING, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData,
     FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_RoamingAppData,
@@ -39,6 +47,79 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::GUID;
 
 const DRIVE_REMOTE: u32 = 4;
+
+/// Restrictive SDDL (`SYSTEM` + `BUILTIN\Administrators`, protected DACL) for elevated staging dirs.
+pub const ELEVATED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// Restricts default DLL resolution for the current process to `%SystemRoot%\System32`.
+#[must_use]
+pub fn set_default_dll_directories_system32() -> bool {
+    // SAFETY: `SetDefaultDllDirectories` accepts `LOAD_LIBRARY_SEARCH_SYSTEM32` without pointers.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) != 0 }
+}
+
+struct OwnedSecurityDescriptor(*mut c_void);
+
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+        }
+    }
+}
+
+fn build_sddl_security_descriptor(sddl: &str) -> Result<OwnedSecurityDescriptor, VnCoreError> {
+    let sddl_w = to_wide_null(sddl)?;
+    let mut raw: *mut c_void = null_mut();
+    // SAFETY: `sddl_w` is NUL-terminated; `raw` receives the `LocalAlloc` descriptor.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut raw,
+            null_mut(),
+        )
+    };
+    if ok == 0 || raw.is_null() {
+        return Err(VnCoreError::Failure(
+            "Failed to build staging directory security descriptor".to_owned(),
+        ));
+    }
+    Ok(OwnedSecurityDescriptor(raw))
+}
+
+/// Creates `path` with optional SDDL security descriptor, failing closed if `allow_existing` is `false`.
+///
+/// # Errors
+/// Returns [`VnCoreError`] if path/SDDL encoding fails or `CreateDirectoryW` returns an error.
+pub fn create_dir_with_sddl(
+    path: &Path,
+    sddl: Option<&str>,
+    allow_existing: bool,
+) -> Result<(), VnCoreError> {
+    let wide = to_wide_null(&path.to_string_lossy())?;
+    let sd = sddl.map(build_sddl_security_descriptor).transpose()?;
+    let sa = sd.as_ref().map(|d| SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(24),
+        lpSecurityDescriptor: d.0,
+        bInheritHandle: 0,
+    });
+    let sa_ptr = sa.as_ref().map_or(null(), std::ptr::from_ref);
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `sa_ptr` is valid when non-null.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), sa_ptr) } == 0 {
+        // SAFETY: Reads thread-local Win32 error immediately after `CreateDirectoryW`.
+        let code = unsafe { GetLastError() };
+        if !(allow_existing && code == ERROR_ALREADY_EXISTS) {
+            return Err(VnCoreError::Failure(format!(
+                "CreateDirectoryW failed (win32={code})"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Encodes `s` as NUL-terminated UTF-16LE, rejecting interior NUL bytes.
 ///
@@ -69,6 +150,9 @@ pub struct Win32AtomicVerifyDeleter;
 
 impl AtomicVerifyDeleter for Win32AtomicVerifyDeleter {
     fn verify_and_delete(&self, path: &Path, expected_sha256: &str) -> Result<bool, VnCoreError> {
+        let Some(pinned) = pin_safe_ancestors(path, WalkScope::AncestorsBlockedReparse)? else {
+            return Ok(true);
+        };
         let raw = path
             .to_str()
             .ok_or(VnCoreError::InvalidArg("path must be valid UTF-8"))?;
@@ -77,12 +161,17 @@ impl AtomicVerifyDeleter for Win32AtomicVerifyDeleter {
             return Ok(true);
         };
         check_handle_reparse(handle.0)?;
+        verify_child_under_pinned(handle.0, &pinned)?;
         let actual_hex = hash_open_handle_upper(handle.0)?;
         if !actual_hex.eq_ignore_ascii_case(expected_sha256) {
             return Ok(false);
         }
         mark_handle_for_deletion(handle.0)?;
         Ok(true)
+    }
+
+    fn remove_empty_dir(&self, path: &Path) -> Result<bool, VnCoreError> {
+        delete_entry_by_handle(path, true)
     }
 }
 
@@ -380,6 +469,29 @@ fn check_handle_no_reparse_any(handle: HANDLE) -> Result<(), VnCoreError> {
     Ok(())
 }
 
+fn read_handle_link_count(handle: HANDLE) -> Result<u32, VnCoreError> {
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain POD struct safe to zero-initialize.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    // SAFETY: `handle` is an open Win32 file handle and `info` is valid writable storage.
+    if unsafe { GetFileInformationByHandle(handle, &raw mut info) } == 0 {
+        // SAFETY: Reads thread-local Win32 error immediately after `GetFileInformationByHandle`.
+        let code = unsafe { GetLastError() };
+        return Err(VnCoreError::Failure(format!(
+            "GetFileInformationByHandle failed (win32={code})"
+        )));
+    }
+    Ok(info.nNumberOfLinks)
+}
+
+fn check_handle_single_link(handle: HANDLE) -> Result<(), VnCoreError> {
+    if read_handle_link_count(handle)? > 1 {
+        return Err(VnCoreError::Failure(
+            "Refusing to overwrite hardlinked target file.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn hash_open_handle_upper(handle: HANDLE) -> Result<String, VnCoreError> {
     // SAFETY: `handle` is an open `GENERIC_READ` file handle owned by `OwnedHandle`; `ManuallyDrop`
     // ensures `File::drop` does not close `handle` before `SetFileInformationByHandle`.
@@ -570,6 +682,74 @@ pub fn copy_file_with_retry(src: &Path, dst: &Path, max_retries: usize) -> Resul
     .map_err(|code| VnCoreError::Failure(format!("CopyFileW failed (win32={code})")))
 }
 
+fn open_copy_dest_for_check(dst_w: &[u16]) -> Result<Option<(OwnedHandle, bool)>, u32> {
+    let mut can_delete = true;
+    let mut raw = open_raw_handle(
+        dst_w,
+        FILE_READ_ATTRIBUTES | DELETE | FILE_WRITE_ATTRIBUTES,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    if (raw == INVALID_HANDLE_VALUE || raw.is_null())
+        // SAFETY: Reads thread-local Win32 error immediately after `CreateFileW`.
+        && unsafe { GetLastError() } == ERROR_ACCESS_DENIED
+    {
+        raw = open_raw_handle(
+            dst_w,
+            FILE_READ_ATTRIBUTES | DELETE,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        );
+    }
+    if (raw == INVALID_HANDLE_VALUE || raw.is_null())
+        // SAFETY: Reads thread-local Win32 error immediately after `CreateFileW`.
+        && unsafe { GetLastError() } == ERROR_ACCESS_DENIED
+    {
+        can_delete = false;
+        raw = open_raw_handle(dst_w, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        // SAFETY: Reads thread-local Win32 error immediately after `CreateFileW`.
+        let code = unsafe { GetLastError() };
+        return if code == ERROR_FILE_NOT_FOUND {
+            Ok(None)
+        } else {
+            Err(code)
+        };
+    }
+    Ok(Some((OwnedHandle(raw), can_delete)))
+}
+
+fn prepare_copy_destination(dst_w: &[u16], pin_dst: &PinnedAncestors) -> Result<(), u32> {
+    let Some((handle, can_delete)) = open_copy_dest_for_check(dst_w)? else {
+        return Ok(());
+    };
+    if check_handle_no_reparse_any(handle.0).is_err()
+        || verify_child_under_pinned(handle.0, pin_dst).is_err()
+    {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let Ok(links) = read_handle_link_count(handle.0) else {
+        return Err(ERROR_ACCESS_DENIED);
+    };
+    if links > 1 && (!can_delete || mark_handle_for_deletion(handle.0).is_err()) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    Ok(())
+}
+
+fn pin_copy_endpoints(src: &Path, dst: &Path) -> Result<(PinnedAncestors, PinnedAncestors), u32> {
+    let pin_src = match pin_safe_ancestors(src, WalkScope::FullChainAnyReparse) {
+        Ok(Some(pinned)) => pinned,
+        Ok(None) => return Err(ERROR_FILE_NOT_FOUND),
+        Err(_) => return Err(ERROR_ACCESS_DENIED),
+    };
+    let pin_dst = match pin_safe_ancestors(dst, WalkScope::AncestorsBlockedReparse) {
+        Ok(Some(pinned)) => pinned,
+        Ok(None) => return Err(ERROR_PATH_NOT_FOUND),
+        Err(_) => return Err(ERROR_ACCESS_DENIED),
+    };
+    Ok((pin_src, pin_dst))
+}
+
 pub(crate) fn copy_file_with_delay(
     src: &Path,
     dst: &Path,
@@ -581,13 +761,19 @@ pub(crate) fn copy_file_with_delay(
     if max_retries > 100 {
         return Err(87);
     }
+    let (_pin_src, pin_dst) = pin_copy_endpoints(src, dst)?;
     for attempt in 0..=max_retries {
-        // SAFETY: The path buffers are NUL-terminated and valid during the call.
-        if unsafe { CopyFileW(src_w.as_ptr(), dst_w.as_ptr(), 0) } != 0 {
-            return Ok(());
-        }
-        // SAFETY: Reads the error immediately after CopyFileW.
-        let code = unsafe { GetLastError() };
+        let code = match prepare_copy_destination(&dst_w, &pin_dst) {
+            Ok(()) => {
+                // SAFETY: The path buffers are NUL-terminated and valid during the call.
+                if unsafe { CopyFileW(src_w.as_ptr(), dst_w.as_ptr(), 0) } != 0 {
+                    return Ok(());
+                }
+                // SAFETY: Reads the error immediately after CopyFileW.
+                unsafe { GetLastError() }
+            }
+            Err(err_code) => err_code,
+        };
         if !matches!(code, ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) || attempt >= max_retries
         {
             return Err(code);
@@ -686,6 +872,7 @@ fn write_restored_target(
     let dst_handle = OwnedHandle(dst_raw);
     check_handle_no_reparse_any(dst_handle.0)?;
     verify_child_under_pinned(dst_handle.0, pin_target)?;
+    check_handle_single_link(dst_handle.0)?;
     copy_open_handles(src_handle, &dst_handle)
 }
 
@@ -780,6 +967,29 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"{\"ok\":true}");
         assert!(!fs::metadata(&target).unwrap().permissions().readonly());
         assert!(restore_backup_clear_readonly(&saved, &base.join("..").join("bad.json")).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_file_unlinks_hardlink_and_restore_rejects_hardlink() {
+        let base = std::env::temp_dir().join(format!("vnotch-hardlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("src.txt");
+        let victim = base.join("victim.txt");
+        let dst = base.join("dst.txt");
+        fs::write(&src, b"new-payload").unwrap();
+        fs::write(&victim, b"secret-original").unwrap();
+        fs::hard_link(&victim, &dst).unwrap();
+
+        copy_file_with_retry(&src, &dst, 1).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-payload");
+        assert_eq!(fs::read(&victim).unwrap(), b"secret-original");
+
+        let restore_dst = base.join("restore_dst.txt");
+        fs::hard_link(&victim, &restore_dst).unwrap();
+        assert!(restore_backup_clear_readonly(&src, &restore_dst).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"secret-original");
         let _ = fs::remove_dir_all(&base);
     }
 }

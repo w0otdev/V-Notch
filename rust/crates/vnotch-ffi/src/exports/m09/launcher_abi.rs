@@ -3,7 +3,7 @@
 use super::pods::{read_utf8_slice, to_status, write_out};
 use crate::abi::{VnStatus, ffi_guard};
 use crate::sys::m09::shell_launcher::{
-    shell_execute_open, shell_execute_verb, target_capabilities,
+    shell_execute_elevate, shell_execute_open, target_capabilities,
 };
 use vnotch_core::security::launcher::{UrlPrefixClass, validate_url};
 use vnotch_core::spotlight::SpotlightResultKind;
@@ -39,7 +39,7 @@ pub extern "system" fn vn_launcher_elevate(
         if target_capabilities(kind, target) & 4 == 0 {
             return Err(VnStatus::InvalidArg);
         }
-        let cancelled = shell_execute_verb(target, "runas").map_err(to_status)?;
+        let cancelled = shell_execute_elevate(target).map_err(to_status)?;
         write_out(out_cancelled, u8::from(cancelled))
     })
 }

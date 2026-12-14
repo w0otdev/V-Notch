@@ -263,7 +263,7 @@ internal static unsafe partial class M09Native
                     nameof(vn_spotlight_system_catalog_extract_fallback_len_v2));
             }
 
-            int clamped = Math.Min((int)utf8ByteLen, utf8.Length);
+            int clamped = (int)Math.Min(utf8ByteLen, (uint)utf8.Length);
             return Encoding.UTF8.GetCharCount(utf8[..clamped]);
         });
 

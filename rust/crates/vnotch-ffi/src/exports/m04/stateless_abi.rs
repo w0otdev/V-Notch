@@ -998,14 +998,30 @@ pub extern "system" fn vn_process_resolver_get_name_and_exec_utf8(
             return Err(VnStatus::Fail);
         };
         let name_owned = VnOwnedBytes::from_string(name).map_err(to_status)?;
-        let exec_owned = VnOwnedBytes::from_string(exec).map_err(to_status)?;
-        write_out(
+        let exec_owned = match VnOwnedBytes::from_string(exec).map_err(to_status) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // SAFETY: `name_owned` was allocated above and ownership has not transferred to caller.
+                unsafe {
+                    let _ = crate::abi::free_owned_bytes(name_owned.ptr, name_owned.len);
+                }
+                return Err(err);
+            }
+        };
+        if let Err(err) = write_out(
             out_info,
             VnProcessInfoOut {
                 name_utf8: name_owned,
                 exec_utf8: exec_owned,
             },
-        )?;
+        ) {
+            // SAFETY: Ownership was not transferred because `write_out` failed.
+            unsafe {
+                let _ = crate::abi::free_owned_bytes(name_owned.ptr, name_owned.len);
+                let _ = crate::abi::free_owned_bytes(exec_owned.ptr, exec_owned.len);
+            }
+            return Err(err);
+        }
         Ok(())
     })
 }

@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::VnCoreError;
 use crate::seam::FileReparseInspector;
 use crate::security::paths::{
-    SafeDeleteMode, is_reparse_point_attr, paths_overlap, safe_delete_path, validate_delete_path,
+    SafeDeleteMode, is_directory_attr, is_reparse_point_attr, paths_overlap, safe_delete_path,
+    validate_delete_path,
 };
 use crate::settings::{CURRENT_SETTINGS_VERSION, NotchSettings};
 
@@ -361,6 +362,7 @@ fn run_install_transaction(ctx: &mut InstallContext<'_>) -> Result<(), VnCoreErr
         "setup.install.preparingFolder",
     );
     fs::create_dir_all(ctx.install_dir).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    validate_delete_path(ctx.install_dir, &[], ctx.host.inspector())?;
 
     let total = u32::try_from(ctx.payload.len()).unwrap_or(u32::MAX);
     copy_payload_files(ctx, total)?;
@@ -416,6 +418,7 @@ fn copy_payload_files(ctx: &mut InstallContext<'_>, total: u32) -> Result<(), Vn
             })?;
             fs::create_dir_all(parent).map_err(|e| VnCoreError::Failure(e.to_string()))?;
         }
+        validate_delete_path(&dst, &[], ctx.host.inspector())?;
         ensure_not_reparse_file(&dst, ctx.host.inspector())?;
         backup_existing_file(&dst, &item.relative_path, ctx)?;
         ctx.host.copy_file_with_retry(&item.source_path, &dst)?;
@@ -445,12 +448,57 @@ fn ensure_not_reparse_file(
     Ok(())
 }
 
+fn is_regular_non_reparse_file(
+    path: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<bool, VnCoreError> {
+    let Some(meta) = inspector.inspect_entry(path)? else {
+        return Ok(false);
+    };
+    if is_reparse_point_attr(meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "Installation cannot replace file links.".to_owned(),
+        ));
+    }
+    if let Ok(sm) = fs::symlink_metadata(path)
+        && sm.file_type().is_symlink()
+    {
+        return Err(VnCoreError::Failure(
+            "Installation cannot replace file links.".to_owned(),
+        ));
+    }
+    Ok(!is_directory_attr(meta.attributes))
+}
+
+fn copy_file_create_new(
+    src: &Path,
+    dst: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
+    validate_delete_path(src, &[], inspector)?;
+    validate_delete_path(dst, &[], inspector)?;
+    ensure_not_reparse_file(dst, inspector)?;
+    let mut input = fs::File::open(src).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let res = std::io::copy(&mut input, &mut output)
+        .and_then(|_| output.sync_all())
+        .map_err(|e| VnCoreError::Failure(e.to_string()));
+    if res.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    res
+}
+
 fn backup_existing_file(
     dst: &Path,
     rel_path: &str,
     ctx: &mut InstallContext<'_>,
 ) -> Result<(), VnCoreError> {
-    if !dst.is_file() {
+    if !is_regular_non_reparse_file(dst, ctx.host.inspector())? {
         ctx.state.originals.push((dst.to_path_buf(), None));
         return Ok(());
     }
@@ -458,7 +506,7 @@ fn backup_existing_file(
         .state
         .backup_dir
         .join(ctx.state.originals.len().to_string());
-    fs::copy(dst, &saved).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    copy_file_create_new(dst, &saved, ctx.host.inspector())?;
     ctx.state
         .originals
         .push((dst.to_path_buf(), Some(saved.clone())));
@@ -481,11 +529,12 @@ fn write_new_manifest(
     state: &mut InstallRecoveryState,
 ) -> Result<HashSet<String>, VnCoreError> {
     let manifest_path = install_dir.join(MANIFEST_FILE_NAME);
+    validate_delete_path(&manifest_path, &[], inspector)?;
     ensure_not_reparse_file(&manifest_path, inspector)?;
     if !state.originals.iter().any(|(p, _)| p == &manifest_path) {
-        let saved = if manifest_path.is_file() {
+        let saved = if is_regular_non_reparse_file(&manifest_path, inspector)? {
             let s = state.backup_dir.join("manifest");
-            fs::copy(&manifest_path, &s).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+            copy_file_create_new(&manifest_path, &s, inspector)?;
             Some(s)
         } else {
             None
@@ -506,36 +555,49 @@ fn write_new_manifest(
     }
     let doc = InstallManifest { version: 2, files };
     let json = serde_json::to_string(&doc).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-    write_manifest_atomic(install_dir, &manifest_path, &json)?;
+    write_manifest_atomic(install_dir, &manifest_path, &json, inspector)?;
     Ok(owned)
 }
 
 static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn verify_and_rename_manifest(
+    tmp: &Path,
+    manifest_path: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
+    validate_delete_path(manifest_path, &[], inspector)?;
+    ensure_not_reparse_file(manifest_path, inspector)?;
+    fs::rename(tmp, manifest_path).map_err(|e| VnCoreError::Failure(e.to_string()))
+}
+
 fn write_manifest_atomic(
     install_dir: &Path,
     manifest_path: &Path,
     json: &str,
+    inspector: &dyn FileReparseInspector,
 ) -> Result<(), VnCoreError> {
+    validate_delete_path(install_dir, &[], inspector)?;
     for _ in 0..8 {
         let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = install_dir.join(format!(
             "{MANIFEST_FILE_NAME}.{}.{seq:08x}.tmp",
             std::process::id()
         ));
+        validate_delete_path(&tmp, &[], inspector)?;
         let mut f = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(VnCoreError::Failure(err.to_string())),
         };
-        let write_res = (|| {
-            f.write_all(json.as_bytes())
-                .map_err(|e| VnCoreError::Failure(e.to_string()))?;
-            f.sync_all()
-                .map_err(|e| VnCoreError::Failure(e.to_string()))?;
-            drop(f);
-            fs::rename(&tmp, manifest_path).map_err(|e| VnCoreError::Failure(e.to_string()))
-        })();
+        let write_res = f
+            .write_all(json.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| VnCoreError::Failure(e.to_string()))
+            .and_then(|()| {
+                drop(f);
+                verify_and_rename_manifest(&tmp, manifest_path, inspector)
+            });
         if write_res.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -640,11 +702,8 @@ fn rollback_pre_commit(
     let mut errors = Vec::new();
     for (target, backup) in state.originals.iter().rev() {
         let res = match backup {
-            None => match fs::remove_file(target) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.to_string()),
-            },
+            None => safe_delete_path(target, SafeDeleteMode::File, &[], host.inspector())
+                .map_err(|e| e.to_string()),
             Some(saved) => host
                 .restore_backup_file(saved, target)
                 .map_err(|e| e.to_string()),
@@ -654,7 +713,7 @@ fn rollback_pre_commit(
         }
     }
     if !errors.is_empty() {
-        let _ = write_restore_map(&state.backup_dir, &state.originals, None);
+        let _ = write_restore_map(&state.backup_dir, &state.originals, None, host.inspector());
         return Err(VnCoreError::Failure(format!(
             "Installation rollback failed ({original_err}): {}; recovery copies remain at {}",
             errors.join("; "),
@@ -680,6 +739,7 @@ fn cleanup_recovery_folder(
             &state.backup_dir,
             &state.originals,
             Some(&state.unowned_backups),
+            inspector,
         );
         return Some(state.backup_dir.clone());
     }
@@ -691,6 +751,7 @@ fn write_restore_map(
     backup_dir: &Path,
     originals: &[(PathBuf, Option<PathBuf>)],
     filter: Option<&HashSet<PathBuf>>,
+    inspector: &dyn FileReparseInspector,
 ) -> Result<(), VnCoreError> {
     let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (target, saved) in originals {
@@ -707,7 +768,17 @@ fn write_restore_map(
         }
     }
     let json = serde_json::to_string(&map).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-    fs::write(backup_dir.join("restore-map.json"), json)
+    let map_path = backup_dir.join("restore-map.json");
+    validate_delete_path(&map_path, &[], inspector)?;
+    ensure_not_reparse_file(&map_path, inspector)?;
+    safe_delete_path(&map_path, SafeDeleteMode::File, &[], inspector)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&map_path)
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    f.write_all(json.as_bytes())
+        .and_then(|()| f.sync_all())
         .map_err(|e| VnCoreError::Failure(e.to_string()))
 }
 

@@ -687,7 +687,8 @@ public sealed class M09_SpotlightBaselineTests : IDisposable
 
         Assert.True(SpotlightLauncher.IsValidTarget(fileItem));
         Assert.True(SpotlightLauncher.CanReveal(fileItem));
-        Assert.True(SpotlightLauncher.CanLaunchElevated(fileItem));
+        Assert.False(SpotlightLauncher.CanLaunchElevated(fileItem));
+        Assert.True(SpotlightLauncher.CanLaunchElevated(new SpotlightSearchItem("e:1", SpotlightResultKind.Application, "app.exe", dir, realExe)));
         Assert.Equal(realFile, SpotlightLauncher.GetCopyableText(fileItem));
 
         Assert.True(SpotlightLauncher.IsValidTarget(folderItem));

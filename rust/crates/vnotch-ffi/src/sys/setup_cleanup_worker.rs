@@ -1,31 +1,26 @@
 //! Detached cleanup runs the same verified native deletion code as the standalone uninstaller.
 use crate::sys::fs::Win32ReparseInspector;
 use crate::sys::setup_fs::{
-    Win32AtomicVerifyDeleter, get_known_folder_path, is_network_drive, is_running_as_administrator,
-    to_wide_null,
+    ELEVATED_DIR_SDDL, Win32AtomicVerifyDeleter, create_dir_with_sddl, get_known_folder_path,
+    is_network_drive, is_running_as_administrator,
 };
 use crate::sys::setup_shell::{spawn_self_delete_cmd, wait_for_process_exit};
 use base64::Engine as _;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use vnotch_core::VnCoreError;
 use vnotch_core::seam::FileReparseInspector;
-use vnotch_core::security::paths::is_reparse_point_attr;
-use vnotch_core::setup::cleanup::{plan_install_cleanup, remove_installed_app_files};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LocalFree};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+use vnotch_core::security::paths::{
+    is_directory_attr, is_reparse_point_attr, validate_delete_path,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_SHARE_READ};
+use vnotch_core::setup::cleanup::{plan_install_cleanup, remove_installed_app_files};
+use vnotch_core::setup::random_token_hex_128;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::UI::Shell::FOLDERID_Windows;
-
-const ELEVATED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 // The subprocess only loads/calls/unloads Rust. Paths are environment data, never script text.
 const BOOTSTRAP: &str = r#"
@@ -63,81 +58,40 @@ pub(crate) struct WorkerPlan {
     pub environment: BTreeMap<String, String>,
 }
 
-struct OwnedSecurityDescriptor(*mut c_void);
-
-impl Drop for OwnedSecurityDescriptor {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-            unsafe {
-                let _ = LocalFree(self.0);
-            }
-        }
-    }
+fn resolve_elevated_windows_temp() -> PathBuf {
+    let windows = get_known_folder_path(&FOLDERID_Windows)
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| std::env::var("SystemRoot").ok())
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
+    Path::new(&windows).join("Temp")
 }
 
-fn build_sddl_security_descriptor(sddl: &str) -> Result<OwnedSecurityDescriptor, VnCoreError> {
-    let sddl_w = to_wide_null(sddl)?;
-    let mut raw: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `sddl_w` is NUL-terminated; `raw` receives the `LocalAlloc` descriptor.
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl_w.as_ptr(),
-            SDDL_REVISION_1,
-            &raw mut raw,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(VnCoreError::Failure(
-            "Failed to build cleanup directory security descriptor".to_owned(),
-        ));
-    }
-    Ok(OwnedSecurityDescriptor(raw))
-}
-
-fn create_dir_with_sddl(
-    path: &Path,
-    sddl: Option<&str>,
-    allow_existing: bool,
-) -> Result<(), VnCoreError> {
-    let wide = to_wide_null(&path.to_string_lossy())?;
-    let sd = sddl.map(build_sddl_security_descriptor).transpose()?;
-    let sa = sd.as_ref().map(|d| SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(24),
-        lpSecurityDescriptor: d.0,
-        bInheritHandle: 0,
-    });
-    let sa_ptr = sa.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `sa_ptr` is valid when non-null.
-    if unsafe { CreateDirectoryW(wide.as_ptr(), sa_ptr) } == 0 {
-        // SAFETY: Reads thread-local Win32 error immediately after `CreateDirectoryW`.
-        let code = unsafe { GetLastError() };
-        if !(allow_existing && code == ERROR_ALREADY_EXISTS) {
-            return Err(VnCoreError::Failure(format!(
-                "CreateDirectoryW failed (win32={code})"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn resolve_worker_temp_root() -> PathBuf {
-    let base = if is_running_as_administrator() {
-        let windows = get_known_folder_path(&FOLDERID_Windows)
-            .filter(|p| !p.trim().is_empty())
-            .or_else(|| std::env::var("SystemRoot").ok())
-            .unwrap_or_else(|| r"C:\Windows".to_owned());
-        Path::new(&windows).join("Temp")
-    } else {
-        std::env::temp_dir()
-    };
-    base.join("V-Notch")
+fn resolve_non_admin_temp_root() -> PathBuf {
+    std::env::temp_dir().join("V-Notch")
 }
 
 pub(crate) fn prepare(directory: &str, owner: u32) -> Result<WorkerPlan, VnCoreError> {
     let (plan, _pin) = prepare_pinned(directory, owner)?;
     Ok(plan)
+}
+
+fn create_elevated_staging_folder(pid: u32, tok: &str) -> Result<PathBuf, VnCoreError> {
+    let win_temp = resolve_elevated_windows_temp();
+    validate_delete_path(&win_temp, &[], &Win32ReparseInspector)?;
+    let Some(meta) = Win32ReparseInspector.inspect_entry(&win_temp)? else {
+        return Err(VnCoreError::Failure(
+            "Windows Temp directory does not exist.".to_owned(),
+        ));
+    };
+    if is_reparse_point_attr(meta.attributes) || !is_directory_attr(meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "Cleanup staging base cannot be a reparse point.".to_owned(),
+        ));
+    }
+    let temp = win_temp.join(format!("V-Notch-{pid}-{tok}"));
+    validate_delete_path(&temp, &[], &Win32ReparseInspector)?;
+    create_dir_with_sddl(&temp, Some(ELEVATED_DIR_SDDL), false)?;
+    Ok(temp)
 }
 
 fn create_staging_folder(directory: &str) -> Result<PathBuf, VnCoreError> {
@@ -147,13 +101,14 @@ fn create_staging_folder(directory: &str) -> Result<PathBuf, VnCoreError> {
         &Win32ReparseInspector,
         &is_network_drive,
     )?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let root = resolve_worker_temp_root();
-    let sddl = is_running_as_administrator().then_some(ELEVATED_DIR_SDDL);
-    create_dir_with_sddl(&root, sddl, true)?;
+    let tok = random_token_hex_128()?;
+    let pid = std::process::id();
+    if is_running_as_administrator() {
+        return create_elevated_staging_folder(pid, &tok);
+    }
+    let root = resolve_non_admin_temp_root();
+    validate_delete_path(&root, &[], &Win32ReparseInspector)?;
+    create_dir_with_sddl(&root, None, true)?;
     if let Some(meta) = Win32ReparseInspector.inspect_entry(&root)?
         && is_reparse_point_attr(meta.attributes)
     {
@@ -161,9 +116,9 @@ fn create_staging_folder(directory: &str) -> Result<PathBuf, VnCoreError> {
             "Cleanup staging root cannot be a reparse point.".to_owned(),
         ));
     }
-    let temp = root.join(format!("cleanup-{}-{stamp}", std::process::id()));
-    vnotch_core::security::paths::validate_delete_path(&temp, &[], &Win32ReparseInspector)?;
-    create_dir_with_sddl(&temp, sddl, false)?;
+    let temp = root.join(format!("cleanup-{pid}-{tok}"));
+    validate_delete_path(&temp, &[], &Win32ReparseInspector)?;
+    create_dir_with_sddl(&temp, None, false)?;
     Ok(temp)
 }
 
@@ -246,19 +201,23 @@ pub(crate) fn run(directory: &str, owner: u32) -> Result<(), VnCoreError> {
 
 fn detached_folder() -> Result<PathBuf, VnCoreError> {
     let folder = crate::ml::current_module_dir().ok_or(VnCoreError::InvalidArg("module path"))?;
-    let temp = resolve_worker_temp_root();
     let expected = std::env::var_os("VNOTCH_CLEANUP_LIBRARY").map(PathBuf::from);
-    if folder.parent() != Some(temp.as_path())
+    let (expected_parent, expected_prefix) = if is_running_as_administrator() {
+        (resolve_elevated_windows_temp(), "V-Notch-")
+    } else {
+        (resolve_non_admin_temp_root(), "cleanup-")
+    };
+    if folder.parent() != Some(expected_parent.as_path())
         || !folder
             .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("cleanup-"))
+            .is_some_and(|n| n.to_string_lossy().starts_with(expected_prefix))
         || expected.as_deref() != Some(folder.join("vnotch_rust.dll").as_path())
     {
         return Err(VnCoreError::InvalidArg(
             "cleanup must run from a detached module",
         ));
     }
-    vnotch_core::security::paths::validate_delete_path(&folder, &[], &Win32ReparseInspector)?;
+    validate_delete_path(&folder, &[], &Win32ReparseInspector)?;
     Ok(folder)
 }
 
@@ -346,14 +305,15 @@ mod tests {
 
     #[test]
     fn worker_temp_root_targets_windows_temp_when_elevated() {
-        let root = resolve_worker_temp_root();
-        assert_eq!(root.file_name().and_then(|n| n.to_str()), Some("V-Notch"));
-        if is_running_as_administrator() {
-            let parent_name = root
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str());
-            assert_eq!(parent_name, Some("Temp"));
-        }
+        let elevated_base = resolve_elevated_windows_temp();
+        assert_eq!(
+            elevated_base.file_name().and_then(|n| n.to_str()),
+            Some("Temp")
+        );
+        let non_admin_root = resolve_non_admin_temp_root();
+        assert_eq!(
+            non_admin_root.file_name().and_then(|n| n.to_str()),
+            Some("V-Notch")
+        );
     }
 }

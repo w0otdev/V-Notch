@@ -13,8 +13,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 use vnotch_core::VnCoreError;
+use vnotch_core::seam::FileReparseInspector as _;
 use vnotch_core::security::paths::{
-    SafeDeleteMode, is_reparse_point_attr, paths_overlap, safe_delete_path,
+    SafeDeleteMode, is_directory_attr, is_reparse_point_attr, paths_overlap, safe_delete_path,
+    validate_delete_path,
 };
 use vnotch_core::setup::claude_cleanup::remove_claude_usage_bridge;
 use vnotch_core::setup::cleanup::{
@@ -30,8 +32,9 @@ use vnotch_core::setup::{
 use vnotch_rust::sys::cli_instance::current_exe_and_dir;
 use vnotch_rust::sys::fs::Win32ReparseInspector;
 use vnotch_rust::sys::setup_fs::{
-    KnownSetupFolders, Win32AtomicVerifyDeleter, is_network_drive, is_running_as_administrator,
-    query_known_setup_folders,
+    ELEVATED_DIR_SDDL, KnownSetupFolders, Win32AtomicVerifyDeleter, create_dir_with_sddl,
+    is_network_drive, is_running_as_administrator, query_known_setup_folders,
+    set_default_dll_directories_system32,
 };
 use vnotch_rust::sys::setup_reg::{remove_startup_registration, remove_uninstall_registration};
 use vnotch_rust::sys::setup_shell::{
@@ -81,6 +84,7 @@ impl LocCatalog {
 }
 
 fn main() -> ExitCode {
+    let _ = set_default_dll_directories_system32();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|s| s.to_string_lossy().into_owned())
@@ -354,17 +358,12 @@ fn retry_delete_dir(dir: &Path, allowed_unc: &[String]) -> Result<(), VnCoreErro
     Ok(())
 }
 
-fn resolve_worker_temp_root(folders: &KnownSetupFolders) -> PathBuf {
-    let base = if is_running_as_administrator() {
-        if folders.windows.is_empty() {
-            PathBuf::from(r"C:\Windows\Temp")
-        } else {
-            Path::new(&folders.windows).join("Temp")
-        }
+fn resolve_elevated_windows_temp(folders: &KnownSetupFolders) -> PathBuf {
+    if folders.windows.is_empty() {
+        PathBuf::from(r"C:\Windows\Temp")
     } else {
-        PathBuf::from(&folders.temp_dir)
-    };
-    base.join(APP_NAME)
+        Path::new(&folders.windows).join("Temp")
+    }
 }
 
 fn write_unique_worker_binary(current_exe: &Path, worker_exe: &Path) -> Result<File, VnCoreError> {
@@ -388,6 +387,42 @@ fn write_unique_worker_binary(current_exe: &Path, worker_exe: &Path) -> Result<F
         .map_err(|e| VnCoreError::Failure(e.to_string()))
 }
 
+fn create_worker_staging_dir(
+    folders: &KnownSetupFolders,
+    pid: u32,
+    tok: &str,
+) -> Result<PathBuf, VnCoreError> {
+    if is_running_as_administrator() {
+        let win_temp = resolve_elevated_windows_temp(folders);
+        validate_delete_path(&win_temp, &[], &Win32ReparseInspector)?;
+        let Some(meta) = Win32ReparseInspector.inspect_entry(&win_temp)? else {
+            return Err(VnCoreError::Failure(
+                "Windows Temp directory does not exist.".to_owned(),
+            ));
+        };
+        if is_reparse_point_attr(meta.attributes) || !is_directory_attr(meta.attributes) {
+            return Err(VnCoreError::Failure(
+                "Temp directory cannot be a reparse point.".to_owned(),
+            ));
+        }
+        let dir = win_temp.join(format!("{APP_NAME}-{pid}-{tok}"));
+        validate_delete_path(&dir, &[], &Win32ReparseInspector)?;
+        create_dir_with_sddl(&dir, Some(ELEVATED_DIR_SDDL), false)?;
+        return Ok(dir);
+    }
+    let dir = PathBuf::from(&folders.temp_dir).join(APP_NAME);
+    validate_delete_path(&dir, &[], &Win32ReparseInspector)?;
+    fs::create_dir_all(&dir).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    if let Some(meta) = Win32ReparseInspector.inspect_entry(&dir)?
+        && is_reparse_point_attr(meta.attributes)
+    {
+        return Err(VnCoreError::Failure(
+            "Temp directory cannot be a reparse point.".to_owned(),
+        ));
+    }
+    Ok(dir)
+}
+
 fn schedule_worker_cleanup(
     current_exe: &Path,
     install_dir: &str,
@@ -398,19 +433,10 @@ fn schedule_worker_cleanup(
         &Win32ReparseInspector,
         &is_network_drive,
     );
-    let temp_root = resolve_worker_temp_root(folders);
-    fs::create_dir_all(&temp_root).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-    if let Ok(Some(meta)) =
-        vnotch_core::seam::FileReparseInspector::inspect_entry(&Win32ReparseInspector, &temp_root)
-        && is_reparse_point_attr(meta.attributes)
-    {
-        return Err(VnCoreError::Failure(
-            "Temp directory cannot be a reparse point.".to_owned(),
-        ));
-    }
     let pid = std::process::id();
     let tok = random_token_hex_128()?;
-    let worker_exe = temp_root.join(format!("uninst-{pid}-{tok}.exe"));
+    let staging_dir = create_worker_staging_dir(folders, pid, &tok)?;
+    let worker_exe = staging_dir.join(format!("uninst-{pid}-{tok}.exe"));
     let _pin = write_unique_worker_binary(current_exe, &worker_exe)?;
     spawn_cleanup_worker(&worker_exe, pid, install_dir)
 }
