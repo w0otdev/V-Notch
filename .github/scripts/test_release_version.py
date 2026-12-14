@@ -130,6 +130,25 @@ class ReleaseVersionTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.identity(**values)
 
+    def test_two_component_stable_tag_is_normalized_and_validated(self):
+        payload = {"tag_name": "v2.6", "draft": False, "prerelease": False}
+        with patch("release_version.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())):
+            self.assertEqual("2.6.0", latest_stable_version("w0otdev/V-Notch", "fixture-token"))
+        for bad_tag in ("v2", "v2.06", "v2.65535"):
+            with self.subTest(bad_tag=bad_tag), patch("release_version.urlopen", return_value=io.BytesIO(json.dumps(payload | {"tag_name": bad_tag}).encode())), self.assertRaises(ValueError):
+                latest_stable_version("w0otdev/V-Notch", "fixture-token")
+
+        self.project.write_text("<Project><PropertyGroup><Version>2.6.1</Version></PropertyGroup></Project>", encoding="utf-8")
+        self.assertEqual("2.6.1-beta.184.1", self.identity(latest_stable="2.6")["version"])
+        self.project.write_text("<Project><PropertyGroup><Version>2.6.0</Version></PropertyGroup></Project>", encoding="utf-8")
+        self.assertEqual("2.6.1-beta.184.1", self.identity(latest_stable="2.6")["version"])
+        self.project.write_text("<Project><PropertyGroup><Version>2.5.9</Version></PropertyGroup></Project>", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "behind the latest stable release"):
+            self.identity(latest_stable="2.6")
+        self.project.write_text("<Project><PropertyGroup><Version>2.6</Version></PropertyGroup></Project>", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.identity(latest_stable=None)
+
 
 class ReleaseDocumentationTests(unittest.TestCase):
     def test_readme_release_refs_match_the_release_identity(self):

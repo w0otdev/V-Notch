@@ -10,8 +10,8 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 
-def numeric_version(value):
-    if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2,3}", value):
+def numeric_version(value, min_components=3):
+    if not isinstance(value, str) or not re.fullmatch(rf"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){{{min_components - 1},3}}", value):
         raise ValueError("Release versions must have three or four canonical numeric components.")
     parts = [int(part) for part in value.split(".")]
     if any(part > 65534 for part in parts):
@@ -36,8 +36,8 @@ def latest_stable_version(repository, token):
     if release.get("draft") is not False or release.get("prerelease") is not False:
         raise ValueError("GitHub latest release must be a published stable release.")
     version = release.get("tag_name", "").removeprefix("v").removeprefix("V")
-    numeric_version(version)
-    return version
+    parts = numeric_version(version, min_components=2)
+    return f"{parts[0]}.{parts[1]}.0" if len(parts) == 2 else version
 
 
 def release_identity(project, branch, run_number, run_attempt, run_id, sha, latest_stable):
@@ -56,9 +56,9 @@ def release_identity(project, branch, run_number, run_attempt, run_id, sha, late
         # Advance to the next patch only once this project version is actually published.
         core = version
         if latest_stable is not None:
-            stable_parts = numeric_version(latest_stable)
+            stable_parts = numeric_version(latest_stable, min_components=2)
             project_order = tuple((parts + [0])[:4])
-            stable_order = tuple((stable_parts + [0])[:4])
+            stable_order = tuple((stable_parts + [0, 0])[:4])
             if stable_order > project_order:
                 raise ValueError("Project version is behind the latest stable release; refusing a beta downgrade.")
             if stable_order == project_order:
