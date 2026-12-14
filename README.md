@@ -229,6 +229,16 @@ V-Notch does not collect telemetry or analytics, or track you. Network requests,
 
 [Privacy Policy](docs/PRIVACY_POLICY.md) · [Tiếng Việt](docs/PRIVACY_POLICY_VI.md) · [Terms of Service](docs/TERMS_OF_SERVICE.md) · [Tiếng Việt](docs/TERMS_OF_SERVICE_VI.md) · [Third-Party Notices](docs/THIRD_PARTY_NOTICES.md)
 
+<div id="code-signing"></div>
+
+## Code signing
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Official Windows binaries and installers are built from this repository on GitHub Actions, signed in SignPath's HSM after manual maintainer approval, and verified with timestamped Authenticode signatures and SHA-256 checksums.
+
+[Code Signing Policy](docs/CODE_SIGNING_POLICY.md) · [Tiếng Việt](docs/CODE_SIGNING_POLICY_VI.md)
+
 ## Star history
 
 Thank you to everyone who has supported V-Notch since the early releases. Your feedback and GitHub stars help keep the project going.
