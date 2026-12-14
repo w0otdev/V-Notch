@@ -235,6 +235,127 @@ pub unsafe fn free_owned_bytes(ptr: *mut u8, len: u32) -> VnStatus {
     VnStatus::Ok
 }
 
+/// Validates that `ptr` is non-null and naturally aligned for `T`.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `ptr` is null or misaligned for `T`.
+pub fn ensure_aligned_out<T>(ptr: *mut T) -> Result<(), VnStatus> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    Ok(())
+}
+
+/// Reads an aligned `Copy` struct from `ptr`, rejecting null or misaligned pointers.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `ptr` is null or misaligned for `T`.
+///
+/// # Safety
+/// Caller must ensure a non-null, aligned `ptr` points to a readable, initialized `T`.
+pub unsafe fn read_aligned<T: Copy>(ptr: *const T) -> Result<T, VnStatus> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `ptr` was verified non-null and aligned for `T`; caller ensures readable storage.
+    Ok(unsafe { ptr.read() })
+}
+
+/// Writes `value` into `ptr`, rejecting null or misaligned pointers.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `ptr` is null or misaligned for `T`.
+///
+/// # Safety
+/// Caller must ensure a non-null, aligned `ptr` points to writable memory for `T`.
+pub unsafe fn write_aligned<T>(ptr: *mut T, value: T) -> Result<(), VnStatus> {
+    ensure_aligned_out(ptr)?;
+    // SAFETY: `ptr` was verified non-null and aligned for `T`; caller ensures writable storage.
+    unsafe { ptr::write(ptr, value) };
+    Ok(())
+}
+
+/// Converts `(ptr, len)` to a shared slice, returning `&[]` when `len == 0`.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `len > 0` and `ptr` is null or misaligned for `T`.
+///
+/// # Safety
+/// Caller must ensure `[ptr, ptr + len)` is valid for reads of `T` for `'a` when `len > 0`.
+pub unsafe fn read_slice_aligned<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], VnStatus> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `ptr` is non-null and aligned for `T`; caller guarantees `len` readable elements.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Converts `(ptr, len)` to a mutable slice, returning `&mut []` when `len == 0`.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `len > 0` and `ptr` is null or misaligned for `T`.
+///
+/// # Safety
+/// Caller must ensure `[ptr, ptr + len)` is exclusively writable for `T` for `'a` when `len > 0`.
+pub unsafe fn write_slice_aligned_mut<'a, T>(
+    ptr: *mut T,
+    len: usize,
+) -> Result<&'a mut [T], VnStatus> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(VnStatus::InvalidArg);
+    }
+    // SAFETY: `ptr` is non-null and aligned for `T`; caller guarantees `len` writable elements.
+    Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+}
+
+/// Converts a raw `(ptr, len)` byte span into `&[u8]` (`len == 0` -> `&[]`).
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `len > 0` and `ptr` is null.
+///
+/// # Safety
+/// Caller must ensure `ptr` (when `len > 0`) points to `len` readable bytes for `'a`.
+pub unsafe fn read_bytes_slice<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], VnStatus> {
+    // SAFETY: `u8` has alignment 1; caller guarantees `len` readable bytes when `len > 0`.
+    unsafe { read_slice_aligned(ptr, len as usize) }
+}
+
+/// Converts a raw `(ptr, len)` UTF-8 span into `&str` (`len == 0` -> `""`).
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `ptr` is null (with `len > 0`) or bytes are invalid UTF-8.
+///
+/// # Safety
+/// Caller must ensure `ptr` (when `len > 0`) points to `len` readable bytes for `'a`.
+pub unsafe fn read_utf8_slice<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
+    // SAFETY: Propagated caller precondition on `(ptr, len)`.
+    let bytes = unsafe { read_bytes_slice(ptr, len) }?;
+    std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
+}
+
+/// Converts `bytes` into [`VnOwnedBytes`] and writes it to aligned `out`.
+///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if `out` is null/unaligned or [`VnStatus::LimitExceeded`] if oversized.
+///
+/// # Safety
+/// `out` must be writable for [`VnOwnedBytes`] when non-null and aligned.
+pub unsafe fn write_owned_bytes_out(
+    out: *mut VnOwnedBytes,
+    bytes: Vec<u8>,
+) -> Result<(), VnStatus> {
+    ensure_aligned_out(out)?;
+    let owned = VnOwnedBytes::from_vec(bytes).map_err(|e| VnStatus::from(&e))?;
+    // SAFETY: `out` was verified non-null and aligned for `VnOwnedBytes`.
+    unsafe { write_aligned(out, owned) }
+}
+
 /// Executes an FFI handler inside `catch_unwind`, converting panics into `VN_ERR_PANIC (-5)`.
 pub fn ffi_guard<F>(f: F) -> i32
 where
@@ -481,5 +602,53 @@ mod tests {
         // SAFETY: Advancing by 1 byte inside `scratch.0` yields an in-bounds misaligned pointer.
         let bad_ptr = unsafe { scratch.0.as_mut_ptr().add(1).cast::<VnAbiCapabilities>() };
         assert_eq!(vn_abi_capabilities(bad_ptr), VnStatus::InvalidArg as i32);
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_ptr_alignment,
+        reason = "Intentionally builds misaligned pointers to verify alignment guards"
+    )]
+    fn aligned_pointer_helpers_reject_null_and_misaligned() {
+        #[repr(C, align(8))]
+        struct Scratch([u8; 32]);
+        let mut scratch = Scratch([0u8; 32]);
+        // SAFETY: Offset +1 inside 32-byte aligned buffer produces a misaligned `*mut u64`.
+        let bad_u64 = unsafe { scratch.0.as_mut_ptr().add(1).cast::<u64>() };
+        assert_eq!(
+            ensure_aligned_out::<u64>(ptr::null_mut()),
+            Err(VnStatus::InvalidArg)
+        );
+        assert_eq!(ensure_aligned_out(bad_u64), Err(VnStatus::InvalidArg));
+        // SAFETY: Invalid pointers are rejected prior to dereference.
+        unsafe {
+            assert_eq!(read_aligned::<u64>(bad_u64), Err(VnStatus::InvalidArg));
+            assert_eq!(write_aligned(bad_u64, 7), Err(VnStatus::InvalidArg));
+            assert_eq!(
+                read_slice_aligned::<u64>(bad_u64, 1),
+                Err(VnStatus::InvalidArg)
+            );
+            assert_eq!(read_slice_aligned::<u64>(bad_u64, 0), Ok(&[][..]));
+            assert_eq!(
+                write_slice_aligned_mut::<u64>(bad_u64, 1),
+                Err(VnStatus::InvalidArg)
+            );
+            assert_eq!(read_utf8_slice(ptr::null(), 1), Err(VnStatus::InvalidArg));
+            assert_eq!(
+                read_utf8_slice(b"\xff".as_ptr(), 1),
+                Err(VnStatus::InvalidArg)
+            );
+            assert_eq!(read_utf8_slice(ptr::null(), 0), Ok(""));
+        }
+    }
+
+    #[test]
+    fn aligned_pointer_helpers_roundtrip_valid_targets() {
+        let mut val = 0u64;
+        // SAFETY: Valid aligned `u64` stack variable.
+        unsafe {
+            assert_eq!(write_aligned(&raw mut val, 42), Ok(()));
+            assert_eq!(read_aligned(&raw const val), Ok(42));
+        }
     }
 }

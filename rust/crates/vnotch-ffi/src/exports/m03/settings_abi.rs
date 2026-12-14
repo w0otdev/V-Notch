@@ -26,7 +26,10 @@ use super::pods::{
     VnSettingsSearchRequest, VnSettingsSearchRowSpan, read_utf8_slice, to_core_row_span,
     write_owned_bytes, write_owned_json,
 };
-use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::abi::{
+    VnOwnedBytes, VnStatus, ensure_aligned_out, ffi_guard, read_aligned, read_slice_aligned,
+    write_aligned, write_slice_aligned_mut,
+};
 use crate::handles::HandleRegistry;
 use crate::sys::fs::Win32ReparseInspector;
 use crate::sys::m03::hook_slot::HookSlot;
@@ -301,9 +304,7 @@ pub extern "system" fn vn_settings_store_create(
     out_store: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_store.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_store)?;
         // SAFETY: Caller passes UTF-8 buffer `(settings_path_utf8, path_len)`.
         let path = unsafe { read_utf8_slice(settings_path_utf8, path_len)? };
         let core = Arc::new(Mutex::new(
@@ -329,11 +330,8 @@ pub extern "system" fn vn_settings_store_create(
         let handle = SETTINGS_STORES
             .insert(host)
             .map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_store` is non-null caller-allocated `i64`.
-        unsafe {
-            ptr::write(out_store, handle);
-        }
-        Ok(())
+        // SAFETY: `out_store` was validated non-null and aligned above.
+        unsafe { write_aligned(out_store, handle) }
     })
 }
 
@@ -365,11 +363,8 @@ pub extern "system" fn vn_settings_store_set_protect_hook(
             host.protect_hook.swap_and_drain(None);
             return Ok(());
         }
-        if !hook.is_aligned() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `hook` verified non-null and aligned above.
-        let h = unsafe { ptr::read(hook) };
+        // SAFETY: `read_aligned` verifies `hook` is non-null and aligned.
+        let h = unsafe { read_aligned(hook)? };
         let next = h.transform_fn.map(|transform_fn| SettingsProtectHook {
             transform_fn,
             free_fn: h.free_fn,
@@ -392,12 +387,10 @@ pub extern "system" fn vn_settings_store_command(
     out_resp_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_resp_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_resp_json)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         let host = SETTINGS_STORES.acquire(store).ok_or(VnStatus::InvalidArg)?;
-        // SAFETY: `req` was checked non-null and points to `VnSettingsCommandRequest`.
-        let r = unsafe { ptr::read(req) };
         // SAFETY: Caller guarantees `(r.req_json, r.req_len)` is valid for the call duration.
         let payload = unsafe { read_utf8_slice(r.req_json, r.req_len)? };
         dispatch_store_command(&host, r.op, payload, out_resp_json)
@@ -627,12 +620,10 @@ pub extern "system" fn vn_settings_preset_session_command(
     out_state_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_state_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_state_json)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         let host = SETTINGS_STORES.acquire(store).ok_or(VnStatus::InvalidArg)?;
-        // SAFETY: `req` is non-null caller pointer.
-        let r = unsafe { ptr::read(req) };
         // SAFETY: Caller guarantees `(r.payload_utf8, r.payload_len)` is valid UTF-8.
         let payload = unsafe { read_utf8_slice(r.payload_utf8, r.payload_len)? };
         dispatch_preset_session_op(&host, &r, payload, out_state_json)
@@ -806,11 +797,9 @@ pub extern "system" fn vn_settings_stateless_command(
     out_resp_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_resp_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_resp_json)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes UTF-8 slice `(r.req_json, r.req_len)`.
         let payload = unsafe { read_utf8_slice(r.req_json, r.req_len)? };
         match r.op {
@@ -863,9 +852,7 @@ pub extern "system" fn vn_settings_edit_session_create(
     out_handle: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_handle)?;
         // SAFETY: Caller passes UTF-8 JSON `(initial_json_utf8, json_len)`.
         let json = unsafe { read_utf8_slice(initial_json_utf8, json_len)? };
         let initial: NotchSettings = if json.trim().is_empty() {
@@ -876,9 +863,8 @@ pub extern "system" fn vn_settings_edit_session_create(
         let handle = EDIT_SESSIONS
             .insert(Mutex::new(SettingsEditSession::new(&initial)))
             .map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_handle` verified non-null.
-        unsafe { ptr::write(out_handle, handle) };
-        Ok(())
+        // SAFETY: `out_handle` was validated non-null and aligned above.
+        unsafe { write_aligned(out_handle, handle) }
     })
 }
 
@@ -906,12 +892,10 @@ pub extern "system" fn vn_settings_edit_session_command(
     out_resp_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_resp_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_resp_json)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         let session_arc = EDIT_SESSIONS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
         // SAFETY: Caller passes UTF-8 slice `(r.req_json, r.req_len)`.
         let payload = unsafe { read_utf8_slice(r.req_json, r.req_len)? };
         let mut guard = session_arc.lock();
@@ -974,15 +958,12 @@ pub extern "system" fn vn_settings_search_match_utf8(
     out_score: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_score.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_score)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         let score = eval_single_search_match(&r)?;
-        // SAFETY: `out_score` verified non-null.
-        unsafe { ptr::write(out_score, score) };
-        Ok(())
+        // SAFETY: `out_score` was validated non-null and aligned above.
+        unsafe { write_aligned(out_score, score) }
     })
 }
 
@@ -1020,11 +1001,9 @@ pub extern "system" fn vn_settings_migrator_append_csv_token_utf8(
     out_utf8: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_utf8.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_utf8)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes UTF-8 slices for CSV and token.
         let csv = unsafe { read_utf8_slice(r.csv_utf8, r.csv_len)? };
         // SAFETY: Same validity guarantee for token bytes.
@@ -1046,11 +1025,9 @@ pub extern "system" fn vn_settings_service_check_requires_restart_utf8(
     out_required: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_required.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_required)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes UTF-8 slices for imported/current priorities.
         let imported_prio =
             unsafe { read_utf8_slice(r.imported_priority_utf8, r.imported_priority_len)? };
@@ -1134,11 +1111,8 @@ fn run_search_eval(
     req: *const VnSettingsSearchRequest,
     io_out: *mut VnSettingsSearchOutput,
 ) -> Result<(), VnStatus> {
-    if req.is_null() || io_out.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: `req` and `io_out` were verified non-null.
-    let (r, mut out_hdr) = unsafe { (ptr::read(req), ptr::read(io_out)) };
+    // SAFETY: `read_aligned` verifies `req` and `io_out` are non-null and aligned.
+    let (r, mut out_hdr) = unsafe { (read_aligned(req)?, read_aligned(io_out)?) };
     // SAFETY: Caller guarantees `(r.arena_utf8, r.arena_len)` and `(r.query_utf8, r.query_len)` are valid.
     let arena = unsafe { read_utf8_slice(r.arena_utf8, r.arena_len)? };
     // SAFETY: Same lifetime/readability guarantee for query bytes.
@@ -1171,14 +1145,8 @@ fn read_search_spans(
     rows: *const VnSettingsSearchRowSpan,
     count: u32,
 ) -> Result<Vec<vnotch_core::settings::SearchRowSpan>, VnStatus> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    if rows.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: `rows` points to `count` valid `VnSettingsSearchRowSpan` structs.
-    let slice = unsafe { std::slice::from_raw_parts(rows, count as usize) };
+    // SAFETY: `read_slice_aligned` validates non-null and aligned for `count` elements.
+    let slice = unsafe { read_slice_aligned(rows, count as usize)? };
     slice.iter().map(to_core_row_span).collect()
 }
 
@@ -1190,15 +1158,13 @@ fn write_search_matches(
     let needed = u32::try_from(matches.len()).unwrap_or(u32::MAX);
     out_hdr.written = needed;
     if needed > 0 && (out_hdr.results.is_null() || out_hdr.cap < needed) {
-        // SAFETY: `io_out` is verified non-null; publish `written` count before returning `BufferTooSmall`.
-        unsafe {
-            ptr::write(io_out, *out_hdr);
-        }
+        // SAFETY: `io_out` was validated non-null and aligned before `run_search_eval` entered here.
+        unsafe { write_aligned(io_out, *out_hdr)? };
         return Err(VnStatus::BufferTooSmall);
     }
     if needed > 0 {
-        // SAFETY: `out_hdr.results` is non-null with capacity `>= matches.len()`.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out_hdr.results, matches.len()) };
+        // SAFETY: `write_slice_aligned_mut` validates `out_hdr.results` alignment for `matches.len()`.
+        let dst = unsafe { write_slice_aligned_mut(out_hdr.results, matches.len())? };
         for (slot, m) in dst.iter_mut().zip(matches.iter()) {
             *slot = VnSettingsSearchMatchResult {
                 row_index: i32::try_from(m.row_index).map_err(|_| VnStatus::LimitExceeded)?,
@@ -1206,11 +1172,8 @@ fn write_search_matches(
             };
         }
     }
-    // SAFETY: `io_out` verified non-null.
-    unsafe {
-        ptr::write(io_out, *out_hdr);
-    }
-    Ok(())
+    // SAFETY: `io_out` was validated non-null and aligned.
+    unsafe { write_aligned(io_out, *out_hdr) }
 }
 
 fn store_ctx(protector: &dyn SecretProtector) -> StoreContext<'_> {
@@ -1292,14 +1255,10 @@ pub extern "system" fn vn_liquid_glass_config_equals_v2(
     out_equal: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if a.is_null() || !a.is_aligned() || b.is_null() || !b.is_aligned() || out_equal.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `a` and `b` verified non-null and aligned for `VnLiquidGlassScalarsV2`.
-        let (left, right) = unsafe { (ptr::read(a), ptr::read(b)) };
+        // SAFETY: `read_aligned` verifies `a` and `b` are non-null and aligned.
+        let (left, right) = unsafe { (read_aligned(a)?, read_aligned(b)?) };
         let eq = scalars_v2_equal(&left, &right);
-        // SAFETY: `out_equal` verified non-null.
-        unsafe { ptr::write(out_equal, u8::from(eq)) };
-        Ok(())
+        // SAFETY: `write_aligned` validates `out_equal`.
+        unsafe { write_aligned(out_equal, u8::from(eq)) }
     })
 }
