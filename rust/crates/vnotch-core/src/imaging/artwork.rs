@@ -762,10 +762,10 @@ struct EdgeSupportCache {
 fn build_edge_support_cache(
     sample: FrameSample<'_>,
     positions: &[i32],
-    is_row: bool,
-    direction: i32,
+    axis: (bool, i32),
     contrast: FrameContrast,
 ) -> Vec<EdgeSupportCache> {
+    let (is_row, direction) = axis;
     let across = if is_row {
         sample.dims[0]
     } else {
@@ -803,7 +803,7 @@ fn cached_edge_support(prefix: &[i32], span: [i32; 2]) -> f64 {
     let Some((&start_count, &end_count)) = prefix.get(start).zip(prefix.get(end)) else {
         return 0.0;
     };
-    f64::from(end_count - start_count) / f64::from(end - start)
+    f64::from(end_count - start_count) / f64::from(span[1] - span[0])
 }
 
 fn detect_dark_textured_frame_core(
@@ -820,29 +820,43 @@ fn detect_dark_textured_frame_core(
     let (rights, n_rights) = find_edge_candidates(sample, false, -1, contrast);
     let (tops, n_tops) = find_edge_candidates(sample, true, 1, contrast);
     let (bottoms, n_bottoms) = find_edge_candidates(sample, true, -1, contrast);
-    let left_support = build_edge_support_cache(sample, &lefts[..n_lefts], false, 1, contrast);
-    let right_support = build_edge_support_cache(sample, &rights[..n_rights], false, -1, contrast);
-    let top_support = build_edge_support_cache(sample, &tops[..n_tops], true, 1, contrast);
+    let left_support = build_edge_support_cache(sample, &lefts[..n_lefts], (false, 1), contrast);
+    let right_support =
+        build_edge_support_cache(sample, &rights[..n_rights], (false, -1), contrast);
+    let top_support = build_edge_support_cache(sample, &tops[..n_tops], (true, 1), contrast);
     let bottom_support =
-        build_edge_support_cache(sample, &bottoms[..n_bottoms], true, -1, contrast);
+        build_edge_support_cache(sample, &bottoms[..n_bottoms], (true, -1), contrast);
     let dims = [
         sample_dims[0],
         sample_dims[1],
         source_dims[0],
         source_dims[1],
     ];
+    best_dark_frame_quad(
+        pixels,
+        dims,
+        contrast,
+        [&left_support, &right_support, &top_support, &bottom_support],
+    )
+}
 
+fn best_dark_frame_quad(
+    pixels: &[u8],
+    dims: [i32; 4],
+    contrast: FrameContrast,
+    support: [&[EdgeSupportCache]; 4],
+) -> Option<CoreRect> {
+    let [left_support, right_support, top_support, bottom_support] = support;
     let mut best_score = 0.0f64;
     let mut best_rect: Option<CoreRect> = None;
-    for left in &left_support {
-        for right in &right_support {
-            for top in &top_support {
-                for bottom in &bottom_support {
+    for left in left_support {
+        for right in right_support {
+            for top in top_support {
+                for bottom in bottom_support {
                     let quad = [left.position, right.position, top.position, bottom.position];
                     if let Some((score, rect)) = score_dark_frame_quad(
                         pixels,
-                        dims,
-                        quad,
+                        (dims, quad),
                         contrast,
                         [&left.prefix, &right.prefix, &top.prefix, &bottom.prefix],
                     ) && score > best_score
@@ -859,11 +873,11 @@ fn detect_dark_textured_frame_core(
 
 fn score_dark_frame_quad(
     pixels: &[u8],
-    dims: [i32; 4],
-    quad: [i32; 4],
+    geometry: ([i32; 4], [i32; 4]),
     contrast: FrameContrast,
     support_prefixes: [&[i32]; 4],
 ) -> Option<(f64, CoreRect)> {
+    let (dims, quad) = geometry;
     let [w, h, _, _] = dims;
     let [left, right, top, bottom] = quad;
     let (cw, ch) = (right - left, bottom - top);

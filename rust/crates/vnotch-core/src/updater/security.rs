@@ -418,13 +418,7 @@ pub fn compute_sha256_hex(reader: &mut dyn Read) -> Result<String, VnCoreError> 
 /// Formats raw bytes as uppercase ASCII hex.
 #[must_use]
 pub fn encode_upper_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
+    crate::encode_hex_upper(bytes)
 }
 
 /// Persisted update check cache matching `UpdateService.CheckCache` (`SchemaVersion = 3`).
