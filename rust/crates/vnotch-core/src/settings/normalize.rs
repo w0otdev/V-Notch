@@ -164,6 +164,7 @@ fn normalize_extended_ranges(s: &mut NotchSettings, changed: &mut bool) {
     clamp_i32(&mut s.hover_collapse_delay, 100, 2000, changed);
     clamp_i32(&mut s.hover_zone_margin, 10, 100, changed);
     clamp_i32(&mut s.idle_auto_hide_delay, 1, 60000, changed);
+    clamp_f64(&mut s.idle_opacity, (0.0, 100.0, 100.0), changed);
     clamp_f64(&mut s.media_blur_brightness_boost, (0.0, 2.0, 2.0), changed);
     clamp_f64(&mut s.media_blur_dark_overlay, (0.0, 1.0, 0.0), changed);
     clamp_f64(&mut s.compact_expand_multiplier, (1.0, 1.6, 1.2), changed);
@@ -174,6 +175,7 @@ fn normalize_extended_ranges(s: &mut NotchSettings, changed: &mut bool) {
 }
 
 fn normalize_text_policies(s: &mut NotchSettings, changed: &mut bool) {
+    *changed |= s.normalize_notch_appearance();
     let control_center_order = normalize_control_center_order(&s.control_center_order);
     if s.control_center_order != control_center_order {
         s.control_center_order = control_center_order;
@@ -429,6 +431,7 @@ pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) ->
         return false;
     }
     match feature {
+        0 | 7 | 8 => true,
         1 => flags.enable_online_artwork_lookup,
         2 => flags.enable_online_lyrics,
         3 => flags.allow_online_subtitles,
@@ -440,7 +443,7 @@ pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) ->
         5 => flags.allow_online_weather,
         6 => flags.allow_online_ai,
         9 => flags.enable_currency_conversion,
-        _ => true,
+        _ => false,
     }
 }
 
@@ -528,5 +531,27 @@ mod tests {
         assert_eq!(clean_manual_city(&with_spaces), "A".repeat(98));
         let no_spaces = "B".repeat(150);
         assert_eq!(clean_manual_city(&no_spaces), "B".repeat(100));
+    }
+
+    #[test]
+    fn network_privacy_allows_known_online_features_and_fails_closed_on_unknown() {
+        let flags = NetworkPrivacyFlags {
+            enable_local_only_mode: false,
+            enable_online_artwork_lookup: true,
+            enable_online_lyrics: true,
+            allow_online_subtitles: true,
+            allow_online_canvas: true,
+            enable_spotify_canvas: true,
+            canvas_consent_accepted: true,
+            allow_online_weather: true,
+            allow_online_ai: true,
+            enable_currency_conversion: true,
+        };
+        assert!(network_privacy_allows(0, flags));
+        assert!(network_privacy_allows(7, flags));
+        assert!(network_privacy_allows(8, flags));
+        assert!(!network_privacy_allows(-1, flags));
+        assert!(!network_privacy_allows(10, flags));
+        assert!(!network_privacy_allows(99, flags));
     }
 }

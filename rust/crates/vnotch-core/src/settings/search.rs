@@ -1,5 +1,8 @@
 //! Settings search normalization, synonym/acronym/fuzzy scoring, and batch ranking.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use super::normalize::trim_unicode_whitespace;
 use super::unicode_tables::{is_combining_mark, is_letter_or_digit, push_compat_folded};
 use crate::error::VnCoreError;
@@ -359,10 +362,68 @@ struct BatchEvalState<'a, 'q> {
     exact_ctx: QueryContext<'q>,
     fuzzy_ctx: QueryContext<'q>,
     scratch: Vec<&'a str>,
-    title_matches: Vec<SearchMatchResult>,
-    exact_matches: Vec<SearchMatchResult>,
-    fuzzy_title_matches: Vec<SearchMatchResult>,
-    fuzzy_matches: Vec<SearchMatchResult>,
+    title_matches: TopMatches,
+    exact_matches: TopMatches,
+    fuzzy_title_matches: TopMatches,
+    fuzzy_matches: TopMatches,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorstMatch(SearchMatchResult);
+
+impl Ord for WorstMatch {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .0
+            .score
+            .cmp(&self.0.score)
+            .then_with(|| self.0.row_index.cmp(&other.0.row_index))
+    }
+}
+
+impl PartialOrd for WorstMatch {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct TopMatches {
+    heap: BinaryHeap<WorstMatch>,
+    cap: usize,
+}
+
+impl TopMatches {
+    fn with_capacity(cap: usize, initial_capacity: usize) -> Self {
+        Self {
+            heap: BinaryHeap::with_capacity(initial_capacity.min(cap)),
+            cap,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
+    fn push(&mut self, candidate: SearchMatchResult) {
+        let candidate = WorstMatch(candidate);
+        if self.heap.len() < self.cap {
+            self.heap.push(candidate);
+        } else if self.heap.peek().is_some_and(|worst| candidate < *worst) {
+            // The worst retained row stays at the root, keeping capped insertion at O(log K).
+            self.heap.pop();
+            self.heap.push(candidate);
+        }
+    }
+
+    fn into_sorted_vec(self) -> Vec<SearchMatchResult> {
+        let mut matches: Vec<SearchMatchResult> = self.heap.into_iter().map(|m| m.0).collect();
+        matches.sort_unstable_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.row_index.cmp(&b.row_index))
+        });
+        matches
+    }
 }
 
 fn run_exact_then_fuzzy(
@@ -383,29 +444,26 @@ fn run_exact_then_fuzzy(
             ..exact_ctx
         },
         scratch: Vec::with_capacity(64),
-        title_matches: Vec::with_capacity(32),
-        exact_matches: Vec::with_capacity(rows.len().min(MAX_BATCH_MATCHES)),
-        fuzzy_title_matches: Vec::with_capacity(32),
-        fuzzy_matches: Vec::with_capacity(32),
+        title_matches: TopMatches::with_capacity(MAX_BATCH_MATCHES, 32),
+        exact_matches: TopMatches::with_capacity(
+            MAX_BATCH_MATCHES,
+            rows.len().min(MAX_BATCH_MATCHES),
+        ),
+        fuzzy_title_matches: TopMatches::with_capacity(MAX_BATCH_MATCHES, 32),
+        fuzzy_matches: TopMatches::with_capacity(MAX_BATCH_MATCHES, 32),
     };
     for (idx, span) in rows.iter().enumerate() {
         eval_single_row(idx, span_row(arena, span), &mut st);
     }
-    let mut matches = if !st.title_matches.is_empty() {
-        st.title_matches
+    if !st.title_matches.is_empty() {
+        st.title_matches.into_sorted_vec()
     } else if !st.exact_matches.is_empty() {
-        st.exact_matches
+        st.exact_matches.into_sorted_vec()
     } else if !st.fuzzy_title_matches.is_empty() {
-        st.fuzzy_title_matches
+        st.fuzzy_title_matches.into_sorted_vec()
     } else {
-        st.fuzzy_matches
-    };
-    matches.sort_unstable_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.row_index.cmp(&b.row_index))
-    });
-    matches
+        st.fuzzy_matches.into_sorted_vec()
+    }
 }
 
 fn span_row<'a>(arena: &'a str, span: &SearchRowSpan) -> NormalizedRow<'a> {
@@ -511,20 +569,8 @@ fn eval_fuzzy_row(
     }
 }
 
-fn push_match(out: &mut Vec<SearchMatchResult>, row_index: usize, score: i32) {
-    if out.len() < MAX_BATCH_MATCHES {
-        out.push(SearchMatchResult { row_index, score });
-        return;
-    }
-    // The cap must not discard a better result just because its row was indexed later.
-    if let Some((worst_index, worst)) = out.iter().enumerate().min_by(|(_, a), (_, b)| {
-        a.score
-            .cmp(&b.score)
-            .then_with(|| b.row_index.cmp(&a.row_index))
-    }) && score > worst.score
-    {
-        out[worst_index] = SearchMatchResult { row_index, score };
-    }
+fn push_match(out: &mut TopMatches, row_index: usize, score: i32) {
+    out.push(SearchMatchResult { row_index, score });
 }
 
 fn slice_arena(arena: &str, offset: usize, len: usize) -> &str {

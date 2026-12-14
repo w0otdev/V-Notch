@@ -46,7 +46,7 @@ internal sealed unsafe partial class MediaEventsSafeHandle : VNotchSafeHandle
         return new MediaEventsSafeHandle(checked((nint)rawHandle));
     }
 
-    internal List<(string Kind, JsonElement Root)> DrainEvents(uint maxEvents = DefaultMaxEvents)
+    internal IReadOnlyList<(string Kind, JsonElement Root)> DrainEvents(uint maxEvents = DefaultMaxEvents)
     {
         ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
         bool addedRef = false;
@@ -91,29 +91,30 @@ internal sealed unsafe partial class MediaEventsSafeHandle : VNotchSafeHandle
         }
     }
 
-    private static List<(string Kind, JsonElement Root)> ParseEvents(ReadOnlySpan<byte> utf8)
+    internal static IReadOnlyList<(string Kind, JsonElement Root)> ParseEvents(ReadOnlySpan<byte> utf8)
     {
         if (utf8.IsEmpty || utf8.SequenceEqual("[]"u8))
         {
             return [];
         }
 
-        var reader = new Utf8JsonReader(utf8);
-        using JsonDocument doc = JsonDocument.ParseValue(ref reader);
-        if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+        // Parse owns a managed copy, so subscriber elements survive the native
+        // buffer release without cloning every event in the batch.
+        var batch = JsonElement.Parse(utf8);
+        if (batch.ValueKind != JsonValueKind.Array || batch.GetArrayLength() == 0)
         {
             return [];
         }
 
-        var result = new List<(string Kind, JsonElement Root)>(doc.RootElement.GetArrayLength());
-        foreach (JsonElement item in doc.RootElement.EnumerateArray())
+        var result = new List<(string Kind, JsonElement Root)>(batch.GetArrayLength());
+        foreach (JsonElement item in batch.EnumerateArray())
         {
             string? kind = item.TryGetProperty("kind", out JsonElement kindProp)
                 ? kindProp.GetString()
                 : null;
             if (!string.IsNullOrEmpty(kind))
             {
-                result.Add((kind, item.Clone()));
+                result.Add((kind, item));
             }
         }
 

@@ -28,6 +28,7 @@ public partial class ConfirmationDialog : Window
 
     public bool Confirmed { get; private set; }
     private bool _isClosing = false;
+    private UiScheduledTimer? _closeFallbackTimer;
 
     private const string DefaultTitleKey = "dialog.confirm.title";
     private const string ConfirmKey = "dialog.confirm";
@@ -37,6 +38,37 @@ public partial class ConfirmationDialog : Window
     private const string TrashIconPathData = "M410.886,43.93H301.533C299.778,19.793,280.576,0.093,256.005,0c-24.598,0.093-43.8,19.793-45.556,43.93H101.115c-22.787,0-41.407,18.628-41.407,41.398v1.792v15.543v14.822c0,5.692,4.648,10.35,10.34,10.35h0.674l23.859,342.87C96.152,493.408,116.075,512,138.853,512h75.745c22.76,0,60.027,0,82.814,0h75.726c22.769,0,42.701-18.592,44.281-41.296l23.84-342.87h0.675c5.702,0,10.358-4.658,10.358-10.35v-14.822V87.12v-1.792C452.292,62.558,433.654,43.93,410.886,43.93z";
     private const string WarningFilledPathData = "M12,1.67 C12.955,1.67 13.845,2.137 14.39,2.917 L14.495,3.077 L22.609,16.625 C23.63,18.33 22.4,20.99 20.302,21 L4.077,21 C1.979,20.99 0.749,18.33 1.77,16.625 L9.88,3.087 C10.425,2.137 11.315,1.67 12,1.67 Z M12.01,15 L11.883,15.007 A1,1 0 0,0 12.01,17 A1,1 0 0,0 12.01,15 Z M12,8 A1,1 0 0,0 11.007,8.883 L11,9 L11,13 A1,1 0 0,0 13,13 L13,9 A1,1 0 0,0 12,8 Z";
     private const string QuestionFilledPathData = "M12,2 C6.48,2 2,6.48 2,12 C2,17.52 6.48,22 12,22 C17.52,22 22,17.52 22,12 C22,6.48 17.52,2 12,2 Z M12,18.2 A1.2,1.2 0 1,1 12,15.8 A1.2,1.2 0 1,1 12,18.2 Z M13.07,13.25 C12.92,13.48 12.85,13.74 12.85,14.1 L12.85,14.35 L11.1,14.35 L11.1,13.95 C11.1,13.05 11.4,12.42 12.16,11.82 L12.76,11.35 C13.24,10.97 13.52,10.56 13.52,10.02 C13.52,9.16 12.86,8.55 11.9,8.55 C10.98,8.55 10.34,9.08 10.17,9.96 L8.48,9.65 C8.78,7.96 10.14,6.9 11.96,6.9 C13.94,6.9 15.32,8.08 15.32,9.88 C15.32,11.02 14.77,11.84 13.86,12.53 L13.41,12.87 C13.25,13 13.14,13.13 13.07,13.25 Z";
+    private const string ErrorIconPathData = "M12,2 C6.48,2 2,6.48 2,12 C2,17.52 6.48,22 12,22 C17.52,22 22,17.52 22,12 C22,6.48 17.52,2 12,2 Z M15,9 L9,15 M9,9 L15,15";
+    private const string InfoIconPathData = "M12,2 C6.48,2 2,6.48 2,12 C2,17.52 6.48,22 12,22 C17.52,22 22,17.52 22,12 C22,6.48 17.52,2 12,2 Z M12,7 L12,7.01 M12,11 L12,17";
+
+    private static readonly SolidColorBrush ErrorIconStrokeBrush = CreateFrozenBrush(Color.FromRgb(217, 56, 58));
+    private static readonly Geometry WarningIconGeometry = CreateFrozenGeometry(WarningFilledPathData);
+    private static readonly Geometry TrashIconGeometry = CreateFrozenGeometry(TrashIconPathData);
+    private static readonly Geometry QuestionIconGeometry = CreateFrozenGeometry(QuestionFilledPathData);
+    private static readonly Geometry ErrorIconGeometry = CreateFrozenGeometry(ErrorIconPathData);
+    private static readonly Geometry InfoIconGeometry = CreateFrozenGeometry(InfoIconPathData);
+    private static readonly ExponentialEase CloseEaseIn = CreateFrozenCloseEaseIn();
+
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Geometry CreateFrozenGeometry(string data)
+    {
+        var geometry = Geometry.Parse(data);
+        geometry.Freeze();
+        return geometry;
+    }
+
+    private static ExponentialEase CreateFrozenCloseEaseIn()
+    {
+        var ease = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 6 };
+        ease.Freeze();
+        return ease;
+    }
 
     public readonly record struct DialogOptions(
         string Title = "",
@@ -170,31 +202,31 @@ public partial class ConfirmationDialog : Window
                 DialogIconPath.Fill = VNotch.Services.UiPalette.PrimaryBrush;
                 DialogIconPath.Stroke = null;
                 DialogIconPath.StrokeThickness = 0;
-                DialogIconPath.Data = Geometry.Parse(WarningFilledPathData);
+                DialogIconPath.Data = WarningIconGeometry;
                 break;
 
             case DialogIcon.Trash:
                 DialogIconPath.Fill = VNotch.Services.UiPalette.PrimaryBrush;
                 DialogIconPath.Stroke = null;
                 DialogIconPath.StrokeThickness = 0;
-                DialogIconPath.Data = Geometry.Parse(TrashIconPathData);
+                DialogIconPath.Data = TrashIconGeometry;
                 break;
 
             case DialogIcon.Question:
                 DialogIconPath.Fill = VNotch.Services.UiPalette.PrimaryBrush;
                 DialogIconPath.Stroke = null;
                 DialogIconPath.StrokeThickness = 0;
-                DialogIconPath.Data = Geometry.Parse(QuestionFilledPathData);
+                DialogIconPath.Data = QuestionIconGeometry;
                 break;
 
             case DialogIcon.Error:
                 DialogIconPath.Fill = null;
-                DialogIconPath.Stroke = new SolidColorBrush(Color.FromRgb(217, 56, 58));
+                DialogIconPath.Stroke = ErrorIconStrokeBrush;
                 DialogIconPath.StrokeThickness = 2;
                 DialogIconPath.StrokeStartLineCap = PenLineCap.Round;
                 DialogIconPath.StrokeEndLineCap = PenLineCap.Round;
                 DialogIconPath.StrokeLineJoin = PenLineJoin.Round;
-                DialogIconPath.Data = Geometry.Parse("M12,2 C6.48,2 2,6.48 2,12 C2,17.52 6.48,22 12,22 C17.52,22 22,17.52 22,12 C22,6.48 17.52,2 12,2 Z M15,9 L9,15 M9,9 L15,15");
+                DialogIconPath.Data = ErrorIconGeometry;
                 break;
 
             default:
@@ -204,7 +236,7 @@ public partial class ConfirmationDialog : Window
                 DialogIconPath.StrokeStartLineCap = PenLineCap.Round;
                 DialogIconPath.StrokeEndLineCap = PenLineCap.Round;
                 DialogIconPath.StrokeLineJoin = PenLineJoin.Round;
-                DialogIconPath.Data = Geometry.Parse("M12,2 C6.48,2 2,6.48 2,12 C2,17.52 6.48,22 12,22 C17.52,22 22,17.52 22,12 C22,6.48 17.52,2 12,2 Z M12,7 L12,7.01 M12,11 L12,17");
+                DialogIconPath.Data = InfoIconGeometry;
                 break;
         }
     }
@@ -253,7 +285,7 @@ public partial class ConfirmationDialog : Window
             return;
         }
 
-        var easeIn = new ExponentialEase { EasingMode = EasingMode.EaseIn, Exponent = 6 };
+        var easeIn = CloseEaseIn;
         var dur = TimeSpan.FromMilliseconds(180);
         int fps = AnimationConfig.TargetFps;
 
@@ -267,18 +299,19 @@ public partial class ConfirmationDialog : Window
         Timeline.SetDesiredFrameRate(transY, fps);
         Timeline.SetDesiredFrameRate(opacity, fps);
 
+        StopCloseFallbackTimer();
         var fallbackTimer = new UiScheduledTimer
         {
             Interval = TimeSpan.FromMilliseconds(250)
         };
+        _closeFallbackTimer = fallbackTimer;
 
         bool closed = false;
         void SafeClose()
         {
             if (closed) return;
             closed = true;
-            fallbackTimer.Stop();
-            fallbackTimer.Dispose();
+            StopCloseFallbackTimer();
             Close();
         }
 
@@ -295,6 +328,20 @@ public partial class ConfirmationDialog : Window
         CardScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleY);
         CardTranslate.BeginAnimation(TranslateTransform.YProperty, transY);
         DialogCard.BeginAnimation(UIElement.OpacityProperty, opacity);
+    }
+
+    private void StopCloseFallbackTimer()
+    {
+        if (_closeFallbackTimer == null) return;
+        _closeFallbackTimer.Stop();
+        _closeFallbackTimer.Dispose();
+        _closeFallbackTimer = null;
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        StopCloseFallbackTimer();
+        base.OnClosed(e);
     }
 
     private void Window_Closing(object sender, CancelEventArgs e)

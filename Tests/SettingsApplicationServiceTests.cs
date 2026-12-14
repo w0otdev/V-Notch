@@ -30,12 +30,13 @@ public sealed class SettingsApplicationServiceTests
         Assert.Equal(new[] { "privacy", "clipboard", "usage", "translation", "weather", "canvas" }, order);
         Assert.True(changes.Weather);
         Assert.True(changes.Canvas);
-        Assert.False(changes.Subtitles);
+        Assert.True(changes.Subtitles);
         Assert.Equal("Da Nang", next.ManualCity);
         order.Clear();
         changes = SettingsApplicationService.ApplyRuntimeSettings(next, next, targets);
         Assert.False(changes.Weather);
         Assert.False(changes.Canvas);
+        Assert.False(changes.Subtitles);
         Assert.DoesNotContain("weather", order);
         Assert.DoesNotContain("canvas", order);
     }

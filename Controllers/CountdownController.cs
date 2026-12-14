@@ -21,7 +21,7 @@ public sealed class CountdownController : IDisposable
     private readonly IDisposable _subscription;
 
     private long _runSeq;
-    private int _tickPending;
+    private long _pendingTickRun;
     private bool _hasFiredCompletedForRun;
     private bool _disposed;
 
@@ -41,7 +41,7 @@ public sealed class CountdownController : IDisposable
             SyncSnapshot(snap);
         }
 
-        _subscription = _channel.Subscribe(OnSessionEvent);
+        _subscription = _channel.Subscribe(OnSessionEvent, requireBackgroundPump: false);
     }
 
     public event EventHandler<CountdownCompletedEventArgs>? Completed;
@@ -64,10 +64,10 @@ public sealed class CountdownController : IDisposable
         }
 
         Interlocked.Increment(ref _runSeq);
-        Volatile.Write(ref _tickPending, 0);
         _hasFiredCompletedForRun = false;
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpStart);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} started ({_viewModel.Duration})");
     }
 
@@ -81,12 +81,9 @@ public sealed class CountdownController : IDisposable
         Interlocked.Increment(ref _runSeq);
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpPause);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} paused (Remaining: {_viewModel.Remaining})");
-        if (snap.CompletedEdge != 0 && !_hasFiredCompletedForRun)
-        {
-            _hasFiredCompletedForRun = true;
-            TriggerCompleted(snap.ActiveRunId);
-        }
+        CompleteIfNeeded(snap);
     }
 
     public void Resume()
@@ -97,9 +94,9 @@ public sealed class CountdownController : IDisposable
         }
 
         Interlocked.Increment(ref _runSeq);
-        Volatile.Write(ref _tickPending, 0);
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpResume);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         RuntimeLog.Log(LogTag, $"Countdown run #{snap.ActiveRunId} resumed");
     }
 
@@ -111,10 +108,10 @@ public sealed class CountdownController : IDisposable
         }
 
         Interlocked.Increment(ref _runSeq);
-        Volatile.Write(ref _tickPending, 0);
         _hasFiredCompletedForRun = false;
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(M05Native.CountdownOpReset);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         RuntimeLog.Log(LogTag, $"Countdown reset (Duration: {_viewModel.Duration})");
     }
 
@@ -141,12 +138,12 @@ public sealed class CountdownController : IDisposable
         }
 
         Interlocked.Increment(ref _runSeq);
-        Volatile.Write(ref _tickPending, 0);
         _hasFiredCompletedForRun = false;
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(
             M05Native.CountdownOpSetCustomTicks,
             duration.Ticks);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         return true;
     }
 
@@ -160,16 +157,22 @@ public sealed class CountdownController : IDisposable
         M05Native.VnCountdownSnapshotPod snap = _handle.Command(
             M05Native.CountdownOpTick,
             nowTicks ?? 0);
+        long sequence = Volatile.Read(ref _runSeq);
         SyncSnapshot(snap);
+        _channel.SetBackgroundPumpEnabled(snap.IsRunning != 0);
         Tick?.Invoke(this, EventArgs.Empty);
-        if (snap.CompletedEdge != 0 && !_hasFiredCompletedForRun)
-        {
-            _hasFiredCompletedForRun = true;
-            TriggerCompleted(snap.ActiveRunId);
-            return true;
-        }
+        return !_disposed && sequence == Volatile.Read(ref _runSeq) && CompleteIfNeeded(snap);
+    }
 
-        return false;
+    private bool CompleteIfNeeded(in M05Native.VnCountdownSnapshotPod snap)
+    {
+        // The native worker may have consumed the edge while a UI tick was queued.
+        if (_hasFiredCompletedForRun || (snap.CompletedEdge == 0 && (snap.IsRunning != 0 || snap.RemainingTicks != 0)))
+            return false;
+
+        _hasFiredCompletedForRun = true;
+        TriggerCompleted(snap.ActiveRunId);
+        return true;
     }
 
     public void Dispose()
@@ -194,24 +197,13 @@ public sealed class CountdownController : IDisposable
         }
 
         long scheduledSeq = Volatile.Read(ref _runSeq);
-        if (Interlocked.CompareExchange(ref _tickPending, 1, 0) != 0)
-        {
-            return;
-        }
+        if (Interlocked.Exchange(ref _pendingTickRun, scheduledSeq) == scheduledSeq) return;
 
         _runOnUi(() =>
         {
-            try
-            {
-                if (!_disposed && Volatile.Read(ref _runSeq) == scheduledSeq)
-                {
-                    Advance();
-                }
-            }
-            finally
-            {
-                Volatile.Write(ref _tickPending, 0);
-            }
+            if (_disposed || Volatile.Read(ref _runSeq) != scheduledSeq) return;
+            Interlocked.CompareExchange(ref _pendingTickRun, 0, scheduledSeq);
+            Advance();
         });
     }
 

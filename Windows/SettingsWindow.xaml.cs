@@ -253,6 +253,7 @@ public partial class SettingsWindow : Window
     {
         _isLoadingSettings = true;
         LoadAccentColor();
+        LoadNotchAppearance();
 
         WidthSlider.Value = _settings.Width;
         DynamicIslandWidthSlider.Value = _settings.DynamicIslandWidth;
@@ -319,7 +320,6 @@ public partial class SettingsWindow : Window
         IdleAutoHideDelaySlider.Value = Math.Max(IdleAutoHideDelaySlider.Minimum, _settings.IdleAutoHideDelay / 1000.0);
         IdleAutoHideDelaySlider.IsEnabled = _settings.EnableIdleAutoHide;
         IdleAutoHideDelaySlider.Opacity = _settings.EnableIdleAutoHide ? 1.0 : 0.4;
-        MusicNotifyCheck.IsChecked = _settings.ShowMusicNotifications;
         SystemNotifyCheck.IsChecked = _settings.ShowSystemNotifications;
         AutoDismissNotifyCheck.IsChecked = _settings.AutoDismissNotifications;
         bool autoDismissEnabled = _settings.ShowSystemNotifications && _settings.AutoDismissNotifications;
@@ -342,10 +342,6 @@ public partial class SettingsWindow : Window
         LoadControlCenterOrder();
         PopulateBatterySources(preserveSelection: false);
         UpdateControlCenterOptions();
-        HideCameraCheck.Content = Loc.Get("settings.hideCamera");
-        HideCameraHint.Text = Loc.Get("settings.hideCamera.hint");
-        ClipboardHotkeyLabel.Text = Loc.Get("settings.clipboardHotkey");
-        ClipboardHotkeyHint.Text = _clipboardHotkeyError?.Invoke() ?? Loc.Get("settings.clipboardHotkey.hint");
         HideCameraCheck.IsChecked = _settings.HideCamera;
         ClipboardHotkeyBox.Text = _settings.ClipboardHotkey;
         LoadTrayAdvanced(_settings);
@@ -408,6 +404,7 @@ public partial class SettingsWindow : Window
         InvalidateSearchIndex();
         if (!fromLoad) PopulateBatterySources();
         LocalizeAccentColor();
+        LocalizeNotchAppearance();
         LocalizeTrayAdvanced();
         LocalizedPresentation.Apply(this);
 
@@ -618,7 +615,7 @@ public partial class SettingsWindow : Window
         CameraHint.Text = Loc.Get("settings.camera.hint");
         VisualizerAudioLabel.Text = Loc.Get("settings.visualizerAudio");
         VisualizerAudioHint.Text = Loc.Get("settings.visualizerAudio.hint");
-        if (IsLoaded)
+        if (IsLoaded && _deviceDiscoveryStarted)
             Dispatcher.BeginInvoke(new Action(() => LoadVisualizerAudioDevices().SafeFireAndForget("SETTINGS-VIS-AUDIO")), DispatcherPriority.Background);
         else if (!fromLoad)
             SetVisualizerAudioDevicePlaceholder();
@@ -646,8 +643,6 @@ public partial class SettingsWindow : Window
         HideOnExclusiveFullscreenHint.Text = Loc.Get("settings.hideExclusiveFs.hint");
         HideOnWindowedFullscreenCheck.Content = Loc.Get("settings.hideWindowedFs");
         HideOnWindowedFullscreenHint.Text = Loc.Get("settings.hideWindowedFs.hint");
-        MusicNotifyCheck.Content = Loc.Get("settings.musicNotify");
-        MusicNotifyHint.Text = Loc.Get("settings.musicNotify.hint");
         SystemNotifyCheck.Content = Loc.Get("settings.systemNotify");
         SystemNotifyHint.Text = Loc.Get("settings.systemNotify.hint");
         AutoDismissNotifyCheck.Content = Loc.Get("settings.autoDismissNotify");
@@ -1049,8 +1044,8 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            RuntimeLog.Error("PRIVACY-CLEAR", ex.Message);
-            MessageBox.Show(this, Loc.Get("error.unexpected", ex.Message), Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            RuntimeLog.Error("PRIVACY-CLEAR", ex.GetType().Name);
+            MessageBox.Show(this, Loc.Get("error.unexpected", string.Empty), Title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -1066,8 +1061,8 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            RuntimeLog.Error("PRIVACY-CLEAR", ex.Message);
-            MessageBox.Show(this, Loc.Get("error.unexpected", ex.Message), Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            RuntimeLog.Error("PRIVACY-CLEAR", ex.GetType().Name);
+            MessageBox.Show(this, Loc.Get("error.unexpected", string.Empty), Title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 

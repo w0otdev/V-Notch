@@ -29,10 +29,18 @@ public partial class MainWindow
         CheckForUpdatesAsync().SafeFireAndForget("UPDATER");
     }
 
+    private int _pendingUpdateChecks;
+
     private void OnUpdateCheckCompleted(object? sender, UpdateInfo? updateInfo)
     {
+        // The service raises this event before its check task returns. The awaited
+        // path below owns those results and validates their original channel.
+        if (System.Threading.Volatile.Read(ref _pendingUpdateChecks) != 0) return;
+        int generation = System.Threading.Volatile.Read(ref _updateCheckGeneration);
         Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
         {
+            if (_cleanedUp || generation != _updateCheckGeneration) return;
+            if (updateInfo?.CheckedWithPrereleases is bool channel && channel != _settings.IncludePrereleaseUpdates) return;
             SetAvailableUpdate(updateInfo);
         }));
     }
@@ -82,6 +90,7 @@ public partial class MainWindow
         if (_updateService == null || _isUpdateInstalling || !_settings.AutoCheckUpdates || _settings.EnableLocalOnlyMode)
             return;
 
+        System.Threading.Interlocked.Increment(ref _pendingUpdateChecks);
         try
         {
             bool includePrereleases = _settings.IncludePrereleaseUpdates;
@@ -90,7 +99,7 @@ public partial class MainWindow
             // A later manual/timer check owns the UI state. Never let an older
             // response overwrite it, or alter the notification during install.
             if (generation != System.Threading.Volatile.Read(ref _updateCheckGeneration) ||
-                _isUpdateInstalling || includePrereleases != _settings.IncludePrereleaseUpdates)
+                _cleanedUp || _isUpdateInstalling || includePrereleases != _settings.IncludePrereleaseUpdates)
             {
                 return;
             }
@@ -100,6 +109,10 @@ public partial class MainWindow
         catch (Exception ex)
         {
             RuntimeLog.Warn("UPDATE", $"Background update check failed: {ex.Message}");
+        }
+        finally
+        {
+            System.Threading.Interlocked.Decrement(ref _pendingUpdateChecks);
         }
     }
 
@@ -314,6 +327,7 @@ public partial class MainWindow
 
         var downloadProgress = new Progress<double>(p =>
         {
+            if (_cleanedUp) return;
             if (p < 0)
             {
                 updateProgressWindow.SetIndeterminate(Loc.Get("update.downloading"));
@@ -329,6 +343,12 @@ public partial class MainWindow
         try
         {
             var installed = await _updateService.DownloadAndInstallUpdateAsync(_availableUpdate, downloadProgress, CancellationToken.None);
+            if (_cleanedUp)
+            {
+                try { updateProgressWindow.Close(); } catch (InvalidOperationException) { }
+                _isUpdateInstalling = false;
+                return;
+            }
 
             if (!installed)
             {
@@ -348,8 +368,9 @@ public partial class MainWindow
         catch (Exception ex)
         {
             RuntimeLog.Error("UPDATER", ex, "Update installation failed");
-            updateProgressWindow.Close();
+            try { updateProgressWindow.Close(); } catch (InvalidOperationException) { }
             _isUpdateInstalling = false;
+            if (_cleanedUp) return;
             UpdateNotificationButton.Tag = Loc.Get(LocKeyUpdateVersion, _availableUpdate?.Version?.ToString() ?? "-");
             UpdateNotificationButton.Cursor = Cursors.Hand;
             UpdateNotificationButton.Opacity = 1.0;

@@ -680,6 +680,33 @@ fn try_parse_timed_word_line(
     finalize_timed_word_line(i64::from(line_start_ms) * TICKS_PER_MS, &text, words)
 }
 
+fn append_timed_word_segment(
+    text: &mut String,
+    text_utf16_len: &mut usize,
+    words: &mut Vec<ParsedLyricWord>,
+    ctx: (i32, i32, i32, bool, &str),
+) -> bool {
+    let (line_start_ms, w_time_ms, w_dur_ms, word_times_relative, word_sv) = ctx;
+    let word_offset = text.len();
+    let add_len = utf16_unit_len(word_sv);
+    if *text_utf16_len + add_len > MAX_LINE_UTF16_UNITS {
+        return false;
+    }
+    *text_utf16_len += add_len;
+    text.push_str(word_sv);
+    if !word_sv.is_empty() && words.len() < MAX_WORDS_PER_LINE {
+        let (word_start_ticks, word_end_ticks) =
+            compute_word_ticks(line_start_ms, w_time_ms, w_dur_ms, word_times_relative);
+        words.push(ParsedLyricWord {
+            start_ticks: word_start_ticks,
+            end_ticks: word_end_ticks,
+            utf8_offset: u32::try_from(word_offset).unwrap_or(u32::MAX),
+            utf8_len: u32::try_from(word_sv.len()).unwrap_or(u32::MAX),
+        });
+    }
+    true
+}
+
 fn parse_timed_word_body(
     mut rest: &str,
     line_start_ms: i32,
@@ -687,35 +714,25 @@ fn parse_timed_word_body(
     word_times_relative: bool,
 ) -> Option<(String, Vec<ParsedLyricWord>)> {
     let (open_tag, close_tag) = tags;
-    let mut text = String::new();
-    let mut words = Vec::new();
+    let (mut text, mut text_utf16_len, mut words) = (String::new(), 0usize, Vec::new());
     while !rest.is_empty() {
         if rest.starts_with(open_tag)
             && let Some((consumed, w_time_ms, w_dur_ms, word_sv)) =
                 parse_timed_word_segment(rest, open_tag, close_tag)
         {
-            let word_offset = text.len();
-            if text.encode_utf16().count() + word_sv.encode_utf16().count() > MAX_LINE_UTF16_UNITS {
+            let ctx = (line_start_ms, w_time_ms, w_dur_ms, word_times_relative, word_sv);
+            if !append_timed_word_segment(&mut text, &mut text_utf16_len, &mut words, ctx) {
                 return None;
-            }
-            text.push_str(word_sv);
-            if !word_sv.is_empty() && words.len() < MAX_WORDS_PER_LINE {
-                let (word_start_ticks, word_end_ticks) =
-                    compute_word_ticks(line_start_ms, w_time_ms, w_dur_ms, word_times_relative);
-                words.push(ParsedLyricWord {
-                    start_ticks: word_start_ticks,
-                    end_ticks: word_end_ticks,
-                    utf8_offset: u32::try_from(word_offset).unwrap_or(u32::MAX),
-                    utf8_len: u32::try_from(word_sv.len()).unwrap_or(u32::MAX),
-                });
             }
             rest = &rest[consumed..];
             continue;
         }
         let ch = rest.chars().next()?;
-        if text.encode_utf16().count() + ch.len_utf16() > MAX_LINE_UTF16_UNITS {
+        let ch_len = ch.len_utf16();
+        if text_utf16_len + ch_len > MAX_LINE_UTF16_UNITS {
             return None;
         }
+        text_utf16_len += ch_len;
         text.push(ch);
         rest = &rest[ch.len_utf8()..];
     }
@@ -755,8 +772,8 @@ fn compute_word_ticks(
         (word_start_ms * TICKS_PER_MS, word_end_ms * TICKS_PER_MS)
     } else {
         let word_start_ticks = i64::from(w_time_ms) * TICKS_PER_MS;
-        let end_ms = w_time_ms.wrapping_add(clamped_dur);
-        let raw_end_ticks = i64::from(end_ms) * TICKS_PER_MS;
+        let end_ms = i64::from(w_time_ms).saturating_add(i64::from(clamped_dur));
+        let raw_end_ticks = end_ms.saturating_mul(TICKS_PER_MS);
         (word_start_ticks, raw_end_ticks.max(word_start_ticks))
     }
 }
@@ -1582,5 +1599,29 @@ mod tests {
                 prop_assert!(text.is_char_boundary(end));
             }
         }
+    }
+
+    #[test]
+    fn compute_word_ticks_saturates_without_i32_wraparound() {
+        let (start, end) = compute_word_ticks(0, i32::MAX - 5, 100, false);
+        assert_eq!(start, i64::from(i32::MAX - 5) * TICKS_PER_MS);
+        assert!(end > start);
+    }
+
+    #[test]
+    fn timed_word_body_enforces_exact_utf16_unit_limit_including_surrogates() {
+        let exact_ascii = format!("[1000,500](1000,500){}", "a".repeat(MAX_LINE_UTF16_UNITS));
+        let parsed = parse_lyrics(exact_ascii.as_bytes(), false, LyricFormatKind::NetEaseYrc).unwrap();
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.line_text(&parsed.lines[0]).len(), MAX_LINE_UTF16_UNITS);
+
+        // Surrogate pair '🎵' takes 2 UTF-16 code units; 4094 + 2 = 4096 fits, +1 overflows.
+        let exact_surrogate = format!("[1000,500](1000,500){}🎵", "a".repeat(MAX_LINE_UTF16_UNITS - 2));
+        let ok = parse_lyrics(exact_surrogate.as_bytes(), false, LyricFormatKind::NetEaseYrc).unwrap();
+        assert_eq!(ok.lines.len(), 1);
+
+        let over_surrogate = format!("[1000,500](1000,500){}🎵", "a".repeat(MAX_LINE_UTF16_UNITS - 1));
+        let rejected = parse_lyrics(over_surrogate.as_bytes(), false, LyricFormatKind::NetEaseYrc).unwrap();
+        assert_eq!(rejected.lines, [] as [ParsedLyricLine; 0]);
     }
 }

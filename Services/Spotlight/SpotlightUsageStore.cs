@@ -8,11 +8,13 @@ namespace VNotch.Services.Spotlight;
 internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
 {
     private readonly object _flushGate = new();
+    private readonly object _disposeGate = new();
     private readonly SemaphoreSlim _ioGate = new(1, 1);
     private readonly SpotlightSearchService? _sharedService;
     private readonly string _usagePath;
     private SpotlightEngineHandle? _standaloneEngine;
     private Task _pendingFlush = Task.CompletedTask;
+    private Task? _disposeTask;
     private long _generation;
     private bool _clearedSinceLaunch;
     private volatile bool _enabled = true;
@@ -51,29 +53,7 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
         set
         {
             _enabled = value;
-            if (Volatile.Read(ref _disposeRequested) != 0)
-            {
-                return;
-            }
-
-            try
-            {
-                _ioGate.Wait();
-                try
-                {
-                    if (!_disposed)
-                    {
-                        GetActiveEngine()?.UsageCommand(M09Native.UsageOpSetEnabled, value);
-                    }
-                }
-                finally
-                {
-                    _ioGate.Release();
-                }
-            }
-            catch (ObjectDisposedException)
-            {
-            }
+            EnqueueIoWork(() => GetActiveEngine()?.UsageCommand(M09Native.UsageOpSetEnabled, value));
         }
     }
 
@@ -84,72 +64,53 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
             return;
         }
 
-        try
+        string payload = SerializeLaunchPayload(item, query);
+        lock (_flushGate)
         {
-            _ioGate.Wait();
-        }
-        catch (ObjectDisposedException)
-        {
-            return;
-        }
-
-        try
-        {
-            if (!Enabled || _disposed)
+            if (_disposed || Volatile.Read(ref _disposeRequested) != 0)
             {
                 return;
             }
 
-            SpotlightEngineHandle engine = ResolveEngine();
-            engine.RecordLaunch(SerializeLaunchPayload(item, query));
-            lock (_flushGate)
+            _clearedSinceLaunch = false;
+            long gen = ++_generation;
+            _pendingFlush = ChainWorkAsync(_pendingFlush, () =>
             {
-                _clearedSinceLaunch = false;
-                long gen = ++_generation;
-                _pendingFlush = FlushQueuedAsync(gen, engine);
-            }
-        }
-        finally
-        {
-            _ioGate.Release();
+                SpotlightEngineHandle engine = ResolveEngine();
+                engine.RecordLaunch(payload);
+                bool shouldFlush;
+                lock (_flushGate)
+                {
+                    shouldFlush = !_disposed && !_clearedSinceLaunch && gen == _generation;
+                }
+
+                if (shouldFlush)
+                {
+                    engine.UsageCommand(M09Native.UsageOpFlush);
+                }
+            });
         }
     }
 
     public void ClearHistory()
     {
-        if (Volatile.Read(ref _disposeRequested) != 0)
+        lock (_flushGate)
         {
-            return;
-        }
-
-        try
-        {
-            _ioGate.Wait();
-        }
-        catch (ObjectDisposedException)
-        {
-            return;
-        }
-
-        try
-        {
-            lock (_flushGate)
+            if (_disposed || Volatile.Read(ref _disposeRequested) != 0)
             {
-                if (_disposed)
-                {
-                    return;
-                }
-
-                _clearedSinceLaunch = true;
-                _generation++;
-                _pendingFlush = Task.CompletedTask;
+                return;
             }
 
-            ResolveEngine().UsageCommand(M09Native.UsageOpClearHistory);
-        }
-        finally
-        {
-            _ioGate.Release();
+            _clearedSinceLaunch = true;
+            _generation++;
+            Task pending = _pendingFlush;
+            _pendingFlush = ChainWorkAsync(pending, () =>
+            {
+                if (!_disposed && Volatile.Read(ref _disposeRequested) == 0)
+                {
+                    ResolveEngine().UsageCommand(M09Native.UsageOpClearHistory);
+                }
+            });
         }
     }
 
@@ -215,8 +176,30 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
             query = query ?? string.Empty,
         });
 
-    private async Task FlushQueuedAsync(long targetGeneration, SpotlightEngineHandle engine)
+    private void EnqueueIoWork(Action work)
     {
+        lock (_flushGate)
+        {
+            if (_disposed || Volatile.Read(ref _disposeRequested) != 0)
+            {
+                return;
+            }
+
+            _pendingFlush = ChainWorkAsync(_pendingFlush, work);
+        }
+    }
+
+    private async Task ChainWorkAsync(Task previous, Action work)
+    {
+        try
+        {
+            await previous.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Warn("SPOTLIGHT-USAGE", $"Prior launch history operation failed: {ex.GetType().Name}");
+        }
+
         try
         {
             await _ioGate.WaitAsync().ConfigureAwait(false);
@@ -228,20 +211,16 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
 
         try
         {
-            bool shouldFlush;
-            lock (_flushGate)
+            if (_disposed)
             {
-                shouldFlush = !_disposed && !_clearedSinceLaunch && targetGeneration == _generation;
+                return;
             }
 
-            if (shouldFlush)
-            {
-                engine.UsageCommand(M09Native.UsageOpFlush);
-            }
+            await Task.Run(work).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        catch (Exception ex)
         {
-            RuntimeLog.Warn("SPOTLIGHT-USAGE", $"Could not flush launch history: {ex.Message}");
+            RuntimeLog.Warn("SPOTLIGHT-USAGE", $"Launch history operation failed: {ex.GetType().Name}");
         }
         finally
         {
@@ -249,15 +228,48 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposeRequested, 1) != 0)
+        Interlocked.Exchange(ref _disposeRequested, 1);
+        lock (_disposeGate)
         {
-            return;
+            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+        }
+    }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref _disposeRequested, 1);
+        Task disposeTask;
+        lock (_disposeGate)
+        {
+            disposeTask = _disposeTask ??= Task.Run(DisposeCoreAsync);
         }
 
         try
         {
+            if (!disposeTask.Wait(TimeSpan.FromSeconds(5)))
+            {
+                RuntimeLog.Warn("SPOTLIGHT-USAGE", "Timed out waiting for spotlight usage store disposal.");
+            }
+        }
+        catch (AggregateException ex)
+        {
+            RuntimeLog.Warn("SPOTLIGHT-USAGE", $"Could not flush launch history ({ex.GetBaseException().GetType().Name}).");
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        Task pending;
+        lock (_flushGate)
+        {
+            pending = _pendingFlush;
+        }
+
+        try
+        {
+            await pending.ConfigureAwait(false);
             await _ioGate.WaitAsync().ConfigureAwait(false);
             try
             {
@@ -268,37 +280,9 @@ internal sealed class SpotlightUsageStore : IAsyncDisposable, IDisposable
                 _ioGate.Release();
             }
         }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        catch (Exception ex)
         {
-            RuntimeLog.Warn("SPOTLIGHT-USAGE", $"Could not flush launch history: {ex.Message}");
-        }
-
-        _ioGate.Dispose();
-        Preferences.Dispose();
-    }
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref _disposeRequested, 1) != 0)
-        {
-            return;
-        }
-
-        try
-        {
-            _ioGate.Wait();
-            try
-            {
-                FlushAndCloseEngineInsideIoGate();
-            }
-            finally
-            {
-                _ioGate.Release();
-            }
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-        {
-            RuntimeLog.Warn("SPOTLIGHT-USAGE", $"Could not flush launch history: {ex.Message}");
+            RuntimeLog.Warn("SPOTLIGHT-USAGE", $"Could not flush launch history: {ex.GetType().Name}");
         }
 
         _ioGate.Dispose();

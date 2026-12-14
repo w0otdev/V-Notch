@@ -54,6 +54,9 @@ impl Registry {
                     .collect::<Vec<_>>()
             )),
             Command::Forget { id } => {
+                if !is_valid_custom_model_id(&id) {
+                    return Err(VnStatus::InvalidArg);
+                }
                 self.profiles.remove(&id);
                 Ok(json!(true))
             }
@@ -74,7 +77,8 @@ impl Registry {
     fn persist(&self, id: &str, manifest: &CustomManifest) -> Result<(), VnStatus> {
         let dir = self.root.join(id);
         validate_delete_path(&dir, &[], &Win32ReparseInspector).map_err(|e| VnStatus::from(&e))?;
-        let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&dir);
+        let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&dir)
+            .map_err(|e| VnStatus::from(&e))?;
         let json = serde_json::to_string(manifest).map_err(|_| VnStatus::Fail)?;
         super::super::m03::settings_transfer::write(
             &dir.join("verified.txt").to_string_lossy(),
@@ -90,20 +94,7 @@ impl Registry {
             return;
         }
         let dir = self.root.join(id);
-        for name in [
-            "model.gguf",
-            "verified.txt",
-            "custom.json.part",
-            "custom.json",
-        ] {
-            let _ = safe_delete_path(
-                &dir.join(name),
-                SafeDeleteMode::File,
-                &[],
-                &Win32ReparseInspector,
-            );
-        }
-        let _ = std::fs::remove_dir(dir);
+        let _ = safe_delete_path(&dir, SafeDeleteMode::Directory, &[], &Win32ReparseInspector);
     }
 }
 fn read_manifest(dir: &Path) -> Option<CustomManifest> {
@@ -114,4 +105,30 @@ fn read_manifest(dir: &Path) -> Option<CustomManifest> {
         return None;
     }
     serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forget_rejects_invalid_id_and_rollback_safely_deletes_dir() {
+        let root = std::env::temp_dir().join(format!("vnotch-creg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "custom-0123456789abcdef0123456789abcdef";
+        let staged = root.join(id);
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("custom.json.part"), b"{}").unwrap();
+
+        let mut reg = Registry::new(&root.to_string_lossy()).unwrap();
+        assert_eq!(
+            reg.command(Command::Forget {
+                id: "../evil".to_owned(),
+            }),
+            Err(VnStatus::InvalidArg)
+        );
+        assert!(reg.command(Command::Rollback { id: id.to_owned() }).is_ok());
+        assert!(!staged.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

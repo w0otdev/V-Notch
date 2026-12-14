@@ -565,7 +565,7 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
         _failed = true;
         if (_dispatcher.CheckAccess())
             Failed?.Invoke(ex);
-        else
+        else if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
             _dispatcher.BeginInvoke(DispatcherPriority.Send, () => Failed?.Invoke(ex));
     }
 
@@ -577,6 +577,12 @@ internal sealed partial class D3DImageFramePresenter : IDisposable
         if (_dispatcher.CheckAccess())
         {
             DisposeOnDispatcher();
+            return;
+        }
+
+        if (_dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+        {
+            _disposed = true;
             return;
         }
 

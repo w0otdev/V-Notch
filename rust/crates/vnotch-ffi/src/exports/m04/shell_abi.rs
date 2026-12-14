@@ -561,13 +561,19 @@ pub extern "system" fn vn_shell_coordinator_snapshot(
     })
 }
 
-const fn pill_out(rev: i64, preempted: i32, token: i32, ok: bool) -> VnCompactPillOut {
+const fn pill_out(
+    arbiter: &vnotch_core::platform::CompactPillArbiter,
+    preempted: i32,
+    token: i32,
+    ok: bool,
+) -> VnCompactPillOut {
     VnCompactPillOut {
-        rev,
+        rev: arbiter.revision(),
         preempted,
         token,
         ok: if ok { 1 } else { 0 },
-        reserved: [0; 7],
+        reserved: [0; 3],
+        active_slot: arbiter.active_slot() as i32,
     }
 }
 
@@ -580,37 +586,31 @@ fn dispatch_compact_pill_op(
             let slot =
                 CompactPillSlot::from_i32(parsed.slot_or_token).ok_or(VnStatus::InvalidArg)?;
             let res: CompactPillAcquireResult = arbiter.try_acquire(slot);
-            Ok(pill_out(
-                arbiter.revision(),
-                res.preempted as i32,
-                res.token,
-                res.won,
-            ))
+            Ok(pill_out(arbiter, res.preempted as i32, res.token, res.won))
         }
         1 => {
             arbiter.release(parsed.slot_or_token);
-            Ok(pill_out(
-                arbiter.revision(),
-                0,
-                arbiter.active_token(),
-                true,
-            ))
+            Ok(pill_out(arbiter, 0, arbiter.active_token(), true))
         }
         2 => {
             arbiter.force_clear();
-            Ok(pill_out(arbiter.revision(), 0, 0, true))
+            Ok(pill_out(arbiter, 0, 0, true))
         }
-        3 => Ok(pill_out(
-            arbiter.revision(),
-            0,
-            arbiter.active_token(),
-            arbiter.can_restore_media(parsed.expected_rev),
-        )),
+        3 => {
+            let ok = arbiter.can_restore_media(parsed.expected_rev);
+            Ok(pill_out(arbiter, 0, arbiter.active_token(), ok))
+        }
+        4 => {
+            let slot =
+                CompactPillSlot::from_i32(parsed.slot_or_token).ok_or(VnStatus::InvalidArg)?;
+            let ok = arbiter.can_acquire(slot);
+            Ok(pill_out(arbiter, 0, arbiter.active_token(), ok))
+        }
         _ => Err(VnStatus::InvalidArg),
     }
 }
 
-/// Executes a compact pill arbitration command (`0=TryAcquire, 1=Release, 2=ForceClear, 3=CanRestoreMedia`).
+/// Executes a compact pill arbitration command (`0=TryAcquire, 1=Release, 2=ForceClear, 3=CanRestoreMedia, 4=CanAcquire`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_shell_compact_pill_command(
     coord: i64,

@@ -102,19 +102,21 @@ impl<E> EventQueue<E> {
     /// # Errors
     /// Returns `VnCoreError::LimitExceeded` when the bounded queue is full.
     pub fn push(&self, event: E) -> Result<(), VnCoreError> {
-        match self.sender.try_send(event) {
-            Ok(()) => {
-                // Establish a `SeqCst` total order between the channel write and the
-                // `wake_pending` CAS in `notify_wake` so concurrent `drain_into` cannot miss it.
-                fence(Ordering::SeqCst);
-                self.notify_wake();
-                Ok(())
+        self.try_push(event).map_err(|err| match err {
+            TrySendError::Full(_) => VnCoreError::LimitExceeded("event queue full"),
+            TrySendError::Disconnected(_) => {
+                VnCoreError::Failure("event queue disconnected".to_owned())
             }
-            Err(TrySendError::Full(_)) => Err(VnCoreError::LimitExceeded("event queue full")),
-            Err(TrySendError::Disconnected(_)) => {
-                Err(VnCoreError::Failure("event queue disconnected".to_owned()))
-            }
-        }
+        })
+    }
+
+    /// Keeps ownership of an undelivered event for callers that can retry asynchronously.
+    pub(crate) fn try_push(&self, event: E) -> Result<(), TrySendError<E>> {
+        self.sender.try_send(event)?;
+        // Order the channel write before the wakeup CAS so a concurrent drain cannot miss it.
+        fence(Ordering::SeqCst);
+        self.notify_wake();
+        Ok(())
     }
 
     /// Waits asynchronously for capacity so a terminal job event cannot be discarded.

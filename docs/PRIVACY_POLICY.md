@@ -4,7 +4,7 @@
 
 **Previous published version:** October 24, 2026
 
-**Scope:** Current source tree as of November 16, 2026 (v2.4.0); feature availability depends on the installed build.
+**Scope:** Draft revised December 12, 2026, based on the v2.6.1 source under development. Available features depend on the installed build.
 
 **Developer:** w0otdev & viper1aa  
 **Contact:** [github.com/w0otdev/V-Notch/issues](https://github.com/w0otdev/V-Notch/issues)  
@@ -17,7 +17,7 @@ V-Notch is a free, open-source desktop application for Windows that recreates a 
 
 This Privacy Policy explains in detail what data the application accesses, why it accesses it, where that data goes, and how long it is kept. It reflects the behavior of the application source code, which is publicly available for inspection at [github.com/w0otdev/V-Notch](https://github.com/w0otdev/V-Notch).
 
-**Core principle:** V-Notch is designed to be local-first. It contains no analytics, no telemetry, no advertising, no tracking identifiers, and requires no V-Notch account. It does not operate any backend server of its own. The application makes outbound network requests to third-party services only for specific opt-in or functional purposes: checking for application updates and verifying release binary hashes, fetching album artwork, lyrics, subtitles, or Spotify Canvas for the media you are playing, converting currencies in Spotlight calculator, downloading optional local translation models from Hugging Face, and (if you explicitly enable it) showing the weather forecast. Optional Spotlight AI sends messages and conversation context to your selected AI provider and can retrieve a DeepSeek balance on request. These connections are described in Section 4; the list and actual requests must be checked against the shipped binary and installed web components.
+**Core principle:** V-Notch is designed to be local-first. It contains no analytics, no telemetry, no advertising, no tracking identifiers, and requires no V-Notch account. It does not operate any backend server of its own. The application makes outbound network requests to third-party services only for specific opt-in or functional purposes: checking for application updates and verifying release binary hashes, fetching album artwork, lyrics, subtitles, or Spotify Canvas for the media you are playing, converting currencies in Spotlight calculator, downloading optional local translation models from Hugging Face, and (if you explicitly enable it) showing the weather forecast. Optional Spotlight AI sends messages and conversation context to your selected AI provider and can retrieve a DeepSeek balance on request. Control Center can check latency when you open the Network menu and look up your public IP on request (§4.10). These connections are described in Section 4; the list and actual requests must be checked against the shipped binary and installed web components.
 
 This document describes application-side practices and is not a representation that independent websites, operating-system components, webviews, content delivery networks, or user-installed modifications do not collect data. Verify feature availability and behavior against your installed build.
 
@@ -34,13 +34,14 @@ This policy uses the following terms:
 |---|---|---|---|
 | **Now-playing media** | Track title, artist, album, artwork, playback position, play state (Windows SMTC) | No (except artwork/lyrics/captions lookup, see §4) | No (transient in memory) |
 | **Album artwork lookup** | Track title + artist sent as a search query | Yes: YouTube/Google (`/results`, `/oembed`, `/youtube/v3/search`, `/youtube/v3/videos`), SoundCloud (`soundcloud.com`, `m.soundcloud.com`), Piped/Invidious | Yes: source mapping may be stored locally (§5.3); image retention depends on component cache |
-| **Synced lyrics** | Track title + artist + duration sent as a query | Yes: music.163.com (NetEase), lyrics.kugou.com (Kugou), c.y.qq.com (QQ Music), lrclib.net, and api.lrcmux.dev | No (transient in memory) |
+| **Synced lyrics** | Title, artist, album, duration and available track or video IDs | Yes, multiple providers may receive a query (§4.3) | In-memory cache |
+| **Control Center** | Network, display, Bluetooth device and battery information | Latency checks, public IP lookup and the configured DNS service (§4.10) | App preferences and Windows settings may persist. Copied results may enter clipboard history. |
 | **YouTube subtitles / captions** | Video ID + Android Innertube player caption track requests (`com.google.android.youtube`) | Yes: YouTube (`youtube.com/youtubei/v1/player`, `youtube.com/api/timedtext`) | No (transient in memory) |
 | **Spotify Canvas (opt-in)** | Spotify web session (`sp_dc`), track title + artist | Yes: Spotify, Musixmatch (fallback) | Session encrypted locally with Windows DPAPI |
 | **Weather (opt-in)** | Approximate IP-based location (`ipwho.is`) or manual city name | Yes: `ipwho.is`, Open-Meteo | No (transient in memory) |
 | **Update check, download & release integrity** | Standard HTTP headers (`V-Notch-Updater`, `V-Notch-Integrity-Checker`) | Yes: GitHub Releases API, Atom feed & release asset hosts | Version info in memory; installer in temp directory on update |
 | **Spotlight AI (opt-in)** | Submitted messages, recent context, API key, selected model | Yes: selected AI provider (§4.8) | Keys and chat history encrypted locally (§5.6) |
-| **Live translation (opt-in)** | Selected text exposed by UI Automation; clipboard text only on an explicit command | No text upload; optional GGUF model download contacts `huggingface.co` (`*.huggingface.co`, `*.hf.co`) | Model/configuration only (SHA-256 verified locally); translation cache stays in RAM |
+| **Live translation and summaries (opt-in)** | Selected text exposed by UI Automation; clipboard text only on an explicit command | No text upload; optional model download contacts `huggingface.co` (`*.huggingface.co`, `*.hf.co`) | Model/configuration only (SHA-256 verified locally); translation cache stays in RAM |
 | **Spotlight search & launcher** | Local app names, local file metadata (native indexer / Windows Search / Everything), math & currency expressions | No for local search/math; currency conversion queries `api.frankfurter.dev` when online (§4.6) | Recent launch frequency stored locally (max 100 entries, see §5) |
 | **Liquid Glass backdrop capture** | Screen pixels directly under the notch area (DXGI / Magnification API) | No | No (processed per-frame on GPU/CPU and discarded immediately) |
 | **System hardware monitor** | CPU usage, RAM usage, GPU utilization (Windows performance counters / DXGI) | No | No (transient in memory) |
@@ -61,11 +62,12 @@ This policy uses the following terms:
 | Service | Purpose |
 | --- | --- |
 | GitHub Releases API & Asset Hosts (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) | Update checks (`V-Notch-Updater`) and background release binary integrity verification (`V-Notch-Integrity-Checker`) |
-| NetEase / Kugou / QQ Music / LRCLIB / lrc mux | Synced lyrics |
+| Lyrics providers and aggregators (§4.3) | Lyrics and timing lookup |
+| Network gateway, `1.1.1.1` and `api.ipify.org` | Latency checks and public IP lookup (§4.10) |
 | YouTube / SoundCloud (`youtube.com`, `googleapis.com`, `soundcloud.com`, `m.soundcloud.com`) | Public thumbnails, video metadata (`/youtube/v3/search`, `/youtube/v3/videos`), SoundCloud oEmbed/search, and captions (`com.google.android.youtube`) |
 | Spotify Web Services | Experimental Canvas, off by default; explicit opt-in; session encrypted with Windows DPAPI |
 | Open-Meteo / ipwho.is | Optional weather |
-| Hugging Face (`huggingface.co`, `*.huggingface.co`, `*.hf.co`) | Optional on-demand GGUF local translation model downloads with SHA-256 verification |
+| Hugging Face (`huggingface.co`, `*.huggingface.co`, `*.hf.co`) | Optional on-demand local translation model downloads with SHA-256 verification |
 | Frankfurter API (`api.frankfurter.dev`) | Live currency exchange rate conversion in Spotlight calculator |
 | OpenAI / Google Gemini / Anthropic Claude / DeepSeek | Optional AI messages and conversation context; DeepSeek balance refresh on request |
 
@@ -167,7 +169,7 @@ If enabled, V-Notch uses a bundled YOLOX-Nano object-detection model running loc
 
 ## 4. Network Connections
 
-V-Notch has no backend server and performs no analytics, telemetry, or user tracking. It makes outbound requests **only** to the following public third-party services, and **only** for the purposes described. No device identifiers or tracking tokens are attached; the optional Spotify Canvas feature uses your Spotify session only as described in Section 4.5.
+The following sections describe connections initiated by V-Notch. Depending on the feature, your device may contact a local gateway, an external service or a provider you select.
 
 ### 4.1 Application Update Checks, Downloads & Release Integrity Verification (GitHub)
 
@@ -200,18 +202,17 @@ When SMTC does not provide embedded artwork or full metadata (common for browser
 
 **Data sent:** Track title and artist (as a search query), or resolved media URL/video ID, and standard browser-like HTTP headers. **The recipient may see the connecting IP address; track queries may reveal listening interests.** Retrieved images are held in memory for display and are not written to disk.
 
-### 4.3 Synced Lyrics (NetEase, Kugou, QQ Music, LRCLIB, and lrc mux)
+### 4.3 Synced Lyrics
 
-V-Notch tries lyrics providers in the priority order selected in Settings. It displays the first usable line lyrics immediately, then searches the remaining providers in the background for word timing. It upgrades when word timing is found; otherwise the search ends and the line lyrics remain. AMLL TTML DB is first by default:
+When online lookup is enabled, V-Notch can query several providers in parallel according to the priority order in Settings. After displaying line-by-line lyrics, it may continue looking for word or syllable timing. Several services may therefore receive track information even when you see only one result.
 
-- **AMLL TTML DB**: `https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/spotify-lyrics/{spotifyTrackId}.ttml`. The Spotify desktop app’s current song title and matching track hyperlink are read locally through Windows UI Automation. Only the Spotify track ID and standard HTTP headers are sent to GitHub; no API key, Spotify cookie, title search or duration matching is required. If the ID or community file is unavailable, V-Notch tries the next provider. GitHub may observe your IP address and requested song ID.
-- **LRCLIB**: `https://lrclib.net/api/get?...` (exact match) and its search endpoint (fuzzy match). **Data sent:** track title, artist name, and track duration as query parameters, plus a `User-Agent` identifying V-Notch.
-- **NetEase (`music.163.com`)**: `https://music.163.com/api/cloudsearch/pc` (track search) and `https://music.163.com/api/song/lyric` (synchronized word/line lyrics). **Data sent:** track title and artist query, resolved song ID, and standard HTTP headers (`User-Agent` and `Referer`).
-- **Kugou (`lyrics.kugou.com`)**: `https://lyrics.kugou.com/search` and `https://lyrics.kugou.com/download` (synchronized word-level KRC lyrics). **Data sent:** track title, artist, and duration in milliseconds, resolved lyric ID/accesskey, and `User-Agent`.
-- **QQ Music (`c.y.qq.com`)**: `https://c.y.qq.com/soso/fcgi-bin/client_search_cp` and `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg` (synchronized lyrics). **Data sent:** track title and artist query, resolved `songmid`, and standard HTTP headers (`User-Agent` and `Referer`).
-- **lrc mux**: `https://api.lrcmux.dev/get?...`, used as a fallback aggregator when earlier providers have no match. **Data sent:** track title, artist name, and track duration as query parameters, plus a `User-Agent` identifying V-Notch. lrc mux is a third-party lyrics aggregation service with its own upstream sources; V-Notch does not control which upstream provider it queries internally.
+Depending on the provider, a request can include the title, artist, album, duration, track or video IDs and standard HTTP metadata. Recipients see the connection IP address. Aggregators may forward a query to other sources. Possible destinations include the following services.
 
-**Data received:** Synced lyric lines, used transiently in memory for display and never written to disk. Music selections and connection IP addresses may be personal data in context and may be observable by the recipient providers.
+- BetterLyrics / Portato (`lyrics-api.boidu.dev`), BiniLyrics (`lyrics-api.binimum.org`), PaxSenix (`lyrics.paxsenix.org`), Qobuzify (`api.qobuzify.app`), Apple (`itunes.apple.com`).
+- LyricsPlus (`lyricsplus.prjktla.workers.dev`, `lyrics-plus-backend.vercel.app`), SimpMusic (`api-lyrics.simpmusic.org`), Unison (`unison.boidu.dev`, `unison.betterlyrics.org`).
+- KuGou (`lyrics.kugou.com`), LRCLIB (`lrclib.net`), Musixmatch (`apic-desktop.musixmatch.com`), Genius (`genius.com`), Megalobiz (`www.megalobiz.com`), YouTube Music (`music.youtube.com`), YouTube (§4.4).
+
+The app caches lyrics and timing in memory. You can turn off online lyrics lookup in Settings to stop new requests.
 
 ### 4.4 YouTube Subtitles & Captions (Innertube) and Release Integrity Verification
 
@@ -233,7 +234,7 @@ You can disconnect Spotify at any time in Settings. This removes the stored sess
 
 ### 4.6 Local Translation Model Downloads & Live Currency Conversion
 
-- **Local Translation Model Downloads (`huggingface.co`):** When you explicitly choose to download a local GGUF translation model in Settings, V-Notch downloads the model weights over HTTPS from Hugging Face (`huggingface.co`, `*.huggingface.co`, `*.hf.co` at `https://huggingface.co/{repo}/resolve/{rev}/{path}`). The model repository revision, expected byte size, and SHA-256 digest are pinned in the application, and V-Notch verifies the SHA-256 digest locally before installing the model under `%LOCALAPPDATA%\V-Notch\translation-models\<model-id>\`. Hugging Face receives your IP address and standard HTTP request headers, never any selected or clipboard text. Once downloaded, local translation inference runs completely offline on your device.
+- **Local Translation Model Downloads (`huggingface.co`):** When you explicitly choose to download a local translation model in Settings, V-Notch downloads the model weights over HTTPS from Hugging Face (`huggingface.co`, `*.huggingface.co`, `*.hf.co` at `https://huggingface.co/{repo}/resolve/{rev}/{path}`). The model repository revision, expected byte size, and SHA-256 digest are pinned in the application, and V-Notch verifies the SHA-256 digest locally before installing the model under `%LOCALAPPDATA%\V-Notch\translation-models\<model-id>\`. Hugging Face receives your IP address and standard HTTP request headers, never any selected or clipboard text. Once downloaded, local translation inference runs completely offline on your device. Available models include SMaLL-100 INT8. When you request a summary, the app processes the source passage or translated text on your device.
 - **Live Currency Exchange Rate Lookups (`api.frankfurter.dev`):** When you use currency conversion in the Spotlight calculator or translation features (for example, `100 USD to EUR`) and network access is allowed, V-Notch requests the current exchange rate from `https://api.frankfurter.dev/v2/rate/{from}/{to}` (`api.frankfurter.dev`). Only the three-letter ISO currency codes and standard HTTP headers are sent; your numeric amount is calculated locally on your device. Enabling `EnableLocalOnlyMode` blocks both Hugging Face model downloads and `api.frankfurter.dev` currency rate lookups.
 
 ### 4.7 Weather (Opt-In)
@@ -281,7 +282,17 @@ No account-limit data is uploaded to a V-Notch server or analytics service. Prov
 
 ### 4.9 Third Parties
 
-The services above (Spotify, GitHub, Google/YouTube, Piped/Invidious instances, SoundCloud, LRCLIB, lrc mux, Hugging Face, Frankfurter API, ipwho.is, Open-Meteo, and your chosen AI provider) are independent third parties with their own privacy policies. When V-Notch contacts them, your IP address is visible to that service as with any normal web request. V-Notch does not control these services; legal responsibilities must be assessed under applicable law. If you prefer to avoid these lookups, you can disable artwork/lyrics/Canvas/weather features and update checks, avoid downloading models, converting currencies, sending AI messages, or refreshing balances (§4.8), or enable Strict Local-Only Mode (`EnableLocalOnlyMode`).
+The services above (Spotify, GitHub, Google/YouTube, Piped/Invidious instances, SoundCloud, the lyrics services in §4.3, ipify, Hugging Face, Frankfurter API, ipwho.is, Open-Meteo, and your chosen AI provider) are independent third parties with their own privacy policies. When V-Notch contacts them, your IP address is visible to that service as with any normal web request. V-Notch does not control these services; legal responsibilities must be assessed under applicable law. If you prefer to avoid these lookups, you can disable artwork/lyrics/Canvas/weather features and update checks, avoid downloading models, converting currencies, sending AI messages, or refreshing balances (§4.8), or enable Strict Local-Only Mode (`EnableLocalOnlyMode`).
+
+### 4.10 Control Center
+
+**On your device.** To show status, V-Notch reads information from Windows and connected hardware, including adapter names and status, nearby Wi-Fi networks, IP and MAC addresses, gateway, DNS and proxy settings, monitor information, Bluetooth device names and battery readings from supported devices or USB receivers.
+
+**Latency checks.** Opening the Network menu or requesting another measurement starts TCP connection attempts to the gateway when available and to `1.1.1.1` (Cloudflare). Recipients can see the source IP address and connection time. The check measures connection setup time without sending the Wi-Fi list or device names. Strict Local-Only Mode skips `1.1.1.1` but allows the gateway check.
+
+**Copy public IP.** Only when you select this command does V-Notch request the address visible to `https://api.ipify.org`. ipify receives the connection IP and ordinary HTTPS request metadata. Strict Local-Only Mode blocks this lookup. When you copy addresses or latency results, clipboard history and other applications may retain them.
+
+**Network configuration.** If you change DNS, Windows may send domain names to the selected resolver, including Cloudflare, Google, Quad9 or AdGuard. The setting can persist after V-Notch exits. You can switch back to automatic DNS or restore your previous configuration in Windows.
 
 ## 5. Local Data Storage
 
@@ -381,10 +392,10 @@ Privacy in **Settings -> Privacy** controls online AI, subtitles, Spotify Canvas
 V-Notch provides a dedicated **Privacy** section in Settings with granular toggles to customize your privacy posture and enforce strict offline execution:
 
 - **Spotlight AI:** Delete saved chats from AI history and remove keys in Spotlight settings. These controls are separate from clearing launcher history. Provider records and key revocation require provider controls (§5.6).
-- **Strict Local-Only Mode (`EnableLocalOnlyMode`):** Blocks app-managed HTTP requests, including manual/automatic updates (`V-Notch-Updater`) and background release integrity checks (`V-Notch-Integrity-Checker`), artwork/metadata, lyrics, subtitles, Canvas, weather, Hugging Face model downloads, Frankfurter currency lookups, AI messages, and balance refreshes. It blocks Spotify sign-in initialization and closes active sign-in windows. Online links opened through the app are also blocked. Existing managed requests and response-body reads receive cancellation when access is revoked. Already transmitted data cannot be recalled. Local functionality and individual online preferences remain available. This is an application control, not an operating-system firewall: it does not guarantee silence from Windows, other apps, or autonomous runtime/WebView background traffic; verify release behavior with network monitoring.
+- **Strict Local-Only Mode (`EnableLocalOnlyMode`):** Blocks app-managed HTTP requests, including manual/automatic updates (`V-Notch-Updater`) and background release integrity checks (`V-Notch-Integrity-Checker`), artwork/metadata, lyrics, subtitles, Canvas, weather, Hugging Face model downloads, Frankfurter currency lookups, AI messages, and balance refreshes. It blocks Spotify sign-in initialization and closes active sign-in windows. Online links opened through the app are also blocked. Existing managed requests and response-body reads receive cancellation when access is revoked. Already transmitted data cannot be recalled. Local functionality and individual online preferences remain available. This is an application control, not an operating-system firewall: it does not guarantee silence from Windows, other apps, or autonomous runtime/WebView background traffic; verify release behavior with network monitoring. See §4.10 for the gateway check and Windows DNS settings.
 - **Automatic update checks (`AutoCheckUpdates`):** Toggle periodic background update checks (`V-Notch-Updater`) and background release binary integrity verification (`V-Notch-Integrity-Checker`) against GitHub Releases.
 - **Online album artwork lookup:** Toggle querying YouTube, SoundCloud, or Piped for album art when the active player provides no embedded cover.
-- **Online synced lyrics lookup:** Toggle fetching synced lyrics from NetEase, Kugou, QQ Music, LRCLIB, and lrc mux for now-playing songs.
+- **Online lyrics:** You can switch lookup on or off and reorder providers (§4.3).
 - **Privacy indicators:** Toggle the colored hardware sensor usage dot (Mic, Camera, Screen Capture) in the compact notch.
 - **Browser media URL detection:** Toggle Windows UI Automation inspection of browser address bars for media source detection.
 - **Diagnostic disk logging (`EnableDiagnosticLogging`):** Toggle writing debug messages to `vnotch-debug.log` and unhandled crash reports to `vnotch-crash.log` (including `.old` rotations) on local disk.

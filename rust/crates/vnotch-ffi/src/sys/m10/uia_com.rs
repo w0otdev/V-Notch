@@ -1,7 +1,11 @@
-//! Win32 UI Automation (`IUIAutomation`) helper for browser back-navigation actions.
+//! Win32 UI Automation for selecting the playing media tab and browser back navigation.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use vnotch_core::media::heuristics::{
+    is_track_compatible_with_window_title, media_tab_match_rank, unique_media_tab,
+};
+use vnotch_core::media::platform::is_known_browser_process;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
@@ -11,18 +15,133 @@ use windows::Win32::System::Variant::VT_BOOL;
 use windows::Win32::System::Variant::VT_BSTR;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationInvokePattern, TreeScope_Children, UIA_AutomationIdPropertyId,
-    UIA_ButtonControlTypeId, UIA_DocumentControlTypeId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, TreeScope_Children,
+    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_DocumentControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_ItemStatusPropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
     UIA_ToolBarControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APPCOMMAND,
 };
 
-use super::uia_winevent::BrowserTabAction;
+use super::http_pipelines::MediaSnapshot;
+use super::uia_winevent::{BrowserTabAction, VisibleWindowInfo, win32_sta};
 
 const APPCOMMAND_BROWSER_BACKWARD: isize = 1;
+
+/// Called from the thumbnail's background action. Resolve windows at click time:
+/// the foreground tab and hence the window caption can be completely unrelated.
+pub(super) fn activate_media_source(snapshot: &MediaSnapshot) -> bool {
+    let Some(uia) = create_uia() else {
+        return false;
+    };
+    let pids = super::resolve_source_process_ids(&snapshot.source_app_id);
+    if pids.is_empty() {
+        return false;
+    }
+    let windows = win32_sta::enumerate_windows(Some(&pids));
+    if snapshot.is_browser_session
+        || windows
+            .iter()
+            .any(|w| is_known_browser_process(&w.process_name))
+    {
+        return activate_matching_tab(&uia.api, snapshot, &windows).unwrap_or(false);
+    }
+    windows
+        .iter()
+        .find(|w| is_track_compatible_with_window_title(&snapshot.track, &w.title))
+        .or_else(|| windows.first())
+        .is_some_and(|w| win32_sta::activate_hwnd_only(w.hwnd))
+}
+
+fn browser_tab_walker(api: &IUIAutomation) -> windows::core::Result<IUIAutomationTreeWalker> {
+    // Documents are leaves of this filtered walk, so ARIA tabs inside webpages
+    // cannot be mistaken for real browser tabs. Hidden background tabs are eligible.
+    // SAFETY: All UIA interfaces and property variants live on this COM-initialized thread.
+    unsafe {
+        let tabs = api.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &UIA_TabItemControlTypeId.0.into(),
+        )?;
+        let docs = api.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &UIA_DocumentControlTypeId.0.into(),
+        )?;
+        api.CreateTreeWalker(&api.CreateOrCondition(&tabs, &docs)?)
+    }
+}
+
+fn tab_rank(snapshot: &MediaSnapshot, tab: &IUIAutomationElement) -> u8 {
+    media_tab_match_rank(
+        (&snapshot.track, &snapshot.artist),
+        &current_prop_str(tab, UIA_NamePropertyId),
+        &current_prop_str(tab, UIA_ItemStatusPropertyId),
+        snapshot.is_playing,
+    )
+}
+
+fn activate_matching_tab(
+    api: &IUIAutomation,
+    snapshot: &MediaSnapshot,
+    windows: &[VisibleWindowInfo],
+) -> windows::core::Result<bool> {
+    let walker = browser_tab_walker(api)?;
+    let mut matches = Vec::new();
+    for window in windows {
+        // SAFETY: UIA validates the enumerated handle and returns owned element references.
+        let Ok(root) = (unsafe { api.ElementFromHandle(HWND(window.hwnd as *mut c_void)) }) else {
+            continue;
+        };
+        // SAFETY: The walker only visits direct siblings in its filtered view of this window.
+        let mut child = unsafe { walker.GetFirstChildElement(&root) };
+        while let Ok(tab) = child {
+            // SAFETY: Both the walker and current element remain valid for these COM calls.
+            child = unsafe { walker.GetNextSiblingElement(&tab) };
+            // SAFETY: The provider can invalidate a tab between enumeration and inspection.
+            if unsafe { tab.CurrentControlType() }.ok() != Some(UIA_TabItemControlTypeId) {
+                continue;
+            }
+            let rank = tab_rank(snapshot, &tab);
+            if rank != 0 {
+                matches.push((rank, window.hwnd, tab));
+            }
+        }
+    }
+    let Some(index) = unique_media_tab(matches.iter().map(|entry| entry.0)) else {
+        return Ok(false);
+    };
+    let (rank, hwnd, tab) = &matches[index];
+    // A tab can navigate or stop playing while the remaining windows are inspected.
+    if tab_rank(snapshot, tab) != *rank {
+        return Ok(false);
+    }
+    select_tab(tab)?;
+    Ok(win32_sta::activate_hwnd_only(*hwnd))
+}
+
+fn select_tab(tab: &IUIAutomationElement) -> windows::core::Result<()> {
+    // SAFETY: These patterns belong to the matched tab, on the same apartment as the lookup.
+    unsafe {
+        if let Ok(selection) =
+            tab.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            if selection
+                .CurrentIsSelected()
+                .is_ok_and(windows::core::BOOL::as_bool)
+            {
+                return Ok(());
+            }
+            return selection.Select();
+        }
+        tab.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        )?
+        .DoDefaultAction()
+    }
+}
 
 /// Dispatches `action` on `hwnd` via `IUIAutomation`, falling back to `ShowWindow`/`SetForegroundWindow`.
 pub fn perform_uia_browser_action(hwnd: isize, action: BrowserTabAction) -> bool {

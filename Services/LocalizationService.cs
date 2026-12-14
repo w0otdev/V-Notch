@@ -13,6 +13,7 @@ public static class Loc
     internal const long MaxExternalLocaleFileBytes = 2 * 1024 * 1024;
 
     private static readonly object _sync = new();
+    private static volatile Dictionary<string, string> _templates = new(StringComparer.Ordinal);
     private static readonly List<string> _externalDirs =
     [
         Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Locales"),
@@ -34,9 +35,10 @@ public static class Loc
             {
                 _ = _handle.FindTranslations("a");
             }
-            catch
+            catch (Exception ex)
             {
                 // Best-effort prewarm; the next lookup retries automatically.
+                RuntimeLog.Debug("LOC", $"Translation index prewarm skipped: {ex.GetType().Name}");
             }
         });
 
@@ -53,6 +55,7 @@ public static class Loc
             previous = _currentLanguage;
             next = _handle.ResolveCanonicalLanguage(language);
             string cultureTag = _handle.SetLanguage(next);
+            _templates = new Dictionary<string, string>(StringComparer.Ordinal);
             _currentLanguage = next;
             _currentCulture = ResolveCultureInfo(cultureTag);
         }
@@ -68,7 +71,27 @@ public static class Loc
     public static List<(string Code, string Name)> GetAvailableLanguages() =>
         _handle.GetAvailableLanguages();
 
-    public static string Get(string key) => _handle.Get(key);
+    public static string Get(string key)
+    {
+        if (_templates.TryGetValue(key, out var template)) return template;
+
+        lock (_sync)
+        {
+            var current = _templates;
+            if (current.TryGetValue(key, out template)) return template;
+            template = _handle.Get(key);
+            // Bound retained text even when keys come from community locales.
+            if (current.Count < 2048 && key.Length <= 128 && template.Length <= 2048 && template != key)
+            {
+                var updated = new Dictionary<string, string>(current, StringComparer.Ordinal)
+                {
+                    [key] = template
+                };
+                _templates = updated;
+            }
+            return template;
+        }
+    }
 
     public static string Get(string key, params object[] args)
     {
@@ -77,8 +100,9 @@ public static class Loc
         {
             return string.Format(GetCulture(), template, args);
         }
-        catch
+        catch (FormatException ex)
         {
+            RuntimeLog.Warn("LOC", $"Invalid localization format for key '{key}': {ex.Message}");
             return template;
         }
     }
@@ -105,6 +129,7 @@ public static class Loc
 
             _externalDirs.Add(dir);
             _handle.DiscoverDirectory(dir);
+            _templates = new Dictionary<string, string>(StringComparer.Ordinal);
             string active = _handle.ResolveCanonicalLanguage(_currentLanguage);
             string cultureTag = _handle.SetLanguage(active);
             _currentLanguage = active;
@@ -124,8 +149,9 @@ public static class Loc
             var info = new FileInfo(filePath);
             return info.Exists && info.Length > 0 && info.Length <= MaxExternalLocaleFileBytes;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or System.Security.SecurityException)
         {
+            RuntimeLog.Debug("LOC", $"External locale file rejected ('{filePath}'): {ex.GetType().Name}");
             return false;
         }
     }
@@ -141,9 +167,10 @@ public static class Loc
             {
                 return CultureInfo.GetCultureInfo(cultureTag);
             }
-            catch
+            catch (CultureNotFoundException ex)
             {
                 // Fall back to en-US when an external community file specifies an invalid culture tag.
+                RuntimeLog.Debug("LOC", $"Invalid culture tag '{cultureTag}', falling back to en-US: {ex.Message}");
             }
         }
 

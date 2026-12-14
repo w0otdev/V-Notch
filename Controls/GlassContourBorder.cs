@@ -28,6 +28,11 @@ public sealed class GlassContourBorder : Border
     private Geometry? _outline;
     private Geometry? _rim;
 
+    // Border builds its own rounded outlines during arrange. Our renderer
+    // already builds both contours and an empty layer has no child to place.
+    protected override Size ArrangeOverride(Size finalSize) =>
+        Child == null ? finalSize : base.ArrangeOverride(finalSize);
+
     protected override void OnRender(DrawingContext dc)
     {
         UpdateGeometry();

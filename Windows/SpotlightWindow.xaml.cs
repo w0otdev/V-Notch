@@ -104,10 +104,10 @@ public partial class SpotlightWindow : Window
     internal event EventHandler? OpenStateChanged;
 
     internal SpotlightWindow(SpotlightViewModel viewModel, SpotlightLauncher launcher, NotchSettings? settings = null,
-        SpotlightAiService? aiService = null, IChatRepository? chatStore = null)
+        SpotlightAiService? aiService = null, IChatRepository? chatStore = null, bool? ownsChatStore = null)
     {
         _ownsAiService = aiService == null;
-        _ownsChatStore = chatStore == null;
+        _ownsChatStore = ownsChatStore ?? (chatStore == null);
         _aiService = aiService ?? new SpotlightAiService();
         _chatStore = chatStore ?? new SpotlightChatStore();
         _chatSession = new VNotch.ApplicationServices.ChatSession(_chatStore);
@@ -120,7 +120,7 @@ public partial class SpotlightWindow : Window
         _viewModel.HistoryEnabled = _settings.EnableSpotlightHistory;
         _launcher = launcher;
         DataContext = viewModel;
-        LoadAiHistory();
+        if (settings != null) LoadAiHistory();
         RefreshLocalization();
         ApplyLiquidGlassSkin();
         SyncSearchIconState(animate: false);
@@ -207,6 +207,10 @@ public partial class SpotlightWindow : Window
         {
             SearchBox.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, Loc.Get("spotlight.placeholder"));
         }
+        if (ResultsList != null)
+        {
+            ResultsList.SetValue(System.Windows.Automation.AutomationProperties.NameProperty, Loc.Get("spotlight.results"));
+        }
         LocalizeAi();
         RefreshStatus();
         _viewModel.UpdateLocale();
@@ -257,7 +261,10 @@ public partial class SpotlightWindow : Window
         // An accidental dismissal (stray click, focus steal) should not cost
         bool restoreQuery = !string.IsNullOrEmpty(_lastDismissedQuery)
             && DateTime.UtcNow - _lastDismissedAtUtc < QueryRestoreWindow;
-        SearchBox.Text = restoreQuery ? _lastDismissedQuery : string.Empty;
+        SearchBox.Text = _aiMode && _aiDraftToRestore != null
+            ? _aiDraftToRestore
+            : restoreQuery ? _lastDismissedQuery : string.Empty;
+        if (_aiMode) _aiDraftToRestore = null;
         if (restoreQuery) SearchBox.SelectAll();
         else if (!_aiMode) _viewModel.SearchAsync(string.Empty).SafeFireAndForget("SPOTLIGHT-SEARCH");
 
@@ -487,6 +494,7 @@ public partial class SpotlightWindow : Window
         PlaySpotlightClickSfx();
         CloseResultContextMenu();
         CloseAiProviderMenu();
+        if (_aiMode) _aiDraftToRestore = SearchBox.Text;
         SaveAiHistory();
         StopAiActivity();
         _lastDismissedQuery = SearchBox.Text;
@@ -537,7 +545,7 @@ public partial class SpotlightWindow : Window
         _liquidGlass = null;
         _viewModel.Dispose();
         if (_ownsAiService) _aiService.Dispose();
-        if (_ownsChatStore && _chatStore is IDisposable disposableStore) disposableStore.Dispose();
+        FlushPersistenceAsync().SafeFireAndForget("SPOTLIGHT-CHAT");
         Close();
     }
 
@@ -568,6 +576,9 @@ public partial class SpotlightWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        // WPF can close an owned window before the host's Closed handler flushes it.
+        if (!_allowClose && _aiMode && !_isParked)
+            _aiDraftToRestore = SearchBox.Text;
         DetachViewModelEvents();
         AnimationConfig.ReduceMotionChanged -= OnSearchMotionPreferenceChanged;
         _searchMotion.SetActive(false);
@@ -736,7 +747,7 @@ public partial class SpotlightWindow : Window
 
     private void SearchBox_GotFocus(object sender, RoutedEventArgs e) => UpdateGlowingCaret();
 
-    private void SearchBox_LostFocus(object sender, RoutedEventArgs e) => GlowingCaret.Visibility = Visibility.Collapsed;
+    private void SearchBox_LostFocus(object sender, RoutedEventArgs e) => StopGlowingCaret();
 
     private void SearchBox_SelectionChanged(object sender, RoutedEventArgs e)
     {
@@ -744,11 +755,18 @@ public partial class SpotlightWindow : Window
         UpdateGlowingCaret();
     }
 
+    private void StopGlowingCaret()
+    {
+        GlowingCaret.BeginAnimation(OpacityProperty, null);
+        GlowingCaret.Opacity = 1.0;
+        GlowingCaret.Visibility = Visibility.Collapsed;
+    }
+
     private void UpdateGlowingCaret()
     {
         if (!SearchBox.IsFocused || !IsVisible || SearchBox.SelectionLength > 0)
         {
-            GlowingCaret.Visibility = Visibility.Collapsed;
+            StopGlowingCaret();
             return;
         }
 
@@ -1094,8 +1112,9 @@ public partial class SpotlightWindow : Window
 
     private static void InvalidateMeasureRecursive(DependencyObject? root)
     {
-        if (root is not UIElement element) return;
+        if (root is not UIElement element || element.Visibility == Visibility.Collapsed) return;
         element.InvalidateMeasure();
+        if (element is ListBoxItem or RichTextBox) return;
         int count = VisualTreeHelper.GetChildrenCount(element);
         for (int i = 0; i < count; i++)
         {
@@ -3174,6 +3193,7 @@ public partial class SpotlightWindow : Window
         ClearLaunchFailure();
         SetResultsDimmed(false, animate: false);
         UpdateSearchingGrace(false);
+        StopGlowingCaret();
         ResetSelectionGlide();
         SearchBox.Text = string.Empty;
         _viewModel.Reset();

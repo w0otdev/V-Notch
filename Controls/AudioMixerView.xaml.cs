@@ -15,6 +15,23 @@ namespace VNotch.Controls;
 
 public sealed partial class AudioMixerView : UserControl, IDisposable
 {
+    private static readonly QuadraticEase FadeStopEase = CreateFrozenFadeStopEase();
+    private static readonly Geometry SectionChevronGeometry = CreateFrozenSectionChevron();
+
+    private static QuadraticEase CreateFrozenFadeStopEase()
+    {
+        var ease = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+        ease.Freeze();
+        return ease;
+    }
+
+    private static Geometry CreateFrozenSectionChevron()
+    {
+        var geometry = Geometry.Parse("M0,0 L8,0 L4,5 Z");
+        geometry.Freeze();
+        return geometry;
+    }
+
     private AudioMixerViewModel _viewModel = null!;
     private Func<AudioMixerService>? _getMixer;
     private Func<IVolumeService>? _getVolume;
@@ -168,10 +185,7 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         var to = fade ? Colors.Transparent : Colors.Black;
         var anim = new ColorAnimation(to, new Duration(TimeSpan.FromMilliseconds(180)))
         {
-            EasingFunction = new System.Windows.Media.Animation.QuadraticEase
-            {
-                EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut
-            }
+            EasingFunction = FadeStopEase
         };
         if (!fade)
         {
@@ -1053,7 +1067,7 @@ public sealed partial class AudioMixerView : UserControl, IDisposable
         chevronTransform = rotate;
         var chevron = new System.Windows.Shapes.Path
         {
-            Data = Geometry.Parse("M0,0 L8,0 L4,5 Z"),
+            Data = SectionChevronGeometry,
             Fill = AudioHeaderText,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 1, 8, 0),

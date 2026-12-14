@@ -36,15 +36,15 @@ public partial class MainWindow
         // Confirmation follows the completed import, never a rejected or pending drop.
         AnimateDropValue(ClipboardDropGlow, OpacityProperty, 0, 250, from: 1);
         AnimateDropValue(ClipboardDropBadge, OpacityProperty, 0, 180, from: 1, delay: 650);
-        if (AnimationConfig.ReduceMotion) return;
-        PlayBadgeSpringBounce();
+        PlayBadgeSpringBounce(ClipboardDropBadgeScale);
     }
 
-    private void PlayBadgeSpringBounce()
+    private static void PlayBadgeSpringBounce(ScaleTransform scale)
     {
-        ClipboardDropBadgeScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-        ClipboardDropBadgeScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-        ClipboardDropBadgeScale.ScaleX = ClipboardDropBadgeScale.ScaleY = 1.0;
+        if (AnimationConfig.ReduceMotion) return;
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        scale.ScaleX = scale.ScaleY = 1.0;
 
         // Magnetic snap & spring bounce: snap from 0.85 -> overshoot to 1.035 -> settle to 1.0
         var animX = new DoubleAnimationUsingKeyFrames
@@ -57,8 +57,8 @@ public partial class MainWindow
         Timeline.SetDesiredFrameRate(animX, AnimationConfig.TargetFps);
 
         var animY = animX.Clone();
-        ClipboardDropBadgeScale.BeginAnimation(ScaleTransform.ScaleXProperty, animX);
-        ClipboardDropBadgeScale.BeginAnimation(ScaleTransform.ScaleYProperty, animY);
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, animX);
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, animY);
     }
 
 

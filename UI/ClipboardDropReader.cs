@@ -11,6 +11,9 @@ namespace VNotch.Services.Clipboard;
 
 internal static class ClipboardDropReader
 {
+    internal const int MaxDropImageBytes = 20 * 1024 * 1024;
+    internal const long MaxDropImagePixels = 32_000_000;
+
     internal sealed class Payload
     {
         public Payload() { }
@@ -169,7 +172,7 @@ internal static class ClipboardDropReader
         return enc.GetString(bytes).TrimEnd('\0');
     }
 
-    private static (byte[] Bytes, int Width, int Height, int Stride) ReadImage(IDataObject data)
+    internal static (byte[] Bytes, int Width, int Height, int Stride) ReadImage(IDataObject data)
     {
         byte[]? png = ReadBinaryFormat(data, "image/png") ?? ReadBinaryFormat(data, "PNG");
         if (png is { Length: > 0 }) return (png, 0, 0, 0);
@@ -182,34 +185,48 @@ internal static class ClipboardDropReader
                 return ([], 0, 0, 0);
             }
 
+            long sourcePixels = (long)src.PixelWidth * src.PixelHeight;
+            if (sourcePixels <= 0 || sourcePixels > MaxDropImagePixels)
+            {
+                return ([], 0, 0, 0);
+            }
+
             var bgra = src.Format == PixelFormats.Bgra32 ? src : new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
             int width = bgra.PixelWidth;
             int height = bgra.PixelHeight;
+            long pixelCount = (long)width * height;
+            if (width <= 0 || height <= 0 || pixelCount > MaxDropImagePixels)
+            {
+                return ([], 0, 0, 0);
+            }
+
             int stride = checked(width * 4);
             var pixels = new byte[checked(stride * height)];
             bgra.CopyPixels(pixels, stride, 0);
             return (pixels, width, height, stride);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            RuntimeLog.Warn("CLIPBOARD", $"ReadImage failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
             return ([], 0, 0, 0);
         }
     }
 
-    private static byte[]? ReadBinaryFormat(IDataObject data, string format)
+    internal static byte[]? ReadBinaryFormat(IDataObject data, string format)
     {
         if (!SafeHasFormat(data, format)) return null;
         try
         {
             return data.GetData(format) switch
             {
-                MemoryStream ms => ms.ToArray(),
-                byte[] bytes => bytes,
+                MemoryStream ms when ms.Length is > 0 and <= MaxDropImageBytes => ms.ToArray(),
+                byte[] bytes when bytes.Length is > 0 and <= MaxDropImageBytes => bytes,
                 _ => null,
             };
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            RuntimeLog.Warn("CLIPBOARD", $"ReadBinaryFormat('{format}') failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
             return null;
         }
     }

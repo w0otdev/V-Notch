@@ -2,7 +2,7 @@
 
 use vnotch_core::power::{
     WeatherActiveFlags, WeatherSettingsInput, clean_city, decide_weather_settings_change,
-    describe_weather_code, weather_can_refresh, weather_localization_key,
+    describe_weather_code, weather_can_refresh, weather_icon, weather_localization_key,
 };
 
 use super::pods::{
@@ -113,7 +113,7 @@ pub extern "system" fn vn_weather_snapshot(handle: i64, out_json: *mut VnOwnedBy
     })
 }
 
-/// Formats a WMO weather code as English description (`kind == 0`) or localization key (`kind == 1`) (`vn_weather_format_code`).
+/// Formats a WMO code as a description (0), localization key (1), or night/day symbol (2/3).
 #[unsafe(no_mangle)]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
@@ -128,6 +128,7 @@ pub extern "system" fn vn_weather_format_code(
         let text = match kind {
             0 => describe_weather_code(code),
             1 => weather_localization_key(code),
+            2 | 3 => weather_icon(code, kind == 3),
             _ => return Err(VnStatus::InvalidArg),
         };
         // SAFETY: `write_owned_string` validates non-null and alignment.

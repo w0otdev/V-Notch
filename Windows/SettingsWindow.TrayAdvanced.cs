@@ -11,7 +11,24 @@ namespace VNotch;
 public partial class SettingsWindow
 {
     private static readonly string SeenTraySettingsPath = Path.Combine(AppPaths.LocalAppDataRoot, "seen-tray-settings.txt");
+    private static readonly SolidColorBrush TrayBadgeBackgroundBrush = CreateFrozenBrush(Color.FromRgb(157, 218, 184));
+    private static readonly SolidColorBrush TrayBadgeForegroundBrush = CreateFrozenBrush(Color.FromRgb(21, 48, 34));
+    private static readonly ExponentialEase TrayBadgeEase = CreateFrozenTrayBadgeEase();
     private readonly VNotch.Interop.SettingNoticesSafeHandle _seenTraySettings = VNotch.Interop.SettingNoticesSafeHandle.Create(SeenTraySettingsPath);
+
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static ExponentialEase CreateFrozenTrayBadgeEase()
+    {
+        var ease = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 6 };
+        ease.Freeze();
+        return ease;
+    }
 
     private void LoadTrayAdvanced(NotchSettings settings)
     {
@@ -76,7 +93,7 @@ public partial class SettingsWindow
         var scale = new ScaleTransform(1, 1);
         var badge = new Border
         {
-            Background = new SolidColorBrush(Color.FromRgb(157, 218, 184)),
+            Background = TrayBadgeBackgroundBrush,
             CornerRadius = new CornerRadius(4),
             Padding = new Thickness(5, 2, 5, 2),
             Margin = isDelayRow
@@ -94,7 +111,7 @@ public partial class SettingsWindow
                 Text = Loc.Get("common.new"),
                 FontSize = 9,
                 FontWeight = FontWeights.Bold,
-                Foreground = new SolidColorBrush(Color.FromRgb(21, 48, 34))
+                Foreground = TrayBadgeForegroundBrush
             }
         };
         if (isNavFileTray && NavFileTrayText != null)
@@ -107,11 +124,11 @@ public partial class SettingsWindow
             };
         }
         bool dismissed = false;
-        DoubleAnimation Motion(double from, double to, int milliseconds)
+        static DoubleAnimation Motion(double from, double to, int milliseconds)
         {
             var animation = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(milliseconds))
             {
-                EasingFunction = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 6 },
+                EasingFunction = TrayBadgeEase,
                 FillBehavior = FillBehavior.Stop
             };
             Timeline.SetDesiredFrameRate(animation, AnimationConfig.TargetFps);

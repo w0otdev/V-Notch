@@ -6,7 +6,6 @@ mod v2_motion;
 pub use v2_motion::*;
 
 use std::ptr::{self, NonNull};
-use std::slice;
 
 use parking_lot::Mutex;
 use vnotch_core::foundation::markdown::{
@@ -25,7 +24,10 @@ use vnotch_core::foundation::visualizer::{
     VisualizerMorphInput, VisualizerStepInput, visualizer_compute_morph_quads, visualizer_step_bars,
 };
 
-use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::abi::{
+    VnOwnedBytes, VnStatus, ensure_aligned_out, ffi_guard, read_aligned, read_slice_aligned,
+    read_utf8_slice, write_aligned, write_owned_bytes_out, write_slice_aligned_mut,
+};
 use crate::handles::HandleRegistry;
 
 static ORB_SEQUENCES: HandleRegistry<Mutex<OrbSequence>> = HandleRegistry::new();
@@ -370,26 +372,8 @@ pub(super) unsafe fn write_pod<T: Copy>(ptr: *mut T, value: T) -> Result<(), VnS
 
 pub(super) unsafe fn read_slice<'a, T>(ptr: *const T, len: i32) -> Result<&'a [T], VnStatus> {
     let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
-    if count == 0 {
-        return Ok(&[]);
-    }
-    if ptr.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: Caller guarantees `[ptr, ptr + count)` is valid and properly aligned for reads.
-    Ok(unsafe { slice::from_raw_parts(ptr, count) })
-}
-
-pub(super) unsafe fn read_slice_u32<'a, T>(ptr: *const T, len: u32) -> Result<&'a [T], VnStatus> {
-    let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
-    if count == 0 {
-        return Ok(&[]);
-    }
-    if ptr.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: Caller guarantees `[ptr, ptr + count)` is valid for reads.
-    Ok(unsafe { slice::from_raw_parts(ptr, count) })
+    // SAFETY: `read_slice_aligned` validates non-null and alignment for `count` readable `T`.
+    unsafe { read_slice_aligned(ptr, count) }
 }
 
 pub(super) unsafe fn write_slice_mut<'a, T>(
@@ -397,20 +381,13 @@ pub(super) unsafe fn write_slice_mut<'a, T>(
     len: i32,
 ) -> Result<&'a mut [T], VnStatus> {
     let count = usize::try_from(len).map_err(|_| VnStatus::InvalidArg)?;
-    if count == 0 {
-        return Ok(&mut []);
-    }
-    if ptr.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: Caller guarantees `[ptr, ptr + count)` is exclusively writable and properly aligned.
-    Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
+    // SAFETY: `write_slice_aligned_mut` validates non-null and alignment for `count` writable `T`.
+    unsafe { write_slice_aligned_mut(ptr, count) }
 }
 
 pub(super) unsafe fn read_utf8<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
-    // SAFETY: `read_slice_u32` enforces non-null when `len > 0`.
-    let bytes = unsafe { read_slice_u32(ptr, len) }?;
-    std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
+    // SAFETY: `read_utf8_slice` validates non-null (when `len > 0`) and valid UTF-8.
+    unsafe { read_utf8_slice(ptr, len) }
 }
 
 pub(super) fn write_utf8_exact(
@@ -419,12 +396,9 @@ pub(super) fn write_utf8_exact(
     cap: u32,
     out_len: *mut u32,
 ) -> Result<(), VnStatus> {
-    if out_len.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
     let needed = u32::try_from(text.len()).map_err(|_| VnStatus::LimitExceeded)?;
-    // SAFETY: `out_len` checked non-null above.
-    unsafe { ptr::write(out_len, needed) };
+    // SAFETY: `write_aligned` validates `out_len` nullness and alignment.
+    unsafe { write_aligned(out_len, needed)? };
     if cap < needed {
         return Err(VnStatus::BufferTooSmall);
     }
@@ -490,8 +464,8 @@ pub unsafe extern "system" fn vn_foundation_bezier_samples(
         if cap <= intervals {
             return Err(VnStatus::BufferTooSmall);
         }
-        // SAFETY: `out_values` checked non-null and has at least `cap` f64 elements.
-        let dst = unsafe { slice::from_raw_parts_mut(out_values, cap) };
+        // SAFETY: `write_slice_aligned_mut` validates nullness and alignment for `cap` `f64` elements.
+        let dst = unsafe { write_slice_aligned_mut(out_values, cap)? };
         bezier_samples(r.p1, r.p2, intervals, dst).map_err(|e| VnStatus::from(&e))
     })
 }
@@ -533,11 +507,8 @@ pub unsafe extern "system" fn vn_orb_write_frame(
     out_count: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if out_count.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `out_count` checked non-null above; zero stale output on error.
-        unsafe { ptr::write(out_count, 0) };
+        // SAFETY: `write_aligned` validates `out_count` nullness and alignment.
+        unsafe { write_aligned(out_count, 0)? };
         if dot_cap < 0 {
             return Err(VnStatus::InvalidArg);
         }
@@ -548,12 +519,12 @@ pub unsafe extern "system" fn vn_orb_write_frame(
         let count = orb_write_frame(kind, r.size, r.seconds, &mut scratch)
             .map_err(|e| VnStatus::from(&e))?;
         let needed = i32::try_from(count).map_err(|_| VnStatus::LimitExceeded)?;
-        // SAFETY: `out_count` checked non-null above.
-        unsafe { ptr::write(out_count, needed) };
+        // SAFETY: `out_count` was validated non-null and aligned above.
+        unsafe { write_aligned(out_count, needed)? };
         if dot_cap < needed {
             return Err(VnStatus::BufferTooSmall);
         }
-        // SAFETY: `dot_cap >= needed == count`; helper checks `out_dots` when non-empty.
+        // SAFETY: `dot_cap >= needed == count`; helper checks `out_dots` alignment and nullness.
         unsafe { write_orb_dots_out(&scratch[..count], out_dots) }
     })
 }
@@ -562,11 +533,8 @@ unsafe fn write_orb_dots_out(src: &[OrbDot], out_dots: *mut VnOrbDotPod) -> Resu
     if src.is_empty() {
         return Ok(());
     }
-    if out_dots.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: `out_dots` is non-null and caller provided `dot_cap >= src.len()` writable entries.
-    let dst = unsafe { slice::from_raw_parts_mut(out_dots, src.len()) };
+    // SAFETY: `write_slice_aligned_mut` checks non-null and aligned for `src.len()` entries.
+    let dst = unsafe { write_slice_aligned_mut(out_dots, src.len())? };
     for (slot, dot) in dst.iter_mut().zip(src) {
         *slot = VnOrbDotPod {
             x: dot.x,
@@ -590,12 +558,8 @@ pub unsafe extern "system" fn vn_orb_agent_transition_ease(
     out_eased: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_eased.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `out_eased` checked non-null above.
-        unsafe { ptr::write(out_eased, orb_agent_transition_ease(progress)) };
-        Ok(())
+        // SAFETY: `write_aligned` validates `out_eased` nullness and alignment.
+        unsafe { write_aligned(out_eased, orb_agent_transition_ease(progress)) }
     })
 }
 
@@ -610,9 +574,7 @@ pub unsafe extern "system" fn vn_orb_sequence_create(
     out_handle: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_handle)?;
         let seq = if has_seed != 0 {
             OrbSequence::with_dotnet_seed(seed)
         } else {
@@ -621,9 +583,8 @@ pub unsafe extern "system" fn vn_orb_sequence_create(
         let handle = ORB_SEQUENCES
             .insert(Mutex::new(seq))
             .map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_handle` checked non-null above.
-        unsafe { ptr::write(out_handle, handle) };
-        Ok(())
+        // SAFETY: `out_handle` was validated non-null and aligned above.
+        unsafe { write_aligned(out_handle, handle) }
     })
 }
 
@@ -634,9 +595,7 @@ pub unsafe extern "system" fn vn_orb_sequence_create(
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vn_orb_sequence_clone(handle: i64, out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_handle)?;
         let Some(seq) = ORB_SEQUENCES.acquire(handle) else {
             return Err(VnStatus::InvalidArg);
         };
@@ -644,9 +603,8 @@ pub unsafe extern "system" fn vn_orb_sequence_clone(handle: i64, out_handle: *mu
         let new_handle = ORB_SEQUENCES
             .insert(Mutex::new(cloned))
             .map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_handle` checked non-null above.
-        unsafe { ptr::write(out_handle, new_handle) };
-        Ok(())
+        // SAFETY: `out_handle` was validated non-null and aligned above.
+        unsafe { write_aligned(out_handle, new_handle) }
     })
 }
 
@@ -657,16 +615,13 @@ pub unsafe extern "system" fn vn_orb_sequence_clone(handle: i64, out_handle: *mu
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vn_orb_sequence_next(handle: i64, out_state: *mut u32) -> i32 {
     ffi_guard(|| {
-        if out_state.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_state)?;
         let Some(seq) = ORB_SEQUENCES.acquire(handle) else {
             return Err(VnStatus::InvalidArg);
         };
         let state = seq.lock().next_state() as u32;
-        // SAFETY: `out_state` checked non-null above.
-        unsafe { ptr::write(out_state, state) };
-        Ok(())
+        // SAFETY: `out_state` was validated non-null and aligned above.
+        unsafe { write_aligned(out_state, state) }
     })
 }
 
@@ -737,12 +692,12 @@ pub unsafe extern "system" fn vn_number_flow_split_utf8(
 
         let parts = overflow.as_deref().unwrap_or_else(|| &stack[..total]);
         let needed = u32::try_from(parts.len()).map_err(|_| VnStatus::LimitExceeded)?;
-        // SAFETY: `out_count` checked non-null above.
-        unsafe { ptr::write(out_count, needed) };
+        // SAFETY: `write_aligned` validates `out_count` nullness and alignment.
+        unsafe { write_aligned(out_count, needed)? };
         if cap < needed {
             return Err(VnStatus::BufferTooSmall);
         }
-        // SAFETY: `cap >= needed == parts.len()`; helper checks non-null when non-empty.
+        // SAFETY: `cap >= needed == parts.len()`; helper validates `out_parts` alignment.
         unsafe { write_number_flow_parts(parts, out_parts) }
     })
 }
@@ -757,8 +712,8 @@ unsafe fn write_number_flow_parts(
     let Some(ptr) = NonNull::new(out_parts) else {
         return Err(VnStatus::InvalidArg);
     };
-    // SAFETY: `ptr` is non-null and caller provided `cap >= parts.len()` writable POD slots.
-    let dst = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), parts.len()) };
+    // SAFETY: `write_slice_aligned_mut` checks alignment and `cap >= parts.len()` slots.
+    let dst = unsafe { write_slice_aligned_mut(ptr.as_ptr(), parts.len())? };
     for (slot, part) in dst.iter_mut().zip(parts) {
         *slot = VnNumberFlowPartPod {
             kind: part.kind as u8,
@@ -784,15 +739,12 @@ pub unsafe extern "system" fn vn_number_flow_destination(
     out_target: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_target.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_target)?;
         // SAFETY: `read_pod` checks `req` non-null.
         let r = unsafe { read_pod(req) }?;
         let dest = number_flow_destination(r.current, r.digit, r.trend, r.radix);
-        // SAFETY: `out_target` checked non-null above.
-        unsafe { ptr::write(out_target, dest) };
-        Ok(())
+        // SAFETY: `out_target` was validated non-null and aligned above.
+        unsafe { write_aligned(out_target, dest) }
     })
 }
 
@@ -808,17 +760,13 @@ pub unsafe extern "system" fn vn_markdown_parse_ir_utf8(
     out_postcard_ir: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if out_postcard_ir.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_postcard_ir)?;
         // SAFETY: Validated inside `read_utf8`.
         let text = unsafe { read_utf8(md, md_len) }?;
         let opts = MarkdownOptions::from_flags(flags);
         let ir = markdown_build_ir(text, opts).map_err(|e| VnStatus::from(&e))?;
-        let owned = VnOwnedBytes::from_vec(ir).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_postcard_ir` checked non-null above.
-        unsafe { ptr::write(out_postcard_ir, owned) };
-        Ok(())
+        // SAFETY: `out_postcard_ir` was validated non-null and aligned above.
+        unsafe { write_owned_bytes_out(out_postcard_ir, ir) }
     })
 }
 
@@ -832,9 +780,7 @@ pub unsafe extern "system" fn vn_markdown_stream_step_utf8(
     out_step: *mut VnMarkdownStreamStepOut,
 ) -> i32 {
     ffi_guard(|| {
-        if out_step.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_step)?;
         // SAFETY: `read_pod` checks `req` non-null.
         let r = unsafe { read_pod(req) }?;
         // SAFETY: Validated inside `read_utf8`.
@@ -848,9 +794,8 @@ pub unsafe extern "system" fn vn_markdown_stream_step_utf8(
             commit_bytes: step.commit_bytes,
             postcard_ir: ir,
         };
-        // SAFETY: `out_step` checked non-null above.
-        unsafe { ptr::write(out_step, out) };
-        Ok(())
+        // SAFETY: `out_step` was validated non-null and aligned above.
+        unsafe { write_aligned(out_step, out) }
     })
 }
 
@@ -865,16 +810,13 @@ pub unsafe extern "system" fn vn_markdown_plain_preview_utf8(
     out_utf8: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if out_utf8.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_utf8)?;
         // SAFETY: Validated inside `read_utf8`.
         let text = unsafe { read_utf8(md, md_len) }?;
         let preview = markdown_plain_preview(text);
         let owned = VnOwnedBytes::from_string(preview).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_utf8` checked non-null above.
-        unsafe { ptr::write(out_utf8, owned) };
-        Ok(())
+        // SAFETY: `out_utf8` was validated non-null and aligned above.
+        unsafe { write_aligned(out_utf8, owned) }
     })
 }
 
@@ -896,8 +838,8 @@ fn write_markdown_word_spans(
     }
     let mut buf = vec![MarkdownWordSlice::default(); total];
     let _ = markdown_scan_word_spans_utf8(text, Some(&mut buf));
-    // SAFETY: `out_hdr.spans` is non-null, aligned, and has `cap >= total`.
-    let dst = unsafe { slice::from_raw_parts_mut(out_hdr.spans, total) };
+    // SAFETY: `write_slice_aligned_mut` validates nullness and alignment for `total` slots.
+    let dst = unsafe { write_slice_aligned_mut(out_hdr.spans, total)? };
     for (slot, item) in dst.iter_mut().zip(buf) {
         *slot = VnMarkdownWordSliceV2 {
             start: item.start,
@@ -918,16 +860,13 @@ pub unsafe extern "system" fn vn_markdown_scan_word_spans_utf8_v2(
     io_out: *mut VnMarkdownWordSpansOutV2,
 ) -> i32 {
     ffi_guard(|| {
-        if io_out.is_null() || !io_out.is_aligned() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `io_out` is verified non-null and aligned.
-        let mut out_hdr = unsafe { ptr::read(io_out) };
+        // SAFETY: `read_aligned` validates nullness and alignment of `io_out`.
+        let mut out_hdr = unsafe { read_aligned(io_out)? };
         // SAFETY: Validated inside `read_utf8`.
         let text = unsafe { read_utf8(md, md_len) }?;
         let res = write_markdown_word_spans(text, &mut out_hdr);
-        // SAFETY: `io_out` is verified non-null and aligned.
-        unsafe { ptr::write(io_out, out_hdr) };
+        // SAFETY: `io_out` was validated non-null and aligned above.
+        unsafe { write_aligned(io_out, out_hdr)? };
         res
     })
 }
@@ -980,7 +919,8 @@ pub unsafe extern "system" fn vn_markdown_reveal_prefix(
     end: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if end.is_null() || !end.is_aligned() || length < 0 || words <= 0 {
+        ensure_aligned_out(end)?;
+        if length < 0 || words <= 0 {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: Validated against `length`.
@@ -988,9 +928,8 @@ pub unsafe extern "system" fn vn_markdown_reveal_prefix(
         let n_words = usize::try_from(words).map_err(|_| VnStatus::InvalidArg)?;
         let pos = markdown_reveal_prefix_utf16(units, n_words).map_err(|e| VnStatus::from(&e))?;
         let pos_i32 = i32::try_from(pos).map_err(|_| VnStatus::LimitExceeded)?;
-        // SAFETY: `end` checked non-null and aligned above.
-        unsafe { ptr::write(end, pos_i32) };
-        Ok(())
+        // SAFETY: `end` was validated non-null and aligned above.
+        unsafe { write_aligned(end, pos_i32) }
     })
 }
 
@@ -1021,18 +960,12 @@ pub unsafe extern "system" fn vn_ai_markdown_close_stream_spans_v2(
     out_res: *mut VnMarkdownCloseSpansOut,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null()
-            || !req.is_aligned()
-            || out_closer.is_null()
-            || !out_closer.is_aligned()
-            || out_res.is_null()
-            || !out_res.is_aligned()
-            || cap <= 0
-        {
+        if out_closer.is_null() || !out_closer.is_aligned() || cap <= 0 {
             return Err(VnStatus::InvalidArg);
         }
-        // SAFETY: `req` validated non-null and aligned above.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_res)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         if r.md.is_null() {
             return Err(VnStatus::InvalidArg);
         }
@@ -1047,9 +980,8 @@ pub unsafe extern "system" fn vn_ai_markdown_close_stream_spans_v2(
             insert_pos: i32::try_from(insert_pos).map_err(|_| VnStatus::LimitExceeded)?,
             written_len: i32::try_from(written).map_err(|_| VnStatus::LimitExceeded)?,
         };
-        // SAFETY: `out_res` checked non-null and aligned above.
-        unsafe { ptr::write(out_res, out) };
-        Ok(())
+        // SAFETY: `out_res` was validated non-null and aligned above.
+        unsafe { write_aligned(out_res, out) }
     })
 }
 
@@ -1085,15 +1017,18 @@ pub(super) unsafe fn write_opt_f64_slice<'a>(
 
 /// Reads an optional 6-element affine matrix, defaulting to identity when null.
 ///
+/// # Errors
+/// Returns [`VnStatus::InvalidArg`] if non-null `matrix6` is misaligned.
+///
 /// # Safety
 /// Caller must ensure `matrix6` is valid for 6 `f64` reads when non-null.
-pub(super) unsafe fn read_opt_matrix6(matrix6: *const f64) -> [f64; 6] {
+pub(super) unsafe fn read_opt_matrix6(matrix6: *const f64) -> Result<[f64; 6], VnStatus> {
     if matrix6.is_null() {
-        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        return Ok([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     }
-    // SAFETY: Caller guarantees non-null `matrix6` points to 6 readable `f64` elements.
-    let m = unsafe { std::slice::from_raw_parts(matrix6, 6) };
-    [m[0], m[1], m[2], m[3], m[4], m[5]]
+    // SAFETY: `read_slice_aligned` validates alignment for 6 `f64` elements.
+    let m = unsafe { read_slice_aligned(matrix6, 6)? };
+    Ok([m[0], m[1], m[2], m[3], m[4], m[5]])
 }
 
 /// Reads an optional `(x, y)` point array when pointer is non-null and `point_count > 0`.
@@ -1167,16 +1102,16 @@ pub unsafe extern "system" fn vn_visualizer_step_v2(
     out_state: *mut VnVisualizerStepOut,
 ) -> i32 {
     ffi_guard(|| {
-        if out_state.is_null() || cap_doubles < 0 {
+        ensure_aligned_out(out_state)?;
+        if cap_doubles < 0 {
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `read_pod` checks `req` non-null.
         let r = unsafe { read_pod(req) }?;
         // SAFETY: Caller guarantees buffer pointers inside `r` and `out_bar_rects_xywh` are valid.
         let out = unsafe { run_visualizer_step_v2(&r, out_bar_rects_xywh, cap_doubles) }?;
-        // SAFETY: `out_state` checked non-null above.
-        unsafe { ptr::write(out_state, out) };
-        Ok(())
+        // SAFETY: `out_state` was validated non-null and aligned above.
+        unsafe { write_aligned(out_state, out) }
     })
 }
 
@@ -1220,6 +1155,8 @@ pub unsafe extern "system" fn vn_visualizer_morph_quads_v2(
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use vnotch_core::foundation::orb::ORB_DOT_CAPACITY;
 
     use super::*;

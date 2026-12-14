@@ -12,6 +12,16 @@ namespace VNotch.Tests;
 public sealed class AppNotificationTests
 {
     [Fact]
+    public void DisabledNotificationsDoNotSubscribeAtStartup()
+    {
+        using var service = new AppNotificationService(() => false);
+        service.Start();
+        var subscription = typeof(AppNotificationService).GetField("_subscription",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.Null(subscription!.GetValue(service));
+    }
+
+    [Fact]
     public void NativeFilterNormalizesTextExtractsAumidAndDeduplicates()
     {
         AppNotificationService.ResetNativeState();
@@ -181,8 +191,9 @@ public sealed class AppNotificationTests
         Assert.Equal("Notepad", window.AppNotificationAppNameText.Text);
         Assert.Equal("Sarah Connor", window.AppNotificationTitleText.Text);
         Assert.Equal("Meet me at the cybernetics lab at 8 PM.", window.AppNotificationBodyText.Text);
-        Assert.Equal("SC", window.AppNotificationAvatarInitialsText.Text);
-        Assert.Equal("now", window.AppNotificationTimeText.Text);
+        Assert.Same(window.AppNotificationIconHost, window.AppNotificationIconImage.Parent);
+        Assert.True(window.AppNotificationIconImage.Width >= 40);
+        Assert.Equal("Now", window.AppNotificationTimeText.Text);
         Assert.Equal(Visibility.Visible, window.AppNotificationProgressTrack.Visibility);
         Assert.Equal("SR", AppNotificationService.ExtractInitials("Sam Rivera", "Messages"));
         Assert.Equal("AG", AppNotificationService.ExtractInitials("The agent has a question for you:", "Antigravity"));

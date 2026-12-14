@@ -147,16 +147,25 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
 
     public void Configure(TranslationOptions options)
     {
-        _options = options;
         TranslationEngineSafeHandle? handle;
         lock (_gate)
         {
+            _options = options;
             handle = _handle;
         }
 
-        if (handle is { IsClosed: false, IsInvalid: false })
+        if (_disposed || handle is not { IsClosed: false, IsInvalid: false })
+        {
+            return;
+        }
+
+        try
         {
             ApplyOptions(handle, options);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Concurrent disposal during settings update.
         }
     }
 
@@ -471,6 +480,7 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         _disposed = true;
         TranslationEngineSafeHandle? handle;
         CancellationTokenSource? drainCts;
+        Task? drainTask;
         lock (_gate)
         {
             handle = _handle;
@@ -480,13 +490,31 @@ internal sealed class RustTranslationEngine : ILocalTranslationEngine
         lock (_drainGate)
         {
             drainCts = _drainCts;
+            drainTask = _drainTask;
             _drainCts = null;
+            _drainTask = null;
         }
 
         lock (_dispatchGate)
         {
             CancelPendingOnDispose(handle, drainCts);
         }
+
+        if (drainTask is { IsCompleted: false })
+        {
+            try
+            {
+                if (!drainTask.Wait(TimeSpan.FromSeconds(2)))
+                {
+                    RuntimeLog.Warn("TRANSLATION-DRAIN", "Timed out waiting for translation drain loop on dispose.");
+                }
+            }
+            catch (AggregateException ex)
+            {
+                RuntimeLog.Warn("TRANSLATION-DRAIN", $"Drain loop faulted during dispose: {ex.GetBaseException().Message}");
+            }
+        }
+
         handle?.Dispose();
         _wakeListener?.Dispose();
         _disposeTcs.TrySetResult();

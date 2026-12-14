@@ -25,18 +25,28 @@ public partial class ClipboardTray
         {
             timer.Stop();
             if (_disposed || IsVisible || _controller == null) return;
-            ReleaseIdleCardBitmaps();
-            TrimPagedCardsOnIdle();
-            FileIconProvider.TrimCache(IdleRetainedIconCap);
             using var cancellation = new CancellationTokenSource();
             _cacheReleaseCancellation = cancellation;
             try
             {
+                ReleaseIdleCardBitmaps();
+                TrimPagedCardsOnIdle();
+                FileIconProvider.TrimCache(IdleRetainedIconCap);
                 await _controller.Store.TrimMemoryCachesAsync(cancellation.Token);
                 ServicePrewarmer.ScheduleWorkingSetTrim();
             }
-            catch (OperationCanceledException) { }
-            catch (ObjectDisposedException) { }
+            catch (OperationCanceledException)
+            {
+                VNotch.Services.RuntimeLog.Debug("CLIPBOARD-TRAY", "Idle cache release cancelled.");
+            }
+            catch (ObjectDisposedException)
+            {
+                VNotch.Services.RuntimeLog.Debug("CLIPBOARD-TRAY", "Idle cache release skipped after disposal.");
+            }
+            catch (Exception ex)
+            {
+                VNotch.Services.RuntimeLog.Error("CLIPBOARD-TRAY", ex, "Idle cache release failed");
+            }
             finally
             {
                 if (ReferenceEquals(_cacheReleaseCancellation, cancellation))

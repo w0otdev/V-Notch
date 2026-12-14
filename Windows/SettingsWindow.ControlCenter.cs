@@ -14,6 +14,8 @@ namespace VNotch;
 
 public partial class SettingsWindow
 {
+    private static readonly Geometry ControlCenterMoveUpGeometry = CreateFrozenGeometry("M8 2.5L2.5 8h3.75v5.5h3.5V8H13.5L8 2.5z");
+    private static readonly Geometry ControlCenterMoveDownGeometry = CreateFrozenGeometry("M8 13.5L13.5 8H9.75V2.5h-3.5V8H2.5L8 13.5z");
     private string _controlCenterOrder = NotchSettings.DefaultControlCenterOrder;
     private readonly Dictionary<Border, TranslateTransform> _controlCenterOffsets = new();
     private readonly Dictionary<Border, DoubleAnimation> _controlCenterMotions = new();
@@ -97,9 +99,7 @@ public partial class SettingsWindow
             Width = 11,
             Height = 11,
             Stretch = Stretch.Uniform,
-            Data = CreateFrozenGeometry(direction < 0
-                ? "M8 2.5L2.5 8h3.75v5.5h3.5V8H13.5L8 2.5z"
-                : "M8 13.5L13.5 8H9.75V2.5h-3.5V8H2.5L8 13.5z")
+            Data = direction < 0 ? ControlCenterMoveUpGeometry : ControlCenterMoveDownGeometry
         };
         glyph.SetBinding(System.Windows.Shapes.Shape.FillProperty, new Binding(nameof(Button.Foreground)) { Source = button });
         button.Content = glyph;

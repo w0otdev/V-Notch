@@ -63,8 +63,8 @@ public partial class ProgressViewModel : ObservableObject
             HasTimeline = true;
             _lastKnownDuration = _lastKnownPosition = TimeSpan.Zero;
             Position = 0;
-            CurrentTimeText = RemainingTimeText = "0:00";
             if (IsExpandedCheck?.Invoke() == true) Render();
+            else CurrentTimeText = RemainingTimeText = "0:00";
             return;
         }
 

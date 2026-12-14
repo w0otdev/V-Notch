@@ -37,6 +37,9 @@ public partial class MainWindow
     private volatile D3DImageFramePresenter? _cameraPresenter;
     private volatile int _cameraFallbackToken = -1;
     private nint _cameraWindowHandleForTest;
+    private double _lastCameraClipW = -1;
+    private double _lastCameraClipH = -1;
+    private double _lastCameraClipRadius = -1;
 
     internal void SetCameraWindowHandleForTest(nint hwnd) => _cameraWindowHandleForTest = hwnd;
 
@@ -376,8 +379,23 @@ public partial class MainWindow
             return;
         }
 
-        CameraSection.CornerRadius = new CornerRadius(radius);
-        CameraSection.Clip = new RectangleGeometry(new Rect(0, 0, w, h), radius, radius);
+        if (Math.Abs(CameraSection.CornerRadius.TopLeft - radius) > 0.05)
+        {
+            CameraSection.CornerRadius = new CornerRadius(radius);
+        }
+
+        if (CameraSection.Clip == null ||
+            Math.Abs(w - _lastCameraClipW) > 0.05 ||
+            Math.Abs(h - _lastCameraClipH) > 0.05 ||
+            Math.Abs(radius - _lastCameraClipRadius) > 0.05)
+        {
+            _lastCameraClipW = w;
+            _lastCameraClipH = h;
+            _lastCameraClipRadius = radius;
+            var clip = new RectangleGeometry(new Rect(0, 0, w, h), radius, radius);
+            clip.Freeze();
+            CameraSection.Clip = clip;
+        }
     }
 
     private void ResetCameraSectionLayoutInstant()

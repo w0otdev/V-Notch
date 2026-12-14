@@ -20,7 +20,7 @@ use vnotch_core::media::youtube::{
 
 use super::http_shared::{
     MAX_TEXT_RESPONSE_BYTES, MediaEvent, http_client, next_job_id, read_limited_bytes,
-    resolve_media_queue, runtime,
+    resolve_media_queue, runtime, try_acquire_media_fetch_slot,
 };
 use super::lyrics_upstreams::{
     ProviderHit, ProviderOutcome, SharedLookupContext, fetch_musixmatch_token,
@@ -30,6 +30,9 @@ use crate::events::EventQueue;
 
 const PROVIDER_COOLDOWN: Duration = Duration::from_secs(120);
 const TIMEOUT_YT_SUBTITLES: Duration = Duration::from_millis(2500);
+const MAX_LYRICS_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_SUBTITLE_CONFIG_BYTES: usize = 8 * 1024;
+const MAX_SUBTITLE_VIDEO_ID_BYTES: usize = 256;
 const WAVE_1_CONCURRENCY: usize = 10;
 const WAVE_2_DELAY: Duration = Duration::from_millis(120);
 const WORD_TIEBREAK_GRACE: Duration = Duration::from_millis(60);
@@ -135,10 +138,27 @@ impl LyricsSessionHost {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] if `config_json` is malformed UTF-8/JSON.
     pub fn configure_subtitles(&self, config_json: &[u8]) -> Result<(), VnCoreError> {
+        if config_json.len() > MAX_SUBTITLE_CONFIG_BYTES {
+            return Err(VnCoreError::LimitExceeded("subtitle config exceeds 8 KiB"));
+        }
         let cfg: SubtitleConfigJson = serde_json::from_slice(config_json)
             .map_err(|_| VnCoreError::InvalidArg("invalid subtitle config JSON"))?;
         *self.subtitle_cfg.lock() = cfg;
         Ok(())
+    }
+
+    fn publish_completion(&self, event: MediaEvent) {
+        let Err(error) = self.queue.try_push(event) else {
+            return;
+        };
+        let queue = Arc::clone(&self.queue);
+        if let Ok(rt) = runtime() {
+            rt.spawn(async move {
+                // A closed session may never drain again. Bound the lifetime of the retained payload.
+                let delivery = queue.push_when_available(error.into_inner());
+                let _ = tokio::time::timeout(Duration::from_secs(30), delivery).await;
+            });
+        }
     }
 
     /// Schedules an asynchronous lyrics fetch, returning a monotonic `job_id`.
@@ -146,15 +166,19 @@ impl LyricsSessionHost {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] if `req_json` is invalid or `title` is empty.
     pub fn fetch_lyrics_async(self: &Arc<Self>, req_json: &[u8]) -> Result<u64, VnCoreError> {
+        if req_json.len() > MAX_LYRICS_REQUEST_BYTES {
+            return Err(VnCoreError::LimitExceeded("lyrics request exceeds 64 KiB"));
+        }
         let req: LyricsFetchRequestJson = serde_json::from_slice(req_json)
             .map_err(|_| VnCoreError::InvalidArg("invalid lyrics fetch request JSON"))?;
         if req.title.trim().is_empty() {
             return Err(VnCoreError::InvalidArg("lyrics title must not be empty"));
         }
+        let rt = runtime()?;
         let job_id = next_job_id();
         let key = build_cache_key(&req);
         if let Some(hit) = self.cache.lock().get(&key).cloned() {
-            let _ = self.queue.push(MediaEvent::LyricsCompleted {
+            self.publish_completion(MediaEvent::LyricsCompleted {
                 job_id,
                 provider: hit.provider,
                 lyrics: Some(hit.lyrics),
@@ -164,9 +188,13 @@ impl LyricsSessionHost {
         if self.try_coalesce_lyrics(&key, job_id) {
             return Ok(job_id);
         }
-        let rt = runtime()?;
+        let Some(fetch_slot) = try_acquire_media_fetch_slot() else {
+            self.notify_lyrics_waiters(&key, None);
+            return Ok(job_id);
+        };
         let this = Arc::clone(self);
         rt.spawn(async move {
+            let _fetch_slot = fetch_slot;
             this.execute_lyrics_fetch(key, req).await;
         });
         Ok(job_id)
@@ -192,9 +220,10 @@ impl LyricsSessionHost {
         force: bool,
     ) -> Result<u64, VnCoreError> {
         let trimmed = video_id.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.len() > MAX_SUBTITLE_VIDEO_ID_BYTES {
             return Err(VnCoreError::InvalidArg("video_id must not be empty"));
         }
+        let rt = runtime()?;
         let job_id = next_job_id();
         let vid = trimmed.to_owned();
         let cfg = self.subtitle_cfg.lock().clone();
@@ -205,9 +234,13 @@ impl LyricsSessionHost {
         if self.try_serve_or_coalesce_subtitles((&cache_key, &vid), job_id, force) {
             return Ok(job_id);
         }
-        let rt = runtime()?;
+        let Some(fetch_slot) = try_acquire_media_fetch_slot() else {
+            self.notify_subtitle_waiters(&cache_key, &vid, None);
+            return Ok(job_id);
+        };
         let this = Arc::clone(self);
         rt.spawn(async move {
+            let _fetch_slot = fetch_slot;
             this.execute_subtitles_fetch(cache_key, vid, cfg).await;
         });
         Ok(job_id)
@@ -226,7 +259,7 @@ impl LyricsSessionHost {
             return self.enqueue_sub_waiter(key_owned, job_id);
         }
         if let Some(hit) = self.sub_cache.lock().get(&key_owned).cloned() {
-            let _ = self.queue.push(MediaEvent::SubtitlesCompleted {
+            self.publish_completion(MediaEvent::SubtitlesCompleted {
                 job_id,
                 video_id: vid.to_owned(),
                 language: hit.language,
@@ -291,7 +324,7 @@ impl LyricsSessionHost {
                 || (String::new(), None),
                 |e| (e.provider.clone(), Some(e.lyrics.clone())),
             );
-            let _ = self.queue.push(MediaEvent::LyricsCompleted {
+            self.publish_completion(MediaEvent::LyricsCompleted {
                 job_id,
                 provider,
                 lyrics,
@@ -318,16 +351,25 @@ impl LyricsSessionHost {
                 },
             );
         }
+        self.notify_subtitle_waiters(&cache_key, &vid, result);
+    }
+
+    fn notify_subtitle_waiters(
+        &self,
+        cache_key: &str,
+        vid: &str,
+        result: Option<(String, bool, Option<ParsedLyrics>)>,
+    ) {
         let waiters = self
             .sub_in_flight
             .lock()
-            .remove(&cache_key)
+            .remove(cache_key)
             .unwrap_or_default();
         let (language, is_auto_generated, lyrics) = result.unwrap_or_default();
         for job_id in waiters {
-            let _ = self.queue.push(MediaEvent::SubtitlesCompleted {
+            self.publish_completion(MediaEvent::SubtitlesCompleted {
                 job_id,
-                video_id: vid.clone(),
+                video_id: vid.to_owned(),
                 language: language.clone(),
                 is_auto_generated,
                 lyrics: lyrics.clone(),
@@ -767,6 +809,31 @@ mod tests {
         assert!(!is_json3_caption_bytes(
             b"<transcript><text start=\"1\">hi</text></transcript>"
         ));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn completion_survives_a_full_queue_until_the_reader_drains() -> Result<(), VnCoreError> {
+        let mut host = LyricsSessionHost::new(0, 16);
+        host.queue = Arc::new(EventQueue::new(1, 0, 0));
+        let completion = |job_id| MediaEvent::LyricsCompleted {
+            job_id,
+            provider: String::new(),
+            lyrics: None,
+        };
+        host.queue.push(completion(1))?;
+        host.publish_completion(completion(2));
+        let mut out = Vec::new();
+        assert_eq!(host.queue.drain_into(&mut out, 1), 1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.queue.drain_into(&mut out, 1) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            out.last(),
+            Some(MediaEvent::LyricsCompleted { job_id: 2, .. })
+        ));
+        Ok(())
     }
 
     #[test]

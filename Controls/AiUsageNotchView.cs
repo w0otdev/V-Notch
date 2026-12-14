@@ -373,13 +373,20 @@ public sealed class AiUsageNotchView : UserControl
         btn.Click += async (_, e) =>
         {
             e.Handled = true;
-            if (opensSettings)
+            try
             {
-                OpenSettingsRequested?.Invoke();
-                return;
-            }
+                if (opensSettings)
+                {
+                    OpenSettingsRequested?.Invoke();
+                    return;
+                }
 
-            await TriggerRefreshAsync(btn);
+                await TriggerRefreshAsync(btn);
+            }
+            catch (Exception ex)
+            {
+                VNotch.Services.RuntimeLog.Error("AI-USAGE", ex, "Action button handler failed");
+            }
         };
 
         return btn;
@@ -616,13 +623,20 @@ public sealed class AiUsageNotchView : UserControl
         actionRow.Click += async (_, e) =>
         {
             e.Handled = true;
-            if (opensSettings)
+            try
             {
-                OpenSettingsRequested?.Invoke();
-                return;
-            }
+                if (opensSettings)
+                {
+                    OpenSettingsRequested?.Invoke();
+                    return;
+                }
 
-            await TriggerRefreshAsync(actionRow);
+                await TriggerRefreshAsync(actionRow);
+            }
+            catch (Exception ex)
+            {
+                VNotch.Services.RuntimeLog.Error("AI-USAGE", ex, "Empty state action handler failed");
+            }
         };
 
         stack.Children.Add(actionRow);
@@ -641,6 +655,11 @@ public sealed class AiUsageNotchView : UserControl
         }
         catch (OperationCanceledException)
         {
+            VNotch.Services.RuntimeLog.Debug("AI-USAGE", "Manual quota refresh cancelled.");
+        }
+        catch (Exception ex)
+        {
+            VNotch.Services.RuntimeLog.Error("AI-USAGE", ex, "Manual quota refresh failed");
         }
         finally
         {

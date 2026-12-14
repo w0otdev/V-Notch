@@ -21,6 +21,26 @@ public sealed class LocalizationTests
     };
 
     [Fact]
+    public void CachedTemplatesFollowLanguageChanges()
+    {
+        string previous = Loc.CurrentLanguage;
+        try
+        {
+            Loc.SetLanguage("en");
+            string english = Loc.Get("lyrics.searching");
+            Assert.Same(english, Loc.Get("lyrics.searching"));
+            Loc.SetLanguage("vi");
+            Assert.NotEqual(english, Loc.Get("lyrics.searching"));
+            Loc.SetLanguage("en");
+            Assert.Equal(english, Loc.Get("lyrics.searching"));
+        }
+        finally
+        {
+            Loc.SetLanguage(previous);
+        }
+    }
+
+    [Fact]
     public void ControlCenterReorderingInstructionsAreTranslatedInEverySupportedLanguage()
     {
         string previous = Loc.CurrentLanguage;

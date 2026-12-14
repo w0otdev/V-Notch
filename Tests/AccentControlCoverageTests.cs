@@ -20,7 +20,8 @@ public sealed class AccentControlCoverageTests
         var rows = new[] { "StatusBarMenuItemStyle", "DisplayControlMenuItemStyle" }.Select(key => new MenuItem
         {
             Style = (Style)fixture.Window.FindResource(key), Header = "Active", IsChecked = true,
-            Icon = Geometry.Parse("M0,0 L14,0 14,14 0,14 Z")
+            Icon = fixture.Window.FindResource(key == "StatusBarMenuItemStyle"
+                ? "NetMenuEthernetIconGeometry" : "DisplayMonitorIconGeometry")
         }).ToArray();
         foreach (var row in rows) panel.Children.Add(row);
         var bluetooth = new BluetoothMenuView();
@@ -39,6 +40,16 @@ public sealed class AccentControlCoverageTests
             host.UpdateLayout();
             var badges = rows.Select(row => Assert.IsType<Border>(row.Template.FindName("IconBadge", row))).ToArray();
             var icons = rows.Select(row => Assert.IsType<System.Windows.Shapes.Path>(row.Template.FindName("BadgeGlyph", row))).ToArray();
+            Assert.True(icons[0].Data.FillContains(new Point(256, 256)));
+            Assert.True(icons[1].Data.FillContains(new Point(12, 12)));
+            foreach (var row in rows)
+            {
+                var icon = Assert.IsType<Viewbox>(row.Template.FindName("MenuIcon", row));
+                Assert.Equal(1, TrayMotion.GetOpacity(icon));
+                row.IsChecked = false;
+                Assert.Equal(row.IsMouseOver || row.IsHighlighted ? 1 : 0.45, TrayMotion.GetOpacity(icon));
+                row.IsChecked = true;
+            }
             var radioTrack = Assert.IsType<Border>(bluetooth.RadioToggle.Template.FindName("Track", bluetooth.RadioToggle));
             var radioThumb = Assert.IsType<System.Windows.Shapes.Ellipse>(bluetooth.RadioToggle.Template.FindName("Thumb", bluetooth.RadioToggle));
             var scheduleTrack = Assert.IsType<Border>(nightLight.ScheduleSwitch.Template.FindName("SwitchTrack", nightLight.ScheduleSwitch));

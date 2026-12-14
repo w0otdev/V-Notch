@@ -72,6 +72,7 @@ public partial class MainWindow
             var bluetoothGlyph = new Viewbox
             {
                 Width = 15, Height = 15,
+                Opacity = 0.45,
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false,
                 Child = new Canvas
@@ -105,6 +106,7 @@ public partial class MainWindow
             _wirelessDevicesButton.MouseEnter += (sender, _) => TrayMotion.SetScale((ActionBorder)sender, 1.12);
             _wirelessDevicesButton.MouseLeave += (sender, _) => TrayMotion.SetScale((ActionBorder)sender, 1);
             _wirelessDevicesButton.Click += (_, _) => ToggleBatteryMenu(_wirelessDevicesButton);
+            AttachControlCenterHover(_wirelessDevicesButton);
             WirelessBatteryStrip.Children.Add(_wirelessDevicesButton);
         }
         AutomationProperties.SetName(_wirelessDevicesButton, Loc.Get("battery.wireless.title"));

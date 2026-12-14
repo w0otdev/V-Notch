@@ -56,7 +56,11 @@ public sealed partial class ElasticReveal : Decorator
     public ElasticReveal()
     {
         ClipToBounds = true;
-        Loaded += (_, _) => AnimationConfig.ReduceMotionChanged += OnReduceMotionChanged;
+        Loaded += (_, _) =>
+        {
+            AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;
+            AnimationConfig.ReduceMotionChanged += OnReduceMotionChanged;
+        };
         Unloaded += (_, _) =>
         {
             AnimationConfig.ReduceMotionChanged -= OnReduceMotionChanged;
@@ -81,6 +85,12 @@ public sealed partial class ElasticReveal : Decorator
 
     private void OnReduceMotionChanged()
     {
+        if (Dispatcher.HasShutdownStarted) return;
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(OnReduceMotionChanged));
+            return;
+        }
         if (AnimationConfig.ReduceMotion) Settle();
     }
 

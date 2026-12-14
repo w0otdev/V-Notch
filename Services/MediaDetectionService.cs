@@ -23,6 +23,8 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     private string _pinnedSessionKey = string.Empty;
     private bool _keepPinnedOnTrackChange;
     private bool _enableBrowserUrlInspection = true;
+    private bool _enableYouTubeApi;
+    private string _youTubeApiKey = string.Empty;
     private string _artworkTrackKey = string.Empty;
     private BitmapSource? _artworkBitmap;
     private ulong _artworkFingerprint;
@@ -45,7 +47,24 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     public bool KeepPinnedOnTrackChange
     {
         get => Volatile.Read(ref _keepPinnedOnTrackChange);
-        set => Volatile.Write(ref _keepPinnedOnTrackChange, value);
+        set
+        {
+            lock (_stateLock)
+            {
+                if (_keepPinnedOnTrackChange == value) return;
+                _engine?.SetKeepPinned(value);
+                Volatile.Write(ref _keepPinnedOnTrackChange, value);
+            }
+        }
+    }
+
+    public void ConfigureYouTubeArtwork(bool enabled, string apiKey)
+    {
+        lock (_stateLock)
+        {
+            _enableYouTubeApi = enabled;
+            _youTubeApiKey = enabled ? apiKey : string.Empty;
+        }
     }
 
     public bool EnableBrowserUrlInspection
@@ -95,16 +114,11 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             {
                 return false;
             }
-        }
-
-        string key = info.SessionInstanceKey ?? string.Empty;
-        bool pinned = engine.TogglePin(key, KeepPinnedOnTrackChange);
-        lock (_stateLock)
-        {
+            string key = info.SessionInstanceKey ?? string.Empty;
+            bool pinned = engine.TogglePin(key, KeepPinnedOnTrackChange);
             _pinnedSessionKey = pinned ? key : string.Empty;
+            return pinned;
         }
-
-        return pinned;
     }
 
     public Task<YouTubeLookupResult?> TryGetYouTubeVideoIdWithInfoAsync(string title, CancellationToken ct = default)
@@ -114,7 +128,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             return Task.FromResult<YouTubeLookupResult?>(null);
         }
 
-        string? id = M10Native.ExtractYouTubeVideoId(title);
+        string? id = M10Native.ExtractYouTubeVideoId(title, mode: 3);
         if (!string.IsNullOrEmpty(id))
         {
             return Task.FromResult<YouTubeLookupResult?>(new YouTubeLookupResult
@@ -405,7 +419,6 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
     {
         MediaInfo info = MapSnapshot(snap);
         bool isPinned = ReadBool(snap, "isPinned");
-        bool isBrowserSession = ReadBool(snap, "isBrowserSession");
         ulong mediaPropsSeq = ReadUInt64(snap, "mediaPropsSeq");
         string trackKey = BuildArtworkTrackKey(info);
 
@@ -413,7 +426,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
                 info,
                 isPinned,
                 trackKey,
-                isBrowserSession,
+                info.IsBrowserSession,
                 mediaPropsSeq,
                 isInitialSnapshot,
                 expectedEpoch,
@@ -714,8 +727,16 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
                 continue;
             }
 
-            GlobalSystemMediaTransportControlsSessionMediaProperties? props =
-                await candidate.TryGetMediaPropertiesAsync().AsTask(ct).ConfigureAwait(false);
+            GlobalSystemMediaTransportControlsSessionMediaProperties? props;
+            try
+            {
+                props = await candidate.TryGetMediaPropertiesAsync().AsTask(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RuntimeLog.Debug("MEDIA-ARTWORK", $"SMTC session properties unavailable: {ex.GetType().Name}");
+                continue;
+            }
             if (props is null)
             {
                 continue;
@@ -795,9 +816,18 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
             return null;
         }
 
-        string url = await Task.Run(
-            () => engine.ResolveFallbackArtworkUrl(ctx.Track, ctx.Artist, ctx.YouTubeVideoId),
-            ct).ConfigureAwait(false);
+        string url = await Task.Run(() =>
+        {
+            bool enabled;
+            string apiKey;
+            lock (_stateLock)
+            {
+                enabled = _enableYouTubeApi;
+                apiKey = _youTubeApiKey;
+            }
+            return engine.ResolveFallbackArtworkUrl(ctx.Track, ctx.Artist, ctx.YouTubeVideoId,
+                ctx.SourceAppId, ctx.MediaSource, enabled, apiKey);
+        }, ct).ConfigureAwait(false);
         if (string.IsNullOrEmpty(url) || ct.IsCancellationRequested)
         {
             return null;
@@ -841,6 +871,7 @@ public sealed class MediaDetectionService : IMediaDetectionService, IAsyncDispos
         {
             SessionInstanceKey = ReadString(snap, "sessionKey"),
             SourceAppId = ReadString(snap, "sourceAppId"),
+            IsBrowserSession = ReadBool(snap, "isBrowserSession"),
             MediaSource = source,
             CurrentTrack = track,
             CurrentArtist = ReadString(snap, "artist"),

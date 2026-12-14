@@ -69,18 +69,8 @@ internal sealed class SpotlightController : ISpotlightController, IAsyncDisposab
         }
 
         bool spotlightChanged = _settings == null || _settings.EnableSpotlight != settings.EnableSpotlight;
-        bool historyChanged = _settings == null || _settings.EnableSpotlightHistory != settings.EnableSpotlightHistory;
-        bool languageChanged = _settings == null || !string.Equals(_settings.Language, settings.Language, StringComparison.Ordinal);
-        bool glassChanged = _settings == null
-            || !string.Equals(_settings.NotchStyle, settings.NotchStyle, StringComparison.OrdinalIgnoreCase)
-            || !(_settings.LiquidGlass?.ValueEquals(settings.LiquidGlass) ?? (settings.LiquidGlass == null));
-        bool aiChanged = HasAiConfigChanged(_settings, settings);
-
         _settings = settings.Clone();
-        if (glassChanged || historyChanged || languageChanged || aiChanged)
-        {
-            _window?.ApplySettings(_settings);
-        }
+        _window?.ApplySettings(_settings);
 
         if (_hwnd == IntPtr.Zero)
         {
@@ -153,31 +143,22 @@ internal sealed class SpotlightController : ISpotlightController, IAsyncDisposab
         return _windowFlush;
     }
 
-    public void Dispose() => ShutdownAsync().Wait(TimeSpan.FromSeconds(5));
-
-    public ValueTask DisposeAsync() => new(ShutdownAsync());
-
-    private static bool HasAiConfigChanged(NotchSettings? previous, NotchSettings current)
+    public void Dispose()
     {
-        if (previous == null
-            || previous.SpotlightDefaultAi != current.SpotlightDefaultAi
-            || previous.SpotlightAiWordsPerSecond != current.SpotlightAiWordsPerSecond
-            || !string.Equals(previous.SpotlightAiProvider, current.SpotlightAiProvider, StringComparison.Ordinal))
+        try
         {
-            return true;
-        }
-
-        foreach (string provider in Services.Spotlight.SpotlightAiService.Providers)
-        {
-            if (Services.Spotlight.SpotlightAiService.Configuration(previous, provider)
-                != Services.Spotlight.SpotlightAiService.Configuration(current, provider))
+            if (!ShutdownAsync().Wait(TimeSpan.FromSeconds(5)))
             {
-                return true;
+                RuntimeLog.Warn("SPOTLIGHT", "Timed out waiting for spotlight persistence flush during dispose.");
             }
         }
-
-        return false;
+        catch (AggregateException ex)
+        {
+            RuntimeLog.Error("SPOTLIGHT", ex.GetBaseException(), "Spotlight shutdown failed during dispose");
+        }
     }
+
+    public ValueTask DisposeAsync() => new(ShutdownAsync());
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {

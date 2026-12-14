@@ -417,13 +417,7 @@ pub fn hash_reader_sha256_upper<R: Read>(reader: &mut R) -> Result<String, VnCor
 /// Encodes a 32-byte digest into a 64-character uppercase hex `String`.
 #[must_use]
 pub fn encode_upper_hex(digest: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(digest.len() * 2);
-    for &byte in digest {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0F)]));
-    }
-    out
+    crate::encode_hex_upper(digest)
 }
 
 #[cfg(test)]

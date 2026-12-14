@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use vnotch_core::VnCoreError;
 use vnotch_core::clipboard::ssrf::is_cloud_placeholder_tag;
+use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE,
@@ -24,6 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::abi::VnStatus;
+use crate::sys::fs::Win32ReparseInspector;
 
 const DEHYDRATED_ATTR_MASK: u32 = 0x0044_1000;
 const EXPORT_LEASE_PREFIX: &str = ".vn-export-lease-";
@@ -420,22 +422,25 @@ fn sweep_uuid_export_dirs(scope_dir: &Path, now: SystemTime, active_norm: &HashS
 }
 
 fn remove_if_stale(entry: &fs::DirEntry, now: SystemTime) {
-    let Ok(meta) = entry.metadata() else {
+    let path = entry.path();
+    let Ok(meta) = fs::symlink_metadata(&path) else {
         return;
     };
     let Ok(modified) = meta.modified() else {
         return;
     };
-    if now
+    if !now
         .duration_since(modified)
         .is_ok_and(|age| age > EXPORT_LEASE_MAX_AGE)
     {
-        if meta.is_dir() {
-            let _ = fs::remove_dir_all(entry.path());
-        } else {
-            let _ = fs::remove_file(entry.path());
-        }
+        return;
     }
+    let mode = if meta.is_dir() {
+        SafeDeleteMode::Directory
+    } else {
+        SafeDeleteMode::File
+    };
+    let _ = safe_delete_path(&path, mode, &[], &Win32ReparseInspector);
 }
 
 fn find_first_raw(wide_null: &[u16]) -> (Option<WIN32_FIND_DATAW>, i32) {
@@ -497,4 +502,33 @@ const fn pack_u64_i64(high: u32, low: u32) -> i64 {
 
 const fn filetime_to_i64(ft: FILETIME) -> i64 {
     pack_u64_i64(ft.dwHighDateTime, ft.dwLowDateTime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_if_stale_deletes_aged_and_keeps_fresh() {
+        let dir = std::env::temp_dir().join(format!("vnotch-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lease.tmp");
+        let sub = dir.join("subdir");
+        fs::write(&file, b"ok").unwrap();
+        fs::create_dir(&sub).unwrap();
+        let past = SystemTime::now();
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            remove_if_stale(&entry, past + Duration::from_secs(10));
+        }
+        assert!(file.exists() && sub.exists());
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            remove_if_stale(
+                &entry,
+                past + EXPORT_LEASE_MAX_AGE + Duration::from_secs(60),
+            );
+        }
+        assert!(!file.exists() && !sub.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

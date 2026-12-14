@@ -148,6 +148,7 @@ public partial class MainWindow
         if (_isLyricsActive || _isExpanded)
         {
             _currentLyrics = null;
+            UpdateLyricsTimerState();
             _currentLyricIndex = -1;
             _lyricsProvider = "";
             ShowLyricsSearchState(isYouTube: false);
@@ -262,10 +263,13 @@ public partial class MainWindow
         _spotifyCanvasPresenter?.FadeInBackgroundIfReady();
     }
 
+    private bool CanLoadSubtitles => _settings.EnableYouTubeSubtitles &&
+        _settings.AllowOnlineSubtitles && !_settings.EnableLocalOnlyMode;
+
     private async Task FetchSubtitlesForTrack(MediaInfo info, bool force = false)
     {
         if (!CanFetchSyncedText) return;
-        if (!_settings.EnableYouTubeSubtitles || _settings.EnableLocalOnlyMode)
+        if (!CanLoadSubtitles)
         {
             HideLyricsWidget();
             return;
@@ -326,6 +330,7 @@ public partial class MainWindow
 
         // Reset current lyrics immediately so UpdateLyricsDisplay won't run old subtitles for the new track
         _currentLyrics = null;
+        UpdateLyricsTimerState();
         _currentLyricIndex = -1;
         _lyricsProvider = "";
 
@@ -347,7 +352,7 @@ public partial class MainWindow
             },
             subtitles =>
             {
-                if (trackKey != _lyricsTrackKey) return;
+                if (!CanLoadSubtitles || trackKey != _lyricsTrackKey) return;
 
                 if (subtitles == null || subtitles.Count == 0)
                 {
@@ -376,8 +381,8 @@ public partial class MainWindow
         }
 
         string CurrentVideoId() =>
-            string.Equals(info.CurrentTrack, _currentMediaInfo?.CurrentTrack, StringComparison.Ordinal)
-                ? _currentMediaInfo?.YouTubeVideoId ?? ""
+            _currentMediaInfo is { } current && MediaUpdateQueue.SameTrack(info, current)
+                ? current.YouTubeVideoId ?? ""
                 : "";
 
         videoId = CurrentVideoId();
@@ -399,6 +404,7 @@ public partial class MainWindow
             ++_lyricsLineTransitionVersion;
             if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
             _currentLyrics = null;
+            UpdateLyricsTimerState();
             _currentLyricIndex = -1;
             _lyricsProvider = "";
             ResetSpotifyCanvas();
@@ -489,6 +495,7 @@ public partial class MainWindow
 
             LyricsSearchText.Text = searchText;
             _isLyricsSearchVisible = true;
+            UpdateLyricsTimerState();
             int transitionVersion = ++_lyricsSearchTransitionVersion;
             TranslateTransform searchTranslate = GetLyricsSearchTransform();
             LyricsSearchPanel.BeginAnimation(OpacityProperty, null);
@@ -541,6 +548,7 @@ public partial class MainWindow
     private void HideLyricsSearchState(bool immediate = false)
     {
         _isLyricsSearchVisible = false;
+        UpdateLyricsTimerState();
         int transitionVersion = ++_lyricsSearchTransitionVersion;
         TranslateTransform searchTranslate = GetLyricsSearchTransform();
 
@@ -1223,13 +1231,31 @@ public partial class MainWindow
         }
     }
 
+    private void RunOnLyricsDispatcher(Action action)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        if (Dispatcher.CheckAccess())
+        {
+            action();
+            return;
+        }
+        try
+        {
+            Dispatcher.Invoke(action);
+        }
+        catch (OperationCanceledException) when (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        {
+        }
+    }
+
     private void ShowLyricsWidget()
     {
         bool alreadyActive = _isLyricsActive;
         _isLyricsActive = true;
+        UpdateLyricsTimerState();
         UpdateSpotifyCanvasPresentationContext();
 
-        Dispatcher.Invoke(() =>
+        RunOnLyricsDispatcher(() =>
         {
             int fps = VNotch.Services.AnimationConfig.TargetFps;
             // Enforce CalendarWidget hidden and LyricsWidget visible to resolve
@@ -1346,7 +1372,7 @@ public partial class MainWindow
         _subtitleSearchController.Invalidate();
         if (!_isLyricsActive)
         {
-            Dispatcher.Invoke(() =>
+            RunOnLyricsDispatcher(() =>
             {
                 ++_lyricsLineTransitionVersion;
                 if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
@@ -1356,13 +1382,14 @@ public partial class MainWindow
             return;
         }
         _isLyricsActive = false;
+        UpdateLyricsTimerState();
         _isLyricsBlurFadeInProgress = false;
         UpdateSpotifyCanvasPresentationContext();
         _currentLyrics = null;
         _currentLyricIndex = -1;
         _lyricsProvider = "";
 
-        Dispatcher.Invoke(() =>
+        RunOnLyricsDispatcher(() =>
         {
             ++_lyricsLineTransitionVersion;
             if (AnimatedLyricsLayer != null) AnimatedLyricsLayer.OpacityMask = null;
@@ -1439,7 +1466,7 @@ public partial class MainWindow
             FetchLyricsForTrack(_currentMediaInfo).SafeFireAndForget("LYRICS-EXPAND");
             return;
         }
-        if (!_settings.EnableYouTubeSubtitles || _settings.EnableLocalOnlyMode) return;
+        if (!CanLoadSubtitles) return;
         if (_currentMediaInfo == null || !IsCurrentTrackYouTube(_currentMediaInfo)) return;
         if (_currentLyrics != null && _currentLyrics.Count > 0) return;
 
@@ -1463,6 +1490,7 @@ public partial class MainWindow
         _lastKnownYouTubeVideoId = "";
         _lyricsTrackKey = "";
         _currentLyrics = null;
+        UpdateLyricsTimerState();
         _currentLyricIndex = -1;
         _subtitleFetchFailureCount = 0;
         _lastSubtitleFetchFailureTime = DateTime.MinValue;

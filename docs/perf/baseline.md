@@ -1,3 +1,29 @@
+# Đo nền hiệu năng — 12/12/2026
+
+Đo trên Windows x64 sau khi sửa lỗi nền, trước khi thay đổi chỉ mục. DLL Release từ `db9d575f`, WPF từ `084b1dba` cùng bản sửa ban đầu cho khung thông báo. Hai bản DLL riêng cho ứng dụng và test có mã băm trùng với từng đầu ra Cargo tương ứng. Không dùng bản lỗi `cd402de8` để tính mức tăng tốc.
+
+| Chỉ số | Trung vị ± độ lệch chuẩn mẫu, 5 lần |
+|---|---:|
+| Lần tìm đầu, gồm dựng chỉ mục (ms) | 188,34 ± 14,00 |
+| 1.016 truy vấn có chỉ mục (ms) | 7,249 ± 0,238 |
+| Phân tích CHANGELOG.md (ms) | 0,1223 ± 0,0136 |
+| Đổi vi → en (ms) | 1,4818 ± 0,4841 |
+| Loaded lần đầu trong testhost (ms) | 1102,81 ± 63,63 |
+| RAM đỉnh testhost (MiB) | 232,44 ± 2,49 |
+| Trễ lần mở Settings đầu tiên (ms) | 34,00 ± 4,56 |
+| Trễ lần mở Notch đầu tiên (ms) | 25,10 ± 5,89 |
+| FFI mỗi truy vấn, tính cả giải phóng | 2 ± 0 |
+| DLL Rust Release (byte) | 19402752 ± 0 |
+| Build Rust Release có cache (ms) | 553,69 ± 48,49 |
+
+Mỗi lần tìm đầu giải phóng chỉ mục trước khi đo. Truy vấn “Accent color” trả kết quả đa ngôn ngữ. Các lô đã có chỉ mục lấy mỗi chuỗi thứ 20 trong tập 20.315 chuỗi khác nhau của 17 locale. SHA-256 của toàn bộ kết quả tìm theo thứ tự UTF-8 là `88e7568ff2f122537c8c055db599f314f080a45f9c16368378199d33b6da7308`. Bộ đo đếm lệnh tìm và giải phóng vùng nhớ ABI, đọc kích thước DLL từ hệ thống tệp. Phép đo build chạy Cargo trên mã nguồn đã biên dịch, không sửa file giữa các lần.
+
+Mỗi mẫu WPF dùng một testhost mới với registry riêng, lấy Loaded lần đầu, RAM đỉnh của testhost và thời gian trễ vượt khoảng hẹn 10 ms khi mở lần đầu. Các con số bao gồm hạ tầng test. Mốc Loaded tính từ lúc tạo cửa sổ trong tiến trình. Chi tiết cách chạy trong [báo cáo](REPORT.md).
+
+Độ lệch chuẩn của lần tìm đầu là khoảng 7,4% trung vị. Chỉ ghi nhận tăng tốc khi vượt cả nhiễu và 5%. Đo đối chứng lại các chỉ số có chênh lệch lớn hơn 2% nhưng còn trong nhiễu.
+
+---
+
 # Đo nền hiệu năng — 09/12/2026
 
 Trạng thái lượt đầu: **dừng vì test nền thất bại**. Người dùng sau đó yêu cầu sửa nền trên cùng nhánh và tiếp tục. Các số đo đỏ ban đầu dưới đây được giữ để đối chiếu; kết quả tiếp tục nằm ở phần cuối.

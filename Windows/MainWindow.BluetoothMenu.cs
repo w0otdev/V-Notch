@@ -13,6 +13,7 @@ public partial class MainWindow
 {
     private Popup? _bluetoothPopup;
     private DispatcherTimer? _bluetoothMenuTimer;
+    private EventHandler? _bluetoothMenuTickHandler;
     private readonly SemaphoreSlim _bluetoothMenuGate = new(1, 1);
     private bool _bluetoothRadioChanging;
     private bool IsBluetoothMenuOpen => _bluetoothPopup is { IsOpen: true };
@@ -44,21 +45,23 @@ public partial class MainWindow
         _bluetoothPopup = popup;
         ShowStatusMenu(menu);
         _bluetoothMenuTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(15) };
-        _bluetoothMenuTimer.Tick += (_, _) => RefreshBluetoothMenuAsync(view, popup).SafeFireAndForget("BLUETOOTH-MENU");
+        _bluetoothMenuTickHandler = (_, _) => RefreshBluetoothMenuAsync(view, popup).SafeFireAndForget("BLUETOOTH-MENU");
+        _bluetoothMenuTimer.Tick += _bluetoothMenuTickHandler;
         _bluetoothMenuTimer.Start();
         RefreshBluetoothMenuAsync(view, popup).SafeFireAndForget("BLUETOOTH-MENU");
     }
 
     private async Task RefreshBluetoothMenuAsync(BluetoothMenuView view, Popup popup)
     {
-        await _bluetoothMenuGate.WaitAsync();
+        try { await _bluetoothMenuGate.WaitAsync(); }
+        catch (ObjectDisposedException) { return; }
         try
         {
             if (!(ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true) || _cleanedUp) return;
             view.SetLoading(true);
             await Task.WhenAll(RefreshDevicesAsync(view, popup), RefreshRadioAsync(view, popup));
         }
-        finally { view.SetLoading(false); _bluetoothMenuGate.Release(); }
+        finally { view.SetLoading(false); ReleaseGateSafely(_bluetoothMenuGate); }
     }
 
     private async Task RefreshDevicesAsync(BluetoothMenuView view, Popup popup)
@@ -94,7 +97,8 @@ public partial class MainWindow
         if (_bluetoothRadioChanging) return;
         _bluetoothRadioChanging = true;
         view.SetRadioBusy();
-        await _bluetoothMenuGate.WaitAsync();
+        try { await _bluetoothMenuGate.WaitAsync(); }
+        catch (ObjectDisposedException) { _bluetoothRadioChanging = false; return; }
         bool failed = false;
         try
         {
@@ -104,7 +108,7 @@ public partial class MainWindow
             if ((ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true)) view.SetRadio(snapshot);
         }
         catch (Exception ex) { failed = true; RuntimeLog.Warn("BLUETOOTH-MENU", ex.Message); }
-        finally { _bluetoothRadioChanging = false; _bluetoothMenuGate.Release(); }
+        finally { _bluetoothRadioChanging = false; ReleaseGateSafely(_bluetoothMenuGate); }
         if (!(ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true)) return;
         await RefreshBluetoothMenuAsync(view, popup);
         if (failed && (ReferenceEquals(_bluetoothPopup, popup) && _statusMenuContent?.Items.Contains(view) == true)) view.ShowError("bluetooth.menu.changeFailed");
@@ -112,11 +116,25 @@ public partial class MainWindow
 
     private void CloseBluetoothMenu()
     {
-        _bluetoothMenuTimer?.Stop();
-        _bluetoothMenuTimer = null;
+        if (_bluetoothMenuTimer != null)
+        {
+            _bluetoothMenuTimer.Stop();
+            if (_bluetoothMenuTickHandler != null)
+            {
+                _bluetoothMenuTimer.Tick -= _bluetoothMenuTickHandler;
+                _bluetoothMenuTickHandler = null;
+            }
+            _bluetoothMenuTimer = null;
+        }
         if (_bluetoothPopup is not { } popup) return;
         _bluetoothPopup = null;
         CloseStatusMenuPopup(popup);
+    }
+
+    private void DisposeBluetoothMenu()
+    {
+        CloseBluetoothMenu();
+        _bluetoothMenuGate.Dispose();
     }
     private bool ContainsBluetoothMenuPoint(Point point) =>
         _bluetoothPopup is { IsOpen: true } && _statusMenuContent is { } menu

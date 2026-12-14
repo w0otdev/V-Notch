@@ -1,5 +1,7 @@
 //! DPAPI `"enc:<base64>"` string framing and zeroizing secret helpers over [`SecretProtector`].
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use zeroize::Zeroizing;
 
 use crate::error::VnCoreError;
@@ -7,8 +9,6 @@ use crate::seam::SecretProtector;
 
 /// Prefix marking DPAPI-encrypted UTF-8 strings.
 pub const DPAPI_PREFIX: &str = "enc:";
-
-const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Returns `true` when `stored` carries the `"enc:"` DPAPI prefix.
 #[must_use]
@@ -32,7 +32,7 @@ pub fn protect_utf8(
     plain_copy.clear();
     let mut out = String::with_capacity(DPAPI_PREFIX.len() + encrypted.len().div_ceil(3) * 4);
     out.push_str(DPAPI_PREFIX);
-    encode_base64_into(&encrypted, &mut out);
+    BASE64_STANDARD.encode_string(&encrypted, &mut out);
     Ok(out)
 }
 
@@ -53,90 +53,13 @@ pub fn unprotect_utf8(
     if b64.is_empty() {
         return Err(VnCoreError::Unauthorized("empty DPAPI ciphertext"));
     }
-    let cipher =
-        decode_base64(b64).ok_or(VnCoreError::Unauthorized("invalid base64 in DPAPI payload"))?;
+    let cipher = BASE64_STANDARD
+        .decode(b64)
+        .map_err(|_| VnCoreError::Unauthorized("invalid base64 in DPAPI payload"))?;
     let plain_bytes = Zeroizing::new(protector.unprotect(&cipher)?);
     let plain_str = std::str::from_utf8(plain_bytes.as_slice())
         .map_err(|_| VnCoreError::Unauthorized("DPAPI plaintext is not valid UTF-8"))?;
     Ok(Zeroizing::new(plain_str.to_owned()))
-}
-
-fn encode_base64_into(input: &[u8], out: &mut String) {
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(B64_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64_ALPHABET[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64_ALPHABET[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-}
-
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let pad = if bytes.ends_with(b"==") {
-        2
-    } else {
-        usize::from(bytes.ends_with(b"="))
-    };
-    let (chunks, _) = bytes.as_chunks::<4>();
-    let mut out = Vec::with_capacity(chunks.len() * 3 - pad);
-    for (idx, &chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == chunks.len();
-        decode_b64_chunk(chunk, is_last, &mut out)?;
-    }
-    Some(out)
-}
-
-fn decode_b64_chunk(chunk: [u8; 4], is_last: bool, out: &mut Vec<u8>) -> Option<()> {
-    let v0 = b64_val(chunk[0])?;
-    let v1 = b64_val(chunk[1])?;
-    let v2 = if is_last && chunk[2] == b'=' && chunk[3] == b'=' {
-        0
-    } else {
-        b64_val(chunk[2])?
-    };
-    let v3 = if is_last && chunk[3] == b'=' {
-        0
-    } else {
-        b64_val(chunk[3])?
-    };
-    let triple =
-        (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
-    let [_, b1, b2, b3] = triple.to_be_bytes();
-    out.push(b1);
-    if !(is_last && chunk[2] == b'=') {
-        out.push(b2);
-    }
-    if !(is_last && chunk[3] == b'=') {
-        out.push(b3);
-    }
-    Some(())
-}
-
-#[inline]
-const fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -43,7 +43,6 @@ public partial class MainWindow
             bool needsInitialFrame = _liquidGlass?.HasPresentedFrame != true;
             _glassInitialFramePending = needsInitialFrame;
             NotchBackground.Opacity = 0;
-            ExpandedContent.Background = System.Windows.Media.Brushes.Transparent;
 
             // Opaque dark base behind the live glass image. The refraction image is
             GlassBackdropHost.Background = _glassBaseFill;
@@ -137,7 +136,6 @@ public partial class MainWindow
             }
 
             NotchBackground.Opacity = 1;
-            ExpandedContent.Background = (System.Windows.Media.Brush)FindResource("NotchGradient");
             RestoreNotchShadowDefaults();
             if (NotchShadowWrapper != null)
             {
@@ -372,6 +370,12 @@ public partial class MainWindow
     private void StopLiquidGlass()
     {
         _glassGpuRetryTimer?.Stop();
+        ++_glassHoverGen;
+        _glassHoverMotion = false;
+        StopGlassHoverTimer();
+        ++_glassGestureSnapBackGen;
+        _glassGestureSnapBackMotion = false;
+        StopGlassSnapBackTimer();
         CompositionTarget.Rendering -= OnLiquidGlassFrameUpdate;
         SetGlassRegionPush(false);
         _liquidGlass?.Stop();
@@ -541,8 +545,9 @@ public partial class MainWindow
         if (!double.IsFinite(GlassBackdropImage.Height) || Math.Abs(GlassBackdropImage.Height - imageHeight) > 0.01)
             GlassBackdropImage.Height = imageHeight;
 
+        var origin = lg.LastPresentedCaptureOrigin;
         fx.UpdateFrameGeometry(new(sourceW, sourceH), new(exactW, exactH), new(screenLeft, screenTop),
-            lg.LastPresentedCaptureOriginX, lg.LastPresentedCaptureOriginY, _lastGpuGeometry,
+            origin.X, origin.Y, _lastGpuGeometry,
             NotchBorder.CornerRadius, dpiScale);
 
         var cfg = _settings.LiquidGlass ?? new Models.LiquidGlassConfig();
@@ -592,7 +597,7 @@ public partial class MainWindow
             fx.HighlightStrength = cfg.TouchLight;
         }
         lg.UpdateGpuLens(fx, screenLeft, screenTop);
-        AlignGpuBackdropToLiveNotch();
+        lg.AlignPresentedFrame(screenLeft, screenTop, exactW, exactH, dpiScale * scaleX, dpiScale * scaleY);
     }
 
     // Physical px of plain backdrop drawn around the lens while animating. Covers
@@ -857,14 +862,45 @@ public partial class MainWindow
     // Hover applies a transient scale to the collapsed notch without flipping the
     private bool _glassHoverMotion;
     private int _glassHoverGen;
+    private UiScheduledTimer? _glassHoverTimer;
+    private EventHandler? _glassHoverTickHandler;
     private bool _glassGestureSnapBackMotion;
     private int _glassGestureSnapBackGen;
+    private UiScheduledTimer? _glassSnapBackTimer;
+    private EventHandler? _glassSnapBackTickHandler;
+
+    private void StopGlassHoverTimer()
+    {
+        if (_glassHoverTimer == null) return;
+        _glassHoverTimer.Stop();
+        if (_glassHoverTickHandler != null)
+        {
+            _glassHoverTimer.Tick -= _glassHoverTickHandler;
+            _glassHoverTickHandler = null;
+        }
+        _glassHoverTimer.Dispose();
+        _glassHoverTimer = null;
+    }
+
+    private void StopGlassSnapBackTimer()
+    {
+        if (_glassSnapBackTimer == null) return;
+        _glassSnapBackTimer.Stop();
+        if (_glassSnapBackTickHandler != null)
+        {
+            _glassSnapBackTimer.Tick -= _glassSnapBackTickHandler;
+            _glassSnapBackTickHandler = null;
+        }
+        _glassSnapBackTimer.Dispose();
+        _glassSnapBackTimer = null;
+    }
 
     private void BeginGlassHoverMotion(System.Windows.Media.Animation.AnimationTimeline completionAnim)
     {
-        if (_liquidGlass == null || !IsLiquidGlassEnabled || completionAnim == null) return;
+        if (_cleanedUp || _liquidGlass == null || !IsLiquidGlassEnabled || completionAnim == null) return;
 
         int gen = ++_glassHoverGen;
+        StopGlassHoverTimer();
         _glassHoverMotion = true;
         UpdateGlassMotionState();
 
@@ -881,24 +917,27 @@ public partial class MainWindow
 
         void FinishHoverMotion()
         {
-            safetyTimer.Stop();
-            safetyTimer.Dispose();
             if (gen != _glassHoverGen) return;
+            StopGlassHoverTimer();
             _glassHoverMotion = false;
+            if (_cleanedUp) return;
             UpdateGlassMotionState();
             UpdateDynamicGlassParams();
         }
 
+        _glassHoverTickHandler = (_, _) => FinishHoverMotion();
+        safetyTimer.Tick += _glassHoverTickHandler;
+        _glassHoverTimer = safetyTimer;
         completionAnim.Completed += (_, _) => FinishHoverMotion();
-        safetyTimer.Tick += (_, _) => FinishHoverMotion();
         safetyTimer.Start();
     }
 
     private void BeginGlassGestureSnapBack(System.Windows.Media.Animation.AnimationTimeline completionAnim)
     {
-        if (_liquidGlass == null || !IsLiquidGlassEnabled || completionAnim == null) return;
+        if (_cleanedUp || _liquidGlass == null || !IsLiquidGlassEnabled || completionAnim == null) return;
 
         int gen = ++_glassGestureSnapBackGen;
+        StopGlassSnapBackTimer();
         _glassGestureSnapBackMotion = true;
         UpdateGlassMotionState();
 
@@ -914,15 +953,17 @@ public partial class MainWindow
 
         void FinishSnapBackMotion()
         {
-            safetyTimer.Stop();
-            safetyTimer.Dispose();
             if (gen != _glassGestureSnapBackGen) return;
+            StopGlassSnapBackTimer();
             _glassGestureSnapBackMotion = false;
+            if (_cleanedUp) return;
             UpdateGlassMotionState();
         }
 
+        _glassSnapBackTickHandler = (_, _) => FinishSnapBackMotion();
+        safetyTimer.Tick += _glassSnapBackTickHandler;
+        _glassSnapBackTimer = safetyTimer;
         completionAnim.Completed += (_, _) => FinishSnapBackMotion();
-        safetyTimer.Tick += (_, _) => FinishSnapBackMotion();
         safetyTimer.Start();
     }
 

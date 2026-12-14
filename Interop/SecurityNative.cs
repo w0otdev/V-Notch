@@ -289,7 +289,12 @@ internal static partial class SecurityNative
                     rc = vn_sec_scrub_utf8(&req, out outLen, out changed);
                 }
 
-                if (rc != (int)NativeStatus.Ok || changed == 0)
+                if (rc != (int)NativeStatus.Ok)
+                {
+                    return "[REDACTION_FAILED]";
+                }
+
+                if (changed == 0)
                 {
                     return original;
                 }
@@ -299,7 +304,7 @@ internal static partial class SecurityNative
 
             if (rc != (int)NativeStatus.Ok)
             {
-                return original;
+                return "[REDACTION_FAILED]";
             }
 
             return outLen > 0 ? Encoding.UTF8.GetString(outBuf[..(int)outLen]) : string.Empty;
@@ -471,7 +476,7 @@ internal static partial class SecurityNative
                 int rc = vn_sec_integrity_check_origin_utf8(pPath, (uint)pathBytes.Length, out byte isTrusted, out untrusted);
                 if (rc != (int)NativeStatus.Ok)
                 {
-                    return (true, null);
+                    return (false, null);
                 }
 
                 string? url = untrusted.Len > 0 ? Encoding.UTF8.GetString(untrusted.AsSpan()) : null;

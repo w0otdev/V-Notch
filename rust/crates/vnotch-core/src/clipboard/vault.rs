@@ -1,11 +1,12 @@
 //! Personal vault (`personal-key.json`, PBKDF2-HMAC-SHA256 600k, DPAPI pepper, rate limit, VNC1).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aes_gcm::{Aes256Gcm, KeyInit};
+use aes_gcm::aead::inout::InOutBuf;
+use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Nonce, Tag};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hmac::Hmac;
@@ -18,8 +19,9 @@ use crate::error::VnCoreError;
 use crate::seam::{Clock, SecretProtector};
 
 use super::blob::{
-    Vnc1FileReader, create_temp_file_near, decrypt_vnc1_stream, fill_random, is_vault_stream_magic,
-    open_vault_bytes, seal_vault_bytes, write_vnc1_stream,
+    AES_GCM_NONCE_SIZE, AES_GCM_TAG_SIZE, VAULT_CHUNK_SIZE, Vnc1FileReader, create_temp_file_near,
+    decrypt_vnc1_stream, fill_random, is_vault_stream_magic, open_vault_bytes, seal_vault_bytes,
+    write_vnc1_stream,
 };
 use super::model::{ClipboardUnlockResult, ClipboardUnlockStatus, UtcTicks};
 
@@ -111,11 +113,17 @@ impl UnlockSnapshot {
     }
 }
 
+enum PreparedOutcome {
+    Derived(Zeroizing<[u8; 32]>),
+    InvalidInput,
+    AuthFailed,
+}
+
 /// Prepared result of running PBKDF2-HMAC-SHA256 outside any store lock.
 pub struct PreparedUnlock {
     expected_epoch: u64,
     new_config_json: Option<Vec<u8>>,
-    outcome: Result<Zeroizing<[u8; 32]>, ()>,
+    outcome: PreparedOutcome,
 }
 
 /// Personal vault session state machine with `Zeroizing` key material and exponential backoff.
@@ -217,13 +225,16 @@ impl ClipboardVault {
             return Some(PreparedUnlock {
                 expected_epoch: snapshot.expected_epoch,
                 new_config_json: None,
-                outcome: Err(()),
+                outcome: PreparedOutcome::InvalidInput,
             });
         }
         let (outcome, new_config_json) =
             match derive_with_digits_from_paths(snapshot, &*digits, configured) {
-                Ok(derived) => (Ok(derived.key), derived.new_config_json),
-                Err(()) => (Err(()), None),
+                Ok(derived) => (
+                    PreparedOutcome::Derived(derived.key),
+                    derived.new_config_json,
+                ),
+                Err(()) => (PreparedOutcome::AuthFailed, None),
             };
         Some(PreparedUnlock {
             expected_epoch: snapshot.expected_epoch,
@@ -232,33 +243,51 @@ impl ClipboardVault {
         })
     }
 
-    /// Commits a pre-derived unlock outcome under the vault write lock.
-    pub fn commit_prepared_unlock(&mut self, prepared: PreparedUnlock) -> ClipboardUnlockResult {
-        let now_ticks = self.clock.utc_ticks();
+    fn check_rate_limit(&self, now_ticks: i64) -> Option<ClipboardUnlockResult> {
         if let VaultState::Locked {
             retry_after_utc_ticks,
             ..
         } = self.state
             && now_ticks < retry_after_utc_ticks
         {
-            return ClipboardUnlockResult {
+            Some(ClipboardUnlockResult {
                 status: ClipboardUnlockStatus::RateLimited,
                 retry_after_utc: UtcTicks(retry_after_utc_ticks),
-            };
+            })
+        } else {
+            None
+        }
+    }
+
+    const fn invalid_pin_result() -> ClipboardUnlockResult {
+        ClipboardUnlockResult {
+            status: ClipboardUnlockStatus::InvalidPin,
+            retry_after_utc: UtcTicks(0),
+        }
+    }
+
+    /// Commits a pre-derived unlock outcome under the vault write lock.
+    pub fn commit_prepared_unlock(&mut self, prepared: PreparedUnlock) -> ClipboardUnlockResult {
+        let now_ticks = self.clock.utc_ticks();
+        if let Some(limited) = self.check_rate_limit(now_ticks) {
+            return limited;
+        }
+        if matches!(prepared.outcome, PreparedOutcome::InvalidInput) {
+            return Self::invalid_pin_result();
         }
         if prepared.new_config_json.is_some()
             && (self.epoch() != prepared.expected_epoch || self.is_configured())
         {
-            return ClipboardUnlockResult {
-                status: ClipboardUnlockStatus::InvalidPin,
-                retry_after_utc: UtcTicks(0),
-            };
+            return Self::invalid_pin_result();
         }
         if self.epoch() != prepared.expected_epoch {
-            return self.handle_stale_epoch_unlock(prepared.outcome.is_ok(), now_ticks);
+            return self.handle_stale_epoch_unlock(
+                matches!(prepared.outcome, PreparedOutcome::Derived(_)),
+                now_ticks,
+            );
         }
         match prepared.outcome {
-            Ok(key) => {
+            PreparedOutcome::Derived(key) => {
                 if let Some(json) = prepared.new_config_json
                     && !self.is_configured()
                     && atomic_write_bytes(&self.config_path, &json).is_err()
@@ -267,37 +296,23 @@ impl ClipboardVault {
                 }
                 self.publish_unlocked(key)
             }
-            Err(()) => self.record_failed_attempt(now_ticks),
+            PreparedOutcome::AuthFailed => self.record_failed_attempt(now_ticks),
+            PreparedOutcome::InvalidInput => Self::invalid_pin_result(),
         }
     }
 
     /// Attempts to unlock (or create when `create_if_missing == true`) the vault with a 6-digit PIN.
     pub fn unlock(&mut self, pin: &str, create_if_missing: bool) -> ClipboardUnlockResult {
         let now_ticks = self.clock.utc_ticks();
-        if let VaultState::Locked {
-            retry_after_utc_ticks,
-            ..
-        } = self.state
-            && now_ticks < retry_after_utc_ticks
-        {
-            return ClipboardUnlockResult {
-                status: ClipboardUnlockStatus::RateLimited,
-                retry_after_utc: UtcTicks(retry_after_utc_ticks),
-            };
+        if let Some(limited) = self.check_rate_limit(now_ticks) {
+            return limited;
         }
 
         let mut digits = Zeroizing::new([0u8; PASSCODE_LENGTH]);
-        if !try_copy_passcode_digits(pin, &mut *digits) {
-            return ClipboardUnlockResult {
-                status: ClipboardUnlockStatus::InvalidPin,
-                retry_after_utc: UtcTicks(0),
-            };
-        }
-        if !self.is_configured() && !create_if_missing {
-            return ClipboardUnlockResult {
-                status: ClipboardUnlockStatus::InvalidPin,
-                retry_after_utc: UtcTicks(0),
-            };
+        if !try_copy_passcode_digits(pin, &mut *digits)
+            || (!self.is_configured() && !create_if_missing)
+        {
+            return Self::invalid_pin_result();
         }
         match self.unlock_with_digits(&*digits) {
             Ok(key) => self.publish_unlocked(key),
@@ -465,14 +480,24 @@ impl ClipboardVault {
     }
 
     /// Locks and deletes `personal-key.json` + resets rate-limit state.
-    pub fn reset(&mut self) {
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::Failure`] if the key file cannot be removed.
+    pub fn reset(&mut self) -> Result<(), VnCoreError> {
         self.lock();
-        let _ = fs::remove_file(&self.config_path);
+        if let Err(err) = fs::remove_file(&self.config_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(VnCoreError::Failure(format!(
+                "remove personal vault key: {err}"
+            )));
+        }
         self.state = VaultState::Locked {
             failed_attempts: 0,
             retry_after_utc_ticks: 0,
             epoch: self.epoch().wrapping_add(1),
         };
+        Ok(())
     }
 
     /// Seals plaintext into `[nonce(12) | tag(16) | ciphertext]`.
@@ -757,6 +782,218 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+const SPOOL_MAGIC: [u8; 8] = *b"VNCSPL1\0";
+const SPOOL_HEADER_SIZE: usize = 16;
+
+fn build_spool_chunk_aad(
+    header: &[u8; SPOOL_HEADER_SIZE],
+    chunk_idx: u64,
+    plain_len: u32,
+    is_final: u8,
+) -> [u8; 29] {
+    let mut aad = [0u8; 29];
+    aad[..SPOOL_HEADER_SIZE].copy_from_slice(header);
+    aad[16..24].copy_from_slice(&chunk_idx.to_le_bytes());
+    aad[24..28].copy_from_slice(&plain_len.to_le_bytes());
+    aad[28] = is_final;
+    aad
+}
+
+struct ChunkedSpoolWriter<'a> {
+    file: File,
+    cipher: &'a Aes256Gcm,
+    header: [u8; SPOOL_HEADER_SIZE],
+    buf: Zeroizing<Vec<u8>>,
+    chunk_idx: u64,
+    total_written: u64,
+}
+
+impl<'a> ChunkedSpoolWriter<'a> {
+    fn create(spool_path: &Path, cipher: &'a Aes256Gcm) -> Result<Self, VnCoreError> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(spool_path)
+            .map_err(|e| VnCoreError::Failure(format!("create spool: {e}")))?;
+        let mut header = [0u8; SPOOL_HEADER_SIZE];
+        header[..8].copy_from_slice(&SPOOL_MAGIC);
+        fill_random(&mut header[8..16])?;
+        file.write_all(&header)
+            .map_err(|e| VnCoreError::Failure(format!("write spool header: {e}")))?;
+        Ok(Self {
+            file,
+            cipher,
+            header,
+            buf: Zeroizing::new(Vec::with_capacity(VAULT_CHUNK_SIZE)),
+            chunk_idx: 0,
+            total_written: 0,
+        })
+    }
+
+    fn flush_chunk(&mut self, is_final: bool) -> Result<(), VnCoreError> {
+        let plain_len = u32::try_from(self.buf.len())
+            .map_err(|_| VnCoreError::Failure("spool chunk overflow".to_owned()))?;
+        let final_flag = u8::from(is_final);
+        let aad = build_spool_chunk_aad(&self.header, self.chunk_idx, plain_len, final_flag);
+        let mut nonce_bytes = [0u8; AES_GCM_NONCE_SIZE];
+        fill_random(&mut nonce_bytes)?;
+        let nonce = Nonce::try_from(nonce_bytes.as_slice())
+            .map_err(|_| VnCoreError::Failure("invalid spool nonce".to_owned()))?;
+        let tag = self
+            .cipher
+            .encrypt_inout_detached(&nonce, &aad, InOutBuf::from(self.buf.as_mut_slice()))
+            .map_err(|_| VnCoreError::Failure("spool encrypt failed".to_owned()))?;
+        self.file
+            .write_all(&plain_len.to_le_bytes())
+            .and_then(|()| self.file.write_all(&[final_flag]))
+            .and_then(|()| self.file.write_all(&nonce_bytes))
+            .and_then(|()| self.file.write_all(&tag))
+            .and_then(|()| {
+                if self.buf.is_empty() {
+                    Ok(())
+                } else {
+                    self.file.write_all(&self.buf)
+                }
+            })
+            .map_err(|e| VnCoreError::Failure(format!("write spool chunk: {e}")))?;
+        self.buf.zeroize();
+        self.buf.clear();
+        self.chunk_idx = self.chunk_idx.saturating_add(1);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(File, [u8; SPOOL_HEADER_SIZE], u64), VnCoreError> {
+        self.flush_chunk(true)?;
+        self.file
+            .sync_data()
+            .map_err(|e| VnCoreError::Failure(format!("sync spool: {e}")))?;
+        self.file
+            .seek(SeekFrom::Start(SPOOL_HEADER_SIZE as u64))
+            .map_err(|e| VnCoreError::Failure(format!("seek spool: {e}")))?;
+        Ok((self.file, self.header, self.total_written))
+    }
+}
+
+impl Write for ChunkedSpoolWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut rem = data;
+        while !rem.is_empty() {
+            let room = VAULT_CHUNK_SIZE.saturating_sub(self.buf.len());
+            if room == 0 {
+                self.flush_chunk(false).map_err(io::Error::other)?;
+                continue;
+            }
+            let take = rem.len().min(room);
+            self.buf.extend_from_slice(&rem[..take]);
+            self.total_written = self.total_written.saturating_add(take as u64);
+            rem = &rem[take..];
+            if self.buf.len() == VAULT_CHUNK_SIZE {
+                self.flush_chunk(false).map_err(io::Error::other)?;
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+struct ChunkedSpoolReader<'a> {
+    file: File,
+    cipher: &'a Aes256Gcm,
+    header: [u8; SPOOL_HEADER_SIZE],
+    buf: Zeroizing<Vec<u8>>,
+    pos: usize,
+    chunk_idx: u64,
+    seen_final: bool,
+}
+
+impl<'a> ChunkedSpoolReader<'a> {
+    fn new(file: File, cipher: &'a Aes256Gcm, header: [u8; SPOOL_HEADER_SIZE]) -> Self {
+        Self {
+            file,
+            cipher,
+            header,
+            buf: Zeroizing::new(Vec::new()),
+            pos: 0,
+            chunk_idx: 0,
+            seen_final: false,
+        }
+    }
+
+    fn read_next_chunk(&mut self) -> io::Result<bool> {
+        if self.seen_final {
+            return Ok(false);
+        }
+        let mut meta = [0u8; 4 + 1 + AES_GCM_NONCE_SIZE + AES_GCM_TAG_SIZE];
+        self.file.read_exact(&mut meta)?;
+        let (plain_len, len_usize, final_flag) = parse_spool_chunk_meta(&meta)?;
+        let aad = build_spool_chunk_aad(&self.header, self.chunk_idx, plain_len, final_flag);
+        self.buf.zeroize();
+        self.buf.resize(len_usize, 0);
+        if len_usize > 0 {
+            self.file.read_exact(&mut self.buf)?;
+        }
+        let nonce = Nonce::try_from(&meta[5..5 + AES_GCM_NONCE_SIZE])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid spool nonce"))?;
+        let tag =
+            Tag::try_from(&meta[5 + AES_GCM_NONCE_SIZE..5 + AES_GCM_NONCE_SIZE + AES_GCM_TAG_SIZE])
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid spool tag"))?;
+        self.cipher
+            .decrypt_inout_detached(&nonce, &aad, InOutBuf::from(self.buf.as_mut_slice()), &tag)
+            .map_err(|_| {
+                self.buf.zeroize();
+                io::Error::new(io::ErrorKind::InvalidData, "spool auth failed")
+            })?;
+        self.pos = 0;
+        self.chunk_idx = self.chunk_idx.saturating_add(1);
+        self.seen_final = final_flag == 1;
+        Ok(true)
+    }
+}
+
+fn parse_spool_chunk_meta(
+    meta: &[u8; 4 + 1 + AES_GCM_NONCE_SIZE + AES_GCM_TAG_SIZE],
+) -> io::Result<(u32, usize, u8)> {
+    let plain_len = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
+    let len_usize = usize::try_from(plain_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid spool chunk length"))?;
+    if len_usize > VAULT_CHUNK_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "spool chunk exceeds limit",
+        ));
+    }
+    let final_flag = meta[4];
+    if final_flag > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid spool final flag",
+        ));
+    }
+    Ok((plain_len, len_usize, final_flag))
+}
+
+impl Read for ChunkedSpoolReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.pos >= self.buf.len() {
+            if !self.read_next_chunk()? {
+                return Ok(0);
+            }
+        }
+        let avail = &self.buf[self.pos..];
+        let take = avail.len().min(out.len());
+        out[..take].copy_from_slice(&avail[..take]);
+        self.pos += take;
+        Ok(take)
+    }
+}
+
 fn write_spooled_vnc1<F>(
     paths: (&Path, &Path),
     ciphers: (&Aes256Gcm, &Aes256Gcm),
@@ -767,8 +1004,9 @@ where
 {
     let (destination, spool_path) = paths;
     let (spool_cipher, vault_cipher) = ciphers;
-    let plain_len = spool_plaintext_to_vnc1(spool_path, spool_cipher, write_fn)?;
-    let mut reader = Vnc1FileReader::open(spool_path, spool_cipher.clone())?;
+    let (spool_file, header, plain_len) =
+        spool_plaintext_to_chunks(spool_path, spool_cipher, write_fn)?;
+    let mut reader = ChunkedSpoolReader::new(spool_file, spool_cipher, header);
     let mut writer = create_temp_file_near(destination)?;
     let enc_res = (|| -> Result<(), VnCoreError> {
         let file = writer.file_mut()?;
@@ -784,33 +1022,17 @@ where
     writer.commit(destination)
 }
 
-fn spool_plaintext_to_vnc1<F>(
+fn spool_plaintext_to_chunks<F>(
     spool_path: &Path,
     spool_cipher: &Aes256Gcm,
     write_fn: F,
-) -> Result<u64, VnCoreError>
+) -> Result<(File, [u8; SPOOL_HEADER_SIZE], u64), VnCoreError>
 where
     F: FnOnce(&mut dyn Write) -> Result<u64, VnCoreError>,
 {
-    let mut spool_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(spool_path)
-        .map_err(|e| VnCoreError::Failure(format!("create spool: {e}")))?;
-    let mut buf = Zeroizing::new(Vec::new());
-    let _ = write_fn(&mut *buf)?;
-    let expected_len = buf.len() as u64;
-    write_vnc1_stream(
-        spool_cipher,
-        &mut io::Cursor::new(&*buf),
-        expected_len,
-        &mut spool_file,
-    )?;
-    spool_file
-        .sync_data()
-        .map_err(|e| VnCoreError::Failure(format!("sync spool: {e}")))?;
-    Ok(expected_len)
+    let mut spool_writer = ChunkedSpoolWriter::create(spool_path, spool_cipher)?;
+    let _ = write_fn(&mut spool_writer)?;
+    spool_writer.finish()
 }
 
 pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), VnCoreError> {
@@ -918,8 +1140,23 @@ mod tests {
         );
         clock.0.fetch_add(2 * TICKS_PER_SECOND, Ordering::Relaxed);
         assert!(vault.unlock("246810", false).succeeded());
-        vault.reset();
+        assert!(vault.reset().is_ok());
         assert!(!vault.is_configured());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reset_reports_key_removal_failure() {
+        let root =
+            std::env::temp_dir().join(format!("vnotch-vault-reset-error-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("personal-key.json")).unwrap();
+        let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000_000_000)));
+        let mut vault = ClipboardVault::with_iterations(&root, clock, Arc::new(FakeProtector), 100);
+
+        assert!(vault.reset().is_err());
+        assert!(root.join("personal-key.json").is_dir());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -948,6 +1185,72 @@ mod tests {
         let wrong = vault.commit_prepared_unlock(p_bad);
         assert_eq!(wrong.status, ClipboardUnlockStatus::InvalidPin);
         assert!(vault.is_unlocked());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn malformed_pin_skips_lockout_on_both_unlock_paths() {
+        let mut nonce = [0u8; 8];
+        fill_random(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "vnotch-vault-pin-{}",
+            super::super::blob::hex_8(nonce)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000_000_000)));
+        let mut vault = ClipboardVault::with_iterations(&root, clock, Arc::new(FakeProtector), 100);
+        assert!(vault.unlock("246810", true).succeeded());
+        vault.lock();
+
+        assert_eq!(
+            vault.unlock("bad", false).status,
+            ClipboardUnlockStatus::InvalidPin
+        );
+        let snap = vault.snapshot_unlock_inputs();
+        let prep = ClipboardVault::derive_unlock_off_lock(&snap, "bad!", false).unwrap();
+        assert_eq!(
+            vault.commit_prepared_unlock(prep).status,
+            ClipboardUnlockStatus::InvalidPin
+        );
+        assert!(vault.unlock("246810", false).succeeded());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn chunked_spool_streams_multi_megabyte_files() {
+        let mut nonce = [0u8; 8];
+        fill_random(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "vnotch-vault-stream-{}",
+            super::super::blob::hex_8(nonce)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000_000_000)));
+        let mut vault = ClipboardVault::with_iterations(&root, clock, Arc::new(FakeProtector), 100);
+        assert!(vault.unlock("246810", true).succeeded());
+
+        let payload_len = 2 * VAULT_CHUNK_SIZE + 4321;
+        let dest = root.join("multi.enc");
+        vault
+            .write_encrypted_file(&dest, |w| {
+                let block = vec![0x5Cu8; 65_536];
+                let mut rem = payload_len;
+                while rem > 0 {
+                    let n = rem.min(block.len());
+                    w.write_all(&block[..n])
+                        .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+                    rem -= n;
+                }
+                Ok(payload_len as u64)
+            })
+            .unwrap();
+        let mut reader = vault.open_attachment_read(&dest).unwrap();
+        let mut roundtrip = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut roundtrip).unwrap();
+        assert_eq!(roundtrip.len(), payload_len);
+        assert!(roundtrip.iter().all(|&b| b == 0x5C));
         let _ = fs::remove_dir_all(&root);
     }
 }

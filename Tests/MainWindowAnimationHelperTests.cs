@@ -49,8 +49,10 @@ public sealed class MainWindowAnimationHelperTests
             Assert.Equal(0, Grid.GetColumn(window.SharedSettingsHost));
             Assert.Equal(1, Grid.GetColumn(window.DisplayStatusButton));
             Assert.Equal(2, Grid.GetColumn(window.NetworkStatusButton));
-            Assert.Equal(3, Grid.GetColumn(window.WirelessBatteryStrip));
-            Assert.Equal(4, Grid.GetColumn(window.BatteryControlsHost));
+            Assert.Equal(3, Grid.GetColumn(window.UpdateNotificationButton));
+            Assert.Equal(4, Grid.GetColumn(window.WirelessBatteryStrip));
+            Assert.Equal(5, Grid.GetColumn(window.BatteryControlsHost));
+            Assert.Equal(new Thickness(3, 0, 3, 0), window.UpdateNotificationButton.Margin);
             Assert.Equal(Visibility.Collapsed, window.WirelessBatteryStrip.Visibility);
             Assert.False(window.WirelessBatteryStrip.IsHitTestVisible);
             Assert.Equal(Visibility.Collapsed, window.BatteryPercent.Visibility);

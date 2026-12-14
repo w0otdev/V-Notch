@@ -34,7 +34,8 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     private string[] _categoryOrder = DefaultCategories.Order;
     private bool _hasCustomCategoryOrder;
     private bool _personalUnlocked;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private Task? _drain;
 
     private int _maxUnpinnedEntries = M08Native.DefaultMaxUnpinnedEntries;
     private long _maxUnpinnedBytes = M08Native.DefaultMaxUnpinnedBytes;
@@ -342,27 +343,25 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         bool? pinned = null,
         bool? archived = null,
         string? addGroup = null,
-        IEnumerable<string>? groups = null)
+        IEnumerable<string>? groups = null,
+        bool demotePersonal = false)
     {
         Guid[] idArray = ids.ToArray();
         if (idArray.Length == 0) return Task.CompletedTask;
         string[]? groupArray = groups?.ToArray();
         string? normalizedAddGroup = string.IsNullOrEmpty(addGroup) ? null : addGroup;
-        if (!pinned.HasValue && !archived.HasValue && groupArray == null && normalizedAddGroup == null)
+        if (!pinned.HasValue && !archived.HasValue && groupArray == null && normalizedAddGroup == null && !demotePersonal)
             return Task.CompletedTask;
 
         return RunWrite(() =>
         {
-            byte[] payload = M08Postcard.EncodeBatchEntryUpdate(
+            uint mutated = EnsureOpen().UpdateMany(
                 idArray,
                 pinned,
                 archived,
                 groupArray,
-                normalizedAddGroup);
-            byte[] resp = EnsureOpen().Update(10, Guid.Empty, false, payload);
-            uint mutated = resp.Length >= 4
-                ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(resp)
-                : 0u;
+                normalizedAddGroup,
+                demotePersonal);
             if (mutated > 0) NotifyStoreMutated();
         });
     }
@@ -502,16 +501,14 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
         });
     }
 
-    public Task PruneAsync(DateTime nowUtc)
-    {
-        return RunWrite(() =>
-        {
-            EnsureOpen().Prune(nowUtc.ToUniversalTime().Ticks, clearPublicUnpinned: false);
-            NotifyStoreMutated();
-        });
-    }
+    public Task PruneAsync(DateTime nowUtc) => PruneAsync(nowUtc, sensitiveOnly: false);
 
-    public Task ExpireSensitiveAsync(DateTime nowUtc) => PruneAsync(nowUtc);
+    public Task ExpireSensitiveAsync(DateTime nowUtc) => PruneAsync(nowUtc, sensitiveOnly: true);
+
+    private Task PruneAsync(DateTime nowUtc, bool sensitiveOnly) => RunWrite(() =>
+    {
+        if (EnsureOpen().Prune(nowUtc.ToUniversalTime().Ticks, sensitiveOnly)) NotifyStoreMutated();
+    });
 
     public Task TrimMemoryCachesAsync(CancellationToken cancellation = default)
     {
@@ -525,20 +522,47 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _queries.CompleteAsync().GetAwaiter().GetResult();
-        _writes.CompleteAsync().GetAwaiter().GetResult();
-        DisposeHandle();
+        ValueTask disposeTask = DisposeAsync();
+        if (disposeTask.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        Task task = disposeTask.AsTask();
+        try
+        {
+            if (!Task.Run(async () => await task.ConfigureAwait(false)).Wait(TimeSpan.FromSeconds(5)))
+            {
+                RuntimeLog.Warn("CLIPBOARD-STORE", "Timed out waiting for clipboard store disposal.");
+            }
+        }
+        catch (AggregateException ex)
+        {
+            RuntimeLog.Error("CLIPBOARD-STORE", ex.GetBaseException(), "Clipboard store disposal failed");
+        }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
-        await _queries.CompleteAsync().ConfigureAwait(false);
-        await _writes.CompleteAsync().ConfigureAwait(false);
-        DisposeHandle();
+        lock (_stateGate)
+        {
+            return new ValueTask(_drain ??= DrainAndCloseAsync());
+        }
+    }
+
+    private async Task DrainAndCloseAsync()
+    {
+        // Seal both queues before waiting. Accepted operations still need EnsureOpen.
+        var writes = _writes.CompleteAsync();
+        var queries = _queries.CompleteAsync();
+        try
+        {
+            await Task.WhenAll(writes, queries).ConfigureAwait(false);
+        }
+        finally
+        {
+            DisposeHandle();
+        }
     }
 
     private Task RunWrite(Action action, CancellationToken cancellation = default)
@@ -556,6 +580,7 @@ public sealed class ClipboardHistoryStore : IDisposable, IAsyncDisposable
     {
         lock (_stateGate)
         {
+            _disposed = true;
             _handle?.Dispose();
             _handle = null;
             _personalUnlocked = false;

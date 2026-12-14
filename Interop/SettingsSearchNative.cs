@@ -1,6 +1,4 @@
-using System.Buffers;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace VNotch.Interop;
 
@@ -47,31 +45,24 @@ internal static partial class SettingsSearchNative
             return string.Empty;
         }
 
-        int maxBytes = Encoding.UTF8.GetMaxByteCount(input.Length);
-        byte[]? rented = null;
-        VnOwnedBytes owned = default;
-        try
+        return Utf8Interop.WithUtf8(input, static utf8 =>
         {
-            Span<byte> buf = maxBytes <= 512
-                ? stackalloc byte[512]
-                : (rented = ArrayPool<byte>.Shared.Rent(maxBytes));
-            int written = Encoding.UTF8.GetBytes(input, buf);
-            fixed (byte* pIn = buf[..written])
+            VnOwnedBytes owned = default;
+            try
             {
-                int rc = vn_settings_search_normalize_utf8(pIn, (uint)written, out owned);
-                return rc == (int)NativeStatus.Ok && owned.Len > 0
-                    ? Encoding.UTF8.GetString(owned.AsSpan())
-                    : string.Empty;
+                fixed (byte* pIn = utf8)
+                {
+                    int rc = vn_settings_search_normalize_utf8(pIn, (uint)utf8.Length, out owned);
+                    return rc == (int)NativeStatus.Ok && owned.Len > 0
+                        ? Utf8Interop.CopyOwnedAndFree(ref owned)
+                        : string.Empty;
+                }
             }
-        }
-        finally
-        {
-            owned.Free();
-            if (rented is not null)
+            finally
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                owned.Free();
             }
-        }
+        });
     }
 
     internal static unsafe int MatchUtf8(
@@ -82,59 +73,36 @@ internal static partial class SettingsSearchNative
         string? query,
         bool allowFuzzy)
     {
-        int maxT = string.IsNullOrEmpty(titleOrSource) ? 0 : Encoding.UTF8.GetMaxByteCount(titleOrSource.Length);
-        int maxC = string.IsNullOrEmpty(content) ? 0 : Encoding.UTF8.GetMaxByteCount(content.Length);
-        int maxM = string.IsNullOrEmpty(combined) ? 0 : Encoding.UTF8.GetMaxByteCount(combined.Length);
-        int maxQ = string.IsNullOrEmpty(query) ? 0 : Encoding.UTF8.GetMaxByteCount(query.Length);
-        int totalMax = maxT + maxC + maxM + maxQ;
-        byte[]? rented = null;
-        try
-        {
-            Span<byte> scratch = totalMax <= 1024
-                ? stackalloc byte[1024]
-                : (rented = ArrayPool<byte>.Shared.Rent(totalMax));
-            int off = 0;
-            int lenT = maxT == 0 ? 0 : Encoding.UTF8.GetBytes(titleOrSource, scratch.Slice(off, maxT));
-            ReadOnlySpan<byte> tSpan = scratch.Slice(off, lenT);
-            off += lenT;
-            int lenC = maxC == 0 ? 0 : Encoding.UTF8.GetBytes(content, scratch.Slice(off, maxC));
-            ReadOnlySpan<byte> cSpan = scratch.Slice(off, lenC);
-            off += lenC;
-            int lenM = maxM == 0 ? 0 : Encoding.UTF8.GetBytes(combined, scratch.Slice(off, maxM));
-            ReadOnlySpan<byte> mSpan = scratch.Slice(off, lenM);
-            off += lenM;
-            int lenQ = maxQ == 0 ? 0 : Encoding.UTF8.GetBytes(query, scratch.Slice(off, maxQ));
-            ReadOnlySpan<byte> qSpan = scratch.Slice(off, lenQ);
-
-            fixed (byte* pT = tSpan)
-            fixed (byte* pC = cSpan)
-            fixed (byte* pM = mSpan)
-            fixed (byte* pQ = qSpan)
+        uint flags = allowFuzzy ? 1u : 0u;
+        return Utf8Interop.WithUtf8Quad(
+            titleOrSource,
+            content,
+            combined,
+            query,
+            (tSpan, cSpan, mSpan, qSpan) =>
             {
-                var req = new VnSettingsSearchMatchRequest
+                fixed (byte* pT = tSpan)
+                fixed (byte* pC = cSpan)
+                fixed (byte* pM = mSpan)
+                fixed (byte* pQ = qSpan)
                 {
-                    TitleOrSourceUtf8 = lenT == 0 ? 0 : (nint)pT,
-                    ContentUtf8 = lenC == 0 ? 0 : (nint)pC,
-                    CombinedUtf8 = lenM == 0 ? 0 : (nint)pM,
-                    QueryUtf8 = lenQ == 0 ? 0 : (nint)pQ,
-                    TitleOrSourceLen = (uint)lenT,
-                    ContentLen = (uint)lenC,
-                    CombinedLen = (uint)lenM,
-                    QueryLen = (uint)lenQ,
-                    Mode = mode,
-                    Flags = allowFuzzy ? 1u : 0u
-                };
-                int rc = vn_settings_search_match_utf8(&req, out int score);
-                return rc == (int)NativeStatus.Ok ? score : 0;
-            }
-        }
-        finally
-        {
-            if (rented is not null)
-            {
-                ArrayPool<byte>.Shared.Return(rented);
-            }
-        }
+                    var req = new VnSettingsSearchMatchRequest
+                    {
+                        TitleOrSourceUtf8 = tSpan.IsEmpty ? 0 : (nint)pT,
+                        ContentUtf8 = cSpan.IsEmpty ? 0 : (nint)pC,
+                        CombinedUtf8 = mSpan.IsEmpty ? 0 : (nint)pM,
+                        QueryUtf8 = qSpan.IsEmpty ? 0 : (nint)pQ,
+                        TitleOrSourceLen = (uint)tSpan.Length,
+                        ContentLen = (uint)cSpan.Length,
+                        CombinedLen = (uint)mSpan.Length,
+                        QueryLen = (uint)qSpan.Length,
+                        Mode = mode,
+                        Flags = flags
+                    };
+                    int rc = vn_settings_search_match_utf8(&req, out int score);
+                    return rc == (int)NativeStatus.Ok ? score : 0;
+                }
+            });
     }
 
     internal static unsafe int EvalBatch(

@@ -282,8 +282,8 @@ public partial class MainWindow
 
     private void CacheCompactThumbnailRestOffset(object? sender, EventArgs e)
     {
-        if (_isAnimating || _isExpanded || _isMusicExpanded ||
-            MusicCompactContent.Visibility == Visibility.Collapsed ||
+        if (MusicCompactContent.Visibility == Visibility.Collapsed ||
+            _isAnimating || _isExpanded || _isMusicExpanded ||
             !MusicCompactContent.IsArrangeValid || !CompactThumbnailBorder.IsArrangeValid) return;
         if (TryComputeCompactThumbnailRestOffset(out var offset))
         {
@@ -1007,7 +1007,7 @@ public partial class MainWindow
 
         if (effectiveTarget == VNotch.Models.NotchView.Media)
         {
-            UpdateProgressTimerState();
+            MediaPlayback.UpdateProgressTimerState();
             UpdateCalendarInfo();
             ShowMediaBackground();
             FadeInLyricsBlurBackgroundIfActive();
@@ -1039,7 +1039,6 @@ public partial class MainWindow
             ThumbnailFallback.Visibility = Visibility.Collapsed;
         }
 
-        CollapsedContent.Effect = null;
         CollapsedContent.Effect = null;
         MusicCompactContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
         MusicCompactContentBlur.Radius = 0;
@@ -1964,7 +1963,6 @@ public partial class MainWindow
 
         ExpandedContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
         ExpandedContentBlur.Radius = 0;
-        CollapsedContent.Effect = null;
         CollapsedContent.Effect = null;
         MusicCompactContentBlur.BeginAnimation(BlurEffect.RadiusProperty, null);
         MusicCompactContentBlur.Radius = 0;

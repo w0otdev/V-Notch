@@ -29,6 +29,9 @@ public sealed class MediaDetectionServiceLifecycleTests
         Assert.NotNull(yt);
         Assert.Equal("dQw4w9WgXcQ", yt!.Id);
         Assert.Null(await service.TryGetYouTubeVideoIdWithInfoAsync("plain song title"));
+        Assert.Null(await service.TryGetYouTubeVideoIdWithInfoAsync("Thunderbird"));
+        var shorts = await service.TryGetYouTubeVideoIdWithInfoAsync("https://youtube.com/shorts/dQw4w9WgXcQ");
+        Assert.Equal("dQw4w9WgXcQ", shorts?.Id);
 
         Assert.True(service.TryGetProgressTick(DateTime.UtcNow, out _));
         service.NotifySeek(TimeSpan.FromSeconds(12), DateTime.UtcNow);

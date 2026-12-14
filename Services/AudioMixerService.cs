@@ -473,8 +473,9 @@ public sealed class AudioMixerService : IDisposable
             {
                 return iconResolver(exePath ?? string.Empty, pid);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                RuntimeLog.Debug("AUDIO-MIXER", $"Custom icon resolver failed for '{exePath}': {ex.GetType().Name}");
                 return null;
             }
         }
@@ -488,8 +489,9 @@ public sealed class AudioMixerService : IDisposable
         {
             return FileIconProvider.GetAppIcon(exePath, small: true);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            RuntimeLog.Debug("AUDIO-MIXER", $"File icon lookup failed for '{exePath}': {ex.GetType().Name}");
             return null;
         }
     }
@@ -565,7 +567,14 @@ public sealed class AudioMixerService : IDisposable
     {
         if (Volatile.Read(ref _mixer) is { IsClosed: false, IsInvalid: false } mixer)
         {
-            _ = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateSessions });
+            try
+            {
+                _ = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateSessions });
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore concurrent disposal.
+            }
         }
     }
 
@@ -573,7 +582,14 @@ public sealed class AudioMixerService : IDisposable
     {
         if (Volatile.Read(ref _mixer) is { IsClosed: false, IsInvalid: false } mixer)
         {
-            _ = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateCapture });
+            try
+            {
+                _ = mixer.ExecuteCommand(new M07Native.VnAudioMixerCommandPod { Op = M07Native.MixerOpInvalidateCapture });
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore concurrent disposal.
+            }
         }
     }
 }

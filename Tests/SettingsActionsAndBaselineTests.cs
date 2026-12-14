@@ -135,6 +135,30 @@ public sealed class SettingsActionsAndBaselineTests
             }
         });
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ImportUsesSingleSaveAndHonorsRestartFlag(bool requiresRestart) =>
+        SharedStaTestRunner.RunAsync(async ct =>
+        {
+            BackgroundTestWindows.EnsureApplicationResources();
+            var service = new RecordingService { RequiresRestart = requiresRestart };
+            var window = new SettingsWindow(new NotchSettings(), service);
+            BackgroundTestWindows.ProtectInput(window);
+            try
+            {
+                Assert.True(await window.ImportFileAsync("sample.vns", ct));
+                Assert.Equal(1, service.ApplyCount);
+                Assert.Equal(requiresRestart, window.RestartPromptBanner.Visibility == Visibility.Visible);
+                service.FailSave = true;
+                bool restarted = false;
+                await window.ApplyAndRestartAsync(() => restarted = true, _ => { });
+                Assert.False(restarted);
+                Assert.False(window.IsClosing);
+            }
+            finally { window.Close(); }
+        });
+
     [Fact]
     public void ApplyImportedSettingsAsync_CoercesOutOfRangeSliderValuesViaUiBeforePersistingAndCommittingBaseline() =>
         SharedStaTestRunner.RunAsync(async ct =>
@@ -236,7 +260,8 @@ public sealed class SettingsActionsAndBaselineTests
                     typeof(SettingsWindow).GetMethod("RevertLivePreviewIfNeeded", PrivateFlags)!.Invoke(window, null);
 
                     Assert.Equal("vi", Loc.CurrentLanguage);
-                    Assert.Equal(LogLevel.Info, RuntimeLog.MinimumLevel);
+                    Assert.Equal(LogLevel.None, RuntimeLog.MinimumLevel);
+                    Assert.False(RuntimeLog.IsDiskCaptureEnabled);
                     Assert.Equal(120, AnimationConfig.TargetFps);
                     Assert.Equal(ProcessPriorityClass.Normal, Process.GetCurrentProcess().PriorityClass);
                 }
@@ -283,14 +308,23 @@ public sealed class SettingsActionsAndBaselineTests
     private sealed class RecordingService : ISettingsApplicationService
     {
         internal NotchSettings? Applied { get; private set; }
+        internal int ApplyCount { get; private set; }
+        internal bool RequiresRestart { get; init; }
+        internal bool FailSave { get; set; }
         public NotchSettings Load() => new();
         public Task ApplyAsync(NotchSettings settings, CancellationToken ct = default)
         {
+            ApplyCount++;
+            if (FailSave) throw new InvalidOperationException("Save failed");
             Applied = settings.Clone();
             return Task.CompletedTask;
         }
-        public Task<(NotchSettings Settings, bool RequiresRestart)> ImportAsync(string filePath, NotchSettings? currentSettings = null, CancellationToken ct = default) =>
-            Task.FromResult((new NotchSettings(), false));
+        public async Task<(NotchSettings Settings, bool RequiresRestart)> ImportAsync(string filePath, NotchSettings? currentSettings = null, CancellationToken ct = default)
+        {
+            var imported = new NotchSettings { Width = 430 };
+            await ApplyAsync(imported, ct);
+            return (imported, RequiresRestart);
+        }
         public void Export(string filePath, NotchSettings settings) { }
         public bool IsAutoStartEnabled() => false;
     }

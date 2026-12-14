@@ -137,6 +137,75 @@ public sealed class MainWindowModulePresentationTests
         finally { AnimationConfig.SetReduceMotion(previous); }
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IdleWidgetsShareWeatherAndYieldToCompactFeedback(bool island) => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var settings = Field<NotchSettings>(window, "_settings");
+        settings.EnableDynamicIslandMode = island;
+        settings.IdleWidget = "both";
+        settings.NotchFillColor = "#F4F4F4";
+        settings.EnableNotchBorder = true;
+        settings.NotchBorderColor = "#225588";
+        window.ShowActivated = false;
+        window.Show();
+        await WpfFrameWaiter.UntilAsync(() => window.IdleClock.IsVisible && window.IdleClock.Text.Length > 0,
+            "compact clock visible", ct);
+        Assert.Equal(AccentTheme.ForegroundColor, Assert.IsType<SolidColorBrush>(window.IdleClock.Foreground).Color);
+        Assert.Equal(Color.FromRgb(244, 244, 244), Assert.IsType<SolidColorBrush>(window.NotchBackground.Background).Color);
+        Assert.True(window.NotchColorBorder.IsVisible);
+        Assert.True(System.Windows.Controls.Panel.GetZIndex(window.NotchBorder) >
+            System.Windows.Controls.Panel.GetZIndex(window.RightEar));
+        Assert.Equal(Colors.Transparent, Assert.IsType<SolidColorBrush>(window.ExpandedContent.Background).Color);
+        window.ExpandedContent.Visibility = Visibility.Visible;
+        window.ExpandedContent.Opacity = 0.5;
+        Assert.Same(window.Resources["NotchGradient"], window.NotchBackground.Background);
+        window.ExpandedContent.Visibility = Visibility.Collapsed;
+        window.ExpandedContent.Opacity = 0;
+        Assert.Same(window.Resources["IdleNotchFill"], window.NotchBackground.Background);
+        Assert.Equal(Color.FromRgb(34, 85, 136), Assert.IsType<SolidColorBrush>(window.NotchColorBorder.BorderBrush).Color);
+        Assert.False(window.IdleTemperature.IsVisible);
+        window.WeatherWidgetView.ApplySettings(true);
+        window.WeatherWidgetView.Present(new WeatherInfo { Temperature = -4, WeatherCode = 71 });
+        await WpfFrameWaiter.UntilAsync(() => window.IdleTemperature.IsVisible && window.IdleTemperature.Text == "-4°",
+            "compact forecast visible", ct);
+        Assert.Equal(WeatherConditionFormatter.Icon(71, false), window.IdleWeatherIcon.Text);
+
+        window.CollapsedContent.Visibility = Visibility.Collapsed;
+        Assert.False(window.IdleClock.IsVisible);
+        Assert.False(window.IdleTemperature.IsVisible);
+        window.CollapsedContent.Visibility = Visibility.Visible;
+        Assert.True(window.IdleTemperature.IsVisible);
+        window.WeatherWidgetView.ApplySettings(false);
+        Assert.False(window.IdleTemperature.IsVisible);
+        Assert.True(window.IdleClock.IsVisible);
+
+        settings.IdleShowSeconds = true;
+        settings.IdleShowDate = true;
+        settings.IdleOpacity = 65;
+        Invoke(window, "ApplyNotchAppearance");
+        Assert.Equal(0.65, window.IdleWidgets.Opacity, 6);
+        var parts = window.IdleClock.Text.Split("  ", StringSplitOptions.None);
+        Assert.Equal(2, parts.Length);
+        Assert.Equal(DateTime.Now.ToString("HH:mm:ss").Length, parts[0].Length);
+        Assert.Equal(DateTime.Now.ToString("d"), parts[1]);
+
+        settings.IdleHoverOnly = true;
+        Invoke(window, "ApplyNotchAppearance");
+        await WpfFrameWaiter.UntilAsync(() => window.IdleClock.IsVisible == window.NotchWrapper.IsMouseOver,
+            "compact clock follows notch hover", ct);
+
+        settings.IdleWidget = "none";
+        settings.EnableNotchBorder = false;
+        Invoke(window, "ApplyNotchAppearance");
+        Assert.False(window.IdleClock.IsVisible);
+        Assert.False(window.IdleWeather.IsVisible);
+        Assert.False(window.NotchColorBorder.IsVisible);
+    });
+
     [Fact]
     public void ClockStylesAreExclusiveWithoutOpeningCamera() => SharedStaTestRunner.Run(() =>
     {

@@ -6,7 +6,9 @@ namespace VNotch.Services;
 internal sealed class RegistryChangeMonitor : IDisposable
 {
     private const long RetryCooldownMs = 30_000;
-    private const int EventPollIntervalMs = 15;
+    private const int FastPollIntervalMs = 15;
+    private const int IdlePollIntervalMs = 150;
+    private const long FastPollBurstMs = 500;
 
     private readonly RegistryKey _hive;
     private readonly string _path;
@@ -24,6 +26,7 @@ internal sealed class RegistryChangeMonitor : IDisposable
     private bool _disposed;
     private int _inFlightCallbacks;
     private long _nextRetry;
+    private long _fastPollUntilTick;
 
     internal RegistryChangeMonitor(
         RegistryKey hive,
@@ -121,6 +124,7 @@ internal sealed class RegistryChangeMonitor : IDisposable
         {
             if (_handle is { IsInvalid: false, IsClosed: false })
             {
+                Volatile.Write(ref _fastPollUntilTick, Environment.TickCount64 + FastPollBurstMs);
                 return _handle.ConsumeChanged();
             }
         }
@@ -165,10 +169,14 @@ internal sealed class RegistryChangeMonitor : IDisposable
             {
                 if (TryReadRegistryChangeEvent())
                 {
+                    Volatile.Write(ref _fastPollUntilTick, Environment.TickCount64 + FastPollBurstMs);
                     InvokeChangeCallback();
                 }
 
-                if (_stopEvent.Wait(EventPollIntervalMs))
+                int waitMs = Environment.TickCount64 < Volatile.Read(ref _fastPollUntilTick)
+                    ? FastPollIntervalMs
+                    : IdlePollIntervalMs;
+                if (_stopEvent.Wait(waitMs))
                 {
                     break;
                 }

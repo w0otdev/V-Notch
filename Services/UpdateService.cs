@@ -199,7 +199,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
 
         if (!_hasTestHttpHook && !NetworkPrivacy.Current.IsAllowed(NetworkFeature.Updates))
         {
-            NotifyUpdateCheckCompleted(null);
+            NotifyUpdateCheckCompleted(null, includePrereleases);
             return null;
         }
 
@@ -227,7 +227,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
         catch (Exception ex) when (!_disposed)
         {
-            RuntimeLog.Warn(LogCategory, $"Update check failed: {ex.Message}");
+            RuntimeLog.Warn(LogCategory, $"Update check failed: {ex.GetType().Name}.");
             return null;
         }
         finally
@@ -237,7 +237,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
                 _checkLock.Release();
             }
 
-            NotifyUpdateCheckCompleted(result);
+            NotifyUpdateCheckCompleted(result, includePrereleases);
         }
     }
 
@@ -273,7 +273,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
         catch (Exception ex) when (!_disposed)
         {
-            RuntimeLog.Warn(LogCategory, $"Failed to fetch release history: {ex.Message}");
+            RuntimeLog.Warn(LogCategory, $"Failed to fetch release history: {ex.GetType().Name}.");
             return [];
         }
     }
@@ -315,7 +315,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
         catch (Exception ex)
         {
-            RuntimeLog.Warn(LogCategory, $"Release history page {page} failed: {ex.Message}");
+            RuntimeLog.Warn(LogCategory, $"Release history page {page} failed: {ex.GetType().Name}.");
             return new([], false);
         }
     }
@@ -335,6 +335,11 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
     {
         if (_disposed || (!_hasTestHttpHook && !NetworkPrivacy.Current.IsAllowed(NetworkFeature.Updates)))
         {
+            return false;
+        }
+        if (!string.IsNullOrWhiteSpace(expectedSha256Override) && !_hasTestHttpHook)
+        {
+            RuntimeLog.Warn(LogCategory, "Ignoring unsigned update hash override outside the test HTTP hook.");
             return false;
         }
 
@@ -441,6 +446,10 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         token.ThrowIfCancellationRequested();
+        if (!_hasTestHttpHook)
+        {
+            throw new InvalidOperationException("Raw installer downloads are available only to test hooks.");
+        }
 
         using CancellationTokenSource? linked = TryCreateLinkedTimeoutCts(DownloadTimeout, token);
         if (linked is null)
@@ -564,6 +573,8 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
                 throw new InvalidOperationException(error ?? "Untrusted download URL.");
             case "SIZE_LIMIT_EXCEEDED":
                 throw new InvalidDataException(error ?? "Installer download exceeded allowed size limit.");
+            case "RAW_DOWNLOAD_DISABLED":
+                throw new InvalidOperationException(error ?? "Raw installer downloads are disabled.");
             case "CANCELLED":
                 throw new OperationCanceledException(token);
             default:
@@ -738,7 +749,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
     }
 
-    private void NotifyUpdateCheckCompleted(UpdateInfo? result)
+    private void NotifyUpdateCheckCompleted(UpdateInfo? result, bool includePrereleases)
     {
         if (_disposed)
         {
@@ -752,6 +763,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
 
         UpdateInfo? arg = result is not null ? Clone(result) : null;
+        if (arg != null) arg.CheckedWithPrereleases = includePrereleases;
         foreach (Delegate d in handlers)
         {
             try
@@ -822,7 +834,7 @@ public sealed class UpdateService : IUpdateService, IDisposable, IAsyncDisposabl
         }
         catch (Exception ex)
         {
-            RuntimeLog.Warn(LogCategory, $"Could not remove temporary update files: {ex.Message}");
+            RuntimeLog.Warn(LogCategory, $"Could not remove temporary update files: {ex.GetType().Name}.");
         }
     }
 

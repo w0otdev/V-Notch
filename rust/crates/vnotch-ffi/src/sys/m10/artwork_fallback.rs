@@ -5,11 +5,17 @@ use std::time::Duration;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use vnotch_core::media::heuristics::is_likely_soundcloud_placeholder_url;
+use vnotch_core::media::platform::MediaPlatform;
 use vnotch_core::media::soundcloud::{
     SoundcloudCandidate, extract_track_url, extract_track_urls_from_search_html, is_oembed_match,
     sanitize_search_text, upgrade_artwork_url_high_res,
 };
-use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
+use vnotch_core::media::youtube::{
+    YoutubeParseKind, extract_youtube_video_id_with_mode, is_valid_video_id,
+    parse_youtube_payload_with_expected,
+};
+
+use super::window_scan::{find_browser_url, matches_source_process, youtube_url_id};
 
 use super::http_shared::{MAX_TEXT_RESPONSE_BYTES, http_client, read_limited_bytes, runtime};
 use super::uia_winevent::StaUiaWorker;
@@ -17,12 +23,26 @@ use super::uia_winevent::StaUiaWorker;
 const OEMBED_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Request JSON accepted by `vn_media_engine_resolve_artwork_url`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ArtworkResolveRequest {
     pub track: String,
     pub artist: String,
     pub youtube_video_id: String,
+    pub source_app_id: String,
+    pub media_source: String,
+    pub enable_youtube_api: bool,
+    pub youtube_api_key: String,
+}
+
+impl ArtworkResolveRequest {
+    fn search_key(&self) -> Option<&str> {
+        let key = self.youtube_api_key.trim();
+        (self.enable_youtube_api
+            && !key.is_empty()
+            && MediaPlatform::parse(&self.media_source) == MediaPlatform::YouTube)
+            .then_some(key)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -42,23 +62,46 @@ pub(crate) fn resolve_fallback_url_blocking(
     if title.is_empty() {
         return String::new();
     }
-    if let Some(yt_id) = non_empty_yt_id(&req.youtube_video_id) {
-        return format!("https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg");
+    let platform = MediaPlatform::parse(&req.media_source);
+    if platform != MediaPlatform::SoundCloud
+        && let Some(id) = extract_youtube_video_id_with_mode(&req.youtube_video_id, 2)
+    {
+        return thumbnail_url(&id);
     }
-    let (browser_yt, browser_sc) = if inspect_browser_urls {
-        scan_browser_media_urls(uia)
-    } else {
-        (None, None)
-    };
-    if let Some(yt_id) = browser_yt {
-        return format!("https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg");
+    let mut windows = Vec::new();
+    if inspect_browser_urls {
+        windows = uia.scan_visible_windows();
+        windows.retain(|w| matches_source_process(&req.source_app_id, &w.process_name));
     }
+    if matches!(
+        platform,
+        MediaPlatform::YouTube | MediaPlatform::Browser | MediaPlatform::Unknown
+    ) && let Some(id) = find_browser_url(&windows, title, youtube_url_id)
+    {
+        return thumbnail_url(&id);
+    }
+    resolve_online_artwork(req, platform, title, &windows)
+}
+
+fn resolve_online_artwork(
+    req: &ArtworkResolveRequest,
+    platform: MediaPlatform,
+    title: &str,
+    windows: &[super::VisibleWindowInfo],
+) -> String {
     let Ok(rt) = runtime() else {
         return String::new();
     };
     let Ok(client) = http_client() else {
         return String::new();
     };
+    if platform == MediaPlatform::YouTube {
+        return req
+            .search_key()
+            .and_then(|key| rt.block_on(search_youtube(client, title, &req.artist, key)))
+            .map_or_else(String::new, |id| thumbnail_url(&id));
+    }
+    let browser_sc = find_browser_url(windows, title, extract_track_url);
     let primary_artist = strip_playlist_artist_suffix(req.artist.trim());
     rt.block_on(resolve_soundcloud_artwork(
         client,
@@ -69,12 +112,8 @@ pub(crate) fn resolve_fallback_url_blocking(
     .unwrap_or_default()
 }
 
-fn non_empty_yt_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() == 11 {
-        return Some(trimmed.to_owned());
-    }
-    extract_youtube_video_id_with_mode(trimmed, 2)
+fn thumbnail_url(id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
 }
 
 fn strip_playlist_artist_suffix(artist: &str) -> &str {
@@ -83,38 +122,39 @@ fn strip_playlist_artist_suffix(artist: &str) -> &str {
         .map_or(artist, |(uploader, _)| uploader.trim())
 }
 
-#[cfg(all(windows, not(miri)))]
-fn scan_browser_media_urls(uia: &StaUiaWorker) -> (Option<String>, Option<String>) {
-    let windows = uia.scan_visible_windows();
-    let mut sc_found = None;
-    for w in &windows {
-        let firefox = w.process_name.eq_ignore_ascii_case("firefox");
-        let Some(res) = super::window_scan::scan_browser_chrome(w.hwnd, firefox) else {
-            continue;
-        };
-        if let Some(id) = extract_youtube_video_id_with_mode(&res.url, 2)
-            .or_else(|| extract_youtube_video_id_with_mode(&res.address, 2))
-        {
-            return (Some(id), None);
-        }
-        if sc_found.is_none() {
-            sc_found = extract_track_url(&res.url).or_else(|| extract_track_url(&res.address));
-        }
-        for tab in &res.tabs {
-            if let Some(id) = extract_youtube_video_id_with_mode(&tab.url, 2) {
-                return (Some(id), None);
-            }
-            if sc_found.is_none() {
-                sc_found = extract_track_url(&tab.url);
-            }
-        }
+async fn search_youtube(client: &Client, title: &str, artist: &str, key: &str) -> Option<String> {
+    let query = format!("{title} {artist}");
+    let url = Url::parse_with_params(
+        "https://youtube.googleapis.com/youtube/v3/search",
+        &[
+            ("part", "snippet"),
+            ("type", "video"),
+            ("maxResults", "5"),
+            ("q", query.trim()),
+        ],
+    )
+    .ok()?;
+    let response = client
+        .get(url)
+        .header("x-goog-api-key", key)
+        .timeout(OEMBED_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
     }
-    (None, sc_found)
+    let bytes = read_limited_bytes(response, MAX_TEXT_RESPONSE_BYTES).await?;
+    matching_video_id(std::str::from_utf8(&bytes).ok()?, title)
 }
 
-#[cfg(not(all(windows, not(miri))))]
-fn scan_browser_media_urls(_uia: &StaUiaWorker) -> (Option<String>, Option<String>) {
-    (None, None)
+fn matching_video_id(response: &str, title: &str) -> Option<String> {
+    parse_youtube_payload_with_expected(YoutubeParseKind::DataApiSearch, response, title)
+        .ok()?
+        .videos
+        .into_iter()
+        .map(|video| video.video_id)
+        .find(|id| is_valid_video_id(id))
 }
 
 async fn resolve_soundcloud_artwork(
@@ -180,4 +220,32 @@ async fn fetch_utf8(client: &Client, url: Url) -> Option<String> {
     }
     let bytes = read_limited_bytes(resp, MAX_TEXT_RESPONSE_BYTES).await?;
     String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_lookup_requires_config_and_matching_video() {
+        let mut req = ArtworkResolveRequest {
+            track: "Summer song".into(),
+            media_source: "YouTube".into(),
+            ..Default::default()
+        };
+        assert!(req.search_key().is_none());
+        req.youtube_api_key = "fixture".into();
+        assert!(req.search_key().is_none());
+        req.enable_youtube_api = true;
+        assert_eq!(req.search_key(), Some("fixture"));
+        req.media_source = "SoundCloud".into();
+        assert!(req.search_key().is_none());
+        let response = r#"{"items":[{"id":{"videoId":"abcdefghijk"},"snippet":{"title":"Other"}},
+            {"id":{"videoId":"dQw4w9WgXcQ"},"snippet":{"title":"Summer song"}}]}"#;
+        assert_eq!(
+            matching_video_id(response, "Summer song").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert!(matching_video_id(response, "Different").is_none());
+    }
 }

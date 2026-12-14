@@ -155,12 +155,23 @@ internal sealed partial class NetworkPrivacy
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken) => CopyAsync(stream, cancellationToken);
         private async Task CopyAsync(Stream stream, CancellationToken token)
         {
+            if (!token.CanBeCanceled || token == _permission)
+            {
+                await _inner.CopyToAsync(stream, _permission).ConfigureAwait(false);
+                return;
+            }
+
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _permission);
             await _inner.CopyToAsync(stream, linked.Token).ConfigureAwait(false);
         }
         protected override Task<Stream> CreateContentReadStreamAsync() => CreateContentReadStreamAsync(_permission);
         protected override async Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken)
         {
+            if (!cancellationToken.CanBeCanceled || cancellationToken == _permission)
+            {
+                return new PrivacyStream(await _inner.ReadAsStreamAsync(_permission).ConfigureAwait(false), _permission);
+            }
+
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _permission);
             return new PrivacyStream(await _inner.ReadAsStreamAsync(linked.Token).ConfigureAwait(false), _permission);
         }
@@ -181,6 +192,11 @@ internal sealed partial class NetworkPrivacy
         public override int Read(byte[] buffer, int offset, int count) { permission.ThrowIfCancellationRequested(); return inner.Read(buffer, offset, count); }
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            if (!cancellationToken.CanBeCanceled || cancellationToken == permission)
+            {
+                return await inner.ReadAsync(buffer, permission).ConfigureAwait(false);
+            }
+
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, permission);
             return await inner.ReadAsync(buffer, linked.Token).ConfigureAwait(false);
         }

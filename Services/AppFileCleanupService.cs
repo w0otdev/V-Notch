@@ -33,6 +33,7 @@ public sealed class AppFileCleanupService : IDisposable, IAsyncDisposable
     private readonly object _gate = new();
     private Task? _worker;
     private bool _disposed;
+    private int _stopDisposed;
     internal static readonly TimeSpan Interval = TimeSpan.FromHours(6);
 
     public void Start()
@@ -67,7 +68,7 @@ public sealed class AppFileCleanupService : IDisposable, IAsyncDisposable
                 await Task.Delay(Interval, _stop.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+        catch (OperationCanceledException) when (_disposed)
         {
             // Expected on shutdown.
         }
@@ -76,7 +77,10 @@ public sealed class AppFileCleanupService : IDisposable, IAsyncDisposable
     internal static IDisposable Protect(string path)
     {
         string normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        _ = M14Native.ManageFileCleanupLease(0, normalized);
+        if (!M14Native.ManageFileCleanupLease(0, normalized))
+        {
+            throw new IOException($"Unable to protect cleanup path '{normalized}'.");
+        }
         return new PathLease(normalized);
     }
 
@@ -167,6 +171,7 @@ public sealed class AppFileCleanupService : IDisposable, IAsyncDisposable
 
     public void Dispose()
     {
+        Task? worker;
         lock (_gate)
         {
             if (_disposed)
@@ -175,11 +180,28 @@ public sealed class AppFileCleanupService : IDisposable, IAsyncDisposable
             }
 
             _disposed = true;
-            _stop.Cancel();
-            if (_worker is null || _worker.IsCompleted)
+            worker = _worker;
+            try
             {
-                _stop.Dispose();
+                _stop.Cancel();
             }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (worker is null || worker.IsCompleted)
+        {
+            DisposeStopCts();
+        }
+        else
+        {
+            _ = worker.ContinueWith(
+                static (_, state) => ((AppFileCleanupService)state!).DisposeStopCts(),
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 
@@ -192,12 +214,20 @@ public sealed class AppFileCleanupService : IDisposable, IAsyncDisposable
             {
                 await _worker.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+            catch (OperationCanceledException) when (_disposed)
             {
             }
         }
 
-        _stop.Dispose();
+        DisposeStopCts();
         GC.SuppressFinalize(this);
+    }
+
+    private void DisposeStopCts()
+    {
+        if (Interlocked.Exchange(ref _stopDisposed, 1) == 0)
+        {
+            _stop.Dispose();
+        }
     }
 }

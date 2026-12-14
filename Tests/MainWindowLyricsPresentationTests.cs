@@ -191,6 +191,36 @@ public sealed class MainWindowLyricsPresentationTests
         Assert.Null(Field<object?>(window, "_lastBlurThumbnailRef"));
     });
 
+    [Theory]
+    [InlineData("priority")]
+    [InlineData("online")]
+    [InlineData("disabled")]
+    public void SubtitleSettingsInvalidateCollapsedOrPendingSearch(string change) => SharedStaTestRunner.Run(() =>
+    {
+        using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var settings = Field<NotchSettings>(window, "_settings");
+        settings.EnableLocalOnlyMode = false;
+        settings.AllowOnlineSubtitles = true;
+        settings.EnableYouTubeSubtitles = true;
+        var previous = settings.Clone();
+        if (change == "priority") previous.SubtitlePriority = "english";
+        if (change == "online") previous.AllowOnlineSubtitles = false;
+        if (change == "disabled") settings.EnableYouTubeSubtitles = false;
+        Set(window, "_currentMediaInfo", new MediaInfo { CurrentTrack = "Song", MediaSource = "YouTube", YouTubeVideoId = "dQw4w9WgXcQ" });
+        Set(window, "_subtitleRequestKey", "yt:dQw4w9WgXcQ");
+        Set(window, "_lyricsTrackKey", "yt:dQw4w9WgXcQ");
+        Set(window, "_isLyricsActive", change == "priority");
+        var ignore = new Action<NotchSettings>(_ => { });
+        var changes = SettingsApplicationService.ApplyRuntimeSettings(previous, settings,
+            new SettingsApplicationService.RuntimeTargets(ignore, ignore, ignore, ignore, ignore, ignore));
+        Assert.True(changes.Subtitles);
+        Invoke(window, "RefreshSubtitleSettings");
+        Assert.Null(Field<string?>(window, "_subtitleRequestKey"));
+        Assert.Equal("", Field<string>(window, "_lyricsTrackKey"));
+        Assert.False(Field<bool>(window, "_isLyricsActive"));
+    });
+
     [Fact]
     public void NegativeSubtitleResultDoesNotRestartOnRepeatedMediaEvents() => SharedStaTestRunner.Run(() =>
     {
@@ -435,6 +465,29 @@ public sealed class MainWindowLyricsPresentationTests
             new(TimeSpan.FromSeconds(20), "Last")
         });
         Assert.Equal(expected, Invoke(window, "FindLyricIndex", TimeSpan.FromSeconds(seconds)));
+    });
+
+    [Fact]
+    public void LyricsTimerRunsOnlyForSyncedMediaAndResumesOnReopen() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = CreateFixture();
+        var window = fixture.Window;
+        var timer = Field<UiScheduledTimer>(window, "_lyricsTimer");
+        var media = new MediaInfo { CurrentTrack = "Song", Duration = TimeSpan.FromSeconds(50) };
+        Set(window, "_currentMediaInfo", media);
+        var nav = window.TransitionCoordinator;
+        nav.ForceState(NotchView.Media, NotchShapeState.Expanded, "Open");
+        Invoke(window, "ShowLyricsSearchState", false);
+        Assert.False(timer.IsEnabled);
+        Invoke(window, "ApplySyncedLines", new List<LyricLine> { new(TimeSpan.Zero, "Line") }, media, "Local");
+        await WpfFrameWaiter.UntilAsync(() => !Field<bool>(window, "_isLyricsSearchVisible"), "search fade", ct);
+        Assert.True(timer.IsEnabled);
+        nav.ForceState(NotchView.Compact, NotchShapeState.Collapsed, "Close");
+        Assert.False(timer.IsEnabled);
+        nav.ForceState(NotchView.Media, NotchShapeState.Expanded, "Reopen");
+        Assert.True(timer.IsEnabled);
+        Invoke(window, "HideLyricsWidget");
+        Assert.False(timer.IsEnabled);
     });
 
     [Fact]

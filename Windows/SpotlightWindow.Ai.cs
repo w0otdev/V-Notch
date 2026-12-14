@@ -165,8 +165,14 @@ public partial class SpotlightWindow
         _pendingLaunchQuery = null;
         _viewModel.CancelPendingSearch();
         ClearLaunchFailure();
+        if (_aiMode) _aiDraftToRestore = SearchBox.Text;
         _aiMode = !_aiMode;
-        if (_aiMode && _aiDraftToRestore != null) { SearchBox.Text = _aiDraftToRestore; _aiDraftToRestore = null; }
+        if (_aiMode)
+        {
+            if (string.IsNullOrEmpty(SearchBox.Text) && _aiDraftToRestore != null)
+                SearchBox.Text = _aiDraftToRestore;
+            _aiDraftToRestore = null;
+        }
         AiPanel.Visibility = _aiMode ? Visibility.Visible : Visibility.Collapsed;
         AutocompleteText.Visibility = Visibility.Collapsed;
         LocalizeAi();
@@ -352,7 +358,15 @@ public partial class SpotlightWindow
 
     private async Task SendAiAsync()
     {
-        await _historyLoadTask;
+        string submitted = SearchBox.Text;
+        if (!_aiMode || _aiRequest != null || string.IsNullOrWhiteSpace(submitted)) return;
+
+        string chatId = _chatId;
+        var historyLoad = _historyLoadTask;
+        int generation = _animationGeneration;
+        await historyLoad;
+        if (historyLoad != _historyLoadTask || chatId != _chatId || generation != _animationGeneration ||
+            _isClosing || SearchBox.Text != submitted) return;
         if (!TryPrepareAiTurn(out var settings, out string prompt, out var pending)) return;
 
         using var cts = _chatSession.BeginRequest();
@@ -465,6 +479,7 @@ public partial class SpotlightWindow
         pending = new SpotlightAiMessage("user", prompt);
         _aiHistory.Add(pending);
         AddAiMessage(pending, animate: true);
+        _aiDraftToRestore = null;
         SearchBox.Clear();
         UpdateAiActionState();
         UpdateAiWelcome();
@@ -486,7 +501,7 @@ public partial class SpotlightWindow
         revealTimer.Interval = TimeSpan.FromMilliseconds(1000d / Math.Clamp(_settings.SpotlightAiWordsPerSecond, 2, 30));
         bool follow = AiTranscriptScroll.ScrollableHeight - AiTranscriptScroll.VerticalOffset < 32;
         bool instant = AnimationConfig.ReduceMotion;
-        int step = instant ? int.MaxValue : Math.Max(1, receivedText.Length / 120);
+        int step = instant ? int.MaxValue : 1;
         revealCaughtUp = streamRenderer.Advance(receivedText, step, instant ? 0 : Math.Min(240, revealTimer.Interval.TotalMilliseconds));
         if (!ReferenceEquals(liveView.Document, streamRenderer.Document)) liveView.Document = streamRenderer.Document;
         UpdateAiMetadata();
@@ -637,7 +652,7 @@ public partial class SpotlightWindow
         if (_aiMode) RefreshAiPanel();
     }
 
-    private void CancelAiRequest()
+    private void CancelAiRequest(bool saveHistory = true)
     {
         HideAiThinking();
         var cts = _aiRequest;
@@ -651,7 +666,7 @@ public partial class SpotlightWindow
             _aiHistory.RemoveAt(_aiHistory.Count - 1);
             if (string.IsNullOrEmpty(SearchBox.Text)) SearchBox.Text = pending.Content;
         }
-        SaveAiHistory();
+        if (saveHistory) SaveAiHistory();
         SetAiStatus("spotlight.ai.cancelled");
         RenderAiHistory();
         if (_aiMode) RefreshAiPanel();
@@ -680,6 +695,7 @@ public partial class SpotlightWindow
         CloseAiHistory();
         _aiHistory.Clear();
         RenderAiHistory();
+        _aiDraftToRestore = null;
         SearchBox.Clear();
         SetAiStatus("spotlight.ai.hint");
         RefreshAiPanel();

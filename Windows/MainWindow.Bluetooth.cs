@@ -26,8 +26,10 @@ public partial class MainWindow
 
     private void BluetoothModule_DeviceConnected(object? sender, BluetoothDeviceInfo info)
     {
+        if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
         Dispatcher.BeginInvoke(() =>
         {
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             _bluetoothController.TryShow(info, connected: true,
                 _isNotchVisible, _isAnimating, _isExpanded, _isMusicExpanded);
         });
@@ -35,8 +37,10 @@ public partial class MainWindow
 
     private void BluetoothModule_DeviceDisconnected(object? sender, BluetoothDeviceInfo info)
     {
+        if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
         Dispatcher.BeginInvoke(() =>
         {
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             _bluetoothController.TryShow(info, connected: false,
                 _isNotchVisible, _isAnimating, _isExpanded, _isMusicExpanded);
         });
@@ -44,8 +48,10 @@ public partial class MainWindow
 
     private void BluetoothController_ShowRequested(BluetoothDeviceInfo device, bool connected)
     {
+        if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
         Dispatcher.BeginInvoke(() =>
         {
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             _currentBluetoothConnected = connected;
 
             if (connected)
@@ -67,8 +73,10 @@ public partial class MainWindow
 
     private void BluetoothController_DismissRequested()
     {
+        if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
         Dispatcher.BeginInvoke(() =>
         {
+            if (_cleanedUp || Dispatcher.HasShutdownStarted) return;
             AnimateBluetoothNotificationOut();
         });
     }

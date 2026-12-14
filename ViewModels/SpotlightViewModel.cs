@@ -308,7 +308,10 @@ internal sealed partial class SpotlightViewModel : ObservableObject, IDisposable
             for (int i = 0; i < _activeHydrationCts.Count; i++)
             {
                 try { _activeHydrationCts[i].Cancel(); }
-                catch (ObjectDisposedException) { }
+                catch (ObjectDisposedException ex)
+                {
+                    VNotch.Services.RuntimeLog.Debug("SPOTLIGHT", $"Hydration CTS already disposed during cancel: {ex.ObjectName}");
+                }
             }
         }
         IsSearching = false;

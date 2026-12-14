@@ -10,6 +10,17 @@ namespace VNotch.Controls;
 
 public sealed partial class WeatherWidget : UserControl, IDisposable
 {
+    public sealed record CompactReading(string Icon, string Temperature, string Condition);
+
+    public static readonly DependencyProperty CompactWeatherProperty = DependencyProperty.Register(
+        nameof(CompactWeather), typeof(CompactReading), typeof(WeatherWidget));
+
+    public CompactReading? CompactWeather
+    {
+        get => (CompactReading?)GetValue(CompactWeatherProperty);
+        private set => SetValue(CompactWeatherProperty, value);
+    }
+
     private WeatherModule? _module;
     private bool _enabled;
     private bool _hasWeatherData;
@@ -76,6 +87,8 @@ public sealed partial class WeatherWidget : UserControl, IDisposable
         WeatherLocationArrow.Visibility = isManualCity ? Visibility.Collapsed : Visibility.Visible;
         WeatherTempText.Text = $"{weather.Temperature}°";
         WeatherConditionText.Text = WeatherConditionFormatter.Format(weather.WeatherCode);
+        CompactWeather = new CompactReading(WeatherConditionFormatter.Icon(weather.WeatherCode, weather.IsDay),
+            WeatherTempText.Text, WeatherConditionText.Text);
         string hiLo = Loc.Get("weather.highLow", weather.High, weather.Low);
         WeatherHiLoText.Text = hiLo;
         WeatherHiLoText.Visibility = string.IsNullOrWhiteSpace(hiLo) ? Visibility.Collapsed : Visibility.Visible;
@@ -92,6 +105,7 @@ public sealed partial class WeatherWidget : UserControl, IDisposable
 
     private void ShowLoading()
     {
+        CompactWeather = null;
         _hasWeatherData = false;
         ++_revealVersion;
         ClearContentAnimations();
@@ -123,6 +137,7 @@ public sealed partial class WeatherWidget : UserControl, IDisposable
 
     private void ShowStatus()
     {
+        CompactWeather = null;
         _hasWeatherData = false;
         ++_revealVersion;
         StopSkeletonAnimation();

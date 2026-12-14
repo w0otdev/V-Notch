@@ -359,10 +359,7 @@ public partial class SettingsWindow
         if (_navPanels.TryGetValue(section, out var newPanel))
             newPanel.Visibility = Visibility.Visible;
 
-        if (section is NavSectionPerformance or NavSectionDevices or "Translation")
-            EnsureBackgroundInitializationStarted();
-        if (section == NavSectionDevices)
-            EnsureVisualizerAudioDevicesLoaded();
+        EnsureSectionData(section);
         if (section == "Translation" && _translationDownload == null)
             RefreshTranslationModelStatus();
 

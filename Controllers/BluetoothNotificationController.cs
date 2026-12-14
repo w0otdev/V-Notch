@@ -34,7 +34,7 @@ public sealed class BluetoothNotificationController : IDisposable
     public BluetoothNotificationController()
     {
         _handle = PowerBtMonitorHandle.Create(_session.SessionId);
-        _subscription = _session.Subscribe(OnNativeEvent);
+        _subscription = _session.Subscribe(OnNativeEvent, requireBackgroundPump: false);
     }
 
     public bool IsVisible
@@ -50,13 +50,19 @@ public sealed class BluetoothNotificationController : IDisposable
 
     public double AutoDismissMs
     {
-        get => _autoDismissMs;
+        get { lock (_gate) return _autoDismissMs; }
         set
         {
-            _autoDismissMs = value;
-            if (!_disposed)
+            double normalized = double.IsFinite(value) ? Math.Round(value) : 3000;
+            uint ms = checked((uint)Math.Clamp(normalized, 1, 60_000));
+            lock (_gate)
             {
-                uint ms = checked((uint)Math.Clamp(Math.Round(value), 1, 60_000));
+                _autoDismissMs = ms;
+                if (_disposed)
+                {
+                    return;
+                }
+
                 _ = _handle.NotificationCommand(M05Native.BtNotifyOpSetAutoDismissMs, 0, ms);
             }
         }
@@ -74,30 +80,49 @@ public sealed class BluetoothNotificationController : IDisposable
         bool isExpanded,
         bool isMusicExpanded)
     {
-        lock (_gate)
-        {
-            if (_disposed)
-            {
-                return false;
-            }
-        }
-
         uint flags = (connected ? M05Native.BtNotifyFlagConnected : 0u)
             | (isNotchVisible ? M05Native.BtNotifyFlagNotchVisible : 0u)
             | (isAnimating ? M05Native.BtNotifyFlagAnimating : 0u)
             | (isExpanded ? M05Native.BtNotifyFlagExpanded : 0u)
             | (isMusicExpanded ? M05Native.BtNotifyFlagMusicExpanded : 0u);
 
-        uint ms = checked((uint)Math.Clamp(Math.Round(_autoDismissMs), 1, 60_000));
         string payload = JsonSerializer.Serialize(new BtNotifyPayload(
             device.Id,
             device.Name,
             (int)device.DeviceType,
             connected));
-        bool shown = _handle.NotificationCommand(M05Native.BtNotifyOpTryShow, flags, ms, payload);
+
+        bool shown;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            uint ms = checked((uint)Math.Clamp(Math.Round(_autoDismissMs), 1, 60_000));
+            shown = _handle.NotificationCommand(M05Native.BtNotifyOpTryShow, flags, ms, payload);
+        }
+
         if (shown)
         {
-            _session.DrainEvents();
+            try
+            {
+                if (!_disposed)
+                {
+                    _session.DrainEvents();
+                    bool keepPump;
+                    lock (_gate)
+                    {
+                        keepPump = !_disposed && _isVisible;
+                    }
+                    _session.SetBackgroundPumpEnabled(keepPump);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
         }
 
         return shown;
@@ -113,9 +138,10 @@ public sealed class BluetoothNotificationController : IDisposable
             }
 
             _isVisible = false;
+            _ = _handle.NotificationCommand(M05Native.BtNotifyOpMarkDismissed, 0, 0);
         }
 
-        _ = _handle.NotificationCommand(M05Native.BtNotifyOpMarkDismissed, 0, 0);
+        _session.SetBackgroundPumpEnabled(false);
     }
 
     public static Geometry GetIconGeometry(BluetoothDeviceType deviceType) => deviceType switch
@@ -143,7 +169,10 @@ public sealed class BluetoothNotificationController : IDisposable
         }
 
         _subscription.Dispose();
-        _handle.Dispose();
+        lock (_gate)
+        {
+            _handle.Dispose();
+        }
         _session.Dispose();
     }
 
@@ -202,6 +231,7 @@ public sealed class BluetoothNotificationController : IDisposable
             _isVisible = false;
         }
 
+        _session.SetBackgroundPumpEnabled(false);
         DismissRequested?.Invoke();
     }
 

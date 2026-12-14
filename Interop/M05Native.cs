@@ -14,6 +14,8 @@ internal static unsafe partial class M05Native
 
     internal const uint WeatherFormatDescription = 0;
     internal const uint WeatherFormatLocalizationKey = 1;
+    internal const uint WeatherFormatNightIcon = 2;
+    internal const uint WeatherFormatDayIcon = 3;
 
     internal const uint BtNotifyOpTryShow = 0;
     internal const uint BtNotifyOpMarkDismissed = 1;
@@ -532,6 +534,23 @@ internal static unsafe partial class M05Native
             }
 
             return type;
+        });
+
+    [LibraryImport(NativeAbi.RustLibraryName)]
+    private static partial int vn_notify_activate_notification(uint id, long creationUnixMs,
+        VnNotifyActivateRequest* req, out byte activated);
+
+    internal static bool ActivateNotification(uint id, long creationUnixMs, string appId) =>
+        WithUtf8(appId, utf8 =>
+        {
+            fixed (byte* p = utf8)
+            {
+                var req = new VnNotifyActivateRequest { AppIdUtf8 = (nint)p, IdLen = (uint)utf8.Length };
+                NativeResult.RequireSuccess(
+                    vn_notify_activate_notification(id, creationUnixMs, &req, out byte activated),
+                    nameof(vn_notify_activate_notification));
+                return activated != 0;
+            }
         });
 
     internal static string ExtractBtNameFromId(string? id) =>

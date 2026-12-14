@@ -197,11 +197,11 @@ internal sealed class TranslationModelStore
         try
         {
             if (!_privacy.IsAllowed(NetworkFeature.TranslationModels))
-        {
-            throw new OperationCanceledException("Network access disabled by privacy settings.", ct);
-        }
+            {
+                throw new OperationCanceledException("Network access disabled by privacy settings.", ct);
+            }
 
-        using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
+            using var permission = CancellationTokenSource.CreateLinkedTokenSource(ct, _privacy.Acquire(NetworkFeature.TranslationModels));
             string modelsRoot = Path.GetDirectoryName(Root) ?? Root;
             await RustTranslationEngine.EnsureVulkanRuntimeAsync(modelsRoot, permission.Token).ConfigureAwait(false);
         }
@@ -209,9 +209,10 @@ internal sealed class TranslationModelStore
         {
             throw;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             // CPU avx2 fallback remains available when network or NuGet is unreachable.
+            RuntimeLog.Warn("TRANSLATION", $"Vulkan runtime download skipped; falling back to CPU ({ex.GetType().Name}).");
         }
     }
 

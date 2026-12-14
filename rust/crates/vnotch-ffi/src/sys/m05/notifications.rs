@@ -58,9 +58,9 @@ pub struct AppNotificationEventPayload {
     pub app_id: String,
     /// Normalized application display name.
     pub normalized_app: String,
-    /// Normalized single-line toast title.
+    /// Toast title with normalized line breaks.
     pub normalized_title: String,
-    /// Normalized single- or two-line toast body.
+    /// Toast body with normalized line breaks.
     pub normalized_body: String,
 }
 
@@ -145,6 +145,9 @@ impl NotificationInner {
         else {
             return;
         };
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
         let now_ms = unix_now_ms();
         if !self.seeded.swap(true, Ordering::AcqRel) {
             self.seed_winrt_toasts(list, now_ms);
@@ -239,9 +242,11 @@ impl NotificationMonitorHost {
                 self.inner.wake.notify_one();
             }
         } else {
-            self.inner.seeded.store(false, Ordering::Release);
-            self.inner.ring.lock().reset();
-            self.inner.recent.lock().clear();
+            // Dropping the actor also removes its WinRT NotificationChanged handler.
+            if let Some(worker) = self.worker_abort.lock().take() {
+                worker.abort();
+            }
+            self.reset_state();
         }
     }
 
@@ -279,7 +284,7 @@ impl NotificationMonitorHost {
     /// Schedules a cancel-safe background `1100 ms` `UserNotificationListener` poll loop.
     pub fn try_schedule_restart(&self) {
         let mut guard = self.worker_abort.lock();
-        if guard.is_some() || self.cancel.is_cancelled() {
+        if !self.is_enabled() || guard.is_some() || self.cancel.is_cancelled() {
             return;
         }
         let Ok(rt) = shared_runtime() else {
@@ -391,29 +396,20 @@ pub const fn winrt_datetime_to_unix_ms(universal_time: i64) -> i64 {
     universal_time.saturating_sub(WINRT_EPOCH_TO_UNIX_100NS) / 10_000
 }
 
-/// Formats `ToastGeneric` text elements (`texts[0]` title, `texts[1]` + `texts[2]` body).
+/// Uses the first toast text element as the title and the remaining elements as the body.
 #[must_use]
 pub fn join_toast_text_elements(texts: &[&str]) -> (String, String) {
-    let Some(&first) = texts.first() else {
+    let Some((&title, lines)) = texts.split_first() else {
         return (String::new(), String::new());
     };
-    let title = first.to_owned();
-    let body = match texts.len() {
-        0 | 1 => String::new(),
-        2 => texts[1].to_owned(),
-        _ => {
-            let line1 = texts[1];
-            let line2 = texts[2];
-            if line1.is_empty() {
-                line2.to_owned()
-            } else if line2.is_empty() {
-                line1.to_owned()
-            } else {
-                format!("{line1}\n{line2}")
-            }
+    let mut body = String::new();
+    for &line in lines.iter().filter(|line| !line.is_empty()) {
+        if !body.is_empty() {
+            body.push('\n');
         }
-    };
-    (title, body)
+        body.push_str(line);
+    }
+    (title.to_owned(), body)
 }
 
 fn extract_winrt_creation_ms(notif: &UserNotification, fallback_ms: i64) -> i64 {
@@ -463,7 +459,7 @@ fn extract_winrt_toast_text(notif: &UserNotification) -> Option<(String, String)
         return Some((String::new(), String::new()));
     };
     let texts = binding.GetTextElements().ok()?;
-    let count = texts.Size().ok()?.min(3);
+    let count = texts.Size().ok()?;
     let mut owned = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     for idx in 0..count {
         let line = texts
@@ -671,4 +667,22 @@ fn try_read_aumid_logo(aumid: &str) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; usize::try_from(loaded).ok()?];
     reader.ReadBytes(&mut buf).ok()?;
     Some(buf)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_monitor_releases_the_worker_and_stays_idle() -> Result<(), vnotch_core::VnCoreError>
+    {
+        let monitor = NotificationMonitorHost::new();
+        let task = shared_runtime()?.spawn(std::future::pending::<()>());
+        *monitor.worker_abort.lock() = Some(task.abort_handle());
+        monitor.set_enabled(false);
+        assert!(monitor.worker_abort.lock().is_none());
+        monitor.try_schedule_restart();
+        assert!(monitor.worker_abort.lock().is_none());
+        Ok(())
+    }
 }

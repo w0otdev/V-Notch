@@ -9,6 +9,47 @@ namespace VNotch.Tests;
 
 public sealed class ClipboardHistoryTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ClosingStoreDrainsAlreadyAcceptedWrites(bool asynchronous)
+    {
+        using var fixture = new Fixture();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var store = new ClipboardHistoryStore(fixture.HistoryRoot, () =>
+        {
+            entered.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            return long.MaxValue;
+        });
+        await store.InitializeAsync();
+        var first = store.ImportAsync(new ClipboardCapture { Text = "first item" });
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        var second = store.ImportAsync(new ClipboardCapture { Text = "queued item" });
+        Task closing = asynchronous ? store.DisposeAsync().AsTask() : Task.Run(store.Dispose);
+        release.Set();
+        await Task.WhenAll(first, second, closing).WaitAsync(TimeSpan.FromSeconds(10));
+        using var reopened = fixture.Store();
+        await reopened.InitializeAsync();
+        Assert.Equal(2, reopened.Snapshot().Count);
+    }
+
+    [Fact]
+    public async Task SensitiveTickSkipsRetentionAndIdleTicksDoNotRaiseChanges()
+    {
+        using var fixture = new Fixture();
+        using var store = fixture.Store();
+        await store.InitializeAsync();
+        await store.ImportAsync(new ClipboardCapture { Text = "ordinary text" });
+        int changes = 0;
+        store.Changed += () => changes++;
+        await store.ExpireSensitiveAsync(DateTime.UtcNow.AddDays(90));
+        await store.PruneAsync(DateTime.UtcNow);
+        Assert.Equal(0, changes);
+        Assert.Single(store.Snapshot());
+    }
+
     [Fact]
     public async Task CorruptImagesHaveStableDistinctFingerprintsAndDoNotBreakLaterImports()
     {

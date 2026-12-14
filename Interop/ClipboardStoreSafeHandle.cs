@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
@@ -373,15 +374,8 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         }
     }
 
-    internal void Prune(long nowUtcTicks, bool clearPublicUnpinned)
-    {
-        UseHandle(rawHandle =>
-        {
-            int status = M08Native.vn_clipboard_store_prune(rawHandle, nowUtcTicks, clearPublicUnpinned ? (byte)1 : (byte)0);
-            ThrowIfFailed(status, nameof(M08Native.vn_clipboard_store_prune));
-            return 0;
-        });
-    }
+    internal bool Prune(long nowUtcTicks, bool sensitiveOnly) =>
+        Update(15, Guid.Empty, sensitiveOnly, M08Postcard.EncodeTicks(nowUtcTicks), static bytes => bytes[0] != 0);
 
     internal ClipboardEntry[] Snapshot(bool personal) =>
         Update(11, Guid.Empty, personal, [], M08Postcard.DecodeEntries);
@@ -396,6 +390,29 @@ internal sealed unsafe class ClipboardStoreSafeHandle : VNotchSafeHandle
         Update(13, Guid.Empty, false, M08Postcard.EncodeIds(ids), static bytes => bytes[0] != 0);
 
     private delegate T DecodeResponse<T>(ReadOnlySpan<byte> bytes);
+
+    internal uint UpdateMany(
+        IReadOnlyList<Guid> ids,
+        bool? pinned = null,
+        bool? archived = null,
+        IReadOnlyList<string>? replaceGroups = null,
+        string? addGroup = null,
+        bool demotePersonal = false)
+    {
+        byte[] payload = M08Postcard.EncodeBatchEntryUpdate(
+            ids,
+            pinned,
+            archived,
+            replaceGroups,
+            addGroup,
+            demotePersonal);
+        return Update(
+            10,
+            Guid.Empty,
+            false,
+            payload,
+            static bytes => bytes.Length >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : 0u);
+    }
 
     internal byte[] Update(uint op, Guid id, bool flag, ReadOnlySpan<byte> payload) =>
         Update(op, id, flag, payload, static bytes => bytes.ToArray());

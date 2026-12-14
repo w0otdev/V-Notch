@@ -130,6 +130,9 @@ public partial class MainWindow
 
     private void NotchWrapper_MouseMove(object sender, MouseEventArgs e)
     {
+        if (_isAppNotificationHovered)
+            UpdateAppNotificationHoverLight(e.GetPosition(AppNotificationHoverLight));
+
         if (_isDraggingNotch && e.LeftButton == MouseButtonState.Pressed)
         {
             UpdateNotchDrag(NotchWrapper.PointToScreen(e.GetPosition(NotchWrapper)));

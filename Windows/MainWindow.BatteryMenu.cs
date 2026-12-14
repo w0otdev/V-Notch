@@ -152,7 +152,7 @@ public partial class MainWindow
 
     private void PopulateWirelessDevicesMenu(ItemsControl menu, ActionBorder anchor)
     {
-        AutomationProperties.SetName(menu, "Bluetooth");
+        AutomationProperties.SetName(menu, Loc.Get("spotlight.system.bluetooth"));
         var rows = new StackPanel();
         menu.Items.Add(new ScrollViewer
         {
@@ -200,6 +200,8 @@ public partial class MainWindow
             value.Margin = new Thickness(12, 0, 0, 0);
             DockPanel.SetDock(value, Dock.Right);
             row.Children.Add(value);
+            var glyph = CreateWirelessBatteryGlyph(reading, 14);
+            TrayMotion.SetOpacity(glyph, 0.45);
             var badge = new Border
             {
                 Width = 24,
@@ -208,7 +210,7 @@ public partial class MainWindow
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 10, 0),
                 Background = (Brush)FindResource("DeviceMenuBadgeBrush"),
-                Child = CreateWirelessBatteryGlyph(reading, 14)
+                Child = glyph
             };
             row.Children.Add(badge);
             var label = CreateBatteryMenuText();
@@ -217,6 +219,8 @@ public partial class MainWindow
             label.TextWrapping = TextWrapping.NoWrap;
             label.TextTrimming = TextTrimming.CharacterEllipsis;
             var surface = new Border { Style = (Style)FindResource("DeviceMenuRowStyle"), Child = row };
+            surface.MouseEnter += (_, _) => TrayMotion.SetOpacity(glyph, 1);
+            surface.MouseLeave += (_, _) => TrayMotion.SetOpacity(glyph, 0.45);
             AutomationProperties.SetName(surface, $"{label.Text} · {WirelessBatteryDetails(reading)}");
             row.Children.Add(label);
             rows.Children.Add(surface);

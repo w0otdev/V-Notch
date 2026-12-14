@@ -41,7 +41,6 @@ internal static unsafe partial class M10Native
     internal const uint RenderFlagIsBrowserSource = 1u << 2;
     internal const uint RenderFlagIsBrowserPlayback = 1u << 3;
 
-    private const int Utf8StackThreshold = 256;
     private const int TimeBufferCapacity = 32;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -278,50 +277,11 @@ internal static unsafe partial class M10Native
 
     internal delegate T Utf8Func<out T>(ReadOnlySpan<byte> utf8);
 
-    internal static T WithUtf8<T>(string? text, Utf8Func<T> callback)
-    {
-        byte[]? rented = null;
-        try
-        {
-            Span<byte> buf = AllocateUtf8Buf(text, ref rented, stackalloc byte[Utf8StackThreshold]);
-            return callback(buf);
-        }
-        finally
-        {
-            if (rented is not null)
-            {
-                ArrayPool<byte>.Shared.Return(rented);
-            }
-        }
-    }
+    internal static T WithUtf8<T>(string? text, Utf8Func<T> callback) =>
+        Utf8Interop.WithUtf8(text, utf8 => callback(utf8));
 
-    private static Span<byte> AllocateUtf8Buf(string? text, ref byte[]? rented, Span<byte> stackBuf)
-    {
-        if (string.IsNullOrEmpty(text))
-        {
-            return Span<byte>.Empty;
-        }
-
-        int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
-        Span<byte> buf = maxBytes > stackBuf.Length
-            ? (rented = ArrayPool<byte>.Shared.Rent(maxBytes))
-            : stackBuf;
-        int written = Encoding.UTF8.GetBytes(text, buf);
-        return buf[..written];
-    }
-
-    internal static string CopyOwnedUtf8AndFree(ref VnOwnedBytes owned)
-    {
-        try
-        {
-            ReadOnlySpan<byte> span = owned.AsSpan();
-            return span.IsEmpty ? string.Empty : Encoding.UTF8.GetString(span);
-        }
-        finally
-        {
-            owned.Free();
-        }
-    }
+    internal static string CopyOwnedUtf8AndFree(ref VnOwnedBytes owned) =>
+        Utf8Interop.CopyOwnedAndFree(ref owned);
 
     internal static bool TryDetectArtworkBounds(
         ReadOnlySpan<byte> bgraPixels,
@@ -610,22 +570,12 @@ internal static unsafe partial class M10Native
             return false;
         }
 
-        byte[]? rDisp = null, rSid = null, rIid = null, rSrc = null;
-        try
-        {
-            Span<byte> disp = AllocateUtf8Buf(displayName, ref rDisp, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> sid = AllocateUtf8Buf(sessionId, ref rSid, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> iid = AllocateUtf8Buf(instanceId, ref rIid, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> src = AllocateUtf8Buf(sourceAppId, ref rSrc, stackalloc byte[Utf8StackThreshold]);
-            return MatchVolumeSourceNative(disp, sid, iid, src);
-        }
-        finally
-        {
-            ReturnRented(rDisp);
-            ReturnRented(rSid);
-            ReturnRented(rIid);
-            ReturnRented(rSrc);
-        }
+        return Utf8Interop.WithUtf8Quad(
+            displayName,
+            sessionId,
+            instanceId,
+            sourceAppId,
+            static (disp, sid, iid, src) => MatchVolumeSourceNative(disp, sid, iid, src));
     }
 
     private static bool MatchVolumeSourceNative(
@@ -654,14 +604,6 @@ internal static unsafe partial class M10Native
         }
 
         return matches != 0;
-    }
-
-    private static void ReturnRented(byte[]? rented)
-    {
-        if (rented is not null)
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
     }
 
     internal static HashSet<uint> GetVolumeProcessIds(string? sourceAppId)
@@ -744,10 +686,8 @@ internal static unsafe partial class M10Native
     internal static bool IsBrowserProgressSource(int platform, bool hasYouTubeId, string? sourceAppId)
     {
         int packed = (platform & 0xFFFF) | (hasYouTubeId ? (1 << 16) : 0);
-        byte[]? rented = null;
-        try
+        return Utf8Interop.WithUtf8(sourceAppId, utf8 =>
         {
-            Span<byte> utf8 = AllocateUtf8Buf(sourceAppId, ref rented, stackalloc byte[Utf8StackThreshold]);
             byte isBrowser = 0;
             byte dummy = 0;
             fixed (byte* pApp = utf8)
@@ -762,59 +702,43 @@ internal static unsafe partial class M10Native
             }
 
             return isBrowser != 0;
-        }
-        finally
-        {
-            if (rented is not null)
-            {
-                ArrayPool<byte>.Shared.Return(rented);
-            }
-        }
+        });
     }
 
     internal static bool HasLogicalSessionChanged(
         string? lastSourceAppId,
         string? lastSessionInstanceKey,
         string? currentSourceAppId,
-        string? currentSessionInstanceKey)
-    {
-        byte[]? rLa = null, rLk = null, rCa = null, rCk = null;
-        try
-        {
-            Span<byte> la = AllocateUtf8Buf(lastSourceAppId, ref rLa, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> lk = AllocateUtf8Buf(lastSessionInstanceKey, ref rLk, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> ca = AllocateUtf8Buf(currentSourceAppId, ref rCa, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> ck = AllocateUtf8Buf(currentSessionInstanceKey, ref rCk, stackalloc byte[Utf8StackThreshold]);
-            byte changed = 0;
-            byte dummy = 0;
-            fixed (byte* pLa = la, pLk = lk, pCa = ca, pCk = ck)
+        string? currentSessionInstanceKey) =>
+        Utf8Interop.WithUtf8Quad(
+            lastSourceAppId,
+            lastSessionInstanceKey,
+            currentSourceAppId,
+            currentSessionInstanceKey,
+            static (la, lk, ca, ck) =>
             {
-                var req = new VnLogicalSessionChangeReq
+                byte changed = 0;
+                byte dummy = 0;
+                fixed (byte* pLa = la, pLk = lk, pCa = ca, pCk = ck)
                 {
-                    LastAppUtf8 = la.IsEmpty ? &dummy : pLa,
-                    LastKeyUtf8 = lk.IsEmpty ? &dummy : pLk,
-                    CurrAppUtf8 = ca.IsEmpty ? &dummy : pCa,
-                    CurrKeyUtf8 = ck.IsEmpty ? &dummy : pCk,
-                    LastAppLen = (uint)la.Length,
-                    LastKeyLen = (uint)lk.Length,
-                    CurrAppLen = (uint)ca.Length,
-                    CurrKeyLen = (uint)ck.Length,
-                };
-                NativeResult.RequireSuccess(
-                    vn_media_has_logical_session_changed_v2(&req, &changed),
-                    nameof(vn_media_has_logical_session_changed_v2));
-            }
+                    var req = new VnLogicalSessionChangeReq
+                    {
+                        LastAppUtf8 = la.IsEmpty ? &dummy : pLa,
+                        LastKeyUtf8 = lk.IsEmpty ? &dummy : pLk,
+                        CurrAppUtf8 = ca.IsEmpty ? &dummy : pCa,
+                        CurrKeyUtf8 = ck.IsEmpty ? &dummy : pCk,
+                        LastAppLen = (uint)la.Length,
+                        LastKeyLen = (uint)lk.Length,
+                        CurrAppLen = (uint)ca.Length,
+                        CurrKeyLen = (uint)ck.Length,
+                    };
+                    NativeResult.RequireSuccess(
+                        vn_media_has_logical_session_changed_v2(&req, &changed),
+                        nameof(vn_media_has_logical_session_changed_v2));
+                }
 
-            return changed != 0;
-        }
-        finally
-        {
-            ReturnRented(rLa);
-            ReturnRented(rLk);
-            ReturnRented(rCa);
-            ReturnRented(rCk);
-        }
-    }
+                return changed != 0;
+            });
 
     internal static VnLyricTimelineEval EvalLyricTimeline(
         ReadOnlySpan<long> timestampsTicks,

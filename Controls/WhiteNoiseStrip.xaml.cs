@@ -15,8 +15,19 @@ public partial class WhiteNoiseStrip : UserControl
     private static readonly Color TextIdleColor = Color.FromArgb(0xE0, 0xFF, 0xFF, 0xFF);
     private static readonly Color ToggleOffColor = Color.FromArgb(0x2A, 0xFF, 0xFF, 0xFF);
     private static readonly SolidColorBrush SelectedHoverBrush = CreateFrozenBrush(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush TextIdleBrush = CreateFrozenBrush(TextIdleColor);
 
-    private sealed record IconSpec(string Data, double Width, double Height, Stretch Stretch);
+    private sealed record IconSpec(string Data, double Width, double Height, Stretch Stretch)
+    {
+        public Geometry Geometry { get; } = CreateFrozenGeometry(Data);
+    }
+
+    private static Geometry CreateFrozenGeometry(string data)
+    {
+        var geometry = Geometry.Parse(data);
+        geometry.Freeze();
+        return geometry;
+    }
 
     private static readonly IconSpec SpeakerIcon = new(
         "M3,9 H7 L12,5 V19 L7,15 H3 Z M14.2,8.2 A5,5 0 0 1 14.2,15.8 L13,14.4 A3.2,3.2 0 0 0 13,9.6 Z",
@@ -25,6 +36,14 @@ public partial class WhiteNoiseStrip : UserControl
         "M3,9 H7 L12,5 V19 L7,15 H3 Z M14,9.4 L15.4,8 L17.5,10.1 L19.6,8 L21,9.4 L18.9,11.5 L21,13.6 L19.6,15 L17.5,12.9 L15.4,15 L14,13.6 L16.1,11.5 Z",
         15, 15, Stretch.Uniform);
     private static readonly IEasingFunction Ease = CreateFrozenCubicOut();
+    private static readonly IEasingFunction IconPopEase = CreateFrozenBackEase();
+
+    private static BackEase CreateFrozenBackEase()
+    {
+        var ease = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.4 };
+        ease.Freeze();
+        return ease;
+    }
 
     private sealed class Chip(Grid root, Border surface, Border hover, TextBlock label, SolidColorBrush fill, ScaleTransform contentScale)
     {
@@ -287,7 +306,7 @@ public partial class WhiteNoiseStrip : UserControl
         var iconScale = new ScaleTransform(1, 1);
         var icon = new Path
         {
-            Data = Geometry.Parse(spec.Data),
+            Data = spec.Geometry,
             Fill = UiPalette.PrimaryBrush,
             Stretch = spec.Stretch,
             Width = spec.Width,
@@ -356,7 +375,7 @@ public partial class WhiteNoiseStrip : UserControl
             Text = Loc.Get("whitenoise.sync"),
             FontSize = 11,
             FontWeight = FontWeights.Bold,
-            Foreground = new SolidColorBrush(TextIdleColor),
+            Foreground = TextIdleBrush,
             Margin = new Thickness(7, 0, 0, 0),
             MaxWidth = 150,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -385,7 +404,7 @@ public partial class WhiteNoiseStrip : UserControl
         var scale = (ScaleTransform)path.RenderTransform;
         void Apply()
         {
-            path.Data = Geometry.Parse(spec.Data);
+            path.Data = spec.Geometry;
             path.Stretch = spec.Stretch;
             path.Width = spec.Width;
             path.Height = spec.Height;
@@ -405,7 +424,7 @@ public partial class WhiteNoiseStrip : UserControl
         {
             if (!ReferenceEquals(path.Tag, spec)) return;
             Apply();
-            var up = new DoubleAnimation(1, TimeSpan.FromMilliseconds(140)) { EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.4 } };
+            var up = new DoubleAnimation(1, TimeSpan.FromMilliseconds(140)) { EasingFunction = IconPopEase };
             scale.BeginAnimation(ScaleTransform.ScaleXProperty, up);
             scale.BeginAnimation(ScaleTransform.ScaleYProperty, up);
         };

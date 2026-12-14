@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::{SendTimeoutError, Sender, bounded};
 use parking_lot::{Mutex, RwLock};
@@ -361,12 +361,15 @@ impl ClipboardStoreHost {
                     .ok_or(VnCoreError::InvalidArg("preview image not found"))?;
                 (bytes, personal)
             };
-            if target_size.0 <= 0
-                && target_size.1 <= 0
-                && png.len() <= MAX_RAW_PREVIEW_ABSORB_BYTES
-                && let Some(mut wg) = self.store.try_write()
-            {
-                wg.absorb_preview_cache(id, is_personal, png.clone());
+            if target_size.0 <= 0 || target_size.1 <= 0 {
+                if target_size.0 <= 0
+                    && target_size.1 <= 0
+                    && png.len() <= MAX_RAW_PREVIEW_ABSORB_BYTES
+                    && let Some(mut wg) = self.store.try_write()
+                {
+                    wg.absorb_preview_cache(id, is_personal, png.clone());
+                }
+                return Ok(png);
             }
             return decode_optional_scaled_preview(&png, target_size);
         }
@@ -787,12 +790,11 @@ impl ClipboardStoreHost {
         if let Some(result) = self.read_abi(&cmd) {
             return result;
         }
+        if cmd.op == 15 {
+            return self.apply_retention_abi(&cmd);
+        }
         if cmd.op == 13 {
-            let ids: Vec<EntryId> = postcard::from_bytes(&cmd.payload)
-                .map_err(|_| VnCoreError::InvalidArg("invalid confirmed IDs"))?;
-            let deleted = self.run_write(move |store| store.delete_unprotected_entries(&ids))?;
-            self.on_batch_deleted(&deleted);
-            return Ok(vec![u8::from(!deleted.is_empty())]);
+            return self.delete_confirmed_abi(&cmd.payload);
         }
         if cmd.op == 7 {
             let policy: ClipboardPolicy = postcard::from_bytes(&cmd.payload)
@@ -816,6 +818,27 @@ impl ClipboardStoreHost {
         let event_id = (op != 10).then_some(id);
         self.emit_event(2, false, event_id);
         Ok(out)
+    }
+
+    fn apply_retention_abi(&self, cmd: &AbiUpdateRequest) -> Result<Vec<u8>, VnCoreError> {
+        let ticks: i64 = postcard::from_bytes(&cmd.payload)
+            .map_err(|_| VnCoreError::InvalidArg("invalid retention timestamp"))?;
+        let changed = if cmd.flag {
+            let deleted = self.run_write(move |store| store.expire_sensitive_at(ticks))?;
+            self.on_batch_deleted(&deleted);
+            !deleted.is_empty()
+        } else {
+            self.prune_at(ticks, false)? > 0
+        };
+        Ok(vec![u8::from(changed)])
+    }
+
+    fn delete_confirmed_abi(&self, payload: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+        let ids: Vec<EntryId> = postcard::from_bytes(payload)
+            .map_err(|_| VnCoreError::InvalidArg("invalid confirmed IDs"))?;
+        let deleted = self.run_write(move |store| store.delete_unprotected_entries(&ids))?;
+        self.on_batch_deleted(&deleted);
+        Ok(vec![u8::from(!deleted.is_empty())])
     }
 
     fn read_abi(&self, cmd: &AbiUpdateRequest) -> Option<Result<Vec<u8>, VnCoreError>> {
@@ -931,17 +954,10 @@ impl ClipboardStoreHost {
             drop(guard.tx.take());
             (guard.handle.take(), guard.done_rx.take())
         };
-        if let Some(rx) = done_rx {
-            let _ = rx.recv_timeout(WRITER_DRAIN_TIMEOUT);
-        }
-        if let Some(join) = handle {
-            let deadline = Instant::now() + WRITER_DRAIN_TIMEOUT;
-            while !join.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if join.is_finished() {
-                let _ = join.join();
-            }
+        let drained = done_rx
+            .is_none_or(|rx| rx.recv_timeout(WRITER_DRAIN_TIMEOUT) != Err(mpsc::RecvTimeoutError::Timeout));
+        if drained && let Some(join) = handle {
+            let _ = join.join();
         }
     }
 }
@@ -1097,7 +1113,7 @@ fn pick_drop_image_url(req: &DropResolveInput<'_>) -> Option<String> {
 
 /// Request payload passed to [`ClipboardStoreHost::update_abi`].
 pub struct AbiUpdateRequest {
-    /// Update opcode (`0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`, `8=GetEntry`, `9=GetMetadata`, `10=BatchUpdate`, `11=Snapshot`, `12=EmptyTrayIds`, `13=DeleteConfirmed`, `14=CategoryCounts`).
+    /// Update opcode (`0=Pin`, `1=Archive`, `2=SetGroups`, `3=MovePersonal`, `4=SetLabels`, `5=CategoryOrder`, `6=TrimCaches`, `7=SetPolicy`, `8=GetEntry`, `9=GetMetadata`, `10=BatchUpdate`, `11=Snapshot`, `12=EmptyTrayIds`, `13=DeleteConfirmed`, `14=CategoryCounts`, `15=Prune`).
     pub op: u32,
     /// Target `EntryId`.
     pub id: EntryId,
@@ -1657,5 +1673,21 @@ mod tests {
             .unwrap();
         host.delete_batch(0, vec![image_id]).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_entry_update_postcard_decodes_trailing_demote_personal_bool() {
+        // Matches M08Postcard.EncodeBatchEntryUpdate([], null, null, null, null, demotePersonal: true).
+        let wire = [0u8, 0, 0, 0, 0, 1];
+        let decoded: BatchEntryUpdate = postcard::from_bytes(&wire).unwrap();
+        assert!(matches!(decoded.ids.as_slice(), []));
+        assert!(decoded.demote_personal);
+
+        let batch = postcard::to_allocvec(&BatchEntryUpdate {
+            demote_personal: true,
+            ..BatchEntryUpdate::default()
+        })
+        .unwrap();
+        assert_eq!(batch, wire);
     }
 }

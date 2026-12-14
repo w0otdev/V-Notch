@@ -62,24 +62,30 @@ internal sealed class TranslationSelectionService : IDisposable
 
     internal void SetAutomaticWatching(bool enabled)
     {
-        if (_disposed || _automaticWatching == enabled)
+        lock (_gate)
         {
-            return;
-        }
+            if (_disposed || _automaticWatching == enabled)
+            {
+                return;
+            }
 
-        _automaticWatching = enabled;
-        ApplyPolicy();
+            _automaticWatching = enabled;
+            ApplyPolicyLocked();
+        }
     }
 
     internal void SetShiftHookEnabled(bool enabled)
     {
-        if (_disposed || _enableShiftHook == enabled)
+        lock (_gate)
         {
-            return;
-        }
+            if (_disposed || _enableShiftHook == enabled)
+            {
+                return;
+            }
 
-        _enableShiftHook = enabled;
-        ApplyPolicy();
+            _enableShiftHook = enabled;
+            ApplyPolicyLocked();
+        }
     }
 
     internal Task<bool> ReplaceAsync(TranslationSelection selection, string text, CancellationToken ct)
@@ -92,7 +98,7 @@ internal sealed class TranslationSelectionService : IDisposable
         }
 
         if (_disposed || handle is null || handle.IsClosed || handle.IsInvalid ||
-            _snapshot?.Id != selection.Id || !selection.CanReplace)
+            Volatile.Read(ref _snapshot)?.Id != selection.Id || !selection.CanReplace)
         {
             return Task.FromResult(false);
         }
@@ -100,7 +106,7 @@ internal sealed class TranslationSelectionService : IDisposable
         return Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
-            if (_disposed || handle.IsClosed || handle.IsInvalid)
+            if (Volatile.Read(ref _snapshot)?.Id != selection.Id || _disposed || handle.IsClosed || handle.IsInvalid)
             {
                 return false;
             }
@@ -110,7 +116,8 @@ internal sealed class TranslationSelectionService : IDisposable
                 bool replaced = handle.Replace(selection.Id, text);
                 if (replaced)
                 {
-                    _snapshot = null;
+                    var current = Volatile.Read(ref _snapshot);
+                    if (current?.Id == selection.Id) Interlocked.CompareExchange(ref _snapshot, null, current);
                 }
 
                 return replaced;
@@ -133,12 +140,15 @@ internal sealed class TranslationSelectionService : IDisposable
         Interlocked.Increment(ref _manualRequestVersion);
         SelectionReaderSafeHandle? handle;
         CancellationTokenSource? drainCts;
+        Task? drainTask;
         lock (_gate)
         {
             handle = _handle;
             _handle = null;
             drainCts = _drainCts;
             _drainCts = null;
+            drainTask = _drainTask;
+            _drainTask = null;
             _snapshot = null;
         }
 
@@ -151,31 +161,43 @@ internal sealed class TranslationSelectionService : IDisposable
             // Ignore disposal races.
         }
 
+        if (drainTask is { IsCompleted: false })
+        {
+            try
+            {
+                _ = drainTask.Wait(TimeSpan.FromMilliseconds(500));
+            }
+            catch (AggregateException)
+            {
+                // Ignore task cancellation/fault during teardown.
+            }
+        }
+        else if (drainTask is null)
+        {
+            drainCts?.Dispose();
+        }
+
         handle?.Dispose();
-        drainCts?.Dispose();
         _wakeListener?.Dispose();
     }
 
-    private void ApplyPolicy()
+    private void ApplyPolicyLocked()
     {
-        lock (_gate)
+        if (_disposed)
         {
-            if (_disposed)
-            {
-                return;
-            }
+            return;
+        }
 
-            if (_handle is null && !_automaticWatching && !_enableShiftHook)
-            {
-                return;
-            }
+        if (_handle is null && !_automaticWatching && !_enableShiftHook)
+        {
+            return;
+        }
 
-            SelectionReaderSafeHandle handle = EnsureReaderCreatedLocked();
-            handle.SetOptions(SerializePolicy(), ComputeFlags());
-            if (_automaticWatching || _enableShiftHook)
-            {
-                EnsureDrainLoopLocked(handle);
-            }
+        SelectionReaderSafeHandle handle = EnsureReaderCreatedLocked();
+        handle.SetOptions(SerializePolicy(), ComputeFlags());
+        if (_automaticWatching || _enableShiftHook)
+        {
+            EnsureDrainLoopLocked(handle);
         }
     }
 
@@ -220,10 +242,9 @@ internal sealed class TranslationSelectionService : IDisposable
             return;
         }
 
-        _drainCts?.Dispose();
-        _drainCts = new CancellationTokenSource();
-        CancellationToken ct = _drainCts.Token;
-        _drainTask = Task.Run(() => DrainLoopAsync(handle, ct), CancellationToken.None);
+        var cts = new CancellationTokenSource();
+        _drainCts = cts;
+        _drainTask = Task.Run(() => DrainLoopAsync(handle, cts), CancellationToken.None);
     }
 
     private void DrainAvailableEvents()
@@ -258,12 +279,28 @@ internal sealed class TranslationSelectionService : IDisposable
         }
     }
 
-    private async Task DrainLoopAsync(SelectionReaderSafeHandle handle, CancellationToken ct)
+    private async Task DrainLoopAsync(SelectionReaderSafeHandle handle, CancellationTokenSource cts)
     {
-        while (!ct.IsCancellationRequested && !_disposed && !handle.IsClosed && !handle.IsInvalid)
+        CancellationToken ct = cts.Token;
+        try
         {
-            DrainHandleEvents(handle);
-            await Task.Delay(DrainPollIntervalMs, ct).ConfigureAwait(false);
+            while (!ct.IsCancellationRequested && !_disposed && !handle.IsClosed && !handle.IsInvalid)
+            {
+                DrainHandleEvents(handle);
+                await Task.Delay(DrainPollIntervalMs, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on Dispose.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Expected on concurrent handle disposal.
+        }
+        finally
+        {
+            cts.Dispose();
         }
     }
 
@@ -333,7 +370,7 @@ internal sealed class TranslationSelectionService : IDisposable
 
     private void PublishSnapshot(TranslationSelection? snapshot, bool isManual)
     {
-        _snapshot = snapshot;
+        Volatile.Write(ref _snapshot, snapshot);
         if (_disposed)
         {
             return;

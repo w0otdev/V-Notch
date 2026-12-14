@@ -25,6 +25,7 @@ internal sealed partial class LiveTranslationController : IDisposable
     private long _requestVersion;
     private string _text = "";
     private bool _disposed;
+    private readonly object _prepGate = new();
     private Task? _preparation;
     private CancellationTokenSource? _preparationCancellation;
     private Task? _idleCleanup;
@@ -154,37 +155,88 @@ internal sealed partial class LiveTranslationController : IDisposable
     internal Task PrepareModelAsync()
     {
         _dispatcher.VerifyAccess();
-        if (_disposed || !_store.IsInstalled) return Task.CompletedTask;
+        if (_disposed) return Task.CompletedTask;
         // Share preparation between foreground requests. Closing a popup must
         // not cancel another request that is waiting for the same model.
         _idle.Start();
-        if (_preparation?.IsCompleted != false)
+        return GetOrStartPreparation(_settings.TranslationSourceLanguage == "auto");
+    }
+
+    private Task GetOrStartPreparation(bool detectLanguage)
+    {
+        lock (_prepGate)
         {
-            _preparationCancellation = new CancellationTokenSource();
-            _preparation = PrepareInBackgroundAsync(_service, _settings.TranslationSourceLanguage == "auto", _preparationCancellation);
+            if (_disposed) return Task.CompletedTask;
+            if (_preparation?.IsCompleted != false)
+            {
+                var lifetime = new CancellationTokenSource();
+                _preparationCancellation = lifetime;
+                Task? prepTask = null;
+                prepTask = PrepareInBackgroundAsync(
+                    _store,
+                    _service,
+                    detectLanguage,
+                    lifetime,
+                    () =>
+                    {
+                        lock (_prepGate)
+                        {
+                            if (ReferenceEquals(_preparation, prepTask))
+                            {
+                                _preparation = null;
+                                if (ReferenceEquals(_preparationCancellation, lifetime))
+                                    _preparationCancellation = null;
+                            }
+                        }
+                    });
+                _preparation = prepTask;
+            }
+            return _preparation;
         }
-        return _preparation;
     }
 
     private void CancelPreparation()
     {
-        try { _preparationCancellation?.Cancel(); } catch (ObjectDisposedException) { }
-        _preparationCancellation = null;
-        _preparation = null;
+        CancellationTokenSource? cts;
+        lock (_prepGate)
+        {
+            cts = _preparationCancellation;
+            _preparationCancellation = null;
+            _preparation = null;
+        }
+
+        try { cts?.Cancel(); }
+        catch (ObjectDisposedException ex)
+        {
+            RuntimeLog.Debug("TRANSLATION", $"Preparation CTS already disposed during cancel: {ex.ObjectName}");
+        }
     }
 
-    private static async Task PrepareInBackgroundAsync(LocalTranslationService service, bool detectLanguage, CancellationTokenSource lifetime)
+    private static async Task PrepareInBackgroundAsync(
+        TranslationModelStore store,
+        LocalTranslationService service,
+        bool detectLanguage,
+        CancellationTokenSource lifetime,
+        Action onNotInstalled)
     {
         using var _ = lifetime;
         try
         {
+            bool installed = await Task.Run(() => store.IsInstalled, lifetime.Token).ConfigureAwait(false);
+            if (!installed)
+            {
+                onNotInstalled();
+                return;
+            }
+
             await Task.Run(() => Task.WhenAll(service.PrepareAsync(lifetime.Token),
                 detectLanguage ? TranslationLanguages.PrepareAsync(lifetime.Token) : Task.CompletedTask), lifetime.Token).ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             // Warm-up is opportunistic. A foreground request reports model errors
             // through the normal status UI; never leave an unobserved native fault.
+            RuntimeLog.Debug("TRANSLATION", $"Opportunistic model warm-up skipped: {ex.GetType().Name}");
         }
     }
 
@@ -234,7 +286,12 @@ internal sealed partial class LiveTranslationController : IDisposable
                 // Keep the result and the existing animation instead of restarting it.
                 if (selection != null && _selection != null && selection.Window == _selection.Window &&
                     selection.Text == _selection.Text && selection.Bounds == _selection.Bounds &&
-                    selection.CanReplace == _selection.CanReplace && selection.InputTruncated == _selection.InputTruncated) return;
+                    selection.CanReplace == _selection.CanReplace && selection.InputTruncated == _selection.InputTruncated)
+                {
+                    if (_selection.Id != selection.Id) _window.RefreshSelection(selection);
+                    _selection = selection;
+                    return;
+                }
                 // Empty Shift key-up snapshots must not close an explicitly opened
                 // popup while its source application is still in the foreground.
                 if (selection == null && _manualPresentationWindow != IntPtr.Zero &&
@@ -266,7 +323,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             _text = selection.Text;
             var window = EnsureWindow();
             window.ShowSelection(selection, true);
-            _ = TranslateAsync();
+            TranslateAsync().SafeFireAndForget("TRANSLATION");
         }, DispatcherPriority.Normal);
     }
 
@@ -275,15 +332,18 @@ internal sealed partial class LiveTranslationController : IDisposable
         if (_window != null) return _window;
         var window = new TranslationWindow(_settings.TranslationSourceLanguage, _settings.TranslationTargetLanguage);
         window.ConfigureFormatting(_settings.FormatTranslationText);
-        window.TranslateRequested += () => _ = TranslateAsync();
-        window.SummarizeRequested += () => _ = SummarizeAsync();
+        window.TranslateRequested += () => TranslateAsync().SafeFireAndForget("TRANSLATION");
+        window.SummarizeRequested += () => SummarizeAsync().SafeFireAndForget("TRANSLATION");
         window.CancelRequested += () => { CancelRequest(); window.SetStatus("translation.cancelled"); };
-        window.ReplaceRequested += () => _ = ReplaceAsync();
+        window.ReplaceRequested += () =>
+        {
+            if (_selectionService != null) ReplaceAsync(_selectionService.ReplaceAsync).SafeFireAndForget("TRANSLATION");
+        };
         window.ManageModelRequested += () => { window.Dismiss(); _manageModel(); };
         window.CurrenciesChanged += (source, target) =>
         {
             _sourceCurrencyOverride = source; _targetCurrencyOverride = target;
-            if (_text.Length > 0 && window.IsVisible) _ = TranslateAsync();
+            if (_text.Length > 0 && window.IsVisible) TranslateAsync().SafeFireAndForget("TRANSLATION");
         };
         window.Dismissed += () => { CancelRequest(); _text = ""; _selection = null; _manualPresentationWindow = IntPtr.Zero; };
         window.Closed += (_, _) =>
@@ -296,7 +356,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             CancelRequest();
             _settings.TranslationSourceLanguage = source; _settings.TranslationTargetLanguage = target;
             _saveLanguages?.Invoke(source, target);
-            if (_text.Length > 0 && window.IsVisible) _ = TranslateAsync();
+            if (_text.Length > 0 && window.IsVisible) TranslateAsync().SafeFireAndForget("TRANSLATION");
         };
         _window = window;
         return window;
@@ -319,7 +379,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             var window = EnsureWindow();
             window.ShowClipboard(_text, _inputWasTruncated);
             if (_text.Length == 0) window.SetStatus("translation.noSelection");
-            else _ = TranslateAsync();
+            else TranslateAsync().SafeFireAndForget("TRANSLATION");
         }
         catch (System.Runtime.InteropServices.COMException)
         {
@@ -340,17 +400,18 @@ internal sealed partial class LiveTranslationController : IDisposable
         _request = request;
         var window = _window;
         bool convertingCurrency = false;
-        window.SetStatus("translation.working");
         var elapsed = new System.Diagnostics.Stopwatch();
-        var activity = new UiScheduledTimer(DispatcherPriority.Background, _dispatcher) { Interval = TimeSpan.FromSeconds(1) };
-        activity.Tick += (_, _) =>
+        using var activity = new UiScheduledTimer(DispatcherPriority.Background, _dispatcher) { Interval = TimeSpan.FromSeconds(1) };
+        void OnActivityTick(object? sender, EventArgs e)
         {
             if (_disposed || version != _requestVersion) { activity.Stop(); return; }
             window.ShowActivity(convertingCurrency ? TranslationStage.FetchingRates : _service.Stage, (int)elapsed.Elapsed.TotalSeconds,
                 !convertingCurrency && _service.IsCpuFallback);
-        };
+        }
+        activity.Tick += OnActivityTick;
         try
         {
+            window.SetStatus("translation.working");
             if (_disposed || version != _requestVersion || !window.IsVisible) return;
             request.CancelAfter(TimeSpan.FromSeconds(_settings.TranslationTimeoutSeconds));
             elapsed.Start();
@@ -363,7 +424,7 @@ internal sealed partial class LiveTranslationController : IDisposable
             string text = TranslationInput.Prepare(_text), source = window.SourceLanguage, target = window.TargetLanguage;
             bool inputTruncated = _inputWasTruncated || text.Length < _text.Length;
             window.SetInputTruncated(inputTruncated);
-            if (TranslationCurrencies.HasConflictingCurrency(text, source)) throw new TranslationException("translation.currencyAmbiguous");
+            if (_settings.EnableCurrencyConversion && TranslationCurrencies.HasConflictingCurrency(text, source)) throw new TranslationException("translation.currencyAmbiguous");
             var token = request.Token;
             TranslationResult? result = null;
             TranslationLanguageAnalysis? language = null;
@@ -385,20 +446,9 @@ internal sealed partial class LiveTranslationController : IDisposable
                 catch (TranslationException ex) when (ex.MessageKey == "translation.currencyUnavailable") { /* Fall back to text translation. */ }
                 finally { convertingCurrency = false; }
             }
-            // A cache hit needs neither language-profile initialization nor model work.
-            if (result == null && store.IsInstalled)
-                result = service.TryGetCachedResult(text, source, target, token);
+            bool detectLanguage = _settings.TranslationSourceLanguage == "auto";
             if (result == null)
             {
-                if (source == "auto") language = await TranslationLanguages.AnalyzeAsync(text, token);
-                result = LocalTranslationService.TrySameLanguage(text, source, target, language);
-            }
-            if (result == null)
-            {
-                token.ThrowIfCancellationRequested();
-                if (!store.IsInstalled) throw new TranslationException("translation.modelMissing");
-                // Dismissal cancels this request, while the shared model preparation finishes.
-                Task preparation = PrepareModelAsync();
                 string? latestPreview = null;
                 int previewQueued = 0;
                 void ForwardPreview(string partial)
@@ -414,8 +464,34 @@ internal sealed partial class LiveTranslationController : IDisposable
                             window.ShowPreview(textToShow);
                     });
                 }
+
                 result = await Task.Run(async () =>
                 {
+                    bool isModelInstalled = store.IsInstalled;
+                    // A cache hit needs neither language-profile initialization nor model work.
+                    TranslationResult? fastResult = isModelInstalled
+                        ? service.TryGetCachedResult(text, source, target, token)
+                        : null;
+                    if (fastResult != null)
+                    {
+                        return fastResult;
+                    }
+
+                    if (source == "auto")
+                    {
+                        language = await TranslationLanguages.AnalyzeAsync(text, token).ConfigureAwait(false);
+                    }
+
+                    fastResult = LocalTranslationService.TrySameLanguage(text, source, target, language);
+                    if (fastResult != null)
+                    {
+                        return fastResult;
+                    }
+
+                    token.ThrowIfCancellationRequested();
+                    if (!isModelInstalled) throw new TranslationException("translation.modelMissing");
+                    // Dismissal cancels this request, while the shared model preparation finishes.
+                    Task preparation = GetOrStartPreparation(detectLanguage);
                     await preparation.WaitAsync(token).ConfigureAwait(false);
                     return await service.TranslateAfterLanguageCheckAsync(
                         new LocalTranslationService.TranslationRequest(text, source, target, language, ForwardPreview), token).ConfigureAwait(false);
@@ -444,23 +520,37 @@ internal sealed partial class LiveTranslationController : IDisposable
             }
             if (!_disposed && version == _requestVersion) window.SetStatus(request.IsCancellationRequested ? "translation.timedOut" : "translation.failed");
         }
-        finally { activity.Stop(); if (ReferenceEquals(_request, request)) _request = null; }
+        finally
+        {
+            activity.Tick -= OnActivityTick;
+            activity.Stop();
+            if (ReferenceEquals(_request, request)) _request = null;
+        }
     }
 
-    private async Task ReplaceAsync()
+    internal async Task ReplaceAsync(Func<TranslationSelection, string, CancellationToken, Task<bool>> replace)
     {
-        if (_selection == null || _selectionService == null || _window == null) return;
+        if (_selection == null || _window == null) return;
         var window = _window;
         var selection = _selection;
+        long version = _requestVersion;
+        bool IsCurrent() => !_disposed && version == _requestVersion &&
+            _selection?.Id == selection.Id && ReferenceEquals(_window, window);
         window.DisableReplacement();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try
         {
             if (!window.CanReplaceResult) return;
-            bool replaced = await _selectionService.ReplaceAsync(selection, window.OutputText, timeout.Token);
-            if (!_disposed) { if (replaced) window.Dismiss(); else window.SetStatus("translation.replaceUnavailable"); }
+            bool replaced = await replace(selection, window.OutputText, timeout.Token);
+            if (!IsCurrent()) return;
+            if (replaced) window.Dismiss();
+            else window.SetStatus("translation.replaceUnavailable");
         }
-        catch (Exception) { if (!_disposed) window.SetStatus("translation.replaceUnavailable"); }
+        catch (Exception ex)
+        {
+            RuntimeLog.Warn("TRANSLATION", $"Selection replacement failed ({ex.GetType().Name}).");
+            if (IsCurrent()) window.SetStatus("translation.replaceUnavailable");
+        }
     }
 
     private void CancelRequest()
@@ -476,7 +566,7 @@ internal sealed partial class LiveTranslationController : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true; CancelRequest(); CancelPreparation(); StopWatcher(); _idle.Stop();
+        _disposed = true; CancelRequest(); CancelPreparation(); StopWatcher(); _idle.Dispose();
         _store.Changed -= ModelChanged;
         _window?.Close(); _window = null;
         _service.Dispose();

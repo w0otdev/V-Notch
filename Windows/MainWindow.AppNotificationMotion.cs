@@ -11,7 +11,16 @@ public partial class MainWindow
 {
     private const int NotificationFeedbackMs = 90;
     private const int NotificationTransitionMs = 240;
-    private const int NotificationOpenMs = 360;
+    private const int NotificationHoverLiftMs = 420;
+    // Match Control Center's 30/42 motion and opacity rates at its 200/350 playback speed.
+    // The Rust-backed critical spring covers 12 time constants over one WPF animation.
+    private const int NotificationOpenMs = 700;
+    private const int NotificationFadeInMs = 500;
+    private const int NotificationCloseMs = 280;
+    private const int NotificationAxisLeadMs = 32;
+    private const double NotificationTuckedScale = .96;
+    private const double NotificationEntranceY = -4;
+    private const double NotificationTuckedY = -8;
 
     private static DoubleAnimationUsingKeyFrames AppNotificationMotion(double from, double to, int milliseconds,
         int delay = 0, bool linear = false, IEasingFunction? easing = null)
@@ -36,7 +45,7 @@ public partial class MainWindow
         int milliseconds, int delay = 0, bool linear = false, IEasingFunction? easing = null)
     {
         double from = (double)target.GetValue(property);
-        if (AnimationConfig.ReduceMotion || milliseconds <= 0)
+        if (from == to || AnimationConfig.ReduceMotion || milliseconds <= 0)
         {
             SetAppNotificationValue(target, property, to);
             return;
@@ -54,7 +63,7 @@ public partial class MainWindow
     private static void AnimateAppNotificationOpacity(UIElement target, double to, int milliseconds, int delay = 0, IEasingFunction? easing = null)
     {
         double from = target.Opacity;
-        if (milliseconds <= 0)
+        if (from == to || milliseconds <= 0)
         {
             SetAppNotificationOpacity(target, to);
             return;
@@ -66,22 +75,33 @@ public partial class MainWindow
 
     private void PresentAppNotification(bool replacing)
     {
-        SetAppNotificationOpacity(AppNotificationBanner, replacing ? .5 : 0);
-        SetAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty,
-            replacing || AnimationConfig.ReduceMotion ? 0 : 6);
-        if (_isAiQuotaNotification && !AnimationConfig.ReduceMotion)
+        if (!replacing)
         {
-            SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleXProperty, .98);
-            SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleYProperty, .96);
-            AnimateAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleXProperty, 1, 360, easing: _easeSoftSpring);
-            AnimateAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleYProperty, 1, 360, easing: _easeSoftSpring);
+            SetAppNotificationOpacity(AppNotificationBanner, 0);
+            if (!AnimationConfig.ReduceMotion)
+            {
+                SetAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, NotificationEntranceY);
+                SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleXProperty, NotificationTuckedScale);
+                SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleYProperty, NotificationTuckedScale);
+            }
+        }
+        if (AppNotificationProgressTrack.Visibility == Visibility.Visible && !AnimationConfig.ReduceMotion)
+        {
+            SetAppNotificationValue(AppNotificationProgressReveal, ScaleTransform.ScaleXProperty, 0);
+            AppNotificationProgressReveal.BeginAnimation(ScaleTransform.ScaleXProperty, MakeCompactNotificationEntrance(0, 1));
         }
         if (!_isAiQuotaNotification) TransitionAppNotificationBlurCover(entering: true);
-        AnimateAppNotificationOpacity(AppNotificationBanner, 1, NotificationTransitionMs, easing: _easeAppleOut);
-        AnimateAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, 0,
-            NotificationTransitionMs, easing: _easeAppleOut);
+        AnimateAppNotificationOpacity(AppNotificationBanner, 1, NotificationFadeInMs, easing: _easeMoveSpring);
+        AnimateAppNotificationPose(1, 0, NotificationOpenMs, _easeMoveSpring);
         AppNotificationHoverSurface.Visibility = Visibility.Visible;
         AnimateAppNotificationHoverFeedback();
+    }
+
+    private void AnimateAppNotificationPose(double scale, double offsetY, int duration, IEasingFunction easing)
+    {
+        AnimateAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleXProperty, scale, duration, easing: easing);
+        AnimateAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleYProperty, scale, duration, easing: easing);
+        AnimateAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, offsetY, duration, easing: easing);
     }
 
     private void FreezeAppNotificationShell()
@@ -94,7 +114,7 @@ public partial class MainWindow
     }
 
     private void AnimateAppNotificationShell(double width, double height, double radius, int milliseconds,
-        Action? completed = null, IEasingFunction? easing = null)
+        Action? completed = null, bool replacing = false)
     {
         int morph = ++_appNotificationMorphGeneration;
         double fromWidth = double.IsFinite(NotchBorder.Width) ? NotchBorder.Width : GetCollapsedWidth();
@@ -111,8 +131,14 @@ public partial class MainWindow
             completed?.Invoke();
             return;
         }
-        var widthMotion = MakeAnim(fromWidth, width, TimeSpan.FromMilliseconds(milliseconds), easing ?? _easeAppleOut);
-        var heightMotion = MakeAnim(fromHeight, height, TimeSpan.FromMilliseconds(milliseconds), easing ?? _easeAppleOut);
+        // Both axes land together. Width leads on the way out of the notch and trails on the way back in.
+        bool closing = _isAppNotificationBannerExiting;
+        IEasingFunction easing = closing ? _easeAppleInOut : _easeMoveSpring;
+        int widthDelay = closing ? NotificationAxisLeadMs : 0;
+        int heightDelay = closing ? 0 : NotificationAxisLeadMs;
+        // Hold the first frame inside the timeline so both axes are animated from the start.
+        var widthMotion = AppNotificationMotion(fromWidth, width, milliseconds - widthDelay, widthDelay, easing: easing);
+        var heightMotion = AppNotificationMotion(fromHeight, height, milliseconds - heightDelay, heightDelay, easing: easing);
         heightMotion.Completed += (_, _) =>
         {
             if (morph != _appNotificationMorphGeneration) return;
@@ -120,12 +146,30 @@ public partial class MainWindow
             NotchBorder.BeginAnimation(HeightProperty, null);
             NotchBorder.Width = width;
             NotchBorder.Height = height;
+            if (!closing)
+            {
+                SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleXProperty, 1);
+                SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleYProperty, 1);
+            }
             completed?.Invoke();
         };
-        NotchBorder.BeginAnimation(WidthProperty, widthMotion);
-        NotchBorder.BeginAnimation(HeightProperty, heightMotion);
-        AnimateCornerRadius(radius, TimeSpan.FromMilliseconds(milliseconds));
         BeginGlassHoverMotion(heightMotion);
+        StartShellMotion(WidthProperty, widthMotion);
+        StartShellMotion(HeightProperty, heightMotion);
+        AnimateCornerRadius(radius, TimeSpan.FromMilliseconds(milliseconds));
+
+        void StartShellMotion(DependencyProperty property, AnimationTimeline motion)
+        {
+            if (!replacing)
+            {
+                NotchBorder.BeginAnimation(property, motion);
+                return;
+            }
+            var clock = motion.CreateClock();
+            NotchBorder.ApplyAnimationClock(property, clock);
+            // A replacement can read the current pose before the next rendering tick.
+            clock.Controller!.SeekAlignedToLastTick(TimeSpan.Zero, TimeSeekOrigin.BeginTime);
+        }
     }
 
     private void BeginAppNotificationDismiss(int direction, bool immediate = false)
@@ -142,8 +186,8 @@ public partial class MainWindow
         AnimateAppNotificationOpacity(AppNotificationBanner, 0, immediate ? 0 : _isAiQuotaNotification ? 160 : 180,
             easing: _isAiQuotaNotification ? _easeAppleOut : _easeQuadIn);
         AnimateAppNotificationHoverFeedback();
-        AnimateAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, direction == 0 ? -3 : 0,
-            180, easing: _easeQuadIn);
+        AnimateAppNotificationPose(NotificationTuckedScale, direction == 0 ? NotificationTuckedY : 0,
+            immediate ? 0 : 180, _easeAppleInOut);
         if (direction != 0)
         {
             double travel = Math.Abs(AppNotificationShellTranslate.X) + 80;
@@ -157,7 +201,7 @@ public partial class MainWindow
         }
         AnimateAppNotificationShell(_collapsedWidth > 0 ? _collapsedWidth : GetCollapsedWidth(),
             _collapsedHeight > 0 ? _collapsedHeight : GetCollapsedHeight(), _cornerRadiusCollapsed,
-            immediate ? 0 : NotificationTransitionMs, () =>
+            immediate ? 0 : NotificationCloseMs, () =>
             {
                 if (generation != _appNotificationGeneration) return;
                 ResetAppNotificationVisuals();
@@ -166,6 +210,7 @@ public partial class MainWindow
                 _isAppNotificationBannerVisible = false;
                 _isAppNotificationBannerExiting = false;
                 _activeAppNotification = null;
+                RecheckDesktopLayerForNotification();
                 RestorePrivacyDotVisibility();
                 if (_isExpanded || _isAnimating) return;
                 if (_isMusicCompactMode && _currentMediaInfo != null)
@@ -179,31 +224,59 @@ public partial class MainWindow
                     CollapsedContent.Visibility = Visibility.Visible;
                     CollapsedContent.BeginAnimation(OpacityProperty, MakeCompactContentRestore());
                 }
-            }, easing: _easeAppleInOut);
+            });
     }
 
-    private void ResetAppNotificationVisuals()
+    private void ResetAppNotificationVisuals(bool preserveBannerPose = false)
     {
         ResetAppNotificationBlurCover();
-        foreach (var element in new UIElement[] { AppNotificationBanner, AppNotificationIconHost,
+        if (!preserveBannerPose)
+        {
+            SetAppNotificationOpacity(AppNotificationBanner, 1);
+            SetAppNotificationValue(AppNotificationBannerTranslate, TranslateTransform.YProperty, 0);
+            SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleXProperty, 1);
+            SetAppNotificationValue(AppNotificationBannerScale, ScaleTransform.ScaleYProperty, 1);
+        }
+        RestoreAppNotificationOffset(AppNotificationBannerTranslate, TranslateTransform.XProperty, preserveBannerPose);
+        foreach (var translate in new[] { AppNotificationShellTranslate, AppNotificationShadowTranslate })
+        {
+            RestoreAppNotificationOffset(translate, TranslateTransform.XProperty, preserveBannerPose);
+            RestoreAppNotificationOffset(translate, TranslateTransform.YProperty, preserveBannerPose);
+        }
+        foreach (var element in new UIElement[] { AppNotificationIconHost,
                      AppNotificationAppNameText, AppNotificationTitleText, AppNotificationBodyText })
             SetAppNotificationOpacity(element, 1);
         SetAppNotificationOpacity(HoverGlow, 0);
-        SetAppNotificationOpacity(AppNotificationHoverSurface, 0);
-        AppNotificationHoverSurface.Visibility = Visibility.Collapsed;
-        foreach (var translate in new[] { AppNotificationShellTranslate, AppNotificationShadowTranslate,
-                     AppNotificationBannerTranslate, AppNotificationPressTranslate, AppNotificationIconTranslate, AppNotificationAppNameTranslate,
+        if (!preserveBannerPose || !_isAppNotificationHovered || _isAiQuotaNotification)
+        {
+            SetAppNotificationOpacity(AppNotificationHoverSurface, 0);
+            SetAppNotificationOpacity(AppNotificationHoverLight, 0);
+            AppNotificationLightOffset.X = AppNotificationLightOffset.Y = 0;
+            AppNotificationHoverSurface.Visibility = Visibility.Collapsed;
+            SetAppNotificationValue(AppNotificationIconTranslate, TranslateTransform.YProperty, 0);
+            SetAppNotificationValue(AppNotificationIconScale, ScaleTransform.ScaleXProperty, 1);
+            SetAppNotificationValue(AppNotificationIconScale, ScaleTransform.ScaleYProperty, 1);
+            SetAppNotificationOpacity(AppNotificationProgressFill, 1);
+            SetAppNotificationValue(AppNotificationProgressHover, ScaleTransform.ScaleYProperty, 1);
+        }
+        foreach (var translate in new[] { AppNotificationPressTranslate, AppNotificationAppNameTranslate,
                      AppNotificationTitleTranslate, AppNotificationBodyTranslate })
         {
             SetAppNotificationValue(translate, TranslateTransform.XProperty, 0);
             SetAppNotificationValue(translate, TranslateTransform.YProperty, 0);
         }
-        foreach (var scale in new[] { AppNotificationBannerScale, AppNotificationIconScale })
-        {
-            SetAppNotificationValue(scale, ScaleTransform.ScaleXProperty, 1);
-            SetAppNotificationValue(scale, ScaleTransform.ScaleYProperty, 1);
-        }
+        SetAppNotificationValue(AppNotificationBadgePulse, ScaleTransform.ScaleXProperty, 1);
+        SetAppNotificationValue(AppNotificationBadgePulse, ScaleTransform.ScaleYProperty, 1);
         SetAppNotificationValue(AppNotificationIconRotate, RotateTransform.AngleProperty, 0);
+        SetAppNotificationValue(AppNotificationProgressReveal, ScaleTransform.ScaleXProperty, 1);
         SetAppNotificationValue(AppNotificationProgressScale, ScaleTransform.ScaleXProperty, 1);
+    }
+
+    private static void RestoreAppNotificationOffset(TranslateTransform translate, DependencyProperty axis, bool animate)
+    {
+        if (animate && (double)translate.GetValue(axis) != 0)
+            AnimateAppNotificationValue(translate, axis, 0, NotificationTransitionMs, easing: _easeMoveSpring);
+        else
+            SetAppNotificationValue(translate, axis, 0);
     }
 }

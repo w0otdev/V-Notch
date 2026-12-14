@@ -125,6 +125,18 @@ public sealed class MainWindowBatterySourceTests
         var button = Assert.IsType<ActionBorder>(Assert.Single(window.WirelessBatteryStrip.Children.Cast<object>()));
         Assert.Equal(Loc.Get("battery.wireless.title"), AutomationProperties.GetName(button));
         var glyph = Assert.IsType<Viewbox>(button.Child);
+        foreach (var control in new[] { button, window.BatterySection, window.NetworkStatusButton,
+            window.DisplayStatusButton, window.SettingsButton, window.UpdateNotificationButton })
+        {
+            var child = Assert.IsAssignableFrom<FrameworkElement>(control.Child);
+            Assert.Equal(0.45, child.Opacity);
+            control.RaiseEvent(new System.Windows.Input.MouseEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0)
+                { RoutedEvent = UIElement.MouseEnterEvent });
+            Assert.Equal(1d, child.GetAnimationBaseValue(UIElement.OpacityProperty));
+            control.RaiseEvent(new System.Windows.Input.MouseEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0)
+                { RoutedEvent = UIElement.MouseLeaveEvent });
+            Assert.Equal(0.45, child.GetAnimationBaseValue(UIElement.OpacityProperty));
+        }
         var glyphCanvas = Assert.IsType<Canvas>(glyph.Child);
         var path = Assert.IsType<System.Windows.Shapes.Path>(Assert.Single(glyphCanvas.Children.Cast<object>()));
         Assert.Null(path.Fill);
@@ -135,8 +147,13 @@ public sealed class MainWindowBatterySourceTests
         var displayView = Assert.IsType<Viewbox>(window.DisplayStatusButton.Child);
         var displayCanvas = Assert.IsType<Canvas>(displayView.Child);
         var displayPath = Assert.IsType<System.Windows.Shapes.Path>(Assert.Single(displayCanvas.Children.Cast<object>()));
-        Assert.Null(displayPath.Fill);
-        Assert.Equal(referenceStroke, displayPath.StrokeThickness * displayView.Width / displayCanvas.Width, 6);
+        foreach (var icon in new[] { window.NetworkEthernetPath, displayPath })
+        {
+            Assert.Same(UiPalette.PrimaryBrush, icon.Fill);
+            Assert.Equal(1, icon.Opacity);
+            Assert.Null(icon.Stroke);
+            Assert.True(icon.Data.FillContains(new Point(12, 12)));
+        }
         Assert.Same(window.StatusBar, window.WirelessBatteryStrip.Parent);
         Assert.Same(window.BatterySection, Assert.Single(window.BatteryControlsHost.Children.Cast<object>()));
         window.UpdateLayout();
@@ -176,7 +193,7 @@ public sealed class MainWindowBatterySourceTests
         var sleepingMouse = Assert.IsType<Border>(Assert.Single(deviceRows.Children.Cast<object>()));
         Assert.Contains("—", AutomationProperties.GetName(sleepingMouse));
         Assert.Contains(Loc.Get("battery.wireless.asleep"), AutomationProperties.GetName(sleepingMouse));
-        Assert.Equal(1, button.Child.Opacity);
+        Assert.Equal(0.45, button.Child.GetAnimationBaseValue(UIElement.OpacityProperty));
 
         readings.SetValue(window, Enumerable.Range(1, 30)
             .Select(number => new WirelessBatteryReading($"Speaker {number}", BluetoothDeviceType.Speaker, 68, null, false, false, null))
@@ -187,7 +204,7 @@ public sealed class MainWindowBatterySourceTests
         Assert.Equal(230, deviceScroll.MaxHeight);
         Assert.Equal(ScrollBarVisibility.Auto, deviceScroll.VerticalScrollBarVisibility);
         Assert.Single(window.WirelessBatteryStrip.Children.Cast<object>());
-        Assert.Equal(1, button.Child.Opacity);
+        Assert.Equal(0.45, button.Child.GetAnimationBaseValue(UIElement.OpacityProperty));
 
         readings.SetValue(window, Array.Empty<WirelessBatteryReading>());
         render.Invoke(window, [true]);

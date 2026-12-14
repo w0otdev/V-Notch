@@ -104,7 +104,8 @@ fn run(
         .unwrap_or_default()
         .as_nanos();
     let recovery = root.join(format!("{}-{stamp}.recovery", std::process::id()));
-    let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&recovery);
+    let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&recovery)
+        .map_err(|e| VnStatus::from(&e))?;
     let request = InstallRequest {
         options: &config.options,
         recovery_dir: &recovery,

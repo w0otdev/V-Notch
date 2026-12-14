@@ -52,7 +52,10 @@ public partial class SpotlightWindow
                 Point anchor = surface.PointFromScreen(logo);
                 return new Point(Math.Clamp(anchor.X / surface.ActualWidth, 0, 1), Math.Clamp(anchor.Y / surface.ActualHeight, 0, 1));
             }
-            catch (InvalidOperationException) { }
+            catch (InvalidOperationException ex)
+            {
+                VNotch.Services.RuntimeLog.Debug("SPOTLIGHT-AI", $"Provider menu anchor fell back to default: {ex.Message}");
+            }
         }
         return new Point(0.1, 0);
     }

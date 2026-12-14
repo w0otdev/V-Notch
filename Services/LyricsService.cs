@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using VNotch.Interop;
 
@@ -13,7 +12,7 @@ internal sealed class LyricsService : IDisposable
 
     private readonly object _handleLock = new();
     private readonly IDisposable _subscription;
-    private readonly ConcurrentDictionary<ulong, PendingFetch> _pendingJobs = new();
+    private readonly M10JobTracker<LyricsResult, Action<LyricsResult>?> _jobs = new();
     private LyricsSessionSafeHandle _handle;
     private bool _disposed;
 
@@ -43,8 +42,7 @@ internal sealed class LyricsService : IDisposable
             return null;
         }
 
-        var tcs = new TaskCompletionSource<LyricsResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        ulong jobId = M10SessionChannel.Shared.SubmitJob(
+        return await _jobs.RunJobAsync(
             () =>
             {
                 lock (_handleLock)
@@ -65,30 +63,11 @@ internal sealed class LyricsService : IDisposable
                         youtubeVideoId: youtubeVideoId);
                 }
             },
-            id => _pendingJobs[id] = new PendingFetch(tcs, onLyricsAvailable));
-
-        if (jobId == 0)
-        {
-            return null;
-        }
-
-        M10SessionChannel.Shared.DrainEvents();
-        using CancellationTokenRegistration reg = cancellationToken.Register(() =>
-        {
-            if (_pendingJobs.TryRemove(jobId, out PendingFetch pending))
-            {
-                pending.Tcs.TrySetCanceled(cancellationToken);
-            }
-        });
-
-        try
-        {
-            return await tcs.Task.ConfigureAwait(false);
-        }
-        finally
-        {
-            _pendingJobs.TryRemove(jobId, out _);
-        }
+            onLyricsAvailable,
+            cancellationToken,
+            M10SessionChannel.JobTimeout,
+            "LYRICS",
+            "Timed out waiting for lyrics completion.").ConfigureAwait(false);
     }
 
     public void Reset()
@@ -128,16 +107,7 @@ internal sealed class LyricsService : IDisposable
         oldHandle.Dispose();
     }
 
-    private void CancelAllPending()
-    {
-        foreach (KeyValuePair<ulong, PendingFetch> entry in _pendingJobs)
-        {
-            if (_pendingJobs.TryRemove(entry.Key, out PendingFetch pending))
-            {
-                pending.Tcs.TrySetResult(null);
-            }
-        }
-    }
+    private void CancelAllPending() => _jobs.CancelAll(setCanceled: false);
 
     private void OnSessionEvent(string kind, JsonElement root)
     {
@@ -148,20 +118,20 @@ internal sealed class LyricsService : IDisposable
             return;
         }
 
-        if (!root.TryGetProperty("job_id", out JsonElement jobProp) || !jobProp.TryGetUInt64(out ulong jobId))
+        if (!M10JobTracker<LyricsResult, Action<LyricsResult>?>.TryReadJobId(root, out ulong jobId))
         {
             return;
         }
 
-        PendingFetch pending;
+        M10JobTracker<LyricsResult, Action<LyricsResult>?>.PendingEntry pending;
         if (isPreview)
         {
-            if (!_pendingJobs.TryGetValue(jobId, out pending))
+            if (!_jobs.TryGet(jobId, out pending))
             {
                 return;
             }
         }
-        else if (!_pendingJobs.TryRemove(jobId, out pending))
+        else if (!_jobs.TryTake(jobId, out pending))
         {
             return;
         }
@@ -176,7 +146,7 @@ internal sealed class LyricsService : IDisposable
                     ? provProp.GetString() ?? string.Empty
                     : string.Empty;
                 result = new LyricsResult(lines, provider);
-                pending.OnAvailable?.Invoke(result);
+                pending.Meta?.Invoke(result);
             }
         }
 
@@ -185,8 +155,4 @@ internal sealed class LyricsService : IDisposable
             pending.Tcs.TrySetResult(result);
         }
     }
-
-    private readonly record struct PendingFetch(
-        TaskCompletionSource<LyricsResult?> Tcs,
-        Action<LyricsResult>? OnAvailable);
 }

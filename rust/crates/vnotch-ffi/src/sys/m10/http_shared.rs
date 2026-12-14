@@ -1,13 +1,17 @@
 //! Shared Tokio runtime, hardened `reqwest` HTTP client, bounded body reader, and M10 event queue.
 
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Response, redirect};
 use serde::Serialize;
 use tokio::runtime::Runtime;
 use vnotch_core::VnCoreError;
+use vnotch_core::clipboard::ssrf::is_public_ip_bytes;
 use vnotch_core::lyrics::ParsedLyrics;
 use vnotch_core::media::spotify::MediaProtocolConfiguration;
 
@@ -24,6 +28,60 @@ const MEDIA_EVENT_QUEUE_CAP: usize = 256;
 static MEDIA_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static MEDIA_EVENT_QUEUES: HandleRegistry<EventQueue<MediaEvent>> = HandleRegistry::new();
+static MEDIA_FETCH_GATE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+const MAX_CONCURRENT_MEDIA_FETCHES: usize = 8;
+
+struct SsrfSafeDnsResolver;
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = tokio::task::spawn_blocking(move || resolve_and_validate_host(&host))
+                .await
+                .map_err(|e| io::Error::other(format!("DNS task failed: {e}")))??;
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn resolve_and_validate_host(host: &str) -> Result<Vec<SocketAddr>, io::Error> {
+    let resolved: Vec<SocketAddr> = (host, 0)
+        .to_socket_addrs()
+        .map_err(|e| io::Error::other(format!("DNS resolve failed for {host}: {e}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "DNS returned no addresses",
+        ));
+    }
+    if resolved.iter().any(|addr| !is_public_ip_addr(addr.ip())) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "blocked non-public IP address",
+        ));
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn is_public_ip_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ip_bytes(&v4.octets()).unwrap_or(false),
+        IpAddr::V6(v6) => is_public_ip_bytes(&v6.octets()).unwrap_or(false),
+    }
+}
+
+/// Reserves one M10 network-fetch slot without queueing another background task.
+pub(crate) fn try_acquire_media_fetch_slot() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    MEDIA_FETCH_GATE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MEDIA_FETCHES)))
+        .clone()
+        .try_acquire_owned()
+        .ok()
+}
 
 /// Asynchronous M10 media / lyrics / canvas event queued for C# UI drain.
 #[derive(Debug, Clone, Serialize)]
@@ -90,7 +148,7 @@ pub fn runtime() -> Result<&'static Runtime, VnCoreError> {
     crate::sys::runtime::shared_tokio_runtime()
 }
 
-/// Returns the shared hardened `reqwest::Client` (no redirects, 1500 ms connect timeout).
+/// Returns the shared hardened `reqwest::Client` (no redirects, DNS SSRF guard, and 1500 ms connect timeout).
 ///
 /// # Errors
 /// Returns [`VnCoreError::Failure`] if TLS/client initialization fails.
@@ -101,6 +159,8 @@ pub fn http_client() -> Result<&'static Client, VnCoreError> {
     let cfg = MediaProtocolConfiguration::default();
     let client = Client::builder()
         .user_agent(cfg.user_agent)
+        .no_proxy()
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver))
         .redirect(redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_millis(cfg.metadata_timeout_ms))

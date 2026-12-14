@@ -45,6 +45,26 @@ public sealed class AppNotificationIconTests
     });
 
     [Fact]
+    public void DesktopAppIconResolvesByRegisteredIdEvenWithAnotherDisplayName() => SharedStaTestRunner.Run(() =>
+    {
+        var icon = AppNotificationService.TryResolveAppIcon("Microsoft.Windows.Explorer", "Unrelated title");
+        Assert.IsAssignableFrom<BitmapSource>(icon);
+        Assert.Null(AppNotificationService.TryResolveAppIcon("VNotch.Tests.UnregisteredApp", "File Explorer"));
+    });
+
+    [Fact]
+    public void ExecutableWithoutIconResourcesAllowsTheSymbolFallback() => SharedStaTestRunner.Run(() =>
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"vnotch-no-icon-{Guid.NewGuid():N}.exe");
+        try
+        {
+            File.WriteAllBytes(path, []);
+            Assert.Null(AppNotificationService.TryResolveAppIcon(path, "Test app"));
+        }
+        finally { File.Delete(path); }
+    });
+
+    [Fact]
     public void RegisteredImageIconUsesTheImagePixelsInsteadOfTheFileTypeIcon() => SharedStaTestRunner.Run(() =>
     {
         string path = Path.Combine(Path.GetTempPath(), $"vnotch-app-icon-{Guid.NewGuid():N}.png");
@@ -110,5 +130,18 @@ public sealed class AppNotificationIconTests
             $"Only {visible} of {converted.PixelWidth * converted.PixelHeight} pixels contain the app logo.");
         Assert.True(displayed.IsFrozen);
         Assert.Equal(Visibility.Visible, fixture.Window.AppNotificationIconImage.Visibility);
+        Assert.Equal(Visibility.Collapsed, fixture.Window.AppNotificationDefaultIcon.Visibility);
+
+        fixture.Window.ShowAppNotification(new AppNotificationInfo
+        {
+            AppId = "VNotch.Tests.UnregisteredApp",
+            AppName = "Helium",
+            Title = "Another notification"
+        });
+        Assert.Null(fixture.Window.AppNotificationIconImage.Source);
+        Assert.Equal(Visibility.Collapsed, fixture.Window.AppNotificationIconImage.Visibility);
+        Assert.Equal(Visibility.Visible, fixture.Window.AppNotificationDefaultIcon.Visibility);
+        Assert.Same(fixture.Window.FindResource("NotificationBellFillGeometry"), fixture.Window.AppNotificationDefaultIcon.Data);
+        Assert.Null(fixture.Window.FindName("AppNotificationAvatarInitialsText"));
     });
 }

@@ -9,6 +9,15 @@ namespace VNotch.Controls;
 
 public partial class BluetoothMenuView : UserControl
 {
+    private static readonly SolidColorBrush HoverBackground = CreateFrozenHoverBackground();
+
+    private static SolidColorBrush CreateFrozenHoverBackground()
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(18, 255, 255, 255));
+        brush.Freeze();
+        return brush;
+    }
+
     internal event Action<bool>? RadioRequested;
     internal event Action? SettingsRequested;
     internal BluetoothMenuView()
@@ -19,7 +28,7 @@ public partial class BluetoothMenuView : UserControl
         DevicesText.Text = Loc.Get("bluetooth.menu.devices");
         AutomationProperties.SetName(RadioToggle, TitleText.Text);
         AutomationProperties.SetName(SettingsAction, SettingsText.Text);
-        SettingsAction.MouseEnter += (_, _) => SettingsAction.Background = new SolidColorBrush(Color.FromArgb(18,255,255,255));
+        SettingsAction.MouseEnter += (_, _) => SettingsAction.Background = HoverBackground;
         SettingsAction.MouseLeave += (_, _) => SettingsAction.Background = Brushes.Transparent;
         SetLoading(true);
     }
@@ -32,6 +41,7 @@ public partial class BluetoothMenuView : UserControl
     internal void SetRadioBusy() => RadioToggle.IsEnabled = false;
     internal void ShowError(string key)
     {
+        SetLoading(false);
         StatusText.Text = Loc.Get(key);
         StatusText.Visibility = Visibility.Visible;
     }

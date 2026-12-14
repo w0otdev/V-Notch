@@ -14,10 +14,22 @@ public sealed class WeatherService : IWeatherService, IDisposable
     };
 
     private readonly object _gate = new();
+    private readonly Func<bool> _isWeatherNetworkAllowed;
     private WeatherEngineHandle? _handle;
     private string? _appliedCity;
+    private bool _appliedAllowOnline;
     private bool _settingsInitialized;
     private bool _disposed;
+
+    public WeatherService()
+        : this(() => NetworkPrivacy.Current.IsAllowed(NetworkFeature.Weather))
+    {
+    }
+
+    internal WeatherService(Func<bool> isWeatherNetworkAllowed)
+    {
+        _isWeatherNetworkAllowed = isWeatherNetworkAllowed ?? throw new ArgumentNullException(nameof(isWeatherNetworkAllowed));
+    }
 
     public void Dispose()
     {
@@ -41,7 +53,7 @@ public sealed class WeatherService : IWeatherService, IDisposable
         string? manualCity = null,
         CancellationToken cancellationToken = default)
     {
-        if (cancellationToken.IsCancellationRequested)
+        if (cancellationToken.IsCancellationRequested || !_isWeatherNetworkAllowed())
         {
             return null;
         }
@@ -70,6 +82,7 @@ public sealed class WeatherService : IWeatherService, IDisposable
 
     private WeatherInfo? FetchFromRust(string citySetting)
     {
+        bool allowOnline = _isWeatherNetworkAllowed();
         lock (_gate)
         {
             if (_disposed)
@@ -77,14 +90,32 @@ public sealed class WeatherService : IWeatherService, IDisposable
                 return null;
             }
 
+            if (!allowOnline)
+            {
+                if (_handle != null && _appliedAllowOnline)
+                {
+                    string disabledJson = JsonSerializer.Serialize(
+                        new WeatherSettingsDto(false, true, false, citySetting, 0, 0, true),
+                        JsonOptions);
+                    _handle.ApplySettingsJson(disabledJson);
+                    _appliedCity = citySetting;
+                    _appliedAllowOnline = false;
+                    _settingsInitialized = true;
+                }
+                return null;
+            }
+
             WeatherEngineHandle handle = _handle ??= WeatherEngineHandle.Create(session: 0);
-            if (!_settingsInitialized || !string.Equals(_appliedCity, citySetting, StringComparison.Ordinal))
+            if (!_settingsInitialized
+                || !_appliedAllowOnline
+                || !string.Equals(_appliedCity, citySetting, StringComparison.Ordinal))
             {
                 string settingsJson = JsonSerializer.Serialize(
                     new WeatherSettingsDto(true, false, true, citySetting, 0, 0, true),
                     JsonOptions);
                 handle.ApplySettingsJson(settingsJson);
                 _appliedCity = citySetting;
+                _appliedAllowOnline = true;
                 _settingsInitialized = true;
             }
 

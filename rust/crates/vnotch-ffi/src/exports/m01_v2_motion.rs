@@ -1627,7 +1627,7 @@ pub unsafe extern "system" fn vn_morph_settings_icon_sample_contour_v2(
         let (raw_xy, matrix, out_xy) = unsafe {
             (
                 read_slice(r.raw_xy, raw_doubles)?,
-                super::read_opt_matrix6(r.matrix6),
+                super::read_opt_matrix6(r.matrix6)?,
                 write_slice_mut(out_sampled_xy, cap_doubles)?,
             )
         };

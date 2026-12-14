@@ -3,7 +3,7 @@
 **Ngày hiệu lực:** 31 tháng 10 năm 2026
 **Người duy trì:** w0otdev & viper1aa  
 **Dự án:** https://github.com/w0otdev/V-Notch  
-**Phạm vi:** bản ứng dụng Windows chính thức và tài liệu đi kèm, luôn tuân theo các giấy phép mã nguồn mở có hiệu lực riêng. Phiên bản ứng dụng được mô tả là 2.4.0.
+**Phạm vi:** Các bản phát hành Windows chính thức và tài liệu đi kèm, theo các giấy phép mã nguồn mở áp dụng. Bản thảo cập nhật ngày 12 tháng 12 năm 2026 mô tả mã nguồn v2.6.1 đang phát triển. Tính năng tùy thuộc vào bản đã cài.
 
 > **Lưu ý:** V-Notch là dự án mã nguồn mở, miễn phí và độc lập, không phải dịch vụ lưu trữ trả phí. Văn bản này không sửa đổi Apache-2.0 hoặc giấy phép bên thứ ba; không tước quyền luật định bắt buộc; không cấp quyền đối với nội dung của người khác; không chứng minh bất kỳ nền tảng nào đã cho phép tích hợp. Không điều khoản nào bảo đảm ngăn được kiện tụng.
 
@@ -25,9 +25,15 @@ Dự án không nhận bản quyền đối với phần mềm độc lập, nh�
 
 File Shelf quản lý tham chiếu đường dẫn tệp; đường dẫn có thể được lưu trong cài đặt. Hãy sao lưu dữ liệu và kiểm tra thao tác tệp trước khi tin cậy công cụ. Gỡ cài đặt không đồng nghĩa xóa cache, file tạm hoặc bản sao lưu. Chấm chỉ báo camera/mic chỉ hỗ trợ tham khảo, không thay thế công cụ phát hiện xâm nhập hoặc cam kết an toàn tuyệt đối.
 
+**Control Center.** Khi mở menu Mạng, ứng dụng có thể đo độ trễ tới cổng mạng và `1.1.1.1`. Lệnh sao chép IP công khai gửi yêu cầu tới ipify. Xem [Chính sách bảo mật, mục 4.10](PRIVACY_POLICY_VI.md#410-control-center) để biết dữ liệu được gửi và phạm vi của chế độ ngoại tuyến.
+
+Chỉ thay đổi cấu hình trên thiết bị và mạng bạn được phép quản lý. Đổi DNS, chuyển bộ điều hợp, bật chế độ máy bay hoặc gia hạn DHCP có thể làm gián đoạn kết nối đang dùng. Windows có thể tiếp tục dùng cấu hình đã chọn sau khi bạn đóng V-Notch. Trạng thái Internet, độ trễ và mức pin phản ánh thông tin có tại thời điểm kiểm tra. Khả năng điều chỉnh độ sáng tùy thuộc vào màn hình và trình điều khiển.
+
+**Dịch và tóm tắt cục bộ.** Mô hình có thể dịch sai hoặc bỏ sót chi tiết khi tóm tắt. Hãy đối chiếu với bản gốc trước khi thay thế hoặc chia sẻ nội dung. Giấy phép của từng mô hình áp dụng cho việc sử dụng và phân phối lại mô hình đó.
+
 ## 4. Nền tảng và nội dung bên thứ ba
 
-Ảnh bìa, lời bài hát, phụ đề, thời tiết, cập nhật và Canvas có thể kết nối trực tiếp với GitHub, YouTube/Google, Piped/Invidious cộng đồng, SoundCloud, LRCLIB, lrc mux, Spotify, Musixmatch, ipwho.is và Open-Meteo như liệt kê trong Chính sách bảo mật. Các bên này độc lập và có thể thay đổi điều khoản, quyền nội dung và khả năng hoạt động. Dự án không có quan hệ liên kết hay chứng thực từ Apple, Microsoft, Spotify, Google/YouTube, SoundCloud và các bên tương ứng. Tên thương hiệu được nhắc tới để mô tả khả năng tương thích, không phải bằng chứng được cấp phép.
+Ảnh bìa, lời bài hát, phụ đề, thời tiết, cập nhật và Canvas có thể kết nối trực tiếp với GitHub, YouTube/Google, Piped/Invidious cộng đồng, SoundCloud, LRCLIB, BetterLyrics, Genius, Spotify, Musixmatch, ipwho.is và Open-Meteo như liệt kê trong Chính sách bảo mật. Các bên này độc lập và có thể thay đổi điều khoản, quyền nội dung và khả năng hoạt động. Dự án không có quan hệ liên kết hay chứng thực từ Apple, Microsoft, Spotify, Google/YouTube, SoundCloud và các bên tương ứng. Tên thương hiệu được nhắc tới để mô tả khả năng tương thích, không phải bằng chứng được cấp phép. Khi bật tra cứu lời bài hát, nhiều nguồn có thể nhận thông tin của cùng một bài hát kể cả sau khi lời đã hiển thị. Xem [mục 4.3](PRIVACY_POLICY_VI.md#43-lời-bài-hát-đồng-bộ).
 
 **Spotify Canvas:** Theo mô tả hiện có, tính năng tùy chọn mở trang đăng nhập Spotify, lưu cookie phiên `sp_dc` bằng Windows DPAPI, dùng một số endpoint web không chính thức và có thể tải bí mật luân phiên từ kho mã nguồn bên ngoài. Điều này **không chứng minh Spotify cho phép** phương pháp truy cập. Điều khoản Spotify đặt giới hạn với việc scraping, thông tin xác thực, truy cập trái phép và sao chép. Người dùng đồng ý, cookie mã hóa và tuyên bố không liên kết đều không thay thế giấy phép hoặc chấp thuận từ nền tảng. Nhà phát triển cần tự xác minh tính hợp lệ hoặc tắt/gỡ đường truy cập chưa được phép trước khi phân phối. Tuyệt đối không yêu cầu người dùng đăng cookie trong Issue. Người dùng có thể ngắt Spotify trong ứng dụng và chủ động hủy phiên qua tùy chọn bảo mật tài khoản Spotify. Nền tảng có thể hạn chế quyền truy cập theo quy định hợp lệ của họ.
 

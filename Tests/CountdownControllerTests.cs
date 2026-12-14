@@ -75,6 +75,24 @@ public class CountdownControllerTests
     }
 
     [Fact]
+    public async Task NativeCompletionWhileUiIsBusyIsDeliveredOnce()
+    {
+        var pending = Channel.CreateUnbounded<Action>();
+        var vm = new TimerViewModel();
+        vm.SetCustomDuration(TimeSpan.FromSeconds(5));
+        using var controller = new CountdownController(vm, action => pending.Writer.TryWrite(action));
+        int completions = 0;
+        controller.Completed += (_, _) => completions++;
+        controller.Start();
+        var tick = await pending.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(TimeSpan.FromSeconds(5.3));
+        tick();
+        while (pending.Reader.TryRead(out var callback)) callback();
+        Assert.Equal(TimeSpan.Zero, controller.Remaining);
+        Assert.Equal(1, completions);
+    }
+
+    [Fact]
     public async Task BusyUiCoalescesTicksAndUsesElapsedTime()
     {
         var pending = Channel.CreateUnbounded<Action>();

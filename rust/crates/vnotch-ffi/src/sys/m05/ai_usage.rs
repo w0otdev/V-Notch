@@ -205,22 +205,32 @@ struct AiUsageInner {
 }
 
 impl AiUsageInner {
-    fn refresh(&self, force_codex: bool, cancel: &Arc<ActorCancel>) -> AiUsageCombinedSnapshot {
+    async fn refresh_async(
+        &self,
+        force_codex: bool,
+        cancel: &Arc<ActorCancel>,
+    ) -> AiUsageCombinedSnapshot {
         let cfg = self.settings.lock().clone();
         let now_sec = unix_now_sec();
-        let codex = cfg.enable_codex.then(|| {
+        let codex = if cfg.enable_codex {
             let ctx = CodexPollCtx {
                 exe_override: cfg.codex_exe_override.as_deref(),
                 force_codex,
                 now_sec,
             };
-            self.poll_codex(&ctx, cancel)
-        });
-        let claude = cfg.enable_claude.then(|| {
-            let usage = read_claude_bridge_sample(now_sec);
+            Some(self.poll_codex_async(&ctx, cancel).await)
+        } else {
+            None
+        };
+        let claude = if cfg.enable_claude {
+            let usage = tokio::task::spawn_blocking(move || read_claude_bridge_sample(now_sec))
+                .await
+                .unwrap_or_else(|_| unavailable_usage("Claude", AiUsageState::Waiting, now_sec));
             let _ = self.claude_policy.lock().after_minutes(usage.state);
-            usage
-        });
+            Some(usage)
+        } else {
+            None
+        };
         let alerts = self.collect_alerts(codex.as_ref(), claude.as_ref(), now_sec);
         let combined = AiUsageCombinedSnapshot {
             codex,
@@ -249,7 +259,11 @@ impl AiUsageInner {
         alerts
     }
 
-    fn poll_codex(&self, ctx: &CodexPollCtx<'_>, cancel: &Arc<ActorCancel>) -> AiAccountUsage {
+    async fn poll_codex_async(
+        &self,
+        ctx: &CodexPollCtx<'_>,
+        cancel: &Arc<ActorCancel>,
+    ) -> AiAccountUsage {
         if !ctx.force_codex {
             let guard = self.codex_state.lock();
             if let Some(ref cached) = guard.cached
@@ -258,7 +272,8 @@ impl AiUsageInner {
                 return cached.clone();
             }
         }
-        let usage = fetch_codex_usage(ctx.exe_override, ctx.now_sec, cancel);
+        let exe_owned = ctx.exe_override.map(str::to_owned);
+        let usage = fetch_codex_usage_async(exe_owned, ctx.now_sec, cancel).await;
         let mut guard = self.codex_state.lock();
         let mins = i64::from(guard.policy.after_minutes(usage.state));
         guard.next_poll_sec = ctx.now_sec.saturating_add(mins.saturating_mul(60));
@@ -363,8 +378,8 @@ impl AiUsageMonitorHost {
     /// # Errors
     /// Returns [`VnCoreError::Failure`] if runtime initialization fails.
     pub fn refresh(&self, force_codex: bool) -> Result<AiUsageCombinedSnapshot, VnCoreError> {
-        let _ = shared_runtime()?;
-        Ok(self.inner.refresh(force_codex, &self.cancel))
+        let rt = shared_runtime()?;
+        Ok(rt.block_on(self.inner.refresh_async(force_codex, &self.cancel)))
     }
 
     /// Performs a Claude bridge operation (`0 = inspect`, `1 = install`, `2 = uninstall`, `3 = read_sample`).
@@ -410,12 +425,7 @@ async fn poll_ai_usage_if_enabled(inner: &Arc<AiUsageInner>, cancel: &Arc<ActorC
     if !any_enabled {
         return;
     }
-    let inner_c = Arc::clone(inner);
-    let cancel_c = Arc::clone(cancel);
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = inner_c.refresh(false, &cancel_c);
-    })
-    .await;
+    let _ = inner.refresh_async(false, cancel).await;
 }
 
 fn unix_now_sec() -> i64 {
@@ -501,24 +511,72 @@ fn backup_claude_settings(settings_path: &Path, original: &str) -> Result<(), Vn
     atomic_write_checked(&backup_path, original.as_bytes())
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+struct CachedClaudeBridge {
+    data_dir: PathBuf,
+    settings_path: PathBuf,
+    settings_stamp: FileStamp,
+    script_stamp: Option<FileStamp>,
+    status: ClaudeBridgeSetupStatus,
+}
+
+static CLAUDE_BRIDGE_CACHE: Mutex<Option<CachedClaudeBridge>> = Mutex::new(None);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file().then_some(FileStamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
+fn eq_ignore_crlf(a: &str, b: &str) -> bool {
+    a.bytes()
+        .filter(|&c| c != b'\r')
+        .eq(b.bytes().filter(|&c| c != b'\r'))
+}
+
 /// Inspects Claude bridge state for explicit `(data_dir, settings_path)`.
 #[must_use]
 pub fn inspect_claude_bridge_at(data_dir: &Path, settings_path: &Path) -> ClaudeBridgeSetupStatus {
     if check_ai_usage_path(settings_path).is_err() || !settings_path.is_file() {
         return ClaudeBridgeSetupStatus::default();
     }
+    let script_path = data_dir.join("claude-statusline.ps1");
+    let settings_stamp = file_stamp(settings_path);
+    let script_stamp = file_stamp(&script_path);
+    if let Some(ref s_stamp) = settings_stamp
+        && let Some(ref cached) = *CLAUDE_BRIDGE_CACHE.lock()
+        && cached.data_dir == data_dir
+        && cached.settings_path == settings_path
+        && cached.settings_stamp == *s_stamp
+        && cached.script_stamp == script_stamp
+    {
+        return cached.status;
+    }
     let Ok(raw) = read_ai_usage_file(settings_path, MAX_CLAUDE_SETTINGS_BYTES) else {
         return ClaudeBridgeSetupStatus::default();
     };
     let clean = strip_jsonc_comments_and_trailing_commas(&raw);
-    let script_path = data_dir.join("claude-statusline.ps1");
     let expected_cmd = build_claude_bridge_command_utf8(&script_path.to_string_lossy());
     let mut status = inspect_claude_settings_json(Some(&clean), &expected_cmd);
     if status.matches_bridge_command {
         status.needs_repair = !read_ai_usage_file(&script_path, MAX_CLAUDE_SETTINGS_BYTES)
-            .is_ok_and(|script| {
-                script.replace("\r\n", "\n") == CLAUDE_STATUSLINE_PS1.replace("\r\n", "\n")
-            });
+            .is_ok_and(|script| eq_ignore_crlf(&script, CLAUDE_STATUSLINE_PS1));
+    }
+    if let Some(s_stamp) = settings_stamp {
+        *CLAUDE_BRIDGE_CACHE.lock() = Some(CachedClaudeBridge {
+            data_dir: data_dir.to_path_buf(),
+            settings_path: settings_path.to_path_buf(),
+            settings_stamp: s_stamp,
+            script_stamp,
+            status,
+        });
     }
     status
 }
@@ -551,6 +609,7 @@ pub fn install_claude_bridge_at(
         }
         atomic_write_checked(settings_path, patched.as_bytes())?;
     }
+    *CLAUDE_BRIDGE_CACHE.lock() = None;
     Ok(outcome)
 }
 
@@ -570,6 +629,7 @@ pub fn remove_claude_bridge_at(data_dir: &Path, settings_path: &Path) -> Result<
     };
     backup_claude_settings(settings_path, &original)?;
     atomic_write_checked(settings_path, patched.as_bytes())?;
+    *CLAUDE_BRIDGE_CACHE.lock() = None;
     let sample_path = data_dir.join("claude.json");
     check_ai_usage_path(&sample_path)?;
     if sample_path.is_file() {
@@ -775,29 +835,29 @@ fn find_node_codex_spec(dirs: &[PathBuf]) -> Option<CodexLaunchSpec> {
     None
 }
 
-fn fetch_codex_usage(
-    exe_override: Option<&str>,
+async fn fetch_codex_usage_async(
+    exe_override: Option<String>,
     now_unix_sec: i64,
     cancel: &Arc<ActorCancel>,
 ) -> AiAccountUsage {
-    let Some(spec) = find_codex_executable(exe_override.unwrap_or("")) else {
+    let spec_opt = tokio::task::spawn_blocking(move || {
+        find_codex_executable(exe_override.as_deref().unwrap_or(""))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(spec) = spec_opt else {
         return unavailable_usage("Codex", AiUsageState::NotInstalled, now_unix_sec);
     };
-    let Ok(rt) = shared_runtime() else {
-        return unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec);
-    };
-    let cancel_clone = Arc::clone(cancel);
-    rt.block_on(async move {
-        let notifier = cancel_clone.notifier();
-        tokio::select! {
-            () = notifier.notified() => {
-                unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec)
-            }
-            res = tokio::time::timeout(CODEX_OVERALL_TIMEOUT, query_codex_rpc(&spec, now_unix_sec)) => {
-                res.unwrap_or_else(|_| unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec))
-            }
+    let notifier = cancel.notifier();
+    tokio::select! {
+        () = notifier.notified() => {
+            unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec)
         }
-    })
+        res = tokio::time::timeout(CODEX_OVERALL_TIMEOUT, query_codex_rpc(&spec, now_unix_sec)) => {
+            res.unwrap_or_else(|_| unavailable_usage("Codex", AiUsageState::Unavailable, now_unix_sec))
+        }
+    }
 }
 
 struct CodexPipes {
@@ -1013,6 +1073,35 @@ mod tests {
         let direct = bin.join("codex.exe");
         std::fs::write(&direct, b"test-only")?;
         assert_eq!(find_desktop_codex_exe(&install.0), spec(&direct));
+        Ok(())
+    }
+
+    #[test]
+    fn claude_bridge_inspect_caches_unchanged_files_and_invalidates_on_edit() -> std::io::Result<()>
+    {
+        let root = DesktopInstall::new()?;
+        let data_dir = root.0.join("data");
+        let settings_path = root.0.join("settings.json");
+        std::fs::create_dir_all(&data_dir)?;
+
+        let _ = install_claude_bridge_at(&data_dir, &settings_path).unwrap();
+        assert!(settings_path.is_file());
+
+        let first = inspect_claude_bridge_at(&data_dir, &settings_path);
+        assert!(first.matches_bridge_command && !first.needs_repair);
+
+        let second = inspect_claude_bridge_at(&data_dir, &settings_path);
+        assert_eq!(second, first);
+
+        let script_path = data_dir.join("claude-statusline.ps1");
+        let modified_time = UNIX_EPOCH + Duration::from_hours(500_000);
+        std::fs::write(&script_path, b"corrupted")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&script_path)?
+            .set_modified(modified_time)?;
+        let repaired = inspect_claude_bridge_at(&data_dir, &settings_path);
+        assert!(repaired.matches_bridge_command && repaired.needs_repair);
         Ok(())
     }
 }

@@ -337,7 +337,7 @@ pub(crate) fn spotify_match_normalized_bytes(
     if cand == exp {
         return exact;
     }
-    if cand.len() >= exp.len() && cand.windows(exp.len()).any(|w| w == exp) {
+    if cand.len() >= exp.len() && memchr::memmem::Finder::new(exp).find(cand).is_some() {
         contains
     } else {
         0

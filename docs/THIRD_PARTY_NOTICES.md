@@ -1,6 +1,7 @@
 # Third-party notices - V-Notch
 
-**Reviewed document date:** October 31, 2026
+**Reviewed document date:** December 13, 2026
+**Source baseline:** V-Notch 2.6.1 (unreleased development source)
 **Status:** Attribution inventory; not a certification of license compliance. Reconcile the bundled release with its dependency lockfile, SBOM and actual included assets before distribution.
 
 V-Notch includes third-party components and assets listed below. Their licenses
@@ -100,6 +101,28 @@ OpenAI, Gemini and DeepSeek remain trademarks of their respective owners.
 
 ## External APIs and retrieved content (not bundled open-source assets)
 
+### Online lyrics providers
+
+The lyrics subsystem can contact the provider selected in Settings, including
+BetterLyrics and BetterLyrics Portato (`lyrics-api.boidu.dev`), BiniLyrics
+(`lyrics-api.binimum.org`), PaxSenix (`lyrics.paxsenix.org`), LyricsPlus
+(`lyricsplus.prjktla.workers.dev`, `lyrics-plus-backend.vercel.app`), SimpMusic
+(`api-lyrics.simpmusic.org`), Unison (`unison.boidu.dev`,
+`unison.betterlyrics.org`), KuGou (`lyrics.kugou.com`), LRCLIB
+(`lrclib.net`), Musixmatch (`apic-desktop.musixmatch.com`), Genius
+(`genius.com`), Qobuzify (`api.qobuzify.app`), Megalobiz
+(`www.megalobiz.com`), YouTube Music (`music.youtube.com`) and Apple Music
+lookup endpoints (`itunes.apple.com`). These services provide retrieved
+content and are not bundled components. Their licenses, terms, availability,
+and permissions remain the responsibility of each provider and the user.
+
+### Control Center network services
+
+The Network menu can measure TCP connection latency against the local gateway
+and `1.1.1.1`, and can request the public address visible to
+`api.ipify.org`. DNS presets may configure Cloudflare, Google, Quad9 or
+AdGuard resolvers. These are runtime services, not bundled dependencies.
+
 [AMLL TTML DB](https://github.com/amll-dev/amll-ttml-db) supplies community TTML timing through GitHub raw files, looked up by Spotify track ID. Contributor-authored portions use [CC0 1.0](https://github.com/amll-dev/amll-ttml-db/blob/main/LICENSE); externally sourced data retains its original provider terms, as stated in the [upstream README](https://github.com/amll-dev/amll-ttml-db#共享协议). V-Notch retrieves individual files on demand and keeps parsed lyrics in memory; it does not bundle the database.
 
 Spotify Canvas, YouTube thumbnails/captions, album artwork, lyrics, Musixmatch, LRCLIB and weather content may be subject to separate provider terms, copyright, trademark, access and caching conditions. A notice, user consent or non-affiliation disclaimer does not authorize scraping, reuse, redistribution or access through unofficial credentials. Review each implementation against the provider's current conditions, and disable functionality that lacks a defensible authorization basis.
@@ -115,6 +138,11 @@ Canvas is experimental, off by default and requires explicit in-app acknowledgem
 - Verify that the repository's Apache-2.0 `LICENSE` describes only material the project can legally license; third-party components retain their own licenses.
 - The current tray dependency is MIT-licensed `Hardcodet.NotifyIcon.Wpf 2.0.1`; its complete package license is shipped in `licenses/Hardcodet.NotifyIcon.Wpf-MIT.txt`. Earlier releases containing 1.1.0 retain their separate CPOL review obligations.
 - Optional offline translation uses the pinned Qwen model described below, not the earlier M2M100/MADLAD research candidates. Tokenizers.DotNet is restricted to the benchmark project and is not a production dependency. Do not distribute research model assets as part of the app.
+- The optional lightweight translation profile uses SMaLL-100 INT8 from
+  `solavr/small100-ctranslate2-int8`. It is downloaded on demand from Hugging
+  Face, is not bundled in the installer, and carries the upstream model's
+  license and notice. See `docs/TRANSLATION_LITE.md` and
+  `Assets/Translation/Licenses/` for the pinned revision and license evidence.
 
 ## Reference links
 

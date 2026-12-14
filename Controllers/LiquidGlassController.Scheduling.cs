@@ -207,14 +207,23 @@ public sealed partial class LiquidGlassController : IDisposable
         _outBuffer = Array.Empty<byte>();
         _refractMap = Array.Empty<int>();
         _outW = _outH = _srcW = _srcH = _margin = 0;
-        ReleaseRenderTimerPeriod();
-        DisposeWaitableTimer();
         _sourceBlurBuffer = _sourceBlurTmp = Array.Empty<byte>();
-        Volatile.Write(ref _worker, null);
-        if (Volatile.Read(ref _disposed) != 0)
+        bool shouldExit;
+        lock (_workerDisposeSync)
         {
-            try { _idleWakeEvent.Dispose(); }
-            catch { /* best-effort handle cleanup */ }
+            ReleaseRenderTimerPeriod();
+            DisposeWaitableTimer();
+            Volatile.Write(ref _worker, null);
+            shouldExit = Volatile.Read(ref _disposed) != 0;
+            if (shouldExit && !_idleWakeEventDisposed)
+            {
+                _idleWakeEventDisposed = true;
+                try { _idleWakeEvent.Dispose(); }
+                catch { /* best-effort handle cleanup */ }
+            }
+        }
+        if (shouldExit)
+        {
             return;
         }
         try
@@ -310,6 +319,13 @@ public sealed partial class LiquidGlassController : IDisposable
     private void LogPeriodicFpsDiagnostics(double frameStart, double sinceLastLog)
     {
         int presented = Interlocked.Exchange(ref _dbgPresentCount, 0);
+        if (!RuntimeLog.IsEnabled(LogLevel.Debug))
+        {
+            _dbgFrameCount = 0;
+            _dbgLastLogMs = frameStart;
+            return;
+        }
+
         double loopFps = _dbgFrameCount * 1000.0 / sinceLastLog;
         double targetFps = 1000.0 / _activeIntervalMs;
         BackdropOptics optics = CurrentBackdropOptics;
@@ -327,7 +343,7 @@ public sealed partial class LiquidGlassController : IDisposable
               $" off={lastGeom.OffX:F1},{lastGeom.OffY:F1}" +
               $" origin={lastGeom.CaptureOriginX},{lastGeom.CaptureOriginY}"
             : string.Empty;
-        RuntimeLog.Log(LogCategory,
+        RuntimeLog.Debug(LogCategory,
             $"[{_logTag}] target={targetFps:F0} loop={loopFps:F1} presented={presented * 1000.0 / sinceLastLog:F1} fps " +
             $"renderer={(_gpuMode ? "GPU" : "CPU")} backdrop=rgb({optics.Red},{optics.Green},{optics.Blue})" +
             $" outside=rgb({outside.Red},{outside.Green},{outside.Blue})" +
@@ -335,7 +351,7 @@ public sealed partial class LiquidGlassController : IDisposable
         if (_gpuMode && _d3dPresenter is { } presenter)
         {
             var stats = presenter.TakeStatistics();
-            RuntimeLog.Log(LogCategory,
+            RuntimeLog.Debug(LogCategory,
                 $"[{_logTag}] GPU capture={presenter.TakeCaptureCount() * 1000.0 / sinceLastLog:F1} fps submit={stats.Frames * 1000.0 / sinceLastLog:F1} fps " +
                 $"upload-to-submit={stats.MeanQueueMs:F2} ms (excludes capture/display latency); {presenter.CaptureStatus}");
         }

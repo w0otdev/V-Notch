@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::platform::{contains_icase, is_browser_app};
+use super::platform::{contains_icase, extract_title_from_window, is_browser_app};
 use crate::foundation::catalog_match::normalize_for_loose_match;
 use crate::lyrics::BoundedLruCache;
 
@@ -38,6 +38,86 @@ pub fn is_track_compatible_with_window_title(track: &str, title: &str) -> bool {
     let norm_track = normalize_for_loose_match(track);
     let norm_title = normalize_for_loose_match(title);
     !norm_track.is_empty() && norm_title.contains(&norm_track)
+}
+
+/// Ranks a browser tab label against the displayed track. Audio status can
+/// disambiguate copies, but an unrelated audible tab is never a match.
+#[must_use]
+pub fn media_tab_match_rank(
+    (track, artist): (&str, &str),
+    name: &str,
+    status: &str,
+    playing: bool,
+) -> u8 {
+    let track = normalize_for_loose_match(track);
+    if track.is_empty() {
+        return 0;
+    }
+    let (name, audio_label) = split_tab_audio_label(name.trim());
+    let audible = audio_label || is_tab_audio_status(status);
+    let title = extract_title_from_window(name, "");
+    let title = title.strip_suffix(" | Spotify").unwrap_or(&title);
+    let title = normalize_for_loose_match(title);
+    let artist = normalize_for_loose_match(artist);
+    let identity = if !artist.is_empty()
+        && (title == format!("{artist} {track}") || title == format!("{track} {artist}"))
+    {
+        2
+    } else if title == track {
+        1
+    } else {
+        return 0;
+    };
+    identity + 2 * u8::from(playing && audible)
+}
+
+fn split_tab_audio_label(name: &str) -> (&str, bool) {
+    // Chrome can append memory usage after the audio marker. Keep punctuation
+    // in the title and only split at an entire accessibility status label.
+    let mut end = name.len();
+    for (pos, delimiter) in name.rmatch_indices(" - ") {
+        let segment = &name[pos + delimiter.len()..end];
+        if is_tab_audio_status(segment) {
+            return (&name[..pos], true);
+        }
+        end = pos;
+    }
+    if let Some((title, suffix)) = name.rsplit_once(", ")
+        && is_tab_audio_status(suffix)
+    {
+        return (title, true);
+    }
+    (name, false)
+}
+
+fn is_tab_audio_status(status: &str) -> bool {
+    matches!(
+        normalize_for_loose_match(status).as_str(),
+        "audio playing"
+            | "playing audio"
+            | "this tab is playing audio"
+            | "sound playing"
+            | "dang phat am thanh"
+            | "the nay dang phat am thanh"
+    )
+}
+
+/// Returns the index only when one tab has the strongest positive identity.
+#[must_use]
+pub fn unique_media_tab(ranks: impl IntoIterator<Item = u8>) -> Option<usize> {
+    let mut best = 0;
+    let mut index = None;
+    for (i, rank) in ranks.into_iter().enumerate() {
+        match rank.cmp(&best) {
+            std::cmp::Ordering::Greater => {
+                best = rank;
+                index = Some(i);
+            }
+            std::cmp::Ordering::Equal => index = None,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    index
 }
 
 /// Returns `true` if `app_id` belongs to V-Notch itself (`MediaHeuristics.IsIgnoredSourceApp`).
@@ -328,6 +408,47 @@ pub const fn classify_thumbnail_sources(x: &ThumbnailSourceInputs) -> ThumbnailS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activate_background_media_tab_by_metadata_across_windows() {
+        let rank = |name, status| media_tab_match_rank(("Đêm", "Linh"), name, status, true);
+        let tabs = [
+            rank("Inbox", ""),
+            rank("Đêm - YouTube", ""),
+            rank("Linh – Đêm - YouTube", "Audio playing"),
+            rank("Đêm remix - YouTube", ""),
+        ];
+        assert_eq!(unique_media_tab(tabs), Some(2));
+        assert_eq!(rank("In the dark - YouTube", "Audio playing"), 0);
+        assert_eq!(rank("Đêm remix - YouTube", ""), 0);
+        assert_eq!(unique_media_tab([tabs[1], tabs[1]]), None);
+        assert_eq!(unique_media_tab([0, 0]), None);
+    }
+
+    #[test]
+    fn chrome_audio_marker_precedes_memory_usage_on_the_playing_copy() {
+        let track = "Hello, world";
+        let silent = "Hello, world - YouTube - Memory usage - 112 MB";
+        let playing = "Hello, world - YouTube - Audio playing - Memory usage - 447 MB";
+        let rank = |name, active| media_tab_match_rank((track, ""), name, "", active);
+        assert_eq!(
+            unique_media_tab([rank(silent, true), rank(playing, true)]),
+            Some(1)
+        );
+        assert_eq!(
+            unique_media_tab([rank(silent, false), rank(playing, false)]),
+            None
+        );
+        assert_eq!(
+            rank(
+                "Other song - YouTube - Audio playing - Memory usage - 447 MB",
+                true
+            ),
+            0
+        );
+        assert!(rank("Hello, world - Audio playing - Memory usage - 447 MB", true) > 0);
+        assert!(rank("Hello, world, Đang phát âm thanh", true) > rank(silent, true));
+    }
 
     #[test]
     fn heuristics_cache_and_thumbnail_plan_match_expected() {

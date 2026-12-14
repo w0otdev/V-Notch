@@ -218,6 +218,14 @@ public partial class MainWindow : Window
         Func<AudioMixerService>? audioMixerFactory = null, Func<IVolumeService>? volumeFactory = null)
     {
         InitializeComponent();
+        AttachControlCenterHover(BatterySection);
+        AttachControlCenterHover(NetworkStatusButton);
+        AttachControlCenterHover(DisplayStatusButton);
+        AttachControlCenterHover(UpdateNotificationButton);
+        AttachControlCenterHover(SettingsButton);
+        // The glyph follows the label in XAML, so a name lookup can miss the first opacity change.
+        BatteryPercent.SetBinding(OpacityProperty,
+            new System.Windows.Data.Binding(nameof(Opacity)) { Source = BatteryGlyph });
         InitializeShellCornerRadiusSync();
         MusicCompactContent.Loaded += (_, _) => { MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset; MusicCompactContent.LayoutUpdated += CacheCompactThumbnailRestOffset; };
         MusicCompactContent.Unloaded += (_, _) => MusicCompactContent.LayoutUpdated -= CacheCompactThumbnailRestOffset;
@@ -284,8 +292,10 @@ public partial class MainWindow : Window
         AnimationPrimitives.ApplyFpsToTree(this);
         _settingsService = settingsService;
         _settings = _settingsService.Load();
+        // WPF registers a new window before assigning Owner, which requires a live presentation source.
         SettingsPreparation = new(Dispatcher, () => _settings, CreateSettingsWindow,
-            () => spotlightController.IsHotkeyRegistered, () => _cleanedUp, () => _isAnimating);
+            () => spotlightController.IsHotkeyRegistered,
+            () => _cleanedUp || PresentationSource.FromVisual(this) == null, () => _isAnimating);
         UpdateInvisibleTrayVisibility();
         ResolveSettingsMonitor();
         _notchManager = new NotchManager(this, _settings);
@@ -330,6 +340,9 @@ public partial class MainWindow : Window
 
         _collapsedWidth = GetCollapsedWidth();
         _collapsedHeight = GetCollapsedHeight();
+        // Notifications can arrive before Loaded applies the collapsed layout.
+        NotchBorder.Width = _collapsedWidth;
+        NotchBorder.Height = _collapsedHeight;
         _expandedHeight = _settings.EnableDynamicIslandMode ? 154 : 147;
         _cornerRadiusCollapsed = GetCollapsedCornerRadius();
 
@@ -720,6 +733,7 @@ public partial class MainWindow : Window
         DisposeSystemMonitorPresenter();
 
         InputMonitorService.MouseActionTriggered -= GlobalMouseHook_MouseLeftButtonDown;
+        InputMonitorService.Stop();
 
         _clipboardTrayView?.Dispose();
         if (_clipboardHistory != null) _clipboardHistory.DropImported -= PlayClipboardDropFeedback;
@@ -734,9 +748,10 @@ public partial class MainWindow : Window
         DisposeAiQuotaPreview();
         DisposeNetworkStatus();
         CloseDisplayConfigMenu(animate: false);
+        DisposeDisplayControls();
         CloseBatteryMenu();
         SetWirelessBatteryPolling(false);
-        CloseBluetoothMenu();
+        DisposeBluetoothMenu();
         ++_displayBrightnessVersion;
         _overlayWindow.Dispose();
         StopZOrderWatchdog();
@@ -780,8 +795,7 @@ public partial class MainWindow : Window
         _blurDissolveDebounce?.Dispose();
         _scrollSessionResetTimer?.Dispose();
         _glassGpuRetryTimer?.Dispose();
-        // No-op when the debug FPS overlay never subscribed.
-        CompositionTarget.Rendering -= CompositionTarget_Rendering_DebugFps;
+        CloseDebugWindowOnCleanup();
         DetachDesktopTransparentFrameHandler();
         SetDesktopRevealCloaked(false);
         DisposeIdleAutoHide();
@@ -826,6 +840,7 @@ public partial class MainWindow : Window
         _isAudioView = snapshot.CurrentView == VNotch.Models.NotchView.AudioMixer;
         _isSecondaryView = snapshot.CurrentView == VNotch.Models.NotchView.Secondary;
         _isTimerView = snapshot.CurrentView == VNotch.Models.NotchView.Timer;
+        UpdateExpandedInputAndTimers(snapshot);
         UpdateGlassMotionState();
         SyncPrivacyDotVisibilityForCurrentView();
         UpdateSpotifyCanvasPresentationContext();
@@ -1663,8 +1678,14 @@ public partial class MainWindow : Window
         CloseBatteryMenu();
         RenderWirelessBatteryStrip(force: true);
         _clipboardTrayView?.ApplyLocalization();
-        if (_activeAppNotification != null && !_isAiQuotaNotification)
+        if (_activeAppNotification != null && !_isAiQuotaNotification && !_isAppNotificationBannerExiting)
+        {
+            ResetAppNotificationBlurCover();
             ApplyAppNotificationContent(_activeAppNotification);
+            if (Height < _appNotificationBaseHeight + 32) ResizeHostWindowHeight(_appNotificationBaseHeight);
+            AnimateAppNotificationShell(_appNotificationBaseWidth, _appNotificationBaseHeight,
+                _appNotificationBaseCornerRadius, NotificationTransitionMs);
+        }
         if (_currentMediaInfo is { IsMetadataPending: false } mediaInfo)
         {
             var text = MediaDisplayController.ResolveDisplayText(mediaInfo,
@@ -1802,6 +1823,13 @@ public partial class MainWindow : Window
 
     private void NotchBorder_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
+        if (_isAppNotificationBannerVisible && !_isAiQuotaNotification)
+        {
+            // The shell padding is outside the banner grid, but belongs to the same badge.
+            e.Handled = true;
+            AppNotificationBanner_MouseLeftButtonDown(sender, e);
+            return;
+        }
 
         if (_isDebugDraggable || _settings.AllowNotchDragging)
         {
@@ -2187,18 +2215,9 @@ public partial class MainWindow : Window
         };
         Timeline.SetDesiredFrameRate(rotateAnim, fps);
 
-        var opacityAnim = new DoubleAnimation
-        {
-            To = isEnter ? 0.95 : 1.0,
-            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
-            EasingFunction = _easeQuadOut
-        };
-        Timeline.SetDesiredFrameRate(opacityAnim, fps);
-
         SettingsScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim, HandoffBehavior.SnapshotAndReplace);
         SettingsRotate.BeginAnimation(RotateTransform.AngleProperty, rotateAnim, HandoffBehavior.SnapshotAndReplace);
-        SettingsButton.BeginAnimation(OpacityProperty, opacityAnim, HandoffBehavior.SnapshotAndReplace);
     }
 
     #endregion
@@ -2226,7 +2245,7 @@ public partial class MainWindow : Window
     {
         UpdateNotchClip();
         UpdateMediaBackgroundFootprint();
-        if (e.WidthChanged) RenderWirelessBatteryStrip();
+        if (e.WidthChanged && _wirelessDevicesButton == null) RenderWirelessBatteryStrip();
     }
 
     private void UpdateMediaBackgroundFootprint()

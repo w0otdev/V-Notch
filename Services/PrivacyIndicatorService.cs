@@ -82,7 +82,14 @@ public sealed class PrivacyIndicatorService : IDisposable
         sub?.Dispose();
         if (!_disposed)
         {
-            _handle.SetEnabled(false);
+            try
+            {
+                _handle.SetEnabled(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Concurrent disposal.
+            }
         }
 
         PublishState(PrivacyIndicatorState.Empty);
@@ -98,7 +105,16 @@ public sealed class PrivacyIndicatorService : IDisposable
             }
         }
 
-        string json = _handle.SnapshotStateJson();
+        string json;
+        try
+        {
+            json = _handle.SnapshotStateJson();
+        }
+        catch (ObjectDisposedException)
+        {
+            return PrivacyIndicatorState.Empty;
+        }
+
         PrivacySnapshotDto? dto = JsonSerializer.Deserialize<PrivacySnapshotDto>(json, JsonOptions);
         PrivacyIndicatorState state = ToState(dto);
         PublishState(state);

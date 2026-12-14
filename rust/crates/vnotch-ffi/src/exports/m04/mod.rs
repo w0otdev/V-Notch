@@ -76,6 +76,20 @@ mod tests {
         assert_eq!(vn_shell_events_destroy(session), VnStatus::Ok as i32);
     }
 
+    fn send_pill_op(coord: i64, op: u32, slot_or_token: i32) -> VnCompactPillOut {
+        let req = VnCompactPillRequest {
+            expected_rev: 0,
+            op,
+            slot_or_token,
+        };
+        let mut pill = VnCompactPillOut::default();
+        assert_eq!(
+            vn_shell_compact_pill_command(coord, &raw const req, &raw mut pill),
+            VnStatus::Ok as i32
+        );
+        pill
+    }
+
     #[test]
     fn abi_v2_compact_pill_and_state_steps_work_under_miri() {
         let mut coord = 0i64;
@@ -83,27 +97,17 @@ mod tests {
             vn_shell_coordinator_create(0, &raw mut coord),
             VnStatus::Ok as i32
         );
-        let acq = VnCompactPillRequest {
-            expected_rev: 0,
-            op: 0,
-            slot_or_token: 2,
-        };
-        let mut pill = VnCompactPillOut::default();
-        assert_eq!(
-            vn_shell_compact_pill_command(coord, &raw const acq, &raw mut pill),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(pill.ok, 1);
-        let rel = VnCompactPillRequest {
-            expected_rev: 0,
-            op: 1,
-            slot_or_token: pill.token,
-        };
-        assert_eq!(
-            vn_shell_compact_pill_command(coord, &raw const rel, &raw mut pill),
-            VnStatus::Ok as i32
-        );
-        assert_eq!(pill.ok, 1);
+        let pill = send_pill_op(coord, 0, 2);
+        assert_eq!((pill.ok, pill.active_slot), (1, 2));
+
+        let lower = send_pill_op(coord, 4, 1);
+        assert_eq!((lower.ok, lower.active_slot), (0, 2));
+
+        let higher = send_pill_op(coord, 4, 3);
+        assert_eq!((higher.ok, higher.active_slot), (1, 2));
+
+        let rel = send_pill_op(coord, 1, pill.token);
+        assert_eq!((rel.ok, rel.active_slot), (1, 0));
         assert_eq!(vn_shell_coordinator_destroy(coord), VnStatus::Ok as i32);
     }
 

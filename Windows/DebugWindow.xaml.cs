@@ -136,18 +136,8 @@ public partial class DebugWindow : Window
             {
                 _updateTimer.Stop();
                 _updateTimer.Tick -= UpdateTimer_Tick;
-                if (CopyAllLogsBtn?.Tag is UiScheduledTimer copyAllTimer)
-                {
-                    copyAllTimer.Stop();
-                    copyAllTimer.Dispose();
-                    CopyAllLogsBtn.Tag = null;
-                }
-                if (CopyServiceLogsBtn?.Tag is UiScheduledTimer copyServiceTimer)
-                {
-                    copyServiceTimer.Stop();
-                    copyServiceTimer.Dispose();
-                    CopyServiceLogsBtn.Tag = null;
-                }
+                StopCopyButtonTimer(CopyAllLogsBtn);
+                StopCopyButtonTimer(CopyServiceLogsBtn);
                 _updateTimer.Dispose();
             }
             _serviceLogCapture?.Dispose();
@@ -208,6 +198,8 @@ public partial class DebugWindow : Window
             _serviceLogCapture?.Dispose();
             _serviceLogCapture = null;
             if (_updateTimer.IsEnabled) _updateTimer.Stop();
+            StopCopyButtonTimer(CopyAllLogsBtn, "clipboard.copy");
+            StopCopyButtonTimer(CopyServiceLogsBtn, "debug.copyAll");
         }
     }
 
@@ -794,45 +786,45 @@ public partial class DebugWindow : Window
         RefreshServiceLogs();
     }
 
+    private static void StopCopyButtonTimer(Button? btn, string? restoreTextKey = null)
+    {
+        if (btn?.Tag is UiScheduledTimer timer)
+        {
+            timer.Stop();
+            timer.Dispose();
+            btn.Tag = null;
+        }
+        if (btn != null && restoreTextKey != null)
+        {
+            btn.Content = Loc.Get(restoreTextKey);
+        }
+    }
+
+    private void CopyLogsToClipboard(Button? btn, IReadOnlyList<DiagnosticLogEntry> rawLogs, string restoreTextKey)
+    {
+        if (btn == null || rawLogs.Count == 0) return;
+
+        var sb = new System.Text.StringBuilder();
+        foreach (var log in rawLogs)
+        {
+            sb.AppendLine($"{log.Timestamp:HH:mm:ss} [{log.Category}] {log.Message}");
+        }
+
+        Clipboard.SetText(sb.ToString());
+        StopCopyButtonTimer(btn);
+        btn.Content = Loc.Get("debug.copied");
+
+        var timer = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(1.5) };
+        timer.Tick += (_, _) => StopCopyButtonTimer(btn, restoreTextKey);
+        btn.Tag = timer;
+        timer.Start();
+    }
+
     private void CopyAllLogsBtn_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            var rawLogs = PerformanceDiagnosticService.Instance.GetRecentLogs();
-            if (rawLogs.Count == 0) return;
-
-            var sb = new System.Text.StringBuilder();
-            foreach (var log in rawLogs)
-            {
-                sb.AppendLine($"{log.Timestamp:HH:mm:ss} [{log.Category}] {log.Message}");
-            }
-
-            Clipboard.SetText(sb.ToString());
-            var btn = CopyAllLogsBtn;
-            if (btn.Tag is UiScheduledTimer existingTimer)
-            {
-                existingTimer.Stop();
-                existingTimer.Dispose();
-                btn.Tag = null;
-            }
-            btn.Content = Loc.Get("debug.copied");
-
-            var timer = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(1.5) };
-            timer.Tick += (s, ev) =>
-            {
-                timer.Stop();
-                timer.Dispose();
-                if (CopyAllLogsBtn != null)
-                {
-                    if (ReferenceEquals(CopyAllLogsBtn.Tag, timer))
-                    {
-                        CopyAllLogsBtn.Tag = null;
-                    }
-                    CopyAllLogsBtn.Content = Loc.Get("clipboard.copy");
-                }
-            };
-            btn.Tag = timer;
-            timer.Start();
+            CopyLogsToClipboard(CopyAllLogsBtn, PerformanceDiagnosticService.Instance.GetRecentLogs(), "clipboard.copy");
         }
         catch (Exception ex)
         {
@@ -844,41 +836,7 @@ public partial class DebugWindow : Window
     {
         try
         {
-            var rawLogs = PerformanceDiagnosticService.Instance.GetRecentServiceLogs();
-            if (rawLogs.Count == 0) return;
-
-            var sb = new System.Text.StringBuilder();
-            foreach (var log in rawLogs)
-            {
-                sb.AppendLine($"{log.Timestamp:HH:mm:ss} [{log.Category}] {log.Message}");
-            }
-
-            Clipboard.SetText(sb.ToString());
-            var btn = CopyServiceLogsBtn;
-            if (btn.Tag is UiScheduledTimer existingTimer)
-            {
-                existingTimer.Stop();
-                existingTimer.Dispose();
-                btn.Tag = null;
-            }
-            btn.Content = Loc.Get("debug.copied");
-
-            var timer = new UiScheduledTimer { Interval = TimeSpan.FromSeconds(1.5) };
-            timer.Tick += (s, ev) =>
-            {
-                timer.Stop();
-                timer.Dispose();
-                if (CopyServiceLogsBtn != null)
-                {
-                    if (ReferenceEquals(CopyServiceLogsBtn.Tag, timer))
-                    {
-                        CopyServiceLogsBtn.Tag = null;
-                    }
-                    CopyServiceLogsBtn.Content = Loc.Get("debug.copyAll");
-                }
-            };
-            btn.Tag = timer;
-            timer.Start();
+            CopyLogsToClipboard(CopyServiceLogsBtn, PerformanceDiagnosticService.Instance.GetRecentServiceLogs(), "debug.copyAll");
         }
         catch (Exception ex)
         {

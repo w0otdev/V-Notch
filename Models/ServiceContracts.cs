@@ -32,6 +32,8 @@ public interface IMediaDetectionService : IDisposable
         set { }
     }
 
+    void ConfigureYouTubeArtwork(bool enabled, string apiKey);
+
     bool IsSessionPinned(string? sessionKey);
 
     bool ToggleSessionPin(MediaInfo info);

@@ -32,15 +32,30 @@ impl WinEventCaptionFilter {
         }
     }
 
-    /// Updates up to 4 watched browser/Spotify PIDs (`0` clears unused slots).
-    pub fn set_watched_pids(&self, pids: &[u32]) {
-        for (idx, slot) in self.watched_pids.iter().enumerate() {
-            slot.store(pids.get(idx).copied().unwrap_or(0), Ordering::Release);
+    /// Updates up to 4 watched browser/Spotify PIDs (`0` clears unused slots), returning `true` if changed.
+    pub fn set_watched_pids(&self, pids: &[u32]) -> bool {
+        let mut next = [0u32; MAX_WATCHED_PIDS];
+        let mut len = 0usize;
+        for &pid in pids {
+            if pid != 0 && !next[..len].contains(&pid) {
+                next[len] = pid;
+                len += 1;
+                if len == MAX_WATCHED_PIDS {
+                    break;
+                }
+            }
         }
+        next[..len].sort_unstable();
+        if self.watched_pids_snapshot() == next {
+            return false;
+        }
+        for (slot, val) in self.watched_pids.iter().zip(next) {
+            slot.store(val, Ordering::Release);
+        }
+        true
     }
 
     /// Returns a snapshot of the 4 configured PIDs (`0` means empty slot).
-    #[cfg(all(windows, not(miri)))]
     #[must_use]
     pub fn watched_pids_snapshot(&self) -> [u32; MAX_WATCHED_PIDS] {
         [
@@ -193,9 +208,11 @@ impl StaUiaWorker {
         }
     }
 
-    /// Updates watched browser/Spotify PIDs and triggers per-PID `SetWinEventHook` rebinding.
+    /// Updates watched browser/Spotify PIDs and triggers per-PID `SetWinEventHook` rebinding when changed.
     pub fn set_watched_pids(&self, pids: &[u32]) {
-        self.filter.set_watched_pids(pids);
+        if !self.filter.set_watched_pids(pids) {
+            return;
+        }
         #[cfg(all(windows, not(miri)))]
         {
             let tid = self.thread_id.load(Ordering::Acquire);
@@ -394,8 +411,8 @@ pub(crate) mod win32_sta {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EnumWindows, GA_ROOT, GetAncestor, GetMessageW,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG,
-        PeekMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        MSG, PeekMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
         TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT,
     };
     use windows_sys::core::BOOL;
@@ -590,13 +607,27 @@ pub(crate) mod win32_sta {
     }
 
     pub fn enumerate_visible_windows() -> Vec<VisibleWindowInfo> {
-        let mut results: Vec<VisibleWindowInfo> = Vec::new();
-        let ptr = (&raw mut results).cast::<c_void>() as LPARAM;
-        // SAFETY: `enum_windows_cb` reads `lparam` back as `&mut Vec<VisibleWindowInfo>` synchronously.
+        enumerate_windows(None)
+    }
+
+    struct WindowScan<'a> {
+        source_pids: Option<&'a [u32]>,
+        windows: Vec<VisibleWindowInfo>,
+    }
+
+    pub(in crate::sys::m10) fn enumerate_windows(
+        source_pids: Option<&[u32]>,
+    ) -> Vec<VisibleWindowInfo> {
+        let mut scan = WindowScan {
+            source_pids,
+            windows: Vec::new(),
+        };
+        let ptr = (&raw mut scan).cast::<c_void>() as LPARAM;
+        // SAFETY: EnumWindows borrows the stack scan context synchronously.
         unsafe {
             EnumWindows(Some(enum_windows_cb), ptr);
         }
-        results
+        scan.windows
     }
 
     unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -606,22 +637,25 @@ pub(crate) mod win32_sta {
                 if IsWindowVisible(hwnd) == 0 || GetAncestor(hwnd, GA_ROOT) != hwnd {
                     return;
                 }
-                let title = read_window_text(hwnd);
-                if title.is_empty() || !matches_platform_title(&title) {
-                    return;
-                }
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, &raw mut pid);
-                let proc_name = read_process_stem_pub(pid);
-                let vec_ptr = lparam as *mut Vec<VisibleWindowInfo>;
-                if let Some(list) = vec_ptr.as_mut() {
-                    list.push(VisibleWindowInfo {
-                        hwnd: hwnd as isize,
-                        pid,
-                        process_name: proc_name,
-                        title,
-                    });
+                // SAFETY: enumerate_windows supplies a live, exclusively borrowed WindowScan.
+                let scan = &mut *(lparam as *mut WindowScan<'_>);
+                if scan.source_pids.is_some_and(|pids| !pids.contains(&pid)) {
+                    return;
                 }
+                let title = read_window_text(hwnd);
+                if title.is_empty()
+                    || (scan.source_pids.is_none() && !matches_platform_title(&title))
+                {
+                    return;
+                }
+                scan.windows.push(VisibleWindowInfo {
+                    hwnd: hwnd as isize,
+                    pid,
+                    process_name: read_process_stem_pub(pid),
+                    title,
+                });
             }
         }));
         1
@@ -634,7 +668,9 @@ pub(crate) mod win32_sta {
         let hwnd = hwnd_val as HWND;
         // SAFETY: Win32 handles stale HWNDs safely in `ShowWindow` / `SetForegroundWindow`.
         unsafe {
-            ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
             SetForegroundWindow(hwnd) != 0
         }
     }
@@ -741,7 +777,10 @@ mod tests {
     #[test]
     fn caption_filter_dedups_and_enforces_four_pid_cap() {
         let filter = WinEventCaptionFilter::new();
-        filter.set_watched_pids(&[10, 20, 30, 40, 50]);
+        assert!(filter.set_watched_pids(&[10, 20, 30, 40, 50]));
+        assert!(!filter.set_watched_pids(&[40, 20, 10, 30, 10]));
+        assert!(filter.set_watched_pids(&[10, 20, 30, 99]));
+        assert!(filter.set_watched_pids(&[10, 20, 30, 40, 50]));
         assert!(filter.accepts_pid(10));
         assert!(filter.accepts_pid(40));
         assert!(!filter.accepts_pid(50));

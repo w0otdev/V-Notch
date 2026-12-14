@@ -141,6 +141,8 @@ public sealed partial class UiScheduledTimer : VNotch.Contracts.IModuleTimer
         private static readonly ConditionalWeakTable<Dispatcher, DispatcherScheduler> Schedulers = new();
         private readonly DispatcherTimer _wakeUp;
         private readonly HashSet<UiScheduledTimer> _schedules = [];
+        private UiScheduledTimer? _earliest;
+        private long _armedDeadline = long.MaxValue;
 
         private DispatcherScheduler(Dispatcher dispatcher)
         {
@@ -150,6 +152,7 @@ public sealed partial class UiScheduledTimer : VNotch.Contracts.IModuleTimer
             {
                 _wakeUp.Stop();
                 _schedules.Clear();
+                _earliest = null;
             };
         }
 
@@ -159,12 +162,14 @@ public sealed partial class UiScheduledTimer : VNotch.Contracts.IModuleTimer
         internal void Add(UiScheduledTimer timer)
         {
             _schedules.Add(timer);
-            ArmNextDeadline();
+            // A running timer can move its own deadline in either direction.
+            if (timer == _earliest || timer.DueTimestamp < _armedDeadline)
+                ArmNextDeadline();
         }
 
         internal void Remove(UiScheduledTimer timer)
         {
-            if (_schedules.Remove(timer)) ArmNextDeadline();
+            if (_schedules.Remove(timer) && timer == _earliest) ArmNextDeadline();
         }
 
         private void OnWakeUp(object? sender, EventArgs e)
@@ -182,11 +187,16 @@ public sealed partial class UiScheduledTimer : VNotch.Contracts.IModuleTimer
         private void ArmNextDeadline()
         {
             _wakeUp.Stop();
-            long next = long.MaxValue;
+            _earliest = null;
+            _armedDeadline = long.MaxValue;
             foreach (var schedule in _schedules)
-                if (!schedule.IsPending) next = Math.Min(next, schedule.DueTimestamp);
-            if (next == long.MaxValue || _wakeUp.Dispatcher.HasShutdownStarted) return;
-            NativeComputeWakeUpDelayMs(next, Stopwatch.GetTimestamp(), Stopwatch.Frequency, out double delayMs);
+            {
+                if (schedule.IsPending || schedule.DueTimestamp >= _armedDeadline) continue;
+                _earliest = schedule;
+                _armedDeadline = schedule.DueTimestamp;
+            }
+            if (_earliest == null || _wakeUp.Dispatcher.HasShutdownStarted) return;
+            NativeComputeWakeUpDelayMs(_armedDeadline, Stopwatch.GetTimestamp(), Stopwatch.Frequency, out double delayMs);
             _wakeUp.Interval = TimeSpan.FromMilliseconds(delayMs);
             _wakeUp.Start();
         }

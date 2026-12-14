@@ -153,7 +153,9 @@ impl RuntimeLogEngine {
         min_level: LogLevel,
         force_rotate: bool,
     ) -> Result<Self, VnCoreError> {
-        prepare_log_file(log_path, force_rotate)?;
+        if min_level != LogLevel::None {
+            prepare_log_file(log_path, force_rotate)?;
+        }
 
         let (tx, rx) = bounded(CRITICAL_QUEUE_CAPACITY);
         let (stop_tx, stop_rx) = bounded(1);
@@ -671,6 +673,21 @@ mod tests {
         assert!(should_forward_to_crash_reporter(false, "M02-INIT"));
         assert!(!should_forward_to_crash_reporter(false, "crash:self"));
         assert!(!should_forward_to_crash_reporter(true, "M02-INIT"));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn disabled_session_leaves_existing_log_untouched() {
+        let path = std::env::temp_dir().join(format!(
+            "vnotch-disabled-runtime-log-{}.log",
+            std::process::id()
+        ));
+        fs::write(&path, "previous").unwrap();
+        let engine = RuntimeLogEngine::create(&path, LogLevel::None, true).unwrap();
+        assert!(!engine.is_enabled(LogLevel::Error));
+        engine.shutdown(5_000).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "previous");
+        fs::remove_file(path).unwrap();
     }
 
     // Windows Miri rejects `CreateFileW` access mode `0x1` inside `std::fs::remove_dir_all`.

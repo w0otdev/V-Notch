@@ -13,7 +13,9 @@ use super::pods::{
     VnAuthenticodeVerifyRequest, VnHashCompareRequest, VnManifestVerifyRequest,
     VnVersionCompareRequest, read_byte_slice, read_utf8_slice, write_owned_bytes, write_owned_json,
 };
-use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::abi::{
+    VnOwnedBytes, VnStatus, ensure_aligned_out, ffi_guard, read_aligned, write_aligned,
+};
 use crate::handles::HandleRegistry;
 pub(crate) use crate::sys::m03::build_changelog_page_url;
 use crate::sys::m03::{
@@ -59,9 +61,7 @@ pub extern "system" fn vn_updater_create(
     out_updater: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_updater.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_updater)?;
         // SAFETY: Caller guarantees `(config_json, json_len)` is valid UTF-8.
         let cfg_str = unsafe { read_utf8_slice(config_json, json_len)? };
         let cfg: UpdaterConfig = if cfg_str.trim().is_empty() {
@@ -78,11 +78,8 @@ pub extern "system" fn vn_updater_create(
         })
         .map_err(|e| VnStatus::from(&e))?;
         let handle = UPDATERS.insert(host).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_updater` verified non-null.
-        unsafe {
-            ptr::write(out_updater, handle);
-        }
-        Ok(())
+        // SAFETY: `out_updater` was validated non-null and aligned above.
+        unsafe { write_aligned(out_updater, handle) }
     })
 }
 
@@ -110,9 +107,7 @@ pub extern "system" fn vn_updater_check_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_job_id)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let job_id = host.start_check_async(UpdateCheckRequest {
             current_version: host.current_version().to_owned(),
@@ -122,11 +117,8 @@ pub extern "system" fn vn_updater_check_async(
             force_refresh: (flags & 2) != 0,
             use_feed_cache: true,
         });
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe {
-            ptr::write(out_job_id, job_id);
-        }
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }
 
@@ -142,17 +134,15 @@ pub extern "system" fn vn_updater_get_changelog_page_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() || page == 0 {
+        ensure_aligned_out(out_job_id)?;
+        if page == 0 {
             return Err(VnStatus::InvalidArg);
         }
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let url = build_changelog_page_url(page);
         let job_id = host.start_changelog_page_async(page, url);
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe {
-            ptr::write(out_job_id, job_id);
-        }
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }
 
@@ -196,20 +186,15 @@ pub extern "system" fn vn_updater_download_and_verify_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_job_id)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: Caller passes UTF-8 JSON `(update_info_json, json_len)`.
         let json_str = unsafe { read_utf8_slice(update_info_json, json_len)? };
         let req: DownloadVerifyRequest =
             serde_json::from_str(json_str).map_err(|_| VnStatus::InvalidArg)?;
         let job_id = host.start_download_and_verify_async(req);
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe {
-            ptr::write(out_job_id, job_id);
-        }
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }
 
@@ -272,11 +257,9 @@ pub extern "system" fn vn_updater_verify_manifest(
     out_manifest_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_manifest_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_manifest_json)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes valid byte/UTF-8 slices described by `r`.
         let payload = unsafe { read_byte_slice(r.payload, r.payload_len)? };
         // SAFETY: Same lifetime/readability guarantee for signature slice.
@@ -317,11 +300,10 @@ pub extern "system" fn vn_updater_verify_authenticode(
     out_reason_utf8: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_trusted.is_null() || out_reason_utf8.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_trusted)?;
+        ensure_aligned_out(out_reason_utf8)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes UTF-8 path and optional policy JSON.
         let path = unsafe { read_utf8_slice(r.path_utf8, r.path_len)? };
         // SAFETY: Optional policy UTF-8 JSON.
@@ -483,19 +465,16 @@ pub extern "system" fn vn_updater_compare_versions_utf8(
     out_cmp: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_cmp.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_cmp)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes UTF-8 slices for left and right versions.
         let left = unsafe { read_utf8_slice(r.left_utf8, r.left_len)? };
         // SAFETY: Caller passes UTF-8 slice for right version.
         let right = unsafe { read_utf8_slice(r.right_utf8, r.right_len)? };
         let cmp = compare_versions(left, right);
-        // SAFETY: `out_cmp` verified non-null.
-        unsafe { ptr::write(out_cmp, cmp) };
-        Ok(())
+        // SAFETY: `out_cmp` was validated non-null and aligned above.
+        unsafe { write_aligned(out_cmp, cmp) }
     })
 }
 
@@ -516,8 +495,8 @@ pub extern "system" fn vn_updater_set_http_hook(
             host.set_http_hook(None);
             return Ok(());
         }
-        // SAFETY: `hook` verified non-null `VnUpdaterHttpHook`.
-        let h = unsafe { ptr::read(hook) };
+        // SAFETY: `read_aligned` verifies `hook` is non-null and aligned.
+        let h = unsafe { read_aligned(hook)? };
         let Some(fetch_fn) = h.fetch_fn else {
             host.set_http_hook(None);
             return Ok(());
@@ -589,14 +568,11 @@ pub extern "system" fn vn_updater_is_approved_update_utf8(
 )]
 pub extern "system" fn vn_updater_get_wake_handle(updater: i64, out_handle: *mut isize) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_handle)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let handle = host.ensure_wake_handle().map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_handle` verified non-null.
-        unsafe { ptr::write(out_handle, handle) };
-        Ok(())
+        // SAFETY: `out_handle` was validated non-null and aligned above.
+        unsafe { write_aligned(out_handle, handle) }
     })
 }
 
@@ -662,7 +638,8 @@ pub extern "system" fn vn_updater_hashes_match_utf8(
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `req` verified non-null and points to caller-owned `VnHashCompareRequest`.
-        let r = unsafe { *req };
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: `read_utf8_slice` validates each pointer for its paired byte length.
         let left = unsafe { read_utf8_slice(r.left_utf8, r.left_len)? };
         // SAFETY: `read_utf8_slice` validates `r.right_utf8` for `r.right_len` bytes.
@@ -687,18 +664,15 @@ pub extern "system" fn vn_updater_download_raw_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_job_id)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: `read_utf8_slice` validates `req_json` for `req_len` bytes.
         let json_str = unsafe { read_utf8_slice(req_json, req_len)? };
         let req: DownloadRawRequest =
             serde_json::from_str(json_str).map_err(|_| VnStatus::InvalidArg)?;
         let job_id = host.start_download_raw_async(req);
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe { ptr::write(out_job_id, job_id) };
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }
 
@@ -747,8 +721,8 @@ pub extern "system" fn vn_updater_set_signature_hook(
             host.set_signature_hook(None);
             return Ok(());
         }
-        // SAFETY: `hook` verified non-null and points to a caller-owned `VnUpdaterSignatureHook`.
-        let raw = unsafe { *hook };
+        // SAFETY: `read_aligned` verifies `hook` is non-null and aligned.
+        let raw = unsafe { read_aligned(hook)? };
         match raw.verify_fn {
             Some(verify_fn) => {
                 host.set_signature_hook(Some(SignatureTestHook::new(verify_fn, raw.ctx)));
@@ -771,13 +745,10 @@ pub extern "system" fn vn_updater_get_all_releases_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_job_id)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let job_id = host.start_all_releases_async(include_prereleases != 0);
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe { ptr::write(out_job_id, job_id) };
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }

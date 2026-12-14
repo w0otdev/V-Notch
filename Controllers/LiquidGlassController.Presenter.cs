@@ -146,8 +146,10 @@ public sealed partial class LiquidGlassController : IDisposable
         {
             if (_dispatcher.CheckAccess())
                 DisposeGpuPresenterOnDispatcher();
-            else
+            else if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
                 _dispatcher.Invoke(DisposeGpuPresenterOnDispatcher, DispatcherPriority.Send, CancellationToken.None);
+            else
+                _d3dPresenter = null;
         }
         catch
         {

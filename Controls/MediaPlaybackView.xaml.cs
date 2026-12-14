@@ -31,6 +31,14 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
     public MediaPlaybackView()
     {
         InitializeComponent();
+        RefreshLocalization();
+        Loaded += (_, _) =>
+        {
+            Loc.LanguageChanged -= OnLanguageChanged;
+            Loc.LanguageChanged += OnLanguageChanged;
+            RefreshLocalization();
+        };
+        Unloaded += (_, _) => Loc.LanguageChanged -= OnLanguageChanged;
         ProgressBarContainer.LostMouseCapture += ProgressBar_LostMouseCapture;
         IsVisibleChanged += (_, _) =>
         {
@@ -244,10 +252,29 @@ public sealed partial class MediaPlaybackView : UserControl, IDisposable
         PresentPlayback(_viewModel!.IsPlaying);
     }
 
+    private void OnLanguageChanged()
+    {
+        if (_disposed || Dispatcher.HasShutdownStarted) return;
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(OnLanguageChanged));
+            return;
+        }
+        RefreshLocalization();
+    }
+
+    internal void RefreshLocalization()
+    {
+        System.Windows.Automation.AutomationProperties.SetName(PrevButton, Loc.Get("media.previous"));
+        System.Windows.Automation.AutomationProperties.SetName(NextButton, Loc.Get("media.next"));
+        System.Windows.Automation.AutomationProperties.SetName(PlayPauseButton, Loc.Get(_viewModel?.IsPlaying == true ? "media.pause" : "media.play"));
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        Loc.LanguageChanged -= OnLanguageChanged;
         if (_viewModel != null) _viewModel.PropertyChanged -= OnMediaPropertyChanged;
         SetProgressRenderingEnabled(false);
         StopSpringRenderLoop();

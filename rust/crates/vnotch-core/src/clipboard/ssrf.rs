@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::error::VnCoreError;
-use crate::security::paths::local_path_is_unc;
+use crate::security::paths::{is_fully_qualified_windows_path, local_path_is_unc};
 
 use super::classifier::is_regex_word_char;
 
@@ -51,8 +51,8 @@ const fn is_public_ipv6(v6: Ipv6Addr) -> bool {
         return is_public_ipv4([b[12], b[13], b[14], b[15]]);
     }
     (b[0] & 0xE0) == 0x20
-        && !(b[0] == 0x20 && b[1] == 2)
         && !(b[0] == 0x20 && b[1] == 1 && b[2] == 0 && b[3] == 0)
+        && !(b[0] == 0x20 && b[1] == 1 && b[2] == 0x0D && b[3] == 0xB8)
 }
 
 const fn is_public_ipv4(b: [u8; 4]) -> bool {
@@ -65,6 +65,8 @@ const fn is_public_ipv4(b: [u8; 4]) -> bool {
         && !(b[0] == 172 && b[1] >= 16 && b[1] <= 31)
         && !(b[0] == 192 && (b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2))))
         && !(b[0] == 198 && (b[1] == 18 || b[1] == 19))
+        && !(b[0] == 198 && b[1] == 51 && b[2] == 100)
+        && !(b[0] == 203 && b[1] == 0 && b[2] == 113)
 }
 
 /// Returns `true` if `path` targets a Win32/NT device namespace or reserved DOS device name.
@@ -102,12 +104,13 @@ pub fn is_blocked_device_path(path: &str) -> bool {
     false
 }
 
-/// Returns `true` if `path` is a valid non-UNC, non-device local filesystem path.
+/// Returns `true` if `path` is a fully-qualified non-UNC, non-device local filesystem path.
 #[must_use]
 pub fn is_local_import_path(path: &str) -> bool {
     let trimmed = path.trim();
     !trimmed.is_empty()
         && !path.contains('\0')
+        && is_fully_qualified_windows_path(trimmed)
         && !local_path_is_unc(trimmed)
         && !is_blocked_device_path(trimmed)
 }
@@ -404,14 +407,30 @@ mod tests {
         assert!(is_public_ip_bytes(&[8, 8, 8, 8]).unwrap());
         assert!(!is_public_ip_bytes(&[127, 0, 0, 1]).unwrap());
         assert!(!is_public_ip_bytes(&[169, 254, 169, 254]).unwrap());
+        assert!(!is_public_ip_bytes(&[192, 0, 0, 1]).unwrap());
+        assert!(is_public_ip_bytes(&[192, 0, 78, 24]).unwrap());
+        assert!(!is_public_ip_bytes(&[198, 19, 0, 1]).unwrap());
+        assert!(!is_public_ip_bytes(&[198, 51, 100, 1]).unwrap());
+        assert!(is_public_ip_bytes(&[198, 51, 101, 1]).unwrap());
+        assert!(!is_public_ip_bytes(&[203, 0, 113, 1]).unwrap());
+        assert!(is_public_ip_bytes(&[203, 0, 114, 1]).unwrap());
         assert!(
             is_public_ip_bytes(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 8, 8, 8, 8]).unwrap()
+        );
+        assert!(
+            !is_public_ip_bytes(&[0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap()
         );
         assert!(is_public_ip_bytes(&[0; 3]).is_err());
 
         assert!(is_blocked_device_path(r"\\.\PhysicalDrive0"));
         assert!(is_blocked_device_path(r"C:\temp\LPT9:stream"));
         assert!(!is_blocked_device_path(r"C:\temp\com10.txt"));
+        assert!(!is_local_import_path(r"relative\file.txt"));
+        assert!(!is_local_import_path(r"C:relative\file.txt"));
+        assert!(!is_local_import_path(r"\rooted\file.txt"));
+        assert!(is_local_import_path(r"C:\local\file.txt"));
+        assert!(!is_local_import_path(r"\\server\share\file.txt"));
 
         assert_eq!(
             extract_download_url_image("image/png:photo.png:https://example.com/photo.png"),

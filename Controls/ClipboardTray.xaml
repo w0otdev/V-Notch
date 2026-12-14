@@ -6,6 +6,7 @@
  xmlns:vm="clr-namespace:VNotch.ViewModels"
  xmlns:local="clr-namespace:VNotch.Controls"
  xmlns:primitives="clr-namespace:System.Windows.Controls.Primitives;assembly=PresentationFramework"
+ xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options"
  xmlns:svc="clr-namespace:VNotch.Services"
  Focusable="False" Background="Transparent" Foreground="White" PreviewKeyDown="Tray_PreviewKeyDown"
  UseLayoutRounding="False" SnapsToDevicePixels="False" TextOptions.TextFormattingMode="Ideal"
@@ -22,6 +23,7 @@
   <CornerRadius x:Key="TrayRadiusMedium">12</CornerRadius>
   <CornerRadius x:Key="TrayRadiusLarge">12</CornerRadius>
   <SolidColorBrush x:Key="TrayMenuSurfaceBrush" Color="#000000"/>
+  <DropShadowEffect x:Key="CardActionShadow" Color="Black" BlurRadius="4" ShadowDepth="1" Direction="270" Opacity="0.8" RenderingBias="Performance" po:Freeze="True"/>
   <LinearGradientBrush x:Key="TrayMenuRim" StartPoint="0,0" EndPoint="0,1">
    <GradientStop Color="#38FFFFFF" Offset="0"/>
    <GradientStop Color="#16FFFFFF" Offset="0.5"/>
@@ -322,10 +324,7 @@
     <Setter.Value>
      <ControlTemplate TargetType="Button">
       <Grid Background="Transparent" ClipToBounds="True">
-      <Grid x:Name="RootGrid" IsHitTestVisible="False" SnapsToDevicePixels="False" UseLayoutRounding="False" RenderTransformOrigin="0.5,0.5" local:TrayMotion.Angle="0" local:TrayMotion.Scale="1">
-       <Grid.Effect>
-        <DropShadowEffect Color="Black" BlurRadius="4" ShadowDepth="1" Direction="270" Opacity="0.8" RenderingBias="Performance"/>
-       </Grid.Effect>
+      <Grid x:Name="RootGrid" IsHitTestVisible="False" SnapsToDevicePixels="False" UseLayoutRounding="False" RenderTransformOrigin="0.5,0.5" local:TrayMotion.Angle="0" local:TrayMotion.Scale="1" Effect="{StaticResource CardActionShadow}">
        <Grid.RenderTransform>
         <TransformGroup>
          <ScaleTransform x:Name="HoverScale" ScaleX="1.0" ScaleY="1.0"/>

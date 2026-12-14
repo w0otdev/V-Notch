@@ -1,6 +1,5 @@
 //! Async HTTP upstream clients for all 17 synced and fallback lyrics providers.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +19,9 @@ use vnotch_core::lyrics::{
 };
 use vnotch_core::media::youtube::{YoutubeParseKind, parse_youtube_payload};
 
-use super::http_shared::{MAX_TEXT_RESPONSE_BYTES, decode_base64, http_client, read_limited_bytes};
+use super::http_shared::{
+    MAX_TEXT_RESPONSE_BYTES, decode_base64, http_client, is_public_ip_addr, read_limited_bytes,
+};
 use super::lyrics_providers::{
     LyricsCacheEntry, LyricsFetchRequestJson, LyricsSessionHost, SubtitleConfigJson,
     fetch_youtube_subtitles,
@@ -152,11 +153,8 @@ fn is_safe_public_https(url: &Url) -> bool {
     if host.eq_ignore_ascii_case("localhost") || !host.contains('.') {
         return false;
     }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => !v4.is_private() && !v4.is_loopback() && !v4.is_link_local(),
-            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
-        };
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
+        return is_public_ip_addr(ip);
     }
     true
 }

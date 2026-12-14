@@ -13,6 +13,16 @@ namespace VNotch.Controls;
 // Provider and allowance context stay together while the remaining quota animates.
 public sealed class AiQuotaBanner : UserControl
 {
+    private static readonly SolidColorBrush TrackBackgroundBrush = CreateFrozenBrush(Color.FromArgb(64, 255, 255, 255));
+    private static readonly SolidColorBrush TrackBorderBrush = CreateFrozenBrush(Color.FromArgb(40, 0, 0, 0));
+
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
     private readonly StackPanel _rows = new();
     private readonly List<MotionRow> _motionRows = [];
     private int _motionVersion;
@@ -156,8 +166,8 @@ public sealed class AiQuotaBanner : UserControl
             {
                 Height = 7,
                 CornerRadius = new CornerRadius(3.5),
-                Background = new SolidColorBrush(Color.FromArgb(64, 255, 255, 255)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(40, 0, 0, 0)),
+                Background = TrackBackgroundBrush,
+                BorderBrush = TrackBorderBrush,
                 BorderThickness = new Thickness(.5),
                 Margin = new Thickness(0, 10, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center

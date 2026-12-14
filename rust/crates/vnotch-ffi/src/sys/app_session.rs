@@ -272,23 +272,11 @@ fn allocate_unique_recovery_dir(temp_root: &Path, job_id: u64) -> PathBuf {
     }
 }
 
-fn run_install_job_blocking(run: &InstallJobRun<'_>) {
-    let folders = query_known_setup_folders();
-    let recovery_dir = allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id);
-    let _lease = super::app_file_cleanup::CleanupLease::acquire(&recovery_dir);
-    let combined_cancel = AtomicBool::new(
-        run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire),
-    );
-    let mut host = Win32InstallHost {
-        roaming_app_data: folders.roaming_app_data,
-        app_version: run.app_version.to_owned(),
-    };
-    let req = InstallRequest {
-        options: run.options,
-        recovery_dir: &recovery_dir,
-        cancel: Some(&combined_cancel),
-    };
-    let res = execute_install(&req, &mut host, &mut |progress: SetupProgress| {
+fn forward_install_progress<'a>(
+    run: &'a InstallJobRun<'_>,
+    combined_cancel: &'a AtomicBool,
+) -> impl FnMut(SetupProgress) + 'a {
+    move |progress: SetupProgress| {
         if run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire) {
             combined_cancel.store(true, Ordering::Release);
         }
@@ -301,7 +289,33 @@ fn run_install_job_blocking(run: &InstallJobRun<'_>) {
             total_steps: progress.total_steps,
             is_indeterminate: progress.is_indeterminate,
         });
-    });
+    }
+}
+
+fn run_install_job_blocking(run: &InstallJobRun<'_>) {
+    let folders = query_known_setup_folders();
+    let recovery_dir = allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id);
+    let _lease = match super::app_file_cleanup::CleanupLease::acquire(&recovery_dir) {
+        Ok(lease) => lease,
+        Err(err) => {
+            push_install_outcome(run.job_id, Err(err), run.queue);
+            return;
+        }
+    };
+    let combined_cancel = AtomicBool::new(
+        run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire),
+    );
+    let mut host = Win32InstallHost {
+        roaming_app_data: folders.roaming_app_data,
+        app_version: run.app_version.to_owned(),
+    };
+    let req = InstallRequest {
+        options: run.options,
+        recovery_dir: &recovery_dir,
+        cancel: Some(&combined_cancel),
+    };
+    let mut on_progress = forward_install_progress(run, &combined_cancel);
+    let res = execute_install(&req, &mut host, &mut on_progress);
     push_install_outcome(run.job_id, res, run.queue);
 }
 

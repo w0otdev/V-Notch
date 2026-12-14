@@ -33,6 +33,14 @@ public sealed class LiquidGlassGpuSnapshotTests
         Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.Background);
         Assert.Equal((600f, 160f), ReadSize(controller));
 
+        effect.NotchH = 180;
+        Assert.True(controller.UpdateGpuLens(effect, 15, 20));
+        Assert.False(controller.UpdateGpuLens(effect, 15, 20));
+        Assert.True(controller.UpdateGpuLens(effect, 16, 20));
+        effect.NotchW = 620;
+        Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.Background);
+        Assert.Equal((620f, 180f), ReadSize(controller));
+
         effect.NotchW = 800;
         controller.SetGpuMode(false, null);
         Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.Background);

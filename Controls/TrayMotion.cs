@@ -176,7 +176,7 @@ public static class TrayMotion
         if (sender is not Border border) return;
         var property = args.Property == BackgroundProperty ? Border.BackgroundProperty : Border.BorderBrushProperty;
         var previous = border.GetValue(property) as SolidColorBrush;
-        if (args.NewValue is not SolidColorBrush target || previous == null || !border.IsLoaded)
+        if (args.NewValue is not SolidColorBrush target || previous == null || !border.IsLoaded || previous.Color == target.Color)
         { border.SetValue(property, args.NewValue); return; }
         var brush = new SolidColorBrush(target.Color);
         border.SetValue(property, brush);

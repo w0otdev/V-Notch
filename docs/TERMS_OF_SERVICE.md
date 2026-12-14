@@ -3,7 +3,7 @@
 **Effective date:** October 31, 2026
 **Maintainer:** w0otdev & viper1aa  
 **Project:** https://github.com/w0otdev/V-Notch  
-**Applies to:** official Windows desktop releases and related project materials, subject to the overriding open-source licenses below. The currently described application version is 2.4.0; confirm the version of the actual released binary.
+**Applies to:** Official Windows releases and related project materials, subject to the open-source licenses below. This draft, revised December 12, 2026, describes the v2.6.1 source under development. Available features depend on the installed build.
 
 > **Important:** V-Notch is an independent, free and open-source project, not a paid hosted service. This document does not amend Apache-2.0 or third-party licenses, deprive users of mandatory statutory rights, grant rights to third-party content, or establish an authorization from any media service. No clause guarantees protection against a legal claim.
 
@@ -25,9 +25,15 @@ V-Notch may read local Windows media sessions, window titles or browser media UR
 
 The File Shelf stages references to files and may expose file paths in local settings. Users should keep backups and verify file operations before relying on the tool. Local deletion, uninstall, caches and operating-system backups are not equivalent. Hardware privacy dots provide a convenience indication, not a reliable safety or intrusion-detection guarantee.
 
+**Control Center.** Opening the Network menu can trigger latency checks against the gateway and `1.1.1.1`. Copying the public IP address sends a request to ipify. See [Privacy Policy §4.10](PRIVACY_POLICY.md#410-control-center) for details of these connections and local-only mode.
+
+Change settings only on devices and networks you are authorized to manage. Changing DNS, switching adapters, enabling airplane mode or renewing a DHCP lease can interrupt active connections. Windows may keep the selected settings after you close V-Notch. Internet status, latency and battery readings reflect the information available at the time of the check. Brightness controls depend on monitor and driver support.
+
+**Local translation and summaries.** Models can mistranslate text or omit details from a summary. Check the original before replacing or sharing text. Each model’s license governs use and redistribution of that model.
+
 ## 4. External platforms and content
 
-Optional media artwork, lyrics, subtitles, weather and updates may connect directly to providers including GitHub, YouTube/Google, community Piped/Invidious services, SoundCloud, LRCLIB, lrc mux, Spotify, Musixmatch, ipwho.is and Open-Meteo; see the precise inventory in the Privacy Policy. Their services and content are independently operated; their availability, rights and privacy rules may change. The project is not affiliated with or endorsed by Apple, Microsoft, Spotify, Google/YouTube, SoundCloud or other named providers. Brand names are used only as necessary to identify interoperability and third-party services.
+Optional media artwork, lyrics, subtitles, weather and updates may connect directly to providers including GitHub, YouTube/Google, community Piped/Invidious services, SoundCloud, LRCLIB, BetterLyrics, Genius, Spotify, Musixmatch, ipwho.is and Open-Meteo; see the precise inventory in the Privacy Policy. Their services and content are independently operated; their availability, rights and privacy rules may change. The project is not affiliated with or endorsed by Apple, Microsoft, Spotify, Google/YouTube, SoundCloud or other named providers. Brand names are used only as necessary to identify interoperability and third-party services. When online lyrics are enabled, several providers may receive metadata for the same track even after lyrics appear. See [§4.3](PRIVACY_POLICY.md#43-synced-lyrics).
 
 **Spotify Canvas:** The optional implementation described in the Privacy Policy opens a Spotify login and locally protects a Spotify `sp_dc` session cookie with Windows DPAPI; it uses certain unofficial web/player endpoints and may retrieve a third-party-hosted rotating web-player secret. This description is **not** an assertion that Spotify authorized these methods. Spotify's published terms restrict certain scraping, credential access, unauthorized access and copying. User consent, local encryption and a disclaimer do not replace platform permission. The maintainer must independently establish compliance or disable/remove an unauthorized path before distributing it. Never request that users share their session cookie in an issue. Users may disconnect within the app and can separately revoke sessions using Spotify's account-security options. A service provider may restrict access under its own rules, subject to applicable law.
 

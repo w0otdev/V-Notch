@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -510,29 +510,40 @@ fn write_new_manifest(
     Ok(owned)
 }
 
+static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn write_manifest_atomic(
     install_dir: &Path,
     manifest_path: &Path,
     json: &str,
 ) -> Result<(), VnCoreError> {
-    let tmp = install_dir.join(format!("{MANIFEST_FILE_NAME}.tmp"));
-    let write_res = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
-        f.write_all(json.as_bytes())
-            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
-        f.sync_all()
-            .map_err(|e| VnCoreError::Failure(e.to_string()))?;
-        fs::rename(&tmp, manifest_path).map_err(|e| VnCoreError::Failure(e.to_string()))
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    for _ in 0..8 {
+        let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = install_dir.join(format!(
+            "{MANIFEST_FILE_NAME}.{}.{seq:08x}.tmp",
+            std::process::id()
+        ));
+        let mut f = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(VnCoreError::Failure(err.to_string())),
+        };
+        let write_res = (|| {
+            f.write_all(json.as_bytes())
+                .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+            f.sync_all()
+                .map_err(|e| VnCoreError::Failure(e.to_string()))?;
+            drop(f);
+            fs::rename(&tmp, manifest_path).map_err(|e| VnCoreError::Failure(e.to_string()))
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return write_res;
     }
-    write_res
+    Err(VnCoreError::Failure(
+        "failed to create unique temporary manifest file".to_owned(),
+    ))
 }
 
 fn prune_stale_files(

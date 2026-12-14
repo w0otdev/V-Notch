@@ -130,6 +130,21 @@ public sealed class FirstOpenLatencyTests(ITestOutputHelper output)
     });
 
     [Fact]
+    public void SettingsPreparationWaitsForAnOwnerWindow() => SharedStaTestRunner.RunAsync(async ct =>
+    {
+        await using var fixture = Create();
+        var window = fixture.Window;
+        window.SettingsPreparation.Schedule();
+        Assert.False(window.SettingsPreparation.HasPendingPreparation);
+        Assert.Null(window.SettingsPreparation.Prepared);
+
+        window.Show();
+        window.SettingsPreparation.Schedule();
+        await WpfFrameWaiter.UntilAsync(() => window.SettingsPreparation.Prepared?.Owner == window,
+            "the prepared window belongs to the shown notch", ct);
+    });
+
+    [Fact]
     public void ClosingSettingsDoesNotPrepareAnotherWindowUntilTargetedAgain() => SharedStaTestRunner.RunAsync(async ct =>
     {
         await using var fixture = Create();

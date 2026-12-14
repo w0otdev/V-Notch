@@ -22,6 +22,9 @@ public sealed partial class SettingsApplicationService
             previous.EnableLocalOnlyMode != next.EnableLocalOnlyMode || !string.Equals(previous.ManualCity, next.ManualCity, StringComparison.Ordinal),
             previous.EnableSpotifyCanvas != next.EnableSpotifyCanvas || previous.AllowOnlineCanvas != next.AllowOnlineCanvas ||
             previous.SpotifyCanvasConsentVersion != next.SpotifyCanvasConsentVersion || previous.EnableLocalOnlyMode != next.EnableLocalOnlyMode,
+            previous.EnableYouTubeSubtitles != next.EnableYouTubeSubtitles ||
+            previous.AllowOnlineSubtitles != next.AllowOnlineSubtitles ||
+            previous.EnableLocalOnlyMode != next.EnableLocalOnlyMode ||
             previous.IgnoreYouTubeAutoSubtitles != next.IgnoreYouTubeAutoSubtitles ||
             !string.Equals(previous.SubtitlePriority ?? "", next.SubtitlePriority ?? "", StringComparison.Ordinal));
         // Privacy changes take effect before a feature can start new network work.

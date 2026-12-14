@@ -993,7 +993,6 @@ public sealed class SettingsWindowControlTests
     [InlineData("HideOnExclusiveFullscreenCheck", nameof(NotchSettings.HideOnExclusiveFullscreen))]
     [InlineData("HideOnWindowedFullscreenCheck", nameof(NotchSettings.HideOnWindowedFullscreen))]
     [InlineData("IdleAutoHideCheck", nameof(NotchSettings.EnableIdleAutoHide))]
-    [InlineData("MusicNotifyCheck", nameof(NotchSettings.ShowMusicNotifications))]
     [InlineData("SystemNotifyCheck", nameof(NotchSettings.ShowSystemNotifications))]
     [InlineData("HideCameraCheck", nameof(NotchSettings.HideCamera))]
     [InlineData("TrayTextCheck", nameof(NotchSettings.ClipboardCaptureText))]
@@ -1035,7 +1034,6 @@ public sealed class SettingsWindowControlTests
             nameof(NotchSettings.HideOnExclusiveFullscreen) => settings.HideOnExclusiveFullscreen,
             nameof(NotchSettings.HideOnWindowedFullscreen) => settings.HideOnWindowedFullscreen,
             nameof(NotchSettings.EnableIdleAutoHide) => settings.EnableIdleAutoHide,
-            nameof(NotchSettings.ShowMusicNotifications) => settings.ShowMusicNotifications,
             nameof(NotchSettings.ShowSystemNotifications) => settings.ShowSystemNotifications,
             nameof(NotchSettings.HideCamera) => settings.HideCamera,
             nameof(NotchSettings.ClipboardCaptureText) => settings.ClipboardCaptureText,
@@ -1114,12 +1112,14 @@ public sealed class SettingsWindowControlTests
 
     [Theory]
     [InlineData("WidgetCombo", nameof(NotchSettings.ExpandedWidget))]
+    [InlineData("IdleWidgetCombo", nameof(NotchSettings.IdleWidget))]
     [InlineData("ClockPageStyleCombo", nameof(NotchSettings.ClockPageStyle))]
     public void EveryWidgetOptionSurvivesPreviewAndLocalization(string controlName, string settingName) => SharedStaTestRunner.Run(() =>
     {
         string Read(NotchSettings settings) => settingName switch
         {
             nameof(NotchSettings.ExpandedWidget) => settings.ExpandedWidget,
+            nameof(NotchSettings.IdleWidget) => settings.IdleWidget,
             nameof(NotchSettings.ClockPageStyle) => settings.ClockPageStyle,
             _ => throw new ArgumentOutOfRangeException(nameof(settingName))
         };
@@ -1133,6 +1133,7 @@ public sealed class SettingsWindowControlTests
             Assert.Equal(tag, Read(snapshot));
             fixture.Window.ApplyPreview(snapshot);
             if (controlName == "WidgetCombo") fixture.Window.RepopulateWidgetComboPreservingSelection();
+            else if (controlName == "IdleWidgetCombo") fixture.Window.ApplyLocalization();
             else fixture.Window.RepopulateClockPageStyleComboPreservingSelection();
             Assert.Equal(tag, Assert.IsType<ComboBoxItem>(combo.SelectedItem).Tag);
         }
@@ -2748,12 +2749,15 @@ public sealed class SettingsWindowControlTests
         {
             var preparation = window.PrepareForFirstShowAsync();
             window.ActivatePreparedWindow(settings, snapshotMatches: true, isHotkeyRegistered: true);
+            Assert.Equal(0, window.MainShell.Opacity);
             window.Show();
             await preparation.WaitAsync(ct);
             Assert.True(window.IsVisible);
             Assert.Equal(expectedOpacity, window.Opacity);
             Assert.Equal(expectedActivation, window.ShowActivated);
+            await WpfFrameWaiter.UntilAsync(() => window.MainShell.Opacity > 0, "settings first frame", ct);
             Assert.True(window.HasCompletedFirstShow);
+            Assert.True(window.ShellScale.HasAnimatedProperties);
         }
         finally { window.Close(); }
     });

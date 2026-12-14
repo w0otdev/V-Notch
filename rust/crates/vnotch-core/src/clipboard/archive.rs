@@ -10,6 +10,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime as ZipDateTime, ZipArchive, ZipWriter};
 
 use crate::error::VnCoreError;
+use crate::seam::FileReparseInspector;
+use crate::security::paths::has_blocked_reparse_point;
 
 use super::blob::copy_stream_bounded;
 use super::model::{DEFAULT_MAX_ARCHIVE_EXTRACT_BYTES, DEFAULT_MAX_IMPORT_CONTENTS};
@@ -243,6 +245,18 @@ pub fn extract_archive_directory<R: Read + Seek>(
     max_total_bytes: i64,
     max_entries: i32,
 ) -> Result<i64, VnCoreError> {
+    extract_archive_directory_with_reparse(input, destination, max_total_bytes, max_entries, None)
+}
+
+/// Extracts a ZIP archive while rejecting blocked reparse points in the destination tree.
+pub fn extract_archive_directory_with_reparse<R: Read + Seek>(
+    input: R,
+    destination: &Path,
+    max_total_bytes: i64,
+    max_entries: i32,
+    reparse: Option<&dyn FileReparseInspector>,
+) -> Result<i64, VnCoreError> {
+    reject_blocked_reparse_points(destination, reparse)?;
     fs::create_dir_all(destination)
         .map_err(|e| VnCoreError::Failure(format!("create extract dir: {e}")))?;
     let abs_dest = normalize_dest_prefix(destination)?;
@@ -258,6 +272,7 @@ pub fn extract_archive_directory<R: Read + Seek>(
         root_prefix: &root_prefix,
         max_total_bytes,
         max_entries,
+        reparse,
     };
     for idx in 0..archive.len() {
         total_bytes = extract_archive_entry(&mut archive, idx, &ctx, total_bytes)?;
@@ -270,6 +285,7 @@ struct ExtractContext<'a> {
     root_prefix: &'a str,
     max_total_bytes: i64,
     max_entries: i32,
+    reparse: Option<&'a dyn FileReparseInspector>,
 }
 
 #[allow(
@@ -291,6 +307,7 @@ fn extract_archive_entry<R: Read + Seek>(
         .map_err(|_| VnCoreError::InvalidArg("archive contains invalid UTF-8 entry name"))?
         .into_owned();
     let resolved = resolve_and_validate_entry(ctx, idx, &raw_name, (entry.size(), total_bytes))?;
+    reject_blocked_reparse_points(&resolved, ctx.reparse)?;
     let mtime = entry.last_modified().and_then(zip_datetime_to_system_time);
     if entry.is_dir() || raw_name.ends_with(['/', '\\']) {
         fs::create_dir_all(&resolved)
@@ -363,6 +380,20 @@ fn copy_archive_file_entry<R: Read>(
         let _ = out.set_modified(ts);
     }
     Ok(total_bytes + i64::try_from(written).unwrap_or(i64::MAX))
+}
+
+fn reject_blocked_reparse_points(
+    path: &Path,
+    reparse: Option<&dyn FileReparseInspector>,
+) -> Result<(), VnCoreError> {
+    if let Some(inspector) = reparse
+        && has_blocked_reparse_point(path, inspector)?
+    {
+        return Err(VnCoreError::InvalidArg(
+            "archive destination contains a blocked reparse point",
+        ));
+    }
+    Ok(())
 }
 
 fn zip_datetime_to_system_time(dt: ZipDateTime) -> Option<std::time::SystemTime> {

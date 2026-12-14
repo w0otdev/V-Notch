@@ -1,6 +1,4 @@
-using System.Buffers;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace VNotch.Interop;
 
@@ -12,8 +10,6 @@ internal static unsafe partial class M11Native
     internal const int WakeMessage = 0x8101;
     internal const uint SelectionFlagAutomaticWatching = 1u << 0;
     internal const uint SelectionFlagEnableShiftHook = 1u << 1;
-
-    private const int Utf8StackThreshold = 512;
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct VnTranslationSubmitResult
@@ -410,98 +406,17 @@ internal static unsafe partial class M11Native
         ReadOnlySpan<byte> s2Utf8,
         ReadOnlySpan<byte> s3Utf8);
 
-    internal static T WithUtf8<T>(string? text, Utf8Func<T> callback)
-    {
-        byte[]? rented = null;
-        try
-        {
-            Span<byte> buf = EncodeUtf8(text, ref rented, stackalloc byte[Utf8StackThreshold]);
-            return callback(buf);
-        }
-        finally
-        {
-            if (rented is not null)
-            {
-                ArrayPool<byte>.Shared.Return(rented);
-            }
-        }
-    }
+    internal static T WithUtf8<T>(string? text, Utf8Func<T> callback) =>
+        Utf8Interop.WithUtf8(text, utf8 => callback(utf8));
 
-    internal static T WithUtf8Pair<T>(string? first, string? second, Utf8PairFunc<T> callback)
-    {
-        byte[]? r0 = null;
-        byte[]? r1 = null;
-        try
-        {
-            Span<byte> b0 = EncodeUtf8(first, ref r0, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> b1 = EncodeUtf8(second, ref r1, stackalloc byte[Utf8StackThreshold]);
-            return callback(b0, b1);
-        }
-        finally
-        {
-            ReturnRented(r0);
-            ReturnRented(r1);
-        }
-    }
+    internal static T WithUtf8Pair<T>(string? first, string? second, Utf8PairFunc<T> callback) =>
+        Utf8Interop.WithUtf8Pair(first, second, (a, b) => callback(a, b));
 
-    internal static T WithUtf8Quad<T>(in Utf8Quad inputs, Utf8QuadFunc<T> callback)
-    {
-        byte[]? r0 = null;
-        byte[]? r1 = null;
-        byte[]? r2 = null;
-        byte[]? r3 = null;
-        try
-        {
-            Span<byte> b0 = EncodeUtf8(inputs.S0, ref r0, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> b1 = EncodeUtf8(inputs.S1, ref r1, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> b2 = EncodeUtf8(inputs.S2, ref r2, stackalloc byte[Utf8StackThreshold]);
-            Span<byte> b3 = EncodeUtf8(inputs.S3, ref r3, stackalloc byte[Utf8StackThreshold]);
-            return callback(b0, b1, b2, b3);
-        }
-        finally
-        {
-            ReturnRented(r0);
-            ReturnRented(r1);
-            ReturnRented(r2);
-            ReturnRented(r3);
-        }
-    }
+    internal static T WithUtf8Quad<T>(in Utf8Quad inputs, Utf8QuadFunc<T> callback) =>
+        Utf8Interop.WithUtf8Quad(inputs.S0, inputs.S1, inputs.S2, inputs.S3, (a, b, c, d) => callback(a, b, c, d));
 
-    internal static string CopyOwnedUtf8AndFree(ref VnOwnedBytes owned)
-    {
-        try
-        {
-            ReadOnlySpan<byte> span = owned.AsSpan();
-            return span.IsEmpty ? string.Empty : Encoding.UTF8.GetString(span);
-        }
-        finally
-        {
-            owned.Free();
-        }
-    }
-
-    private static Span<byte> EncodeUtf8(string? text, ref byte[]? rented, Span<byte> stackBuf)
-    {
-        if (string.IsNullOrEmpty(text))
-        {
-            return Span<byte>.Empty;
-        }
-
-        int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
-        Span<byte> buf = maxBytes > stackBuf.Length
-            ? (rented = ArrayPool<byte>.Shared.Rent(maxBytes))
-            : stackBuf;
-        int written = Encoding.UTF8.GetBytes(text, buf);
-        return buf[..written];
-    }
-
-    private static void ReturnRented(byte[]? rented)
-    {
-        if (rented is not null)
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
+    internal static string CopyOwnedUtf8AndFree(ref VnOwnedBytes owned) =>
+        Utf8Interop.CopyOwnedAndFree(ref owned);
 
     internal static (int Status, bool Flag) RunModelStoreFsOp(uint op, string requestJson) =>
         WithUtf8(requestJson, utf8 =>

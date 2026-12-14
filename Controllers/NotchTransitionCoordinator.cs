@@ -20,6 +20,21 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
     private readonly object _lock = new();
     private readonly ShellCoordinatorSafeHandle _coordinator = ShellCoordinatorSafeHandle.Create();
     private bool _isDisposed;
+    private NotchTransitionSnapshot? _snapshot;
+
+    // The private handle changes only through dispatch. Even a rejected request
+    // can update deferred countdown state, so publish every returned snapshot.
+    private (NotchTransitionSnapshot Snapshot, bool Won) DispatchLocked(
+        PlatformShellNative.VnShellDispatchRequest request,
+        out PlatformShellNative.VnTransitionPlanPod plan)
+    {
+        var result = _coordinator.Dispatch(request, out plan);
+        _snapshot = ToManagedSnapshot(result);
+        return (_snapshot, result.Won != 0);
+    }
+
+    private NotchTransitionSnapshot SnapshotLocked =>
+        _snapshot ??= ToManagedSnapshot(_coordinator.GetSnapshot());
 
     public Func<NotchView, string, bool>? CanInitiateTransition { get; set; }
 
@@ -46,7 +61,7 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                         true);
                 }
 
-                return ToManagedSnapshot(_coordinator.GetSnapshot());
+                return SnapshotLocked;
             }
         }
     }
@@ -88,13 +103,12 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return false;
             }
 
-            var preSnap = _coordinator.GetSnapshot();
-            bool isCountdownFlag = preSnap.Ownership == (int)DisplayOwnership.Spotlight
+            bool isCountdownFlag = SnapshotLocked.Ownership == DisplayOwnership.Spotlight
                 ? target == NotchView.Timer && reason.Contains("Countdown", StringComparison.OrdinalIgnoreCase)
                 : string.Equals(reason, "CountdownCompletion", StringComparison.OrdinalIgnoreCase);
 
             uint flags = (isMusic ? 1u : 0u) | (isCountdownFlag ? 2u : 0u);
-            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            var result = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
             {
                 Op = OpRequestView,
                 Flags = flags,
@@ -103,13 +117,13 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 IdArg = 0
             }, out var plan);
 
-            if (pod.Won == 0 || plan.ShouldDispatch == 0)
+            if (!result.Won || plan.ShouldDispatch == 0)
             {
                 return false;
             }
 
             requestArgs = ToEventArgs(plan, reason);
-            newSnapshot = ToManagedSnapshot(pod);
+            newSnapshot = result.Snapshot;
         }
 
         RuntimeLog.Log(LogTag, $"Transition #{requestArgs.TransitionId} requested: {requestArgs.FromView} -> {requestArgs.TargetView} (Shape: {requestArgs.TargetShape}, Reason: {requestArgs.Reason})");
@@ -122,8 +136,8 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return false;
             }
 
-            var current = _coordinator.GetSnapshot();
-            if (current.IsTransitionActive == 0 || current.ActiveTransitionId != requestArgs.TransitionId)
+            var current = SnapshotLocked;
+            if (!current.IsTransitionActive || current.ActiveTransitionId != requestArgs.TransitionId)
             {
                 return false;
             }
@@ -148,12 +162,12 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return 0;
             }
 
-            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            var result = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
             {
                 Op = OpBeginSpotlight
             }, out var plan);
             sessionId = plan.TransitionId;
-            newSnapshot = ToManagedSnapshot(pod);
+            newSnapshot = result.Snapshot;
         }
 
         RuntimeLog.Log(LogTag, $"Spotlight handoff session #{sessionId} started ({reason})");
@@ -173,20 +187,20 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return;
             }
 
-            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            var result = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
             {
                 Op = OpCompleteSpotlight,
                 IdArg = sessionId,
                 Flags = restorePreviousView ? 1u : 0u
             }, out var plan);
 
-            if (pod.Won == 0)
+            if (!result.Won)
             {
                 RuntimeLog.Warn(LogTag, $"CompleteSpotlightHandoff rejected: session #{sessionId}");
                 return;
             }
 
-            newSnapshot = ToManagedSnapshot(pod);
+            newSnapshot = result.Snapshot;
             if (plan.ShouldDispatch != 0)
             {
                 string followUpReason = plan.IsDeferredCountdown != 0
@@ -194,12 +208,12 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                     : "SpotlightHandoffRestoration";
                 if (CanInitiateTransition != null && !CanInitiateTransition((NotchView)plan.TargetView, followUpReason))
                 {
-                    var cancelled = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+                    var cancelled = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
                     {
                         Op = OpCancelTransition,
                         IdArg = plan.TransitionId
                     }, out _);
-                    newSnapshot = ToManagedSnapshot(cancelled);
+                    newSnapshot = cancelled.Snapshot;
                 }
                 else
                 {
@@ -222,7 +236,7 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return 0;
             }
 
-            _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest { Op = OpNextGeneration }, out var plan);
+            DispatchLocked(new PlatformShellNative.VnShellDispatchRequest { Op = OpNextGeneration }, out var plan);
             return plan.TransitionId;
         }
     }
@@ -239,19 +253,19 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return;
             }
 
-            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            var result = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
             {
                 Op = OpNotifyCountdown
             }, out var plan);
 
-            if (pod.Won == 0 || plan.ShouldDispatch == 0)
+            if (!result.Won || plan.ShouldDispatch == 0)
             {
                 return;
             }
 
             if (CanInitiateTransition != null && !CanInitiateTransition((NotchView)plan.TargetView, "CountdownCompletion"))
             {
-                _ = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+                _ = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
                 {
                     Op = OpCancelTransition,
                     IdArg = plan.TransitionId
@@ -259,7 +273,7 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return;
             }
 
-            newSnapshot = ToManagedSnapshot(pod);
+            newSnapshot = result.Snapshot;
             requestArgs = ToEventArgs(plan, "CountdownCompletion");
         }
 
@@ -278,18 +292,18 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return;
             }
 
-            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            var result = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
             {
                 Op = OpCompleteTransition,
                 IdArg = transitionId
             }, out _);
-            if (pod.Won == 0)
+            if (!result.Won)
             {
                 RuntimeLog.Debug(LogTag, () => $"CompleteTransition ignored for stale transition #{transitionId}");
                 return;
             }
 
-            newSnapshot = ToManagedSnapshot(pod);
+            newSnapshot = result.Snapshot;
         }
 
         RuntimeLog.Log(LogTag, $"Transition #{transitionId} completed: View={newSnapshot.CurrentView}, Shape={newSnapshot.ShapeState}");
@@ -307,18 +321,18 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return;
             }
 
-            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            var result = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
             {
                 Op = OpCancelTransition,
                 IdArg = transitionId
             }, out _);
-            if (pod.Won == 0)
+            if (!result.Won)
             {
                 RuntimeLog.Debug(LogTag, () => $"CancelTransition ignored for stale transition #{transitionId}");
                 return;
             }
 
-            newSnapshot = ToManagedSnapshot(pod);
+            newSnapshot = result.Snapshot;
         }
 
         RuntimeLog.Log(LogTag, $"Transition #{transitionId} canceled: {reason}");
@@ -336,13 +350,13 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return;
             }
 
-            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            var result = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
             {
                 Op = OpForceState,
                 View = (int)view,
                 Shape = (int)shape
             }, out _);
-            newSnapshot = ToManagedSnapshot(pod);
+            newSnapshot = result.Snapshot;
         }
 
         RuntimeLog.Warn(LogTag, $"ForceState: View={view}, Shape={shape} ({reason})");
@@ -360,17 +374,17 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return;
             }
 
-            var pod = _coordinator.Dispatch(new PlatformShellNative.VnShellDispatchRequest
+            var result = DispatchLocked(new PlatformShellNative.VnShellDispatchRequest
             {
                 Op = OpSetEffectivelyVisible,
                 Flags = isVisible ? 1u : 0u
             }, out _);
-            if (pod.Won == 0)
+            if (!result.Won)
             {
                 return;
             }
 
-            newSnapshot = ToManagedSnapshot(pod);
+            newSnapshot = result.Snapshot;
         }
 
         RuntimeLog.Log(LogTag, $"Visibility changed to {isVisible} ({reason})");
@@ -405,8 +419,8 @@ public sealed class NotchTransitionCoordinator : INotchNavigation, IDisposable
                 return;
             }
 
-            var current = _coordinator.GetSnapshot();
-            if (current.IsTransitionActive == 0 || current.ActiveTransitionId != requestArgs.TransitionId)
+            var current = SnapshotLocked;
+            if (!current.IsTransitionActive || current.ActiveTransitionId != requestArgs.TransitionId)
             {
                 return;
             }

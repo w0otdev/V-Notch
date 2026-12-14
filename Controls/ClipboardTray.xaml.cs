@@ -764,9 +764,20 @@ public sealed partial class ClipboardTray : UserControl, IDisposable
 
     private void ReleaseAllCards()
     {
+        CancelThumbnailLoads();
         ReleaseCardPreviews();
         for (int i = 0; i < _cards.Count; i++)
-            ReleaseRemovedCard(_cards[i]);
+        {
+            var card = _cards[i];
+            card.IsMenuOpen = false;
+            MenuHistory.Forget(card);
+            if (ReferenceEquals(_detailCard, card) || _groupEntryId == card.Entry.Id)
+                CloseDetails();
+        }
+        _selection.Reset();
+        _pressedCard = null;
+        _dragStart = null;
+        _copyOnRelease = false;
         _cards.Clear();
     }
 

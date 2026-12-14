@@ -1,5 +1,7 @@
 //! Narrow boundary seam traits connecting `vnotch-core` to OS I/O, external ML DLLs, and test fakes.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::error::VnCoreError;
@@ -20,6 +22,29 @@ pub trait FileReparseInspector: Send + Sync {
     /// # Errors
     /// Returns `VnCoreError::Failure` on OS inspection failure other than not-found.
     fn inspect_entry(&self, path: &Path) -> Result<Option<FileEntryMeta>, VnCoreError>;
+
+    /// Removes one already-validated entry without following a blocked reparse point.
+    ///
+    /// The Windows implementation overrides this with a handle-based delete. Test fakes and
+    /// platform-neutral callers use the standard-library fallback.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::Failure`] if removal fails for reasons other than `NotFound`.
+    fn remove_entry(&self, path: &Path, is_directory: bool) -> Result<(), VnCoreError> {
+        let result = if is_directory {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(VnCoreError::Failure(format!(
+                "remove {}: {err}",
+                path.display()
+            ))),
+        }
+    }
 }
 
 /// Time source seam for deterministic scheduling, timers, and timeline tests.

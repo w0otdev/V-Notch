@@ -39,7 +39,8 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
     private readonly SettingsStoreSafeHandle _store;
     private readonly Lock _saveGate = new();
     private readonly Channel<SaveWorkItem> _saveChannel = Channel.CreateBounded<SaveWorkItem>(
-        new BoundedChannelOptions(32) { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
+        new BoundedChannelOptions(32) { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
+    private int _pendingAdmissions;
     private Task? _saveWorkerTask;
     private volatile bool _disposed;
 
@@ -97,18 +98,30 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
         lock (_saveGate)
         {
             ThrowIfDisposed();
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var item = new SaveWorkItem(settings.Clone(), keepExistingBackup, completion);
             _saveWorkerTask ??= Task.Run(ProcessSaveQueueAsync);
-            // Reserve capacity before cloning. Holding the producer gate keeps the snapshot
-            // at call time and lets the independent reader drain a saturated queue.
-            if (!_saveChannel.Writer.WaitToWriteAsync().AsTask().GetAwaiter().GetResult() ||
-                !_saveChannel.Writer.TryWrite(new SaveWorkItem(settings.Clone(), keepExistingBackup, tcs)))
-            {
-                throw new ObjectDisposedException(nameof(SettingsService));
-            }
-
-            return tcs.Task;
+            _pendingAdmissions++;
+            return EnqueueSaveAsync(item);
         }
+    }
+
+    private async Task EnqueueSaveAsync(SaveWorkItem item)
+    {
+        try
+        {
+            await _saveChannel.Writer.WriteAsync(item).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_saveGate)
+            {
+                _pendingAdmissions--;
+                if (_disposed && _pendingAdmissions == 0) _saveChannel.Writer.TryComplete();
+            }
+        }
+
+        await item.Completion.Task.ConfigureAwait(false);
     }
 
     private async Task ProcessSaveQueueAsync()
@@ -130,8 +143,11 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
         }
     }
 
-    private void Save(NotchSettings settings, bool keepExistingBackup) =>
-        ExecuteSave(SettingsStoreSafeHandle.OpSaveSync, settings, keepExistingBackup, allowDuringDispose: false);
+    private void Save(NotchSettings settings, bool keepExistingBackup)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        ExecuteSave(SettingsStoreSafeHandle.OpSaveSync, settings.Clone(), keepExistingBackup, allowDuringDispose: false);
+    }
 
     private void ExecuteSave(uint op, NotchSettings settings, bool keepExistingBackup, bool allowDuringDispose)
     {
@@ -178,9 +194,15 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             return;
         }
 
-        await drain.ConfigureAwait(false);
-        _store.Dispose();
-        GC.SuppressFinalize(this);
+        try
+        {
+            await drain.ConfigureAwait(false);
+        }
+        finally
+        {
+            _store.Dispose();
+            GC.SuppressFinalize(this);
+        }
     }
 
     public void Dispose()
@@ -191,8 +213,48 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             return;
         }
 
-        drain.GetAwaiter().GetResult();
-        _store.Dispose();
+        bool drainCompleted = drain.IsCompleted;
+        if (!drainCompleted)
+        {
+            try
+            {
+                drainCompleted = drain.Wait(TimeSpan.FromSeconds(5));
+                if (!drainCompleted)
+                {
+                    RuntimeLog.Warn("SETTINGS", "Timed out waiting for queued settings saves during dispose.");
+                }
+            }
+            catch (AggregateException ex)
+            {
+                RuntimeLog.Error("SETTINGS", ex.GetBaseException(), "Queued settings save failed during dispose");
+                drainCompleted = true;
+            }
+        }
+        if (drainCompleted)
+        {
+            if (drain.IsFaulted && drain.Exception is { } fault)
+            {
+                RuntimeLog.Error("SETTINGS", fault.GetBaseException(), "Queued settings save failed during dispose");
+            }
+
+            _store.Dispose();
+        }
+        else
+        {
+            _ = drain.ContinueWith(
+                completed =>
+                {
+                    if (completed.IsFaulted && completed.Exception is { } fault)
+                    {
+                        RuntimeLog.Error("SETTINGS", fault.GetBaseException(), "Queued settings save failed after dispose");
+                    }
+
+                    _store.Dispose();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
         GC.SuppressFinalize(this);
     }
 
@@ -206,7 +268,7 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             }
 
             _disposed = true;
-            _saveChannel.Writer.TryComplete();
+            if (_pendingAdmissions == 0) _saveChannel.Writer.TryComplete();
             return _saveWorkerTask ?? Task.CompletedTask;
         }
     }
@@ -220,9 +282,10 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
 
         ArgumentNullException.ThrowIfNull(settings);
         ThrowIfDisposed();
-        SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(settings);
+        NotchSettings snapshot = settings.Clone();
+        SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(snapshot);
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(
-            new ExportPayloadDto(settings, AppVersion.Current, DateTime.UtcNow.ToString("o"), filePath),
+            new ExportPayloadDto(snapshot, AppVersion.Current, DateTime.UtcNow.ToString("o"), filePath),
             SettingsStoreSafeHandle.FfiJsonOptions);
         int status = _store.TryExecuteCommand(SettingsStoreSafeHandle.OpExportString, payload, out _);
         if (status != 0) throw new IOException($"Settings export failed with native status {status}.");
@@ -232,9 +295,10 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
     {
         ArgumentNullException.ThrowIfNull(settings);
         ThrowIfDisposed();
-        SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(settings);
+        NotchSettings snapshot = settings.Clone();
+        SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(snapshot);
         byte[] payloadUtf8 = JsonSerializer.SerializeToUtf8Bytes(
-            new ExportPayloadDto(settings, AppVersion.Current, DateTime.UtcNow.ToString("o")),
+            new ExportPayloadDto(snapshot, AppVersion.Current, DateTime.UtcNow.ToString("o")),
             SettingsStoreSafeHandle.FfiJsonOptions);
         int rc = _store.TryExecuteCommand(SettingsStoreSafeHandle.OpExportString, payloadUtf8, out string respJson);
         NativeResult.RequireSuccess(rc, nameof(SettingsStoreSafeHandle.OpExportString));
@@ -254,8 +318,9 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             throw new ArgumentException("File path cannot be empty", nameof(filePath));
         }
 
-        if (currentSettings != null) SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(currentSettings);
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new ImportPayloadDto("", currentSettings, filePath), SettingsStoreSafeHandle.FfiJsonOptions);
+        NotchSettings? currentSnapshot = currentSettings?.Clone();
+        if (currentSnapshot != null) SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(currentSnapshot);
+        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new ImportPayloadDto("", currentSnapshot, filePath), SettingsStoreSafeHandle.FfiJsonOptions);
         int rc = SettingsStoreSafeHandle.TryExecuteStatelessCommand(SettingsStoreSafeHandle.OpImportString, payload, out string response);
         return ReadImportResponse(rc, response, filePath);
     }
@@ -274,13 +339,14 @@ public sealed class SettingsService : ISettingsService, IAsyncDisposable, IDispo
             throw new InvalidOperationException("Settings payload exceeds maximum allowed size (2 MB).");
         }
 
-        if (currentSettings != null)
+        NotchSettings? currentSnapshot = currentSettings?.Clone();
+        if (currentSnapshot != null)
         {
-            SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(currentSettings);
+            SettingsStoreSafeHandle.SanitizeNonFiniteOptionals(currentSnapshot);
         }
 
         byte[] payloadUtf8 = JsonSerializer.SerializeToUtf8Bytes(
-            new ImportPayloadDto(rawJson, currentSettings),
+            new ImportPayloadDto(rawJson, currentSnapshot),
             SettingsStoreSafeHandle.FfiJsonOptions);
         int rc = SettingsStoreSafeHandle.TryExecuteStatelessCommand(
             SettingsStoreSafeHandle.OpImportString,

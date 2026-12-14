@@ -22,11 +22,6 @@ public partial class SettingsWindow
         PopulateTranslationModelChoices(selected);
         SelectTranslationStore(selected);
         RefreshTranslationModelDetailsCore(refreshChoices: false);
-        if (!_translationHardwareStarted && !IsDeferringBackgroundInitialization)
-        {
-            _translationHardwareStarted = true;
-            DetectTranslationHardwareAsync().SafeFireAndForget("TRANSLATION-HW-DETECT");
-        }
     }
 
     private async Task DetectTranslationHardwareAsync()

@@ -35,6 +35,7 @@ jobs:
         run: python .github/scripts/check_ffi_exports.py
 
       - name: Scan history for secrets (Gitleaks 8.30.1)
+        id: gitleaks
         shell: bash
         run: |
           tool_dir="$RUNNER_TEMP/gitleaks"
@@ -52,7 +53,7 @@ jobs:
             --report-format sarif --report-path artifacts/security/gitleaks.sarif
 
       - name: Retain redacted secret scan evidence
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.gitleaks.outcome != 'skipped' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: secret-scan

@@ -10,6 +10,7 @@ public partial class MainWindow
     private HwndSource? _aiQuotaPreviewSource;
     private uint _aiQuotaPreviewMessage;
     private bool _m05WakeAttached;
+    private bool _sessionDrainQueued;
 
     private void InitializeAiQuotaPreview()
     {
@@ -40,8 +41,11 @@ public partial class MainWindow
         if (message == M05SessionChannel.WakeMessage)
         {
             handled = true;
-            Dispatcher.BeginInvoke(M05SessionChannel.Shared.DrainEvents);
-            Dispatcher.BeginInvoke(M10SessionChannel.Shared.DrainEvents);
+            if (!_sessionDrainQueued)
+            {
+                _sessionDrainQueued = true;
+                Dispatcher.BeginInvoke(DrainSessionEvents);
+            }
             return new IntPtr(1);
         }
 
@@ -52,6 +56,21 @@ public partial class MainWindow
         if (threshold is not (50 or 20) || provider is not (0 or 1)) return IntPtr.Zero;
         Dispatcher.BeginInvoke(() => PreviewAiQuotaNotification((int)threshold, provider == 1 ? "Claude" : "Codex"));
         return new IntPtr(1);
+    }
+
+    private void DrainSessionEvents()
+    {
+        // Partial drains and concurrent producers can post another wake.
+        _sessionDrainQueued = false;
+        if (_cleanedUp) return;
+        try
+        {
+            M05SessionChannel.Shared.DrainEvents();
+        }
+        finally
+        {
+            M10SessionChannel.Shared.DrainEvents();
+        }
     }
 
     private void DisposeAiQuotaPreview()

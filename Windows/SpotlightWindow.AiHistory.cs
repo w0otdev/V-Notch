@@ -37,7 +37,13 @@ public partial class SpotlightWindow
         return null;
     }
 
-    private void LoadAiHistory() => _historyLoadTask = LoadAiHistoryAsync();
+    private bool _historyInitialized;
+
+    private void LoadAiHistory()
+    {
+        _historyInitialized = true;
+        _historyLoadTask = LoadAiHistoryAsync();
+    }
 
     private async Task LoadAiHistoryAsync()
     {
@@ -55,7 +61,11 @@ public partial class SpotlightWindow
             {
                 RestoreChat(chat);
                 _aiDraftToRestore = PopTrailingUnfinishedUserTurn() ?? chat.Draft;
-                if (_aiMode && string.IsNullOrEmpty(SearchBox.Text)) { SearchBox.Text = _aiDraftToRestore; _aiDraftToRestore = null; }
+                if (_aiMode && IsSpotlightOpen && !_isClosing && string.IsNullOrEmpty(SearchBox.Text))
+                {
+                    SearchBox.Text = _aiDraftToRestore;
+                    _aiDraftToRestore = null;
+                }
             }
             RenderAiHistory();
         }
@@ -83,7 +93,9 @@ public partial class SpotlightWindow
             MessageOffset = _messageOffset,
             Provider = _aiConversationProvider,
             Model = _aiConversationModel,
-            Draft = _aiMode ? SearchBox.Text : _aiDraftToRestore ?? "",
+            Draft = _aiMode && (IsSpotlightOpen || _aiDraftToRestore == null)
+                ? SearchBox.Text
+                : _aiDraftToRestore ?? "",
             UpdatedUtc = DateTime.UtcNow
         };
         ObserveChatSaveAsync(_chatSession.SaveAsync(chat), chat).SafeFireAndForget("SPOTLIGHT-CHAT");
@@ -112,10 +124,24 @@ public partial class SpotlightWindow
         if (!_allowClose) SetAiStatus("spotlight.ai.saveError");
     }
 
-    internal async Task FlushPersistenceAsync()
+    private Task? _persistenceFlushTask;
+
+    internal Task FlushPersistenceAsync() => _persistenceFlushTask ??= FlushPersistenceCoreAsync();
+
+    private async Task FlushPersistenceCoreAsync()
     {
-        await _chatSession.FlushAsync().ConfigureAwait(false);
-        await _chatStore.FlushAsync().ConfigureAwait(false);
+        try
+        {
+            await _chatSession.FlushAsync().ConfigureAwait(false);
+            await _chatStore.FlushAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_ownsChatStore && _chatStore is IDisposable disposableStore)
+            {
+                disposableStore.Dispose();
+            }
+        }
     }
 
     private void AiHistory_Click(object sender, RoutedEventArgs e) =>
@@ -307,6 +333,7 @@ public partial class SpotlightWindow
                 _aiHistory.Clear();
                 _messageOffset = 0;
                 _chatId = Guid.NewGuid().ToString("N");
+                _aiDraftToRestore = null;
                 SearchBox.Clear();
                 RenderAiHistory();
             }
@@ -327,6 +354,7 @@ public partial class SpotlightWindow
             await TransitionAiPageAsync(() =>
             {
                 RestoreChat(saved);
+                _aiDraftToRestore = null;
                 SearchBox.Text = PopTrailingUnfinishedUserTurn() ?? saved.Draft;
                 CloseAiHistory();
                 RenderAiHistory();

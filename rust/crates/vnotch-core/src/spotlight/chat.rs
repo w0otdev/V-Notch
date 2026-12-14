@@ -755,16 +755,10 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
     }
 
     fn next_hex_token() -> Result<String, VnCoreError> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes)
             .map_err(|e| VnCoreError::Failure(format!("random token failed: {e}")))?;
-        let mut out = String::with_capacity(32);
-        for b in bytes {
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0F)]));
-        }
-        Ok(out)
+        Ok(crate::encode_hex_lower(&bytes))
     }
 }
 

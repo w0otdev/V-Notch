@@ -12,6 +12,9 @@ namespace VNotch;
 
 public partial class MainWindow
 {
+    private static readonly SolidColorBrush ChargingPluggedAccentBrush = CreateFrozenBrush(Color.FromRgb(0x30, 0xD1, 0x58));
+    private static readonly SolidColorBrush ChargingOnBatteryAccentBrush = CreateFrozenBrush(Color.FromRgb(0xFF, 0x95, 0x00));
+
     private bool? _wasPluggedIn = null;
     private bool _isChargingNotificationVisible = false;
     private int _chargingGlanceToken = 0;
@@ -141,22 +144,22 @@ public partial class MainWindow
 
         ChargingPercentText.Text = battery.GetPercentageText();
 
-        Color accent;
+        SolidColorBrush accentBrush;
         string statusKey;
         if (kind == ChargingGlanceKind.PluggedIn)
         {
             statusKey = battery.IsFullyCharged ? "battery.fullyCharged"
                 : battery.IsCharging ? "battery.charging" : "battery.menu.ac";
-            accent = Color.FromRgb(0x30, 0xD1, 0x58);
+            accentBrush = ChargingPluggedAccentBrush;
         }
         else
         {
             statusKey = "battery.onBattery";
-            accent = Color.FromRgb(0xFF, 0x95, 0x00);
+            accentBrush = ChargingOnBatteryAccentBrush;
         }
         ChargingStatusText.Text = Loc.Get(statusKey);
-        ChargingPercentText.Foreground = new SolidColorBrush(accent);
-        ChargingBatteryFill.Background = new SolidColorBrush(accent);
+        ChargingPercentText.Foreground = accentBrush;
+        ChargingBatteryFill.Background = accentBrush;
 
         if (battery.HasPowerRate && Math.Abs(battery.PowerWatts) >= 0.1)
         {
