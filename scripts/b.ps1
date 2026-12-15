@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [switch]$SelfContained,
-    [switch]$TestSigning
+    [switch]$TestSigning,
+    [ValidatePattern('^[1-9][0-9]*$')][string]$PreparedRunId
 )
 $ErrorActionPreference = 'Stop'
 
@@ -32,8 +33,12 @@ try {
     $requestId = [guid]::NewGuid().ToString('N')
     $testValue = $TestSigning.IsPresent.ToString().ToLowerInvariant()
     Write-Host "Requesting $variant installer from $repository at $head ($policy)."
-    Invoke-CheckedCommand gh @('workflow', 'run', 'release.yml', '--repo', $repository, '--ref', $branch,
+    $workflowArguments = @('workflow', 'run', 'release.yml', '--repo', $repository, '--ref', $branch,
         '-f', "variant=$variant", '-f', "test-signing=$testValue", '-f', "request-id=$requestId", '-f', "expected-sha=$head")
+    if ($PreparedRunId) {
+        $workflowArguments += @('-f', "prepared-run-id=$PreparedRunId")
+    }
+    Invoke-CheckedCommand gh $workflowArguments
 
     # Correlate by a unique run title, not the newest run on a busy branch.
     $deadline = [DateTime]::UtcNow.AddMinutes(2)

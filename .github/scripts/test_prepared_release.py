@@ -135,6 +135,16 @@ class PreparedReleaseTests(unittest.TestCase):
                        "INFORMATIONAL_VERSION": result["informational-version"]}
             restore(signing, prepared, directory / "restored")
 
+    def test_legacy_payload_only_accepts_reviewed_packaging_transition(self):
+        import prepared_release as release
+        source = {"V-Notch-Setup.nsi": release.ORIGINAL_NSIS, "rust/src/lib.rs": "same"}
+        current = {**source, "V-Notch-Setup.nsi": release.SIGNING_NSIS}
+        for path in (None, "rust/src/lib.rs", "V-Notch-Setup.nsi", "V-Notch.csproj", "unrelated.bin"):
+            candidate = current if not path else {**current, path: "other"}
+            with self.subTest(path=path), patch("prepared_release.subprocess.run"), patch(
+                    "prepared_release.git_inputs", side_effect=[source, candidate]):
+                self.assertEqual(path is None, matching_source(release.PREPARED_261))
+
     def test_only_signing_orchestration_can_change_without_rebuilding(self):
         baseline = {"V-Notch.csproj": "version-2.6.1", "App.cs": "app", "rust/src/lib.rs": "native",
                     "V-Notch-Setup.nsi": "packaging", **{path: "old" for path in SIGNING_FILES}}

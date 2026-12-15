@@ -39,12 +39,13 @@ Before signing, SignPath enforces both trusted build system verification (`GitHu
 
 ### Signed Artifacts
 
+The payload and NSIS installer must use product name `V-Notch` and the same full product version from the original application build. The signing job verifies the prepared payload before adding version resources to unsigned copies of the native files. NSIS compresses the signed files directly.
+
 | Artifact | Configuration Slug | Purpose |
 | --- | --- | --- |
 | `V-Notch.exe` | [`initial`](../scripts/SignPath-Payload.xml) | Main V-Notch Windows desktop application |
 | `vnotch_rust.dll` | [`initial`](../scripts/SignPath-Payload.xml) | Native Rust runtime library |
 | `uninstall.exe` | [`initial`](../scripts/SignPath-Payload.xml) | Application uninstaller |
-| `extract-payload.exe` | [`extractor`](../scripts/SignPath-Extractor.xml) | 7-Zip self-extracting payload module (when built on the GitHub-hosted runner) |
 | `V-Notch-Setup.exe`, `V-Notch-Setup-SelfContained.exe` | [`installer`](../scripts/SignPath-Installer.xml) | NSIS release installers (framework-dependent and self-contained) |
 
 - **Post-Signing Verification & Update Integrity:** Before publication, the release workflow runs [`scripts/Assert-SignPathArtifacts.ps1`](../scripts/Assert-SignPathArtifacts.ps1) to confirm valid, timestamped Authenticode signatures with a consistent signer certificate thumbprint across all packaged binaries and installers, writes SHA-256 checksums, and signs separate ECDSA P-256 update manifests in the protected `update-signing` environment.

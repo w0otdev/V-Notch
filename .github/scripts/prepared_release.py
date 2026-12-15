@@ -10,14 +10,25 @@ import shutil
 import subprocess
 
 from ci_reuse import api_get, output
-from reuse_native_artifacts import git_inputs
+from reuse_native_artifacts import SIGNING_FILES, git_inputs
 
 
 DIRECTORY = Path("artifacts/prepared-release")
 METADATA = "prepared-release.json"
 VARIANTS = {"framework-dependent": "V-Notch-Setup.exe", "self-contained": "V-Notch-Setup-SelfContained.exe"}
-SIGNING_FILES = {".github/workflows/release.yml", ".github/scripts/prepared_release.py",
-                 ".github/scripts/test_prepared_release.py"}
+# The original 2.6.1 payload predates the release tooling on master. Permit
+# only the reviewed packaging and maintenance changes for this exact source.
+PREPARED_261 = "c9e0b9c89d98f69586d6277c5c53174d58f4e78a"
+ORIGINAL_NSIS = "100644 blob f3cacdec85d396e9dc02c530e69b2dd0811a3eb6"
+SIGNING_NSIS = "100644 blob 1514d46d5981d1febb867b8da5817bc6084a8ae1"
+REVIEWED_261 = {
+    "V-Notch-Setup.nsi": SIGNING_NSIS,
+    ".github/scripts/release_version.py": "100644 blob 60cc18368fbad44d006372375db587d7462323f9",
+    ".github/scripts/test_release_version.py": "100644 blob 1bdf831126e094247d8bc94feae9b63bb607ec56",
+    ".github/workflows/artifact-cleanup.yml": "100644 blob 58ae3be23e28a8f93b0786721fd238f03544323a",
+    "Tools/Remove-OldActionArtifacts.ps1": "100644 blob 7a59379daa84211b00b549db998935de9f5206b6",
+    ".gitignore": "100644 blob 957c34a2ff57065cf7e0aacf5096bbceb861802c",
+}
 
 
 def identity(env):
@@ -81,11 +92,14 @@ def matching_source(sha):
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         return False
     subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", sha], check=True)
-    # Signing orchestration can be corrected after preparation. Every other
-    # tracked input, including project versions, NSIS and native sources, stays fixed.
-    def inputs(revision):
-        return {path: value for path, value in git_inputs(revision).items() if path not in SIGNING_FILES}
-    return inputs(sha) == inputs("HEAD")
+    original = git_inputs(sha)
+    current = git_inputs("HEAD")
+    if sha == PREPARED_261 and original.get("V-Notch-Setup.nsi") == ORIGINAL_NSIS:
+        for path, approved in REVIEWED_261.items():
+            if current.get(path) == approved:
+                original[path] = approved
+    return all(original.get(path) == current.get(path)
+               for path in (original.keys() | current.keys()) - SIGNING_FILES)
 
 
 def resolve(env, api=api_get, matches=matching_source):

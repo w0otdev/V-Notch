@@ -41,12 +41,13 @@ Trước khi ký, SignPath thực hiện xác minh đồng thời hệ thống b
 
 ### Các tệp được ký
 
+Các tệp trong gói ký và bộ cài NSIS phải có tên sản phẩm `V-Notch` và cùng phiên bản đầy đủ của bản dựng ứng dụng gốc. Quy trình ký kiểm tra gói đã lưu trước khi thêm thông tin phiên bản vào bản sao các tệp native chưa ký. NSIS nén trực tiếp các tệp đã ký.
+
 | Tệp thực thi / Thư viện | Slug cấu hình | Mục đích |
 | --- | --- | --- |
 | `V-Notch.exe` | [`initial`](../scripts/SignPath-Payload.xml) | Ứng dụng desktop V-Notch chính trên Windows |
 | `vnotch_rust.dll` | [`initial`](../scripts/SignPath-Payload.xml) | Thư viện runtime Rust native |
 | `uninstall.exe` | [`initial`](../scripts/SignPath-Payload.xml) | Trình gỡ cài đặt ứng dụng |
-| `extract-payload.exe` | [`extractor`](../scripts/SignPath-Extractor.xml) | Mô-đun giải nén 7-Zip SFX (khi có sẵn trên runner GitHub) |
 | `V-Notch-Setup.exe`, `V-Notch-Setup-SelfContained.exe` | [`installer`](../scripts/SignPath-Installer.xml) | Trình cài đặt NSIS phát hành chính thức (bản cần .NET và bản đóng gói sẵn) |
 
 - **Xác minh sau ký và Toàn vẹn cập nhật:** Trước khi công bố, workflow chạy [`scripts/Assert-SignPathArtifacts.ps1`](../scripts/Assert-SignPathArtifacts.ps1) để xác nhận chữ ký Authenticode hợp lệ, có dấu thời gian (timestamp) và trùng khớp thumbprint chứng chỉ trên toàn bộ tệp đóng gói lẫn trình cài đặt; đồng thời tạo mã băm SHA-256 và ký riêng manifest cập nhật bằng ECDSA P-256 trong môi trường được bảo vệ `update-signing`.

@@ -12,10 +12,17 @@ from ci_reuse import JOB_NAMES, OUTPUTS, api_get, output, relevant
 
 
 WORKFLOW = ".github/workflows/ci.yml"
-REUSE_FILES = {WORKFLOW, ".github/workflows/release.yml", ".github/scripts/reuse_native_artifacts.py",
-               ".github/scripts/test_reuse_native_artifacts.py", "scripts/Assert-SignPathArtifacts.ps1",
-               ".github/scripts/test_signpath_artifacts.py", "scripts/Build-SignPathInstaller.ps1",
-               ".github/scripts/prepared_release.py", ".github/scripts/test_prepared_release.py"}
+# These files only run after the native outputs have been built and validated.
+SIGNING_FILES = {
+    ".github/workflows/release.yml", ".github/scripts/prepared_release.py",
+    ".github/scripts/test_prepared_release.py", ".github/scripts/signing_metadata.py",
+    ".github/scripts/test_signpath_artifacts.py", ".github/scripts/test_translation_runtime_build.py",
+    ".github/scripts/reuse_native_artifacts.py", "scripts/Build-SignPathInstaller.ps1",
+    "scripts/SignPath-Payload.xml", "scripts/SignPath-Installer.xml", "scripts/SignPath-Extractor.xml",
+    "scripts/b.ps1", "README.md", "docs/CODE_SIGNING_POLICY.md", "docs/CODE_SIGNING_POLICY_VI.md",
+}
+REUSE_FILES = SIGNING_FILES | {WORKFLOW, "V-Notch-Setup.nsi",
+                               ".github/scripts/test_reuse_native_artifacts.py", "scripts/Assert-SignPathArtifacts.ps1"}
 REUSE_STEPS = {"Resolve reusable native artifacts", "Select native validation outputs"}
 ARTIFACTS = {"tested-native", "tested-native-hooks"}
 TRUSTED_BRANCHES = {"development", "main", "master"}
