@@ -18,7 +18,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('SignPath insta
         type: boolean
         default: false
       prepared-run-id:
-        description: Successful preparation run at this exact commit; skip application and native builds
+        description: Successful preparation run with matching application and native sources
         type: string
       request-id:
         description: Correlation ID supplied by scripts/b.ps1
@@ -272,6 +272,29 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      - name: Stamp native version resources on the verified signing copies
+        if: ${{ !inputs.prepare-only }}
+        shell: pwsh
+        env:
+          PRODUCT_VERSION: ${{ steps.prepared.outputs.informational-version || env.INFORMATIONAL_VERSION }}
+        run: |
+          foreach ($name in 'vnotch_rust.dll', 'uninstall.exe') {
+            $signature = Get-AuthenticodeSignature -LiteralPath "release/$name"
+            if ($signature.Status -ne 'NotSigned') {
+              throw "Expected an unsigned native output before updating metadata for $name."
+            }
+          }
+          python .github/scripts/signing_metadata.py
+          if ($LASTEXITCODE -ne 0) { throw 'Could not prepare native version resources.' }
+          foreach ($name in 'V-Notch.exe', 'uninstall.exe', 'vnotch_rust.dll') {
+            $version = (Get-Item -LiteralPath "release/$name").VersionInfo
+            if ($version.ProductName -cne 'V-Notch' -or $version.ProductVersion -cne $env:PRODUCT_VERSION -or
+                $version.FileVersion -cne $env:WINDOWS_VERSION) {
+              throw "Unexpected signing metadata for $name."
+            }
+          }
+          "PRODUCT_VERSION=$env:PRODUCT_VERSION" >> $env:GITHUB_ENV
+
       - name: Upload unsigned payload
         id: unsigned-payload
         if: ${{ !inputs.prepare-only }}
@@ -295,41 +318,12 @@ jobs:
           project-slug: V-Notch
           signing-policy-slug: ${{ env.SIGNING_POLICY }}
           artifact-configuration-slug: initial
+          parameters: |
+            version: "${{ env.PRODUCT_VERSION }}"
           github-artifact-id: ${{ steps.unsigned-payload.outputs.artifact-id }}
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 1800
           output-artifact-directory: artifacts/signed-payload
-
-      - name: Verify payload and prepare extraction module
-        id: extractor
-        timeout-minutes: 15
-        if: ${{ !inputs.prepare-only }}
-        shell: pwsh
-        run: ./scripts/Build-SignPathInstaller.ps1 -Stage PrepareExtractor
-
-      - name: Upload unsigned extraction module
-        id: unsigned-extractor
-        if: steps.extractor.outputs.extractor == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: unsigned-extractor-${{ matrix.variant }}-${{ github.run_attempt }}
-          path: artifacts/signpath-extractor/extract-payload.exe
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Sign extraction module
-        if: steps.extractor.outputs.extractor == 'true'
-        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: 41dba4b9-216a-4a61-8dc6-e706409c485c
-          project-slug: V-Notch
-          signing-policy-slug: ${{ env.SIGNING_POLICY }}
-          artifact-configuration-slug: extractor
-          github-artifact-id: ${{ steps.unsigned-extractor.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 1800
-          output-artifact-directory: artifacts/signed-extractor
 
       - name: Package signed payload
         if: ${{ !inputs.prepare-only }}
@@ -357,6 +351,8 @@ jobs:
           project-slug: V-Notch
           signing-policy-slug: ${{ env.SIGNING_POLICY }}
           artifact-configuration-slug: installer
+          parameters: |
+            version: "${{ env.PRODUCT_VERSION }}"
           github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 1800
@@ -495,6 +491,7 @@ jobs:
           cat release-assets/*.sha256 > release-assets/checksums.txt
           python .github/scripts/release_version.py --notes "$RELEASE_VERSION" > release-notes.md
           printf '\nRelease %s from commit `%s`.\n\n- `V-Notch-Setup.exe` (requires [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0))\n- `V-Notch-Setup-SelfContained.exe` (runtime bundled)\n- Signed update manifests and SHA256 checksums are attached.\n' "$RELEASE_VERSION" "$HEAD_SHA" >> release-notes.md
+          printf '\n[Code signing policy](https://github.com/w0otdev/V-Notch/blob/master/docs/CODE_SIGNING_POLICY.md)\n' >> release-notes.md
           if [ "$IS_PRERELEASE" = 'true' ]; then
             printf '\nBeta testing build. Enable pre-release updates in Settings to receive these builds.\nBuild: %s\n' "$INFORMATIONAL_VERSION" >> release-notes.md
             gh release create "$RELEASE_TAG" release-assets/* \

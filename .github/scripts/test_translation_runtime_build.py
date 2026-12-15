@@ -31,7 +31,7 @@ class InstallerRuntimeTests(unittest.TestCase):
         script = (ROOT / "scripts/Build-SignPathInstaller.ps1").read_text(encoding="utf-8")
         before_publish, _, after_publish = script.rpartition("& dotnet publish ")
         self.assertRegex(before_publish, r"(?m)^\s*& \(Join-Path \$scriptDir 'Build-TranslationRuntime\.ps1'\) -Root \$repoRoot$")
-        before_signing = after_publish.split("if ($Stage -eq 'PrepareExtractor')", 1)[0]
+        before_signing = after_publish.split("if ($Stage -in @('Package', 'Finalize'))", 1)[0]
         self.assertIn('Join-Path $publishDir "translation/$name"', before_signing)
         for name in RUNTIME_FILES:
             with self.subTest(name=name):

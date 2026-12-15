@@ -193,12 +193,13 @@ Configure these ZIP artifact configurations in SignPath before running the workf
 | Slug | Files to sign |
 | --- | --- |
 | `initial` | Import [SignPath-Payload.xml](scripts/SignPath-Payload.xml): app, DLL and uninstaller |
-| `extractor` | Import [SignPath-Extractor.xml](scripts/SignPath-Extractor.xml) |
 | `installer` | Import [SignPath-Installer.xml](scripts/SignPath-Installer.xml) |
 
-The workflow signs the payload, then the 7-Zip extraction module when available, then the NSIS installer. It verifies timestamped signatures and matching publishers, including the packaged files, before generating checksums. Test certificate trust is temporary and restricted to GitHub-hosted runners; test builds never enter the update-manifest or release-publication jobs.
+Both configurations require the same `version` parameter for each build. The workflow takes the full product version from the original application build, adds Windows version resources to unsigned copies of the tested Rust binaries, signs the payload, and packages it with NSIS LZMA before signing the installer. It verifies timestamped signatures and matching publishers, including the packaged files, before generating checksums. Test certificate trust is temporary and restricted to GitHub-hosted runners; test builds never enter the update-manifest or release-publication jobs.
 
 From `scripts`, run `./b` with Git and an authenticated GitHub CLI (`gh auth login`) available. It requires a clean working tree and a branch already pushed at the same commit. It dispatches `Release Installer`, waits for the build and any required SignPath/environment approvals, and downloads the signed installer, checksums and update manifests to `installers`. Use `./b -SelfContained` to bundle .NET, or `./b -TestSigning` for a test installer stored separately in `installers/test-signing`. These switches can be combined. The workflow must first exist on GitHub's default branch. The script never pushes or publishes a release, and it does not need a local compiler, PFX or SignPath token.
+
+Use the **prepared-run-id** input or pass `-PreparedRunId <run-id>` to `./b` to sign a verified preparation of the selected variant. This reuses the original application and native outputs. A missing, expired or mismatched preparation stops signing.
 
 The same manual options are available under **Actions → Release Installer → Run workflow**. Automatic releases still require the successful CI validation described above. SignPath approval is governed by its signing policy and is not bypassed by the script.
 

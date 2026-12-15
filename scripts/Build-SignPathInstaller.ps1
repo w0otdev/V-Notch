@@ -1,7 +1,7 @@
 # GitHub runner stages separated by SignPath signing requests.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Publish', 'PrepareExtractor', 'Package', 'PackageUnsigned', 'Finalize')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('Publish', 'Package', 'PackageUnsigned', 'Finalize')][string]$Stage,
     [switch]$SelfContained = ($env:BUILD_VARIANT -eq 'self-contained'),
     [switch]$TestSigning = ($env:SIGNING_POLICY -eq 'test-signing'),
     [switch]$LockedRestore,
@@ -14,6 +14,14 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Installer stages must run on GitHub-hosted runners. Use scripts/b.ps1 to request a signed build.'
+}
+
+function Assert-ProductMetadata([string]$Path) {
+    $version = (Get-Item -LiteralPath $Path).VersionInfo
+    if ($version.ProductName -cne 'V-Notch' -or $version.ProductVersion -cne $env:PRODUCT_VERSION -or
+        $version.FileVersion -cne $WindowsVersion) {
+        throw "Unexpected product or version metadata for $Path."
+    }
 }
 
 $scriptDir = $PSScriptRoot
@@ -85,32 +93,11 @@ try {
         return
     }
 
-    if ($Stage -eq 'PrepareExtractor') {
-        foreach ($name in $payloadNames) {
-            Copy-Item -LiteralPath "artifacts/signed-payload/$name" -Destination (Join-Path $publishDir $name) -Force
+    if ($Stage -in @('Package', 'Finalize')) {
+        if (-not $env:PRODUCT_VERSION -or $env:PRODUCT_VERSION -cnotmatch '^[0-9A-Za-z.+-]+$' -or
+            -not $env:PRODUCT_VERSION.StartsWith("$ReleaseVersion+", [StringComparison]::Ordinal)) {
+            throw 'The signing product version must match the prepared or published release.'
         }
-        & $verifyScript -Path $payloadPaths -TestSigning:$TestSigning
-        $programFilesRoot = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
-        $sevenZipDir = Join-Path $programFilesRoot '7-Zip'
-        $sevenZip = Join-Path $sevenZipDir '7z.exe'
-        $extractor = Join-Path $sevenZipDir '7zCon.sfx'
-        $license = Join-Path $sevenZipDir 'License.txt'
-        $hasExtractor = (Test-Path -LiteralPath $sevenZip) -and (Test-Path -LiteralPath $extractor) -and (Test-Path -LiteralPath $license)
-        "extractor=$($hasExtractor.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-        if ($hasExtractor) {
-            New-Item -ItemType Directory -Path artifacts/signpath-extractor, "$publishDir/licenses" -Force | Out-Null
-            Copy-Item -LiteralPath $license -Destination "$publishDir/licenses/7-Zip.txt" -Force
-            $packedPayload = [IO.Path]::GetFullPath('artifacts/signpath-extractor/extract-payload.exe')
-            if (Test-Path -LiteralPath $packedPayload) { Remove-Item -LiteralPath $packedPayload -Force }
-            Push-Location $publishDir
-            try {
-                & $sevenZip a -t7z "-sfx$extractor" -mx=9 -mf=BCJ2 -m0=LZMA2:d=64m -ms=on -mmt=2 -bso0 $packedPayload '.\*'
-                if ($LASTEXITCODE -ne 0) { throw '7-Zip payload compression failed.' }
-            } finally { Pop-Location }
-        } else {
-            Write-Host 'Using NSIS compression; a complete 7-Zip SFX installation is unavailable.'
-        }
-        return
     }
 
     if ($Stage -in @('Package', 'PackageUnsigned')) {
@@ -122,12 +109,13 @@ try {
             foreach ($path in $payloadPaths) {
                 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing prepared payload: $path" }
             }
-        } elseif (Test-Path -LiteralPath 'artifacts/signpath-extractor/extract-payload.exe') {
-            $packedPayload = [IO.Path]::GetFullPath('artifacts/signed-extractor/extract-payload.exe')
-            & $verifyScript -Path ($payloadPaths + @($packedPayload)) -TestSigning:$TestSigning
-            $nsisArguments += "/DPACKED_PAYLOAD=$packedPayload"
         } else {
+            foreach ($name in $payloadNames) {
+                Copy-Item -LiteralPath "artifacts/signed-payload/$name" -Destination (Join-Path $publishDir $name) -Force
+            }
+            foreach ($path in $payloadPaths) { Assert-ProductMetadata $path }
             & $verifyScript -Path $payloadPaths -TestSigning:$TestSigning
+            $nsisArguments += "/DPRODUCT_VERSION=$env:PRODUCT_VERSION"
         }
         if (-not $NsisPath -or -not (Test-Path -LiteralPath $NsisPath -PathType Leaf)) { throw 'A verified NSIS compiler path is required.' }
         New-Item -ItemType Directory -Path installers -Force | Out-Null
@@ -137,6 +125,9 @@ try {
         }
         & $NsisPath @nsisArguments 'V-Notch-Setup.nsi'
         if ($LASTEXITCODE -ne 0) { throw 'NSIS build failed.' }
+        if ($Stage -eq 'Package') {
+            Assert-ProductMetadata 'installers/V-Notch-Setup.exe'
+        }
         if ($Stage -eq 'PackageUnsigned') {
             $out = if ($SelfContained) { 'V-Notch-Setup-SelfContained.exe' } else { 'V-Notch-Setup.exe' }
             New-Item -ItemType Directory -Path artifacts/prepared-release -Force | Out-Null
@@ -150,6 +141,7 @@ try {
     }
 
     Copy-Item -LiteralPath 'artifacts/signed-installer/V-Notch-Setup.exe' -Destination 'installers/V-Notch-Setup.exe' -Force
+    Assert-ProductMetadata 'installers/V-Notch-Setup.exe'
     & $verifyScript -Path ($payloadPaths + @('installers/V-Notch-Setup.exe')) -InstallerPath 'installers/V-Notch-Setup.exe' -TestSigning:$TestSigning
     $out = if ($SelfContained) { 'V-Notch-Setup-SelfContained.exe' } else { 'V-Notch-Setup.exe' }
     if ($SelfContained) { Move-Item -LiteralPath 'installers/V-Notch-Setup.exe' -Destination "installers/$out" -Force }
