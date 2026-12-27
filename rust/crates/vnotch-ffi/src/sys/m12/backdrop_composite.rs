@@ -973,6 +973,10 @@ fn compute_wallpaper_rect(area: RECT) -> RECT {
     }
 }
 
+fn layer_needs_full_print(layer: &WindowLayer, full_content: &[isize]) -> bool {
+    layer.live_wallpaper || full_content.contains(&layer.hwnd)
+}
+
 fn composite_window_layer(
     scratch: &mut Scratch,
     screen: HDC,
@@ -985,7 +989,7 @@ fn composite_window_layer(
     let Some((hit, hw, hh)) = validate_layer_hit(layer, area) else {
         return false;
     };
-    let needs_full = scratch.full_content.contains(&layer.hwnd);
+    let needs_full = layer_needs_full_print(layer, &scratch.full_content);
     if let Some(region) = scratch.window_capture.read_window(
         layer.hwnd,
         (
@@ -1703,7 +1707,7 @@ fn collect_sample_bounds(area: RECT, state: &LayerEnumState, scratch: &Scratch) 
 }
 
 fn is_layer_verified(layer: &WindowLayer, live_overlay: bool, scratch: &Scratch) -> bool {
-    if layer.from_wgc {
+    if layer.from_wgc || layer.live_wallpaper {
         return true;
     }
     if live_overlay {
@@ -1927,5 +1931,33 @@ mod tests {
         assert!(!update_live_capture(&mut live, 101, (7, 8), (false, 3_000)));
         assert!(!update_live_capture(&mut live, 202, (7, 8), (true, 1_000)));
         assert!(!update_live_capture(&mut live, 202, (7, 8), (false, 3_001)));
+    }
+
+    #[test]
+    fn live_wallpaper_layer_forces_full_print_and_stays_verified() {
+        let scratch = Scratch::default();
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let wallpaper = WindowLayer {
+            hwnd: 0x1025E,
+            window: rect,
+            visible: rect,
+            from_wgc: false,
+            live_wallpaper: true,
+            pid: 7320,
+            thread: 1,
+        };
+        assert!(layer_needs_full_print(&wallpaper, &scratch.full_content));
+        assert!(is_layer_verified(&wallpaper, false, &scratch));
+        let normal = WindowLayer {
+            live_wallpaper: false,
+            ..wallpaper
+        };
+        assert!(!layer_needs_full_print(&normal, &scratch.full_content));
+        assert!(!is_layer_verified(&normal, false, &scratch));
     }
 }

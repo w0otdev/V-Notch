@@ -107,7 +107,8 @@ pub fn validate_settings_path(path: &str) -> Result<(), VnCoreError> {
 /// Converts a `NotchSettings` snapshot into the compact [`PerfPresetState`] projection.
 #[must_use]
 pub fn to_perf_preset_state(settings: &NotchSettings) -> PerfPresetState {
-    let is_liquid_glass = settings.notch_style.eq_ignore_ascii_case("liquid-glass");
+    let is_liquid_glass = settings.notch_style.eq_ignore_ascii_case("liquidglass")
+        || settings.notch_style.eq_ignore_ascii_case("liquid-glass");
     let is_high = normalize_process_priority(&settings.process_priority) == PRIORITY_HIGH;
     PerfPresetState {
         auto_animation_fps: settings.auto_animation_fps,
@@ -815,10 +816,24 @@ impl SettingsStoreCore {
             settings_version: CURRENT_SETTINGS_VERSION,
             ..NotchSettings::default()
         };
-        let _ = self.save_internal(&defaults, true, ctx);
+        let warnings = match self.initialize_if_missing(&defaults, ctx) {
+            Ok(true) => Vec::new(),
+            Ok(false) => {
+                // Another process published its settings after the initial existence check.
+                if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+                    return self.load_from_raw(&raw, None, ctx);
+                }
+                self.load_failed = true;
+                vec!["Concurrent settings initialization could not be read".to_owned()]
+            }
+            Err(err) => {
+                self.load_failed = true;
+                vec![format!("Initial settings write failed: {err}")]
+            }
+        };
         StoreLoadResult {
             settings: defaults,
-            warnings: Vec::new(),
+            warnings,
         }
     }
 
@@ -952,6 +967,29 @@ impl SettingsStoreCore {
         keep_existing_backup: bool,
         ctx: &StoreContext<'_>,
     ) -> Result<(), VnCoreError> {
+        self.save_with_policy(settings, Some(keep_existing_backup), ctx)
+            .map(|_| ())
+    }
+
+    /// Publish first-launch settings only if the destination is still absent.
+    /// Returns false when another writer won the race.
+    ///
+    /// # Errors
+    /// Returns an error if path validation, locking, serialization or publication fails.
+    pub fn initialize_if_missing(
+        &mut self,
+        settings: &NotchSettings,
+        ctx: &StoreContext<'_>,
+    ) -> Result<bool, VnCoreError> {
+        self.save_with_policy(settings, None, ctx)
+    }
+
+    fn save_with_policy(
+        &mut self,
+        settings: &NotchSettings,
+        replace_with_backup: Option<bool>,
+        ctx: &StoreContext<'_>,
+    ) -> Result<bool, VnCoreError> {
         if self.load_failed {
             return Err(VnCoreError::Unauthorized(
                 "reload settings before overwriting unreadable data",
@@ -963,6 +1001,14 @@ impl SettingsStoreCore {
             VnCoreError::Unauthorized("settings path blocked by unsafe path or reparse point")
         })?;
         let _guard = ctx.lock.acquire(&self.mutex_name, SAVE_MUTEX_TIMEOUT_MS)?;
+        if replace_with_backup.is_none()
+            && self
+                .settings_path
+                .try_exists()
+                .map_err(|err| VnCoreError::Failure(format!("inspect settings: {err}")))?
+        {
+            return Ok(false);
+        }
 
         let mut to_save = settings.clone_clean();
         to_save.settings_version = to_save.settings_version.max(CURRENT_SETTINGS_VERSION);
@@ -970,19 +1016,22 @@ impl SettingsStoreCore {
         let target = WriteSettingsTarget {
             path_str: &path_str,
             json: &json,
-            keep_existing_backup,
+            keep_existing_backup: replace_with_backup.unwrap_or(false),
         };
-        self.write_and_replace_settings(target, ctx)?;
+        if !self.write_and_replace_settings(target, replace_with_backup.is_none(), ctx)? {
+            return Ok(false);
+        }
         self.cached_stamp = read_file_stamp(&self.settings_path);
         self.cached_settings = Some(to_save);
-        Ok(())
+        Ok(true)
     }
 
     fn write_and_replace_settings(
         &self,
         target: WriteSettingsTarget<'_>,
+        create_only: bool,
         ctx: &StoreContext<'_>,
-    ) -> Result<(), VnCoreError> {
+    ) -> Result<bool, VnCoreError> {
         let tmp_name = format!(
             "{}.{}.tmp",
             target.path_str,
@@ -993,6 +1042,9 @@ impl SettingsStoreCore {
             VnCoreError::Unauthorized("temp settings path blocked by reparse point")
         })?;
         write_and_sync(&tmp_path, target.json.as_bytes())?;
+        if create_only {
+            return self.publish_initial_settings(&tmp_path);
+        }
         if self.settings_path.exists() {
             if target.keep_existing_backup
                 && let Err(err) = self.backup_existing_settings(ctx)
@@ -1010,7 +1062,21 @@ impl SettingsStoreCore {
                 "move temp settings failed: {err}"
             )));
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn publish_initial_settings(&self, source: &Path) -> Result<bool, VnCoreError> {
+        // A hard link publishes a complete file without overwriting a concurrent writer.
+        let result = fs::hard_link(source, &self.settings_path);
+        fs::remove_file(source)
+            .map_err(|err| VnCoreError::Failure(format!("remove initial settings temp: {err}")))?;
+        match result {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(VnCoreError::Failure(format!(
+                "publish initial settings: {err}"
+            ))),
+        }
     }
 
     fn backup_existing_settings(&self, ctx: &StoreContext<'_>) -> Result<(), VnCoreError> {
@@ -1186,9 +1252,18 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), VnCoreError> {
         .create_new(true)
         .open(path)
         .map_err(|e| VnCoreError::Failure(format!("open temp file failed: {e}")))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_data())
-        .map_err(|e| VnCoreError::Failure(format!("write temp file failed: {e}")))
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_data()) {
+        drop(file);
+        fs::remove_file(path).map_err(|cleanup| {
+            VnCoreError::Failure(format!(
+                "write temp file failed: {err}, cleanup failed: {cleanup}"
+            ))
+        })?;
+        return Err(VnCoreError::Failure(format!(
+            "write temp file failed: {err}"
+        )));
+    }
+    Ok(())
 }
 
 fn strip_unreadable_dpapi_fields(
@@ -1827,6 +1902,28 @@ mod tests {
     }
 
     #[test]
+    fn first_write_failure_is_reported_and_a_later_load_can_retry() {
+        let dir = temp_dir("initial-write");
+        let path = dir.join("settings.json");
+        let clock = FakeClock(AtomicU64::new(100));
+        let ctx = StoreContext {
+            protector: &TestProtector,
+            lock: &NoopLock,
+            replacer: &StdReplacer,
+            clock: &clock,
+            inspector: &NoopInspector,
+        };
+        let mut store = SettingsStoreCore::new(&path.to_string_lossy()).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert_ne!(store.load(&ctx).warnings, [] as [String; 0]);
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(store.load(&ctx).warnings, [] as [String; 0]);
+        assert!(path.is_file());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn quarantine_blocked_by_junction_sets_load_failed_and_rejects_save() {
         let clock = FakeClock(AtomicU64::new(100));
         let folder = PathBuf::from(r"C:\vnotch_miri\app");
@@ -1962,6 +2059,36 @@ mod tests {
         );
         verify_reloaded_disk_backup(&backup_file, &initial);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_perf_preset_state_recognizes_liquidglass_and_preserves_skin_on_balanced() {
+        let mut settings = NotchSettings {
+            notch_style: "LiquidGlass".to_owned(),
+            ..NotchSettings::default()
+        };
+        settings.liquid_glass.use_gpu_refraction = false;
+        settings.liquid_glass.use_ultimate_gpu = true;
+        settings.liquid_glass.target_fps = 144;
+
+        let state = to_perf_preset_state(&settings);
+        assert!(state.is_liquid_glass);
+
+        let balanced = apply_preset(crate::perf::presets::PERF_PRESET_BALANCED, state).unwrap();
+        assert!(balanced.is_liquid_glass);
+        apply_perf_preset_state(balanced, &mut settings);
+        assert_eq!(settings.notch_style, "LiquidGlass");
+        assert!(settings.liquid_glass.use_gpu_refraction);
+        assert!(!settings.liquid_glass.use_ultimate_gpu);
+        assert_eq!(settings.liquid_glass.target_fps, 60);
+        assert_eq!(
+            crate::perf::presets::match_preset(to_perf_preset_state(&settings)),
+            crate::perf::presets::PERF_PRESET_BALANCED
+        );
+
+        let eco = apply_preset(PERF_PRESET_ECO, to_perf_preset_state(&settings)).unwrap();
+        apply_perf_preset_state(eco, &mut settings);
+        assert_eq!(settings.notch_style, "default");
     }
 
     fn verify_reloaded_disk_backup(backup_file: &Path, initial: &NotchSettings) {

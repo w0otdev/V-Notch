@@ -3,7 +3,7 @@
 **Ngày hiệu lực:** 31 tháng 10 năm 2026
 **Người duy trì:** w0otdev & viper1aa  
 **Dự án:** https://github.com/w0otdev/V-Notch  
-**Phạm vi:** Các bản phát hành Windows chính thức và tài liệu đi kèm, theo các giấy phép mã nguồn mở áp dụng. Bản thảo cập nhật ngày 12 tháng 12 năm 2026 mô tả mã nguồn v2.6.1 đang phát triển. Tính năng tùy thuộc vào bản đã cài.
+**Phạm vi:** Các bản phát hành Windows chính thức và tài liệu đi kèm, theo các giấy phép mã nguồn mở áp dụng. Bản thảo cập nhật ngày 12 tháng 12 năm 2026 mô tả mã nguồn v2.7.0 đang phát triển. Tính năng tùy thuộc vào bản đã cài.
 
 > **Lưu ý:** V-Notch là dự án mã nguồn mở, miễn phí và độc lập, không phải dịch vụ lưu trữ trả phí. Văn bản này không sửa đổi Apache-2.0 hoặc giấy phép bên thứ ba; không tước quyền luật định bắt buộc; không cấp quyền đối với nội dung của người khác; không chứng minh bất kỳ nền tảng nào đã cho phép tích hợp. Không điều khoản nào bảo đảm ngăn được kiện tụng.
 

@@ -58,6 +58,22 @@ pub struct BgraImageDims {
     pub stride: usize,
 }
 
+fn compute_preview_output_size(
+    (w, h): (u32, u32),
+    opts: PreviewDecodeOptions,
+    (dpi_x, dpi_y): (f64, f64),
+) -> (u32, u32) {
+    let edge = compute_preview_edge(w, h, opts.target_width, opts.target_height);
+    let (scaled_w, scaled_h) = compute_scaled_size(w, h, edge);
+    let (_, _, out_w, out_h) = compute_uniform_to_fill_crop(
+        (scaled_w, scaled_h),
+        (opts.target_width, opts.target_height),
+        dpi_x,
+        dpi_y,
+    );
+    (out_w, out_h)
+}
+
 /// Decodes `encoded` into `BGRA8` preview pixels written into `out_bgra`, returning [`PreviewMetadata`].
 ///
 /// Enforces `<= 65535` dimensions and `<= 256 MP` BEFORE allocating decoded pixel buffers.
@@ -75,34 +91,33 @@ pub fn decode_preview_bgra(
     out_bgra: &mut [u8],
 ) -> Result<PreviewMetadata, VnCoreError> {
     let (dpi_x, dpi_y) = extract_dpi_from_header(encoded);
-    let rgba = decode_rgba_bounded(encoded, MAX_PREVIEW_PIXELS, opts.is_personal)?;
-    let (w, h) = rgba.dimensions();
-    let edge = compute_preview_edge(w, h, opts.target_width, opts.target_height);
-    let (scaled_w, scaled_h) = compute_scaled_size(w, h, edge);
-    let mut scaled = fast_resize_rgba(rgba, (scaled_w, scaled_h), opts.is_personal);
-
-    let (crop_x, crop_y, crop_w, crop_h) = compute_uniform_to_fill_crop(
-        (scaled_w, scaled_h),
-        (opts.target_width, opts.target_height),
-        dpi_x,
-        dpi_y,
-    );
-    let needed_bytes = (crop_w as usize) * (crop_h as usize) * 4;
+    let mut decoded = decode_dynamic_bounded(encoded, MAX_PREVIEW_PIXELS)?;
+    let (w, h) = (decoded.width(), decoded.height());
+    let (out_w, out_h) = compute_preview_output_size((w, h), opts, (dpi_x, dpi_y));
+    let needed_bytes = (out_w as usize) * (out_h as usize) * 4;
     if out_bgra.len() < needed_bytes {
         if opts.is_personal {
-            scaled.as_mut().zeroize();
+            zeroize_dynamic_image(&mut decoded);
         }
         return Err(VnCoreError::BufferTooSmall {
             required: u32::try_from(needed_bytes).unwrap_or(u32::MAX),
         });
     }
-    copy_rgba_crop_to_bgra(&scaled, (crop_x, crop_y, crop_w, crop_h), out_bgra)?;
+    let src_crop = compute_uniform_to_fill_crop(
+        (w, h),
+        (opts.target_width, opts.target_height),
+        dpi_x,
+        dpi_y,
+    );
+    let cropped = crop_decoded_dynamic_image(decoded, src_crop, opts.is_personal)?;
+    let mut scaled = fast_resize_rgba(cropped, (out_w, out_h), opts.is_personal);
+    copy_rgba_crop_to_bgra(&scaled, (0, 0, out_w, out_h), out_bgra)?;
     if opts.is_personal {
         scaled.as_mut().zeroize();
     }
     Ok(PreviewMetadata {
-        width: crop_w as i32,
-        height: crop_h as i32,
+        width: out_w as i32,
+        height: out_h as i32,
         dpi_x,
         dpi_y,
     })
@@ -200,61 +215,94 @@ fn checked_crop_bounds(
     Ok(src_stride)
 }
 
+#[inline]
 #[allow(
     clippy::cast_possible_truncation,
     reason = "2x2 average of u8 values is <= 255"
 )]
-fn box_downsample_2x(img: &image::RgbaImage) -> image::RgbaImage {
-    let src_w = img.width() as usize;
+fn avg_2x2_rgba(top: [u8; 8], bot: [u8; 8]) -> [u8; 4] {
+    std::array::from_fn(|c| {
+        let sum =
+            u16::from(top[c]) + u16::from(top[c + 4]) + u16::from(bot[c]) + u16::from(bot[c + 4]);
+        ((sum + 2) >> 2) as u8
+    })
+}
+
+fn downsample_row0_in_place(buf: &mut [u8], src_stride: usize, out_w: usize) {
+    let (row0, rest) = buf.split_at_mut(src_stride);
+    let row1 = &rest[..out_w * 8];
+    for (x, &bot) in row1.as_chunks::<8>().0.iter().enumerate() {
+        let s = x * 8;
+        let top = [
+            row0[s],
+            row0[s + 1],
+            row0[s + 2],
+            row0[s + 3],
+            row0[s + 4],
+            row0[s + 5],
+            row0[s + 6],
+            row0[s + 7],
+        ];
+        let d = x * 4;
+        row0[d..d + 4].copy_from_slice(&avg_2x2_rgba(top, bot));
+    }
+}
+
+fn box_downsample_2x_in_place(
+    buf: &mut Vec<u8>,
+    (src_w, src_h): (usize, usize),
+    scrub_tail: bool,
+) -> (usize, usize) {
     let out_w = (src_w / 2).max(1);
-    let out_h = (img.height() as usize / 2).max(1);
-    let raw = img.as_raw();
-    let stride = src_w * 4;
-    let mut out = vec![0u8; out_w * out_h * 4];
-    for y in 0..out_h {
-        let row0 = &raw[(y * 2) * stride..(y * 2) * stride + out_w * 8];
-        let row1 = &raw[(y * 2 + 1) * stride..(y * 2 + 1) * stride + out_w * 8];
-        let dst_row = &mut out[y * out_w * 4..(y + 1) * out_w * 4];
-        for ((dst, top), bot) in dst_row
+    let out_h = (src_h / 2).max(1);
+    let src_stride = src_w * 4;
+    let dst_stride = out_w * 4;
+    downsample_row0_in_place(buf, src_stride, out_w);
+    for y in 1..out_h {
+        let r0_start = (y * 2) * src_stride;
+        let (head, tail) = buf.split_at_mut(r0_start);
+        let dst_row = &mut head[y * dst_stride..(y + 1) * dst_stride];
+        let row0 = &tail[..out_w * 8];
+        let row1 = &tail[src_stride..src_stride + out_w * 8];
+        for ((dst, &top), &bot) in dst_row
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
             .zip(row0.as_chunks::<8>().0)
             .zip(row1.as_chunks::<8>().0)
         {
-            for c in 0..4 {
-                let sum = u16::from(top[c])
-                    + u16::from(top[c + 4])
-                    + u16::from(bot[c])
-                    + u16::from(bot[c + 4]);
-                dst[c] = ((sum + 2) >> 2) as u8;
-            }
+            *dst = avg_2x2_rgba(top, bot);
         }
     }
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "out_w/out_h <= MAX_IMAGE_DIM"
-    )]
-    image::RgbaImage::from_raw(out_w as u32, out_h as u32, out).unwrap_or_default()
+    let new_len = out_w * out_h * 4;
+    if scrub_tail {
+        buf[new_len..].zeroize();
+    }
+    buf.truncate(new_len);
+    (out_w, out_h)
 }
 
 fn fast_resize_rgba(
-    mut cur: image::RgbaImage,
+    cur: image::RgbaImage,
     scaled_size: (u32, u32),
     scrub_intermediates: bool,
 ) -> image::RgbaImage {
     let (scaled_w, scaled_h) = scaled_size;
-    while cur.width() >= scaled_w.saturating_mul(2)
-        && cur.height() >= scaled_h.saturating_mul(2)
-        && cur.width() >= 4
-        && cur.height() >= 4
-    {
-        let next = box_downsample_2x(&cur);
-        if scrub_intermediates {
-            cur.as_mut().zeroize();
+    let (mut w, mut h) = cur.dimensions();
+    let mut buf = cur.into_raw();
+    while w >= scaled_w.saturating_mul(2) && h >= scaled_h.saturating_mul(2) && w >= 4 && h >= 4 {
+        let (next_w, next_h) =
+            box_downsample_2x_in_place(&mut buf, (w as usize, h as usize), scrub_intermediates);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "next_w/next_h <= MAX_IMAGE_DIM"
+        )]
+        {
+            w = next_w as u32;
+            h = next_h as u32;
         }
-        cur = next;
     }
+    let mut cur = image::RgbaImage::from_raw(w, h, buf).unwrap_or_default();
     if cur.width() == scaled_w && cur.height() == scaled_h {
         return cur;
     }
@@ -375,11 +423,22 @@ fn crop_decoded_dynamic_image(
             Ok(cropped)
         }
         other => {
-            let converted = other.to_rgba8();
+            let (cx, cy, cw, ch) = crop;
+            let is_full = cx == 0 && cy == 0 && cw == other.width() && ch == other.height();
+            let converted = if is_full {
+                other.to_rgba8()
+            } else {
+                let mut sub = other.crop_imm(cx, cy, cw, ch);
+                let rgba = sub.to_rgba8();
+                if scrub_source {
+                    zeroize_dynamic_image(&mut sub);
+                }
+                rgba
+            };
             if scrub_source {
                 zeroize_dynamic_image(other);
             }
-            crop_rgba_region(converted, crop, scrub_source)
+            Ok(converted)
         }
     }
 }
@@ -894,5 +953,31 @@ mod tests {
             copy_rgba_crop_to_bgra(&img, (0, 0, 4, 4), &mut small_out),
             Err(VnCoreError::BufferTooSmall { required: 64 })
         ));
+    }
+
+    #[test]
+    fn box_downsample_2x_in_place_matches_reference_average() {
+        for (w, h) in [(8usize, 6usize), (9usize, 7usize)] {
+            let src: Vec<u8> = (0..w * h * 4)
+                .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
+                .collect();
+            let mut in_place = src.clone();
+            let (out_w, out_h) = box_downsample_2x_in_place(&mut in_place, (w, h), true);
+            assert_eq!((out_w, out_h), (w / 2, h / 2));
+            assert_eq!(in_place.len(), out_w * out_h * 4);
+            for y in 0..out_h {
+                for x in 0..out_w {
+                    for c in 0..4 {
+                        let p = |px, py| u16::from(src[(py * w + px) * 4 + c]);
+                        let sum = p(x * 2, y * 2)
+                            + p(x * 2 + 1, y * 2)
+                            + p(x * 2, y * 2 + 1)
+                            + p(x * 2 + 1, y * 2 + 1);
+                        let expected = u8::try_from((sum + 2) >> 2).unwrap();
+                        assert_eq!(in_place[(y * out_w + x) * 4 + c], expected);
+                    }
+                }
+            }
+        }
     }
 }

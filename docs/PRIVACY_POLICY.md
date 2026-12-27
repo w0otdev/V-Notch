@@ -4,7 +4,7 @@
 
 **Previous published version:** October 24, 2026
 
-**Scope:** Draft revised December 12, 2026, based on the v2.6.1 source under development. Available features depend on the installed build.
+**Scope:** Draft revised December 12, 2026, based on the v2.7.0 source under development. Available features depend on the installed build.
 
 **Developer:** w0otdev & viper1aa  
 **Contact:** [github.com/w0otdev/V-Notch/issues](https://github.com/w0otdev/V-Notch/issues)  

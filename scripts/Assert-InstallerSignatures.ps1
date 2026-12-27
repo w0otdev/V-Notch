@@ -1,15 +1,32 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$InstallerPath,
-    [string]$CertificateThumbprint
+    [string]$CertificateThumbprint,
+    [switch]$AllowUntrustedRoot
 )
 $ErrorActionPreference = 'Stop'
 
 function Get-ReleaseSigner([string]$Path) {
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
-        -not $signature.TimeStamperCertificate) {
-        throw "A trusted, timestamped Authenticode signature is required on $(Split-Path $Path -Leaf) (status $($signature.Status))."
+    if ($signature.SignatureType -ne 'Authenticode' -or $null -eq $signature.SignerCertificate -or
+        $null -eq $signature.TimeStamperCertificate -or
+        $signature.Status -in @('NotSigned', 'HashMismatch', 'NotSupportedFileFormat')) {
+        throw "A valid, timestamped Authenticode signature is required on $(Split-Path $Path -Leaf) (status $($signature.Status))."
+    }
+    if ($signature.Status -ne 'Valid') {
+        if (-not $AllowUntrustedRoot) {
+            throw "A trusted, timestamped Authenticode signature is required on $(Split-Path $Path -Leaf) (status $($signature.Status))."
+        }
+        $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+        try {
+            $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+            $chain.ChainPolicy.VerificationFlags = [Security.Cryptography.X509Certificates.X509VerificationFlags]::AllowUnknownCertificateAuthority
+            if (-not $chain.Build($signature.SignerCertificate)) {
+                throw "Signing certificate chain validation failed on $(Split-Path $Path -Leaf) (status $($signature.Status))."
+            }
+        } finally {
+            $chain.Dispose()
+        }
     }
     $signature.SignerCertificate.Thumbprint
 }
@@ -24,7 +41,7 @@ $programFilesRoot = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:Pro
 $sevenZip = Join-Path $programFilesRoot '7-Zip/7z.exe'
 if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
     $command = Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $command) { throw 'Install 7-Zip to verify the DLL in the packaged installer.' }
+    if (-not $command) { throw 'Install 7-Zip to verify the packaged binaries in the installer.' }
     $sevenZip = $command.Source
 }
 
@@ -33,10 +50,10 @@ $directory = Join-Path $tempRoot ('vnotch-signatures-' + [guid]::NewGuid().ToStr
 $work = New-Item -ItemType Directory -Path $directory
 try {
     # Read only the exact payload paths used by V-Notch-Setup.nsi. Never run setup.
-    $payloadNames = @('V-Notch.exe', 'uninstall.exe', 'vnotch_rust.dll', 'translation\VNotch.Translation.dll')
+    $payloadNames = @('V-Notch.exe', 'uninstall.exe', 'translation\VNotch.Translation.dll')
     $nsisPayloadDir = Join-Path $directory '$PLUGINSDIR\payload'
     & $sevenZip x -tNsis -y -bso0 "-o$directory" $installer `
-        '$PLUGINSDIR\payload\V-Notch.exe' '$PLUGINSDIR\payload\uninstall.exe' '$PLUGINSDIR\payload\vnotch_rust.dll' '$PLUGINSDIR\payload\translation\VNotch.Translation.dll' '$PLUGINSDIR\extract-payload.exe'
+        '$PLUGINSDIR\payload\V-Notch.exe' '$PLUGINSDIR\payload\uninstall.exe' '$PLUGINSDIR\payload\translation\VNotch.Translation.dll' '$PLUGINSDIR\extract-payload.exe'
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the NSIS installer for signature verification.' }
     $packed = Join-Path $directory '$PLUGINSDIR\extract-payload.exe'
     $verifyRoot = $nsisPayloadDir
@@ -49,7 +66,7 @@ try {
         }
         $verifyRoot = Join-Path $directory 'packed'
         New-Item -ItemType Directory -Path $verifyRoot -Force | Out-Null
-        & $sevenZip x -t7z -y -bso0 "-o$verifyRoot" $packed 'V-Notch.exe' 'uninstall.exe' 'vnotch_rust.dll' 'translation\VNotch.Translation.dll'
+        & $sevenZip x -t7z -y -bso0 "-o$verifyRoot" $packed 'V-Notch.exe' 'uninstall.exe' 'translation\VNotch.Translation.dll'
         if ($LASTEXITCODE -ne 0) { throw 'Could not read the 7-Zip installer payload.' }
     }
     foreach ($name in $payloadNames) {
@@ -57,7 +74,7 @@ try {
         if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) { throw "Packaged $name is missing." }
         if ((Get-ReleaseSigner $binPath) -ne $publisher) { throw "Packaged $name and installer signers differ." }
     }
-    Write-Host 'Verified the installer and packaged V-Notch.exe, uninstall.exe, vnotch_rust.dll, and translation\VNotch.Translation.dll publisher signatures.'
+    Write-Host 'Verified the installer and packaged V-Notch.exe, uninstall.exe, and translation\VNotch.Translation.dll publisher signatures.'
 } finally {
     if ($work.FullName -eq [IO.Path]::GetFullPath($directory) -and $work.Parent.FullName -eq $tempRoot.TrimEnd('\', '/')) {
         Remove-Item -LiteralPath $work.FullName -Recurse -Force

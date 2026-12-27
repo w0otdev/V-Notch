@@ -1,13 +1,25 @@
-"""One release identity shared by both installer variants, manifests and tag."""
+"""One release identity shared by the installer, manifest and tag."""
 
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tomllib
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-import xml.etree.ElementTree as ET
+
+
+def project_version(manifest):
+    data = tomllib.loads(Path(manifest).read_text(encoding="utf-8"))
+    version = (
+        data.get("workspace", {}).get("package", {}).get("version")
+        or data.get("package", {}).get("version")
+        or ""
+    )
+    if not isinstance(version, str):
+        raise ValueError("Cargo.toml version must be a string.")
+    return version.strip()
 
 
 def numeric_version(value, min_components=3):
@@ -40,8 +52,8 @@ def latest_stable_version(repository, token):
     return f"{parts[0]}.{parts[1]}.0" if len(parts) == 2 else version
 
 
-def release_identity(project, branch, run_number, run_attempt, run_id, sha, latest_stable):
-    version = next((node.text.strip() for node in ET.parse(project).findall("./PropertyGroup/Version") if node.text), "")
+def release_identity(manifest, branch, run_number, run_attempt, run_id, sha, latest_stable):
+    version = project_version(manifest)
     parts = numeric_version(version)
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("A full release commit SHA is required.")
@@ -81,19 +93,6 @@ def release_identity(project, branch, run_number, run_attempt, run_id, sha, late
     }
 
 
-def manual_identity(project, request_id, expected_sha, sha, run_id, run_attempt):
-    request_id = request_id or str(run_id)
-    if not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", request_id):
-        raise ValueError("Manual build request ID must contain only letters, digits and hyphens.")
-    if expected_sha and expected_sha != sha:
-        raise ValueError("The branch changed after dispatch; refusing to build a different commit.")
-    version = next((node.text.strip() for node in ET.parse(project).findall("./PropertyGroup/Version") if node.text), "")
-    identity = release_identity(project, "v" + version, run_id, run_attempt, run_id, sha, None)
-    identity["tag"] = "manual-" + request_id
-    identity["eligible"] = "true"
-    return identity
-
-
 def changelog_notes(changelog, version):
     core = version.split("-", 1)[0]
     numeric_version(core)
@@ -112,18 +111,12 @@ def changelog_notes(changelog, version):
 
 
 def main():
-    if sys.argv[1:] == ["--manual"]:
-        identity = manual_identity(
-            Path("V-Notch.csproj"), os.getenv("BUILD_REQUEST_ID", ""), os.getenv("EXPECTED_SHA", ""),
-            os.environ["HEAD_SHA"], os.environ["RELEASE_RUN_ID"], os.environ["RELEASE_RUN_ATTEMPT"],
-        )
-    else:
-        branch = os.environ["RELEASE_BRANCH"]
-        stable = latest_stable_version(os.environ["GH_REPO"], os.environ["GH_TOKEN"]) if branch in ("main", "master") else None
-        identity = release_identity(
-            Path("V-Notch.csproj"), branch, os.environ["RELEASE_RUN_NUMBER"],
-            os.environ["RELEASE_RUN_ATTEMPT"], os.environ["RELEASE_RUN_ID"], os.environ["HEAD_SHA"], stable,
-        )
+    branch = os.environ["RELEASE_BRANCH"]
+    stable = latest_stable_version(os.environ["GH_REPO"], os.environ["GH_TOKEN"]) if branch in ("main", "master") else None
+    identity = release_identity(
+        Path("rust/Cargo.toml"), branch, os.environ["RELEASE_RUN_NUMBER"],
+        os.environ["RELEASE_RUN_ATTEMPT"], os.environ["RELEASE_RUN_ID"], os.environ["HEAD_SHA"], stable,
+    )
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
         for key, value in identity.items():
             stream.write(f"{key}={value}\n")

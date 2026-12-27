@@ -9,6 +9,7 @@ pub mod interaction;
 pub mod optics;
 pub mod policy;
 pub mod refraction;
+pub mod ui_batch;
 
 pub use blur::{
     ExactByteAverage, HorizontalBlurRegion, VerticalBlurRegion, box_blur_horizontal,
@@ -46,6 +47,10 @@ pub use refraction::{
     build_refraction_rows_with_ext, compute_squircle_lut, pack_sample_coord, refract_gather,
     refract_gather_parallel, rounded_rect_edge, rounded_rect_edge_superellipse, smoother01,
     value_noise,
+};
+pub use ui_batch::{
+    DEFAULT_GLOW_FALLOFF, NO_ATLAS, UiBatchBuilder, UiBatchStats, UiDrawBatch, UiPrimitiveInstance,
+    UiPrimitiveKind, srgb_u8_to_f32,
 };
 
 #[cfg(test)]

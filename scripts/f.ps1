@@ -1,27 +1,24 @@
 <#
 .SYNOPSIS
-    Formats C# code in the solution using the repository's .editorconfig.
+    Formats Rust workspace code using rustfmt and optionally runs strict Clippy checks.
 .DESCRIPTION
-    Uses the same dotnet format command as scripts/c.ps1. Can be called from
-    any directory. Does not format XAML, JSON, or PowerShell files.
+    Runs 'cargo fmt --manifest-path rust/Cargo.toml --all' (with '--check' when -Check is set).
+    When -Clippy is specified, also runs 'cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings'.
 .PARAMETER Check
-    Checks formatting without changing files; returns a nonzero exit code on differences.
-.PARAMETER NoRestore
-    Skips package restore when dependencies are already restored.
-.PARAMETER Include
-    Optional files or directories, relative to the repository root.
+    Checks formatting without modifying files; returns a nonzero exit code on differences.
+.PARAMETER Clippy
+    Also runs strict Clippy verification across the Rust workspace.
 .EXAMPLE
     .\scripts\f.ps1
 .EXAMPLE
-    .\scripts\f.ps1 -Check -NoRestore
+    .\scripts\f.ps1 -Check
 .EXAMPLE
-    .\scripts\f.ps1 -Include 'Windows', 'Services/Translation'
+    .\scripts\f.ps1 -Check -Clippy
 #>
 [CmdletBinding()]
 param(
     [switch]$Check,
-    [switch]$NoRestore,
-    [string[]]$Include = @()
+    [switch]$Clippy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,7 +40,8 @@ function Invoke-CapturedNative([scriptblock]$Command) {
 $scriptDir = $PSScriptRoot
 if (-not $scriptDir) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition }
 $repository = Split-Path $scriptDir -Parent
-$formatExitCode = 1
+$manifestPath = Join-Path $repository 'rust\Cargo.toml'
+$exitCode = 1
 
 $gTopLeft = [char]0x256D
 $gBotLeft = [char]0x2570
@@ -58,12 +56,13 @@ $lineRule = ([string]$gHoriz) * 56
 
 Push-Location -LiteralPath $repository
 try {
-    if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
-        throw 'dotnet was not found. Install the .NET SDK specified in global.json.'
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "'cargo' was not found. Install the Rust toolchain specified in rust/rust-toolchain.toml."
     }
 
-    $modeLabel = if ($Check) { 'Verify Only (-Check)' } else { 'Auto-Format Solution' }
+    $modeLabel = if ($Check) { 'Verify Only (-Check)' } else { 'Auto-Format Rust Workspace' }
     $modeColor = if ($Check) { 'Yellow' } else { 'Green' }
+    $totalSteps = if ($Clippy) { 2 } else { 1 }
 
     Write-Host ""
     Write-Host "  $gTopLeft$lineRule" -ForegroundColor DarkCyan
@@ -73,35 +72,16 @@ try {
     Write-Host $modeLabel -ForegroundColor $modeColor
     Write-Host "  $gVert" -ForegroundColor DarkCyan
 
-    $formatArguments = @('format', 'whitespace', (Join-Path $repository 'V-Notch.sln'))
-    if ($Check) { $formatArguments += '--verify-no-changes' }
-    if ($NoRestore -or (Test-Path -LiteralPath (Join-Path $repository 'obj\project.assets.json'))) {
-        $formatArguments += '--no-restore'
-    }
-    if ($Include.Count -eq 0) {
-        $changed = @(Invoke-CapturedNative { & git diff --name-only HEAD -- '*.cs' '*.csproj' '*.props' '*.targets' } |
-            ForEach-Object { "$_" } | Where-Object { $_.Trim() -and (Test-Path -LiteralPath (Join-Path $repository $_.Trim())) })
-        $untracked = @(Invoke-CapturedNative { & git ls-files --others --exclude-standard -- '*.cs' '*.csproj' '*.props' '*.targets' } |
-            ForEach-Object { "$_" } | Where-Object { $_.Trim() -and (Test-Path -LiteralPath (Join-Path $repository $_.Trim())) })
-        $Include = @($changed + $untracked | Select-Object -Unique)
-    }
-    if ($Include.Count -gt 0) {
-        $formatArguments += '--include'
-        $formatArguments += $Include
-    }
+    $fmtArgs = @('fmt', '--manifest-path', $manifestPath, '--all')
+    if ($Check) { $fmtArgs += @('--', '--check') }
 
     Write-Host "  $gBranch$gHoriz " -ForegroundColor DarkCyan -NoNewline
-    Write-Host "[1/1] " -ForegroundColor Cyan -NoNewline
-    Write-Host "Running dotnet format" -ForegroundColor White
-
-    if ($Include.Count -gt 0) {
-        Write-Host "  $gVert     $gArrow " -ForegroundColor DarkCyan -NoNewline
-        Write-Host ("Scope : " + ($Include -join ', ')) -ForegroundColor Gray
-    }
+    Write-Host "[1/$totalSteps] " -ForegroundColor Cyan -NoNewline
+    Write-Host "Running cargo fmt" -ForegroundColor White
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $output = Invoke-CapturedNative { & dotnet @formatArguments }
-    $formatExitCode = $LASTEXITCODE
+    $output = Invoke-CapturedNative { & cargo @fmtArgs }
+    $exitCode = $LASTEXITCODE
     $sw.Stop()
 
     $lines = @($output | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })
@@ -110,24 +90,59 @@ try {
         Write-Host $line.Trim() -ForegroundColor DarkGray
     }
 
-    if ($formatExitCode -eq 0) {
-        $msg = if ($Check) { "Formatting check passed in {0:N2}s." -f $sw.Elapsed.TotalSeconds } else { "Formatting completed in {0:N2}s." -f $sw.Elapsed.TotalSeconds }
-        Write-Host "  $gVert     $gCheck " -ForegroundColor Green -NoNewline
-        Write-Host $msg -ForegroundColor Gray
-        Write-Host "  $gVert" -ForegroundColor DarkCyan
-        Write-Host "  $gBotLeft$lineRule" -ForegroundColor DarkCyan
-        Write-Host "     $gCheck DONE " -ForegroundColor Green -NoNewline
-        Write-Host $msg -ForegroundColor Gray
-        Write-Host ""
-    } else {
+    if ($exitCode -ne 0) {
         Write-Host "  $gVert     $gCross " -ForegroundColor Red -NoNewline
-        Write-Host ("Formatting failed (exit code $formatExitCode).") -ForegroundColor Red
+        Write-Host ("cargo fmt failed (exit code $exitCode).") -ForegroundColor Red
         Write-Host "  $gVert" -ForegroundColor DarkCyan
         Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
+        return
     }
+
+    $fmtMsg = if ($Check) {
+        "Formatting check passed in {0:N2}s." -f $sw.Elapsed.TotalSeconds
+    } else {
+        "Formatting completed in {0:N2}s." -f $sw.Elapsed.TotalSeconds
+    }
+    Write-Host "  $gVert     $gCheck " -ForegroundColor Green -NoNewline
+    Write-Host $fmtMsg -ForegroundColor Gray
+
+    if ($Clippy) {
+        Write-Host "  $gVert" -ForegroundColor DarkCyan
+        Write-Host "  $gBranch$gHoriz " -ForegroundColor DarkCyan -NoNewline
+        Write-Host "[2/$totalSteps] " -ForegroundColor Cyan -NoNewline
+        Write-Host "Running cargo clippy (-D warnings)" -ForegroundColor White
+
+        $clippySw = [System.Diagnostics.Stopwatch]::StartNew()
+        $clippyOut = Invoke-CapturedNative {
+            & cargo clippy --manifest-path $manifestPath --workspace --all-targets -- -D warnings
+        }
+        $exitCode = $LASTEXITCODE
+        $clippySw.Stop()
+
+        if ($exitCode -ne 0) {
+            foreach ($line in @($clippyOut | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Host "  $gVert     " -ForegroundColor DarkCyan -NoNewline
+                Write-Host $line.Trim() -ForegroundColor Red
+            }
+            Write-Host "  $gVert     $gCross " -ForegroundColor Red -NoNewline
+            Write-Host ("cargo clippy failed (exit code $exitCode).") -ForegroundColor Red
+            Write-Host "  $gVert" -ForegroundColor DarkCyan
+            Write-Host "  $gBotLeft$lineRule`n" -ForegroundColor DarkCyan
+            return
+        }
+
+        Write-Host "  $gVert     $gCheck " -ForegroundColor Green -NoNewline
+        Write-Host ("Clippy passed (0 warnings) in {0:N2}s." -f $clippySw.Elapsed.TotalSeconds) -ForegroundColor Gray
+    }
+
+    Write-Host "  $gVert" -ForegroundColor DarkCyan
+    Write-Host "  $gBotLeft$lineRule" -ForegroundColor DarkCyan
+    Write-Host "     $gCheck DONE " -ForegroundColor Green -NoNewline
+    Write-Host $fmtMsg -ForegroundColor Gray
+    Write-Host ""
 }
 finally {
     Pop-Location
 }
 
-exit $formatExitCode
+exit $exitCode

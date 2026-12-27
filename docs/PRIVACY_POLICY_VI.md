@@ -4,7 +4,7 @@
 
 **Bản công bố trước:** 24 tháng 10 năm 2026
 
-**Phạm vi:** Bản thảo cập nhật ngày 12 tháng 12 năm 2026 dựa trên mã nguồn v2.6.1 đang phát triển. Tính năng tùy thuộc vào bản đã cài.
+**Phạm vi:** Bản thảo cập nhật ngày 12 tháng 12 năm 2026 dựa trên mã nguồn v2.7.0 đang phát triển. Tính năng tùy thuộc vào bản đã cài.
 
 **Nhà phát triển:** w0otdev & viper1aa  
 **Liên hệ:** [github.com/w0otdev/V-Notch/issues](https://github.com/w0otdev/V-Notch/issues)  

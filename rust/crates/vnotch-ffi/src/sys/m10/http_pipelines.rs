@@ -125,6 +125,7 @@ struct PinState {
 struct SmtcCommand {
     preferred_session_key: Option<String>,
     preferred_app_id: Option<String>,
+    preferred_track: Option<String>,
     action: TransportAction,
     position_ticks: i64,
     reply: oneshot::Sender<TransportOutcome>,
@@ -424,9 +425,7 @@ impl MediaEngineHost {
                     self.commit_timeline_edge_seek(position_ticks, to_end);
                     Ok(true)
                 }
-                TransportOutcome::BrowserNavigateBack => Ok(self
-                    .uia
-                    .perform_browser_action(BrowserTabAction::NavigateBack)),
+                TransportOutcome::BrowserNavigateBack => self.handle_browser_navigate_back(),
             }
         }
         #[cfg(not(all(windows, not(miri))))]
@@ -437,8 +436,35 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    fn handle_browser_navigate_back(&self) -> Result<bool, VnCoreError> {
+        let snapshot = self.snapshot.read().clone();
+        if super::uia_com::navigate_media_source_back(&snapshot, &self.uia) {
+            return Ok(true);
+        }
+        let rewound = matches!(
+            self.dispatch_smtc_command(TransportAction::Seek, 0)?,
+            TransportOutcome::Handled(true)
+        );
+        if rewound {
+            self.commit_timeline_edge_seek(0, false);
+        }
+        Ok(rewound)
+    }
+
+    #[cfg(all(windows, not(miri)))]
     fn commit_timeline_edge_seek(&self, position_ticks: i64, to_end: bool) {
         let now_ticks = current_utc_dotnet_ticks();
+        if to_end {
+            let is_browser = self.snapshot.read().is_browser_session;
+            self.dirty.mark(
+                super::smtc::DIRTY_MEDIA_PROPS
+                    | super::smtc::DIRTY_PLAYBACK
+                    | super::smtc::DIRTY_TIMELINE,
+            );
+            if is_browser {
+                return;
+            }
+        }
         let effective_pos = if to_end {
             position_ticks.max(self.snapshot.read().duration_ticks)
         } else {
@@ -469,14 +495,19 @@ impl MediaEngineHost {
             .as_ref()
             .cloned()
             .ok_or_else(|| VnCoreError::Failure("SMTC worker is not active".to_owned()))?;
-        let (session_key, app_id) = {
+        let (session_key, app_id, track) = {
             let guard = self.snapshot.read();
-            (guard.session_key.clone(), guard.source_app_id.clone())
+            (
+                guard.session_key.clone(),
+                guard.source_app_id.clone(),
+                guard.track.clone(),
+            )
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(SmtcCommand {
             preferred_session_key: (!session_key.is_empty()).then_some(session_key),
             preferred_app_id: (!app_id.is_empty()).then_some(app_id),
+            preferred_track: (!track.is_empty()).then_some(track),
             action,
             position_ticks: pos_ticks,
             reply: reply_tx,
@@ -519,30 +550,20 @@ impl MediaEngineHost {
             if *shutdown.borrow() {
                 break;
             }
-            if self.take_dirty_and_bump_props_seq()
-                && let Ok(sessions) = adapter.collect_sessions().await
-            {
+            let (any_dirty, sessions_dirty) = self.take_dirty_and_bump_props_seq();
+            if any_dirty && let Ok(sessions) = adapter.collect_sessions(sessions_dirty).await {
                 self.reconcile_sessions(&sessions);
             }
             let deadline = self.next_reconcile_deadline();
             tokio::select! {
                 () = self.dirty.notified() => {}
                 () = sleep_until_opt(deadline) => {
-                    if let Ok(sessions) = adapter.collect_sessions().await {
+                    if let Ok(sessions) = adapter.collect_sessions(false).await {
                         self.reconcile_sessions(&sessions);
                     }
                 }
                 Some(cmd) = cmd_rx.recv() => {
-                    let hint = SessionHint {
-                        session_key: cmd.preferred_session_key.as_deref(),
-                        app_id: cmd.preferred_app_id.as_deref(),
-                    };
-                    let outcome = adapter.dispatch_transport(
-                        hint,
-                        cmd.action,
-                        cmd.position_ticks,
-                    ).await;
-                    let _ = cmd.reply.send(outcome);
+                    self.handle_smtc_command(adapter, cmd).await;
                 }
                 _ = shutdown.changed() => break,
             }
@@ -550,13 +571,35 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
-    fn take_dirty_and_bump_props_seq(&self) -> bool {
+    async fn handle_smtc_command(
+        &self,
+        adapter: &mut super::smtc::WinRtSmtcAdapter,
+        cmd: SmtcCommand,
+    ) {
+        let hint = SessionHint {
+            session_key: cmd.preferred_session_key.as_deref(),
+            app_id: cmd.preferred_app_id.as_deref(),
+            track: cmd.preferred_track.as_deref(),
+        };
+        let outcome = adapter
+            .dispatch_transport(hint, cmd.action, cmd.position_ticks)
+            .await;
+        self.dirty.mark(
+            super::smtc::DIRTY_PLAYBACK
+                | super::smtc::DIRTY_TIMELINE
+                | super::smtc::DIRTY_MEDIA_PROPS,
+        );
+        let _ = cmd.reply.send(outcome);
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    fn take_dirty_and_bump_props_seq(&self) -> (bool, bool) {
         let dirty = self.dirty.take_all();
         if (dirty & super::smtc::DIRTY_MEDIA_PROPS) != 0 {
             let mut rec = self.reconcile.lock();
             rec.media_props_seq = rec.media_props_seq.wrapping_add(1);
         }
-        dirty != 0
+        (dirty != 0, (dirty & super::smtc::DIRTY_SESSIONS) != 0)
     }
 
     #[cfg(all(windows, not(miri)))]

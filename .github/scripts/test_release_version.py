@@ -1,25 +1,26 @@
 from pathlib import Path
 import io
 import json
-import re
 import tempfile
 import unittest
-import xml.etree.ElementTree as ET
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from release_version import changelog_notes, latest_stable_version, manual_identity, release_identity
+from release_version import changelog_notes, latest_stable_version, project_version, release_identity
 
 
 class ReleaseVersionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.project = Path(self.temporary.name) / "App.csproj"
-        self.project.write_text("<Project><PropertyGroup><Version>2.0.0</Version></PropertyGroup></Project>", encoding="utf-8")
+        self.manifest = Path(self.temporary.name) / "Cargo.toml"
+        self.write_version("2.0.0")
+
+    def write_version(self, version):
+        self.manifest.write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
 
     def identity(self, branch="main", number="184", attempt="1", run_id="1234567890", sha="a" * 40, latest_stable="2.0.0"):
-        return release_identity(self.project, branch, number, attempt, run_id, sha, latest_stable)
+        return release_identity(self.manifest, branch, number, attempt, run_id, sha, latest_stable)
 
     def test_beta_is_next_patch_and_all_assets_share_identity(self):
         for branch in ("main", "master"):
@@ -42,29 +43,9 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual("2.0.0.0", result["windows_version"])
         self.assertEqual("false", result["prerelease"])
 
-    def test_manual_build_keeps_project_version_and_correlates_request(self):
-        result = manual_identity(self.project, "request-123", "a" * 40, "a" * 40, "123456", "1")
-        self.assertEqual("2.0.0", result["version"])
-        self.assertEqual("2.0.0.0", result["windows_version"])
-        self.assertEqual("manual-request-123", result["tag"])
-        self.assertEqual("true", result["eligible"])
-        self.assertIn("sha." + "a" * 40, result["informational_version"])
-
-    def test_manual_build_rejects_changed_source_and_output_injection(self):
-        with self.assertRaisesRegex(ValueError, "branch changed"):
-            manual_identity(self.project, "request-123", "b" * 40, "a" * 40, "123456", "1")
-        for request_id in ("x\neligible=false", "../release", "x" * 65):
-            with self.subTest(request_id=request_id), self.assertRaises(ValueError):
-                manual_identity(self.project, request_id, "", "a" * 40, "123456", "1")
-
-    def test_manual_ui_build_can_use_its_run_id(self):
-        result = manual_identity(self.project, "", "", "a" * 40, "123456", "1")
-        self.assertEqual("manual-123456", result["tag"])
-
-    def test_checkout_contains_release_notes_for_project_version(self):
+    def test_checkout_contains_release_notes_for_workspace_version(self):
         root = Path(__file__).resolve().parents[2]
-        import xml.etree.ElementTree as ET
-        version = ET.parse(root / "V-Notch.csproj").findtext("./PropertyGroup/Version")
+        version = project_version(root / "rust/Cargo.toml")
         notes = changelog_notes(root / "CHANGELOG.md", version)
         self.assertTrue(notes.strip())
         self.assertEqual(notes, changelog_notes(root / "CHANGELOG.md", version + "-beta.1.1"))
@@ -87,7 +68,7 @@ class ReleaseVersionTests(unittest.TestCase):
 
     def test_preparing_stable_keeps_beta_core_until_stable_is_published(self):
         before = self.identity()
-        self.project.write_text("<Project><PropertyGroup><Version>2.0.1</Version></PropertyGroup></Project>", encoding="utf-8")
+        self.write_version("2.0.1")
         prepared = self.identity(number="185")  # main's version bump, stable is still 2.0.0
         self.assertEqual("2.0.1-beta.184.1", before["version"])
         self.assertEqual("2.0.1-beta.185.1", prepared["version"])
@@ -138,31 +119,27 @@ class ReleaseVersionTests(unittest.TestCase):
             with self.subTest(bad_tag=bad_tag), patch("release_version.urlopen", return_value=io.BytesIO(json.dumps(payload | {"tag_name": bad_tag}).encode())), self.assertRaises(ValueError):
                 latest_stable_version("w0otdev/V-Notch", "fixture-token")
 
-        self.project.write_text("<Project><PropertyGroup><Version>2.6.1</Version></PropertyGroup></Project>", encoding="utf-8")
+        self.write_version("2.6.1")
         self.assertEqual("2.6.1-beta.184.1", self.identity(latest_stable="2.6")["version"])
-        self.project.write_text("<Project><PropertyGroup><Version>2.6.0</Version></PropertyGroup></Project>", encoding="utf-8")
+        self.write_version("2.6.0")
         self.assertEqual("2.6.1-beta.184.1", self.identity(latest_stable="2.6")["version"])
-        self.project.write_text("<Project><PropertyGroup><Version>2.5.9</Version></PropertyGroup></Project>", encoding="utf-8")
+        self.write_version("2.5.9")
         with self.assertRaisesRegex(ValueError, "behind the latest stable release"):
             self.identity(latest_stable="2.6")
-        self.project.write_text("<Project><PropertyGroup><Version>2.6</Version></PropertyGroup></Project>", encoding="utf-8")
+        self.write_version("2.6")
         with self.assertRaises(ValueError):
             self.identity(latest_stable=None)
 
 
 class ReleaseDocumentationTests(unittest.TestCase):
-    def test_readme_release_refs_match_the_release_identity(self):
+    def test_readme_documents_local_installer_signing_without_signpath(self):
         root = Path(__file__).resolve().parents[2]
         readme = (root / "README.md").read_text(encoding="utf-8")
-        instructions = readme.split("Build with GitHub Actions", 1)[1].split("</details>", 1)[0]
-        stable = re.search(r"(?i)stable tag[^\n]*?`(v<version>)`", instructions)
-        self.assertIsNotNone(stable, "Document the stable release tag and its version placeholder")
-        project = root / "V-Notch.csproj"
-        version = ET.parse(project).findtext("./PropertyGroup/Version")
-        tag = re.sub(r"<version>", version, stable[1], flags=re.IGNORECASE)
-        identity = release_identity(project, tag, "10", "1", "100", "a" * 40, None)
-        self.assertEqual((tag, "false"), (identity["tag"], identity["prerelease"]))
-        self.assertRegex(instructions, r"(?i)pushes to `main` or `master`[^.]*beta release tag")
+        instructions = readme.split("Build and sign locally", 1)[1].split("</details>", 1)[0]
+        self.assertIn("./b", instructions)
+        self.assertIn("V-Notch-Setup.exe", instructions)
+        self.assertNotIn("signpath", readme.lower())
+        self.assertNotIn("CODE_SIGNING_POLICY", readme)
 
 
 if __name__ == "__main__":

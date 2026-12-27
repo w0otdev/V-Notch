@@ -16,19 +16,19 @@ try {
     function Write-TreeItem { param($Message, $State) Write-Host $Message }
 
     $processName = 'VNotchRunnerProbe_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-    $debugDirectory = Join-Path $temporary 'bin-debug'
+    $devRunDirectory = Join-Path $temporary 'dev-run'
     $installedDirectory = Join-Path $temporary 'installed-copy'
-    New-Item -ItemType Directory -Path $debugDirectory, $installedDirectory | Out-Null
-    $exePath = Join-Path $debugDirectory ($processName + '.exe')
+    New-Item -ItemType Directory -Path $devRunDirectory, $installedDirectory | Out-Null
+    $exePath = Join-Path $devRunDirectory ($processName + '.exe')
     $installedExe = Join-Path $installedDirectory ($processName + '.exe')
-    $source = Join-Path $temporary 'ProcessFixture.cs'
-    Set-Content -LiteralPath $source -Encoding ASCII -Value 'class ProcessFixture { static void Main() { System.Threading.Thread.Sleep(-1); } }'
-    $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    & $compiler /nologo /target:winexe "/out:$exePath" $source
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the dev runner process fixture.' }
-    Copy-Item -LiteralPath $exePath -Destination $installedExe
+    $cmdSource = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    if (-not (Test-Path -LiteralPath $cmdSource -PathType Leaf)) {
+        throw "Windows system binary not found for process fixture: $cmdSource"
+    }
+    Copy-Item -LiteralPath $cmdSource -Destination $exePath
+    Copy-Item -LiteralPath $cmdSource -Destination $installedExe
     foreach ($path in @($exePath, $installedExe)) {
-        $fixture = Start-Process -FilePath $path -WindowStyle Hidden -PassThru
+        $fixture = Start-Process -FilePath $path -ArgumentList '/k' -WindowStyle Hidden -PassThru
         $fixtures += $fixture
         if ($fixture.WaitForExit(100)) { throw 'Dev runner process fixture exited before the check.' }
     }
@@ -36,7 +36,7 @@ try {
     . $processCheck
     foreach ($fixture in $fixtures) {
         if (-not $fixture.WaitForExit(2000)) {
-            throw 'r.ps1 left an old instance outside bin/Debug running.'
+            throw 'r.ps1 left an old instance outside the dev-run directory running.'
         }
     }
     # An already-stopped application is also a valid restart precondition.
@@ -81,7 +81,7 @@ try {
         }
         if (-not $inspectionFailed) { throw 'The runner silently ignored a process ownership error.' }
     }
-    Write-Host 'Dev runner checks passed: debug/installed copies stop; empty, user/session scope and inspection errors are handled.'
+    Write-Host 'Dev runner checks passed: dev-run/installed copies stop; empty, user/session scope and inspection errors are handled.'
 } finally {
     foreach ($fixture in $fixtures) {
         try {

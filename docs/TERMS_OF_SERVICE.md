@@ -3,7 +3,7 @@
 **Effective date:** October 31, 2026
 **Maintainer:** w0otdev & viper1aa  
 **Project:** https://github.com/w0otdev/V-Notch  
-**Applies to:** Official Windows releases and related project materials, subject to the open-source licenses below. This draft, revised December 12, 2026, describes the v2.6.1 source under development. Available features depend on the installed build.
+**Applies to:** Official Windows releases and related project materials, subject to the open-source licenses below. This draft, revised December 12, 2026, describes the v2.7.0 source under development. Available features depend on the installed build.
 
 > **Important:** V-Notch is an independent, free and open-source project, not a paid hosted service. This document does not amend Apache-2.0 or third-party licenses, deprive users of mandatory statutory rights, grant rights to third-party content, or establish an authorization from any media service. No clause guarantees protection against a legal claim.
 

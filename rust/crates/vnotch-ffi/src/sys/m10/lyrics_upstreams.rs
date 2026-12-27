@@ -244,7 +244,7 @@ async fn resolve_structured_or_redirect(
     bytes: &[u8],
     meta: Option<LyricsLookupMeta<'_>>,
 ) -> ProviderOutcome {
-    // Raw lyrics are trusted only after an exact catalog/track-ID lookup.
+    // Reject direct responses whose embedded track metadata contradicts the requested track.
     if meta.is_some_and(|meta| !lyrics_payload_matches(bytes, meta)) {
         return ProviderOutcome::Miss;
     }
@@ -1121,7 +1121,7 @@ mod tests {
     ];
 
     #[test]
-    fn direct_providers_reject_unverified_or_mismatched_identity() {
+    fn direct_providers_reject_mismatched_identity_and_accept_metadata_less_payloads() {
         let meta = LyricsLookupMeta {
             title: "Nothing 4 Free",
             artist: "Stick",
@@ -1139,17 +1139,19 @@ mod tests {
                 ));
             }
             assert!(matches!(
-                wrap_matched_payload(provider, b"[00:01.00]unverified", meta),
-                ProviderOutcome::Miss
-            ));
-            let bytes = serde_json::to_vec(&serde_json::json!({
-                "title": meta.title, "artist": meta.artist, "syncedLyrics": "[00:01.00]correct"
-            }))
-            .unwrap();
-            assert!(matches!(
-                wrap_matched_payload(provider, &bytes, meta),
+                wrap_matched_payload(provider, b"[00:01.00]<00:01.00>Hi <00:01.50>there", meta),
                 ProviderOutcome::Hit(_)
             ));
+            for artist in [meta.artist, "Stick, Guest"] {
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "title": meta.title, "artist": artist, "syncedLyrics": "[00:01.00]correct"
+                }))
+                .unwrap();
+                assert!(matches!(
+                    wrap_matched_payload(provider, &bytes, meta),
+                    ProviderOutcome::Hit(_)
+                ));
+            }
         }
     }
 

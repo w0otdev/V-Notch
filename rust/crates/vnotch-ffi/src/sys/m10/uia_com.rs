@@ -83,11 +83,11 @@ fn tab_rank(snapshot: &MediaSnapshot, tab: &IUIAutomationElement) -> u8 {
     )
 }
 
-fn activate_matching_tab(
+fn find_matching_tab(
     api: &IUIAutomation,
     snapshot: &MediaSnapshot,
     windows: &[VisibleWindowInfo],
-) -> windows::core::Result<bool> {
+) -> windows::core::Result<Option<(isize, IUIAutomationElement)>> {
     let walker = browser_tab_walker(api)?;
     let mut matches = Vec::new();
     for window in windows {
@@ -111,15 +111,53 @@ fn activate_matching_tab(
         }
     }
     let Some(index) = unique_media_tab(matches.iter().map(|entry| entry.0)) else {
+        return Ok(None);
+    };
+    let (rank, hwnd, tab) = matches.swap_remove(index);
+    // A tab can navigate or stop playing while the remaining windows are inspected.
+    if tab_rank(snapshot, &tab) != rank {
+        return Ok(None);
+    }
+    Ok(Some((hwnd, tab)))
+}
+
+fn activate_matching_tab(
+    api: &IUIAutomation,
+    snapshot: &MediaSnapshot,
+    windows: &[VisibleWindowInfo],
+) -> windows::core::Result<bool> {
+    let Some((hwnd, tab)) = find_matching_tab(api, snapshot, windows)? else {
         return Ok(false);
     };
-    let (rank, hwnd, tab) = &matches[index];
-    // A tab can navigate or stop playing while the remaining windows are inspected.
-    if tab_rank(snapshot, tab) != *rank {
-        return Ok(false);
+    select_tab(&tab)?;
+    Ok(win32_sta::activate_hwnd_only(hwnd))
+}
+
+/// Navigates the matching browser media tab backward without touching unrelated foreground tabs.
+pub(super) fn navigate_media_source_back(
+    snapshot: &MediaSnapshot,
+    uia_worker: &super::uia_winevent::StaUiaWorker,
+) -> bool {
+    let pids = super::resolve_source_process_ids(&snapshot.source_app_id);
+    if pids.is_empty() {
+        return false;
     }
-    select_tab(tab)?;
-    Ok(win32_sta::activate_hwnd_only(*hwnd))
+    let windows = win32_sta::enumerate_windows(Some(&pids));
+    if let Some(uia) = create_uia()
+        // SAFETY: Valid COM UIA factory pointer initialized on COM apartment.
+        && let Ok(cond) = (unsafe { uia.api.CreateTrueCondition() })
+        && let Ok(Some((hwnd, tab))) = find_matching_tab(&uia.api, snapshot, &windows)
+    {
+        let _ = select_tab(&tab);
+        return navigate_tab_back(&uia.api, &cond, hwnd);
+    }
+    if windows
+        .iter()
+        .any(|w| is_track_compatible_with_window_title(&snapshot.track, &w.title))
+    {
+        return uia_worker.perform_browser_action(BrowserTabAction::NavigateBack);
+    }
+    false
 }
 
 fn select_tab(tab: &IUIAutomationElement) -> windows::core::Result<()> {

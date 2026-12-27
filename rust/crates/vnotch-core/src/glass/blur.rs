@@ -139,9 +139,9 @@ fn validate_horiz_args(
 
 const VERT_STACK_SUMS: usize = 1024;
 
-fn init_row_sums(src_row: &[u8], width: usize, rad: usize) -> [i32; 4] {
+fn init_row_sums(src_px: &[[u8; 4]], width: usize, rad: usize) -> [i32; 4] {
     let left_weight = i32::try_from(rad + 1).unwrap_or(MAX_RADIUS + 1);
-    let p0 = &src_row[..4];
+    let p0 = src_px[0];
     let mut sums = [
         i32::from(p0[0]) * left_weight,
         i32::from(p0[1]) * left_weight,
@@ -149,15 +149,14 @@ fn init_row_sums(src_row: &[u8], width: usize, rad: usize) -> [i32; 4] {
         i32::from(p0[3]) * left_weight,
     ];
     let interior_end = rad.min(width - 1);
-    for dx in 1..=interior_end {
-        let px = &src_row[dx * 4..dx * 4 + 4];
+    for px in &src_px[1..=interior_end] {
         for ch in 0..4 {
             sums[ch] += i32::from(px[ch]);
         }
     }
     if rad >= width {
         let right_weight = i32::try_from(rad - (width - 1)).unwrap_or(MAX_RADIUS);
-        let pn = &src_row[(width - 1) * 4..(width - 1) * 4 + 4];
+        let pn = src_px[width - 1];
         for ch in 0..4 {
             sums[ch] += i32::from(pn[ch]) * right_weight;
         }
@@ -166,7 +165,7 @@ fn init_row_sums(src_row: &[u8], width: usize, rad: usize) -> [i32; 4] {
 }
 
 #[inline]
-fn write_px(dst: &mut [u8], divisor: ExactByteAverage, sums: [i32; 4]) {
+fn write_px(dst: &mut [u8; 4], divisor: ExactByteAverage, sums: [i32; 4]) {
     dst[0] = divisor.divide(sums[0]);
     dst[1] = divisor.divide(sums[1]);
     dst[2] = divisor.divide(sums[2]);
@@ -174,7 +173,7 @@ fn write_px(dst: &mut [u8], divisor: ExactByteAverage, sums: [i32; 4]) {
 }
 
 #[inline]
-fn slide_sum_4(out_px: &[u8], in_px: &[u8], sums: &mut [i32; 4]) {
+fn slide_sum_4(out_px: [u8; 4], in_px: [u8; 4], sums: &mut [i32; 4]) {
     for ch in 0..4 {
         sums[ch] += i32::from(in_px[ch]) - i32::from(out_px[ch]);
     }
@@ -184,34 +183,33 @@ fn blur_single_row(src_row: &[u8], dst_row: &mut [u8], bounds: &ValidHorizBounds
     let width = bounds.width;
     let rad = bounds.rad;
     let divisor = bounds.divisor;
-    let mut sums = init_row_sums(src_row, width, rad);
+    let (src_px, _) = src_row.as_chunks::<4>();
+    let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+    let mut sums = init_row_sums(src_px, width, rad);
 
     let left_end = width.min(rad);
     let right_start = left_end.max(width.saturating_sub(rad + 1));
-    for x in 0..left_end {
-        write_px(&mut dst_row[x * 4..x * 4 + 4], divisor, sums);
+    let first = src_px[0];
+    for (x, dst) in dst_px[..left_end].iter_mut().enumerate() {
+        write_px(dst, divisor, sums);
         let in_x = (width - 1).min(x + 1 + rad);
-        slide_sum_4(&src_row[..4], &src_row[in_x * 4..in_x * 4 + 4], &mut sums);
+        slide_sum_4(first, src_px[in_x], &mut sums);
     }
-    for x in left_end..right_start {
-        write_px(&mut dst_row[x * 4..x * 4 + 4], divisor, sums);
-        let out_o = (x - rad) * 4;
-        let in_o = (x + rad + 1) * 4;
-        slide_sum_4(
-            &src_row[out_o..out_o + 4],
-            &src_row[in_o..in_o + 4],
-            &mut sums,
-        );
+    if left_end < right_start {
+        for ((dst, &out_px), &in_px) in dst_px[left_end..right_start]
+            .iter_mut()
+            .zip(&src_px[left_end - rad..right_start - rad])
+            .zip(&src_px[(left_end + rad + 1)..=(right_start + rad)])
+        {
+            write_px(dst, divisor, sums);
+            slide_sum_4(out_px, in_px, &mut sums);
+        }
     }
-    let last_o = (width - 1) * 4;
-    for x in right_start..width {
-        write_px(&mut dst_row[x * 4..x * 4 + 4], divisor, sums);
-        let out_o = x.saturating_sub(rad) * 4;
-        slide_sum_4(
-            &src_row[out_o..out_o + 4],
-            &src_row[last_o..last_o + 4],
-            &mut sums,
-        );
+    let last = src_px[width - 1];
+    for (offset, dst) in dst_px[right_start..width].iter_mut().enumerate() {
+        write_px(dst, divisor, sums);
+        let out_x = (right_start + offset).saturating_sub(rad);
+        slide_sum_4(src_px[out_x], last, &mut sums);
     }
 }
 

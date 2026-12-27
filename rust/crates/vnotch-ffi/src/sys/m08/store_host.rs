@@ -954,8 +954,9 @@ impl ClipboardStoreHost {
             drop(guard.tx.take());
             (guard.handle.take(), guard.done_rx.take())
         };
-        let drained = done_rx
-            .is_none_or(|rx| rx.recv_timeout(WRITER_DRAIN_TIMEOUT) != Err(mpsc::RecvTimeoutError::Timeout));
+        let drained = done_rx.is_none_or(|rx| {
+            rx.recv_timeout(WRITER_DRAIN_TIMEOUT) != Err(mpsc::RecvTimeoutError::Timeout)
+        });
         if drained && let Some(join) = handle {
             let _ = join.join();
         }

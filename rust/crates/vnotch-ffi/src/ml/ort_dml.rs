@@ -482,7 +482,6 @@ impl SmartCropEngine {
         key: (u64, Option<ParentCropInfo>),
     ) -> Result<Option<SubjectBounds>, VnCoreError> {
         let mut g = self.state.lock();
-        g.last_used = Instant::now();
         g.cache.analyze_subject_bounds(pixels, dims, key)
     }
 
@@ -500,7 +499,6 @@ impl SmartCropEngine {
         let dims = [params.width, params.height, params.stride];
         validate_bgra_slice(pixels, dims)?;
         let mut g = self.state.lock();
-        g.last_used = Instant::now();
         if params.mode == 1 {
             return g
                 .cache
@@ -571,6 +569,9 @@ impl SmartCropEngine {
         fingerprint: u64,
     ) -> Option<Vec<CoreDetection>> {
         let (pixels, dims) = frame;
+        // Only inference needs the session. Repeated cache hits and CPU
+        // saliency requests must not keep the DirectML resources alive.
+        g.last_used = Instant::now();
         if g.session.is_none() && !g.model_unavailable {
             match SmartCropSession::create(
                 &self.model_path,
@@ -771,6 +772,42 @@ mod tests {
                 prefer_dml: false,
             },
         )
+    }
+
+    #[test]
+    fn cached_crops_and_saliency_do_not_extend_the_inference_lease() {
+        let engine = test_engine();
+        let pixels = vec![128u8; 160 * 120 * 4];
+        let params = CropRequestParams {
+            width: 160,
+            height: 120,
+            stride: 160 * 4,
+            target_square_size: 100,
+            use_object_detection: true,
+            mode: 0,
+        };
+        let expected = engine
+            .crop_bgra32(&pixels, params, (42, None))
+            .unwrap()
+            .unwrap();
+        let idle_since = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        engine.state.lock().last_used = idle_since;
+        let cached = engine
+            .crop_bgra32(&pixels, params, (42, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached, expected);
+        assert_eq!(engine.state.lock().last_used, idle_since);
+        let _ = engine
+            .analyze_bgra32(&pixels, [160, 120, 640], (42, None))
+            .unwrap();
+        assert_eq!(engine.state.lock().last_used, idle_since);
+        let fallback = CropRequestParams {
+            use_object_detection: false,
+            ..params
+        };
+        let _ = engine.crop_bgra32(&pixels, fallback, (43, None)).unwrap();
+        assert_eq!(engine.state.lock().last_used, idle_since);
     }
 
     #[test]

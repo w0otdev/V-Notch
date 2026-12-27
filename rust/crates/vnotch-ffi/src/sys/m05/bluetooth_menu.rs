@@ -6,15 +6,23 @@ use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, Bl
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 
+/// Aggregate availability and power across Windows Bluetooth radios.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RadioSnapshot {
-    supported: bool,
-    enabled: bool,
-    can_change: bool,
+pub struct RadioSnapshot {
+    /// At least one Bluetooth radio was found.
+    pub supported: bool,
+    /// At least one radio is on.
+    pub enabled: bool,
+    /// A radio is available for switching.
+    pub can_change: bool,
 }
 
-pub(crate) fn radio(operation: u32) -> Result<RadioSnapshot, VnCoreError> {
+/// Query (0), turn off (1), or turn on (2) Bluetooth.
+///
+/// # Errors
+/// Returns a Windows error on access, enumeration or power change failure.
+pub fn radio(operation: u32) -> Result<RadioSnapshot, VnCoreError> {
     if operation > 2 {
         return Err(VnCoreError::InvalidArg("Bluetooth radio operation"));
     }

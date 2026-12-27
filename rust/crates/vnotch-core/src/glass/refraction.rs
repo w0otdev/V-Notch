@@ -196,7 +196,7 @@ fn superellipse_corner_edge(
 ) -> GlassEdge {
     let n = normalize_power_factor(power_factor);
     if (n - 2.0).abs() < 0.01 {
-        let length = (qx * qx + qy * qy).sqrt();
+        let length = (qx * qx + qy * qy).sqrt().max(1e-12);
         return GlassEdge {
             inside: r - length,
             inward_x: nx * qx / length,

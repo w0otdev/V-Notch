@@ -1,11 +1,18 @@
-//! Filters `Locales/*.json` to uninstaller keys and emits a pure-Rust Win32 `ComCtl32` v6 `.res` manifest.
+//! Filters `Locales/*.json` to uninstaller keys and emits a pure-Rust Win32 `.res` containing
+//! the `ComCtl32` v6 manifest (`RT_MANIFEST`) and version metadata (`RT_VERSION`).
 
 use std::collections::BTreeMap;
 use std::env;
+use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+
+const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
+const LANG_EN_US: u16 = 0x0409;
+const MEM_FLAGS: u16 = 0x1030;
 
 const UNINSTALLER_KEYS: &[&str] = &[
     "uninstall.action.removeData",
@@ -28,7 +35,7 @@ const UNINSTALLER_KEYS: &[&str] = &[
 
 const UNINSTALL_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="2.6.1.0" processorArchitecture="amd64" name="VNotch.Uninstall" type="win32"/>
+  <assemblyIdentity version="2.7.0.0" processorArchitecture="amd64" name="VNotch.Uninstall" type="win32"/>
   <description>V-Notch Uninstaller</description>
   <dependency>
     <dependentAssembly>
@@ -63,26 +70,48 @@ const UNINSTALL_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="utf-8" sta
 </assembly>
 "#;
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
+struct ResHeader {
+    data_size: u32,
+    header_size: u32,
+    res_type: u16,
+    res_id: u16,
+    memory_flags: u16,
+    lang_id: u16,
+}
+
+struct VersionMeta {
+    file_version_num: [u16; 4],
+    file_version: String,
+    product_version: String,
+    file_description: &'static str,
+    internal_name: &'static str,
+    original_filename: &'static str,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let locales_dir = manifest_dir
         .join("..")
         .join("..")
         .join("..")
         .join("Locales");
     println!("cargo:rerun-if-changed={}", locales_dir.display());
+    println!("cargo:rerun-if-env-changed=VNOTCH_FILE_VERSION");
+    println!("cargo:rerun-if-env-changed=VNOTCH_PRODUCT_VERSION");
 
     let filtered = collect_filtered_locales(&locales_dir);
     let locales_out = out_dir.join("uninstall_locales.json");
     let serialized = serde_json::to_vec(&filtered).unwrap_or_else(|_| b"{}".to_vec());
-    let _ = fs::write(&locales_out, serialized);
+    fs::write(&locales_out, serialized)?;
 
-    let res_path = out_dir.join("vnotch_uninstall_manifest.res");
-    let res_bytes = build_manifest_res(UNINSTALL_MANIFEST_XML.as_bytes());
-    if fs::write(&res_path, res_bytes).is_ok() {
-        println!("cargo:rustc-link-arg-bins={}", res_path.display());
-    }
+    let meta = resolve_version_meta("V-Notch Uninstaller", "uninstall", "uninstall.exe");
+    let version_bytes = build_version_info(&meta)?;
+    let res_bytes = build_uninstall_res(UNINSTALL_MANIFEST_XML.as_bytes(), &version_bytes)?;
+    let res_path = out_dir.join("vnotch_uninstall.res");
+    fs::write(&res_path, res_bytes)?;
+    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    Ok(())
 }
 
 fn collect_filtered_locales(locales_dir: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
@@ -120,17 +149,8 @@ fn filter_locale_map(map: &Map<String, Value>) -> BTreeMap<String, String> {
     out
 }
 
-struct ResHeader {
-    data_size: u32,
-    header_size: u32,
-    res_type: u16,
-    res_id: u16,
-    memory_flags: u16,
-    lang_id: u16,
-}
-
-fn build_manifest_res(manifest_xml: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64 + manifest_xml.len() + 4);
+fn build_uninstall_res(manifest_xml: &[u8], version_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(128 + manifest_xml.len() + version_bytes.len());
     // Standard 32-byte Win32 .res empty header record.
     push_res_header(
         &mut buf,
@@ -143,24 +163,33 @@ fn build_manifest_res(manifest_xml: &[u8]) -> Vec<u8> {
             lang_id: 0,
         },
     );
-    let data_size = u32::try_from(manifest_xml.len()).unwrap_or(0);
-    // RT_MANIFEST (24), resource ID 1, language 0x0409 (en-US).
+    push_res_record(&mut buf, RT_MANIFEST, 1, manifest_xml)?;
+    push_res_record(&mut buf, RT_VERSION, 1, version_bytes)?;
+    Ok(buf)
+}
+
+fn push_res_record(
+    buf: &mut Vec<u8>,
+    res_type: u16,
+    res_id: u16,
+    data: &[u8],
+) -> Result<(), String> {
+    let data_size = u32::try_from(data.len())
+        .map_err(|_| "Win32 resource payload exceeds u32::MAX".to_owned())?;
     push_res_header(
-        &mut buf,
+        buf,
         &ResHeader {
             data_size,
             header_size: 32,
-            res_type: 24,
-            res_id: 1,
-            memory_flags: 0x1030,
-            lang_id: 0x0409,
+            res_type,
+            res_id,
+            memory_flags: MEM_FLAGS,
+            lang_id: LANG_EN_US,
         },
     );
-    buf.extend_from_slice(manifest_xml);
-    while !buf.len().is_multiple_of(4) {
-        buf.push(0);
-    }
-    buf
+    buf.extend_from_slice(data);
+    pad4(buf);
+    Ok(())
 }
 
 fn push_res_header(buf: &mut Vec<u8>, hdr: &ResHeader) {
@@ -175,4 +204,161 @@ fn push_res_header(buf: &mut Vec<u8>, hdr: &ResHeader) {
     buf.extend_from_slice(&hdr.lang_id.to_le_bytes());
     buf.extend_from_slice(&0_u32.to_le_bytes()); // Version
     buf.extend_from_slice(&0_u32.to_le_bytes()); // Characteristics
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty())
+}
+
+fn parse_version_quad(raw: &str) -> [u16; 4] {
+    let mut parts = [0_u16; 4];
+    for (slot, token) in parts.iter_mut().zip(raw.split('.')) {
+        let digits: String = token.chars().take_while(char::is_ascii_digit).collect();
+        *slot = digits.parse::<u16>().unwrap_or(0);
+    }
+    parts
+}
+
+fn resolve_version_meta(
+    file_description: &'static str,
+    internal_name: &'static str,
+    original_filename: &'static str,
+) -> VersionMeta {
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
+    let (file_version, file_version_num) =
+        if let Some(explicit) = env_non_empty("VNOTCH_FILE_VERSION") {
+            let quad = parse_version_quad(&explicit);
+            (explicit, quad)
+        } else {
+            let quad = parse_version_quad(&pkg_version);
+            (
+                format!("{}.{}.{}.{}", quad[0], quad[1], quad[2], quad[3]),
+                quad,
+            )
+        };
+    let product_version = env_non_empty("VNOTCH_PRODUCT_VERSION").unwrap_or(pkg_version);
+    VersionMeta {
+        file_version_num,
+        file_version,
+        product_version,
+        file_description,
+        internal_name,
+        original_filename,
+    }
+}
+
+fn build_version_info(meta: &VersionMeta) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(1024);
+    let root = begin_ver_block(&mut buf, "VS_VERSION_INFO", 52, false)?;
+    push_fixed_file_info(&mut buf, meta.file_version_num);
+    push_string_file_info(&mut buf, meta)?;
+    push_var_file_info(&mut buf)?;
+    patch_block_len(&mut buf, root)?;
+    Ok(buf)
+}
+
+fn push_fixed_file_info(buf: &mut Vec<u8>, quad: [u16; 4]) {
+    let ver_high = (u32::from(quad[0]) << 16) | u32::from(quad[1]);
+    let ver_low = (u32::from(quad[2]) << 16) | u32::from(quad[3]);
+    let fields: [u32; 13] = [
+        0xFEEF_04BD, // dwSignature
+        0x0001_0000, // dwStrucVersion
+        ver_high,    // dwFileVersionMS
+        ver_low,     // dwFileVersionLS
+        ver_high,    // dwProductVersionMS
+        ver_low,     // dwProductVersionLS
+        0x0000_003F, // dwFileFlagsMask (VS_FFI_FILEFLAGSMASK)
+        0,           // dwFileFlags
+        0x0004_0004, // dwFileOS (VOS_NT_WINDOWS32)
+        0x0000_0001, // dwFileType (VFT_APP)
+        0,           // dwFileSubtype
+        0,           // dwFileDateMS
+        0,           // dwFileDateLS
+    ];
+    for word in fields {
+        buf.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn push_string_file_info(buf: &mut Vec<u8>, meta: &VersionMeta) -> Result<(), String> {
+    let sfi = begin_ver_block(buf, "StringFileInfo", 0, false)?;
+    let table = begin_ver_block(buf, "040904B0", 0, false)?;
+    let entries: [(&str, &str); 8] = [
+        ("CompanyName", "w0otdev"),
+        ("FileDescription", meta.file_description),
+        ("FileVersion", &meta.file_version),
+        ("InternalName", meta.internal_name),
+        ("LegalCopyright", "Copyright (c) 2026 w0otdev"),
+        ("OriginalFilename", meta.original_filename),
+        ("ProductName", "V-Notch"),
+        ("ProductVersion", &meta.product_version),
+    ];
+    for (key, value) in entries {
+        push_ver_string(buf, key, value)?;
+    }
+    patch_block_len(buf, table)?;
+    patch_block_len(buf, sfi)
+}
+
+fn push_var_file_info(buf: &mut Vec<u8>) -> Result<(), String> {
+    let vfi = begin_ver_block(buf, "VarFileInfo", 0, false)?;
+    let var = begin_ver_block(buf, "Translation", 4, false)?;
+    buf.extend_from_slice(&LANG_EN_US.to_le_bytes());
+    buf.extend_from_slice(&0x04B0_u16.to_le_bytes());
+    patch_block_len(buf, var)?;
+    patch_block_len(buf, vfi)
+}
+
+fn push_ver_string(buf: &mut Vec<u8>, key: &str, value: &str) -> Result<(), String> {
+    let val_units = u16::try_from(value.encode_utf16().count() + 1)
+        .map_err(|_| "Version string value exceeds u16::MAX".to_owned())?;
+    let start = begin_ver_block(buf, key, val_units, true)?;
+    push_utf16z(buf, value)?;
+    patch_block_len(buf, start)
+}
+
+fn begin_ver_block(
+    buf: &mut Vec<u8>,
+    key: &str,
+    value_len: u16,
+    is_text: bool,
+) -> Result<usize, String> {
+    pad4(buf);
+    let start = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    buf.extend_from_slice(&value_len.to_le_bytes());
+    buf.extend_from_slice(&u16::from(is_text).to_le_bytes());
+    push_utf16z(buf, key)?;
+    pad4(buf);
+    Ok(start)
+}
+
+fn push_utf16z(buf: &mut Vec<u8>, text: &str) -> Result<(), String> {
+    for unit in text.encode_utf16() {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    if buf.len() > usize::from(u16::MAX) {
+        return Err("VS_VERSION_INFO exceeds u16::MAX".to_owned());
+    }
+    Ok(())
+}
+
+fn patch_block_len(buf: &mut [u8], start: usize) -> Result<(), String> {
+    let len = u16::try_from(buf.len().saturating_sub(start))
+        .map_err(|_| "VS_VERSION_INFO block exceeds u16::MAX".to_owned())?;
+    let slot = buf
+        .get_mut(start..start + 2)
+        .ok_or_else(|| "Invalid VS_VERSION_INFO block start".to_owned())?;
+    slot.copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+fn pad4(buf: &mut Vec<u8>) {
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
 }

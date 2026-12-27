@@ -27,27 +27,40 @@ const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_DEVICES: usize = 64;
 static BATTERY_HUB_CACHE: Mutex<Option<(Instant, Vec<HubDevice>)>> = Mutex::new(None);
 
-#[derive(Clone, Copy, Serialize)]
+/// Qualitative charge reported by wireless controllers.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum Level {
+pub enum Level {
+    /// No remaining charge.
     Empty,
+    /// Low charge.
     Low,
+    /// Partial charge.
     Medium,
+    /// Fully charged.
     Full,
 }
 
+/// Unified battery reading for a connected peripheral.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WirelessBattery {
+pub struct WirelessBattery {
     #[serde(skip)]
     radio_id: u64,
-    name: String,
-    kind: BluetoothDeviceType,
-    percentage: Option<u8>,
-    level: Option<Level>,
-    charging: bool,
-    asleep: bool,
-    controller_number: Option<u32>,
+    /// Peripheral display name.
+    pub name: String,
+    /// Icon family.
+    pub kind: BluetoothDeviceType,
+    /// Numeric charge if reported.
+    pub percentage: Option<u8>,
+    /// Qualitative fallback for controllers.
+    pub level: Option<Level>,
+    /// External power is charging the device.
+    pub charging: bool,
+    /// The receiver reports a sleeping peripheral.
+    pub asleep: bool,
+    /// One-based controller slot for localized labels.
+    pub controller_number: Option<u32>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -70,9 +83,33 @@ struct HubStatus {
     devices: Vec<HubDevice>,
 }
 
-pub(crate) fn snapshot(host: &PowerBtMonitorHost) -> Vec<WirelessBattery> {
-    let mut batteries: Vec<_> = host
-        .snapshot_devices()
+/// Gather the current wireless readings. May block on device enumeration.
+pub fn snapshot(host: &PowerBtMonitorHost) -> Vec<WirelessBattery> {
+    read_batteries(host.snapshot_devices())
+}
+
+/// Gather readings for the Bluetooth menu, retaining independent device sources.
+///
+/// # Errors
+/// Reports a Bluetooth enumeration error when no other source supplied a row.
+pub fn try_snapshot(
+    host: &PowerBtMonitorHost,
+) -> Result<Vec<WirelessBattery>, vnotch_core::VnCoreError> {
+    match host.refresh_devices_blocking(false) {
+        Ok(devices) => Ok(read_batteries(devices)),
+        Err(error) => {
+            let other = read_batteries(Vec::new());
+            if other.is_empty() {
+                Err(error)
+            } else {
+                Ok(other)
+            }
+        }
+    }
+}
+
+fn read_batteries(devices: Vec<BluetoothBatteryDevice>) -> Vec<WirelessBattery> {
+    let mut batteries: Vec<_> = devices
         .into_iter()
         .filter(BluetoothBatteryDevice::has_reading)
         .take(MAX_DEVICES)

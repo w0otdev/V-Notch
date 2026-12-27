@@ -747,7 +747,7 @@ mod tests {
 
         let (mut weight, mut pol) = (0i32, VnTextRenderingPolicyV2::default());
         assert_eq!(vn_text_snap_bundled_weight_v2(450, 1, &raw mut weight), 0);
-        assert_eq!(weight, 500);
+        assert_eq!(weight, 800);
         assert_eq!(
             vn_text_resolve_rendering_policy_v2(0, 0, 1, &raw mut pol),
             0

@@ -1,0 +1,1401 @@
+//! The optional Performance Inspector is owned by the main window's message loop.
+use super::{NotchSettings, NotchView, Preview, Result, Surface, settings_win32};
+use crate::canvas::{Canvas, Rect, Target};
+use crate::clock::Clip;
+use crate::text::{Font, Weight};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use image::RgbaImage;
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use vnotch_core::i18n::LocaleService;
+use vnotch_core::log::runtime_log::{DEFAULT_SHUTDOWN_TIMEOUT_MS, LogLevel, RuntimeLogEngine};
+use vnotch_core::perf::{
+    DiagnosticLogEntry, PerfHealthLevel, PerfSampleInput, PerfSnapshot, RuntimeLogInput,
+};
+use vnotch_core::platform::round_to_i32_ties_even as pixel;
+use vnotch_rust::sys::m03::perf::PerfMonitorHost;
+use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, DispatchMessageW, HTCAPTION, MSG, SW_SHOWNOACTIVATE, SendMessageW, SetTimer,
+    ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_NCLBUTTONDOWN, WM_TIMER,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_ram_meter_uses_the_512_mib_scale() {
+        let mut snapshot = PerfSnapshot {
+            global_ram_percent: 71.0,
+            ..Default::default()
+        };
+        for (mib, percent) in [(0, 0.0), (128, 25.0), (512, 100.0), (960, 100.0)] {
+            snapshot.process_working_set_bytes = mib * 1_048_576;
+            assert_eq!(process_ram_percent(&snapshot), percent);
+        }
+    }
+
+    #[test]
+    fn compact_music_preview_does_not_modify_the_real_player() -> Result<()> {
+        let mut view = crate::motion::MainView::new(crate::Layout {
+            widget: true,
+            island: false,
+        })?;
+        select_view(&mut view, 5, 0.0);
+        assert!(view.frame(800.0).music.is_some());
+        assert!(!view.music.active());
+        assert!(view.playback.snapshot.track.is_empty());
+        select_view(&mut view, 6, 900.0);
+        assert!(view.frame(1800.0).music.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn glass_samples_report_completed_frames_and_settle_back_to_idle() {
+        let mut meter = GlassMeter::default();
+        assert_eq!(meter.sample(0.5), None);
+        meter.add(8.0);
+        meter.add(4.0);
+        assert_eq!(meter.sample(0.5), Some((4.0, 6.0)));
+        assert_eq!(meter.sample(0.5), None);
+    }
+
+    #[test]
+    fn filtered_copy_only_contains_matching_service_events() {
+        let mut state = State::default();
+        for category in ["MEDIA", "SUBTITLE", "LYRICS", "BATTERY"] {
+            state.service.push(DiagnosticLogEntry {
+                category: category.into(),
+                severity: PerfHealthLevel::Nominal,
+                timestamp_utc_ticks: 0,
+                message: "sample".into(),
+            });
+        }
+        state.filter = 8;
+        let text = state.log_text(true);
+        assert!(text.contains("SUBTITLE") && text.contains("LYRICS"));
+        assert!(!text.contains("MEDIA") && !text.contains("BATTERY"));
+        assert!(state.log_text(false).is_empty());
+    }
+
+    #[test]
+    fn hidden_inspector_uploads_both_panel_sizes_and_samples_the_process() -> Result<()> {
+        let hwnd = settings_win32::create_popup(std::ptr::null_mut(), POINT::default(), true)?;
+        let result = (|| -> Result<()> {
+            let worker = Worker::start()?;
+            worker.input.send(PerfSampleInput {
+                fps: 60.0,
+                hz: 60,
+                frame_time_ms: 16.67,
+                ..Default::default()
+            })?;
+            let sample = worker
+                .output
+                .recv_timeout(std::time::Duration::from_secs(10))?;
+            assert!(sample.snapshot.process_working_set_bytes > 0);
+            assert_eq!(sample.snapshot.refresh_rate_hz, 60);
+            let state = State {
+                sample: sample.snapshot,
+                ..Default::default()
+            };
+            for logs in [false, true] {
+                let mut surface = Inspector::allocate(hwnd, logs, [false; 3], "en")?;
+                surface.renderer.draw(&State {
+                    logs,
+                    sample: state.sample,
+                    ..Default::default()
+                })?;
+                surface.upload(|panel| (&panel.image, panel.clip()))?;
+                surface.show_at(hwnd, POINT::default(), 255)?;
+                assert_eq!(settings_win32::bounds(hwnd)?.right, surface.size.cx);
+            }
+            Ok(())
+        })();
+        // SAFETY: This test owns the popup and never makes it visible.
+        unsafe { DestroyWindow(hwnd) };
+        result
+    }
+
+    #[test]
+    fn collapsed_sections_release_their_height_at_every_dpi() -> Result<()> {
+        for dpi in [96, 120, 144] {
+            let mut state = State::default();
+            let mut previous = HEIGHT;
+            for section in 0..3 {
+                state.collapsed[section] = true;
+                let mut panel = Panel::new(dpi, false, state.collapsed, "en")?;
+                panel.draw(&state)?;
+                assert!(panel.height < previous);
+                assert_eq!(
+                    panel.image.height(),
+                    pixel(panel.height * panel.scale).unsigned_abs()
+                );
+                assert!(
+                    panel
+                        .hits
+                        .iter()
+                        .all(|([_, top, _, h], _)| *top + *h <= panel.height)
+                );
+                previous = panel.height;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_sections_and_filters_follow_the_visible_layout() -> Result<()> {
+        for dpi in [96, 120, 144] {
+            let mut state = State::default();
+            let mut panel = Panel::new(dpi, false, state.collapsed, "vi")?;
+            panel.draw(&state)?;
+            assert_eq!(
+                panel.image.width(),
+                pixel(350.0 * f64::from(dpi) / 96.0).unsigned_abs()
+            );
+            assert!(panel.hits.iter().any(|(_, a)| *a == Action::Copy(false)));
+            state.collapsed[2] = true;
+            state.logs = true;
+            state.menu = Some(Menu::Filter);
+            let mut panel = Panel::new(dpi, true, state.collapsed, "en")?;
+            panel.draw(&state)?;
+            assert!(!panel.hits.iter().any(|(_, a)| *a == Action::Copy(false)));
+            assert!(
+                panel
+                    .hits
+                    .iter()
+                    .any(|(_, a)| *a == Action::Select(Menu::Filter, 8))
+            );
+            assert!(panel.hits.iter().any(|(_, a)| *a == Action::Clear(true)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_log_hub_scrubs_buffers_and_replays_into_perf_monitor() {
+        let mut hub = ServiceLogHub::default();
+        hub.record(
+            PerfHealthLevel::Nominal,
+            "SESSION",
+            "token=sk-proj-TestKey1234567890",
+        );
+        hub.record(PerfHealthLevel::Warning, "FILE-CLEANUP", "Removed 2 files");
+        assert_eq!(hub.entries.len(), 2);
+        assert!(!hub.entries[0].message.contains("sk-proj-TestKey1234567890"));
+        let monitor = Arc::new(PerfMonitorHost::new(false));
+        let replayed = hub.bind_monitor(&monitor);
+        replay_entries(&monitor, &replayed);
+        let after_replay = monitor.get_logs(true);
+        assert!(after_replay.iter().any(|e| e.category == "SESSION"));
+        assert!(after_replay.iter().any(|e| e.category == "FILE-CLEANUP"));
+        let live = hub.record(PerfHealthLevel::Nominal, "SYSTEM", "Application startup");
+        if let Some((host, entry)) = live {
+            let _ = host.push_log(entry.severity, &entry.category, &entry.message);
+        }
+        let logs = monitor.get_logs(true);
+        assert_eq!(logs.len(), after_replay.len() + 1);
+        let last = logs.last().unwrap();
+        assert_eq!(last.category, "SYSTEM");
+        assert!(format_entry(last).contains("[SYSTEM] Application startup"));
+    }
+
+    #[test]
+    fn format_entry_includes_utc_hms_and_select_view_auto_locks() {
+        let entry = DiagnosticLogEntry {
+            timestamp_utc_ticks: DOTNET_UNIX_EPOCH_TICKS + (3661 * 10_000_000),
+            severity: PerfHealthLevel::Nominal,
+            category: "SYSTEM".into(),
+            message: "Ready".into(),
+        };
+        assert_eq!(format_entry(&entry), "01:01:01 [SYSTEM] Ready");
+        let zero = DiagnosticLogEntry {
+            timestamp_utc_ticks: 0,
+            ..entry
+        };
+        assert_eq!(format_entry(&zero), "[SYSTEM] Ready");
+        let mut state = State::default();
+        state.select_menu(Menu::View, 2);
+        assert_eq!(state.view, 2);
+        assert!(state.locked);
+        state.locked = false;
+        state.select_menu(Menu::View, 0);
+        assert!(!state.locked);
+    }
+}
+
+const MAX_BUFFERED_SERVICE_LOGS: usize = 500;
+const DOTNET_UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+
+static SERVICE_LOGS: OnceLock<Mutex<ServiceLogHub>> = OnceLock::new();
+
+#[derive(Default)]
+struct ServiceLogHub {
+    entries: VecDeque<DiagnosticLogEntry>,
+    monitor: Weak<PerfMonitorHost>,
+    runtime_log: Option<RuntimeLogEngine>,
+}
+
+fn service_logs() -> &'static Mutex<ServiceLogHub> {
+    SERVICE_LOGS.get_or_init(|| Mutex::new(ServiceLogHub::default()))
+}
+
+fn utc_ticks_now() -> i64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = i64::try_from(elapsed.as_secs()).unwrap_or(0);
+    let sub = i64::from(elapsed.subsec_nanos() / 100);
+    DOTNET_UNIX_EPOCH_TICKS
+        .saturating_add(secs.saturating_mul(10_000_000))
+        .saturating_add(sub)
+}
+
+fn format_utc_hms(utc_ticks: i64) -> String {
+    let day = (utc_ticks / 10_000_000).rem_euclid(86_400);
+    let hours = day / 3600;
+    let minutes = (day % 3600) / 60;
+    let seconds = day % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+fn format_entry(entry: &DiagnosticLogEntry) -> String {
+    if entry.timestamp_utc_ticks > 0 {
+        format!(
+            "{} [{}] {}",
+            format_utc_hms(entry.timestamp_utc_ticks),
+            entry.category,
+            entry.message
+        )
+    } else {
+        format!("[{}] {}", entry.category, entry.message)
+    }
+}
+
+const fn runtime_log_level(severity: PerfHealthLevel) -> LogLevel {
+    match severity {
+        PerfHealthLevel::Nominal => LogLevel::Info,
+        PerfHealthLevel::Warning => LogLevel::Warn,
+        PerfHealthLevel::Critical => LogLevel::Error,
+    }
+}
+
+impl ServiceLogHub {
+    fn record(
+        &mut self,
+        severity: PerfHealthLevel,
+        category: &str,
+        message: &str,
+    ) -> Option<(Arc<PerfMonitorHost>, DiagnosticLogEntry)> {
+        let scrubbed = RuntimeLogEngine::scrub_only(message);
+        if let Some(log) = &self.runtime_log {
+            let level = runtime_log_level(severity);
+            let _ = log.enqueue_scrubbed(level, category, &scrubbed);
+        }
+        let entry = DiagnosticLogEntry {
+            timestamp_utc_ticks: utc_ticks_now(),
+            severity,
+            category: category.to_owned(),
+            message: scrubbed,
+        };
+        if self.entries.len() >= MAX_BUFFERED_SERVICE_LOGS {
+            let _ = self.entries.pop_front();
+        }
+        self.entries.push_back(entry.clone());
+        self.monitor.upgrade().map(|host| (host, entry))
+    }
+
+    fn bind_monitor(&mut self, monitor: &Arc<PerfMonitorHost>) -> Vec<DiagnosticLogEntry> {
+        self.monitor = Arc::downgrade(monitor);
+        self.entries.iter().cloned().collect()
+    }
+}
+
+fn replay_entries(monitor: &PerfMonitorHost, entries: &[DiagnosticLogEntry]) {
+    let _ = monitor.set_verbose(true);
+    for entry in entries {
+        monitor.push_direct_log(
+            true,
+            RuntimeLogInput {
+                severity: entry.severity,
+                category: &entry.category,
+                message: &entry.message,
+            },
+        );
+    }
+}
+
+fn attach_monitor(monitor: &Arc<PerfMonitorHost>) {
+    let buffered = service_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .bind_monitor(monitor);
+    replay_entries(monitor, &buffered);
+    crate::media::observe_logs(monitor);
+}
+
+pub(super) fn log_service(severity: PerfHealthLevel, category: &str, message: &str) {
+    let forward = service_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record(severity, category, message);
+    if let Some((host, entry)) = forward {
+        let _ = host.push_log(entry.severity, &entry.category, &entry.message);
+    }
+}
+
+pub(super) fn start_runtime_log(path: &Path, enabled: bool) {
+    let level = if enabled {
+        LogLevel::Debug
+    } else {
+        LogLevel::None
+    };
+    match RuntimeLogEngine::create(path, level, true) {
+        Ok(engine) => {
+            let previous = service_logs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .runtime_log
+                .replace(engine);
+            if let Some(old) = previous {
+                let _ = old.shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+            }
+        }
+        Err(error) => crate::media::report(format_args!("Starting runtime log: {error}")),
+    }
+}
+
+pub(super) fn set_runtime_log_enabled(enabled: bool) {
+    let level = if enabled {
+        LogLevel::Debug
+    } else {
+        LogLevel::None
+    };
+    if let Some(log) = &service_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .runtime_log
+    {
+        log.set_level(level, enabled);
+    }
+}
+
+pub(super) fn shutdown_runtime_log() {
+    let existing = service_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .runtime_log
+        .take();
+    if let Some(log) = existing {
+        let _ = log.shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    }
+}
+
+const VIEWS: [&str; 7] = [
+    "debug.currentView",
+    "debug.mediaPlayer",
+    "nav.clipboard",
+    "debug.timerClock",
+    "debug.audioRouter",
+    "debug.compactPill",
+    "debug.collapsed",
+];
+const FILTERS: [&str; 11] = [
+    "debug.allCategories",
+    "debug.mediaFilter",
+    "nav.audio",
+    "debug.batteryPower",
+    "spotlight.system.bluetooth",
+    "Spotify",
+    "settings.widget.weather",
+    "settings.spotlight",
+    "debug.subtitlesLyrics",
+    "settings.skin.liquidglass",
+    "debug.memoryGc",
+];
+const TAGS: [&[&str]; 11] = [
+    &[],
+    &["MEDIA"],
+    &["AUDIO"],
+    &["BATTERY"],
+    &["BLUETOOTH"],
+    &["SPOTIFY"],
+    &["WEATHER"],
+    &["SPOTLIGHT"],
+    &["SUBTITLE", "LYRICS"],
+    &["LIQUIDGLASS", "GLASS"],
+    &["MEMORY", "GC", "CROP"],
+];
+const HEIGHT: f64 = 602.0;
+const METRICS_HEIGHT: f64 = 96.0;
+const ALERTS_HEIGHT: f64 = 146.0;
+
+fn panel_height(collapsed: [bool; 3]) -> f64 {
+    let [process, system, alerts] = collapsed;
+    HEIGHT
+        - f64::from(process) * METRICS_HEIGHT
+        - f64::from(system) * METRICS_HEIGHT
+        - f64::from(alerts) * ALERTS_HEIGHT
+}
+const TEXT: [u8; 3] = [224, 224, 230];
+const BLUE: [u8; 3] = [100, 210, 255];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    View,
+    Filter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Close,
+    Reset,
+    Drag,
+    Lock,
+    Logs,
+    Toggle(usize),
+    Menu(Menu),
+    Select(Menu, usize),
+    Copy(bool),
+    Clear(bool),
+}
+
+#[derive(Default)]
+struct State {
+    sample: PerfSnapshot,
+    glass: Option<(f64, f64)>,
+    alerts: Vec<DiagnosticLogEntry>,
+    service: Vec<DiagnosticLogEntry>,
+    view: usize,
+    filter: usize,
+    menu: Option<Menu>,
+    collapsed: [bool; 3],
+    logs: bool,
+    locked: bool,
+    draggable: bool,
+    offsets: [usize; 2],
+    copied: Option<(bool, Instant)>,
+}
+
+impl State {
+    fn entries(&self, service: bool) -> impl DoubleEndedIterator<Item = &DiagnosticLogEntry> {
+        let items = if service { &self.service } else { &self.alerts };
+        items.iter().filter(move |item| {
+            !service
+                || self.filter == 0
+                || TAGS[self.filter].iter().any(|key| {
+                    item.category
+                        .get(..key.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(key))
+                })
+        })
+    }
+
+    fn log_text(&self, service: bool) -> String {
+        self.entries(service)
+            .map(format_entry)
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    }
+
+    fn select_menu(&mut self, menu: Menu, index: usize) {
+        match menu {
+            Menu::View => {
+                self.view = index;
+                if index != 0 {
+                    self.locked = true;
+                }
+            }
+            Menu::Filter => {
+                self.filter = index;
+                self.offsets[1] = 0;
+            }
+        }
+    }
+}
+
+fn process_ram_percent(snapshot: &PerfSnapshot) -> f64 {
+    let bytes = snapshot.process_working_set_bytes.min(512 * 1_048_576);
+    f64::from(u32::try_from(bytes).unwrap_or_default()) * 100.0 / (512.0 * 1_048_576.0)
+}
+
+fn select_view(view: &mut crate::motion::MainView, index: usize, now: f64) {
+    let page = match index {
+        1 => NotchView::Media,
+        2 => NotchView::Secondary,
+        3 => NotchView::Timer,
+        4 => NotchView::AudioMixer,
+        5 | 6 => NotchView::Compact,
+        _ => return,
+    };
+    view.navigate(page, now);
+    view.preview_music = index == 5;
+}
+
+struct Panel {
+    height: f64,
+    image: RgbaImage,
+    font: Font,
+    locale: LocaleService,
+    hits: Vec<(Rect, Action)>,
+    scale: f64,
+}
+
+impl Panel {
+    fn new(dpi: u32, logs: bool, collapsed: [bool; 3], language: &str) -> Result<Self> {
+        let locale = LocaleService::new(&[]);
+        locale.set_language(language);
+        let scale = f64::from(dpi) / 96.0;
+        let width = if logs { 818.0 } else { 350.0 };
+        let height = panel_height(collapsed);
+        Ok(Self {
+            height,
+            image: RgbaImage::new(
+                pixel(width * scale).unsigned_abs(),
+                pixel(if logs { HEIGHT } else { height } * scale).unsigned_abs(),
+            ),
+            font: Font::display(dpi, Weight::Bold)?,
+            scale,
+            locale,
+            hits: Vec::new(),
+        })
+    }
+
+    fn clip(&self) -> Clip {
+        Clip {
+            left: 0,
+            top: 0,
+            right: self.image.width(),
+            bottom: self.image.height(),
+        }
+    }
+
+    fn canvas(&mut self) -> Canvas<'_> {
+        let clip = self.clip();
+        Canvas {
+            font: &mut self.font,
+            target: Target {
+                clip,
+                image: &mut self.image,
+                scale: self.scale,
+                origin: (0.0, 0.0),
+                opacity: 1.0,
+            },
+        }
+    }
+
+    fn button(&mut self, rect: Rect, key: &str, action: Action) -> Result<()> {
+        self.hits.push((rect, action));
+        let label = match key {
+            "×" | "Spotify" => key.to_owned(),
+            _ => self.locale.get(key),
+        };
+        let [x, y, w, h] = rect;
+        let mut surface = self.canvas();
+        surface.fill(rect, 3.0, [49, 49, 56]);
+        surface.left(&label, (x + 4.0, y + h / 2.0, w - 6.0), (10.5, TEXT))
+    }
+
+    fn metric(&mut self, y: f64, title: &str, (value, percent): (&str, f64)) -> Result<()> {
+        let mut c = self.canvas();
+        c.left(title, (11.0, y, 158.0), (10.5, TEXT))?;
+        let fraction = percent.clamp(0.0, 100.0) / 100.0;
+        c.fill([171.0, y - 2.0, 87.0, 4.0], 2.0, [53, 53, 62]);
+        c.fill([171.0, y - 2.0, 87.0 * fraction, 4.0], 2.0, BLUE);
+        c.left(value, (264.0, y, 76.0), (10.5, TEXT))
+    }
+
+    fn process_metrics(&mut self, s: &PerfSnapshot, y: f64) -> Result<()> {
+        let mb = |n: u64| format!("{} MB", n / 1_048_576);
+        let percent = |n: f64| format!("{n:.1}%");
+        let cpu = self
+            .locale
+            .get("debug.cpuThreads")
+            .replace("{0}", &s.process_thread_count.to_string())
+            .replace("{1}", &s.process_handle_count.to_string());
+        self.metric(
+            y,
+            &cpu,
+            (&percent(s.process_cpu_percent), s.process_cpu_percent),
+        )?;
+        let ram = self
+            .locale
+            .get("debug.privateRam")
+            .replace("{0}", &(s.process_private_bytes / 1_048_576).to_string());
+        self.metric(
+            y + 23.0,
+            &ram,
+            (&mb(s.process_working_set_bytes), process_ram_percent(s)),
+        )?;
+        self.metric(
+            y + 46.0,
+            "GPU",
+            (&percent(s.process_gpu_percent), s.process_gpu_percent),
+        )?;
+        self.metric(
+            y + 69.0,
+            "UI",
+            (
+                &format!("{:.1} ms", s.dispatcher_latency_ms),
+                s.dispatcher_latency_ms,
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn global_metrics(&mut self, s: &PerfSnapshot, y: f64) -> Result<()> {
+        let percent = |n: f64| format!("{n:.1}%");
+        self.metric(
+            y,
+            &self.locale.get("debug.globalCpu"),
+            (&percent(s.global_cpu_percent), s.global_cpu_percent),
+        )?;
+        let ram = self.locale.get("debug.availableRam").replace(
+            "{0}",
+            &(s.global_ram_avail_bytes / 1_073_741_824).to_string(),
+        );
+        self.metric(
+            y + 23.0,
+            &ram,
+            (&percent(s.global_ram_percent), s.global_ram_percent),
+        )?;
+        self.metric(
+            y + 46.0,
+            "GPU",
+            (&percent(s.global_gpu_percent), s.global_gpu_percent),
+        )?;
+        let label = self.locale.get("debug.network");
+        let value = format!(
+            "↓ {:.1} KB/s   ↑ {:.1} KB/s",
+            s.net_down_bytes_per_sec / 1024.0,
+            s.net_up_bytes_per_sec / 1024.0
+        );
+        self.canvas()
+            .left(&label, (11.0, y + 69.0, 155.0), (10.5, TEXT))?;
+        self.canvas()
+            .left(&value, (170.0, y + 69.0, 168.0), (10.5, TEXT))?;
+        Ok(())
+    }
+
+    fn metrics(&mut self, s: &PerfSnapshot, section: usize, mut y: f64) -> Result<f64> {
+        if section == 0 {
+            self.process_metrics(s, y)?;
+        } else {
+            self.global_metrics(s, y)?;
+        }
+        y += METRICS_HEIGHT - 10.0;
+        Ok(y)
+    }
+
+    fn log_controls(
+        &mut self,
+        state: &State,
+        service: bool,
+        (x, y, w): (f64, f64, f64),
+    ) -> Result<()> {
+        let copied = state
+            .copied
+            .is_some_and(|(kind, at)| service == kind && at.elapsed().as_secs_f64() < 1.5);
+        let copy = if copied {
+            "debug.copied"
+        } else if service {
+            "debug.copyAll"
+        } else {
+            "clipboard.copy"
+        };
+        self.button([x + w - 152.0, y, 74.0, 20.0], copy, Action::Copy(service))?;
+        self.button(
+            [x + w - 74.0, y, 74.0, 20.0],
+            "spotlight.clear",
+            Action::Clear(service),
+        )?;
+        Ok(())
+    }
+
+    fn log_list(&mut self, state: &State, service: bool, y: f64) -> Result<()> {
+        let x = if service { 368.0 } else { 10.0 };
+        let w = if service { 440.0 } else { 330.0 };
+        self.log_controls(state, service, (x, y, w))?;
+        let bottom = if service {
+            HEIGHT - 36.0
+        } else {
+            self.height - 66.0
+        };
+        self.canvas()
+            .fill([x, y + 25.0, w, bottom - y - 25.0], 4.0, [20, 20, 24]);
+        let mut top = bottom - 12.0;
+        for entry in state
+            .entries(service)
+            .rev()
+            .skip(state.offsets[usize::from(service)])
+        {
+            if top < y + 32.0 {
+                break;
+            }
+            let line = format_entry(entry);
+            let ink = match entry.severity {
+                PerfHealthLevel::Nominal => TEXT,
+                PerfHealthLevel::Warning => [255, 193, 7],
+                PerfHealthLevel::Critical => [255, 92, 92],
+            };
+            self.canvas()
+                .left(&line, (x + 6.0, top, w - 12.0), (10.0, ink))?;
+            top -= 17.0;
+        }
+        Ok(())
+    }
+
+    fn background(&mut self, state: &State) -> Result<()> {
+        self.image.as_mut().fill(0);
+        self.hits.clear();
+        for x in [0.0, 358.0] {
+            if x > 0.0 && !state.logs {
+                break;
+            }
+            let w = if x == 0.0 { 350.0 } else { 460.0 };
+            let height = if x == 0.0 { self.height } else { HEIGHT };
+            self.canvas().fill([x, 0.0, w, height], 6.0, [51, 51, 60]);
+            self.canvas()
+                .fill([x + 1.0, 1.0, w - 2.0, height - 2.0], 5.0, [30, 30, 34]);
+        }
+        let title = self.locale.get("debug.title");
+        self.canvas()
+            .left(&title, (10.0, 17.0, 300.0), (12.0, TEXT))?;
+        self.button([321.0, 8.0, 18.0, 18.0], "×", Action::Close)?;
+        Ok(())
+    }
+
+    fn health(&mut self, state: &State) -> Result<()> {
+        let s = &state.sample;
+        let (key, bg) = match s.health_level {
+            PerfHealthLevel::Nominal => ("debug.nominal", [27, 51, 32]),
+            PerfHealthLevel::Warning => ("debug.warning", [76, 54, 18]),
+            PerfHealthLevel::Critical => ("debug.critical", [82, 26, 31]),
+        };
+        let summary = if s.health_level == PerfHealthLevel::Nominal {
+            self.locale.get("debug.performanceNominal")
+        } else {
+            state.alerts.last().map_or_default(|e| e.message.clone())
+        };
+        let badge = self.locale.get(key);
+        self.canvas().fill([10.0, 32.0, 330.0, 27.0], 4.0, bg);
+        self.canvas()
+            .left(&badge, (15.0, 45.5, 92.0), (9.5, TEXT))?;
+        self.canvas()
+            .left(&summary, (110.0, 45.5, 225.0), (11.0, TEXT))?;
+        Ok(())
+    }
+
+    fn view_settings(&mut self, state: &State) -> Result<()> {
+        self.button(
+            [10.0, 65.0, 160.0, 24.0],
+            VIEWS[state.view],
+            Action::Menu(Menu::View),
+        )?;
+        let title = self.locale.get("debug.viewState");
+        self.canvas()
+            .left(&title, (180.0, 77.0, 155.0), (11.0, TEXT))?;
+        for (x, w, key, checked, action) in [
+            (
+                10.0,
+                133.0,
+                "debug.moveWithMouse",
+                state.draggable,
+                Action::Drag,
+            ),
+            (147.0, 106.0, "debug.lockView", state.locked, Action::Lock),
+        ] {
+            let label = self.locale.get(key);
+            self.canvas().fill(
+                [x, 98.0, 14.0, 14.0],
+                2.0,
+                if checked { BLUE } else { [70; 3] },
+            );
+            if checked {
+                self.canvas()
+                    .label("✓", (x + 7.0, 105.0), (10.0, [12; 3]))?;
+            }
+            self.canvas()
+                .left(&label, (x + 18.0, 105.0, w - 18.0), (10.5, TEXT))?;
+            self.hits.push(([x, 94.0, w, 22.0], action));
+        }
+        self.button([257.0, 94.0, 83.0, 22.0], "tray.reset", Action::Reset)?;
+        Ok(())
+    }
+
+    fn sections(&mut self, state: &State) -> Result<()> {
+        let s = &state.sample;
+        let mut y = 122.0;
+        for (i, key) in ["debug.processUsage", "debug.globalUsage", "debug.alerts"]
+            .into_iter()
+            .enumerate()
+        {
+            let label = self.locale.get(key);
+            let arrow = if state.collapsed[i] { "▸" } else { "▾" };
+            let rect = [10.0, y, 330.0, 20.0];
+            self.canvas().fill(rect, 3.0, [28, 43, 58]);
+            self.canvas().left(
+                &format!("{arrow}  {label}"),
+                (16.0, y + 10.0, 315.0),
+                (10.5, BLUE),
+            )?;
+            self.hits.push((rect, Action::Toggle(i)));
+            y += 25.0;
+            if state.collapsed[i] {
+                continue;
+            }
+            if i == 2 {
+                self.button([10.0, y, 145.0, 20.0], "debug.serviceLogs", Action::Logs)?;
+                self.log_list(state, false, y)?;
+            } else {
+                y = self.metrics(s, i, y + 10.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn performance(&mut self, state: &State) -> Result<()> {
+        let s = &state.sample;
+        let height = self.height;
+        let performance = format!(
+            "{:.1} FPS     {} Hz     {:.2} ms",
+            s.fps, s.refresh_rate_hz, s.frame_time_ms
+        );
+        self.canvas()
+            .left(&performance, (10.0, height - 40.0, 330.0), (11.0, TEXT))?;
+        let glass = if let Some((fps, ms)) = state.glass {
+            self.locale
+                .get("debug.glassMetrics")
+                .replace("{0}", &format!("{fps:.1}"))
+                .replace("{1}", &format!("{ms:.2}"))
+        } else {
+            self.locale.get("debug.glassIdle")
+        };
+        self.canvas()
+            .left(&glass, (10.0, height - 19.0, 330.0), (10.5, BLUE))?;
+        Ok(())
+    }
+
+    fn service_logs(&mut self, state: &State) -> Result<()> {
+        if state.logs {
+            let title = self.locale.get("debug.runtimeLogs");
+            self.canvas()
+                .left(&title, (368.0, 17.0, 400.0), (12.0, TEXT))?;
+            self.button([790.0, 8.0, 18.0, 18.0], "×", Action::Logs)?;
+            self.button(
+                [368.0, 34.0, 260.0, 21.0],
+                FILTERS[state.filter],
+                Action::Menu(Menu::Filter),
+            )?;
+            self.log_list(state, true, 34.0)?;
+            let count = self
+                .locale
+                .get("debug.serviceCount")
+                .replace("{0}", &state.entries(true).count().to_string());
+            self.canvas()
+                .left(&count, (368.0, HEIGHT - 18.0, 420.0), (10.5, TEXT))?;
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, state: &State) -> Result<()> {
+        self.background(state)?;
+        self.health(state)?;
+        self.view_settings(state)?;
+        self.sections(state)?;
+        self.performance(state)?;
+        self.service_logs(state)?;
+        if let Some(menu) = state.menu {
+            let (x, mut top, w, items) = match menu {
+                Menu::View => (10.0, 90.0, 160.0, &VIEWS[..]),
+                Menu::Filter => (368.0, 56.0, 260.0, &FILTERS[..]),
+            };
+            for (i, item) in items.iter().enumerate() {
+                self.button([x, top, w, 22.0], item, Action::Select(menu, i))?;
+                top += 22.0;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Sample {
+    monitor: Arc<PerfMonitorHost>,
+    snapshot: PerfSnapshot,
+}
+
+struct Worker {
+    input: Sender<PerfSampleInput>,
+    output: Receiver<Sample>,
+}
+
+impl Worker {
+    fn start() -> Result<Self> {
+        let (input, requests) = bounded::<PerfSampleInput>(1);
+        let (reply, output) = bounded(1);
+        std::thread::Builder::new()
+            .name("performance-inspector".into())
+            .spawn(move || {
+                let monitor = Arc::new(PerfMonitorHost::new(false));
+                attach_monitor(&monitor);
+                let mut network = vnotch_core::perf::sysmon::SystemMonitorState::default();
+                for mut request in requests {
+                    match vnotch_rust::sys::m03::perf::sysmon_sample_network(&mut network) {
+                        Ok((down, up)) => {
+                            request.net_down_bytes_per_sec = down;
+                            request.net_up_bytes_per_sec = up;
+                        }
+                        Err(error) => {
+                            crate::media::report(format_args!("Inspector network: {error}"));
+                        }
+                    }
+                    let sample = Sample {
+                        snapshot: monitor.tick(&request),
+                        monitor: Arc::clone(&monitor),
+                    };
+                    if reply.send(sample).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { input, output })
+    }
+}
+
+#[derive(Default)]
+struct GlassMeter {
+    frames: u32,
+    total_ms: f64,
+}
+
+impl GlassMeter {
+    fn add(&mut self, ms: f64) {
+        self.frames = self.frames.saturating_add(1);
+        self.total_ms += ms;
+    }
+
+    fn sample(&mut self, seconds: f64) -> Option<(f64, f64)> {
+        let sample = std::mem::take(self);
+        let frames = f64::from(sample.frames);
+        (sample.frames > 0).then(|| (frames / seconds, sample.total_ms / frames))
+    }
+}
+
+pub(super) struct Inspector {
+    glass: GlassMeter,
+    pub(super) hwnd: HWND,
+    surface: Surface<Panel>,
+    state: State,
+    monitor: Option<Arc<PerfMonitorHost>>,
+    worker: Worker,
+    frames: u32,
+    sampled: Instant,
+    pressed: Option<Action>,
+    wheel_remainder: [i32; 2],
+}
+
+impl Drop for Inspector {
+    fn drop(&mut self) {
+        // SAFETY: The window and its timer belong to this UI thread.
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+impl Inspector {
+    pub(super) fn glass_frame(&mut self, started: Instant) {
+        self.glass.add(started.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    fn resources(hwnd: HWND, data: &NotchSettings) -> Result<(Surface<Panel>, Worker)> {
+        let surface = Self::allocate(hwnd, false, [false; 3], &data.language)?;
+        let worker = Worker::start()?;
+        // SAFETY: This freshly created popup owns the timer.
+        if unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok((surface, worker))
+    }
+
+    fn new(owner: HWND, data: &NotchSettings) -> Result<Self> {
+        let work = settings_win32::monitor_work(settings_win32::bounds(owner)?)?;
+        let origin = POINT {
+            x: work.left + 12,
+            y: work.top + 12,
+        };
+        let hwnd = settings_win32::create_popup(owner, origin, true)?;
+        let setup = Self::resources(hwnd, data);
+        let (surface, worker) = setup.inspect_err(|_| {
+            // SAFETY: Ownership has not yet been transferred to Inspector.
+            unsafe { DestroyWindow(hwnd) };
+        })?;
+        let mut inspector = Self {
+            glass: GlassMeter::default(),
+            hwnd,
+            surface,
+            worker,
+            monitor: None,
+            state: State::default(),
+            frames: 0,
+            sampled: Instant::now(),
+            pressed: None,
+            wheel_remainder: [0; 2],
+        };
+        let scale = inspector.surface.scale;
+        let position = match (data.debug_window_x, data.debug_window_y) {
+            (Some(x), Some(y)) => POINT {
+                x: pixel(x * scale),
+                y: pixel(y * scale),
+            },
+            _ => origin,
+        };
+        inspector.paint(position)?;
+        super::apply_visibility(hwnd, data.invisible_mode);
+        // SAFETY: A visible, non-activating tool window is owned by the main popup.
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        Ok(inspector)
+    }
+
+    fn allocate(
+        hwnd: HWND,
+        logs: bool,
+        collapsed: [bool; 3],
+        language: &str,
+    ) -> Result<Surface<Panel>> {
+        let work = settings_win32::monitor_work(settings_win32::bounds(hwnd)?)?;
+        let width = if logs { 818.0 } else { 350.0 };
+        let height = if logs {
+            HEIGHT
+        } else {
+            panel_height(collapsed)
+        };
+        let fit = (f64::from(work.bottom - work.top) / height)
+            .min(f64::from(work.right - work.left) / width);
+        // SAFETY: hwnd belongs to this thread.
+        let dpi = unsafe { GetDpiForWindow(hwnd) }
+            .max(1)
+            .min(pixel((fit * 96.0).floor()).max(1).unsigned_abs());
+        let panel = Panel::new(dpi, logs, collapsed, language)?;
+        let size = SIZE {
+            cx: i32::try_from(panel.image.width())?,
+            cy: i32::try_from(panel.image.height())?,
+        };
+        Surface::allocate_surface(panel, size, dpi)
+    }
+
+    fn repaint(&mut self) -> Result<()> {
+        let rect = settings_win32::bounds(self.hwnd)?;
+        self.paint(POINT {
+            x: rect.left,
+            y: rect.top,
+        })
+    }
+
+    fn paint(&mut self, position: POINT) -> Result<()> {
+        let work = super::power_win32::work_area(position)?;
+        let origin = settings_win32::placement(work, self.surface.size, Some(position));
+        self.surface.renderer.draw(&self.state)?;
+        self.surface.upload(|panel| (&panel.image, panel.clip()))?;
+        self.surface.show_at(self.hwnd, origin, 255)
+    }
+
+    fn refresh(&mut self, hz: i32) -> Result<()> {
+        let seconds = self.sampled.elapsed().as_secs_f64().max(0.001);
+        let fps = f64::from(self.frames) / seconds;
+        let input = PerfSampleInput {
+            fps,
+            hz,
+            frame_time_ms: if fps > 0.0 { 1000.0 / fps } else { 0.0 },
+            dispatcher_latency_ms: (seconds * 1000.0 - 500.0).max(0.0),
+            ..Default::default()
+        };
+        if let Ok(sample) = self.worker.output.try_recv() {
+            self.state.sample = sample.snapshot;
+            self.state.alerts = sample.monitor.get_logs(false);
+            self.state.service = sample.monitor.get_logs(true);
+            self.monitor = Some(sample.monitor);
+        }
+        match self.worker.input.try_send(input) {
+            Ok(()) => {
+                self.state.glass = self.glass.sample(seconds);
+                self.frames = 0;
+                self.sampled = Instant::now();
+            }
+            Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                return Err("Inspector worker stopped".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_logs(&mut self, service: bool) {
+        if let Some(host) = &self.monitor {
+            host.clear_logs(service);
+        }
+        if service {
+            self.state.service.clear();
+            service_logs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entries
+                .clear();
+        } else {
+            self.state.alerts.clear();
+        }
+        self.state.offsets[usize::from(service)] = 0;
+    }
+
+    fn wheel(&mut self, msg: &MSG) -> Result<()> {
+        let raw = crate::window::coalesce_wheel_delta(self.hwnd, msg);
+        if raw == 0 {
+            return Ok(());
+        }
+        let hwnd = self.hwnd;
+        let scale = self.surface.scale;
+        let rect = settings_win32::bounds(hwnd)?;
+        let service = f64::from(msg.pt.x - rect.left) > 350.0 * scale;
+        let slot = usize::from(service);
+        let total = self.state.entries(service).count();
+        let combined = self.wheel_remainder[slot].saturating_add(raw.saturating_mul(3));
+        let lines = combined / 120;
+        self.wheel_remainder[slot] = combined % 120;
+        if lines == 0 {
+            return Ok(());
+        }
+        let offset = &mut self.state.offsets[slot];
+        *offset = offset
+            .saturating_add_signed(lines as isize)
+            .min(total.saturating_sub(1));
+        Ok(())
+    }
+
+    fn hit(&self, msg: &MSG) -> Option<Action> {
+        let scale = self.surface.scale;
+        let point = super::unpack(msg.lParam.cast_unsigned());
+        let p = (f64::from(point.x) / scale, f64::from(point.y) / scale);
+        self.surface
+            .renderer
+            .hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| crate::settings_view::contains(*rect, p))
+            .map(|(_, a)| *a)
+    }
+
+    fn activate(&mut self, action: Action, language: &str) -> Result<()> {
+        self.state.menu = None;
+        match action {
+            Action::Toggle(i) => {
+                let mut collapsed = self.state.collapsed;
+                collapsed[i] = !collapsed[i];
+                self.surface = Self::allocate(self.hwnd, self.state.logs, collapsed, language)?;
+                self.state.collapsed = collapsed;
+            }
+            Action::Drag => self.state.draggable = !self.state.draggable,
+            Action::Lock => self.state.locked = !self.state.locked,
+            Action::Logs => {
+                let logs = !self.state.logs;
+                self.surface = Self::allocate(self.hwnd, logs, self.state.collapsed, language)?;
+                self.state.logs = logs;
+            }
+            Action::Menu(menu) => self.state.menu = Some(menu),
+            Action::Select(menu, index) => self.state.select_menu(menu, index),
+            Action::Copy(service) => {
+                let text = self.state.log_text(service);
+                if !text.is_empty() {
+                    super::tray_win32::copy_text(self.hwnd, &text)?;
+                    self.state.copied = Some((service, Instant::now()));
+                }
+            }
+            Action::Clear(service) => {
+                self.clear_logs(service);
+            }
+            Action::Close | Action::Reset => {}
+        }
+        Ok(())
+    }
+}
+
+impl Preview {
+    pub(super) fn sync_inspector(&mut self) {
+        let data = &self.view.settings;
+        if !self.probe {
+            set_runtime_log_enabled(data.enable_diagnostic_logging);
+        }
+        if self.probe || !data.enable_debug_mode {
+            self.panels.inspector = None;
+            self.view.preview_music = false;
+        } else if let Some(inspector) = &mut self.panels.inspector {
+            inspector
+                .surface
+                .renderer
+                .locale
+                .set_language(&data.language);
+            super::apply_visibility(inspector.hwnd, data.invisible_mode);
+        } else {
+            match Inspector::new(self.hwnd, data) {
+                Ok(inspector) => self.panels.inspector = Some(inspector),
+                Err(error) => crate::media::report(format_args!("Opening inspector: {error}")),
+            }
+        }
+    }
+
+    pub(super) fn inspector_locked(&self) -> bool {
+        self.panels
+            .inspector
+            .as_ref()
+            .is_some_and(|i| i.state.locked)
+    }
+
+    pub(super) fn inspector_drag(&self) -> bool {
+        self.panels
+            .inspector
+            .as_ref()
+            .is_some_and(|i| i.state.draggable)
+    }
+
+    pub(super) fn inspector_frame(&mut self) {
+        if let Some(inspector) = &mut self.panels.inspector {
+            inspector.frames = inspector.frames.saturating_add(1);
+        }
+    }
+
+    fn inspector_change(&mut self, position: Option<(f64, f64)>, close: bool) -> Result<()> {
+        if let Some(dialog) = &mut self.panels.settings_window {
+            if dialog.editor.input.pending.is_some() {
+                return Ok(());
+            }
+            dialog.editor.update_inspector(position, close);
+            dialog.paint(false)?;
+        } else {
+            self.preferences.save_inspector(position, close)?;
+        }
+        crate::settings::apply_inspector(&mut self.view.settings, position, close);
+        if close {
+            self.panels.inspector = None;
+            self.view.preview_music = false;
+        }
+        Ok(())
+    }
+
+    fn move_inspector(&mut self, hwnd: HWND, fallback_scale: f64) -> Result<Option<bool>> {
+        // SAFETY: The system moves this owned popup in a synchronous move loop.
+        unsafe { SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0) };
+        // SAFETY: The owned inspector HWND remains valid during its move handler.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = if dpi > 0 {
+            f64::from(dpi) / 96.0
+        } else {
+            fallback_scale
+        };
+        let rect = settings_win32::bounds(hwnd)?;
+        self.inspector_change(
+            Some((f64::from(rect.left) / scale, f64::from(rect.top) / scale)),
+            false,
+        )?;
+        Ok(Some(false))
+    }
+
+    fn release_inspector(&mut self, hit: Option<Action>, now: f64) -> Result<Option<bool>> {
+        let Some(inspector) = &mut self.panels.inspector else {
+            return Ok(None);
+        };
+        let hwnd = inspector.hwnd;
+        let language = &self.view.settings.language;
+        let mut redraw = false;
+        let Some(action) = inspector.pressed.take().filter(|a| Some(*a) == hit) else {
+            return Ok(Some(false));
+        };
+        if action == Action::Close {
+            self.inspector_change(None, true)?;
+            return Ok(Some(true));
+        }
+        if action == Action::Reset {
+            self.apply_placement(None)?;
+            return Ok(Some(true));
+        }
+        inspector.activate(action, language)?;
+        if let Action::Select(Menu::View, index) = action {
+            select_view(&mut self.view, index, now);
+            self.hover_due = None;
+            redraw = true;
+        }
+        let rect = settings_win32::bounds(hwnd)?;
+        inspector.paint(POINT {
+            x: rect.left,
+            y: rect.top,
+        })?;
+        Ok(Some(redraw))
+    }
+
+    fn route_inspector(&mut self, msg: &MSG, now: f64) -> Result<Option<bool>> {
+        let Some(inspector) = &mut self.panels.inspector else {
+            return Ok(None);
+        };
+        let hwnd = inspector.hwnd;
+        let hit = inspector.hit(msg);
+        let scale = inspector.surface.scale;
+        match msg.message {
+            WM_LBUTTONDOWN if hit.is_none() && inspector.state.menu.is_none() => {
+                return self.move_inspector(hwnd, scale);
+            }
+            WM_LBUTTONDOWN => {
+                inspector.pressed = hit;
+                if hit.is_none() {
+                    inspector.state.menu = None;
+                }
+            }
+            WM_LBUTTONUP => return self.release_inspector(hit, now),
+            WM_MOUSEWHEEL => inspector.wheel(msg)?,
+            _ => {
+                // SAFETY: Only messages targeting the owned window reach this point.
+                unsafe { DispatchMessageW(msg) };
+                return Ok(Some(false));
+            }
+        }
+        let rect = settings_win32::bounds(hwnd)?;
+        inspector.paint(POINT {
+            x: rect.left,
+            y: rect.top,
+        })?;
+        Ok(Some(false))
+    }
+
+    pub(super) fn inspector_event(&mut self, msg: &MSG, now: f64) -> Result<Option<bool>> {
+        let Some(inspector) = &mut self.panels.inspector else {
+            return Ok(None);
+        };
+        let hwnd = inspector.hwnd;
+        if hwnd != msg.hwnd {
+            return Ok(None);
+        }
+        let language = &self.view.settings.language;
+        match msg.message {
+            WM_CLOSE | settings_win32::CANCEL => {
+                self.inspector_change(None, true)?;
+                return Ok(Some(true));
+            }
+            WM_KEYDOWN if msg.wParam == 27 => {
+                if inspector.state.menu.take().is_none() {
+                    self.inspector_change(None, true)?;
+                    return Ok(Some(true));
+                }
+            }
+            WM_TIMER if msg.wParam == 1 => inspector.refresh(self.clock.refresh.cast_signed())?,
+            super::REPOSITION => {
+                inspector.surface = Inspector::allocate(
+                    hwnd,
+                    inspector.state.logs,
+                    inspector.state.collapsed,
+                    language,
+                )?;
+            }
+            _ => return self.route_inspector(msg, now),
+        }
+        inspector.repaint()?;
+        Ok(Some(false))
+    }
+}

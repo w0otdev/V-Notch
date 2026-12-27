@@ -1,10 +1,13 @@
 //! Bounded `crossbeam-channel` event queue with coalesced `PostMessageW` UI wakeups.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
+use crossbeam_channel::{
+    Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded,
+};
 use serde::Serialize;
 use vnotch_core::VnCoreError;
 
@@ -12,6 +15,237 @@ use crate::handles::HandleRegistry;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+/// Zero-copy string payload backed by either a static slice or an owned heap allocation.
+pub type SharedText = Cow<'static, str>;
+
+/// Immutable reference-counted UTF-8 string slice shared across worker and UI snapshots.
+pub type SharedStr = Arc<str>;
+
+/// Immutable reference-counted contiguous slice shared across worker and UI snapshots.
+pub type SharedSlice<T> = Arc<[T]>;
+
+/// Converts an owned `Vec<T>` into an immutable zero-copy [`SharedSlice`].
+#[must_use]
+pub fn share_slice<T>(items: Vec<T>) -> SharedSlice<T> {
+    Arc::from(items)
+}
+
+/// Converts a string into an immutable zero-copy [`SharedStr`].
+#[must_use]
+pub fn share_str(text: impl Into<Arc<str>>) -> SharedStr {
+    text.into()
+}
+
+/// Wraps a static string literal into a zero-allocation [`SharedText`].
+#[must_use]
+pub const fn static_text(text: &'static str) -> SharedText {
+    Cow::Borrowed(text)
+}
+
+/// Non-blockingly drains all queued items from a lock-free `crossbeam_channel::Receiver`
+/// and returns the most recently sent item, discarding superseded intermediate values.
+#[must_use]
+pub fn drain_latest<T>(receiver: &Receiver<T>) -> Option<T> {
+    let mut latest = None;
+    while let Ok(item) = receiver.try_recv() {
+        latest = Some(item);
+    }
+    latest
+}
+
+/// Lock-free single-slot latest-value mailbox backed by `crossbeam_channel::bounded(1)`.
+///
+/// Publishing never blocks: when the slot already holds an unread value, the stale value
+/// is evicted and replaced by the newest value.
+#[derive(Debug)]
+pub struct LatestSlot<T> {
+    sender: Sender<T>,
+    receiver: Receiver<T>,
+}
+
+impl<T> Default for LatestSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> LatestSlot<T> {
+    /// Creates an empty single-slot coalescing mailbox.
+    #[must_use]
+    pub fn new() -> Self {
+        let (sender, receiver) = bounded(1);
+        Self { sender, receiver }
+    }
+
+    /// Publishes `value` without blocking, evicting any unread stale value currently in the slot.
+    pub fn publish(&self, mut value: T) -> bool {
+        for _ in 0..8 {
+            match self.sender.try_send(value) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(returned)) => {
+                    let _ = self.receiver.try_recv();
+                    value = returned;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        let _ = self.receiver.try_recv();
+        self.sender.try_send(value).is_ok()
+    }
+
+    /// Non-blockingly takes the latest published value if present.
+    #[must_use]
+    pub fn take(&self) -> Option<T> {
+        self.receiver.try_recv().ok()
+    }
+
+    /// Blocks until a value is published into the slot.
+    ///
+    /// # Errors
+    /// Returns [`RecvError`] if all senders are disconnected (unreachable while `self` is live).
+    pub fn recv(&self) -> Result<T, RecvError> {
+        self.receiver.recv()
+    }
+
+    /// Blocks up to `timeout` waiting for a value to be published into the slot.
+    ///
+    /// # Errors
+    /// Returns [`RecvTimeoutError::Timeout`] if `timeout` elapses with no published value.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+
+    /// Returns whether no unread value is currently buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.receiver.is_empty()
+    }
+}
+
+/// Producer handle for a split lock-free latest-value coalescing channel created by [`latest_channel`].
+#[derive(Debug)]
+pub struct LatestSender<T> {
+    sender: Sender<T>,
+    evictor: Receiver<T>,
+    closed: Arc<AtomicBool>,
+}
+
+impl<T> Clone for LatestSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            evictor: self.evictor.clone(),
+            closed: Arc::clone(&self.closed),
+        }
+    }
+}
+
+impl<T> LatestSender<T> {
+    /// Publishes `value` without blocking, evicting any older unread value in the slot.
+    ///
+    /// # Errors
+    /// Returns `Err(value)` if the paired [`LatestReceiver`] has been dropped.
+    pub fn publish(&self, mut value: T) -> Result<(), T> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(value);
+        }
+        for _ in 0..8 {
+            match self.sender.try_send(value) {
+                Ok(()) => {
+                    if self.closed.load(Ordering::Acquire)
+                        && let Ok(returned) = self.evictor.try_recv()
+                    {
+                        return Err(returned);
+                    }
+                    return Ok(());
+                }
+                Err(TrySendError::Full(returned)) => {
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(returned);
+                    }
+                    let _ = self.evictor.try_recv();
+                    value = returned;
+                }
+                Err(TrySendError::Disconnected(returned)) => return Err(returned),
+            }
+        }
+        let _ = self.evictor.try_recv();
+        match self.sender.try_send(value) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(returned) | TrySendError::Disconnected(returned)) => {
+                Err(returned)
+            }
+        }
+    }
+
+    /// Discards any currently buffered unread value without blocking.
+    pub fn clear(&self) {
+        let _ = self.evictor.try_recv();
+    }
+
+    /// Returns `true` if the paired [`LatestReceiver`] has already been dropped.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+/// Consumer handle for a split lock-free latest-value coalescing channel created by [`latest_channel`].
+#[derive(Debug)]
+pub struct LatestReceiver<T> {
+    receiver: Receiver<T>,
+    closed: Arc<AtomicBool>,
+}
+
+impl<T> Drop for LatestReceiver<T> {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.receiver.try_recv();
+    }
+}
+
+impl<T> LatestReceiver<T> {
+    /// Non-blockingly takes the latest unread value if available.
+    ///
+    /// # Errors
+    /// Returns [`TryRecvError::Empty`] if no value is buffered, or [`TryRecvError::Disconnected`]
+    /// if all [`LatestSender`] handles have been dropped and the slot is empty.
+    pub fn try_take(&self) -> Result<T, TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    /// Blocks until a value arrives or all [`LatestSender`] handles are dropped.
+    ///
+    /// # Errors
+    /// Returns [`RecvError`] when all [`LatestSender`] handles have been dropped.
+    pub fn recv(&self) -> Result<T, RecvError> {
+        self.receiver.recv()
+    }
+
+    /// Blocks up to `timeout` waiting for a value or sender disconnection.
+    ///
+    /// # Errors
+    /// Returns [`RecvTimeoutError::Timeout`] on timeout or [`RecvTimeoutError::Disconnected`]
+    /// when all [`LatestSender`] handles have been dropped.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+}
+
+/// Creates a split lock-free single-slot coalescing channel pair backed by `crossbeam_channel::bounded(1)`.
+#[must_use]
+pub fn latest_channel<T>() -> (LatestSender<T>, LatestReceiver<T>) {
+    let (sender, receiver) = bounded(1);
+    let closed = Arc::new(AtomicBool::new(false));
+    let tx = LatestSender {
+        sender,
+        evictor: receiver.clone(),
+        closed: Arc::clone(&closed),
+    };
+    let rx = LatestReceiver { receiver, closed };
+    (tx, rx)
+}
 
 /// Default custom Win32 wakeup message posted to the WPF message window.
 pub const WM_VNOTCH_WAKE: u32 = WM_APP + 0x101;
@@ -131,6 +365,33 @@ impl<E> EventQueue<E> {
         self.notify_wake();
     }
 
+    /// Pushes an event without blocking, evicting the oldest queued item if full so the newest
+    /// state is always retained, and posts a coalesced wakeup if one is not already pending.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::Failure`] if the queue is disconnected or
+    /// [`VnCoreError::LimitExceeded`] if concurrent producers fill the queue on every retry.
+    pub fn push_latest(&self, mut event: E) -> Result<(), VnCoreError> {
+        for _ in 0..8 {
+            match self.sender.try_send(event) {
+                Ok(()) => {
+                    fence(Ordering::SeqCst);
+                    self.notify_wake();
+                    return Ok(());
+                }
+                Err(TrySendError::Full(returned)) => {
+                    let _ = self.receiver.try_recv();
+                    event = returned;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(VnCoreError::Failure("event queue disconnected".to_owned()));
+                }
+            }
+        }
+        let _ = self.receiver.try_recv();
+        self.push(event)
+    }
+
     /// Drains up to `max_items` queued events into `out`, returning the count appended.
     pub fn drain_into(&self, out: &mut Vec<E>, max_items: usize) -> usize {
         // Clear `wake_pending` with `SeqCst` before draining so any producer pushing concurrently
@@ -153,6 +414,18 @@ impl<E> EventQueue<E> {
             self.notify_wake();
         }
         count
+    }
+
+    /// Non-blockingly drains all queued events without heap allocation and returns only the newest.
+    #[must_use]
+    pub fn drain_latest(&self) -> Option<E> {
+        self.wake_pending.swap(false, Ordering::SeqCst);
+        let latest = drain_latest(&self.receiver);
+        fence(Ordering::SeqCst);
+        if !self.receiver.is_empty() {
+            self.notify_wake();
+        }
+        latest
     }
 
     /// Returns whether a Win32 wakeup notification is currently marked pending.
@@ -337,6 +610,11 @@ pub enum ShellEvent {
         fullscreen_type: i32,
         /// Whether notch should auto-hide under the configured flags.
         should_hide: bool,
+    },
+    /// Another top-level window moved above the topmost notch without changing foreground.
+    TopmostObscured {
+        /// External top-level window HWND currently above the notch.
+        hwnd: i64,
     },
     /// Registry watch key modification observed.
     RegistryChanged {
@@ -557,5 +835,76 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(queue.drain_into(&mut out, 4), 1);
         assert_eq!(out, vec![11]);
+    }
+
+    #[test]
+    fn latest_slot_coalesces_bursts_without_blocking() {
+        let slot = LatestSlot::new();
+        assert!(slot.is_empty());
+        for value in 0..1_000_u32 {
+            assert!(slot.publish(value));
+        }
+        assert!(!slot.is_empty());
+        assert_eq!(slot.take(), Some(999));
+        assert!(slot.is_empty());
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn latest_channel_coalesces_full_slot_and_propagates_disconnect() {
+        let (tx, rx) = latest_channel::<u32>();
+        assert!(!tx.is_closed());
+        for value in 1..=64 {
+            assert!(tx.publish(value).is_ok());
+        }
+        assert_eq!(rx.try_take(), Ok(64));
+        assert_eq!(rx.try_take(), Err(TryRecvError::Empty));
+        assert!(tx.publish(77).is_ok());
+        tx.clear();
+        assert_eq!(rx.try_take(), Err(TryRecvError::Empty));
+
+        // Dropping consumer makes subsequent publishes fail non-blockingly.
+        drop(rx);
+        assert!(tx.is_closed());
+        assert_eq!(tx.publish(99), Err(99));
+
+        // Dropping producer wakes consumer with Disconnected.
+        let (tx2, rx2) = latest_channel::<u32>();
+        assert!(tx2.publish(7).is_ok());
+        drop(tx2);
+        assert_eq!(rx2.try_take(), Ok(7));
+        assert_eq!(rx2.try_take(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn drain_latest_and_push_latest_coalesce_without_blocking() {
+        let (tx, rx) = bounded(8);
+        for v in 1..=8_u32 {
+            assert!(tx.try_send(v).is_ok());
+        }
+        assert_eq!(drain_latest(&rx), Some(8));
+        assert_eq!(drain_latest(&rx), None);
+
+        let queue = EventQueue::new(2, 0, WM_VNOTCH_WAKE);
+        for v in 1..=10_u32 {
+            assert!(queue.push_latest(v).is_ok());
+        }
+        assert_eq!(queue.drain_latest(), Some(10));
+        assert_eq!(queue.drain_latest(), None);
+    }
+
+    #[test]
+    fn zero_copy_helpers_preserve_pointer_identity() {
+        let slice: SharedSlice<u32> = share_slice(vec![10, 20, 30]);
+        let slice_clone = Arc::clone(&slice);
+        assert_eq!(slice.as_ptr(), slice_clone.as_ptr());
+
+        let text: SharedStr = share_str("zero-copy-payload");
+        let text_clone = Arc::clone(&text);
+        assert_eq!(text.as_ptr(), text_clone.as_ptr());
+
+        let borrowed: SharedText = static_text("static-label");
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ptr(), "static-label".as_ptr());
     }
 }

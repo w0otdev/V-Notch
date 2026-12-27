@@ -3,13 +3,13 @@
     Portable repository cleanup script for V-Notch.
 
 .DESCRIPTION
-    Removes build outputs (bin, obj, release, installers), temporary test artifacts,
-    benchmark results, Python caches, and leftover temporary files inside the repository.
-    Can be invoked from any working directory on any machine (PowerShell 5.1+ or PowerShell 7+).
-    Never deletes git-tracked files or developer workspace directories.
+    Removes build outputs (release, installers, rust/target/dev-run, rust/target/bench-run),
+    temporary test artifacts, benchmark results, Python caches, and leftover temporary files
+    inside the repository. Can be invoked from any working directory on any machine
+    (PowerShell 5.1+ or PowerShell 7+). Never deletes git-tracked files or source directories.
 
 .PARAMETER Deep
-    Also cleans local tool/IDE caches (.artifacts, .cache, .sentry-native, .nuget/packages, .vs).
+    Also cleans local tool/IDE caches (.artifacts, .cache, .sentry-native, rust/target, .vs).
 
 .PARAMETER DryRun
     Lists items that would be removed without deleting them.
@@ -39,13 +39,13 @@ if (-not $scriptDir) {
     $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 }
 $candidateRoot = Split-Path -Parent $scriptDir
-if (-not (Test-Path -LiteralPath (Join-Path $candidateRoot 'V-Notch.sln')) -and
-    (Test-Path -LiteralPath (Join-Path $scriptDir 'V-Notch.sln'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $candidateRoot 'rust\Cargo.toml')) -and
+    (Test-Path -LiteralPath (Join-Path $scriptDir 'rust\Cargo.toml'))) {
     $candidateRoot = $scriptDir
 }
 $resolvedRepoRoot = [IO.Path]::GetFullPath($candidateRoot)
 
-if (-not (Test-Path -LiteralPath (Join-Path $resolvedRepoRoot 'V-Notch.csproj'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $resolvedRepoRoot 'rust\Cargo.toml'))) {
     throw "Could not locate V-Notch repository root from '$scriptDir'."
 }
 
@@ -170,20 +170,18 @@ try {
         $script:freedBytes += $size
     }
 
-    # 1. Root-level build, release, and test artifact directories
+    # 1. Root-level build, release, staging, and test artifact directories
     $rootDirs = @(
-        'bin',
-        'bin-test',
-        'bin_test',
-        'obj',
         'release',
         'release_final',
         'release_secure',
         'release-debug',
         'installers',
         'artifacts',
+        'rust\target\dev-run',
+        'rust\target\bench-run',
+        'target\criterion',
         'TestResults',
-        'BenchmarkDotNet.Artifacts',
         '.test-output',
         'build',
         'x64',
@@ -203,7 +201,7 @@ try {
             '.cache',
             '.sentry-native',
             'scripts\.sentry-native',
-            '.nuget\packages',
+            'rust\target',
             '.pytest_cache',
             '.vs'
         )
@@ -239,9 +237,9 @@ try {
         Write-TreeItem "Clean (nothing to remove)." -State "Info"
     }
 
-    # 2. Subproject bin/obj/TestResults/pycache directories (excluding source & workspace dirs)
+    # 2. Nested test/tool cache directories (excluding source & workspace dirs)
     Write-Host "  $gVert" -ForegroundColor DarkCyan
-    Write-TreeStep "2/3" "Subproject Caches (Tests, Tools, Uninstall)"
+    Write-TreeStep "2/3" "Subproject Caches (Tests, Tools)"
     $beforeStep2 = $removedCount
     $excludedTopDirs = @(
         '.git',
@@ -252,26 +250,17 @@ try {
         '.idea',
         'awesome-codex-skills',
         'Assets',
-        'Contracts',
-        'Controllers',
-        'Controls',
         'docs',
         'Fonts',
         'Introduction',
         'Locales',
         'Models',
-        'Modules',
-        'Native',
-        'Presenters',
+        'rust',
         'Security',
-        'Services',
-        'Setup',
         'Shaders',
-        'ViewModels',
-        'Windows',
         'scripts'
     )
-    $targetDirNames = @('bin', 'bin-test', 'bin_test', 'obj', 'TestResults', 'BenchmarkDotNet.Artifacts', '__pycache__', '.pytest_cache')
+    $targetDirNames = @('TestResults', '__pycache__', '.pytest_cache')
 
     function Search-NestedArtifacts([string]$dirPath) {
         if (Test-IsUnderCleanedPath $dirPath) { return }
@@ -306,20 +295,13 @@ try {
         Write-TreeItem "Clean (nothing to remove)." -State "Info"
     }
 
-    # 3. Root temporary/log files and WPF interrupted build leftovers
+    # 3. Root temporary and log files
     Write-Host "  $gVert" -ForegroundColor DarkCyan
     Write-TreeStep "3/3" "Temporary Files & Logs"
     $beforeStep3 = $removedCount
     $rootFilePatterns = @(
-        '*_wpftmp.csproj',
         '*.tmp',
         '*.log',
-        '*.user',
-        '*.suo',
-        '*.userosscache',
-        '*.sln.docstates',
-        '*.v2',
-        '*.vsidx',
         'debug_log.txt',
         'build_output.txt',
         'build_output_clean.txt',

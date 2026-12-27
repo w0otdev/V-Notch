@@ -20,7 +20,7 @@ use vnotch_core::updater::{
 
 use super::win32::Win32FileReplacer;
 
-const ANNOUNCEMENTS_USER_AGENT: &str = "V-Notch/2.6.1";
+const ANNOUNCEMENTS_USER_AGENT: &str = concat!("V-Notch/", env!("CARGO_PKG_VERSION"));
 const FETCH_TIMEOUT_SECS: u64 = 15;
 const MAX_REDIRECT_HOPS: usize = 3;
 static CACHE_LOCK: Mutex<()> = Mutex::new(());

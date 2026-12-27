@@ -131,6 +131,10 @@ pub struct EngineConfigureDto {
     pub top_k: Option<i32>,
     /// Idle minutes before model weight unload (`0` disables idle eviction).
     pub model_idle_minutes: Option<i32>,
+    /// Cache lifetime in minutes. Omitted fields keep the current budget.
+    pub cache_minutes: Option<i32>,
+    /// Maximum number of translations retained in memory. Zero disables caching.
+    pub cache_entries: Option<i32>,
     /// Decode CPU threads (`0 = auto`).
     pub threads: Option<i32>,
     /// Prompt batch CPU threads (`0 = auto`).
@@ -199,6 +203,26 @@ pub struct TranslateSubmitOutcome {
     pub job_id: u64,
     /// Serialized JSON response when satisfied synchronously from LRU cache.
     pub cached_json: Option<String>,
+}
+
+fn is_lite(model_id: &str) -> bool {
+    matches!(model_id, "ct2-lite" | "small100-int8-v1")
+}
+
+fn profile_prompt(root: &Path, id: &str) -> PromptKind {
+    if let Some(model) = BUILTIN_GGUF_CATALOG.iter().find(|profile| profile.id == id) {
+        return model.prompt_kind;
+    }
+    if vnotch_core::translation::policy::is_valid_custom_model_id(id)
+        && let Some(model) = super::custom_registry::Registry::installed(root).get(id)
+    {
+        return match model.prompt_kind {
+            1 => PromptKind::TranslateGemma,
+            2 => PromptKind::Hunyuan,
+            _ => PromptKind::General,
+        };
+    }
+    PromptKind::General
 }
 
 fn default_auto() -> String {
@@ -574,6 +598,7 @@ impl TranslationEngine {
             cfg.model_id.clone_from(id);
         }
         Self::apply_numeric_options(&mut cfg.options, &dto);
+        self.configure_cache(&mut cfg.options, &dto);
         if let Some(v) = dto.threads {
             cfg.options.threads = v.clamp(0, 64);
         }
@@ -587,6 +612,27 @@ impl TranslationEngine {
             cfg.options.enable_humanizer = v;
         }
         Ok(())
+    }
+
+    fn configure_cache(&self, options: &mut TranslationOptions, dto: &EngineConfigureDto) {
+        let entries = dto
+            .cache_entries
+            .unwrap_or(options.cache_entries)
+            .clamp(0, 512);
+        let minutes = dto
+            .cache_minutes
+            .unwrap_or(options.cache_minutes)
+            .clamp(1, 240);
+        if (entries, minutes) != (options.cache_entries, options.cache_minutes) {
+            *self
+                .shared
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                TranslationLruCache::new(entries, minutes);
+            options.cache_entries = entries;
+            options.cache_minutes = minutes;
+        }
     }
 
     /// Enqueues async model preparation (`vn_translation_prepare`).
@@ -1456,10 +1502,7 @@ impl MlWorkerState {
             .llama
             .as_ref()
             .is_some_and(|l| l.requested_gpu_layers > 0 && l.effective_gpu_layers == 0);
-        let prompt_kind = BUILTIN_GGUF_CATALOG
-            .iter()
-            .find(|p| p.id == model_id)
-            .map_or(PromptKind::General, |p| p.prompt_kind);
+        let prompt_kind = profile_prompt(&cfg.models_root, model_id);
         match self.run_llama_attempt(cfg, prompt_kind, args) {
             Ok(mut res) => {
                 res.used_cpu_fallback = load_fallback;
@@ -1528,7 +1571,7 @@ impl MlWorkerState {
                 "translation.summaryIncompleteInput".to_owned(),
             ));
         }
-        let is_general = model_id != "ct2-lite"
+        let is_general = !is_lite(model_id)
             && BUILTIN_GGUF_CATALOG
                 .iter()
                 .find(|p| p.id == model_id)
@@ -1559,6 +1602,11 @@ impl MlWorkerState {
             .to_owned();
         validate_model_id(&model_id)?;
         Self::validate_summarize_request(&job.req, &model_id)?;
+        if profile_prompt(&cfg.models_root, &model_id) != PromptKind::General {
+            return Err(VnCoreError::Failure(
+                "translation.summaryModelRequired".into(),
+            ));
+        }
         let _ = self.ensure_llama(&cfg, &model_id, &job.cancel)?;
         match self.run_summarize_attempt(&cfg, job) {
             Ok(sum) => Ok(sum),
@@ -1587,7 +1635,7 @@ impl MlWorkerState {
             .unwrap_or(&cfg.model_id)
             .to_owned();
         validate_model_id(&model_id)?;
-        if model_id == "ct2-lite" {
+        if is_lite(&model_id) {
             return self.execute_ct2_lite(&cfg, &model_id, args);
         }
         self.execute_llama_with_recovery(&cfg, &model_id, args)
@@ -1651,8 +1699,17 @@ fn run_prepare_cmd(state: &mut MlWorkerState, args: &PrepareArgs<'_>) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    match state.ensure_llama(&cfg, args.model_id, args.cancel) {
-        Ok(_) => {
+    let prepared = if args.cancel.load(Ordering::Acquire) {
+        Err(VnCoreError::Translation(TranslationError::Cancelled))
+    } else if is_lite(args.model_id) {
+        state.ensure_lite(&cfg, args.model_id).map(|_| ())
+    } else {
+        state
+            .ensure_llama(&cfg, args.model_id, args.cancel)
+            .map(|_| ())
+    };
+    match prepared {
+        Ok(()) => {
             state.last_used = Instant::now();
             args.shared.publish(TranslationEvent::Completed {
                 job_id: args.job_id,
@@ -2041,6 +2098,35 @@ fn run_ensure_vulkan_io(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lite_catalog_id_uses_its_installed_directory_and_rejects_summary() {
+        for id in ["ct2-lite", "small100-int8-v1"] {
+            assert!(is_lite(id));
+            let request = SummarizeRequestDto {
+                text: "Example".into(),
+                language: "en".into(),
+                model_id: Some(id.into()),
+                input_truncated: false,
+            };
+            assert!(MlWorkerState::validate_summarize_request(&request, id).is_err());
+        }
+        assert!(!is_lite("custom-example"));
+    }
+
+    #[test]
+    fn changing_cache_budget_purges_old_entries() -> Result<(), VnCoreError> {
+        let engine = TranslationEngine::create("")?;
+        let raw = r#"{"text":"hello","sourceLang":"en","targetLang":"vi"}"#;
+        let request = serde_json::from_str(raw).unwrap();
+        engine.insert_cache_for_test(&request, "xin chào");
+        assert!(engine.cache_lookup(raw)?.is_some());
+        engine.configure(r#"{"threads":2}"#)?;
+        assert!(engine.cache_lookup(raw)?.is_some());
+        engine.configure(r#"{"cacheEntries":0,"cacheMinutes":1}"#)?;
+        assert!(engine.cache_lookup(raw)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn release_idle_respects_zero_idle_minutes_guard() {

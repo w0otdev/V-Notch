@@ -1,6 +1,6 @@
 //! Sensitive clipboard content detection, NFC normalization, Luhn, secret filenames, and labels.
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 use zeroize::Zeroizing;
 
 use super::classifier::{is_regex_word_char, is_word_boundary};
@@ -392,6 +392,10 @@ pub fn analyze(text: &str, app: &str, exe: &str) -> SensitivityResult {
             confidence: SensitivityConfidence::High,
         };
     }
+    analyze_text_only(text, None)
+}
+
+fn analyze_text_only(text: &str, known_utf16_len: Option<usize>) -> SensitivityResult {
     let hints = prescan_text_hints(text);
     if hints.has(HINT_ASCII) {
         if !hints.has(HINT_NON_WS) {
@@ -405,25 +409,30 @@ pub fn analyze(text: &str, app: &str, exe: &str) -> SensitivityResult {
         }
         return inspect_normalized_with_hints(text, &hints);
     }
-    analyze_non_ascii(text, &hints)
+    analyze_non_ascii(text, &hints, known_utf16_len)
 }
 
-fn analyze_non_ascii(text: &str, hints: &TextScanHints) -> SensitivityResult {
+fn analyze_non_ascii(
+    text: &str,
+    hints: &TextScanHints,
+    known_utf16_len: Option<usize>,
+) -> SensitivityResult {
     if text.trim().is_empty() {
         return SensitivityResult::default();
     }
-    if text.encode_utf16().count() > MAX_INSPECT_UTF16_LEN {
+    let utf16_len = known_utf16_len.unwrap_or_else(|| text.encode_utf16().count());
+    if utf16_len > MAX_INSPECT_UTF16_LEN {
         return SensitivityResult {
             reason: SensitivityReason::InspectionLimit,
             confidence: SensitivityConfidence::High,
         };
     }
-    if text.chars().any(|c| c >= '\u{0300}') {
+    if is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        inspect_normalized_with_hints(text, hints)
+    } else {
         let normalized: Zeroizing<String> = Zeroizing::new(text.nfc().collect());
         let norm_hints = prescan_text_hints(&normalized);
         inspect_normalized_with_hints(&normalized, &norm_hints)
-    } else {
-        inspect_normalized_with_hints(text, hints)
     }
 }
 
@@ -454,7 +463,7 @@ pub fn analyze_utf16(text_u16: &[u16], app_u16: &[u16], exe_u16: &[u16]) -> Sens
         };
     };
     let text = Zeroizing::new(text);
-    analyze(&text, &app, &exe)
+    analyze_text_only(&text, Some(text_u16.len()))
 }
 
 const fn is_u16_ws(u: u16) -> bool {
@@ -1804,5 +1813,25 @@ mod tests {
         );
         assert!(is_sensitive_file_name(r"C:\Users\dev\.ssh\id_ed25519"));
         assert!(!is_sensitive_file_name(r"C:\dir.pem\readme.md"));
+    }
+
+    #[test]
+    fn nfc_fast_path_matches_nfd_and_utf16_for_unicode_labels() {
+        for (nfc, expect_mask) in [
+            ("mật khẩu: s3cr3tValue!9", false),
+            ("código ghp_0123456789abcdefghijKLMN", true),
+        ] {
+            let nfd: String = nfc.nfd().collect();
+            let composed = analyze(nfc, "", "");
+            let decomposed = analyze(&nfd, "", "");
+            assert_eq!(composed, decomposed);
+            if expect_mask {
+                assert!(composed.should_mask());
+            }
+            let composed_u16: Vec<u16> = nfc.encode_utf16().collect();
+            let decomposed_u16: Vec<u16> = nfd.encode_utf16().collect();
+            assert_eq!(analyze_utf16(&composed_u16, &[], &[]), composed);
+            assert_eq!(analyze_utf16(&decomposed_u16, &[], &[]), decomposed);
+        }
     }
 }

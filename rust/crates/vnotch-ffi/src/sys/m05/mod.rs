@@ -424,4 +424,4 @@ impl ActorCancel {
     }
 }
 
-pub(crate) mod bluetooth_menu;
+pub mod bluetooth_menu;

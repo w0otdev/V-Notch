@@ -1287,44 +1287,43 @@ fn enum_overlay_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
     }
     // SAFETY: Caller passes valid `&mut OverlayEnumCtx` in `lparam` during synchronous `EnumWindows`.
     let ctx = unsafe { &mut *(lparam as *mut OverlayEnumCtx<'_>) };
-    if !is_visible_uncloaked_window(hwnd) {
+    // SAFETY: `IsWindowVisible` checks basic Win32 HWND visibility.
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
         return 1;
     }
-    let mut cls_buf = [0u16; 128];
-    // SAFETY: `cls_buf` accepts up to 128 UTF-16 code units.
-    let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), 128) };
-    let Ok(cls_usize) = usize::try_from(cls_len) else {
-        return 1;
-    };
-    if cls_usize == 0 {
-        return 1;
-    }
-    let mut cls_utf8 = [0u8; 512];
-    let class_name = wide_z_to_utf8_stack(&cls_buf[..cls_usize.min(cls_buf.len())], &mut cls_utf8);
-    if is_capture_overlay(class_name, "", false) {
-        ctx.found = true;
-        return 0;
-    }
-    if ctx.clipping_host_pids.is_empty() && ctx.capture_tool_pids.is_empty() {
-        return 1;
-    }
-    let mut pid = 0u32;
-    // SAFETY: `pid` receives owning process ID for `hwnd`.
-    let _ = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-    if ctx.clipping_host_pids.contains(&pid)
-        || (ctx.capture_tool_pids.contains(&pid) && is_borderless_fullscreen(hwnd, ctx))
-    {
+    if is_capture_overlay_candidate(hwnd, ctx) && is_window_uncloaked(hwnd) {
         ctx.found = true;
         return 0;
     }
     1
 }
 
-fn is_visible_uncloaked_window(hwnd: HWND) -> bool {
-    // SAFETY: `IsWindowVisible` checks basic Win32 HWND visibility.
-    if unsafe { IsWindowVisible(hwnd) } == 0 {
+fn is_capture_overlay_candidate(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
+    let mut cls_buf = [0u16; 128];
+    // SAFETY: `cls_buf` accepts up to 128 UTF-16 code units.
+    let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), 128) };
+    let Ok(cls_usize) = usize::try_from(cls_len) else {
+        return false;
+    };
+    if cls_usize == 0 {
         return false;
     }
+    let mut cls_utf8 = [0u8; 512];
+    let class_name = wide_z_to_utf8_stack(&cls_buf[..cls_usize.min(cls_buf.len())], &mut cls_utf8);
+    if is_capture_overlay(class_name, "", false) {
+        return true;
+    }
+    if ctx.clipping_host_pids.is_empty() && ctx.capture_tool_pids.is_empty() {
+        return false;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `pid` receives owning process ID for `hwnd`.
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    ctx.clipping_host_pids.contains(&pid)
+        || (ctx.capture_tool_pids.contains(&pid) && is_borderless_fullscreen(hwnd, ctx))
+}
+
+fn is_window_uncloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: Query `DWMWA_CLOAKED` into 4-byte `cloaked`.
     let hr = unsafe {

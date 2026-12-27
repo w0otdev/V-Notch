@@ -3,12 +3,13 @@ resolver = "2"
 members = [
     "crates/vnotch-core",
     "crates/vnotch-ffi",
+    "crates/vnotch-app",
     "crates/vnotch-uninstall",
     "crates/vnotch-bench",
 ]
 
 [workspace.package]
-version = "2.6.1"
+version = "2.7.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -41,8 +42,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",
-    "Win32_Devices_HumanInterfaceDevice",
-    "Win32_UI_Input_XboxController",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
@@ -175,7 +174,7 @@ debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "unwind" # MANDATORY: vnotch-ffi uses std::panic::catch_unwind at every extern "C" boundary
 strip = "symbols"
@@ -187,12 +186,16 @@ codegen-units = 1
 
 [profile.dev-fast]
 inherits = "dev"
+incremental = true
 opt-level = 1
 debug = 0
 lto = false
 codegen-units = 256
 
 [profile.dev-fast.package."*"]
+opt-level = 2
+
+[profile.dev-fast.package.vnotch-core]
 opt-level = 2
 
 [patch.crates-io]

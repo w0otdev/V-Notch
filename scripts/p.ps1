@@ -3,14 +3,20 @@
     Comprehensive Performance Benchmark & PDF Report Generator for V-Notch.
 
 .DESCRIPTION
-    When invoked directly (.\scripts\p.ps1), runs the full V-Notch performance benchmark suite:
-      1. LIVE TELEMETRY : Measures V-Notch.exe startup time, CPU (% machine & single core), Working Set RAM,
-                          Private Memory, GPU engine utilization, OS Handles, Threads, and GDI/USER objects.
-                          Automatically launches V-Notch temporarily if not already running.
-      2. MICROBENCHMARKS: Executes all xUnit performance, latency, frame-pacing, allocation, and optimization
-                          test suites via a temporary TRX log in %TEMP% (leaving zero clutter in the repo).
-      3. SUMMARY & PDF  : Compiles an executive summary, subsystem breakdown, and detailed
-                          test metrics into a clean PDF report, then automatically opens the PDF.
+    When invoked directly (.\scripts\p.ps1), runs the V-Notch native Rust performance benchmark suite:
+      1. LIVE TELEMETRY : Measures native V-Notch.exe startup time, CPU (% machine & single core),
+                          Working Set RAM, Private Memory, GPU engine utilization, OS Handles, Threads,
+                          and GDI/USER objects. Automatically launches V-Notch temporarily if not running.
+      2. BENCHMARKS     : Executes the Rust workspace Release test suite (and optionally Criterion
+                          microbenchmarks in vnotch-bench via -RunCriterion) with zero repo clutter.
+      3. SUMMARY & PDF  : Compiles an executive summary, subsystem breakdown, and detailed metrics
+                          into a clean PDF report, then automatically opens the PDF.
+
+.PARAMETER TestFilter
+    Optional substring filter forwarded to 'cargo test'.
+
+.PARAMETER RunCriterion
+    Also runs Criterion microbenchmarks in vnotch-bench and includes timing measurements in the report.
 
 .PARAMETER PdfPath
     Output path for the generated PDF report. Defaults to "$env:TEMP\V-Notch-Performance-Report.pdf"
@@ -23,10 +29,10 @@
     Warmup duration in seconds before sampling live telemetry (default: 2).
 
 .PARAMETER SkipLiveBenchmark
-    Skips live process telemetry and runs only the xUnit benchmark suite.
+    Skips live process telemetry and runs only the Rust benchmark/test suite.
 
 .PARAMETER SkipBuild
-    Skips compiling the Release build before running benchmarks.
+    Skips compiling the Release binary before running benchmarks.
 
 .PARAMETER NoOpen
     Generates the PDF report without automatically opening it in the default viewer.
@@ -40,7 +46,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$TestFilter = "FullyQualifiedName~PerformanceBenchmarkTests|FullyQualifiedName~HotPathRegressionTests|FullyQualifiedName~SpringEasingPerformanceTests|FullyQualifiedName~MorphAnimationResourceTests|FullyQualifiedName~LiquidGlassPacingTests.LiquidGlass_PacingBenchmark_60Fps_And_120Fps|FullyQualifiedName~FirstOpenLatencyTests|FullyQualifiedName~ClipboardTrayOpeningPerformanceTests|FullyQualifiedName~ScrubberPerformanceTests|FullyQualifiedName~ProgressViewModelPerformanceTests|FullyQualifiedName~PerformanceAuditRegressionTests|FullyQualifiedName~DebugWindowAllocationTests|FullyQualifiedName~PrivacyPollingAllocationTests|FullyQualifiedName~ServiceOptimizationTests|FullyQualifiedName~ServicePollingOptimizationTests|FullyQualifiedName~SubjectAwareBlurOptimizationTests",
+    [string]$TestFilter = "",
+
+    [switch]$RunCriterion,
 
     [ValidateRange(2, 300)]
     [int]$LiveBenchmarkSeconds = 8,
@@ -63,9 +71,6 @@ if ($PSVersionTable.PSVersion.Major -ge 7) {
     $PSNativeCommandUseErrorActionPreference = $false
 }
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$env:DOTNET_NOLOGO = "1"
-$env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
-$env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = "1"
 
 function Invoke-CapturedNative([scriptblock]$Command) {
     $prev = $ErrorActionPreference
@@ -77,9 +82,26 @@ function Invoke-CapturedNative([scriptblock]$Command) {
     }
 }
 
+function Get-WorkspaceVersion([string]$CargoTomlPath) {
+    $inSection = $false
+    foreach ($line in (Get-Content -LiteralPath $CargoTomlPath)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(.+)\]$') {
+            $inSection = ($Matches[1].Trim() -eq 'workspace.package')
+            continue
+        }
+        if ($inSection -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    return "2.7.0"
+}
+
 $scriptDir = $PSScriptRoot
 if (-not $scriptDir) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition }
 $repoRoot = Split-Path $scriptDir -Parent
+$rustRoot = Join-Path $repoRoot "rust"
+$cargoToml = Join-Path $rustRoot "Cargo.toml"
 
 if (-not $PdfPath) {
     $PdfPath = Join-Path ([IO.Path]::GetTempPath()) "V-Notch-Performance-Report.pdf"
@@ -203,6 +225,32 @@ function Write-FallbackPdf([string]$OutputPdfPath, [string[]]$Lines) {
     [IO.File]::WriteAllText($OutputPdfPath, $pdf.ToString(), [Text.Encoding]::ASCII)
 }
 
+function Resolve-SubsystemCategory([string]$CrateName, [string]$TestName) {
+    $combined = "$CrateName::$TestName"
+    switch -Wildcard ($combined) {
+        "*ai_usage*"    { return "AI Usage & Quota" }
+        "*audio*"       { return "Audio DSP & WASAPI" }
+        "*clipboard*"   { return "Clipboard History" }
+        "*color*"       { return "Imaging & Color" }
+        "*imaging*"     { return "Imaging & Color" }
+        "*glass*"       { return "Liquid Glass & Rendering" }
+        "*i18n*"        { return "Localization & i18n" }
+        "*log*"         { return "Log Scrubber & Security" }
+        "*media*"       { return "Media & Lyrics" }
+        "*power*"       { return "Power & Battery" }
+        "*privacy*"     { return "Privacy & Telemetry" }
+        "*security*"    { return "Security & Integrity" }
+        "*settings*"    { return "Settings & Config" }
+        "*spotlight*"   { return "Spotlight & Search" }
+        "*translat*"    { return "Offline Translation" }
+        "*updat*"       { return "Auto-Update & Manifests" }
+        "*webcam*"      { return "Webcam & Capture" }
+        "*uninstall*"   { return "Setup & Uninstaller" }
+        "*vnotch_app*"  { return "Native Win32 UI Shell" }
+        default         { return "Core Engine ($CrateName)" }
+    }
+}
+
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $tempWorkDir = Join-Path ([IO.Path]::GetTempPath()) ("vnotch-bench-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempWorkDir -Force | Out-Null
@@ -218,10 +266,7 @@ Write-Host "  $gVert" -ForegroundColor DarkCyan
 
 Push-Location $repoRoot
 try {
-    $projectPath = Join-Path $repoRoot "V-Notch.csproj"
-    [xml]$projXml = Get-Content -LiteralPath $projectPath
-    $appVersion = [string]($projXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
-    if (-not $appVersion) { $appVersion = "1.0.0" }
+    $appVersion = Get-WorkspaceVersion $cargoToml
 
     $gitBranch = (& git -C $repoRoot rev-parse --abbrev-ref HEAD 2>$null) -join ""
     $gitCommit = (& git -C $repoRoot rev-parse --short HEAD 2>$null) -join ""
@@ -237,33 +282,64 @@ try {
     $logicalCores = [Environment]::ProcessorCount
 
     # --- STEP 1: Build Verification & Live Process Telemetry -----------------
-    Write-TreeStep "1/4" "Build Check (Release) & Live Process Telemetry"
+    Write-TreeStep "1/4" "Build Check (Rust Release) & Live Process Telemetry"
 
-    $testDllPath = Join-Path $repoRoot "Tests\bin\Release\net10.0-windows10.0.19041.0\win-x64\VNotch.Tests.dll"
-    $appExePath  = Join-Path $repoRoot "bin\Release\net10.0-windows10.0.19041.0\win-x64\V-Notch.exe"
-    if (-not (Test-Path -LiteralPath $appExePath)) {
-        $appExePath = Join-Path $repoRoot "Tests\bin\Release\net10.0-windows10.0.19041.0\win-x64\V-Notch.exe"
-    }
+    $benchStageDir = Join-Path $rustRoot "target\bench-run"
+    $rustReleaseDir = Join-Path $rustRoot "target\release"
+    $rustTripleDir = Join-Path $rustRoot "target\x86_64-pc-windows-msvc\release"
+    $appExePath = Join-Path $benchStageDir "V-Notch.exe"
 
     if (-not $SkipBuild) {
+        if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            throw "'cargo' is not on PATH; cannot build V-Notch."
+        }
         $bldSw = [System.Diagnostics.Stopwatch]::StartNew()
-        $assetsPath = Join-Path $repoRoot "Tests\obj\project.assets.json"
-        $buildArgs = @("build", "Tests\VNotch.Tests.csproj", "-c", "Release", "-nologo", "-v:q", "-clp:NoSummary", "-m", "-p:NativeFastCompile=true", "-p:RunAnalyzers=false")
-        if (Test-Path -LiteralPath $assetsPath) { $buildArgs += "--no-restore" }
-        $bldOut = Invoke-CapturedNative { & dotnet @buildArgs }
+        $bldOut = Invoke-CapturedNative {
+            & cargo build --manifest-path $cargoToml --release -p vnotch-app -p vnotch-uninstall
+        }
         $bldSw.Stop()
         if ($LASTEXITCODE -ne 0) {
             foreach ($l in @($bldOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) {
                 Write-TreeItem $l.Trim() -State "Error"
             }
-            throw "Build failed prior to benchmark execution."
+            throw "Rust Release build failed prior to benchmark execution."
         }
-        Write-TreeItem ("Compiled V-Notch (Release) & test suite in {0:N2}s." -f $bldSw.Elapsed.TotalSeconds) -State "Success"
+        foreach ($artifact in @('V-Notch.exe', 'vnotch-uninstall.exe')) {
+            $dst = Join-Path $rustReleaseDir $artifact
+            $src = Join-Path $rustTripleDir $artifact
+            if ([IO.File]::Exists($src) -and
+                ((-not [IO.File]::Exists($dst)) -or ([IO.File]::GetLastWriteTimeUtc($src).Ticks -gt [IO.File]::GetLastWriteTimeUtc($dst).Ticks))) {
+                if (-not (Test-Path -LiteralPath $rustReleaseDir)) {
+                    $null = New-Item -ItemType Directory -Path $rustReleaseDir -Force
+                }
+                [IO.File]::Copy($src, $dst, $true)
+            }
+        }
+        $builtApp = Join-Path $rustReleaseDir 'V-Notch.exe'
+        $builtUninstall = Join-Path $rustReleaseDir 'vnotch-uninstall.exe'
+        if (-not $SkipLiveBenchmark -and (Test-Path -LiteralPath $builtApp) -and (Test-Path -LiteralPath $builtUninstall)) {
+            $stageScript = Join-Path $scriptDir 'Stage-ReleasePayload.ps1'
+            if (Test-Path -LiteralPath $stageScript -PathType Leaf) {
+                & $stageScript -Root $repoRoot -OutputDirectory $benchStageDir -AppExecutablePath $builtApp -UninstallExecutablePath $builtUninstall *>&1 | Out-Null
+            } else {
+                $appExePath = $builtApp
+            }
+        } elseif (Test-Path -LiteralPath $builtApp) {
+            $appExePath = $builtApp
+        }
+        Write-TreeItem ("Compiled native V-Notch.exe & vnotch-uninstall.exe (Release) in {0:N2}s." -f $bldSw.Elapsed.TotalSeconds) -State "Success"
     } else {
         Write-TreeItem "Using existing up-to-date Release binaries (-SkipBuild)." -State "Info"
     }
-    if (-not (Test-Path -LiteralPath $appExePath)) {
-        $appExePath = Join-Path $repoRoot "Tests\bin\Release\net10.0-windows10.0.19041.0\win-x64\V-Notch.exe"
+
+    if (-not (Test-Path -LiteralPath $appExePath -PathType Leaf)) {
+        $fallbackExe = @(
+            (Join-Path $rustReleaseDir 'V-Notch.exe'),
+            (Join-Path $rustTripleDir 'V-Notch.exe'),
+            (Join-Path $rustRoot 'target\dev-run\V-Notch.exe'),
+            (Join-Path $rustRoot 'target\dev-fast\V-Notch.exe')
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($fallbackExe) { $appExePath = $fallbackExe }
     }
 
     $liveMetrics = [ordered]@{
@@ -292,8 +368,8 @@ try {
         StatusNote      = "Skipped"
     }
 
+    $spawnedTempApp = $false
     if (-not $SkipLiveBenchmark) {
-        $spawnedTempApp = $false
         $targetPid = $null
         $startupMs = $null
 
@@ -301,8 +377,8 @@ try {
         if ($runningProc.Count -gt 0) {
             $targetPid = $runningProc[0].Id
             Write-TreeItem "Attached to running V-Notch instance (PID $targetPid)." -State "Info"
-        } elseif (Test-Path -LiteralPath $appExePath) {
-            Write-TreeItem "Launching V-Notch instance to measure startup & live footprint..." -State "Info"
+        } elseif (Test-Path -LiteralPath $appExePath -PathType Leaf) {
+            Write-TreeItem "Launching native V-Notch instance to measure startup & live footprint..." -State "Info"
             $launchSw = [System.Diagnostics.Stopwatch]::StartNew()
             $proc = Start-Process -FilePath $appExePath -WorkingDirectory (Split-Path $appExePath -Parent) -PassThru
             $targetPid = $proc.Id
@@ -379,165 +455,82 @@ try {
         Write-TreeItem "Skipped live process sampling (-SkipLiveBenchmark)." -State "Info"
     }
 
-    # --- STEP 2: Run Microbenchmark & Latency Suite --------------------------
+    # --- STEP 2: Run Rust Workspace Tests & Optional Criterion Benchmarks ----
     Write-TreeSpacer
-    Write-TreeStep "2/4" "Execute Performance, Latency & Allocation Benchmarks"
+    Write-TreeStep "2/4" "Execute Rust Release Tests & Microbenchmarks"
 
-    $trxFileName = "bench-results.trx"
-    $trxFullPath = Join-Path $tempWorkDir $trxFileName
-    $testArgs = @(
-        "test", "Tests\VNotch.Tests.csproj",
-        "-c", "Release",
-        "--no-build", "--no-restore",
-        "--filter", $TestFilter,
-        "--results-directory", $tempWorkDir,
-        "--logger", "trx;LogFileName=$trxFileName",
-        "--logger", "console;verbosity=minimal",
-        "--", "RunConfiguration.MaxCpuCount=1"
-    )
+    $cargoTestArgs = @("test", "--manifest-path", $cargoToml, "--release", "--workspace")
+    if (-not [string]::IsNullOrWhiteSpace($TestFilter)) {
+        $cargoTestArgs += $TestFilter
+    }
 
     $testSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $testOut = Invoke-CapturedNative { & dotnet @testArgs }
+    $testOut = Invoke-CapturedNative { & cargo @cargoTestArgs }
     $testExit = $LASTEXITCODE
     $testSw.Stop()
 
     $testResults = [Collections.Generic.List[object]]::new()
-    $highlightComparisons = [Collections.Generic.List[object]]::new()
-    $stdoutNotes = [Collections.Generic.List[string]]::new()
+    $suiteSummaries = [Collections.Generic.List[object]]::new()
+    $criterionHighlights = [Collections.Generic.List[object]]::new()
+    $currentSuite = "workspace"
 
-    if (Test-Path -LiteralPath $trxFullPath) {
-        [xml]$trxXml = Get-Content -LiteralPath $trxFullPath -Raw -Encoding UTF8
-        $ns = @{ t = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010" }
-        $unitResults = Select-Xml -Xml $trxXml -Namespace $ns -XPath "//t:UnitTestResult"
-        foreach ($node in $unitResults) {
-            $ur = $node.Node
-            $fullName = [string]$ur.testName
-            $outcome = [string]$ur.outcome
-            if ($outcome -eq "NotExecuted") { continue }
-
-            $durStr = [string]$ur.duration
-            $durMs = 0.0
-            [TimeSpan]$parsedTs = [TimeSpan]::Zero
-            if ($durStr -and [TimeSpan]::TryParse($durStr, [ref]$parsedTs)) {
-                $durMs = [math]::Round($parsedTs.TotalMilliseconds, 2)
-            }
-
-            if ($fullName -match '^VNotch\.Tests\.([^.(]+)\.(.+)$') {
-                $className = $Matches[1]
-                $shortName = $Matches[2]
-            } else {
-                $className = "General"
-                $shortName = $fullName
-            }
-            $baseMethodName = ($shortName -replace '\(.*$','').Trim()
-
-            $category = switch -Wildcard ($className) {
-                "*Latency*"      { "UI & Open Latency"; break }
-                "*Clipboard*"    { "Clipboard & Virtualization"; break }
-                "*Glass*"        { "Liquid Glass & Shaders"; break }
-                "*Blur*"         { "SIMD Blur & Imaging"; break }
-                "*Allocation*"   { "Zero-Alloc & Memory"; break }
-                "*Polling*"      { "Background Polling"; break }
-                "*Scrubber*"     { "Log Scrubber & Throughput"; break }
-                "*Progress*"     { "UI Binding & ViewModels"; break }
-                "*HotPath*"      { "Hot-Path Rendering"; break }
-                "*Spring*"       { "Spring Physics & Easing"; break }
-                "*Morph*"        { "Hot-Path Rendering"; break }
-                default          { "Core Microbenchmarks" }
-            }
-
-            $stdOutText = ""
-            if ($ur.Output -and $ur.Output.StdOut) {
-                $stdOutText = [string]$ur.Output.StdOut
-                foreach ($line in ($stdOutText -split "\r?\n")) {
-                    $trimmed = $line.Trim()
-                    if (-not $trimmed -or $trimmed.StartsWith("===")) { continue }
-                    $stdoutNotes.Add($trimmed)
-                }
-            }
-
+    foreach ($rawLine in $testOut) {
+        $line = "$rawLine".Trim()
+        if ($line -match '^Running\s+.+\((?:.+[\\/])?([A-Za-z0-9_-]+)-[0-9a-f]+\.exe\)$') {
+            $currentSuite = $Matches[1]
+        } elseif ($line -match '^Doc-tests\s+(\S+)$') {
+            $currentSuite = "doc:$($Matches[1])"
+        } elseif ($line -match '^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)$') {
+            $name = $Matches[1]
+            $rawOutcome = $Matches[2]
+            if ($rawOutcome -eq "ignored") { continue }
+            $outcome = if ($rawOutcome -eq "ok") { "Passed" } else { "Failed" }
             $testResults.Add([pscustomobject]@{
-                ClassName  = $className
-                ShortName  = $shortName
-                BaseMethod = $baseMethodName
-                Category   = $category
-                DurationMs = $durMs
+                CrateName  = $currentSuite
+                ShortName  = $name
+                Category   = (Resolve-SubsystemCategory $currentSuite $name)
                 Outcome    = $outcome
-                StdOut     = $stdOutText
+            })
+        } elseif ($line -match '^test result:\s+\S+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;.*finished in\s+([0-9.]+)s$') {
+            $suiteSummaries.Add([pscustomobject]@{
+                Suite      = $currentSuite
+                Passed     = [int]$Matches[1]
+                Failed     = [int]$Matches[2]
+                Ignored    = [int]$Matches[3]
+                DurationMs = [math]::Round([double]$Matches[4] * 1000.0, 2)
             })
         }
     }
 
-    $joinedNotes = $stdoutNotes -join "`n"
-    if ($joinedNotes -match 'Legacy \(Process\.GetProcesses\):\s*([^\r\n]+)\s*-\s*Optimized \(K32EnumProcesses\):\s*([^\r\n]+)\s*->\s*SPEEDUP:\s*([^\r\n]+)') {
-        $highlightComparisons.Add([pscustomobject]@{
-            Operation = "Win32 Process Enumeration (Privacy Scan)"
-            Legacy    = $Matches[1].Trim()
-            Optimized = $Matches[2].Trim()
-            Gain      = $Matches[3].Trim()
-        })
-    }
-    if ($joinedNotes -match 'Legacy \(Marshal\.PtrToStructure\):\s*([^\r\n]+)\s*-\s*Optimized \(Unsafe pointer deref\):\s*([^\r\n]+)\s*->\s*SPEEDUP:\s*([^\r\n]+)') {
-        $highlightComparisons.Add([pscustomobject]@{
-            Operation = "Low-Level Mouse Hook Dispatch (1,000,000 events)"
-            Legacy    = $Matches[1].Trim()
-            Optimized = $Matches[2].Trim()
-            Gain      = $Matches[3].Trim()
-        })
-    }
-    if ($joinedNotes -match 'Legacy \(PngBitmapEncoder roundtrip\):\s*([^\r\n]+)\s*-\s*Optimized \(BmpBitmapEncoder roundtrip\):\s*([^\r\n]+)\s*->\s*SPEEDUP:\s*([^\r\n]+)') {
-        $highlightComparisons.Add([pscustomobject]@{
-            Operation = "Media Artwork Crop Encoding (500x500)"
-            Legacy    = $Matches[1].Trim()
-            Optimized = $Matches[2].Trim()
-            Gain      = $Matches[3].Trim()
-        })
-    }
-    if ($joinedNotes -match 'Cold Extraction \(Downsample \+ HSV buckets\):\s*([^\r\n]+)\s*-\s*Cached Retrieval \(ConditionalWeakTable\):\s*([^\r\n]+)\s*->\s*SPEEDUP:\s*([^\r\n]+)') {
-        $highlightComparisons.Add([pscustomobject]@{
-            Operation = "Dynamic Island Dominant Color Extraction"
-            Legacy    = "Cold: " + $Matches[1].Trim()
-            Optimized = "Cached: " + $Matches[2].Trim()
-            Gain      = $Matches[3].Trim()
-        })
-    }
-    foreach ($note in $stdoutNotes) {
-        if ($note -match '^([A-Za-z0-9_]+):\s*([0-9.]+\s*us/op),\s*([0-9.]+\s*bytes/op)') {
-            $highlightComparisons.Add([pscustomobject]@{
-                Operation = "Hot-Path Render: $($Matches[1])"
-                Legacy    = "Allocation budget <= 64 B/op"
-                Optimized = "$($Matches[2]) | $($Matches[3])"
-                Gain      = "Zero/Low GC Pressure"
-            })
-        } elseif ($note -match '^(Settings open 1|Notch open 1):\s*(longest UI pause [0-9.]+\s*ms)') {
-            $highlightComparisons.Add([pscustomobject]@{
-                Operation = "First-Open Dispatcher Responsiveness ($($Matches[1]))"
-                Legacy    = "First-open budget <= 100.0 ms"
-                Optimized = $Matches[2]
-                Gain      = "Non-blocking UI"
-            })
-        } elseif ($note -match '^(Settings open 2|Notch open 2):\s*(longest UI pause [0-9.]+\s*ms)') {
-            $highlightComparisons.Add([pscustomobject]@{
-                Operation = "Warm Reopen Dispatcher Responsiveness ($($Matches[1]))"
-                Legacy    = "Cached warm reopen"
-                Optimized = $Matches[2]
-                Gain      = "Cached View"
-            })
-        } elseif ($note -match '^normal (\d+ chars):\s*([0-9.]+\s*ms / 100000 calls);\s*(\d+\s*bytes)') {
-            $highlightComparisons.Add([pscustomobject]@{
-                Operation = "Log Scrubber Steady-State ($($Matches[1]))"
-                Legacy    = "100,000 calls"
-                Optimized = "$($Matches[2]) | Alloc: $($Matches[3])"
-                Gain      = "0-Byte Steady Alloc"
-            })
-        } elseif ($note -match '^damping=([0-9.]+):\s*scalar native=([0-9.]+\s*ns/ease),\s*current=([0-9.]+\s*ns/ease),\s*ratio=([0-9.]+x)') {
-            $highlightComparisons.Add([pscustomobject]@{
-                Operation = "DampedSpringEase Lookup (damping=$($Matches[1]))"
-                Legacy    = "P/Invoke scalar: $($Matches[2])"
-                Optimized = "Cubic Hermite: $($Matches[3])"
-                Gain      = "$($Matches[4]) FASTER"
-            })
+    if ($RunCriterion) {
+        Write-TreeItem "Running Criterion microbenchmarks (vnotch-bench)..." -State "Info"
+        $benchArgs = @("bench", "--manifest-path", $cargoToml, "-p", "vnotch-bench")
+        if (-not [string]::IsNullOrWhiteSpace($TestFilter)) {
+            $benchArgs += @("--", $TestFilter)
         }
+        $benchOut = Invoke-CapturedNative { & cargo @benchArgs }
+        $currentBench = ""
+        foreach ($rawLine in $benchOut) {
+            $line = "$rawLine".Trim()
+            if ($line -match '^([A-Za-z0-9_/:.-]+)\s+time:\s+\[([^\]]+)\]$') {
+                $criterionHighlights.Add([pscustomobject]@{
+                    Benchmark = $Matches[1]
+                    Estimate  = $Matches[2].Trim()
+                    Status    = "MEASURED"
+                })
+                $currentBench = ""
+            } elseif ($line -match '^time:\s+\[([^\]]+)\]$' -and $currentBench) {
+                $criterionHighlights.Add([pscustomobject]@{
+                    Benchmark = $currentBench
+                    Estimate  = $Matches[1].Trim()
+                    Status    = "MEASURED"
+                })
+                $currentBench = ""
+            } elseif ($line -match '^[A-Za-z0-9_/:.-]+$' -and $line -notmatch '^(Compiling|Finished|Running|Benchmarking|Warning)$') {
+                $currentBench = $line
+            }
+        }
+        Write-TreeItem ("Captured $($criterionHighlights.Count) Criterion benchmark measurements.") -State "Success"
     }
 
     $passedCount = @($testResults | Where-Object { $_.Outcome -eq "Passed" }).Count
@@ -545,7 +538,7 @@ try {
     $totalTests  = $testResults.Count
 
     if ($testExit -eq 0 -and $failedCount -eq 0) {
-        Write-TreeItem ("Passed all $passedCount/$totalTests performance & regression tests in {0:N2}s." -f $testSw.Elapsed.TotalSeconds) -State "Success"
+        Write-TreeItem ("Passed all $passedCount/$totalTests Rust Release tests in {0:N2}s." -f $testSw.Elapsed.TotalSeconds) -State "Success"
     } else {
         Write-TreeItem ("Completed with $failedCount failure(s) ($passedCount/$totalTests passed) in {0:N2}s." -f $testSw.Elapsed.TotalSeconds) -State "Warn"
     }
@@ -554,7 +547,7 @@ try {
     Write-TreeSpacer
     Write-TreeStep "3/4" "Generate Executive Summary & Export PDF Report"
 
-    $ramLimitMb  = if ($spawnedTempApp) { 280.0 } else { 550.0 }
+    $ramLimitMb  = if ($spawnedTempApp) { 180.0 } else { 320.0 }
     $cpuBudgetOk = (-not $liveMetrics.Captured) -or ($liveMetrics.CpuMachineMean -le 8.0)
     $ramBudgetOk = (-not $liveMetrics.Captured) -or ($liveMetrics.WorkingSetMean -le $ramLimitMb)
     $testsOk     = ($testExit -eq 0 -and $failedCount -eq 0 -and $totalTests -gt 0)
@@ -577,49 +570,57 @@ try {
     $categoryRowsHtml = foreach ($grp in $categoryGroups) {
         $catPassed = @($grp.Group | Where-Object { $_.Outcome -eq "Passed" }).Count
         $catTotal  = $grp.Count
-        $catAvgMs  = [math]::Round((($grp.Group | Measure-Object -Property DurationMs -Average).Average), 2)
-        $catMaxMs  = [math]::Round((($grp.Group | Measure-Object -Property DurationMs -Maximum).Maximum), 2)
         $catStatus = if ($catPassed -eq $catTotal) { "PASS ($catPassed/$catTotal)" } else { "FAIL ($catPassed/$catTotal)" }
         $catColor  = if ($catPassed -eq $catTotal) { "#15803d" } else { "#b91c1c" }
         @"
         <tr>
             <td class="fw-600">$(ConvertTo-HtmlEncoded $grp.Name)</td>
             <td class="num">$catTotal</td>
-            <td class="num">$catAvgMs ms</td>
-            <td class="num">$catMaxMs ms</td>
             <td class="num" style="color: $catColor; font-weight: 700;">$catStatus</td>
         </tr>
 "@
     }
 
-    $comparisonRowsHtml = foreach ($item in $highlightComparisons) {
+    $suiteRowsHtml = foreach ($su in ($suiteSummaries | Sort-Object DurationMs -Descending)) {
+        $suColor = if ($su.Failed -eq 0) { "#15803d" } else { "#b91c1c" }
+        $suLabel = if ($su.Failed -eq 0) { "PASS ($($su.Passed) passed)" } else { "FAIL ($($su.Failed) failed)" }
         @"
         <tr>
-            <td class="fw-600">$(ConvertTo-HtmlEncoded $item.Operation)</td>
-            <td class="mono">$(ConvertTo-HtmlEncoded $item.Legacy)</td>
-            <td class="mono">$(ConvertTo-HtmlEncoded $item.Optimized)</td>
-            <td class="mono" style="color: #15803d; font-weight: 700;">$(ConvertTo-HtmlEncoded $item.Gain)</td>
+            <td class="mono">$(ConvertTo-HtmlEncoded $su.Suite)</td>
+            <td class="num">$($su.Passed + $su.Failed)</td>
+            <td class="num">$($su.DurationMs) ms</td>
+            <td class="num" style="color: $suColor; font-weight: 700;">$suLabel</td>
         </tr>
 "@
     }
 
-    $groupedMethods = $testResults | Group-Object Category, BaseMethod | Sort-Object { $_.Group[0].Category }, @{Expression={ ($_.Group | Measure-Object -Property DurationMs -Sum).Sum }; Descending=$true}
-    $testRowsHtml = foreach ($gm in $groupedMethods) {
-        $first = $gm.Group[0]
-        $caseCount = $gm.Count
-        $sumMs = [math]::Round((($gm.Group | Measure-Object -Property DurationMs -Sum).Sum), 2)
-        $anyFail = @($gm.Group | Where-Object { $_.Outcome -ne "Passed" }).Count -gt 0
-        $outLabel = if ($anyFail) { "FAIL" } else { "PASS" }
-        $outColor = if ($anyFail) { "#b91c1c" } else { "#15803d" }
-        $displayName = if ($caseCount -gt 1) { "$($first.BaseMethod) ($caseCount cases)" } else { $first.BaseMethod }
-        @"
-        <tr>
-            <td>$(ConvertTo-HtmlEncoded $first.Category)</td>
-            <td class="mono">$(ConvertTo-HtmlEncoded $displayName)</td>
-            <td class="num">$sumMs ms</td>
-            <td class="num" style="color: $outColor; font-weight: 700;">$outLabel</td>
-        </tr>
+    $criterionSectionHtml = if ($criterionHighlights.Count -gt 0) {
+        $critRows = foreach ($item in $criterionHighlights) {
+            @"
+            <tr>
+                <td class="mono">$(ConvertTo-HtmlEncoded $item.Benchmark)</td>
+                <td class="mono">$(ConvertTo-HtmlEncoded $item.Estimate)</td>
+                <td class="num" style="color: #15803d; font-weight: 700;">$(ConvertTo-HtmlEncoded $item.Status)</td>
+            </tr>
 "@
+        }
+        @"
+        <h3>3. Criterion Microbenchmarks (vnotch-bench)</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Benchmark</th>
+                    <th>Time Estimate [low mid high]</th>
+                    <th class="num">Status</th>
+                </tr>
+            </thead>
+            <tbody>
+                $($critRows -join "`r`n")
+            </tbody>
+        </table>
+"@
+    } else {
+        "<h3>3. Criterion Microbenchmarks (vnotch-bench)</h3><p class='muted'>Run with -RunCriterion to include Criterion microbenchmark measurements.</p>"
     }
 
     $liveSummaryBullet = if ($liveMetrics.Captured) {
@@ -855,7 +856,7 @@ try {
     <div class="header">
         <div class="header-title">
             <h1>V-NOTCH PERFORMANCE BENCHMARK REPORT</h1>
-            <p>Release v$appVersion ($(ConvertTo-HtmlEncoded $gitBranch) @ $gitCommit) | C++26 Native-First &amp; WPF (.NET 10)</p>
+            <p>Release v$appVersion ($(ConvertTo-HtmlEncoded $gitBranch) @ $gitCommit) | Pure Rust Native Win32 (x86_64-pc-windows-msvc)</p>
         </div>
         <div class="header-meta">
             <div><strong>Generated:</strong> $reportTimestamp</div>
@@ -867,10 +868,9 @@ try {
     <div class="summary-box" style="background-color: $verdictBg;">
         <h2>1. Executive Summary</h2>
         <ul>
-            <li><strong>Overall Verdict:</strong> <span style="color: $verdictColor; font-weight: 800;">$overallVerdict</span>. Completed the full benchmark suite in <strong>${totalDurationSec}s</strong> with <strong>$passedCount/$totalTests</strong> performance and regression checks passing ($failedCount regressions).</li>
+            <li><strong>Overall Verdict:</strong> <span style="color: $verdictColor; font-weight: 800;">$overallVerdict</span>. Completed the Rust benchmark &amp; verification suite in <strong>${totalDurationSec}s</strong> with <strong>$passedCount/$totalTests</strong> Release tests passing ($failedCount failures).</li>
             <li><strong>Live Process Footprint:</strong> $(ConvertTo-HtmlEncoded $liveSummaryBullet)</li>
-            <li><strong>UI Latency &amp; Frame Pacing:</strong> First-open Settings and Notch expansion stay within frame responsiveness budgets, Liquid Glass sustains 60 FPS and 120 FPS pacing targets, and the virtualized Clipboard Tray scrolls without UI stalls.</li>
-            <li><strong>Native/Unsafe &amp; Zero-Allocation Hot Paths:</strong> K32EnumProcesses, Unsafe Mouse Hook dispatch, BMP Artwork Crop encoding, Color Extractor caching, and steady-state Log Scrubbing deliver 7x to 37,000x speedups while eliminating managed GC pressure on hot paths.</li>
+            <li><strong>Pure Native Architecture:</strong> Single statically linked Rust executable (V-Notch.exe) with Direct3D/Win32 rendering, zero GC pauses, and deterministic memory footprint.</li>
         </ul>
     </div>
 
@@ -881,7 +881,7 @@ try {
             <div class="kpi-sub">Total runtime: ${totalDurationSec}s</div>
         </div>
         <div class="kpi-cell">
-            <div class="kpi-label">Microbenchmarks</div>
+            <div class="kpi-label">Rust Release Tests</div>
             <div class="kpi-value">$passedCount / $totalTests PASS</div>
             <div class="kpi-sub">Suite time: $([math]::Round($testSw.Elapsed.TotalSeconds, 2))s</div>
         </div>
@@ -900,20 +900,7 @@ try {
     <h3>2. Live Process Telemetry (V-Notch.exe)</h3>
     $liveTableHtml
 
-    <h3>3. Key Optimization Benchmarks (Baseline vs Optimized)</h3>
-    <table>
-        <thead>
-            <tr>
-                <th>Benchmark Operation</th>
-                <th>Legacy / Budget Baseline</th>
-                <th>Optimized Result</th>
-                <th>Improvement</th>
-            </tr>
-        </thead>
-        <tbody>
-            $($comparisonRowsHtml -join "`r`n")
-        </tbody>
-    </table>
+    $criterionSectionHtml
 
     <h3>4. Subsystem Breakdown</h3>
     <table>
@@ -921,8 +908,6 @@ try {
             <tr>
                 <th>Subsystem Category</th>
                 <th class="num">Test Count</th>
-                <th class="num">Mean Duration</th>
-                <th class="num">Max Duration</th>
                 <th class="num">Result</th>
             </tr>
         </thead>
@@ -931,24 +916,24 @@ try {
         </tbody>
     </table>
 
-    <h3>5. Detailed Benchmark Suite</h3>
+    <h3>5. Crate Test Suite Timing</h3>
     <table>
         <thead>
             <tr>
-                <th>Subsystem</th>
-                <th>Test Method</th>
+                <th>Test Target</th>
+                <th class="num">Tests</th>
                 <th class="num">Total Duration</th>
                 <th class="num">Status</th>
             </tr>
         </thead>
         <tbody>
-            $($testRowsHtml -join "`r`n")
+            $($suiteRowsHtml -join "`r`n")
         </tbody>
     </table>
 
     <div class="footer">
         <div>Generated by V-Notch Performance Benchmark Runner (scripts\p.ps1)</div>
-        <div>Zero-clutter mode: all intermediate TRX/JSON/HTML files cleaned automatically</div>
+        <div>Zero-clutter mode: all intermediate JSON/HTML files cleaned automatically</div>
     </div>
 </body>
 </html>
@@ -979,8 +964,8 @@ try {
             "Tests Passed: $passedCount / $totalTests in $([math]::Round($testSw.Elapsed.TotalSeconds, 2))s",
             "Live Footprint: CPU avg $($liveMetrics.CpuMachineMean)%, RAM $($liveMetrics.WorkingSetMean) MB, Private $($liveMetrics.PrivateMean) MB"
         )
-        foreach ($tr in $testResults) {
-            $fallbackLines += ("[{0}] {1} - {2} ms" -f $tr.Outcome.ToUpperInvariant(), $tr.ShortName, $tr.DurationMs)
+        foreach ($su in $suiteSummaries) {
+            $fallbackLines += ("[{0}] {1} ({2} passed, {3} failed) - {4} ms" -f $(if ($su.Failed -eq 0) { "PASS" } else { "FAIL" }), $su.Suite, $su.Passed, $su.Failed, $su.DurationMs)
         }
         Write-FallbackPdf -OutputPdfPath $PdfPath -Lines $fallbackLines
     }
@@ -1009,12 +994,6 @@ try {
 } finally {
     if (Test-Path -LiteralPath $tempWorkDir) {
         Remove-Item -LiteralPath $tempWorkDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    foreach ($cleanupRel in @("Tests\TestResults", "Tests\bin")) {
-        $cleanupPath = Join-Path $repoRoot $cleanupRel
-        if (Test-Path -LiteralPath $cleanupPath) {
-            Remove-Item -LiteralPath $cleanupPath -Recurse -Force -ErrorAction SilentlyContinue
-        }
     }
     Pop-Location
 }

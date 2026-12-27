@@ -185,6 +185,13 @@ impl LocaleService {
         self.state.read().catalog.active_code.clone()
     }
 
+    /// Returns the active locale's culture tag without reloading the catalog.
+    #[must_use]
+    pub fn current_culture(&self) -> String {
+        let state = self.state.read();
+        resolve_culture_in(&state.discovered.metadata, &state.catalog.active_code)
+    }
+
     /// Resolves `language` case-insensitively to its canonical registered code (or `"en"` fallback).
     #[must_use]
     pub fn canonical_language(&self, language: &str) -> String {
@@ -639,25 +646,28 @@ pub fn build_translation_index<S: BuildHasher>(
     // Each distinct string is stored once; groups and lists hold `u32` ids so that
     // every spelling of a group shares one list instead of cloning its strings.
     let mut pool: Vec<Box<str>> = Vec::new();
-    let mut pool_ids: HashMap<String, u32> = HashMap::new();
+    let mut pool_ids: HashMap<&str, u32> = HashMap::new();
+    // All locales are compared within each key. Fold each distinct spelling once
+    // instead of allocating two lowercase strings for every pair of translations.
+    let mut folded: Vec<Box<str>> = Vec::new();
     let mut by_key: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for table in tables {
         for (key, value) in *table {
             if value.trim().is_empty() {
                 continue;
             }
-            let list = by_key.entry(key.as_str()).or_default();
-            if list
-                .iter()
-                .any(|&id| eq_icase_unicode(&pool[id as usize], value))
-            {
-                continue;
-            }
-            let id = *pool_ids.entry(value.clone()).or_insert_with(|| {
+            let id = *pool_ids.entry(value.as_str()).or_insert_with(|| {
                 pool.push(value.as_str().into());
+                folded.push(value.to_lowercase().into());
                 u32::try_from(pool.len() - 1).unwrap_or(u32::MAX)
             });
-            list.push(id);
+            let list = by_key.entry(key.as_str()).or_default();
+            if !list
+                .iter()
+                .any(|&other| folded[other as usize] == folded[id as usize])
+            {
+                list.push(id);
+            }
         }
     }
     drop(pool_ids);
@@ -667,7 +677,7 @@ pub fn build_translation_index<S: BuildHasher>(
         ..TranslationIndex::default()
     };
     for (_, group) in by_key {
-        index.add_group(&group);
+        index.add_group(&group, &folded);
     }
     index.pool.shrink_to_fit();
     index.lists.shrink_to_fit();
@@ -684,29 +694,29 @@ pub struct TranslationIndex {
 }
 
 impl TranslationIndex {
-    fn add_group(&mut self, group: &[u32]) {
+    fn add_group(&mut self, group: &[u32], folded: &[Box<str>]) {
         let group_list = u32::try_from(self.lists.len()).unwrap_or(u32::MAX);
         self.lists.push(group.to_owned().into_boxed_slice());
         for &text_id in group {
-            let norm: Box<str> = self.pool[text_id as usize].to_lowercase().into();
-            let Some(list_id) = self.by_norm.get(&norm).copied() else {
-                self.by_norm.insert(norm, group_list);
+            let norm = &folded[text_id as usize];
+            let Some(list_id) = self.by_norm.get_mut(norm) else {
+                self.by_norm.insert(norm.clone(), group_list);
                 continue;
             };
             // Copy-on-write: other spellings may share the existing list.
-            let existing = &self.lists[list_id as usize];
+            let existing = &self.lists[*list_id as usize];
             let mut merged: Vec<u32> = existing.to_vec();
             for &candidate in group {
-                if !merged.iter().any(|&e| {
-                    eq_icase_unicode(&self.pool[e as usize], &self.pool[candidate as usize])
-                }) {
+                if !merged
+                    .iter()
+                    .any(|&e| folded[e as usize] == folded[candidate as usize])
+                {
                     merged.push(candidate);
                 }
             }
             if merged.len() != existing.len() {
                 self.lists.push(merged.into_boxed_slice());
-                let new_id = u32::try_from(self.lists.len() - 1).unwrap_or(u32::MAX);
-                self.by_norm.insert(norm, new_id);
+                *list_id = u32::try_from(self.lists.len() - 1).unwrap_or(u32::MAX);
             }
         }
     }
@@ -724,10 +734,6 @@ pub fn find_translations_in_index(index: &TranslationIndex, text: &str) -> Vec<S
             .collect(),
         _ => vec![text.to_owned()],
     }
-}
-
-fn eq_icase_unicode(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
 }
 
 fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
@@ -885,6 +891,35 @@ mod tests {
     }
 
     #[test]
+    fn reverse_index_retains_first_spelling_per_key_when_unicode_values_overlap() {
+        let first = HashMap::from([
+            ("a".to_owned(), "ĐÓNG".to_owned()),
+            ("b".to_owned(), "đóng".to_owned()),
+        ]);
+        let second = HashMap::from([
+            ("a".to_owned(), "Đóng".to_owned()),
+            ("b".to_owned(), "Закрыть".to_owned()),
+        ]);
+        let third = HashMap::from([
+            ("a".to_owned(), "Close".to_owned()),
+            ("b".to_owned(), "ЗАКРЫТЬ".to_owned()),
+        ]);
+        let index = build_translation_index(&[&first, &second, &third]);
+        assert_eq!(
+            find_translations_in_index(&index, "đóng"),
+            ["ĐÓNG", "Close", "Закрыть"]
+        );
+        assert_eq!(
+            find_translations_in_index(&index, "закрыть"),
+            ["đóng", "Закрыть"]
+        );
+        assert_eq!(
+            find_translations_in_index(&index, "CLOSE"),
+            ["ĐÓNG", "Close"]
+        );
+    }
+
+    #[test]
     fn reverse_index_deduplicates_case_insensitively() {
         let mut en = HashMap::new();
         en.insert("k.close".to_owned(), "Close".to_owned());
@@ -978,5 +1013,37 @@ mod tests {
         assert_eq!(svc.keys_for_language("huge"), [] as [String; 0]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn all_embedded_locales_match_english_keys_placeholders_and_direction() {
+        let svc = LocaleService::new(&[]);
+        let en_keys = svc.keys_for_language("en");
+        let placeholders = |s: &str| {
+            let mut out = Vec::new();
+            let mut rest = s;
+            while let Some((_, after)) = rest.split_once('{') {
+                let Some((token, tail)) = after.split_once('}') else {
+                    break;
+                };
+                out.push(token.to_owned());
+                rest = tail;
+            }
+            out.sort();
+            out.dedup();
+            out
+        };
+        let en_ph: Vec<_> = en_keys.iter().map(|k| placeholders(&svc.get(k))).collect();
+        assert_eq!(svc.available_languages().len(), 17);
+        for &code in DEFAULT_LANGUAGE_ORDER {
+            let culture = svc.set_language(code);
+            assert_eq!(svc.current_culture(), culture);
+            assert_eq!(is_rtl_culture(&culture), code == "ar");
+            assert_eq!(svc.keys_for_language(code), en_keys, "{code}");
+            for (k, expected) in en_keys.iter().zip(&en_ph) {
+                assert_eq!(placeholders(&svc.get(k)), *expected, "{code}/{k}");
+            }
+        }
     }
 }

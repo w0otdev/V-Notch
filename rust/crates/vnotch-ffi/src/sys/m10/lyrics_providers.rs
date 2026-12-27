@@ -106,6 +106,7 @@ struct SubtitleCacheEntry {
 
 /// Native async lyrics + `YouTube` subtitle coordinator (`LyricsService`).
 pub struct LyricsSessionHost {
+    closed: tokio::sync::watch::Sender<bool>,
     cache: Mutex<BoundedLruCache<LyricsCacheKey, LyricsCacheEntry>>,
     in_flight: Mutex<HashMap<LyricsCacheKey, Vec<u64>>>,
     sub_cache: Mutex<BoundedLruCache<String, SubtitleCacheEntry>>,
@@ -122,6 +123,7 @@ impl LyricsSessionHost {
     pub fn new(session_handle: i64, cache_capacity: u32) -> Self {
         let cap = usize::try_from(cache_capacity.clamp(1, 256)).unwrap_or(64);
         Self {
+            closed: tokio::sync::watch::channel(false).0,
             cache: Mutex::new(BoundedLruCache::new(cap)),
             in_flight: Mutex::new(HashMap::new()),
             sub_cache: Mutex::new(BoundedLruCache::new(cap)),
@@ -131,6 +133,19 @@ impl LyricsSessionHost {
             mxm_token: tokio::sync::Mutex::new((String::new(), None)),
             queue: resolve_media_queue(session_handle),
         }
+    }
+
+    /// Permanently revokes outstanding searches on a retired media session.
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    fn cancellation(&self) -> Result<tokio::sync::watch::Receiver<bool>, VnCoreError> {
+        let rx = self.closed.subscribe();
+        if *rx.borrow() {
+            return Err(VnCoreError::Cancelled);
+        }
+        Ok(rx)
     }
 
     /// Updates subtitle language preference configuration.
@@ -166,14 +181,8 @@ impl LyricsSessionHost {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] if `req_json` is invalid or `title` is empty.
     pub fn fetch_lyrics_async(self: &Arc<Self>, req_json: &[u8]) -> Result<u64, VnCoreError> {
-        if req_json.len() > MAX_LYRICS_REQUEST_BYTES {
-            return Err(VnCoreError::LimitExceeded("lyrics request exceeds 64 KiB"));
-        }
-        let req: LyricsFetchRequestJson = serde_json::from_slice(req_json)
-            .map_err(|_| VnCoreError::InvalidArg("invalid lyrics fetch request JSON"))?;
-        if req.title.trim().is_empty() {
-            return Err(VnCoreError::InvalidArg("lyrics title must not be empty"));
-        }
+        let mut closed = self.cancellation()?;
+        let req = Self::parse_request(req_json)?;
         let rt = runtime()?;
         let job_id = next_job_id();
         let key = build_cache_key(&req);
@@ -195,9 +204,26 @@ impl LyricsSessionHost {
         let this = Arc::clone(self);
         rt.spawn(async move {
             let _fetch_slot = fetch_slot;
-            this.execute_lyrics_fetch(key, req).await;
+            tokio::select! {
+                biased;
+                _ = closed.changed() => this.notify_lyrics_waiters(&key, None),
+                () = tokio::time::sleep(Duration::from_secs(30)) => this.notify_lyrics_waiters(&key, None),
+                () = Arc::clone(&this).execute_lyrics_fetch(key.clone(), req) => {}
+            }
         });
         Ok(job_id)
+    }
+
+    fn parse_request(req_json: &[u8]) -> Result<LyricsFetchRequestJson, VnCoreError> {
+        if req_json.len() > MAX_LYRICS_REQUEST_BYTES {
+            return Err(VnCoreError::LimitExceeded("lyrics request exceeds 64 KiB"));
+        }
+        let req: LyricsFetchRequestJson = serde_json::from_slice(req_json)
+            .map_err(|_| VnCoreError::InvalidArg("invalid lyrics fetch request JSON"))?;
+        if req.title.trim().is_empty() {
+            return Err(VnCoreError::InvalidArg("lyrics title must not be empty"));
+        }
+        Ok(req)
     }
 
     fn try_coalesce_lyrics(&self, key: &LyricsCacheKey, job_id: u64) -> bool {
@@ -219,6 +245,7 @@ impl LyricsSessionHost {
         video_id: &str,
         force: bool,
     ) -> Result<u64, VnCoreError> {
+        let mut closed = self.cancellation()?;
         let trimmed = video_id.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_SUBTITLE_VIDEO_ID_BYTES {
             return Err(VnCoreError::InvalidArg("video_id must not be empty"));
@@ -241,7 +268,12 @@ impl LyricsSessionHost {
         let this = Arc::clone(self);
         rt.spawn(async move {
             let _fetch_slot = fetch_slot;
-            this.execute_subtitles_fetch(cache_key, vid, cfg).await;
+            tokio::select! {
+                biased;
+                _ = closed.changed() => this.notify_subtitle_waiters(&cache_key, &vid, None),
+                () = tokio::time::sleep(Duration::from_secs(30)) => this.notify_subtitle_waiters(&cache_key, &vid, None),
+                () = Arc::clone(&this).execute_subtitles_fetch(cache_key.clone(), vid.clone(), cfg) => {}
+            }
         });
         Ok(job_id)
     }
@@ -412,7 +444,7 @@ struct ParallelRaceCoordinator<'a> {
     key: &'a LyricsCacheKey,
     arb: LyricsRaceArbiter<LyricsCacheEntry>,
     word_timing: bool,
-    previewed: bool,
+    preview_tier: Option<LyricsSyncTier>,
     word_deadline: Option<tokio::time::Instant>,
 }
 
@@ -428,7 +460,7 @@ impl<'a> ParallelRaceCoordinator<'a> {
             key,
             arb: LyricsRaceArbiter::new(order),
             word_timing,
-            previewed: false,
+            preview_tier: None,
             word_deadline: None,
         }
     }
@@ -466,15 +498,15 @@ impl<'a> ParallelRaceCoordinator<'a> {
     }
 
     fn maybe_emit_preview(&mut self, upgraded: bool) {
-        if !self.word_timing || !upgraded || self.previewed {
+        if !self.word_timing || !upgraded {
             return;
         }
         if let Some((tier, entry)) = self.arb.best_ref()
             && tier >= LyricsSyncTier::Line
-            && tier < LyricsSyncTier::Syllable
+            && self.preview_tier.is_none_or(|prev| tier > prev)
             && !self.arb.can_finalize_now(false)
         {
-            self.previewed = true;
+            self.preview_tier = Some(tier);
             self.host.notify_lyrics_preview(self.key, entry);
         }
     }
@@ -710,8 +742,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn karaoke_race_upgrades_words_to_syllables_but_respects_line_only_mode() {
-        let req = LyricsFetchRequestJson {
+    fn closed_lyrics_session_rejects_both_providers_before_network_access() {
+        let host = Arc::new(LyricsSessionHost::new(0, 1));
+        let mut signal = host.closed.subscribe();
+        host.close();
+        assert!(signal.has_changed().unwrap());
+        assert!(*signal.borrow_and_update());
+        assert!(matches!(
+            host.fetch_lyrics_async(br#"{"title":"test"}"#),
+            Err(VnCoreError::Cancelled)
+        ));
+        assert!(matches!(
+            host.fetch_subtitles_async("test", false),
+            Err(VnCoreError::Cancelled)
+        ));
+    }
+
+    fn test_race_request() -> LyricsFetchRequestJson {
+        LyricsFetchRequestJson {
             title: "Song".to_owned(),
             artist: String::new(),
             album: String::new(),
@@ -720,7 +768,12 @@ mod tests {
             spotify_track_id: String::new(),
             youtube_video_id: String::new(),
             find_word_timing: true,
-        };
+        }
+    }
+
+    #[test]
+    fn karaoke_race_upgrades_words_to_syllables_but_respects_line_only_mode() {
+        let req = test_race_request();
         let host = LyricsSessionHost::new(0, 4);
         let key = build_cache_key(&req);
         let [line, word, syllable] = race_lyric_fixture();
@@ -776,7 +829,7 @@ mod tests {
         coordinator: &mut ParallelRaceCoordinator<'_>,
         syllable: &ParsedLyrics,
     ) {
-        assert!(coordinator.word_deadline.is_none());
+        assert!(coordinator.word_deadline.is_some());
         assert!(coordinator.handle_task_done(1, 16, word_hit("syllable", syllable.clone())));
         assert_eq!(
             coordinator
@@ -785,6 +838,48 @@ mod tests {
                 .map(|(tier, entry)| (tier, entry.provider.as_str())),
             Some((LyricsSyncTier::Syllable, "syllable"))
         );
+    }
+
+    fn tier_hit(tier: LyricsSyncTier, provider: &str, lyrics: ParsedLyrics) -> ProviderOutcome {
+        ProviderOutcome::Hit(ProviderHit {
+            tier,
+            entry: LyricsCacheEntry {
+                provider: provider.to_owned(),
+                lyrics,
+            },
+        })
+    }
+
+    #[test]
+    fn karaoke_race_upgrades_preview_from_line_to_word_and_syllable() {
+        let host = LyricsSessionHost::new(0, 8);
+        let key = build_cache_key(&test_race_request());
+        host.in_flight.lock().insert(key.clone(), vec![42]);
+        let [line, word, syllable] = race_lyric_fixture();
+        let mut coord = ParallelRaceCoordinator::new(&host, &key, &[0, 6, 13, 16], true);
+        assert!(!coord.handle_task_done(2, 13, tier_hit(LyricsSyncTier::Line, "lrclib", line)));
+        assert_eq!(
+            (coord.preview_tier, coord.word_deadline.is_some()),
+            (Some(LyricsSyncTier::Line), false)
+        );
+        assert!(!coord.handle_task_done(1, 6, word_hit("lyricsplus", word)));
+        assert_eq!(
+            (coord.preview_tier, coord.word_deadline.is_some()),
+            (Some(LyricsSyncTier::Word), true)
+        );
+        assert!(!coord.handle_task_done(3, 16, word_hit("qobuzify", syllable)));
+        assert_eq!(coord.preview_tier, Some(LyricsSyncTier::Syllable));
+
+        let mut events = Vec::new();
+        assert_eq!(host.queue.drain_into(&mut events, 8), 3);
+        let providers: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                MediaEvent::LyricsPreview { provider, .. } => Some(provider.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(providers, ["lrclib", "lyricsplus", "qobuzify"]);
     }
 
     #[test]

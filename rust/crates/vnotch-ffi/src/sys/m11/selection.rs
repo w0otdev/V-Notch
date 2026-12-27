@@ -166,6 +166,12 @@ impl Drop for LegacySelection {
 }
 
 impl LegacySelection {
+    /// Foreground window at capture time. A queued observation can outlive that foreground.
+    #[must_use]
+    pub const fn source_window(&self) -> isize {
+        self.window
+    }
+
     fn resolve<T: Interface>(&self, cookie: u32) -> Option<T> {
         if cookie == 0 {
             return None;

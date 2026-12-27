@@ -1,8 +1,8 @@
 ﻿# Changelog
 
-## [2.6.1] - Unreleased
+## [2.7.0] - Unreleased
 
-Changes since tag `v2.6`, through commit `bdfd8ee0`. V-Notch 2.6.1 expands Control Center, improves lyrics and Spotlight search, reduces memory use, and fixes playback, display, clipboard, and chat reliability issues.
+Changes since tag `v2.6`, through commit `bdfd8ee0`. V-Notch 2.7.0 expands Control Center, improves lyrics and Spotlight search, reduces memory use, and fixes playback, display, clipboard, and chat reliability issues.
 
 ### Control Center and connected devices
 

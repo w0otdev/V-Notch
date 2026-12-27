@@ -133,7 +133,7 @@ impl WeatherEngineHost {
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(crate::sys::m08::http::SsrfSafeDnsResolver))
             .timeout(WEATHER_HTTP_TIMEOUT)
-            .user_agent("V-Notch/2.6.1")
+            .user_agent(concat!("V-Notch/", env!("CARGO_PKG_VERSION")))
             .build()
             .ok();
         Self {
@@ -206,6 +206,11 @@ impl WeatherEngineHost {
         if let Some(abort) = self.worker_abort.lock().take() {
             abort.abort();
         }
+    }
+
+    /// Wake the existing actor so a widget retry respects its privacy and backoff checks.
+    pub fn request_refresh(&self) {
+        self.inner.wake.notify_one();
     }
 
     /// Schedules a cancel-safe background `15 min` weather refresh actor loop.

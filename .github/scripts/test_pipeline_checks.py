@@ -26,47 +26,64 @@ class PipelineChecks(unittest.TestCase):
         for version in versions:
             self.assertGreaterEqual(tuple(map(int, version.split("."))), (1, 0, 157))
 
-    def test_native_artifact_runs_download_integration_tests(self):
+    def test_native_artifact_runs_rust_tests_and_builds_pure_native_binaries(self):
         path = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
         job = path.read_text(encoding="utf-8").split("\n  native-artifact:\n", 1)[1].split("\n  desktop-integration:", 1)[0]
-        commands = [line.split() for line in job.splitlines() if line.strip().startswith("cargo test ")]
-        ffi = [args for args in commands if "-p" in args and args[args.index("-p") + 1] == "vnotch-ffi"]
+        commands = [line.split() for line in job.splitlines() if line.strip().startswith("cargo ")]
+        ffi = [args for args in commands if args[:2] == ["cargo", "test"] and "-p" in args and args[args.index("-p") + 1] == "vnotch-ffi"]
         self.assertTrue(any("--locked" in args and (
             "--tests" in args or ("--test" in args and args[args.index("--test") + 1] == "native_download")
         ) for args in ffi), "native_download must run before the native artifact is uploaded")
+        self.assertIn("cargo fmt --manifest-path rust/Cargo.toml --all -- --check", job)
+        self.assertIn("cargo test --manifest-path rust/Cargo.toml -p vnotch-app", job)
+        self.assertIn("cargo test --manifest-path rust/Cargo.toml -p vnotch-uninstall", job)
+        self.assertIn("cargo build --manifest-path rust/Cargo.toml --release -p vnotch-app -p vnotch-uninstall", job)
+        self.assertIn("rust/target/release/V-Notch.exe", job)
+        self.assertIn("rust/target/release/vnotch-uninstall.exe", job)
 
-    def test_desktop_ci_uses_separate_production_and_test_artifacts(self):
+    def test_desktop_ci_runs_pure_rust_workspace_without_dotnet(self):
         path = Path(__file__).resolve().parents[2] / ".github/workflows/desktop-integration.yml"
         workflow = path.read_text(encoding="utf-8")
-        self.assertIn("VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll", workflow)
-        self.assertIn("VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll", workflow)
+        for forbidden in ("setup-dotnet", "dotnet ", "V-Notch.sln", "V-Notch.csproj", "packages.lock.json", "global.json", "vnotch_rust.dll"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, workflow)
+        self.assertIn("cargo test --manifest-path rust/Cargo.toml --workspace", workflow)
+        self.assertIn("cargo build --manifest-path rust/Cargo.toml --release -p vnotch-app -p vnotch-uninstall", workflow)
+        self.assertIn("./Tools/Initialize-DesktopTestRunner.ps1", workflow)
+        self.assertIn("./Tools/Assert-DesktopTests.ps1 -ResultsDirectory artifacts/desktop-test-results", workflow)
         steps = [[line.strip() for line in step.splitlines()] for step in workflow.split("\n      - ")]
-        for artifact, directory in (("tested-native", "native"), ("tested-native-hooks", "native-hooks")):
-            with self.subTest(artifact=artifact):
-                download = next(step for step in steps if f"name: {artifact}" in step)
-                self.assertTrue(any(line.startswith("uses: actions/download-artifact@") for line in download))
-                self.assertIn("if: ${{ steps.reuse.outputs.hit != 'true' && (inputs.use-tested-native) }}", download)
-                self.assertIn(f"path: artifacts/{directory}", download)
+        download = next(step for step in steps if "name: tested-native" in step)
+        self.assertTrue(any(line.startswith("uses: actions/download-artifact@") for line in download))
+        self.assertIn("if: ${{ steps.reuse.outputs.hit != 'true' && (inputs.use-tested-native) }}", download)
+        self.assertIn("path: artifacts/native", download)
 
-    def test_desktop_standalone_builds_hooks_in_an_isolated_directory(self):
-        path = Path(__file__).resolve().parents[2] / ".github/workflows/desktop-integration.yml"
-        steps = path.read_text(encoding="utf-8").split("\n      - ")
-        production = next(step for step in steps if step.startswith("name: Build Rust native artifacts for standalone run\n"))
-        hooks = next(step for step in steps if step.startswith("name: Build isolated native test hooks for standalone run\n"))
-        self.assertNotIn("--features test-hooks", production)
-        self.assertIn("if: ${{ steps.reuse.outputs.hit != 'true' && (!inputs.use-tested-native) }}", hooks)
-        self.assertIn("--features test-hooks --target-dir rust/target/test-hooks", hooks)
-        for target in ("release", "x86_64-pc-windows-msvc/release"):
-            self.assertIn(f"rust/target/test-hooks/{target}/vnotch_rust.dll", hooks)
-        self.assertIn("Copy-Item -LiteralPath $source -Destination artifacts/native-hooks/vnotch_rust.dll", hooks)
-
-    def test_desktop_checks_the_copied_test_dll_before_running_tests(self):
-        root = Path(__file__).resolve().parents[2]
-        workflow = (root / ".github/workflows/desktop-integration.yml").read_text(encoding="utf-8")
-        command = "python .github/scripts/check_ffi_exports.py --dll Tests/bin/Release/net10.0-windows10.0.19041.0/win-x64/vnotch_rust.dll --test-hooks"
-        self.assertIn(command, workflow)
-        self.assertLess(workflow.index("dotnet build V-Notch.sln"), workflow.index(command))
-        self.assertLess(workflow.index(command), workflow.index("dotnet test Tests/VNotch.Tests.csproj"))
+    def test_ci_workflow_has_zero_dotnet_or_self_contained_references(self):
+        ci = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for forbidden in (
+            "setup-dotnet",
+            "dotnet ",
+            "V-Notch.sln",
+            "V-Notch.csproj",
+            "packages.lock.json",
+            "DesktopRuntime",
+            "SelfContained",
+            "vnotch_rust.dll",
+            "global.json",
+            "language: csharp",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, ci)
+        for required in (
+            "./scripts/Build-TranslationRuntime.ps1",
+            "./scripts/b.ps1 -TestedNativeArtifactDirectory artifacts/native",
+            "./Tools/Assert-ModelAssets.ps1",
+            "Tools/Assert-UpdateCompatibility.ps1",
+            "Tools/Assert-ForwardUpdateCompatibility.ps1",
+            "Tools/Assert-PackageAudit.ps1",
+            "Tests/ReleaseGateTests.ps1",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, ci)
 
     def test_known_docs_can_skip_windows(self):
         self.assertFalse(needs_windows(["README.md", "docs/setup.md"]))
@@ -85,22 +102,22 @@ class PipelineChecks(unittest.TestCase):
             ["docs/PRIVACY_POLICY_VI.md"],
             ["docs/TERMS_OF_SERVICE.md"],
             ["docs/THIRD_PARTY_NOTICES.md"],
-            ["docs/licenses/Hardcodet.NotifyIcon.Wpf-MIT.txt"],
+            ["docs/licenses/OnnxRuntime-1.24.4.txt"],
             ["docs\\PRIVACY_POLICY.md"],
             ["docs\\PRIVACY_POLICY_VI.md"],
             ["docs\\TERMS_OF_SERVICE.md"],
             ["docs\\THIRD_PARTY_NOTICES.md"],
-            ["docs\\licenses\\Hardcodet.NotifyIcon.Wpf-MIT.txt"],
-            ["README.md", "Services\\SpotifyJson.cs"],
-            ["README.md", "Native\\Services\\Url.cpp"],
-            ["README.md", "V-Notch.csproj"],
+            ["docs\\licenses\\DirectML-1.15.4.txt"],
+            ["README.md", "rust\\crates\\vnotch-app\\src\\main.rs"],
+            ["README.md", "Tools\\TranslationRuntime\\CMakeLists.txt"],
+            ["README.md", "rust\\Cargo.toml"],
             [".gitleaks.toml"],
         ):
             with self.subTest(paths=paths):
                 self.assertTrue(needs_windows(paths))
 
     def test_tags_and_new_branches_require_windows(self):
-        self.assertTrue(scope("a" * 40, "b" * 40, "refs/tags/v2.0.0"))
+        self.assertTrue(scope("a" * 40, "b" * 40, "refs/tags/v2.7.0"))
         self.assertTrue(scope("0" * 40, "b" * 40, "refs/heads/main"))
         self.assertTrue(scope("0" * 40, "b" * 40, "refs/heads/master"))
         self.assertTrue(scope("a" * 40, "b" * 40, "refs/heads/master"))
@@ -124,7 +141,7 @@ class PipelineChecks(unittest.TestCase):
                 git("-c", "user.name=Scope Test", "-c", "user.email=scope@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Scope test")
                 return git("rev-parse", "HEAD")
             git("init", "--quiet")
-            (root / "App.cs").write_text("class Program {}", encoding="utf-8")
+            (root / "main.rs").write_text("fn main() {}", encoding="utf-8")
             (root / "README.md").write_text("Documentation", encoding="utf-8")
             base = commit()
             (root / "README.md").write_text("Updated documentation", encoding="utf-8")
@@ -142,7 +159,7 @@ class PipelineChecks(unittest.TestCase):
                     self.assertIn("requiring full validation", diagnostic.getvalue())
                     self.assertIn("git diff exited 128", diagnostic.getvalue())
             (root / "docs").mkdir()
-            git("mv", "App.cs", "docs/App.md")
+            git("mv", "main.rs", "docs/App.md")
             renamed = commit()
             self.assertTrue(scope(docs, renamed, "refs/heads/main", root))
 
@@ -161,7 +178,7 @@ class PipelineChecks(unittest.TestCase):
             directory = Path(temporary)
             with self.assertRaises(ValueError):
                 check(directory)
-            report = directory / "csharp.sarif"
+            report = directory / "codeql.sarif"
             run = {"tool": {"driver": {"name": "CodeQL"}}, "results": [], "invocations": [{"executionSuccessful": True}]}
             data = {"version": "2.1.0", "runs": [run]}
             report.write_text(json.dumps(data), encoding="utf-8")
@@ -190,7 +207,7 @@ class PipelineChecks(unittest.TestCase):
                             {
                                 "executionSuccessful": True,
                                 "toolExecutionNotifications": [
-                                    {"level": "error", "descriptor": {"id": "cs/compilation-error"}, "message": {"text": "Diagnostics"}}
+                                    {"level": "error", "descriptor": {"id": "rust/diagnostic"}, "message": {"text": "Diagnostics"}}
                                 ],
                             }
                         ],
@@ -199,22 +216,6 @@ class PipelineChecks(unittest.TestCase):
             }
             report.write_text(json.dumps(diagnostic_report), encoding="utf-8")
             self.assertEqual(1, check(directory))
-
-    def test_release_workflow_requires_ci_validation_and_compatibility_for_manual_signing(self):
-        root = Path(__file__).resolve().parents[2]
-        workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        payload_xml = (root / "scripts/SignPath-Payload.xml").read_text(encoding="utf-8")
-        self.assertIn('path="translation/VNotch.Translation.dll"', payload_xml)
-        self.assertIn("release/translation/VNotch.Translation.dll", workflow)
-        self.assertIn("id: manual-validation", workflow)
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && !inputs.test-signing && !inputs.prepare-only", workflow)
-        self.assertIn("ci_scope.py release", workflow.split("id: manual-validation", 1)[1].split("id: manual\n", 1)[0])
-        self.assertIn("ci_run_id: ${{ github.event.workflow_run.id || steps.manual-validation.outputs.run_id }}", workflow)
-        sign_updates = workflow.split("\n  sign-updates:\n", 1)[1].split("\n  release:\n", 1)[0]
-        self.assertEqual(2, sign_updates.count("run-id: ${{ needs.verify-validation.outputs.ci_run_id }}"))
-        self.assertNotIn("if: github.event_name == 'workflow_run'", sign_updates)
-        self.assertIn("./Tools/Assert-UpdateCompatibility.ps1 @params", sign_updates)
-        self.assertIn("./Tools/Assert-ForwardUpdateCompatibility.ps1 @params", sign_updates)
 
     def test_ci_workflow_hardens_rust_cache_and_pins_audit_tools(self):
         ci = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")

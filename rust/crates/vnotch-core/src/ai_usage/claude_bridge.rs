@@ -11,7 +11,7 @@ const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 
 /// Embedded `claude-statusline.ps1` script deployed by the Claude usage bridge.
 pub const CLAUDE_STATUSLINE_PS1: &str =
-    include_str!("../../../../../Services/AiUsage/claude-statusline.ps1");
+    include_str!("../../../../../Assets/AiUsage/claude-statusline.ps1");
 
 /// Outcome of `ClaudeUsageBridge::install`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,44 @@ pub struct ClaudeBridgeSetupStatus {
     /// Whether the owned bridge script is missing, unreadable, or differs from this version.
     #[serde(default)]
     pub needs_repair: bool,
+}
+
+impl ClaudeBridgeSetupStatus {
+    /// Returns `true` when the V-Notch bridge command is installed and does not need repair.
+    #[must_use]
+    pub const fn is_connected(self) -> bool {
+        self.matches_bridge_command && !self.needs_repair
+    }
+
+    /// Packs setup booleans into the `CLAUDE_SETUP_*` bitmask for [`super::resolve_claude_setup_state`].
+    #[must_use]
+    pub const fn setup_flags(self) -> u32 {
+        use super::policy::{
+            CLAUDE_SETUP_HAS_CUSTOM_ENDPOINT, CLAUDE_SETUP_HAS_SETTINGS_FILE,
+            CLAUDE_SETUP_HAS_STATUS_LINE, CLAUDE_SETUP_MATCHES_BRIDGE, CLAUDE_SETUP_NEEDS_REPAIR,
+        };
+        (if self.has_settings_file {
+            CLAUDE_SETUP_HAS_SETTINGS_FILE
+        } else {
+            0
+        }) | (if self.has_status_line {
+            CLAUDE_SETUP_HAS_STATUS_LINE
+        } else {
+            0
+        }) | (if self.matches_bridge_command {
+            CLAUDE_SETUP_MATCHES_BRIDGE
+        } else {
+            0
+        }) | (if self.has_custom_api_endpoint {
+            CLAUDE_SETUP_HAS_CUSTOM_ENDPOINT
+        } else {
+            0
+        }) | (if self.needs_repair {
+            CLAUDE_SETUP_NEEDS_REPAIR
+        } else {
+            0
+        })
+    }
 }
 
 #[derive(Default)]
@@ -563,6 +601,61 @@ mod tests {
         let st = inspect_claude_settings_json(Some(raw), "cmd");
         assert!(st.has_settings_file);
         assert!(st.has_custom_api_endpoint);
+    }
+
+    #[test]
+    fn setup_status_flags_and_is_connected_match_policy_bits() {
+        let full = ClaudeBridgeSetupStatus {
+            has_settings_file: true,
+            has_status_line: true,
+            matches_bridge_command: true,
+            has_custom_api_endpoint: true,
+            needs_repair: true,
+        };
+        assert_eq!(full.setup_flags(), 0b1_1111);
+        assert!(!full.is_connected());
+
+        let connected = ClaudeBridgeSetupStatus {
+            has_settings_file: true,
+            has_status_line: true,
+            matches_bridge_command: true,
+            has_custom_api_endpoint: false,
+            needs_repair: false,
+        };
+        assert_eq!(connected.setup_flags(), 0b0_0111);
+        assert!(connected.is_connected());
+        assert_eq!(ClaudeBridgeSetupStatus::default().setup_flags(), 0);
+    }
+
+    #[test]
+    fn setup_flags_drive_resolve_claude_setup_state_modes() {
+        use super::super::parsing::AiUsageState as S;
+        use super::super::policy::{ClaudeSetupStateInput, resolve_claude_setup_state};
+        let resolve = |state: S, status: ClaudeBridgeSetupStatus| {
+            resolve_claude_setup_state(ClaudeSetupStateInput {
+                usage_state: state as i32,
+                flags: status.setup_flags(),
+            })
+        };
+        let base = ClaudeBridgeSetupStatus::default();
+        let connected = ClaudeBridgeSetupStatus {
+            has_settings_file: true,
+            has_status_line: true,
+            matches_bridge_command: true,
+            ..base
+        };
+        let (mut api, mut existing, mut repair) = (connected, connected, connected);
+        api.has_custom_api_endpoint = true;
+        existing.matches_bridge_command = false;
+        repair.needs_repair = true;
+        assert_eq!(resolve(S::Waiting, connected), (0, 0));
+        assert_eq!(resolve(S::Waiting, base), (1, 1));
+        assert_eq!(resolve(S::Waiting, api), (1, 2));
+        assert_eq!(resolve(S::Waiting, existing), (1, 3));
+        assert_eq!(resolve(S::Ready, repair), (1, 1));
+        assert_eq!(resolve(S::Disabled, repair), (1, 0));
+        assert_eq!(resolve(S::Loading, repair), (0, 0));
+        assert_eq!(resolve(S::PrivacyBlocked, repair), (1, 0));
     }
 
     proptest! {

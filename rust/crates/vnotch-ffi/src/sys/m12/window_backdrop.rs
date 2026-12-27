@@ -14,7 +14,8 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
 use windows::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE, HWND, RECT,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, E_ACCESSDENIED, HANDLE, HMODULE, HWND,
+    RECT,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
@@ -89,19 +90,29 @@ pub fn request_borderless_once() -> HRESULT {
     HRESULT(code)
 }
 
-/// Configures a WGC capture session for cursorless 1ms updates and optional borderless mode.
-pub fn configure_capture_session(session: &GraphicsCaptureSession) {
+const fn borderless_hresult_allows_capture(hr: i32) -> bool {
+    hr == 0
+}
+
+/// Returns `true` only when Windows supports and allows borderless WGC sessions (`IsBorderRequired = false`).
+#[must_use]
+pub fn is_borderless_capture_supported() -> bool {
+    borderless_hresult_allows_capture(request_borderless_once().0)
+}
+
+/// Configures a WGC capture session for cursorless 1ms updates and mandatory borderless mode.
+/// Returns `false` when borderless capture cannot be verified so DWM never draws a yellow border.
+#[must_use]
+pub fn configure_capture_session(session: &GraphicsCaptureSession) -> bool {
     let _ = session.SetIsCursorCaptureEnabled(false);
     let cls = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession");
     let min_prop = HSTRING::from("MinUpdateInterval");
     if ApiInformation::IsPropertyPresent(&cls, &min_prop).unwrap_or(false) {
         let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
     }
-    let border_prop = HSTRING::from("IsBorderRequired");
-    if ApiInformation::IsPropertyPresent(&cls, &border_prop).unwrap_or(false) {
-        let _ = request_borderless_once();
-        let _ = session.SetIsBorderRequired(false);
-    }
+    is_borderless_capture_supported()
+        && session.SetIsBorderRequired(false).is_ok()
+        && !session.IsBorderRequired().unwrap_or(true)
 }
 
 /// GPU texture region borrowed from `WindowCaptureCache` for the current frame.
@@ -367,6 +378,9 @@ impl WindowCaptureCache {
         rects: (RECT, RECT, RECT),
         after_pixel_upload: i64,
     ) -> windows::core::Result<Option<TextureRegion>> {
+        if !is_borderless_capture_supported() {
+            return Ok(None);
+        }
         let Some((pid, thread)) = window_thread_pid(hwnd) else {
             return Ok(None);
         };
@@ -412,6 +426,9 @@ impl WindowCaptureCache {
         hwnd: isize,
         rects: (RECT, RECT, RECT),
     ) -> Option<CpuPixelRegion<'_>> {
+        if !is_borderless_capture_supported() {
+            return None;
+        }
         let now = now_ms();
         if now < self.retry_at_ms {
             return None;
@@ -591,16 +608,13 @@ fn build_entry_texture_region(
     })
 }
 
-fn extract_copied_subrect(
-    entry: &mut WindowEntry,
-    rects: (RECT, RECT, RECT),
-    fresh: bool,
-) -> Option<(usize, i32, bool)> {
-    let (hit, visible, window) = rects;
-    if !entry.copied_frame {
-        return None;
-    }
-    let bounds = match_capture_bounds(entry.size, visible, window)?;
+fn confirm_copied_subrect(
+    pixels: &[u32],
+    (size, copied_rect): (SizeInt32, RECT),
+    (hit, visible, window): (RECT, RECT, RECT),
+    (confirm_state, now): (&mut (u64, u32, bool), u64),
+) -> Option<(usize, i32)> {
+    let bounds = match_capture_bounds(size, visible, window)?;
     let sub = clamp_subrect_to_copied(
         RECT {
             left: hit.left - bounds.left,
@@ -608,16 +622,47 @@ fn extract_copied_subrect(
             right: hit.right - bounds.left,
             bottom: hit.bottom - bounds.top,
         },
-        entry.copied_rect,
+        copied_rect,
     )?;
-    let cw = entry.copied_rect.right - entry.copied_rect.left;
+    if !confirm_state.2 && !observe_crop_pixels(pixels, (copied_rect, sub), confirm_state, now) {
+        return None;
+    }
+    let cw = copied_rect.right - copied_rect.left;
+    let sub_x = usize::try_from(sub.left - copied_rect.left).unwrap_or(0);
+    let sub_y = usize::try_from(sub.top - copied_rect.top).unwrap_or(0);
+    let cw_u = usize::try_from(cw).unwrap_or(0);
+    Some((sub_y * cw_u + sub_x, cw))
+}
+
+fn extract_copied_subrect(
+    entry: &mut WindowEntry,
+    rects: (RECT, RECT, RECT),
+    fresh: bool,
+) -> Option<(usize, i32, bool)> {
+    if !entry.copied_frame {
+        return None;
+    }
+    let mut confirm = (
+        entry.confirm_initial_color_at,
+        entry.initial_color,
+        entry.initial_color_confirmed,
+    );
+    let found = confirm_copied_subrect(
+        &entry.pixels,
+        (entry.size, entry.copied_rect),
+        rects,
+        (&mut confirm, now_ms()),
+    );
+    (
+        entry.confirm_initial_color_at,
+        entry.initial_color,
+        entry.initial_color_confirmed,
+    ) = confirm;
+    let (offset, cw) = found?;
     if !entry.repaint_ready(entry.copied_at) {
         return None;
     }
-    let sub_x = usize::try_from(sub.left - entry.copied_rect.left).unwrap_or(0);
-    let sub_y = usize::try_from(sub.top - entry.copied_rect.top).unwrap_or(0);
-    let cw_u = usize::try_from(cw).unwrap_or(0);
-    Some((sub_y * cw_u + sub_x, cw, fresh))
+    Some((offset, cw, fresh))
 }
 
 fn create_bgra_d3d11_device(
@@ -680,7 +725,11 @@ fn create_window_entry(
         let _ = pool.Close();
         return Err(windows::core::Error::from(E_PENDING_HR));
     };
-    configure_capture_session(&session);
+    if !configure_capture_session(&session) {
+        let _ = session.Close();
+        let _ = pool.Close();
+        return Err(windows::core::Error::from(E_ACCESSDENIED));
+    }
     if let Err(err) = session.StartCapture() {
         let _ = session.Close();
         let _ = pool.Close();
@@ -952,8 +1001,8 @@ fn map_staging_into_entry(
         context.Unmap(staging, 0);
     }
     entry.copied_rect = copy_rect;
+    entry.copied_frame = true;
     let crop_ok = observe_crop_and_visibility(entry, copy_rect, sub, now_ms());
-    entry.copied_frame = crop_ok;
     Ok(crop_ok)
 }
 
@@ -1197,5 +1246,50 @@ mod tests {
             1_200
         ));
         assert!(st.2);
+    }
+
+    #[test]
+    fn static_uniform_cached_crop_confirms_without_new_wgc_frames() {
+        let size = SizeInt32 {
+            Width: 20,
+            Height: 20,
+        };
+        let win = rect(100, 0, 120, 20);
+        let copied = rect(0, 0, 20, 20);
+        let hit = rect(102, 2, 110, 10);
+        let pixels = vec![0xFF1E_1E1Eu32; 400];
+        let mut st = (0u64, 0u32, false);
+        assert!(
+            confirm_copied_subrect(&pixels, (size, copied), (hit, win, win), (&mut st, 1_000))
+                .is_none()
+        );
+        assert!(
+            confirm_copied_subrect(&pixels, (size, copied), (hit, win, win), (&mut st, 1_100))
+                .is_none()
+        );
+        assert_eq!(
+            confirm_copied_subrect(&pixels, (size, copied), (hit, win, win), (&mut st, 1_200)),
+            Some((42, 20))
+        );
+        assert!(st.2);
+    }
+
+    #[test]
+    fn borderless_gate_rejects_non_zero_hresults_and_prevents_bordered_wgc() {
+        assert!(borderless_hresult_allows_capture(0));
+        assert!(!borderless_hresult_allows_capture(1));
+        assert!(!borderless_hresult_allows_capture(E_ACCESSDENIED.0));
+        if !is_borderless_capture_supported() {
+            let mut cache = WindowCaptureCache::new();
+            let area = rect(0, 0, 100, 40);
+            assert!(cache.read_window(1, (area, area, area)).is_none());
+            assert!(
+                cache
+                    .acquire_texture(1, (area, area, area), 0)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!cache.has_window(1));
+        }
     }
 }

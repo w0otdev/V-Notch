@@ -253,11 +253,12 @@ pub fn dust_particles_step(
     input: &DustStepInput,
     state: &mut DustRngState,
 ) {
-    if particles.is_empty() {
+    if particles.is_empty() || !input.dt.is_finite() || input.dt <= 0.0 {
         return;
     }
+    let dt = input.dt.min(0.25);
     if input.is_dissolving {
-        step_dissolving(particles, input);
+        step_dissolving(particles, input, dt);
         return;
     }
 
@@ -269,25 +270,23 @@ pub fn dust_particles_step(
     }
 
     for particle in particles {
-        particle.life += particle.life_speed * input.dt;
+        particle.life += particle.life_speed * dt;
         let curl = fast_sin_f32(particle.twinkle_phase + particle.life * 4.2f32) * 6.0f32;
-        particle.x += (particle.vx + curl * 0.25f32) * input.dt;
-        particle.y += (particle.vy - curl * 0.18f32) * input.dt;
+        particle.x += (particle.vx + curl * 0.25f32) * dt;
+        particle.y += (particle.vy - curl * 0.18f32) * dt;
 
-        if particle.life >= 1.0f32
-            || particle.x < 1.5f32
-            || particle.x > max_w
-            || particle.y < 1.5f32
-            || particle.y > max_h
+        if particle.life < 1.0f32
+            && (1.5f32..=max_w).contains(&particle.x)
+            && (1.5f32..=max_h).contains(&particle.y)
         {
-            dust_spawn_particle(particle, (w, h), false, state);
-            particle.alpha *= reform_factor;
-        } else {
             particle.alpha = dust_compute_lifecycle_alpha(
                 particle.life,
                 particle.peak_alpha,
                 particle.twinkle_phase,
             ) * reform_factor;
+        } else {
+            dust_spawn_particle(particle, (w, h), false, state);
+            particle.alpha *= reform_factor;
         }
     }
 }
@@ -296,14 +295,14 @@ pub fn dust_particles_step(
     clippy::cast_possible_truncation,
     reason = "Dissolve factors are normalized [0, 1] scalars cast to f32"
 )]
-fn step_dissolving(particles: &mut [DustParticle], input: &DustStepInput) {
-    let drag = (-4.8f32 * input.dt).exp();
+fn step_dissolving(particles: &mut [DustParticle], input: &DustStepInput, dt: f32) {
+    let drag = (-4.8f32 * dt).exp();
     let remain = (1.0 - input.dissolve_progress) as f32;
     let alpha_fade = remain * remain;
     let radius_scale = 1.0f32 - (input.dissolve_progress as f32) * 0.35f32;
     for particle in particles {
-        particle.x += particle.vx * input.dt;
-        particle.y += particle.vy * input.dt;
+        particle.x += particle.vx * dt;
+        particle.y += particle.vy * dt;
         particle.vx *= drag;
         particle.vy *= drag;
         particle.radius = (particle.base_radius * radius_scale).max(0.35f32);
@@ -371,6 +370,15 @@ fn blend_premul_pbgra32(dst: u32, tint_rgb: [u8; 3], src_alpha: u32) -> u32 {
     (da.min(255) << 24) | (dr.min(255) << 16) | (dg.min(255) << 8) | db.min(255)
 }
 
+#[inline]
+fn dust_pixel_coverage(r: f32, inner_sq: f32, d2: f32) -> f32 {
+    if d2 <= inner_sq {
+        1.0
+    } else {
+        (r + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
+    }
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -381,8 +389,7 @@ fn splat_particle_pbgra32(p: &DustParticle, out_pbgra: &mut [u32], surf: DustRas
     if p.alpha <= 0.015 || !p.x.is_finite() || !p.y.is_finite() || !p.radius.is_finite() {
         return;
     }
-    let cx = p.x * surf.dpi_scale;
-    let cy = p.y * surf.dpi_scale;
+    let (cx, cy) = (p.x * surf.dpi_scale, p.y * surf.dpi_scale);
     let r = (p.radius * surf.dpi_scale).max(0.65);
     let reach = r + 0.55;
     let max_x = surf.pixel_width.saturating_sub(1) as f32;
@@ -397,6 +404,7 @@ fn splat_particle_pbgra32(p: &DustParticle, out_pbgra: &mut [u32], surf: DustRas
     let tint = DUST_TINTS_RGB[usize::from(p.tint_index) % DUST_TINTS_RGB.len()];
     let base_alpha = (p.alpha.clamp(0.0, 1.0) * 242.0).clamp(8.0, 245.0);
     let outer_sq = reach * reach;
+    let inner_sq = if r > 0.5 { (r - 0.5) * (r - 0.5) } else { -1.0 };
     for py in y0..=y1 {
         let dy = (py as f32 + 0.5) - cy;
         let row =
@@ -407,7 +415,7 @@ fn splat_particle_pbgra32(p: &DustParticle, out_pbgra: &mut [u32], surf: DustRas
             if d2 >= outer_sq {
                 continue;
             }
-            let cov = (r + 0.5 - d2.sqrt()).clamp(0.0, 1.0);
+            let cov = dust_pixel_coverage(r, inner_sq, d2);
             let sa = (base_alpha * cov).round() as u32;
             *slot = blend_premul_pbgra32(*slot, tint, sa);
         }
@@ -527,6 +535,45 @@ mod tests {
             && p.y.is_finite()
             && p.alpha.is_finite()
             && p.tint_index < 3));
+    }
+
+    #[test]
+    fn dust_step_guards_nan_and_large_dt_and_recovers_poisoned_particles() {
+        let mut state = DustRngState {
+            rng_state: 7,
+            r2_sequence: 0,
+        };
+        let mut buf = [DustParticle::default(); 64];
+        let active = dust_particles_init(&mut buf, 160.0, 40.0, &mut state).unwrap();
+        let all_finite = |ps: &[DustParticle]| {
+            ps.iter().all(|p| {
+                p.x.is_finite() && p.y.is_finite() && p.life.is_finite() && p.alpha.is_finite()
+            })
+        };
+        let base = DustStepInput {
+            width: 160.0,
+            height: 40.0,
+            dt: 0.016,
+            is_dissolving: false,
+            dissolve_progress: 0.0,
+            reform_progress: 1.0,
+        };
+        for dt in [f32::NAN, f32::INFINITY, -0.5, 50.0] {
+            let step = DustStepInput { dt, ..base };
+            dust_particles_step(&mut buf[..active], &step, &mut state);
+            let dissolve = DustStepInput {
+                is_dissolving: true,
+                dissolve_progress: 0.25,
+                ..step
+            };
+            dust_particles_step(&mut buf[..active], &dissolve, &mut state);
+            assert!(all_finite(&buf[..active]));
+        }
+        buf[0].x = f32::NAN;
+        buf[1].y = f32::NAN;
+        buf[2].life = f32::NAN;
+        dust_particles_step(&mut buf[..active], &base, &mut state);
+        assert!(all_finite(&buf[..3]));
     }
 
     proptest! {

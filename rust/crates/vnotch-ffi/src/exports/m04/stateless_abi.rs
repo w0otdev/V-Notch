@@ -1383,7 +1383,7 @@ pub extern "system" fn vn_text_build_font_spec_v2(
     })
 }
 
-/// Snaps requested font weight for bundled SF Pro Display (`vn_text_snap_bundled_weight_v2`).
+/// Snaps requested font weight for bundled SF Pro Rounded Heavy (`vn_text_snap_bundled_weight_v2`).
 #[unsafe(no_mangle)]
 pub extern "system" fn vn_text_snap_bundled_weight_v2(
     requested_weight: i32,

@@ -452,6 +452,8 @@ pub struct NotchSettings {
     pub show_system_notifications: bool,
     /// Auto-dismiss notifications.
     pub auto_dismiss_notifications: bool,
+    /// Show the Bluetooth control in the expanded status bar.
+    pub show_bluetooth_indicator: bool,
     /// Show battery pill indicator.
     pub show_battery_indicator: bool,
     /// Show percentage text beside the battery icon.
@@ -735,6 +737,7 @@ impl Default for NotchSettings {
             show_music_notifications: true,
             show_system_notifications: true,
             auto_dismiss_notifications: true,
+            show_bluetooth_indicator: true,
             show_battery_indicator: true,
             show_battery_percentage: false,
             show_network_indicator: true,
@@ -826,19 +829,29 @@ impl Default for NotchSettings {
 )]
 pub struct NotchAppearance {
     idle_widget: &'static str,
-    show_time: bool,
-    show_weather: bool,
+    /// Show the local clock in the compact notch.
+    pub show_time: bool,
+    /// Show the last permitted weather reading.
+    pub show_weather: bool,
     show_idle_options: bool,
-    show_seconds: bool,
-    show_date: bool,
-    hover_only: bool,
-    widget_opacity: f64,
-    fill: String,
-    border: String,
+    /// Update on second boundaries instead of minutes.
+    pub show_seconds: bool,
+    /// Append the system short date.
+    pub show_date: bool,
+    /// Reveal compact content only while hovered.
+    pub hover_only: bool,
+    /// Widget opacity normalized to 0..=1.
+    pub widget_opacity: f64,
+    /// Validated idle fill in #RRGGBB notation.
+    pub fill: String,
+    /// Validated outline in #RRGGBB notation.
+    pub border: String,
     valid_fill: bool,
     valid_border: bool,
-    dark_ink: bool,
-    active_fill: String,
+    /// Use dark foreground on a light idle fill.
+    pub dark_ink: bool,
+    /// High-contrast fill for expanded views.
+    pub active_fill: String,
 }
 
 fn idle_widget(value: &str) -> &'static str {
@@ -1092,6 +1105,7 @@ impl NotchSettings {
             && self.show_music_notifications == o.show_music_notifications
             && self.show_system_notifications == o.show_system_notifications
             && self.auto_dismiss_notifications == o.auto_dismiss_notifications
+            && self.show_bluetooth_indicator == o.show_bluetooth_indicator
             && self.show_battery_indicator == o.show_battery_indicator
             && self.show_battery_percentage == o.show_battery_percentage
             && self.show_network_indicator == o.show_network_indicator
@@ -1705,11 +1719,15 @@ mod tests {
     #[test]
     fn control_center_flags_use_expected_defaults_and_roundtrip_independently() {
         let defaults = NotchSettings::from_plain_json_str("{}").unwrap();
+        assert!(defaults.show_bluetooth_indicator);
+        assert!(defaults.show_battery_indicator);
         assert!(defaults.show_network_indicator);
         assert!(defaults.show_display_indicator);
         assert!(defaults.show_settings_button);
         assert!(!defaults.show_battery_percentage);
         for (field, enabled) in [
+            ("ShowBluetoothIndicator", false),
+            ("ShowBatteryIndicator", false),
             ("ShowNetworkIndicator", false),
             ("ShowDisplayIndicator", false),
             ("ShowSettingsButton", false),
@@ -1718,6 +1736,9 @@ mod tests {
             let changed =
                 NotchSettings::from_plain_json_str(&format!(r#"{{"{field}":{enabled}}}"#)).unwrap();
             assert!(!defaults.value_equals(&changed), "{field}");
+            if field == "ShowBatteryIndicator" {
+                assert!(changed.show_bluetooth_indicator);
+            }
             let json = serde_json::to_string(&changed).unwrap();
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(value[field], enabled, "{field}");

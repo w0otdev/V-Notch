@@ -1,7 +1,7 @@
 //! Dedicated Win32 OS hook and registry-watch worker threads for M04.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET,
     REG_NOTIFY_CHANGE_NAME, RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThreadId, SetEvent, WaitForMultipleObjects,
 };
@@ -31,10 +32,12 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageTime, GetMessageW, GetWindowRect, HHOOK,
-    HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WM_INPUT, WM_QUIT,
+    EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, GWL_EXSTYLE,
+    GetCursorPos, GetDesktopWindow, GetMessageTime, GetMessageW, GetWindow, GetWindowLongW,
+    GetWindowRect, HHOOK, HWND_MESSAGE, IsWindowVisible, KBDLLHOOKSTRUCT, MSG, OBJID_CLIENT,
+    OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_INPUT, WM_QUIT, WS_EX_TOPMOST,
 };
 
 use crate::events::{EventQueue, ShellEvent};
@@ -42,6 +45,7 @@ use crate::handles::HandleRegistry;
 use crate::sys::m04::desktop_probe::{fullscreen_classify_for_hwnd, fullscreen_get_window_monitor};
 
 const WORKER_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
+const REORDER_THROTTLE_MS: u64 = 16;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -203,6 +207,7 @@ struct ForegroundHookCtx {
     queue: Arc<EventQueue<ShellEvent>>,
     notch_hwnd: isize,
     policy: FullscreenHidePolicy,
+    last_reorder_ms: AtomicU64,
 }
 
 thread_local! {
@@ -383,6 +388,93 @@ fn foreground_event_proc_inner(event: u32, hwnd_val: isize) {
             fullscreen_type: ftype as i32,
             should_hide: hide,
         });
+    });
+}
+
+fn should_inspect_reorder_event(event: u32, hwnd: HWND, id_object: i32) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    if event == EVENT_OBJECT_SHOW {
+        return id_object == OBJID_WINDOW;
+    }
+    if event != EVENT_OBJECT_REORDER {
+        return false;
+    }
+    if id_object == OBJID_WINDOW {
+        return true;
+    }
+    // Top-level `SetWindowPos` Z-order changes emit `EVENT_OBJECT_REORDER` on the desktop
+    // container with `OBJID_CLIENT`.
+    // SAFETY: `GetDesktopWindow` has no preconditions and returns the desktop HWND.
+    id_object == OBJID_CLIENT && hwnd == unsafe { GetDesktopWindow() }
+}
+
+fn try_acquire_reorder_slot(last_ms: &AtomicU64, now_ms: u64) -> bool {
+    let prev = last_ms.load(Ordering::Relaxed);
+    if prev != u64::MAX && now_ms.saturating_sub(prev) < REORDER_THROTTLE_MS {
+        return false;
+    }
+    last_ms
+        .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
+fn topmost_obscurer_hwnd(target: HWND) -> Option<isize> {
+    // SAFETY: User32 visibility, style, and sibling queries tolerate arbitrary HWNDs safely.
+    let prev = unsafe {
+        if IsWindowVisible(target) == 0 {
+            return None;
+        }
+        let ex_style = GetWindowLongW(target, GWL_EXSTYLE).cast_unsigned();
+        if (ex_style & WS_EX_TOPMOST) == 0 {
+            return None;
+        }
+        GetWindow(target, GW_HWNDPREV)
+    };
+    (!prev.is_null()).then_some(prev as isize)
+}
+
+unsafe extern "system" fn reorder_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reorder_event_proc_inner(event, hwnd, id_object);
+    }));
+}
+
+fn reorder_event_proc_inner(event: u32, hwnd: HWND, id_object: i32) {
+    if !should_inspect_reorder_event(event, hwnd, id_object) {
+        return;
+    }
+    FOREGROUND_CTX.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return;
+        };
+        let Some(ctx) = guard.as_ref() else {
+            return;
+        };
+        let target_hwnd = ctx.notch_hwnd;
+        let hwnd_val = hwnd as isize;
+        if target_hwnd == 0 || hwnd_val == target_hwnd {
+            return;
+        }
+        let Some(obscurer) = topmost_obscurer_hwnd(target_hwnd as HWND) else {
+            return;
+        };
+        // SAFETY: `GetTickCount64` has no preconditions and returns monotonic milliseconds.
+        let now_ms = unsafe { GetTickCount64() };
+        if try_acquire_reorder_slot(&ctx.last_reorder_ms, now_ms) {
+            let _ = ctx.queue.push(ShellEvent::TopmostObscured {
+                hwnd: obscurer as i64,
+            });
+        }
     });
 }
 
@@ -736,13 +828,9 @@ struct ForegroundWorkerLaunch {
     policy: FullscreenHidePolicy,
 }
 
-fn foreground_worker_body(
-    launch: ForegroundWorkerLaunch,
-    stop: &AtomicBool,
-    tx: &Sender<Result<u32, VnCoreError>>,
-) {
+fn install_foreground_win_event_hook() -> HWINEVENTHOOK {
     // SAFETY: Installs an out-of-context foreground WinEvent hook on this message-pump thread.
-    let hook = unsafe {
+    unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -752,18 +840,43 @@ fn foreground_worker_body(
             0,
             WINEVENT_OUTOFCONTEXT,
         )
-    };
-    if hook.is_null() {
+    }
+}
+
+fn install_reorder_win_event_hook() -> HWINEVENTHOOK {
+    // SAFETY: Installs an out-of-context show/reorder WinEvent hook on this message-pump thread.
+    unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_REORDER,
+            std::ptr::null_mut(),
+            Some(reorder_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    }
+}
+
+fn foreground_worker_body(
+    launch: ForegroundWorkerLaunch,
+    stop: &AtomicBool,
+    tx: &Sender<Result<u32, VnCoreError>>,
+) {
+    let fg_hook = install_foreground_win_event_hook();
+    if fg_hook.is_null() {
         let _ = tx.send(Err(VnCoreError::Failure(
             "SetWinEventHook failed".to_owned(),
         )));
         return;
     }
+    let reorder_hook = install_reorder_win_event_hook();
     FOREGROUND_CTX.with(|cell| {
         *cell.borrow_mut() = Some(ForegroundHookCtx {
             queue: launch.queue,
             notch_hwnd: launch.notch_hwnd,
             policy: launch.policy,
+            last_reorder_ms: AtomicU64::new(u64::MAX),
         });
     });
     ensure_thread_message_queue();
@@ -771,9 +884,12 @@ fn foreground_worker_body(
     let _ = tx.send(Ok(unsafe { GetCurrentThreadId() }));
     run_message_pump(stop);
     FOREGROUND_CTX.with(|cell| *cell.borrow_mut() = None);
-    // SAFETY: `hook` was created on this thread and is unhooked before exit.
+    // SAFETY: Both hooks were created on this thread and are unhooked before exit.
     unsafe {
-        let _ = UnhookWinEvent(hook);
+        if !reorder_hook.is_null() {
+            let _ = UnhookWinEvent(reorder_hook);
+        }
+        let _ = UnhookWinEvent(fg_hook);
     }
 }
 
@@ -1235,6 +1351,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Run alone with VNOTCH_TEST_HKCU_HIVE because the override is process-wide"]
+    fn preview_startup_is_independent_and_reversible() {
+        use crate::sys::m04::process_startup::{
+            PreviewStartup, startup_is_enabled, startup_set_enabled_u16,
+        };
+        let registry = TestRegistryOverride::open();
+        assert!(registry.is_some(), "requires private HKCU");
+        let installed = r"C:\Program Files\V-Notch\V-Notch.exe"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        startup_set_enabled_u16(true, &installed).unwrap();
+        assert!(startup_is_enabled());
+        let original = PreviewStartup::read().unwrap();
+        assert!(!original.enabled());
+        original.set_enabled(true).unwrap();
+        let applied = PreviewStartup::read().unwrap();
+        assert!(applied.enabled());
+        applied.set_enabled(false).unwrap();
+        assert!(!PreviewStartup::read().unwrap().enabled());
+        applied.set_enabled(true).unwrap();
+        assert!(PreviewStartup::read().unwrap().enabled());
+        original.set_enabled(false).unwrap();
+        assert!(!PreviewStartup::read().unwrap().enabled());
+        assert!(startup_is_enabled());
+        startup_set_enabled_u16(false, &[]).unwrap();
+    }
+
+    #[test]
     fn rapid_create_write_consume_never_misses_immediate_write() {
         let _registry = TestRegistryOverride::open();
         let subkey = format!(
@@ -1245,5 +1389,46 @@ mod tests {
         for iter in 0..10u32 {
             verify_single_regwatch_iteration(&key, iter);
         }
+    }
+
+    #[test]
+    fn reorder_throttle_enforces_16ms_window() {
+        use std::sync::atomic::AtomicU64;
+
+        let last = AtomicU64::new(u64::MAX);
+        assert!(super::try_acquire_reorder_slot(&last, 0));
+        assert!(!super::try_acquire_reorder_slot(&last, 15));
+        assert!(super::try_acquire_reorder_slot(&last, 16));
+        assert!(!super::try_acquire_reorder_slot(&last, 20));
+        assert!(super::try_acquire_reorder_slot(&last, 32));
+    }
+
+    #[test]
+    fn reorder_event_filter_enforces_window_and_desktop_client_only() {
+        let fake_hwnd = 1_isize as super::HWND;
+        let show = super::EVENT_OBJECT_SHOW;
+        let reorder = super::EVENT_OBJECT_REORDER;
+        let win = super::OBJID_WINDOW;
+        let client = super::OBJID_CLIENT;
+
+        assert!(!super::should_inspect_reorder_event(
+            reorder,
+            std::ptr::null_mut(),
+            win
+        ));
+        assert!(super::should_inspect_reorder_event(show, fake_hwnd, win));
+        assert!(!super::should_inspect_reorder_event(
+            show, fake_hwnd, client
+        ));
+        assert!(super::should_inspect_reorder_event(reorder, fake_hwnd, win));
+        assert!(!super::should_inspect_reorder_event(
+            reorder, fake_hwnd, client
+        ));
+        assert!(!super::should_inspect_reorder_event(0x8003, fake_hwnd, win));
+        // SAFETY: `GetDesktopWindow` has no preconditions and returns the desktop HWND.
+        let desktop = unsafe { super::GetDesktopWindow() };
+        assert!(super::should_inspect_reorder_event(
+            reorder, desktop, client
+        ));
     }
 }

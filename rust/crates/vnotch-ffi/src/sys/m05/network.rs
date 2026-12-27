@@ -90,7 +90,7 @@ struct NetworkListManagerVtbl {
     base_iunknown_idispatch: [usize; 7],
     get_networks: usize,
     get_network: usize,
-    get_network_connections: usize,
+    get_network_connections: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
     get_network_connection: usize,
     get_is_connected_to_internet: usize,
     get_is_connected: usize,
@@ -98,8 +98,34 @@ struct NetworkListManagerVtbl {
 }
 
 #[repr(C)]
+struct EnumNetworkConnectionsVtbl {
+    base_iunknown_idispatch: [usize; 7],
+    get_new_enum: usize,
+    next: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32,
+}
+
+#[repr(C)]
+struct NetworkConnectionVtbl {
+    base_iunknown_idispatch: [usize; 7],
+    get_network: usize,
+    get_is_connected_to_internet: unsafe extern "system" fn(*mut c_void, *mut i16) -> i32,
+    get_is_connected: unsafe extern "system" fn(*mut c_void, *mut i16) -> i32,
+    get_connectivity: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+}
+
+#[repr(C)]
 struct RawComInterface {
     vtbl: *const NetworkListManagerVtbl,
+}
+
+#[repr(C)]
+struct RawEnumConnections {
+    vtbl: *const EnumNetworkConnectionsVtbl,
+}
+
+#[repr(C)]
+struct RawNetworkConnection {
+    vtbl: *const NetworkConnectionVtbl,
 }
 
 #[allow(
@@ -169,10 +195,98 @@ fn internet_flags_accept_either_protocol_but_exclude_local_only() {
     assert!(!has_internet_connectivity(0));
 }
 
+#[test]
+fn connection_internet_check_handles_vpn_plus_ethernet_profiles() {
+    assert!(connection_has_internet(true, 0x42, 0));
+    assert!(connection_has_internet(true, 0x22, -1));
+    assert!(!connection_has_internet(true, 0x22, 0));
+    assert!(!connection_has_internet(false, 0x42, -1));
+}
+
 fn has_internet_connectivity(flags: i32) -> bool {
     const NLM_CONNECTIVITY_IPV4_INTERNET: i32 = 0x40;
     const NLM_CONNECTIVITY_IPV6_INTERNET: i32 = 0x400;
     flags & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET) != 0
+}
+
+fn connection_has_internet(connected: bool, flags: i32, is_inet: i16) -> bool {
+    connected && (has_internet_connectivity(flags) || is_inet != 0)
+}
+
+unsafe fn query_connection_has_internet(conn: *mut c_void) -> bool {
+    let (mut is_connected, mut is_inet, mut flags) = (0_i16, 0_i16, 0_i32);
+    // SAFETY: `conn` is a valid `INetworkConnection` returned by `IEnumNetworkConnections::Next`.
+    unsafe {
+        let iface = &*conn.cast::<RawNetworkConnection>();
+        let conn_hr = ((*iface.vtbl).get_is_connected)(conn, &raw mut is_connected);
+        let inet_hr = ((*iface.vtbl).get_is_connected_to_internet)(conn, &raw mut is_inet);
+        let flags_hr = ((*iface.vtbl).get_connectivity)(conn, &raw mut flags);
+        connection_has_internet(
+            conn_hr < 0 || is_connected != 0,
+            if flags_hr >= 0 { flags } else { 0 },
+            if inet_hr >= 0 { is_inet } else { 0 },
+        )
+    }
+}
+
+unsafe fn any_network_connection_has_internet(nlm: *mut c_void) -> bool {
+    let mut enum_ptr: *mut c_void = ptr::null_mut();
+    // SAFETY: INetworkListManager slot 9 returns `IEnumNetworkConnections*`.
+    let hr = unsafe {
+        let iface = &*nlm.cast::<RawComInterface>();
+        ((*iface.vtbl).get_network_connections)(nlm, &raw mut enum_ptr)
+    };
+    if hr < 0 || enum_ptr.is_null() {
+        return false;
+    }
+    let mut found = false;
+    for _ in 0..64 {
+        let (mut conn, mut fetched) = (ptr::null_mut(), 0_u32);
+        // SAFETY: `enum_ptr` is a valid `IEnumNetworkConnections`; slot 8 is `Next`.
+        let next_hr = unsafe {
+            let iface = &*enum_ptr.cast::<RawEnumConnections>();
+            ((*iface.vtbl).next)(enum_ptr, 1, &raw mut conn, &raw mut fetched)
+        };
+        if next_hr != 0 || fetched == 0 || conn.is_null() {
+            if !conn.is_null() {
+                // SAFETY: Releases non-null pointer if returned alongside non-OK status.
+                unsafe { query_com_release(conn) };
+            }
+            break;
+        }
+        // SAFETY: `conn` is a valid `INetworkConnection`; release unconditionally after querying.
+        let has_inet = unsafe {
+            let ok = query_connection_has_internet(conn);
+            query_com_release(conn);
+            ok
+        };
+        if has_inet {
+            found = true;
+            break;
+        }
+    }
+    // SAFETY: Releases `IEnumNetworkConnections` acquired from `GetNetworkConnections`.
+    unsafe { query_com_release(enum_ptr) };
+    found
+}
+
+unsafe fn query_nlm_has_internet(nlm: *mut c_void) -> Option<bool> {
+    let mut flags = 0;
+    // SAFETY: INetworkListManager slot 13 writes a 32-bit NLM_CONNECTIVITY mask.
+    let call_hr = unsafe {
+        let iface = &*nlm.cast::<RawComInterface>();
+        ((*iface.vtbl).get_connectivity)(nlm, &raw mut flags)
+    };
+    if call_hr >= 0 && has_internet_connectivity(flags) {
+        return Some(true);
+    }
+    // VPN/WARP tunnels often downgrade global `GetConnectivity()` to LocalNetwork even while
+    // the underlying Ethernet/Wi-Fi `INetworkConnection` reports full Internet connectivity.
+    // SAFETY: `nlm` is a valid `INetworkListManager` interface pointer.
+    if unsafe { any_network_connection_has_internet(nlm) } {
+        return Some(true);
+    }
+    (call_hr >= 0).then_some(false)
 }
 
 fn query_os_internet_connectivity() -> Option<bool> {
@@ -192,15 +306,11 @@ fn query_os_internet_connectivity() -> Option<bool> {
         )
     };
     let verdict = if hr >= 0 && !nlm.is_null() {
-        let mut flags = 0;
-        // SAFETY: INetworkListManager slot 13 writes a 32-bit NLM_CONNECTIVITY mask.
-        let call_hr = unsafe {
-            let iface = &*nlm.cast::<RawComInterface>();
-            ((*iface.vtbl).get_connectivity)(nlm, &raw mut flags)
-        };
+        // SAFETY: `nlm` is a valid `INetworkListManager` acquired from `CoCreateInstance`.
+        let out = unsafe { query_nlm_has_internet(nlm) };
         // SAFETY: Releases `nlm` acquired from `CoCreateInstance`.
         unsafe { query_com_release(nlm) };
-        (call_hr >= 0).then_some(has_internet_connectivity(flags))
+        out
     } else {
         None
     };
@@ -295,10 +405,21 @@ fn query_dns_name_server(hkey: HKEY) -> (u32, u32, [u16; 128]) {
     (rc, kind, buf)
 }
 
+const fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xe000) == 0x2000
+}
+
+fn should_replace_ipv6(current: Option<Ipv6Addr>, candidate: Ipv6Addr) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    !is_global_unicast_v6(cur) && !candidate.is_unicast_link_local()
+}
+
 unsafe fn collect_unicast_ips(mut cur: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> (String, u8, String) {
     let mut ipv4 = String::new();
     let mut prefix = 0u8;
-    let mut ipv6 = String::new();
+    let mut best_v6: Option<Ipv6Addr> = None;
     while !cur.is_null() {
         // SAFETY: `cur` walks the OS-populated `FirstUnicastAddress` linked list.
         let node = unsafe { &*cur };
@@ -314,17 +435,15 @@ unsafe fn collect_unicast_ips(mut cur: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> (S
                     ipv4 = v4.to_string();
                     prefix = node.OnLinkPrefixLength;
                 }
-                IpAddr::V6(v6)
-                    if (ipv6.is_empty() || v6.octets()[0..2] != [0xfe, 0x80])
-                        && (ipv6.is_empty() || !ipv6.starts_with('2')) =>
-                {
-                    ipv6 = v6.to_string();
+                IpAddr::V6(v6) if should_replace_ipv6(best_v6, v6) => {
+                    best_v6 = Some(v6);
                 }
                 _ => {}
             }
         }
         cur = node.Next;
     }
+    let ipv6 = best_v6.map_or_else(String::new, |v| v.to_string());
     (ipv4, prefix, ipv6)
 }
 
@@ -1079,5 +1198,30 @@ mod tests {
             INTERNET_SETTINGS_W.as_slice(),
             to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
         );
+    }
+
+    #[test]
+    fn ipv6_preference_preserves_global_3000_prefix_over_ula_and_link_local() {
+        let link_local_1: Ipv6Addr = "fe80::1".parse().unwrap();
+        let link_local_2: Ipv6Addr = "fe81::2".parse().unwrap();
+        let ula: Ipv6Addr = "fd00::1".parse().unwrap();
+        let global_2: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let global_3: Ipv6Addr = "3001:db8::1".parse().unwrap();
+
+        let pick = |addrs: &[Ipv6Addr]| -> Option<Ipv6Addr> {
+            let mut best = None;
+            for &addr in addrs {
+                if should_replace_ipv6(best, addr) {
+                    best = Some(addr);
+                }
+            }
+            best
+        };
+
+        assert_eq!(pick(&[global_3, ula, link_local_1]), Some(global_3));
+        assert_eq!(pick(&[global_2, ula, link_local_1]), Some(global_2));
+        assert_eq!(pick(&[link_local_1, link_local_2, ula]), Some(ula));
+        assert_eq!(pick(&[link_local_1, ula, global_3]), Some(global_3));
+        assert_eq!(pick(&[ula, link_local_2]), Some(ula));
     }
 }

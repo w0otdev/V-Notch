@@ -7,7 +7,8 @@ use std::collections::{BinaryHeap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::search::{
-    EMPTY_QUERY_WORD, QueryContext, normalize, prepare_query_words_into, score_with_query_words,
+    EMPTY_QUERY_WORD, PreparedQueryWord, QueryContext, normalize, prepare_query_words_into,
+    score_with_query_words,
 };
 
 use super::catalog::SpotlightResultKind;
@@ -468,10 +469,90 @@ fn score_prepared_slices_ctx<'a>(
     score
 }
 
+const SYNONYM_PROBE: &str = "hotkey audio microphone theme framerate passcode clipboard startup translate update width lyrics";
+
+#[derive(Debug, Clone)]
+struct PreparedWordFilter {
+    finder: memchr::memmem::Finder<'static>,
+    char_len: usize,
+}
+
+fn has_semantic_synonym(word: &str, scratch: &mut Vec<&str>) -> bool {
+    if !word.is_ascii() || word.len() < 3 {
+        return false;
+    }
+    let mut stack = [EMPTY_QUERY_WORD; 8];
+    let mut heap = Vec::new();
+    let words = prepare_query_words_into(word, &mut stack, &mut heap);
+    if words.is_empty() {
+        return false;
+    }
+    let ctx = QueryContext {
+        norm_query: word,
+        words,
+        allow_fuzzy: false,
+    };
+    score_with_query_words(SYNONYM_PROBE, &ctx, scratch) > 0
+}
+
+fn build_word_filters(norm_query: &str) -> Vec<PreparedWordFilter> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut filters = Vec::new();
+    let mut scratch = Vec::new();
+    for word in norm_query.split(' ').filter(|w| !w.is_empty()) {
+        if seen.contains(&word) {
+            continue;
+        }
+        seen.push(word);
+        if !has_semantic_synonym(word, &mut scratch) {
+            let char_len = if word.is_ascii() {
+                word.len()
+            } else {
+                word.chars().count()
+            };
+            filters.push(PreparedWordFilter {
+                finder: memchr::memmem::Finder::new(word.as_bytes()).into_owned(),
+                char_len,
+            });
+        }
+        if seen.len() >= 512 {
+            break;
+        }
+    }
+    // Check non-acronym-eligible and longer needles first for fastest rejection.
+    filters.sort_by(|a, b| {
+        let a_acro = (2..=5).contains(&a.char_len);
+        let b_acro = (2..=5).contains(&b.char_len);
+        a_acro
+            .cmp(&b_acro)
+            .then_with(|| b.finder.needle().len().cmp(&a.finder.needle().len()))
+    });
+    filters
+}
+
+fn apply_file_kind_score_adjustment(
+    score: f64,
+    (name, normalized, kind): (&str, &str, SpotlightResultKind),
+    query: &str,
+) -> f64 {
+    if kind == SpotlightResultKind::Application {
+        score + f64::from(executable_bonus(name, ""))
+    } else if kind == SpotlightResultKind::Folder {
+        score + 50.0
+    } else if normalized != query && is_asset_junk(name, "") {
+        (score - 300.0).max(10.0)
+    } else {
+        score
+    }
+}
+
 /// Pre-normalized Spotlight query reused across batch item scoring calls.
 #[derive(Debug, Clone)]
 pub struct PreparedSpotlightQuery {
     norm_query: String,
+    multiword: bool,
+    phrase_finder: memchr::memmem::Finder<'static>,
+    word_filters: Vec<PreparedWordFilter>,
 }
 
 impl PreparedSpotlightQuery {
@@ -480,16 +561,69 @@ impl PreparedSpotlightQuery {
     pub fn new(query: &str) -> Option<Self> {
         let norm_query = normalize(query, None);
         if norm_query.is_empty() {
-            None
-        } else {
-            Some(Self { norm_query })
+            return None;
         }
+        let multiword = norm_query.contains(' ');
+        let phrase_finder = memchr::memmem::Finder::new(norm_query.as_bytes()).into_owned();
+        let word_filters = if multiword {
+            build_word_filters(&norm_query)
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            norm_query,
+            multiword,
+            phrase_finder,
+            word_filters,
+        })
     }
 
     /// Returns the normalized query string.
     #[must_use]
     pub fn norm_query(&self) -> &str {
         &self.norm_query
+    }
+
+    pub(crate) fn has_phrase_match(&self, normalized: &str) -> bool {
+        self.phrase_finder.find(normalized.as_bytes()).is_some()
+    }
+
+    pub(crate) const fn is_multiword(&self) -> bool {
+        self.multiword
+    }
+
+    pub(crate) fn prepare_words<'a, 's>(
+        &'a self,
+        stack: &'s mut [PreparedQueryWord<'a>; 8],
+        heap: &'s mut Vec<PreparedQueryWord<'a>>,
+    ) -> &'s [PreparedQueryWord<'a>] {
+        if self.multiword {
+            prepare_query_words_into(&self.norm_query, stack, heap)
+        } else {
+            &[]
+        }
+    }
+
+    fn passes_word_filters(&self, normalized: &str) -> bool {
+        if self.word_filters.is_empty() {
+            return true;
+        }
+        let bytes = normalized.as_bytes();
+        let mut space_count: Option<usize> = None;
+        for filter in &self.word_filters {
+            if filter.finder.find(bytes).is_some() {
+                continue;
+            }
+            if !(2..=5).contains(&filter.char_len) {
+                return false;
+            }
+            let spaces = *space_count
+                .get_or_insert_with(|| memchr::memchr_iter(b' ', bytes).take(4).count());
+            if spaces + 1 < filter.char_len {
+                return false;
+            }
+        }
+        true
     }
 
     /// Scores `item` using resolved presentation title/subtitle against this normalized query.
@@ -502,35 +636,59 @@ impl PreparedSpotlightQuery {
     #[must_use]
     pub fn score_file_name(&self, name: &str, kind: SpotlightResultKind) -> f64 {
         let normalized = normalize(name, None);
+        let phrase_matched = self.has_phrase_match(&normalized);
+        if !phrase_matched && !self.multiword {
+            return 0.0;
+        }
+        let mut stack = [EMPTY_QUERY_WORD; 8];
+        let mut heap = Vec::new();
+        let words = if phrase_matched || !self.passes_word_filters(&normalized) {
+            &[]
+        } else {
+            self.prepare_words(&mut stack, &mut heap)
+        };
         let mut scratch = Vec::new();
-        self.score_normalized_file_name_with_scratch((name, &normalized, kind), &mut scratch)
+        self.score_normalized_file_name_with_scratch(
+            (name, &normalized, kind),
+            phrase_matched,
+            (words, &mut scratch),
+        )
     }
 
     fn score_lexical_file_name<'a>(
-        query: &str,
+        &self,
         normalized: &'a str,
-        scratch: &mut Vec<&'a str>,
+        phrase_matched: bool,
+        (words, scratch): (&[PreparedQueryWord<'_>], &mut Vec<&'a str>),
     ) -> f64 {
+        if phrase_matched {
+            let ctx = QueryContext {
+                norm_query: &self.norm_query,
+                words: &[],
+                allow_fuzzy: false,
+            };
+            return calculate_lexical_score_ctx(normalized, "", &ctx, scratch);
+        }
+        if !self.multiword || words.is_empty() || !self.passes_word_filters(normalized) {
+            return 0.0;
+        }
         let ctx = QueryContext {
-            norm_query: query,
-            words: &[],
+            norm_query: &self.norm_query,
+            words,
             allow_fuzzy: false,
         };
-        let mut score = calculate_lexical_score_ctx(normalized, "", &ctx, scratch);
-        if score <= 0.0 && query.contains(' ') {
-            let mut stack = [EMPTY_QUERY_WORD; 8];
-            let mut heap = Vec::new();
-            let words = prepare_query_words_into(query, &mut stack, &mut heap);
-            let ctx = QueryContext { words, ..ctx };
-            score = calculate_lexical_score_ctx(normalized, "", &ctx, scratch);
+        if score_with_query_words(normalized, &ctx, scratch) > 0 {
+            500.0
+        } else {
+            0.0
         }
-        score
     }
 
     pub(crate) fn score_normalized_file_name_with_scratch<'a>(
         &self,
         (name, normalized, kind): (&str, &'a str, SpotlightResultKind),
-        scratch: &mut Vec<&'a str>,
+        phrase_matched: bool,
+        (words, scratch): (&[PreparedQueryWord<'_>], &mut Vec<&'a str>),
     ) -> f64 {
         let query = self.norm_query.as_str();
         if query.is_ascii()
@@ -540,19 +698,11 @@ impl PreparedSpotlightQuery {
         {
             return 0.0;
         }
-        let score = Self::score_lexical_file_name(query, normalized, scratch);
+        let score = self.score_lexical_file_name(normalized, phrase_matched, (words, scratch));
         if score <= 0.0 {
             return 0.0;
         }
-        if kind == SpotlightResultKind::Application {
-            score + f64::from(executable_bonus(name, ""))
-        } else if kind == SpotlightResultKind::Folder {
-            score + 50.0
-        } else if normalized != query && is_asset_junk(name, "") {
-            (score - 300.0).max(10.0)
-        } else {
-            score
-        }
+        apply_file_kind_score_adjustment(score, (name, normalized, kind), query)
     }
 }
 
@@ -1301,18 +1451,56 @@ mod tests {
         let q = PreparedSpotlightQuery::new("2026 quarterly report").unwrap();
         let names = [
             "report final quarterly 2026.pdf",
+            "2026 quarterly report.pdf",
             "quarterly_budget_2026_draft.xlsx",
             "unrelated.txt",
         ];
         let norms: Vec<String> = names.iter().map(|n| normalize(n, None)).collect();
+        let mut stack = [EMPTY_QUERY_WORD; 8];
+        let mut heap = Vec::new();
+        let words = q.prepare_words(&mut stack, &mut heap);
         let mut shared_scratch = Vec::new();
         for (name, norm) in names.iter().zip(&norms) {
             let expected = q.score_file_name(name, SpotlightResultKind::File);
             let actual = q.score_normalized_file_name_with_scratch(
                 (name, norm, SpotlightResultKind::File),
-                &mut shared_scratch,
+                q.has_phrase_match(norm),
+                (words, &mut shared_scratch),
             );
             assert!((expected - actual).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn multiword_prefilter_preserves_acronym_synonym_and_phrase_parity() {
+        let cases = [
+            ("2026 budget", "2026 budget.pdf", true),
+            ("2026 budget", "budget final 2026.pdf", true),
+            ("2026 budget", "notes.txt", false),
+            ("abc 2026", "alpha beta charlie 2026.pdf", true),
+            ("abc 2026", "alpha beta 2026.pdf", false),
+            ("dark report", "glass report.txt", true),
+            ("dark report", "notes.txt", false),
+        ];
+        for (query_str, file_name, should_match) in cases {
+            let q = PreparedSpotlightQuery::new(query_str).unwrap();
+            let norm = normalize(file_name, None);
+            let mut stack = [EMPTY_QUERY_WORD; 8];
+            let mut heap = Vec::new();
+            let words = prepare_query_words_into(q.norm_query(), &mut stack, &mut heap);
+            let ctx = QueryContext {
+                norm_query: q.norm_query(),
+                words,
+                allow_fuzzy: false,
+            };
+            let mut scratch = Vec::new();
+            let reference = calculate_lexical_score_ctx(&norm, "", &ctx, &mut scratch);
+            let actual = q.score_file_name(file_name, SpotlightResultKind::File);
+            assert!(
+                (actual - reference).abs() < 1e-9,
+                "query={query_str:?} file={file_name:?} actual={actual} ref={reference}"
+            );
+            assert_eq!(actual > 0.0, should_match);
         }
     }
 }

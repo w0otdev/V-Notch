@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path, validate_delete_path};
 use vnotch_core::translation::{custom_manifest::CustomManifest, policy::is_valid_custom_model_id};
 
-pub(crate) struct Registry {
+/// Verified metadata owned by a single translation profile.
+pub struct Registry {
     root: PathBuf,
     profiles: BTreeMap<String, CustomManifest>,
 }
@@ -29,6 +30,28 @@ pub(crate) enum Command {
     },
 }
 impl Registry {
+    /// Load validated metadata, excluding legacy references to external files.
+    #[must_use]
+    pub fn installed(root: &Path) -> BTreeMap<String, CustomManifest> {
+        let Ok(mut registry) = Self::new(&root.to_string_lossy()) else {
+            return BTreeMap::new();
+        };
+        registry
+            .profiles
+            .retain(|_, model| model.model_path.is_none());
+        registry.profiles
+    }
+
+    /// Commit the same two markers as the managed importer.
+    ///
+    /// # Errors
+    /// Returns an error when validation or atomic persistence fails.
+    pub fn install(root: &Path, id: String, manifest: CustomManifest) -> Result<(), VnStatus> {
+        let mut registry = Self::new(&root.to_string_lossy())?;
+        registry
+            .command(Command::Commit { id, manifest })
+            .map(|_| ())
+    }
     pub(crate) fn new(path: &str) -> Result<Self, VnStatus> {
         let root = std::path::absolute(path).map_err(|_| VnStatus::InvalidArg)?;
         let mut profiles = BTreeMap::new();

@@ -1,0 +1,35 @@
+[package]
+name = "vnotch-app"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "V-Notch"
+path = "src/main.rs"
+
+[features]
+default = []
+frame-compare = []
+
+[dependencies]
+crossbeam-channel.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+vnotch-core = { path = "../vnotch-core" }
+vnotch-ffi = { path = "../vnotch-ffi" }
+windows = { workspace = true, features = ["Win32_Graphics_DirectWrite", "Devices_Power"] }
+windows-core.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_System_Time", "Win32_UI_Controls_Dialogs"] }
+zeroize.workspace = true
+
+[lints]
+workspace = true

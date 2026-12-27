@@ -12,19 +12,23 @@ from ci_reuse import JOB_NAMES, OUTPUTS, api_get, output, relevant
 
 
 WORKFLOW = ".github/workflows/ci.yml"
-REUSE_FILES = {WORKFLOW, ".github/workflows/release.yml", ".github/scripts/reuse_native_artifacts.py",
-               ".github/scripts/test_reuse_native_artifacts.py", "scripts/Assert-SignPathArtifacts.ps1",
-               ".github/scripts/test_signpath_artifacts.py", "scripts/Build-SignPathInstaller.ps1",
-               ".github/scripts/prepared_release.py", ".github/scripts/test_prepared_release.py"}
+REUSE_FILES = {
+    WORKFLOW,
+    ".github/scripts/reuse_native_artifacts.py",
+    ".github/scripts/test_reuse_native_artifacts.py",
+    "scripts/b.ps1",
+    "scripts/Sign-ReleaseBinary.ps1",
+    "scripts/Assert-InstallerSignatures.ps1",
+    "scripts/Stage-MlRuntime.ps1",
+    "scripts/Stage-ReleasePayload.ps1",
+    "V-Notch-Setup.nsi",
+}
 REUSE_STEPS = {"Resolve reusable native artifacts", "Select native validation outputs"}
-ARTIFACTS = {"tested-native", "tested-native-hooks"}
+ARTIFACTS = {"tested-native"}
 TRUSTED_BRANCHES = {"development", "main", "master"}
 
 
 def trusted_branch(env, event):
-    if env.get("GITHUB_WORKFLOW") == "Release Installer" and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        branch = env.get("GITHUB_REF", "").removeprefix("refs/heads/")
-        return branch if branch in TRUSTED_BRANCHES else None
     if env.get("GITHUB_WORKFLOW") != "CI":
         return None
     if env.get("GITHUB_EVENT_NAME") == "push":
@@ -60,7 +64,7 @@ def build_commands(workflow):
 
 def native_inputs(entries):
     return {path: identity for path, identity in entries.items()
-            if path not in REUSE_FILES and relevant("native", path, {})}
+            if path not in REUSE_FILES and relevant("native", path)}
 
 
 def git_inputs(revision):
@@ -119,10 +123,10 @@ def select_outputs(env):
             path = Path(name)
             if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
                 raise ValueError(f"Missing native artifact: {name}")
-        for name, flags in ((OUTPUTS["native"][0], []),
-                            (OUTPUTS["native"][2], ["--test-hooks"])):
-            subprocess.run([sys.executable, ".github/scripts/check_ffi_exports.py", "--dll", name, *flags],
-                           check=True)
+            with path.open("rb") as binary:
+                if binary.read(2) != b"MZ":
+                    raise ValueError(f"Invalid PE header in native artifact: {name}")
+        subprocess.run([sys.executable, ".github/scripts/check_ffi_exports.py"], check=True)
         message = (f"Reused tested native artifacts from https://github.com/{env['GITHUB_REPOSITORY']}"
                    f"/actions/runs/{source}: identical native inputs and build commands; no Rust compilation.")
         print(message)

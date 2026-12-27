@@ -295,6 +295,13 @@ fn max_refract_src_bytes(cells: &[i32], stride: i32) -> Option<usize> {
             Some(())
         };
         touch(chunk[0], chunk[1])?;
+        if chunk[0] == chunk[2]
+            && chunk[0] == chunk[4]
+            && chunk[1] == chunk[3]
+            && chunk[1] == chunk[5]
+        {
+            continue;
+        }
         touch(chunk[2], chunk[3])?;
         if chunk[4] != -1 {
             touch(chunk[4], chunk[5])?;

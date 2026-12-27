@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][int]$TargetProcessId,
+    [int]$TargetProcessId = 0,
+    [string]$ProcessName = 'V-Notch',
     [Parameter(Mandatory)][string]$Scenario,
     [ValidateRange(1, 3600)][int]$DurationSeconds = 120,
     [ValidateRange(20, 5000)][int]$IntervalMilliseconds = 100,
@@ -8,7 +9,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$process = Get-Process -Id $TargetProcessId
+$process = if ($TargetProcessId -gt 0) {
+    Get-Process -Id $TargetProcessId
+} else {
+    $matched = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Sort-Object StartTime -Descending)
+    if ($matched.Count -eq 0) {
+        throw "No running process named '$ProcessName' was found. Launch V-Notch.exe or pass -TargetProcessId."
+    }
+    $matched[0]
+}
+$TargetProcessId = $process.Id
 $samples = [Collections.Generic.List[object]]::new()
 $started = $process.StartTime.ToUniversalTime()
 $baselineLifetimePeak = $process.PeakWorkingSet64
@@ -33,6 +43,7 @@ try {
 if ($samples.Count -eq 0) { throw 'The process exited before a memory sample could be recorded.' }
 $result = [ordered]@{
     Scenario = $Scenario
+    ProcessName = $ProcessName
     ProcessId = $TargetProcessId
     ProcessStartedUtc = $started.ToString('O')
     CapturedUtc = [DateTime]::UtcNow.ToString('O')

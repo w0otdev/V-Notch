@@ -133,7 +133,25 @@ static GEMMA4_31B_ASSETS: [ModelAsset; 1] = [ModelAsset {
 }];
 
 /// Built-in GGUF catalog matching `TranslationModelCatalog.All`.
-pub static BUILTIN_GGUF_CATALOG: [BuiltinModelProfile; 8] = [
+pub static BUILTIN_GGUF_CATALOG: [BuiltinModelProfile; 9] = [
+    BuiltinModelProfile {
+        id: "qwen3-4b-instruct-2507-q4km-v1",
+        display_name: "Qwen3 4B Instruct",
+        repo_id: "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        revision: "a06e946bb6b655725eafa393f4a9745d460374c9",
+        prompt_kind: PromptKind::General,
+        minimum_ram_gib: 8,
+        gpu_gib: 4,
+        translation_rating: 3,
+        tier: "light",
+        license: "Apache 2.0",
+        assets: &[ModelAsset {
+            name: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            repo_path: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            size_bytes: 2_497_281_120,
+            sha256_hex: "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+        }],
+    },
     BuiltinModelProfile {
         id: "translategemma-4b",
         display_name: "TranslateGemma 4B",

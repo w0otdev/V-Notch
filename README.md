@@ -13,7 +13,7 @@
     <img src="https://img.shields.io/github/v/release/w0otdev/V-Notch?style=for-the-badge&color=ffffff&labelColor=eeeeee&logo=github&logoColor=111111" alt="Latest Release">
   </a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-ffffff?style=for-the-badge&labelColor=eeeeee&logo=windows&logoColor=111111" alt="Windows 10 / 11">
-  <img src="https://img.shields.io/badge/.NET-10.0-ffffff?style=for-the-badge&labelColor=eeeeee&logo=dotnet&logoColor=111111" alt=".NET 10">
+  <img src="https://img.shields.io/badge/Rust-Native-ffffff?style=for-the-badge&labelColor=eeeeee&logo=rust&logoColor=111111" alt="Rust Native">
   <a href="LICENSE">
     <img src="https://img.shields.io/github/license/w0otdev/V-Notch?style=for-the-badge&color=ffffff&labelColor=eeeeee" alt="License">
   </a>
@@ -174,37 +174,25 @@ In **Settings → Appearance**, enable account-limit tracking and choose **AI ac
 
 ## Installation
 
-V-Notch runs on 64-bit Windows 10 build 19041 or later, or Windows 11. It requires [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0). The self-contained installer includes the runtime. A dedicated GPU is recommended for Liquid Glass at 60-120 FPS.
+V-Notch is a standalone native Windows application built in Rust for 64-bit Windows 10 build 19041 or later, or Windows 11—no external runtime installation is required. A dedicated GPU is recommended for Liquid Glass at 60-120 FPS.
 
-1. Download `V-Notch-Setup.exe` from [Releases](https://github.com/w0otdev/V-Notch/releases). Use `V-Notch-Setup-SelfContained.exe` to skip the .NET install.
+1. Download `V-Notch-Setup.exe` from [Releases](https://github.com/w0otdev/V-Notch/releases).
 2. Run the installer.
 3. Launch V-Notch from the Start Menu or desktop shortcut.
 4. Optionally enable "Start with Windows" in Settings.
 
 <details>
-<summary><strong>Build with GitHub Actions</strong></summary>
+<summary><strong>Build and sign locally</strong></summary>
 
-The `Release Installer` workflow runs automatically via `workflow_run` after `CI` succeeds on `main`, `master`, or a stable tag matching `v<Version>` from `V-Notch.csproj`. For pushes to `main` or `master`, it publishes a beta release tag `v<version>-beta.<run>.<attempt>` containing both `V-Notch-Setup.exe` (framework-dependent) and `V-Notch-Setup-SelfContained.exe` (self-contained), plus `.sha256`, `.manifest.json`, `.sig`, and `checksums.txt`.
+Release installers are built and signed locally; GitHub Actions runs CI validation only and does not store signing certificates or publish releases.
 
-Stable and beta installers use SignPath for Authenticode signing. Set `SIGNPATH_API_TOKEN` in repository Actions secrets (or the `code-signing` environment). Project `V-Notch` uses `release-signing` for production and `test-signing` for manual test builds. The production certificate must be issued before release signing can succeed. Keep `VNOTCH_UPDATE_SIGNING_KEY_PEM` in the protected `update-signing` environment: the app still requires its separate ECDSA update manifests.
+From `scripts`, run `./b` to build `installers\V-Notch-Setup.exe` for the version in `rust/Cargo.toml` (pass `-ReleaseVersion` to override). The builder compiles the pure-Rust native binaries (`V-Notch.exe` and `vnotch-uninstall.exe`), stages the translation and ML runtimes, uses the installed NSIS compiler (or downloads the checksum-verified portable NSIS compiler), writes `.sha256` sidecars and `installers\checksums.txt`, and signs the ECDSA update manifest (`.manifest.json`, `.manifest.sig`) when the private key is present at `..\VNotchReleaseKeys\update-2026-09-private.pem` or `VNOTCH_UPDATE_SIGNING_KEY_PEM_PATH`. If you sign the `.exe` externally after building, re-run `./Sign-UpdateManifest.ps1 -InstallerPath ..\installers\V-Notch-Setup.exe` so the manifest matches the final bytes, and publish GitHub Releases with a lowercase `v<version>` tag (such as `v2.7.0` or `v2.7`) together with `.manifest.json` and `.manifest.sig` so installed `v2.6` clients can auto-update.
 
-Configure these ZIP artifact configurations in SignPath before running the workflow:
+Authenticode signing is optional for local builds. To sign the application binaries (`V-Notch.exe`, `uninstall.exe`, `translation\VNotch.Translation.dll`), 7-Zip extractor, and NSIS installer with a personal certificate, set `VNOTCH_CODE_SIGNING_THUMBPRINT` (or pass `-CertificateThumbprint`) for a certificate in `Cert:\CurrentUser\My`, or pass `-CertificatePath` (optionally with `-CertificatePassword` / `VNOTCH_CODE_SIGNING_PFX_PATH`). Add `-RequireAuthenticode` to enforce a Windows-trusted certificate chain.
 
-| Slug | Files to sign |
-| --- | --- |
-| `initial` | Import [SignPath-Payload.xml](scripts/SignPath-Payload.xml): app, native DLL, uninstaller, and translation bridge DLL |
-| `extractor` | Import [SignPath-Extractor.xml](scripts/SignPath-Extractor.xml) |
-| `installer` | Import [SignPath-Installer.xml](scripts/SignPath-Installer.xml) |
+CI pushes to `development`, `main`, and `master` reuse successful jobs when their tracked inputs, branch, runner image, and UTC day match. Each reuse verifies the original job's successful status through GitHub and checks hashes of its cached artifacts. Native binaries, desktop-integration reports, and other evidence are uploaded into the current run so downstream validation and release downloads keep working. The job summary links to the original run. Missing, invalid, or unverifiable evidence falls back to running the checks.
 
-The workflow signs the payload, then the 7-Zip extraction module when available, then the NSIS installer. It verifies timestamped signatures and matching publishers, including the packaged files, before generating checksums. Test certificate trust is temporary and restricted to GitHub-hosted runners; test builds never enter the update-manifest or release-publication jobs.
-
-From `scripts`, run `./b` with Git and an authenticated GitHub CLI (`gh auth login`) available. It requires a clean working tree and a branch already pushed at the same commit. It dispatches `Release Installer`, waits for the build and any required SignPath/environment approvals, and downloads the signed installer, checksums and update manifests to `installers`. Use `./b -SelfContained` to bundle .NET, or `./b -TestSigning` for a test installer stored separately in `installers/test-signing`. These switches can be combined. The workflow must first exist on GitHub's default branch. The script never pushes or publishes a release, and it does not need a local compiler, PFX or SignPath token.
-
-The same manual options are available under **Actions → Release Installer → Run workflow**. Automatic releases still require the successful CI validation described above. SignPath approval is governed by its signing policy and is not bypassed by the script.
-
-CI pushes to `development`, `main`, and `master` reuse successful jobs when their tracked inputs, branch, runner image, and UTC day match. Each reuse verifies the original job's successful status through GitHub and checks hashes of its cached artifacts. Native artifacts, coverage, and other evidence are uploaded into the current run so downstream validation and release downloads keep working. The job summary links to the original run. Missing, invalid, or unverifiable evidence falls back to running the checks.
-
-An isolated test-class edit invalidates its own shard; shared helpers, fixtures, build configuration, ambiguous test classes, and application changes invalidate all affected managed checks. Native validation excludes managed C#/XAML inputs but includes locales, golden fixtures, scripts, and build metadata. Failed jobs do not save reusable results. Secret scanning and pipeline checks always run; pull requests, tags, and standalone desktop runs do not reuse job results. The first run after introducing this mechanism, or changing the workflow/reuse policy, establishes fresh evidence. Successful checks are revalidated at least once per UTC day. This reuses complete successful jobs, not individual passing tests inside a failed shard.
+Native validation tracks Rust workspace sources, locales, assets, shaders, golden fixtures, scripts, and build metadata. Failed jobs do not save reusable results. Secret scanning and pipeline checks always run; pull requests, tags, and standalone desktop runs do not reuse job results. The first run after introducing this mechanism, or changing the workflow/reuse policy, establishes fresh evidence. Successful checks are revalidated at least once per UTC day.
 
 </details>
 
@@ -213,11 +201,11 @@ An isolated test-class edit invalidates its own shard; shared helpers, fixtures,
 
 The notch is included in screenshots and recordings in every theme and view. Ghost (Invisible) mode is the only setting that excludes app windows from supported Windows capture paths. Liquid Glass uses a private window-exclusion list for its own backdrop sampling, so screenshot visibility does not depend on hotkeys or detecting a capture utility. If that backdrop source is unavailable, glass uses a plain material while it recovers. See [screen capture validation](docs/SCREEN_CAPTURE_VALIDATION.md) for coverage and the remaining desktop verification matrix.
 
-Outside Ghost mode, GPU glass uploads the exact Magnifier backdrop crop into a pooled D3D11 texture for blur and refraction. In Ghost mode, GPU glass uses DXGI Desktop Duplication with Windows.Graphics.Capture fallback, D3D11 Dual-Kawase blur, and the existing refraction/RGB dispersion shader compiled for D3D11. Blur works in linear light with FP16 intermediate textures, blends between pyramid levels, then resolves to BGRA with stable sub-LSB dither. Working textures grow to a bounded peak capacity and are reused across view transitions; samplers clamp to the active rectangle so smaller views cannot read stale pixels from unused capacity. Only the blur levels in use are allocated. The Ghost-mode capture path keeps desktop pixels in GPU textures throughout processing. When rendering and presentation use the same adapter, shared D3D9Ex textures feed one persistent WPF `D3DImage` back buffer through GPU copies. D3D11 completion queries and D3D9 consumer fences protect in-flight frames. Hardware presentation needs no `WriteableBitmap` or CPU blur. WPF software fallback remains enabled for explicit snapshots and software composition. The legacy CPU capture/render path remains available as a fallback.
+Outside Ghost mode, GPU glass uploads the exact Magnifier backdrop crop into a pooled D3D11 texture for blur and refraction. In Ghost mode, GPU glass uses DXGI Desktop Duplication with Windows.Graphics.Capture fallback, D3D11 Dual-Kawase blur, and the refraction/RGB dispersion shader (`Shaders/LiquidGlassRefraction.hlsl`) compiled for D3D11. Blur works in linear light with FP16 intermediate textures, blends between pyramid levels, then resolves to BGRA with stable sub-LSB dither. Working textures grow to a bounded peak capacity and are reused across view transitions; samplers clamp to the active rectangle so smaller views cannot read stale pixels from unused capacity. Only the blur levels in use are allocated. The Ghost-mode capture path keeps desktop pixels in GPU textures throughout processing, presenting directly through the native Direct3D 11 / DXGI / DirectComposition renderer with GPU synchronization queries protecting in-flight frames. The legacy CPU capture/render path remains available as a fallback.
 
-The renderer normally selects the window's monitor adapter. Ultimate GPU mode prefers a discrete adapter for blur and refraction, using DXCore to identify integrated GPUs and DXGI to rank hardware by performance. If D3D9 only exposes the display GPU, the renderer transfers the finished glass region through system memory to the WPF presentation surface. The Liquid Glass diagnostics identify the shader adapter by name in `renderGpu`. If a hybrid GPU preference redirects D3D9 to a discrete GPU that cannot duplicate the display, Windows.Graphics.Capture supplies textures on that device instead. WGC requests borderless-capture access once per process and sets `IsBorderRequired(false)` before starting capture on supported Windows versions. Windows policy or denied consent can still require the border. Target FPS caps capture attempts even during interaction wake-ups and updates WGC's `MinUpdateInterval` live when supported. Actual submissions depend on GPU load and WPF/DWM composition; static scenes can reuse a cached frame. Logs distinguish the target, worker loops, captured frames, and WPF submissions. Global capture exclusion is applied only in Ghost mode. Ordinary GPU glass avoids feedback through Magnifier's private exclusion list, including during screenshots and continuous recording. The legacy Liquid Glass capture-hiding value is retained for settings compatibility and does not override Ghost mode. Sampling outside the selected monitor extends its edge pixels. Desktop switches and duplication access loss discard the cached desktop and retry capture; device/adapter failures and a five-second wait without a usable capture use the existing fallback and retry flow. Diagnostic logs identify `DXGI` or `WGC`, the last capture HRESULT, and borderless-access status.
+The renderer normally selects the window's monitor adapter. Ultimate GPU mode prefers a discrete adapter for blur and refraction, using DXCore to identify integrated GPUs and DXGI to rank hardware by performance. The Liquid Glass diagnostics identify the shader adapter by name in `renderGpu`. If a hybrid GPU preference selects a discrete GPU that cannot duplicate the display, Windows.Graphics.Capture supplies textures on that device instead. WGC requests borderless-capture access once per process and sets `IsBorderRequired(false)` before starting capture on supported Windows versions. Windows policy or denied consent can still require the border. Target FPS caps capture attempts even during interaction wake-ups and updates WGC's `MinUpdateInterval` live when supported. Actual submissions depend on GPU load and DWM composition; static scenes can reuse a cached frame. Logs distinguish the target, worker loops, captured frames, and compositor submissions. Global capture exclusion is applied only in Ghost mode. Ordinary GPU glass avoids feedback through Magnifier's private exclusion list, including during screenshots and continuous recording. The legacy Liquid Glass capture-hiding value is retained for settings compatibility and does not override Ghost mode. Sampling outside the selected monitor extends its edge pixels. Desktop switches and duplication access loss discard the cached desktop and retry capture; device/adapter failures and a five-second wait without a usable capture use the existing fallback and retry flow. Diagnostic logs identify `DXGI` or `WGC`, the last capture HRESULT, and borderless-access status.
 
-Build the Rust native library (`cargo build --release` under `rust/`) before building `V-Notch.csproj`. The build embeds the pixel shader sources automatically. Frame cost depends on resolution, blur radius, GPU and driver; no fixed frame-time claim is made.
+Build the native application with `cargo build --release -p vnotch-app -p vnotch-uninstall` under `rust/` (or run `scripts/b.ps1` for the full installer). The build embeds the HLSL shader sources automatically. Frame cost depends on resolution, blur radius, GPU and driver; no fixed frame-time claim is made.
 
 </details>
 
@@ -228,16 +216,6 @@ Build the Rust native library (`cargo build --release` under `rust/`) before bui
 V-Notch does not collect telemetry or analytics, or track you. Network requests, local storage paths, third-party media notices, API key handling, and recording detection details are documented in the Privacy Policy and Terms of Service.
 
 [Privacy Policy](docs/PRIVACY_POLICY.md) · [Tiếng Việt](docs/PRIVACY_POLICY_VI.md) · [Terms of Service](docs/TERMS_OF_SERVICE.md) · [Tiếng Việt](docs/TERMS_OF_SERVICE_VI.md) · [Third-Party Notices](docs/THIRD_PARTY_NOTICES.md)
-
-<div id="code-signing"></div>
-
-## Code signing
-
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-Official Windows binaries and installers are built from this repository on GitHub Actions, signed in SignPath's HSM after manual maintainer approval, and verified with timestamped Authenticode signatures and SHA-256 checksums.
-
-[Code Signing Policy](docs/CODE_SIGNING_POLICY.md) · [Tiếng Việt](docs/CODE_SIGNING_POLICY_VI.md)
 
 ## Star history
 

@@ -161,6 +161,18 @@ impl SpotlightAiClient {
         self.fetch_balance_url(api_key, DEEPSEEK_BALANCE_URL)
     }
 
+    /// Asynchronous counterpart for the native Spotlight footer. Dropping the
+    /// future cancels the HTTP read when the account or privacy mode changes.
+    ///
+    /// # Errors
+    /// Returns an authorization, transport or response format error.
+    pub async fn get_balance_async(&self, api_key: &str) -> Result<String, VnCoreError> {
+        if !validate_api_key(api_key) {
+            return Err(VnCoreError::Unauthorized("spotlight.ai.authError"));
+        }
+        fetch_balance_async(&self.http, api_key.trim(), DEEPSEEK_BALANCE_URL).await
+    }
+
     /// Fetches and formats balance from an explicit test loopback URL.
     ///
     /// # Errors

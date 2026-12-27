@@ -111,13 +111,13 @@ pub fn lyrics_candidate_matches(item: &Value, meta: LyricsLookupMeta<'_>) -> boo
     score_json_candidate(item, (&norm_t, &norm_a), meta) > 0
 }
 
-/// Requires track identity in a direct response before accepting lyrics or a redirect.
+/// Rejects a direct response if embedded track metadata contradicts `meta`; allows metadata-less lyrics payloads.
 #[must_use]
 pub fn lyrics_payload_matches(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> bool {
     let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
-        return false;
+        return true;
     };
-    payload_metadata_matches(&root, meta, 0) == Some(true)
+    payload_metadata_matches(&root, meta, 0) != Some(false)
 }
 
 fn payload_metadata_matches(item: &Value, meta: LyricsLookupMeta<'_>, depth: u8) -> Option<bool> {
@@ -187,14 +187,7 @@ fn score_json_candidate(
     let artist = extract_candidate_artist(attrs);
     let cand_t = lyrics_normalize_for_matching(&title);
     let mut cand_a = normalize_target_artist(&artist);
-    if let Some(artists) = attrs.get("artists").and_then(Value::as_array)
-        && artists.iter().any(|a| {
-            let name = a
-                .as_str()
-                .map_or_else(|| str_any(a, &["name"]), str::to_owned);
-            normalize_target_artist(&name) == norm_a
-        })
-    {
+    if !norm_a.is_empty() && multi_artist_matches(attrs, &artist, meta.artist, norm_a) {
         norm_a.clone_into(&mut cand_a);
     }
     let mut score = score_title_artist(&cand_t, &cand_a, norm_t, norm_a);
@@ -219,6 +212,43 @@ fn score_title_artist(cand_t: &str, cand_a: &str, norm_t: &str, norm_a: &str) ->
         return 0;
     }
     160
+}
+
+fn multi_artist_matches(
+    attrs: &Value,
+    cand_artist: &str,
+    target_artist: &str,
+    norm_a: &str,
+) -> bool {
+    let target_parts: Vec<String> = if target_artist.contains([',', ';']) {
+        split_artist_parts(target_artist)
+    } else {
+        vec![norm_a.to_owned()]
+    };
+    if let Some(artists) = attrs.get("artists").and_then(Value::as_array)
+        && artists.iter().any(|a| {
+            let name = a
+                .as_str()
+                .map_or_else(|| str_any(a, &["name"]), str::to_owned);
+            let norm = normalize_target_artist(&name);
+            !norm.is_empty() && target_parts.iter().any(|tp| tp == &norm)
+        })
+    {
+        return true;
+    }
+    if !cand_artist.contains([',', ';']) && !target_artist.contains([',', ';']) {
+        return false;
+    }
+    split_artist_parts(cand_artist)
+        .iter()
+        .any(|cp| target_parts.iter().any(|tp| tp == cp))
+}
+
+fn split_artist_parts(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(normalize_target_artist)
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 fn candidate_title(item: &Value) -> String {
@@ -304,7 +334,7 @@ pub fn parse_simpmusic_payload(bytes: &[u8], meta: LyricsLookupMeta<'_>) -> Prov
         .and_then(Value::as_array)
         .or_else(|| root.as_array())
     else {
-        return if lyrics_payload_matches(bytes, meta) {
+        return if payload_metadata_matches(&root, meta, 0) == Some(true) {
             parse_structured_lyrics_payload(bytes)
         } else {
             ProviderPayloadResult::Empty
@@ -881,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_payloads_cannot_bypass_track_identity() {
+    fn direct_payloads_reject_mismatched_identity_and_require_simpmusic_metadata() {
         let meta = LyricsLookupMeta {
             title: "Nothing 4 Free",
             artist: "Stick",
@@ -890,7 +920,6 @@ mod tests {
         for payload in [
             serde_json::json!({"title": meta.title, "artist": "Other Artist", "syncedLyrics": "[00:01]wrong"}),
             serde_json::json!({"data": {"title": meta.title, "artist": "Stick Tribute", "syncedLyrics": "[00:01]wrong"}}),
-            serde_json::json!({"syncedLyrics": "[00:01]unverified"}),
             serde_json::json!({"title": meta.title, "artist": meta.artist,
                 "data": {"title": meta.title, "artist": "Other Artist", "syncedLyrics": "[00:01]wrong"}}),
             serde_json::json!({"title": meta.title, "artist": meta.artist,
@@ -903,6 +932,10 @@ mod tests {
                 ProviderPayloadResult::Empty
             );
         }
+        assert_eq!(
+            parse_simpmusic_payload(br#"{"syncedLyrics":"[00:01]unverified"}"#, meta),
+            ProviderPayloadResult::Empty
+        );
         for key in [
             "data", "track", "song", "meta", "metadata", "info", "result",
         ] {
@@ -911,7 +944,38 @@ mod tests {
             })).unwrap();
             assert!(lyrics_payload_matches(&bytes, meta));
         }
-        assert!(!lyrics_payload_matches(b"[00:01]unverified", meta));
+    }
+
+    #[test]
+    fn direct_payloads_allow_metadata_less_wire_formats_and_multi_artist_lists() {
+        let meta = LyricsLookupMeta {
+            title: "Nothing 4 Free",
+            artist: "Stick",
+            duration_secs: 158,
+        };
+        for wire in [
+            br#"{"success":true,"lyricsUrl":"https://lyrics-storage.binimum.org/US123.ttml"}"#
+                .as_slice(),
+            br#"{"ttml":"<tt><body><p begin=\"00:01.000\" end=\"00:02.000\">Hi</p></body></tt>"}"#,
+            br#"[{"timestamp":2800,"text":"Hi","syllables":[{"begin":2800,"end":3100,"text":"Hi"}]}]"#,
+            br#"{"type":"WORD","metadata":{"source":"Apple"},"lyrics":[{"time":1000,"text":"Hi"}]}"#,
+            b"[00:01.00]<00:01.00>Hi <00:01.50>there",
+            b"<tt><body><p begin=\"00:01.000\" end=\"00:02.000\">Hi</p></body></tt>",
+        ] {
+            assert!(lyrics_payload_matches(wire, meta));
+        }
+        assert!(lyrics_payload_matches(
+            br#"{"title":"Nothing 4 Free","artist":"Stick, Guest Artist","syncedLyrics":"[00:01]ok"}"#,
+            meta
+        ));
+        let multi_meta = LyricsLookupMeta {
+            artist: "Stick, Guest Artist",
+            ..meta
+        };
+        assert!(lyrics_payload_matches(
+            br#"{"title":"Nothing 4 Free","artist":"Stick","syncedLyrics":"[00:01]ok"}"#,
+            multi_meta
+        ));
     }
 
     #[test]

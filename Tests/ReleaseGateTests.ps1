@@ -12,11 +12,6 @@ function Expect-Failure([scriptblock]$Action, [string]$ExpectedMessage) {
     if (-not $failed) { throw "Release gate accepted invalid input; expected: $ExpectedMessage" }
 }
 
-function Write-Coverage([int]$Covered, [int]$Valid = 100, [string]$Package = 'V-Notch') {
-    $xml = '<coverage lines-valid="{0}" lines-covered="{1}"><packages><package name="{2}"/></packages></coverage>' -f $Valid, $Covered, $Package
-    Set-Content -LiteralPath (Join-Path $temporary 'run.cobertura.xml') -Value $xml
-}
-
 try {
     # Local-only ignored scripts disappear on CI checkout even though invoking
     # them directly succeeds. Validate the literal entrypoints used by CI/release
@@ -42,136 +37,31 @@ try {
         if ($ignoreStatus -ne 1) { throw "Could not verify Git ignore rules for CI entrypoint: $entrypoint" }
     }
 
-    # Compatibility probes must never fall back to the production DLL: its test
-    # transport exports are intentionally absent.
-    $compatibilityAst = [Management.Automation.Language.Parser]::ParseFile(
-        (Join-Path $repository 'Tools/Assert-UpdateCompatibility.ps1'), [ref]$null, [ref]$null)
-    $candidateSelection = foreach ($variable in '$rustDllCandidates', '$rustDll') {
-        $assignment = $compatibilityAst.Find({ param($node)
-            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-            $node.Left.Extent.Text -eq $variable
-        }, $true)
-        if (-not $assignment) { throw "Compatibility DLL selection assignment missing: $variable" }
-        $assignment.Extent.Text
+    # Verify scripts/b.ps1 is syntactically valid and pure-native (no dotnet, csproj, or SelfContained split).
+    $buildScript = Join-Path $repository 'scripts/b.ps1'
+    $parseErrors = $null
+    $buildAst = [Management.Automation.Language.Parser]::ParseFile($buildScript, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) {
+        throw "scripts/b.ps1 has PowerShell syntax errors: $($parseErrors[0].Message)"
     }
-    $selectCompatibilityDll = [scriptblock]::Create($candidateSelection -join "`n")
-    & {
-        $repository = Join-Path $temporary 'compatibility-native'
-        $production = Join-Path $repository 'artifacts/native/vnotch_rust.dll'
-        $hooks = Join-Path $repository 'artifacts/native-hooks/vnotch_rust.dll'
-        $override = Join-Path $repository 'override/vnotch_rust.dll'
-        foreach ($path in $production, $hooks, $override) {
-            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+    $buildSource = Get-Content -LiteralPath $buildScript -Raw
+    foreach ($forbidden in @('dotnet ', 'V-Notch.csproj', 'vnotch_rust.dll', 'DesktopRuntime.nsh')) {
+        if ($buildSource.Contains($forbidden, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "scripts/b.ps1 still references legacy artifact '$forbidden'."
         }
-        $previousHooks = $env:VNotchTestRustArtifactPath
-        $previousProduction = $env:VNotchRustArtifactPath
-        try {
-            $env:VNotchTestRustArtifactPath = ''
-            $env:VNotchRustArtifactPath = $production
-            Set-Content -LiteralPath $production -Value 'production fixture'
-            . $selectCompatibilityDll
-            if ($rustDll) { throw 'Compatibility probe selected a production DLL without test hooks.' }
-            Set-Content -LiteralPath $hooks -Value 'test hooks fixture'
-            . $selectCompatibilityDll
-            if ($rustDll -ne $hooks) { throw 'Compatibility probe did not select the test-hooks artifact.' }
-            Set-Content -LiteralPath $override -Value 'explicit test hooks fixture'
-            $env:VNotchTestRustArtifactPath = $override
-            . $selectCompatibilityDll
-            if ($rustDll -ne $override) { throw 'Compatibility probe ignored VNotchTestRustArtifactPath.' }
-        } finally {
-            $env:VNotchTestRustArtifactPath = $previousHooks
-            $env:VNotchRustArtifactPath = $previousProduction
+    }
+    $paramNames = @($buildAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    foreach ($removedParam in @('SelfContained', 'AllVariants', 'LockedRestore')) {
+        if ($paramNames -contains $removedParam) {
+            throw "scripts/b.ps1 must not expose removed .NET parameter -$removedParam."
         }
     }
 
-    # Exercise the build script's actual argument initialization against MSBuild,
-    # without publishing or touching the existing release output.
-    $buildAst = [Management.Automation.Language.Parser]::ParseFile(
-        (Join-Path $repository 'scripts/Build-SignPathInstaller.ps1'), [ref]$null, [ref]$null)
-    $restoreAssignment = $buildAst.Find({ param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-        $node.Left.Extent.Text -eq '$restoreArguments'
-    }, $true)
-    if (-not $restoreAssignment) { throw 'Build restore argument initialization was not found.' }
-    $probeProject = Join-Path $temporary 'RestoreArguments.proj'
-    Set-Content -LiteralPath $probeProject -Value '<Project />'
-    foreach ($locked in @($false, $true)) {
-        & {
-            $LockedRestore = $locked
-            . ([scriptblock]::Create($restoreAssignment.Extent.Text))
-            $actual = & dotnet msbuild $probeProject -nologo -getProperty:RestoreLockedMode @restoreArguments
-            if ($LASTEXITCODE -ne 0) { throw "Build arguments were rejected by MSBuild (LockedRestore=$locked)." }
-            $expected = if ($locked) { 'true' } else { '' }
-            if (($actual -join '').Trim() -ne $expected) {
-                throw "Incorrect RestoreLockedMode passed to MSBuild (LockedRestore=$locked)."
-            }
-        }
-    }
-
-    $coverageScript = Join-Path $repository 'Tools/Assert-Coverage.ps1'
-    $versionAssignment = $buildAst.Find({ param($node)
-        $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-        $node.Left.Extent.Text -eq '$versionArguments'
-    }, $true)
-    if (-not $versionAssignment) { throw 'Build version argument initialization was not found.' }
-    & {
-        $ReleaseVersion = '2.0.1-beta.184.2'
-        $assemblyVersion = '2.0.0.0'
-        $installerVersion = '2.0.184.2'
-        $InformationalVersion = "$ReleaseVersion+build.1234567890.2.sha.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        . ([scriptblock]::Create($versionAssignment.Extent.Text))
-        $actual = & dotnet msbuild $probeProject -nologo -getProperty:Version,AssemblyVersion,FileVersion,InformationalVersion,PackageManifestVersion @versionArguments
-        if ($LASTEXITCODE -ne 0) { throw 'Build version arguments were rejected by MSBuild.' }
-        $properties = ($actual -join "`n" | ConvertFrom-Json).Properties
-        if ($properties.Version -ne $ReleaseVersion -or $properties.AssemblyVersion -ne $assemblyVersion -or
-            $properties.FileVersion -ne $installerVersion -or $properties.PackageManifestVersion -ne $installerVersion -or
-            $properties.InformationalVersion -ne $InformationalVersion) { throw 'Build identity was not passed intact to MSBuild.' }
-    }
-
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary } 'No Cobertura'
-    Write-Coverage 70
-    & $coverageScript -ResultsDirectory $temporary
-    $duplicate = Join-Path $temporary 'duplicate.cobertura.xml'
-    Copy-Item -LiteralPath (Join-Path $temporary 'run.cobertura.xml') -Destination $duplicate
-    & $coverageScript -ResultsDirectory $temporary
-    Write-Coverage 69
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary } 'require.*line details'
-    Remove-Item -LiteralPath $duplicate
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary } 'below the required threshold'
-    Write-Coverage 69999 100000
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary } 'below the required threshold'
-    Write-Coverage 70000 100000
-    & $coverageScript -ResultsDirectory $temporary
-    Write-Coverage 100
-    & $coverageScript -ResultsDirectory $temporary
-    Write-Coverage 0 0
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary } 'empty or has invalid'
-    Write-Coverage 100 100 'TestAssembly'
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary } 'No coverage report contains'
-    Set-Content -LiteralPath (Join-Path $temporary 'run.cobertura.xml') -Value '<!DOCTYPE coverage [<!ENTITY x SYSTEM "file:///not-read">]><coverage>&x;</coverage>'
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary } 'DTD|security reasons'
-
-    # Distinct suites cover complementary lines of the same class. Extra assemblies
-    # and the duplicate per-method line records must not inflate application coverage.
-    $suite1 = '<coverage lines-valid="4" lines-covered="2"><packages><package name="V-Notch"><classes><class name="Example" filename="Services/Example.cs"><methods><method><lines><line number="1" hits="1"/></lines></method></methods><lines><line number="1" hits="1"/><line number="2" hits="1"/><line number="3" hits="0"/><line number="4" hits="0"/></lines></class></classes></package></packages></coverage>'
-    $suite2 = $suite1.Replace('lines-valid="4" lines-covered="2"', 'lines-valid="5" lines-covered="3"').Replace('number="2" hits="1"', 'number="2" hits="0"').Replace('number="3" hits="0"', 'number="3" hits="1"').Replace('</packages>', '<package name="TestAssembly"><classes><class name="Test" filename="Test.cs"><lines><line number="1" hits="1"/></lines></class></classes></package></packages>')
-    Set-Content -LiteralPath (Join-Path $temporary 'run.cobertura.xml') -Value $suite1
-    Set-Content -LiteralPath $duplicate -Value $suite2
-    & $coverageScript -ResultsDirectory $temporary -MinimumPercent 75
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary -MinimumPercent 76 } 'below the required threshold'
-    Copy-Item -LiteralPath $duplicate -Destination (Join-Path $temporary 'collector-copy.cobertura.xml')
-    & $coverageScript -ResultsDirectory $temporary -MinimumPercent 75
-    Remove-Item -LiteralPath $duplicate, (Join-Path $temporary 'collector-copy.cobertura.xml')
-    Set-Content -LiteralPath (Join-Path $temporary 'run.cobertura.xml') -Value $suite2
-    & $coverageScript -ResultsDirectory $temporary -MinimumPercent 50
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary -MinimumPercent 51 } 'below the required threshold'
-
-    $methodSuite = '<coverage lines-valid="3" lines-covered="1"><packages><package name="V-Notch"><classes><class name="Example" filename="Example.cs"><methods><method name="M" signature="()"><lines><line number="1" hits="1"/></lines></method><method name="N" signature="()"><lines><line number="1" hits="0"/><line number="2" hits="0"/></lines></method></methods><lines><line number="1" hits="1"/><line number="2" hits="0"/></lines></class></classes></package></packages></coverage>'
-    Set-Content -LiteralPath (Join-Path $temporary 'run.cobertura.xml') -Value $methodSuite
-    Set-Content -LiteralPath $duplicate -Value $methodSuite.Replace('name="M" signature="()"><lines><line number="1" hits="1"', 'name="M" signature="()"><lines><line number="1" hits="0"').Replace('name="N" signature="()"><lines><line number="1" hits="0"', 'name="N" signature="()"><lines><line number="1" hits="1"')
-    Set-Content -LiteralPath (Join-Path $temporary 'unrelated.cobertura.xml') -Value '<coverage lines-valid="0" lines-covered="0"><packages><package name="TestAssembly"/></packages></coverage>'
-    & $coverageScript -ResultsDirectory $temporary -MinimumPercent 66
-    Expect-Failure { & $coverageScript -ResultsDirectory $temporary -MinimumPercent 67 } 'below the required threshold'
+    $missingArtifactsDir = Join-Path $temporary 'empty-native-artifacts'
+    New-Item -ItemType Directory -Path $missingArtifactsDir | Out-Null
+    Expect-Failure { & $buildScript -TestedNativeArtifactDirectory $missingArtifactsDir } 'Tested native application binary is missing'
+    Set-Content -LiteralPath (Join-Path $missingArtifactsDir 'V-Notch.exe') -Value 'MZ'
+    Expect-Failure { & $buildScript -TestedNativeArtifactDirectory $missingArtifactsDir } 'Tested native uninstaller binary is missing'
 
     $modelRoot = Join-Path $temporary 'payload'
     $modelDirectory = Join-Path $modelRoot 'Models'
@@ -189,15 +79,20 @@ try {
     Remove-Item -LiteralPath (Join-Path $modelDirectory 'yolo11n.onnx')
     [IO.File]::WriteAllBytes((Join-Path $modelDirectory 'yolox_nano.onnx'), [byte[]](0, 1, 2))
     Expect-Failure { & $modelScript -RootDirectory $modelRoot } 'checksum or length'
-    $buildScript = Join-Path $repository 'scripts/Build-SignPathInstaller.ps1'
-    $savedActions = $env:GITHUB_ACTIONS
+
+    $savedThumbprint = $env:VNOTCH_CODE_SIGNING_THUMBPRINT
+    $savedPfxPath = $env:VNOTCH_CODE_SIGNING_PFX_PATH
     try {
-        $env:GITHUB_ACTIONS = $null
-        Expect-Failure { & $buildScript -Stage Publish } 'GitHub-hosted runners'
+        $env:VNOTCH_CODE_SIGNING_THUMBPRINT = $null
+        $env:VNOTCH_CODE_SIGNING_PFX_PATH = $null
+        Expect-Failure { & $buildScript -RequireAuthenticode } 'thumbprint is required'
+        $env:VNOTCH_CODE_SIGNING_THUMBPRINT = '00 ' * 20
+        Expect-Failure { & $buildScript } 'configured release certificate was not found'
+        Expect-Failure { & $buildScript -CertificateThumbprint 'invalid' } '40 hexadecimal characters'
     } finally {
-        $env:GITHUB_ACTIONS = $savedActions
+        $env:VNOTCH_CODE_SIGNING_THUMBPRINT = $savedThumbprint
+        $env:VNOTCH_CODE_SIGNING_PFX_PATH = $savedPfxPath
     }
-    & (Join-Path $repository 'Tests/SignPathSigningTests.ps1')
 
     $signDirectory = Join-Path $temporary 'manifest-signing'
     New-Item -ItemType Directory -Path $signDirectory | Out-Null
@@ -222,23 +117,33 @@ try {
         "
         if ($LASTEXITCODE -ne 0) { throw 'Failed to generate temporary ECDSA test keys via pwsh.' }
     }
+
     $signScript = Join-Path $repository 'scripts/Sign-UpdateManifest.ps1'
-    foreach ($installerName in @('V-Notch-Setup.exe', 'V-Notch-Setup-SelfContained.exe')) {
-        $dummyInstaller = Join-Path $signDirectory $installerName
-        [IO.File]::WriteAllBytes($dummyInstaller, [Text.Encoding]::ASCII.GetBytes("MZ-$installerName"))
-        & $signScript -InstallerPath $dummyInstaller -Version '2.0.1' -PrivateKeyPath $privateKeyFile -PublicKeyPath $publicKeyFile | Out-Null
-        $sidecarText = [IO.File]::ReadAllText("$dummyInstaller.sha256")
-        if (-not $sidecarText.EndsWith("`n")) {
-            throw "Expected .sha256 sidecar for $installerName to end with a trailing newline."
-        }
+    $dummyInstaller = Join-Path $signDirectory 'V-Notch-Setup.exe'
+    [IO.File]::WriteAllBytes($dummyInstaller, [Text.Encoding]::ASCII.GetBytes('MZ-V-Notch-Setup.exe'))
+    & $signScript -InstallerPath $dummyInstaller -Version '2.7.0' -PrivateKeyPath $privateKeyFile -PublicKeyPath $publicKeyFile | Out-Null
+    $sidecarText = [IO.File]::ReadAllText("$dummyInstaller.sha256")
+    if (-not $sidecarText.EndsWith("`n")) {
+        throw 'Expected .sha256 sidecar for V-Notch-Setup.exe to end with a trailing newline.'
     }
-    # Manifest versions must still follow the requested release identity.
+    $sigBytes = [IO.File]::ReadAllBytes("$dummyInstaller.manifest.sig")
+    if ($sigBytes.Length -ne 64) {
+        throw "Expected 64-byte IEEE-P1363 signature, got $($sigBytes.Length) bytes."
+    }
+
+    # Legacy SelfContained installer variant must be rejected in pure-native 2.7+.
+    $legacyInstaller = Join-Path $signDirectory 'V-Notch-Setup-SelfContained.exe'
+    [IO.File]::WriteAllBytes($legacyInstaller, [Text.Encoding]::ASCII.GetBytes('MZ-legacy'))
+    Expect-Failure {
+        & $signScript -InstallerPath $legacyInstaller -Version '2.7.0' -PrivateKeyPath $privateKeyFile -PublicKeyPath $publicKeyFile
+    } 'Unexpected installer name'
+
+    # Manifest versions must follow the requested release identity and write installers/checksums.txt.
     & {
-        $projectVersion = '2.3.0'
-        $ReleaseVersion = '2.3.1-beta'
+        $ReleaseVersion = '2.7.1-beta'
         $probeInstallers = Join-Path $signDirectory 'installers'
         New-Item -ItemType Directory -Path $probeInstallers | Out-Null
-        Copy-Item -LiteralPath (Join-Path $signDirectory 'V-Notch-Setup.exe') -Destination $probeInstallers
+        Copy-Item -LiteralPath $dummyInstaller -Destination $probeInstallers
         Push-Location $signDirectory
         try {
             $signParams = @{
@@ -252,21 +157,20 @@ try {
             if ($manifest.Version -cne $ReleaseVersion) {
                 throw "Build signed manifest version '$($manifest.Version)' instead of requested release '$ReleaseVersion'."
             }
+            $checksumsPath = Join-Path $probeInstallers 'checksums.txt'
+            if (-not (Test-Path -LiteralPath $checksumsPath -PathType Leaf)) {
+                throw 'Sign-UpdateManifest.ps1 did not write installers/checksums.txt.'
+            }
+            if ((Get-Content -LiteralPath $checksumsPath).Count -ne 1) {
+                throw 'Single pure-native installer must produce 1 line in installers/checksums.txt.'
+            }
         } finally { Pop-Location }
     }
 
-    $checksumsPath = Join-Path $signDirectory 'checksums.txt'
-    $concatenatedBytes = [byte[]]@(foreach ($shaFile in Get-ChildItem -LiteralPath $signDirectory -Filter '*.sha256' | Sort-Object Name) {
-        [IO.File]::ReadAllBytes($shaFile.FullName)
-    })
-    [IO.File]::WriteAllBytes($checksumsPath, $concatenatedBytes)
-    if ((Get-Content -LiteralPath $checksumsPath).Count -ne 2) {
-        throw 'Concatenated .sha256 sidecars must produce 1 line per installer in checksums.txt.'
-    }
-
+    & (Join-Path $repository 'Tools/Assert-UpdateCompatibility.ps1') -SkipRustTests
     & (Join-Path $repository 'Tests/DesktopGateTests.ps1')
     & (Join-Path $repository 'Tests/DevRunnerTests.ps1')
-    Write-Host 'Release gates passed: coverage boundaries, merged suites/assemblies, duplicate reports, XML safety, model allowlist/hash/license, required signing, manifest checksums, dev runner process scope.'
+    Write-Host 'Release gates passed: CI entrypoints, pure-native build/signing gates, model allowlist/hash/license, ECDSA manifest signing, update compatibility, desktop gate, dev runner process scope.'
 } finally {
     $resolved = [IO.Path]::GetFullPath($temporary)
     $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())

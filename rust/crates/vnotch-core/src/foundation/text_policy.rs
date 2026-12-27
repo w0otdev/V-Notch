@@ -1,6 +1,6 @@
 //! Pure safe font fallback chain builder, bundled weight snapping, and text rendering policy.
 
-const PRIMARY_BUNDLED_FACE: &str = "./#SF Pro Display";
+const PRIMARY_BUNDLED_FACE: &str = "./#SF Pro Rounded";
 const FINAL_SAFETY_FALLBACK: &str = "Arial";
 const MAX_EXTRA_FALLBACKS: usize = 32;
 
@@ -35,6 +35,8 @@ pub struct TextRenderingPolicy {
 fn is_builtin_or_bundled_token(token: &str) -> bool {
     if token.is_empty()
         || token.eq_ignore_ascii_case(PRIMARY_BUNDLED_FACE)
+        || token.eq_ignore_ascii_case("SF Pro Rounded")
+        || token.eq_ignore_ascii_case("#SF Pro Rounded")
         || token.eq_ignore_ascii_case("SF Pro Display")
         || token.eq_ignore_ascii_case("#SF Pro Display")
         || token.eq_ignore_ascii_case("SF Pro Text")
@@ -81,22 +83,14 @@ pub fn build_font_spec(fallbacks: &str) -> String {
     out
 }
 
-/// Snaps `requested_weight` to bundled SF Pro Display weights (`vn_text_snap_bundled_weight`).
+/// Snaps `requested_weight` to the bundled SF Pro Rounded Heavy weight (`vn_text_snap_bundled_weight`).
 #[must_use]
 pub fn snap_bundled_weight(requested_weight: i32, is_bundled_sf_pro: bool) -> i32 {
     let clamped = requested_weight.clamp(1, 999);
     if !is_bundled_sf_pro {
         return clamped;
     }
-    if clamped < 450 {
-        400
-    } else if clamped < 550 {
-        500
-    } else if clamped < 650 {
-        600
-    } else {
-        700
-    }
+    800
 }
 
 /// Resolves deterministic DirectWrite/WPF text rendering policy (`vn_text_resolve_rendering_policy`).
@@ -128,7 +122,7 @@ mod tests {
     #[test]
     fn font_spec_deduplicates_and_preserves_order() {
         let spec = build_font_spec("  segoe ui , JetBrains Mono, , jetbrains mono, Inter, Arial ");
-        assert!(spec.starts_with("./#SF Pro Display, Segoe UI, Segoe UI Variable Text, "));
+        assert!(spec.starts_with("./#SF Pro Rounded, Segoe UI, Segoe UI Variable Text, "));
         assert!(spec.ends_with(", JetBrains Mono, Inter, Arial"));
         assert_eq!(spec.matches("JetBrains Mono").count(), 1);
         assert_eq!(spec.matches("Segoe UI,").count(), 1);
@@ -138,10 +132,10 @@ mod tests {
     fn bundled_weight_snaps_and_rendering_policy_resolves() {
         assert_eq!(snap_bundled_weight(0, false), 1);
         assert_eq!(snap_bundled_weight(1200, false), 999);
-        assert_eq!(snap_bundled_weight(300, true), 400);
-        assert_eq!(snap_bundled_weight(450, true), 500);
-        assert_eq!(snap_bundled_weight(550, true), 600);
-        assert_eq!(snap_bundled_weight(650, true), 700);
+        assert_eq!(snap_bundled_weight(300, true), 800);
+        assert_eq!(snap_bundled_weight(450, true), 800);
+        assert_eq!(snap_bundled_weight(550, true), 800);
+        assert_eq!(snap_bundled_weight(650, true), 800);
 
         let implicit = resolve_rendering_policy(0, false, 1);
         assert_eq!(implicit.formatting_mode, 0);
@@ -160,7 +154,7 @@ mod tests {
         #[test]
         fn build_font_spec_always_starts_with_primary_and_ends_with_arial(s in ".*") {
             let spec = build_font_spec(&s);
-            prop_assert!(spec.starts_with("./#SF Pro Display, "));
+            prop_assert!(spec.starts_with("./#SF Pro Rounded, "));
             prop_assert!(spec.ends_with(", Arial"));
         }
 
@@ -169,7 +163,7 @@ mod tests {
             let snapped = snap_bundled_weight(w, bundled);
             prop_assert!((1..=999).contains(&snapped));
             if bundled {
-                prop_assert!(matches!(snapped, 400 | 500 | 600 | 700));
+                prop_assert_eq!(snapped, 800);
             }
         }
     }

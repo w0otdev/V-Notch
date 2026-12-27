@@ -552,7 +552,7 @@ mod tests {
     fn require_authenticode_enforces_partial_publisher_allowlist() {
         let publisher_only = UpdateSecurityPolicy {
             require_authenticode: true,
-            allowed_publisher_names: vec!["SignPath Foundation".to_owned()],
+            allowed_publisher_names: vec!["V-Notch Publisher".to_owned()],
             allowed_certificate_thumbprints: Vec::new(),
         };
         let wrong_pub = AuthenticodeDetails {
@@ -569,7 +569,7 @@ mod tests {
         let right_pub = AuthenticodeDetails {
             is_valid_signature: true,
             thumbprint: "AABB".to_owned(),
-            publisher: "  signpath foundation ".to_owned(),
+            publisher: "  v-notch publisher ".to_owned(),
             is_chain_valid: true,
         };
         assert!(
