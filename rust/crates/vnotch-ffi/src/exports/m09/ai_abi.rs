@@ -20,7 +20,7 @@ static SPOTLIGHT_AI_CLIENTS: ImmortalRegistry<SpotlightAiClient> = ImmortalRegis
 
 /// Creates a persistent [`SpotlightAiClient`] bound to `session`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_ai_create(session: i64, out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_handle)?;
@@ -33,7 +33,7 @@ pub extern "system" fn vn_spotlight_ai_create(session: i64, out_handle: *mut i64
 
 /// Destroys a [`SpotlightAiClient`] handle.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_ai_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if SPOTLIGHT_AI_CLIENTS.remove(handle) {
@@ -46,7 +46,7 @@ pub extern "system" fn vn_spotlight_ai_destroy(handle: i64) -> i32 {
 
 /// Starts an asynchronous SSE streaming AI request and writes its `request_id`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_ai_start_stream(
     handle: i64,
     req_json_utf8: *const u8,
@@ -66,7 +66,7 @@ pub extern "system" fn vn_spotlight_ai_start_stream(
 
 /// Cancels an active SSE streaming request by `request_id`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_ai_cancel_stream(handle: i64, request_id: u64) -> i32 {
     ffi_guard(|| {
         let client = SPOTLIGHT_AI_CLIENTS
@@ -82,7 +82,7 @@ pub extern "system" fn vn_spotlight_ai_cancel_stream(handle: i64, request_id: u6
 
 /// Executes a blocking non-streaming AI request and returns UTF-8 JSON `{ text, usage }`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_ai_send_once(
     handle: i64,
     req_json_utf8: *const u8,
@@ -103,7 +103,7 @@ pub extern "system" fn vn_spotlight_ai_send_once(
 
 /// Queries the `DeepSeek` account balance using `api_key_utf8`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_ai_get_balance(
     handle: i64,
     api_key_utf8: *const u8,
@@ -124,7 +124,7 @@ pub extern "system" fn vn_spotlight_ai_get_balance(
 
 /// Prunes a JSON array of [`SpotlightAiMessage`]s to the `21`-message / `64,000`-char request window.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_ai_prune_context(
     messages_json_utf8: *const u8,
     json_len: u32,
@@ -144,7 +144,7 @@ pub extern "system" fn vn_spotlight_ai_prune_context(
 
 /// Formats an AI model display name (`SpotlightAiModelName.Format`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_ai_format_model_name(
     req: *const VnSpotlightModelFormatReq,
     out_name_utf8: *mut VnOwnedBytes,

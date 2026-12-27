@@ -455,7 +455,7 @@ impl CrossAdapterOutput {
     fn initialize(
         &mut self,
         renderer: &ID3D11Device,
-        presenter: &IDirect3DDevice9Ex,
+        presenter: Option<&IDirect3DDevice9Ex>,
         output: &D3D11_TEXTURE2D_DESC,
     ) -> windows::core::Result<()> {
         let desc = D3D11_TEXTURE2D_DESC {
@@ -465,17 +465,19 @@ impl CrossAdapterOutput {
             ..*output
         };
         let (mut readback, mut upload) = (None, None);
-        // SAFETY: creates staging texture and systemmem D3D9 surface for cross-adapter transfer.
+        // SAFETY: the staging texture uses the output's dimensions and BGRA format.
         unsafe {
             renderer.CreateTexture2D(&raw const desc, None, Some(&raw mut readback))?;
-            presenter.CreateOffscreenPlainSurface(
-                desc.Width,
-                desc.Height,
-                D3DFMT_A8R8G8B8,
-                D3DPOOL_SYSTEMMEM,
-                &raw mut upload,
-                core::ptr::null_mut(),
-            )?;
+            if let Some(presenter) = presenter {
+                presenter.CreateOffscreenPlainSurface(
+                    desc.Width,
+                    desc.Height,
+                    D3DFMT_A8R8G8B8,
+                    D3DPOOL_SYSTEMMEM,
+                    &raw mut upload,
+                    core::ptr::null_mut(),
+                )?;
+            }
         }
         self.readback = readback;
         self.upload = upload;
@@ -498,13 +500,12 @@ impl CrossAdapterOutput {
         }
     }
 
-    fn present(
+    fn with_readback(
         &self,
-        (context, presenter): (&ID3D11DeviceContext, &IDirect3DDevice9Ex),
-        destination: &IDirect3DSurface9,
-        region: RECT,
+        context: &ID3D11DeviceContext,
+        copy: impl FnOnce(&D3D11_MAPPED_SUBRESOURCE) -> HRESULT,
     ) -> HRESULT {
-        let (Some(rb), Some(up)) = (self.readback.as_ref(), self.upload.as_ref()) else {
+        let Some(rb) = &self.readback else {
             return E_FAIL;
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -525,12 +526,23 @@ impl CrossAdapterOutput {
                 err.code()
             };
         }
-        let copy_hr = copy_mapped_to_d3d9(up, &mapped, region);
-        // SAFETY: always pairs `Map` above.
-        unsafe {
-            context.Unmap(rb, 0);
-        }
-        if copy_hr.is_err() {
+        let result = copy(&mapped);
+        // SAFETY: the callback has returned and the staging texture is still mapped.
+        unsafe { context.Unmap(rb, 0) };
+        result
+    }
+
+    fn present(
+        &self,
+        (context, presenter): (&ID3D11DeviceContext, &IDirect3DDevice9Ex),
+        destination: &IDirect3DSurface9,
+        region: RECT,
+    ) -> HRESULT {
+        let Some(up) = &self.upload else {
+            return E_FAIL;
+        };
+        let copy_hr = self.with_readback(context, |mapped| copy_mapped_to_d3d9(up, mapped, region));
+        if copy_hr != S_OK {
             return copy_hr;
         }
         let origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
@@ -538,6 +550,66 @@ impl CrossAdapterOutput {
         unsafe { presenter.UpdateSurface(up, &raw const region, destination, &raw const origin) }
             .into()
     }
+}
+
+/// # Safety
+/// The staging resource must remain mapped for this call and contain the requested crop.
+unsafe fn copy_mapped_rows(
+    mapped: &D3D11_MAPPED_SUBRESOURCE,
+    pixels: &mut [u8],
+    row_bytes: usize,
+    rows: usize,
+) -> HRESULT {
+    let pitch = mapped.RowPitch as usize;
+    if mapped.pData.is_null()
+        || pitch < row_bytes
+        || pitch
+            .checked_mul(rows)
+            .is_none_or(|bytes| isize::try_from(bytes).is_err())
+    {
+        return E_FAIL;
+    }
+    for (index, row) in pixels.chunks_exact_mut(row_bytes).take(rows).enumerate() {
+        // SAFETY: each read lies within one mapped row and excludes pitch padding.
+        let source = unsafe {
+            std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(index * pitch), row_bytes)
+        };
+        row.copy_from_slice(source);
+    }
+    S_OK
+}
+
+fn validated_d3d9_copy_layout(
+    mapped: &D3D11_MAPPED_SUBRESOURCE,
+    locked: &D3DLOCKED_RECT,
+    region: RECT,
+) -> Option<(usize, usize, usize, usize)> {
+    let width = region.right.checked_sub(region.left)?;
+    let rows_i32 = region.bottom.checked_sub(region.top)?;
+    if width <= 0
+        || rows_i32 <= 0
+        || mapped.pData.is_null()
+        || locked.pBits.is_null()
+        || locked.Pitch <= 0
+    {
+        return None;
+    }
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
+    let rows = usize::try_from(rows_i32).ok()?;
+    let src_pitch = usize::try_from(mapped.RowPitch).ok()?;
+    let dst_pitch = usize::try_from(locked.Pitch).ok()?;
+    if src_pitch < row_bytes
+        || dst_pitch < row_bytes
+        || src_pitch
+            .checked_mul(rows)
+            .is_none_or(|bytes| isize::try_from(bytes).is_err())
+        || dst_pitch
+            .checked_mul(rows)
+            .is_none_or(|bytes| isize::try_from(bytes).is_err())
+    {
+        return None;
+    }
+    Some((row_bytes, rows, src_pitch, dst_pitch))
 }
 
 fn copy_mapped_to_d3d9(
@@ -551,15 +623,21 @@ fn copy_mapped_to_d3d9(
     if let Err(err) = lock_res {
         return err.code();
     }
-    let row_bytes = usize::try_from(region.right).unwrap_or(0) * 4;
-    let rows = usize::try_from(region.bottom).unwrap_or(0);
-    // SAFETY: `mapped.pData` and `locked.pBits` cover at least `rows` rows of `row_bytes`.
+    let Some((row_bytes, rows, src_pitch, dst_pitch)) =
+        validated_d3d9_copy_layout(mapped, &locked, region)
+    else {
+        // SAFETY: `LockRect` succeeded above; release the lock before failing.
+        let _ = unsafe { up.UnlockRect() };
+        return E_FAIL;
+    };
+    // SAFETY: `validated_d3d9_copy_layout` verified non-null pointers, positive bounds,
+    // `src_pitch`/`dst_pitch >= row_bytes`, and `isize`-bounded row offsets across `rows`.
     unsafe {
         let src_base = mapped.pData.cast::<u8>();
         let dst_base = locked.pBits.cast::<u8>();
         for y in 0..rows {
-            let s = src_base.add(y * usize::try_from(mapped.RowPitch).unwrap_or(0));
-            let d = dst_base.add(y * usize::try_from(locked.Pitch).unwrap_or(0));
+            let s = src_base.add(y * src_pitch);
+            let d = dst_base.add(y * dst_pitch);
             core::ptr::copy_nonoverlapping(s, d, row_bytes);
         }
         up.UnlockRect().into()
@@ -591,6 +669,10 @@ struct WindowBackdropGpu {
     after_pixel_upload: i64,
     retry_at_ms: u64,
     ineligible_since_ms: u64,
+    enum_state: Option<LayerEnumState>,
+    snap_scratch: Vec<LayerSnapshot>,
+    regions_scratch: Vec<TextureRegion>,
+    hits_scratch: Vec<RECT>,
 }
 
 fn create_occlusion_query(device: &ID3D11Device) -> windows::core::Result<ID3D11Query> {
@@ -635,6 +717,10 @@ impl WindowBackdropGpu {
             after_pixel_upload: 0,
             retry_at_ms: 0,
             ineligible_since_ms: 0,
+            enum_state: None,
+            snap_scratch: Vec::with_capacity(4),
+            regions_scratch: Vec::with_capacity(4),
+            hits_scratch: Vec::with_capacity(4),
         })
     }
 
@@ -888,7 +974,7 @@ pub struct GpuGlass {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     context1: Option<ID3D11DeviceContext1>,
-    presentation_device: IDirect3DDevice9Ex,
+    presentation_device: Option<IDirect3DDevice9Ex>,
     adapter: IDXGIAdapter1,
     adapter_name: String,
     constants: ID3D11Buffer,
@@ -934,6 +1020,46 @@ impl GpuGlass {
         render_luid: LUID,
     ) -> windows::core::Result<Self> {
         let (adapter, separate) = resolve_dxgi_adapter(device9, render_luid)?;
+        Self::on_adapter(adapter, Some(device9), (width, height), separate)
+    }
+
+    /// Create a D3D11 lens for a layered window on the adapter driving its monitor.
+    /// The worker reads the result through a pooled staging texture.
+    ///
+    /// # Errors
+    /// Returns a DXGI or D3D11 error if the display or renderer is unavailable.
+    pub fn for_layered_window(hwnd: isize) -> windows::core::Result<Self> {
+        // SAFETY: monitor lookup accepts a null window for the primary display.
+        let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) };
+        // SAFETY: DXGI creates an owned factory and returns owned adapter and output references.
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }?;
+        for index in 0.. {
+            // SAFETY: enumeration returns an error at the end of the adapter list.
+            let adapter = unsafe { factory.EnumAdapters1(index) }?;
+            for output_index in 0.. {
+                // SAFETY: output is owned by the selected adapter.
+                let Ok(output) = (unsafe { adapter.EnumOutputs(output_index) }) else {
+                    break;
+                };
+                // SAFETY: DXGI fills its own output description.
+                if let Ok(desc) = unsafe { output.GetDesc() }
+                    && desc.AttachedToDesktop.as_bool()
+                    && desc.Monitor == monitor
+                {
+                    // Match the controller's maximum 4096px region plus two 160px margins.
+                    return Self::on_adapter(adapter, None, (4416, 4416), true);
+                }
+            }
+        }
+        Err(E_FAIL.into())
+    }
+
+    fn on_adapter(
+        adapter: IDXGIAdapter1,
+        device9: Option<&IDirect3DDevice9Ex>,
+        (width, height): (i32, i32),
+        separate: bool,
+    ) -> windows::core::Result<Self> {
         // SAFETY: reads `DXGI_ADAPTER_DESC1` for adapter display name.
         let adapter_desc = unsafe { adapter.GetDesc1() }?;
         let adapter_name = utf16_z_to_string(&adapter_desc.Description);
@@ -945,7 +1071,7 @@ impl GpuGlass {
             try_create_fence(&shared.device, &shared.context);
         let context1 = shared.context.cast::<ID3D11DeviceContext1>().ok();
         Ok(Self::from_parts(
-            (device9.clone(), adapter, adapter_name, shared, context1),
+            (device9.cloned(), adapter, adapter_name, shared, context1),
             (output, cross_adapter, constants, completed),
             (
                 fence_context,
@@ -959,7 +1085,7 @@ impl GpuGlass {
 
     fn from_parts(
         dev: (
-            IDirect3DDevice9Ex,
+            Option<IDirect3DDevice9Ex>,
             IDXGIAdapter1,
             String,
             Arc<GlassDevice>,
@@ -999,7 +1125,11 @@ impl GpuGlass {
     fn empty_with_devices(
         shared_device: Arc<GlassDevice>,
         context1: Option<ID3D11DeviceContext1>,
-        (presentation_device, adapter, adapter_name): (IDirect3DDevice9Ex, IDXGIAdapter1, String),
+        (presentation_device, adapter, adapter_name): (
+            Option<IDirect3DDevice9Ex>,
+            IDXGIAdapter1,
+            String,
+        ),
         (output, cross_adapter, constants, completed): (
             [SharedTarget; 3],
             CrossAdapterOutput,
@@ -1183,6 +1313,11 @@ impl GpuGlass {
 
     /// Uploads caller BGRA pixels (`stride` bytes/row) and runs Dual-Kawase + refraction.
     pub fn render_pixels(&mut self, frame: &GpuFrame, pixels: &[u8], stride: usize) -> i32 {
+        if !frame.is_valid_for(self.width, self.height)
+            || !valid_bgra_layout(frame.width, frame.height, stride, pixels.len())
+        {
+            return E_FAIL.0;
+        }
         let cmds = Arc::clone(&self.shared_device);
         let _guard = cmds.commands.lock();
         if self.state.has(FrameRenderState::PENDING) {
@@ -1428,19 +1563,47 @@ impl GpuGlass {
         }
     }
 
+    /// Copy a completed top-left crop to tightly packed BGRA bytes for a layered window.
+    /// Returns `S_FALSE` if the worker should retry later, without blocking the UI.
+    pub fn read_bgra(&mut self, width: i32, height: i32, pixels: &mut [u8]) -> i32 {
+        let ready = self.completion_ready();
+        if ready != S_OK.0 {
+            return ready;
+        }
+        let row_bytes = (width.cast_unsigned() as usize).saturating_mul(4);
+        if self.presentation_device.is_some()
+            || width > self.track.pending_w
+            || height > self.track.pending_h
+            || !valid_bgra_layout(width, height, row_bytes, pixels.len())
+        {
+            return E_FAIL.0;
+        }
+        let rows = height.cast_unsigned() as usize;
+        let _guard = self.shared_device.commands.lock();
+        let hr = self.cross_adapter.with_readback(&self.context, |mapped| {
+            // SAFETY: the completed copy covers the pending rectangle and both
+            // crop dimensions and destination size were checked above.
+            unsafe { copy_mapped_rows(mapped, pixels, row_bytes, rows) }
+        });
+        if hr == S_OK {
+            self.state.set(FrameRenderState::PENDING, false);
+        }
+        hr.0
+    }
+
     /// Copies a completed D3D11 rendered frame onto the caller's D3D9 surface.
     pub fn present_ready(&mut self, destination: &IDirect3DSurface9) -> i32 {
         let ready = self.completion_ready();
         if ready != S_OK.0 {
             return ready;
         }
+        let Some(presenter) = self.presentation_device.as_ref() else {
+            return E_FAIL.0;
+        };
         let region = self.present_region();
         if self.track.presented_w == 0 || self.track.presented_h == 0 {
             // SAFETY: clears the D3D9 render target before the first sub-rect copy.
-            let _ = unsafe {
-                self.presentation_device
-                    .ColorFill(destination, core::ptr::null(), 0)
-            };
+            let _ = unsafe { presenter.ColorFill(destination, core::ptr::null(), 0) };
         }
         if self.cross_adapter.readback.is_some() {
             return self.present_cross_adapter(destination, region);
@@ -1449,12 +1612,13 @@ impl GpuGlass {
     }
 
     fn present_cross_adapter(&mut self, destination: &IDirect3DSurface9, region: RECT) -> i32 {
+        let Some(presenter) = &self.presentation_device else {
+            return E_FAIL.0;
+        };
         let _guard = self.shared_device.commands.lock();
-        let hr = self.cross_adapter.present(
-            (&self.context, &self.presentation_device),
-            destination,
-            region,
-        );
+        let hr = self
+            .cross_adapter
+            .present((&self.context, presenter), destination, region);
         if hr == S_OK {
             self.track.presented_w = self.track.pending_w;
             self.track.presented_h = self.track.pending_h;
@@ -1468,9 +1632,12 @@ impl GpuGlass {
         let Some(ref src_surf) = target.surface9 else {
             return E_FAIL.0;
         };
+        let Some(presenter) = &self.presentation_device else {
+            return E_FAIL.0;
+        };
         // SAFETY: copies completed shared D3D9 surface to WPF's render target.
         if let Err(e) = unsafe {
-            self.presentation_device.StretchRect(
+            presenter.StretchRect(
                 src_surf,
                 &raw const region,
                 destination,
@@ -1828,8 +1995,14 @@ impl GpuGlass {
             return false;
         }
         ensure_mta();
-        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-            self.track.capture_result = DXGI_ERROR_UNSUPPORTED.0;
+        let borderless = request_borderless_once();
+        self.track.borderless_result = borderless.0;
+        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) || borderless.0 != 0 {
+            self.track.capture_result = if borderless.0 < 0 {
+                borderless.0
+            } else {
+                DXGI_ERROR_UNSUPPORTED.0
+            };
             return false;
         }
         self.reset_capture();
@@ -1880,14 +2053,7 @@ impl GpuGlass {
             let _ = pool.Close();
             return None;
         };
-        configure_capture_session(&session);
-        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
-            Duration: self.track.capture_interval_ticks,
-        });
-        self.track.borderless_result = request_borderless_once().0;
-        if session.StartCapture().is_err() {
-            let _ = session.Close();
-            let _ = pool.Close();
+        if !start_borderless_wgc_session(&session, &pool, self.track.capture_interval_ticks) {
             return None;
         }
         Some((cap_dev, item, pool, session, size))
@@ -2283,7 +2449,7 @@ impl GpuGlass {
             if self.output[0].cap_w < req_w || self.output[0].cap_h < req_h {
                 let (out, cross) = create_cross_adapter_output(
                     &self.device,
-                    &self.presentation_device,
+                    self.presentation_device.as_ref(),
                     req_w,
                     req_h,
                 )?;
@@ -2297,8 +2463,12 @@ impl GpuGlass {
             || self.output[idx].cap_h < req_h
             || self.output[idx].surface9.is_none()
         {
-            self.output[idx] =
-                create_shared_slot(&self.device, &self.presentation_device, req_w, req_h)?;
+            self.output[idx] = create_shared_slot(
+                &self.device,
+                self.presentation_device.as_ref().ok_or(E_FAIL)?,
+                req_w,
+                req_h,
+            )?;
         }
         Ok(())
     }
@@ -2571,53 +2741,55 @@ impl GpuGlass {
     }
 
     fn capture_windows_into_target(&mut self, frame: &GpuFrame) -> WindowCaptureOutcome {
-        if self.window_backdrop.is_none() {
+        let mut wb = if let Some(wb) = self.window_backdrop.take() {
+            wb
+        } else {
             let wake = self.window_frame_wake.0.0 as isize;
-            self.window_backdrop =
-                WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake).ok();
-        }
+            let Ok(wb) = WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake) else {
+                return WindowCaptureOutcome::Pending;
+            };
+            wb
+        };
         let area = RECT {
             left: frame.x,
             top: frame.y,
             right: frame.x + frame.width,
             bottom: frame.y + frame.height,
         };
-        let (eligible, snap) = enumerate_window_snapshot(area);
-        let Some(wb) = self.window_backdrop.as_mut() else {
-            return WindowCaptureOutcome::Pending;
-        };
+        let eligible =
+            enumerate_window_snapshot_into(area, &mut wb.enum_state, &mut wb.snap_scratch);
         let now = now_ms();
-        let Some((ready, mut changed)) = (now >= wb.retry_at_ms)
-            .then(|| update_wb_validation(wb, eligible, (area, &snap), now))
+        let snap = core::mem::take(&mut wb.snap_scratch);
+        let outcome = if let Some((ready, mut changed)) = (now >= wb.retry_at_ms)
+            .then(|| update_wb_validation(&mut wb, eligible, (area, &snap), now))
             .flatten()
-        else {
-            return WindowCaptureOutcome::Pending;
-        };
-        if ready
-            && self
-                .submit_window_composition(frame, area, (&snap, &mut changed))
-                .is_none()
+            && (!ready
+                || self
+                    .submit_window_composition(&mut wb, (frame, area), (&snap, &mut changed))
+                    .is_some())
         {
-            return WindowCaptureOutcome::Pending;
-        }
-        window_capture_outcome(self.window_backdrop.as_ref(), changed)
+            window_capture_outcome(Some(&wb), changed)
+        } else {
+            WindowCaptureOutcome::Pending
+        };
+        wb.snap_scratch = snap;
+        self.window_backdrop = Some(wb);
+        outcome
     }
 
     fn submit_window_composition(
         &mut self,
-        frame: &GpuFrame,
-        area: RECT,
+        wb: &mut WindowBackdropGpu,
+        (frame, area): (&GpuFrame, RECT),
         (snap, changed): (&[LayerSnapshot], &mut bool),
     ) -> Option<()> {
-        let mut wb = self.window_backdrop.take()?;
         let _ = wb.cache.bind_device(&self.device);
-        let Some((regions, hits, fresh)) = acquire_snapshot_regions(&mut wb, area, snap) else {
-            self.window_backdrop = Some(wb);
-            return None;
-        };
-        if (fresh || !wb.valid || wb.front_area != area || wb.front_layers != snap)
-            && !self.draw_window_layers(
-                &mut wb,
+        let fresh = acquire_snapshot_regions_into(wb, area, snap)?;
+        if fresh || !wb.valid || wb.front_area != area || wb.front_layers != snap {
+            let regions = core::mem::take(&mut wb.regions_scratch);
+            let hits = core::mem::take(&mut wb.hits_scratch);
+            let ok = self.draw_window_layers(
+                wb,
                 (frame, area),
                 (
                     WbLayerBatch {
@@ -2627,12 +2799,16 @@ impl GpuGlass {
                     },
                     &mut WbStatus { fresh, changed },
                 ),
-            )
-        {
-            self.window_backdrop = Some(wb);
-            return None;
+            );
+            wb.regions_scratch = regions;
+            wb.hits_scratch = hits;
+            wb.regions_scratch.clear();
+            if !ok {
+                return None;
+            }
+        } else {
+            wb.regions_scratch.clear();
         }
-        self.window_backdrop = Some(wb);
         Some(())
     }
 
@@ -2653,7 +2829,8 @@ impl GpuGlass {
             }
         }
         self.rasterize_wb_layers(wb, area, (batch.regions, batch.hits));
-        wb.pending_layers = batch.snap.to_vec();
+        wb.pending_layers.clear();
+        wb.pending_layers.extend_from_slice(batch.snap);
         wb.pending_area = area;
         wb.pending = true;
         wb.pending_current = true;
@@ -2807,15 +2984,25 @@ fn compute_pyramid_active_dims(fw: u32, fh: u32, levels: usize) -> ([u32; 6], [u
     (active_w, active_h)
 }
 
-fn enumerate_window_snapshot(area: RECT) -> (bool, Vec<LayerSnapshot>) {
+fn enumerate_window_snapshot_into(
+    area: RECT,
+    slot: &mut Option<LayerEnumState>,
+    snap: &mut Vec<LayerSnapshot>,
+) -> bool {
     let sys_area = windows_sys::Win32::Foundation::RECT {
         left: area.left,
         top: area.top,
         right: area.right,
         bottom: area.bottom,
     };
-    let mut states = LayerEnumState::new(sys_area, true);
-    collect_layers(&mut states);
+    let states = match slot {
+        Some(existing) => {
+            existing.reset(sys_area);
+            existing
+        }
+        None => slot.insert(LayerEnumState::new(sys_area, true)),
+    };
+    collect_layers(states);
     let eligible = states.is_fully_covered() && states.layers.len() <= 4;
     let to_rect = |r: windows_sys::Win32::Foundation::RECT| RECT {
         left: r.left,
@@ -2823,20 +3010,17 @@ fn enumerate_window_snapshot(area: RECT) -> (bool, Vec<LayerSnapshot>) {
         right: r.right,
         bottom: r.bottom,
     };
-    let snap = states
-        .layers
-        .iter()
-        .map(|l| {
-            (
-                l.hwnd,
-                l.pid,
-                l.thread,
-                to_rect(l.window),
-                to_rect(l.visible),
-            )
-        })
-        .collect();
-    (eligible, snap)
+    snap.clear();
+    snap.extend(states.layers.iter().map(|l| {
+        (
+            l.hwnd,
+            l.pid,
+            l.thread,
+            to_rect(l.window),
+            to_rect(l.visible),
+        )
+    }));
+    eligible
 }
 
 fn update_wb_validation(
@@ -2877,13 +3061,13 @@ fn update_wb_validation(
     Some((ready, changed))
 }
 
-fn acquire_snapshot_regions(
+fn acquire_snapshot_regions_into(
     wb: &mut WindowBackdropGpu,
     area: RECT,
     snap: &[LayerSnapshot],
-) -> Option<(Vec<TextureRegion>, Vec<RECT>, bool)> {
-    let mut regions = Vec::with_capacity(snap.len());
-    let mut hits = Vec::with_capacity(snap.len());
+) -> Option<bool> {
+    wb.regions_scratch.clear();
+    wb.hits_scratch.clear();
     let mut fresh = false;
     for &(hwnd, _, _, win_rc, vis_rc) in snap {
         let mut hit = RECT::default();
@@ -2895,15 +3079,16 @@ fn acquire_snapshot_regions(
             wb.cache
                 .acquire_texture(hwnd, (hit, vis_rc, win_rc), wb.after_pixel_upload)
         else {
+            wb.regions_scratch.clear();
             wb.valid = false;
             wb.retry_at_ms = now_ms() + if wb.cache.has_window(hwnd) { 0 } else { 1000 };
             return None;
         };
         fresh |= reg.fresh;
-        regions.push(reg);
-        hits.push(hit);
+        wb.regions_scratch.push(reg);
+        wb.hits_scratch.push(hit);
     }
-    Some((regions, hits, fresh))
+    Some(fresh)
 }
 
 fn finish_wb_validation(
@@ -2990,7 +3175,7 @@ fn resolve_dxgi_adapter(
 
 fn create_output_targets(
     device: &ID3D11Device,
-    device9: &IDirect3DDevice9Ex,
+    device9: Option<&IDirect3DDevice9Ex>,
     dims: (i32, i32),
     separate: bool,
 ) -> windows::core::Result<([SharedTarget; 3], CrossAdapterOutput)> {
@@ -3007,13 +3192,13 @@ fn create_output_targets(
         return create_cross_adapter_output(device, device9, init_w, init_h);
     }
     let mut output: [SharedTarget; 3] = Default::default();
-    output[0] = create_shared_slot(device, device9, init_w, init_h)?;
+    output[0] = create_shared_slot(device, device9.ok_or(E_FAIL)?, init_w, init_h)?;
     Ok((output, CrossAdapterOutput::default()))
 }
 
 fn create_cross_adapter_output(
     device: &ID3D11Device,
-    device9: &IDirect3DDevice9Ex,
+    device9: Option<&IDirect3DDevice9Ex>,
     w: u32,
     h: u32,
 ) -> windows::core::Result<([SharedTarget; 3], CrossAdapterOutput)> {
@@ -3180,6 +3365,27 @@ fn duplicate_dxgi_output(
     }
 }
 
+fn start_borderless_wgc_session(
+    session: &GraphicsCaptureSession,
+    pool: &Direct3D11CaptureFramePool,
+    interval_ticks: i64,
+) -> bool {
+    if !configure_capture_session(session) {
+        let _ = session.Close();
+        let _ = pool.Close();
+        return false;
+    }
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
+        Duration: interval_ticks,
+    });
+    if session.StartCapture().is_err() {
+        let _ = session.Close();
+        let _ = pool.Close();
+        return false;
+    }
+    true
+}
+
 fn drain_wgc_monitor_pool(pool: &Direct3D11CaptureFramePool) -> Option<Direct3D11CaptureFrame> {
     let mut frame = pool.TryGetNextFrame().ok()?;
     for _ in 0..3 {
@@ -3293,6 +3499,22 @@ const fn frame_geom_changed(a: &GpuFrame, b: &GpuFrame) -> bool {
         || a.blur.to_bits() != b.blur.to_bits()
 }
 
+fn valid_bgra_layout(width: i32, height: i32, stride: usize, len: usize) -> bool {
+    let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
+        return false;
+    };
+    let Some(row) = w.checked_mul(4) else {
+        return false;
+    };
+    row > 0
+        && h > 0
+        && stride >= row
+        && stride
+            .checked_mul(h - 1)
+            .and_then(|start| start.checked_add(row))
+            .is_some_and(|required| required <= len)
+}
+
 fn hash_pixel_rows(pixels: &[u8], width: i32, height: i32, stride: usize) -> u64 {
     let (Ok(wu), Ok(hu)) = (usize::try_from(width), usize::try_from(height)) else {
         return 0;
@@ -3351,7 +3573,47 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_present_region;
+    use super::{
+        D3D11_MAPPED_SUBRESOURCE, E_FAIL, S_OK, compute_present_region, copy_mapped_rows,
+        valid_bgra_layout,
+    };
+
+    #[test]
+    fn readback_skips_row_padding_and_leaves_the_remaining_buffer_untouched() {
+        let mut source = [
+            1_u8, 2, 3, 4, 255, 255, 255, 255, 5, 6, 7, 8, 255, 255, 255, 255,
+        ];
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: source.as_mut_ptr().cast(),
+            RowPitch: 8,
+            DepthPitch: 16,
+        };
+        let mut output = [0_u8; 12];
+        assert_eq!(
+            // SAFETY: source owns two complete pitched rows throughout the copy.
+            unsafe { copy_mapped_rows(&mapped, &mut output, 4, 2) },
+            S_OK
+        );
+        assert_eq!(output, [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]);
+
+        mapped.RowPitch = 3;
+        assert_eq!(
+            // SAFETY: the shorter pitch still lies within source and must fail before copying.
+            unsafe { copy_mapped_rows(&mapped, &mut output, 4, 2) },
+            E_FAIL
+        );
+    }
+
+    #[test]
+    fn bgra_layout_accepts_padded_rows_and_rejects_short_buffers() {
+        assert!(valid_bgra_layout(3, 2, 16, 28));
+        assert!(valid_bgra_layout(3, 2, 12, 24));
+        assert!(!valid_bgra_layout(3, 2, 16, 27));
+        assert!(!valid_bgra_layout(3, 2, 11, 30));
+        assert!(!valid_bgra_layout(0, 2, 12, 24));
+        assert!(!valid_bgra_layout(3, -1, 12, 24));
+        assert!(!valid_bgra_layout(3, 2, usize::MAX, usize::MAX));
+    }
 
     #[test]
     fn present_region_bounds_first_frame_shrink_and_oversized_requests() {

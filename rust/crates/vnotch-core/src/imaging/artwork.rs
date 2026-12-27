@@ -752,6 +752,60 @@ fn select_spaced_candidates(sorted: &[CandidateScore], limit: usize) -> ([i32; 8
     (selected, count)
 }
 
+struct EdgeSupportCache {
+    position: i32,
+    prefix: Vec<i32>,
+}
+
+// Quad scoring reuses each candidate edge across many combinations. Prefix sums
+// keep each variable-span support lookup constant-time instead of rescanning pixels.
+fn build_edge_support_cache(
+    sample: FrameSample<'_>,
+    positions: &[i32],
+    axis: (bool, i32),
+    contrast: FrameContrast,
+) -> Vec<EdgeSupportCache> {
+    let (is_row, direction) = axis;
+    let across = if is_row {
+        sample.dims[0]
+    } else {
+        sample.dims[1]
+    };
+    let capacity = usize::try_from(across).unwrap_or(0).saturating_add(1);
+    positions
+        .iter()
+        .map(|&position| {
+            let mut prefix = Vec::with_capacity(capacity);
+            prefix.push(0);
+            let mut supported = 0;
+            for p in 0..across {
+                supported += i32::from(edge_pixel_supported(
+                    sample,
+                    (position, is_row, direction),
+                    p,
+                    contrast,
+                ));
+                prefix.push(supported);
+            }
+            EdgeSupportCache { position, prefix }
+        })
+        .collect()
+}
+
+fn cached_edge_support(prefix: &[i32], span: [i32; 2]) -> f64 {
+    let [start, end] = span;
+    if end <= start {
+        return 0.0;
+    }
+    let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+        return 0.0;
+    };
+    let Some((&start_count, &end_count)) = prefix.get(start).zip(prefix.get(end)) else {
+        return 0.0;
+    };
+    f64::from(end_count - start_count) / f64::from(span[1] - span[0])
+}
+
 fn detect_dark_textured_frame_core(
     pixels: &[u8],
     sample_dims: [i32; 2],
@@ -766,22 +820,46 @@ fn detect_dark_textured_frame_core(
     let (rights, n_rights) = find_edge_candidates(sample, false, -1, contrast);
     let (tops, n_tops) = find_edge_candidates(sample, true, 1, contrast);
     let (bottoms, n_bottoms) = find_edge_candidates(sample, true, -1, contrast);
+    let left_support = build_edge_support_cache(sample, &lefts[..n_lefts], (false, 1), contrast);
+    let right_support =
+        build_edge_support_cache(sample, &rights[..n_rights], (false, -1), contrast);
+    let top_support = build_edge_support_cache(sample, &tops[..n_tops], (true, 1), contrast);
+    let bottom_support =
+        build_edge_support_cache(sample, &bottoms[..n_bottoms], (true, -1), contrast);
     let dims = [
         sample_dims[0],
         sample_dims[1],
         source_dims[0],
         source_dims[1],
     ];
+    best_dark_frame_quad(
+        pixels,
+        dims,
+        contrast,
+        [&left_support, &right_support, &top_support, &bottom_support],
+    )
+}
 
+fn best_dark_frame_quad(
+    pixels: &[u8],
+    dims: [i32; 4],
+    contrast: FrameContrast,
+    support: [&[EdgeSupportCache]; 4],
+) -> Option<CoreRect> {
+    let [left_support, right_support, top_support, bottom_support] = support;
     let mut best_score = 0.0f64;
     let mut best_rect: Option<CoreRect> = None;
-    for &left in &lefts[..n_lefts] {
-        for &right in &rights[..n_rights] {
-            for &top in &tops[..n_tops] {
-                for &bottom in &bottoms[..n_bottoms] {
-                    if let Some((score, rect)) =
-                        score_dark_frame_quad(pixels, dims, [left, right, top, bottom], contrast)
-                        && score > best_score
+    for left in left_support {
+        for right in right_support {
+            for top in top_support {
+                for bottom in bottom_support {
+                    let quad = [left.position, right.position, top.position, bottom.position];
+                    if let Some((score, rect)) = score_dark_frame_quad(
+                        pixels,
+                        (dims, quad),
+                        contrast,
+                        [&left.prefix, &right.prefix, &top.prefix, &bottom.prefix],
+                    ) && score > best_score
                     {
                         best_score = score;
                         best_rect = Some(rect);
@@ -795,10 +873,11 @@ fn detect_dark_textured_frame_core(
 
 fn score_dark_frame_quad(
     pixels: &[u8],
-    dims: [i32; 4],
-    quad: [i32; 4],
+    geometry: ([i32; 4], [i32; 4]),
     contrast: FrameContrast,
+    support_prefixes: [&[i32]; 4],
 ) -> Option<(f64, CoreRect)> {
+    let (dims, quad) = geometry;
     let [w, h, _, _] = dims;
     let [left, right, top, bottom] = quad;
     let (cw, ch) = (right - left, bottom - top);
@@ -810,7 +889,7 @@ fn score_dark_frame_quad(
         pixels,
         dims: [w, h],
     };
-    let (minimum_support, average_support) = quad_edge_support(sample, quad, contrast);
+    let (minimum_support, average_support) = quad_edge_support(support_prefixes, quad);
     let min_support = if contrast == FrameContrast::ColorBoundary {
         0.65
     } else {
@@ -849,16 +928,12 @@ fn valid_dark_frame_size(size: [i32; 2], sample_dims: [i32; 2], contrast: FrameC
         && f64::from(ch) >= f64::from(h) * 0.45
 }
 
-fn quad_edge_support(
-    sample: FrameSample<'_>,
-    quad: [i32; 4],
-    contrast: FrameContrast,
-) -> (f64, f64) {
+fn quad_edge_support(support_prefixes: [&[i32]; 4], quad: [i32; 4]) -> (f64, f64) {
     let [left, right, top, bottom] = quad;
-    let s_left = edge_support(sample, (left, false, 1), [top + 3, bottom - 3], contrast);
-    let s_right = edge_support(sample, (right, false, -1), [top + 3, bottom - 3], contrast);
-    let s_top = edge_support(sample, (top, true, 1), [left + 3, right - 3], contrast);
-    let s_bottom = edge_support(sample, (bottom, true, -1), [left + 3, right - 3], contrast);
+    let s_left = cached_edge_support(support_prefixes[0], [top + 3, bottom - 3]);
+    let s_right = cached_edge_support(support_prefixes[1], [top + 3, bottom - 3]);
+    let s_top = cached_edge_support(support_prefixes[2], [left + 3, right - 3]);
+    let s_bottom = cached_edge_support(support_prefixes[3], [left + 3, right - 3]);
     let average_support = (s_left + s_right + s_top + s_bottom) * 0.25;
     (
         s_left.min(s_right).min(s_top.min(s_bottom)),

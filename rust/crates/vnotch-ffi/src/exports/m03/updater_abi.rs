@@ -13,7 +13,9 @@ use super::pods::{
     VnAuthenticodeVerifyRequest, VnHashCompareRequest, VnManifestVerifyRequest,
     VnVersionCompareRequest, read_byte_slice, read_utf8_slice, write_owned_bytes, write_owned_json,
 };
-use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::abi::{
+    VnOwnedBytes, VnStatus, ensure_aligned_out, ffi_guard, read_aligned, write_aligned,
+};
 use crate::handles::HandleRegistry;
 pub(crate) use crate::sys::m03::build_changelog_page_url;
 use crate::sys::m03::{
@@ -47,7 +49,7 @@ struct ManifestContextJson {
 }
 
 /// Creates an `UpdaterHandle` (`vn_updater_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `config_json` and `out_updater` inside ffi_guard"
@@ -59,9 +61,7 @@ pub extern "system" fn vn_updater_create(
     out_updater: *mut i64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_updater.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_updater)?;
         // SAFETY: Caller guarantees `(config_json, json_len)` is valid UTF-8.
         let cfg_str = unsafe { read_utf8_slice(config_json, json_len)? };
         let cfg: UpdaterConfig = if cfg_str.trim().is_empty() {
@@ -78,16 +78,13 @@ pub extern "system" fn vn_updater_create(
         })
         .map_err(|e| VnStatus::from(&e))?;
         let handle = UPDATERS.insert(host).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_updater` verified non-null.
-        unsafe {
-            ptr::write(out_updater, handle);
-        }
-        Ok(())
+        // SAFETY: `out_updater` was validated non-null and aligned above.
+        unsafe { write_aligned(out_updater, handle) }
     })
 }
 
 /// Destroys an `UpdaterHandle` (`vn_updater_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_updater_destroy(updater: i64) -> i32 {
     ffi_guard(|| {
         if UPDATERS.remove(updater) {
@@ -99,7 +96,7 @@ pub extern "system" fn vn_updater_destroy(updater: i64) -> i32 {
 }
 
 /// Starts an async GitHub Atom check job (`vn_updater_check_async`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_job_id` non-null inside ffi_guard"
@@ -110,9 +107,7 @@ pub extern "system" fn vn_updater_check_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_job_id)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let job_id = host.start_check_async(UpdateCheckRequest {
             current_version: host.current_version().to_owned(),
@@ -122,16 +117,13 @@ pub extern "system" fn vn_updater_check_async(
             force_refresh: (flags & 2) != 0,
             use_feed_cache: true,
         });
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe {
-            ptr::write(out_job_id, job_id);
-        }
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }
 
 /// Starts an async GitHub Releases REST API page fetch (`vn_updater_get_changelog_page_async`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_job_id` non-null inside ffi_guard"
@@ -142,22 +134,20 @@ pub extern "system" fn vn_updater_get_changelog_page_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() || page == 0 {
+        ensure_aligned_out(out_job_id)?;
+        if page == 0 {
             return Err(VnStatus::InvalidArg);
         }
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let url = build_changelog_page_url(page);
         let job_id = host.start_changelog_page_async(page, url);
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe {
-            ptr::write(out_job_id, job_id);
-        }
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }
 
 /// Merges a fetched release page into `ChangelogMergeState` (`vn_updater_changelog_snapshot`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req_json` and `out_snapshot_json` inside ffi_guard"
@@ -184,7 +174,7 @@ pub extern "system" fn vn_updater_changelog_snapshot(
 }
 
 /// Starts an async download + SHA-256 + ECDSA + Authenticode job (`vn_updater_download_and_verify_async`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `update_info_json` and `out_job_id` inside ffi_guard"
@@ -196,25 +186,20 @@ pub extern "system" fn vn_updater_download_and_verify_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_job_id)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: Caller passes UTF-8 JSON `(update_info_json, json_len)`.
         let json_str = unsafe { read_utf8_slice(update_info_json, json_len)? };
         let req: DownloadVerifyRequest =
             serde_json::from_str(json_str).map_err(|_| VnStatus::InvalidArg)?;
         let job_id = host.start_download_and_verify_async(req);
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe {
-            ptr::write(out_job_id, job_id);
-        }
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }
 
 /// Releases the locked file handle on a verified installer (`vn_updater_release_installer`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_updater_release_installer(updater: i64, job_id: u64) -> i32 {
     ffi_guard(|| {
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
@@ -227,7 +212,7 @@ pub extern "system" fn vn_updater_release_installer(updater: i64, job_id: u64) -
 }
 
 /// Cancels an active async updater job (`vn_updater_cancel`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_updater_cancel(updater: i64, job_id: u64) -> i32 {
     ffi_guard(|| {
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
@@ -240,7 +225,7 @@ pub extern "system" fn vn_updater_cancel(updater: i64, job_id: u64) -> i32 {
 }
 
 /// Drains up to `max_events` queued updater notifications as JSON (`vn_updater_poll_events`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_events_json` non-null inside ffi_guard"
@@ -262,7 +247,7 @@ pub extern "system" fn vn_updater_poll_events(
 }
 
 /// Synchronously verifies an ECDSA P-256 signed release manifest (`vn_updater_verify_manifest`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, slice pointers, and `out_manifest_json` inside ffi_guard"
@@ -272,11 +257,9 @@ pub extern "system" fn vn_updater_verify_manifest(
     out_manifest_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_manifest_json.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_manifest_json)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes valid byte/UTF-8 slices described by `r`.
         let payload = unsafe { read_byte_slice(r.payload, r.payload_len)? };
         // SAFETY: Same lifetime/readability guarantee for signature slice.
@@ -306,7 +289,7 @@ pub extern "system" fn vn_updater_verify_manifest(
 }
 
 /// Verifies Authenticode signature + allowlist policy (`vn_updater_verify_authenticode`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, `out_trusted`, and `out_reason_utf8` inside ffi_guard"
@@ -317,11 +300,10 @@ pub extern "system" fn vn_updater_verify_authenticode(
     out_reason_utf8: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_trusted.is_null() || out_reason_utf8.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_trusted)?;
+        ensure_aligned_out(out_reason_utf8)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes UTF-8 path and optional policy JSON.
         let path = unsafe { read_utf8_slice(r.path_utf8, r.path_len)? };
         // SAFETY: Optional policy UTF-8 JSON.
@@ -346,7 +328,7 @@ pub extern "system" fn vn_updater_verify_authenticode(
 }
 
 /// Statelessly checks Windows Authenticode trust for UTF-8 file path (`vn_update_verify_authenticode_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates UTF-8 path slice and `out_trusted` inside ffi_guard"
@@ -377,7 +359,7 @@ pub extern "system" fn vn_update_verify_authenticode_utf8(
 }
 
 /// Returns cached update check snapshot JSON (`vn_updater_get_latest_cached`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_json` non-null inside ffi_guard"
@@ -398,7 +380,7 @@ pub extern "system" fn vn_updater_get_latest_cached(
 }
 
 /// Normalizes an X.509 certificate thumbprint to uppercase without spaces (`vn_updater_normalize_thumbprint_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates UTF-8 input slice and `out_utf8` inside ffi_guard"
@@ -432,7 +414,7 @@ struct ParsedVersionJson {
 }
 
 /// Parses a `SemVer` / 4-part release version string (`vn_updater_try_parse_version_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `ver_utf8` and `out_json` inside ffi_guard"
@@ -473,7 +455,7 @@ pub extern "system" fn vn_updater_try_parse_version_utf8(
 }
 
 /// Compares two release version strings using `SemVer` precedence (`vn_updater_compare_versions_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, embedded slices, and `out_cmp` inside ffi_guard"
@@ -483,24 +465,21 @@ pub extern "system" fn vn_updater_compare_versions_utf8(
     out_cmp: *mut i32,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_cmp.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
-        // SAFETY: `req` verified non-null.
-        let r = unsafe { ptr::read(req) };
+        ensure_aligned_out(out_cmp)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: Caller passes UTF-8 slices for left and right versions.
         let left = unsafe { read_utf8_slice(r.left_utf8, r.left_len)? };
         // SAFETY: Caller passes UTF-8 slice for right version.
         let right = unsafe { read_utf8_slice(r.right_utf8, r.right_len)? };
         let cmp = compare_versions(left, right);
-        // SAFETY: `out_cmp` verified non-null.
-        unsafe { ptr::write(out_cmp, cmp) };
-        Ok(())
+        // SAFETY: `out_cmp` was validated non-null and aligned above.
+        unsafe { write_aligned(out_cmp, cmp) }
     })
 }
 
 /// Registers or clears (`null` / `fetch_fn = None`) a test HTTP transport hook (`vn_updater_set_http_hook`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `hook` pointer inside ffi_guard before dereferencing"
@@ -516,8 +495,8 @@ pub extern "system" fn vn_updater_set_http_hook(
             host.set_http_hook(None);
             return Ok(());
         }
-        // SAFETY: `hook` verified non-null `VnUpdaterHttpHook`.
-        let h = unsafe { ptr::read(hook) };
+        // SAFETY: `read_aligned` verifies `hook` is non-null and aligned.
+        let h = unsafe { read_aligned(hook)? };
         let Some(fetch_fn) = h.fetch_fn else {
             host.set_http_hook(None);
             return Ok(());
@@ -544,7 +523,7 @@ struct ApprovedUpdateInput {
 }
 
 /// Validates that a JSON release payload names an approved installer & official GitHub URLs (`vn_updater_is_approved_update_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `release_json` and `out_approved` inside ffi_guard"
@@ -582,21 +561,18 @@ pub extern "system" fn vn_updater_is_approved_update_utf8(
 }
 
 /// Returns a Win32 auto-reset event `HANDLE` signalled on updater pushes (`vn_updater_get_wake_handle`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_handle` non-null inside ffi_guard"
 )]
 pub extern "system" fn vn_updater_get_wake_handle(updater: i64, out_handle: *mut isize) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_handle)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let handle = host.ensure_wake_handle().map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_handle` verified non-null.
-        unsafe { ptr::write(out_handle, handle) };
-        Ok(())
+        // SAFETY: `out_handle` was validated non-null and aligned above.
+        unsafe { write_aligned(out_handle, handle) }
     })
 }
 
@@ -614,7 +590,7 @@ struct SelectedAssetsOut {
 }
 
 /// Selects the preferred Windows installer + SHA-256 checksum asset from GitHub Releases JSON.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `asset_json_utf8` and `out_json` inside ffi_guard"
@@ -648,7 +624,7 @@ pub extern "system" fn vn_updater_select_release_assets_utf8(
 }
 
 /// Constant-time case-insensitive comparison of two 64-char SHA-256 hex strings.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req` and `out_matched` inside ffi_guard"
@@ -662,7 +638,8 @@ pub extern "system" fn vn_updater_hashes_match_utf8(
             return Err(VnStatus::InvalidArg);
         }
         // SAFETY: `req` verified non-null and points to caller-owned `VnHashCompareRequest`.
-        let r = unsafe { *req };
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         // SAFETY: `read_utf8_slice` validates each pointer for its paired byte length.
         let left = unsafe { read_utf8_slice(r.left_utf8, r.left_len)? };
         // SAFETY: `read_utf8_slice` validates `r.right_utf8` for `r.right_len` bytes.
@@ -675,7 +652,7 @@ pub extern "system" fn vn_updater_hashes_match_utf8(
 }
 
 /// Starts a raw async installer download without manifest/Authenticode verification.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req_json` and `out_job_id` inside ffi_guard"
@@ -687,23 +664,20 @@ pub extern "system" fn vn_updater_download_raw_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_job_id)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         // SAFETY: `read_utf8_slice` validates `req_json` for `req_len` bytes.
         let json_str = unsafe { read_utf8_slice(req_json, req_len)? };
         let req: DownloadRawRequest =
             serde_json::from_str(json_str).map_err(|_| VnStatus::InvalidArg)?;
         let job_id = host.start_download_raw_async(req);
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe { ptr::write(out_job_id, job_id) };
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }
 
 /// Executes an HTTPS GET probe with trusted redirect & header-stripping validation.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req_json` and `out_resp_json` inside ffi_guard"
@@ -731,7 +705,7 @@ pub extern "system" fn vn_updater_send_https_probe_utf8(
 }
 
 /// Installs or clears an optional test signature validator hook on `UpdaterHost`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI checks `hook` nullability inside ffi_guard"
@@ -747,8 +721,8 @@ pub extern "system" fn vn_updater_set_signature_hook(
             host.set_signature_hook(None);
             return Ok(());
         }
-        // SAFETY: `hook` verified non-null and points to a caller-owned `VnUpdaterSignatureHook`.
-        let raw = unsafe { *hook };
+        // SAFETY: `read_aligned` verifies `hook` is non-null and aligned.
+        let raw = unsafe { read_aligned(hook)? };
         match raw.verify_fn {
             Some(verify_fn) => {
                 host.set_signature_hook(Some(SignatureTestHook::new(verify_fn, raw.ctx)));
@@ -760,7 +734,7 @@ pub extern "system" fn vn_updater_set_signature_hook(
 }
 
 /// Starts an async multi-page release history fetch (`page 1..=5`), deduplicating and ordering across all pages.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_job_id` inside ffi_guard"
@@ -771,13 +745,10 @@ pub extern "system" fn vn_updater_get_all_releases_async(
     out_job_id: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_job_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_job_id)?;
         let host = UPDATERS.acquire(updater).ok_or(VnStatus::InvalidArg)?;
         let job_id = host.start_all_releases_async(include_prereleases != 0);
-        // SAFETY: `out_job_id` verified non-null.
-        unsafe { ptr::write(out_job_id, job_id) };
-        Ok(())
+        // SAFETY: `out_job_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_job_id, job_id) }
     })
 }

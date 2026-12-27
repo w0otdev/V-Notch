@@ -1,17 +1,17 @@
 //! Localization catalog, fallback chain, JSON merging, and cross-language search index.
 
+use std::borrow::Borrow;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::error::VnCoreError;
 
@@ -26,6 +26,7 @@ pub const MAX_EXTERNAL_LOCALE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const FALLBACK_LANGUAGE: &str = "en";
 const EMBEDDED_PREFIX: &str = "VNotch.Locales.";
 const EMBEDDED_SUFFIX: &str = ".json";
+const DEFAULT_LOCALE_CAPACITY: usize = 1536;
 
 /// Available language entry returned by [`LocaleService::available_languages`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,21 +45,78 @@ pub struct LocaleConfig {
     pub external_dirs: Vec<PathBuf>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum LocaleSource {
-    Embedded(&'static [u8]),
-    ExternalFile(PathBuf),
+/// Compact string storing static embedded slices without heap allocation and owned strings as `Box<str>`.
+#[derive(Clone, Debug)]
+enum LocaleStr {
+    Borrowed(&'static str),
+    Owned(Box<str>),
+}
+
+impl LocaleStr {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
+}
+
+impl Borrow<str> for LocaleStr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for LocaleStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for LocaleStr {}
+
+impl Hash for LocaleStr {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
 }
 
 #[derive(Clone)]
 struct LocaleMetadata {
-    name: String,
-    culture: String,
+    name: LocaleStr,
+    culture: LocaleStr,
+}
+
+#[inline]
+fn find_embedded_locale(code: &str) -> Option<&'static defaults::EmbeddedLocaleEntry> {
+    defaults::EMBEDDED_LOCALES
+        .iter()
+        .find(|entry| entry.code.eq_ignore_ascii_case(code))
+}
+
+#[inline]
+fn with_ascii_lower<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 32 {
+        let mut buf = [0u8; 32];
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return f(lower);
+        }
+    }
+    let owned = s.to_ascii_lowercase();
+    f(&owned)
 }
 
 const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 struct FastBuildHasher;
 
 struct FastHasher(u64);
@@ -102,26 +160,70 @@ impl Hasher for FastHasher {
     }
 }
 
-type FastLocaleMap = HashMap<String, String, FastBuildHasher>;
+type CompactLocaleMap = HashMap<LocaleStr, LocaleStr, FastBuildHasher>;
 
-/// Immutable active locale snapshot keeping `"en"` and the pre-merged active catalog in memory.
+/// Immutable active locale snapshot keeping `"en"` fallback and optional active overlay without cloning `"en"`.
 struct LocaleCatalog {
-    fallback: Arc<FastLocaleMap>,
-    active_code: String,
-    active_merged: Arc<FastLocaleMap>,
+    fallback: Arc<CompactLocaleMap>,
+    active_code: LocaleStr,
+    active: Option<Arc<CompactLocaleMap>>,
+}
+
+impl LocaleCatalog {
+    #[inline]
+    fn lookup<'a>(&'a self, key: &'a str) -> &'a str {
+        if let Some(active) = self.active.as_deref()
+            && let Some(val) = active.get(key)
+        {
+            return val.as_str();
+        }
+        self.fallback.get(key).map_or(key, LocaleStr::as_str)
+    }
+}
+
+/// External directory overrides/additions only (zero heap allocations when `external_dirs` is empty).
+#[derive(Default)]
+struct ExternalLocales {
+    sources: HashMap<Box<str>, Vec<PathBuf>>,
+    canonical_codes: HashMap<Box<str>, Box<str>>,
+    metadata: HashMap<Box<str>, LocaleMetadata>,
+}
+
+impl ExternalLocales {
+    fn has_locale(&self, lower_code: &str) -> bool {
+        find_embedded_locale(lower_code).is_some()
+            || (!self.sources.is_empty() && self.sources.contains_key(lower_code))
+    }
+
+    fn resolve_canonical(&self, trimmed: &str) -> Option<LocaleStr> {
+        if let Some(entry) = find_embedded_locale(trimmed) {
+            return Some(LocaleStr::Borrowed(entry.code));
+        }
+        if self.canonical_codes.is_empty() {
+            return None;
+        }
+        with_ascii_lower(trimmed, |lower| {
+            self.canonical_codes
+                .get(lower)
+                .map(|code| LocaleStr::Owned(code.clone()))
+        })
+    }
+
+    fn metadata_for(&self, lower_code: &str) -> Option<(&str, &str)> {
+        if !self.metadata.is_empty()
+            && let Some(ext) = self.metadata.get(lower_code)
+        {
+            return Some((ext.name.as_str(), ext.culture.as_str()));
+        }
+        find_embedded_locale(lower_code).and_then(|entry| entry.meta)
+    }
 }
 
 struct LocaleState {
-    discovered: DiscoveredLocales,
+    external: ExternalLocales,
     catalog: Arc<LocaleCatalog>,
     reverse_index: Option<Arc<TranslationIndex>>,
     generation: u64,
-}
-
-struct DiscoveredLocales {
-    sources: HashMap<String, Vec<LocaleSource>>,
-    canonical_codes: HashMap<String, String>,
-    metadata: HashMap<String, LocaleMetadata>,
 }
 
 /// Thread-safe localization engine with immutable `Arc` snapshots and inactive-locale eviction.
@@ -133,30 +235,21 @@ impl LocaleService {
     /// Creates a localization service with built-in embedded locales and optional external directories.
     #[must_use]
     pub fn new(external_dirs: &[PathBuf]) -> Self {
-        let mut discovered = DiscoveredLocales {
-            sources: HashMap::new(),
-            canonical_codes: HashMap::new(),
-            metadata: HashMap::new(),
-        };
-
-        for &(code, bytes) in defaults::EMBEDDED_LOCALES {
-            register_source(code, LocaleSource::Embedded(bytes), bytes, &mut discovered);
-        }
-
+        let mut external = ExternalLocales::default();
         for dir in external_dirs {
-            discover_external_dir(dir, &mut discovered);
+            discover_external_dir(dir, &mut external);
         }
 
-        let en_table = Arc::new(load_locale_strings(FALLBACK_LANGUAGE, &discovered.sources));
+        let en_table = Arc::new(load_locale_strings(FALLBACK_LANGUAGE, &external));
         let catalog = Arc::new(LocaleCatalog {
-            active_merged: Arc::clone(&en_table),
             fallback: en_table,
-            active_code: FALLBACK_LANGUAGE.to_owned(),
+            active_code: LocaleStr::Borrowed(FALLBACK_LANGUAGE),
+            active: None,
         });
 
         Self {
             state: RwLock::new(LocaleState {
-                discovered,
+                external,
                 catalog,
                 reverse_index: None,
                 generation: 0,
@@ -182,34 +275,41 @@ impl LocaleService {
     /// Returns the currently active language code.
     #[must_use]
     pub fn current_language(&self) -> String {
-        self.state.read().catalog.active_code.clone()
+        self.state.read().catalog.active_code.as_str().to_owned()
+    }
+
+    /// Returns the active locale's culture tag without reloading the catalog.
+    #[must_use]
+    pub fn current_culture(&self) -> String {
+        let state = self.state.read();
+        resolve_culture_in(&state.external, state.catalog.active_code.as_str())
     }
 
     /// Resolves `language` case-insensitively to its canonical registered code (or `"en"` fallback).
     #[must_use]
     pub fn canonical_language(&self, language: &str) -> String {
-        let lower = language.trim().to_ascii_lowercase();
-        self.state
-            .read()
-            .discovered
-            .canonical_codes
-            .get(&lower)
-            .cloned()
-            .unwrap_or_else(|| FALLBACK_LANGUAGE.to_owned())
+        let trimmed = language.trim();
+        let guard = self.state.read();
+        guard
+            .external
+            .resolve_canonical(trimmed)
+            .map_or_else(|| FALLBACK_LANGUAGE.to_owned(), |c| c.as_str().to_owned())
     }
 
     /// Returns sorted keys present for `language` (empty when unregistered).
     #[must_use]
     pub fn keys_for_language(&self, language: &str) -> Vec<String> {
-        let lower = language.trim().to_ascii_lowercase();
+        let trimmed = language.trim();
         let guard = self.state.read();
-        if !guard.discovered.sources.contains_key(&lower) {
-            return Vec::new();
-        }
-        let table = load_locale_strings(&lower, &guard.discovered.sources);
-        let mut keys: Vec<String> = table.into_keys().collect();
-        keys.sort();
-        keys
+        with_ascii_lower(trimmed, |lower| {
+            if !guard.external.has_locale(lower) {
+                return Vec::new();
+            }
+            let table = load_locale_strings(lower, &guard.external);
+            let mut keys: Vec<String> = table.keys().map(|k| k.as_str().to_owned()).collect();
+            keys.sort();
+            keys
+        })
     }
 
     /// Discovers and merges valid external `*.json` (`<= 2 MiB`) locale files from `dir` in-place under lock.
@@ -220,17 +320,13 @@ impl LocaleService {
         if dir.as_os_str().is_empty() {
             return Err(VnCoreError::InvalidArg("locale directory cannot be empty"));
         }
-        let mut incoming = DiscoveredLocales {
-            sources: HashMap::new(),
-            canonical_codes: HashMap::new(),
-            metadata: HashMap::new(),
-        };
+        let mut incoming = ExternalLocales::default();
         discover_external_dir(dir, &mut incoming);
         if incoming.sources.is_empty() {
             return Ok(());
         }
         let mut guard = self.state.write();
-        merge_discovered_locales(&mut guard.discovered, incoming);
+        merge_external_locales(&mut guard.external, incoming);
         rebuild_active_catalog(&mut guard);
         Ok(())
     }
@@ -238,27 +334,28 @@ impl LocaleService {
     /// Switches active language (falling back to `"en"` if unknown), evicting inactive locales,
     /// and returns the resolved culture string (e.g. `"vi-VN"`).
     pub fn set_language(&self, language: &str) -> String {
-        let lookup_key = language.to_ascii_lowercase();
         let mut guard = self.state.write();
         let next = guard
-            .discovered
-            .canonical_codes
-            .get(&lookup_key)
-            .cloned()
-            .unwrap_or_else(|| FALLBACK_LANGUAGE.to_owned());
+            .external
+            .resolve_canonical(language)
+            .unwrap_or(LocaleStr::Borrowed(FALLBACK_LANGUAGE));
 
-        if !guard.catalog.active_code.eq_ignore_ascii_case(&next) {
-            let active_merged =
-                build_merged_for(&next, &guard.catalog.fallback, &guard.discovered.sources);
+        if !guard
+            .catalog
+            .active_code
+            .as_str()
+            .eq_ignore_ascii_case(next.as_str())
+        {
+            let active = build_active_overlay(next.as_str(), &guard.external);
             guard.catalog = Arc::new(LocaleCatalog {
                 fallback: Arc::clone(&guard.catalog.fallback),
                 active_code: next.clone(),
-                active_merged,
+                active,
             });
             guard.generation = guard.generation.wrapping_add(1);
             guard.reverse_index = None;
         }
-        resolve_culture_in(&guard.discovered.metadata, &next)
+        resolve_culture_in(&guard.external, next.as_str())
     }
 
     /// Looks up `key` in the active language, falling back to `"en"`, then `key` itself.
@@ -270,40 +367,36 @@ impl LocaleService {
     /// Borrows the resolved localization string under a brief shared read lock without cloning.
     pub fn get_with<R>(&self, key: &str, f: impl FnOnce(&str) -> R) -> R {
         let guard = self.state.read();
-        let val = guard
-            .catalog
-            .active_merged
-            .get(key)
-            .map_or(key, String::as_str);
-        f(val)
+        f(guard.catalog.lookup(key))
     }
 
     /// Returns available languages in preferred display order followed by community locales.
     #[must_use]
     pub fn available_languages(&self) -> Vec<LanguageEntry> {
         let guard = self.state.read();
-        let d = &guard.discovered;
-        let mut out = Vec::with_capacity(d.sources.len());
-        let mut seen = HashSet::new();
+        let ext = &guard.external;
+        let mut out = Vec::with_capacity(DEFAULT_LANGUAGE_ORDER.len() + ext.sources.len());
 
         for &code in DEFAULT_LANGUAGE_ORDER {
-            let key = code.to_ascii_lowercase();
-            if d.sources.contains_key(&key) && seen.insert(key.clone()) {
-                out.push(make_language_entry_in(d, &key));
+            if ext.has_locale(code) {
+                out.push(make_language_entry_in(ext, code));
             }
         }
 
-        let mut extras: Vec<String> = d
-            .canonical_codes
-            .values()
-            .filter(|c| !seen.contains(&c.to_ascii_lowercase()))
-            .cloned()
-            .collect();
-        extras.sort_by_key(|a| a.to_ascii_lowercase());
-        for code in extras {
-            let key = code.to_ascii_lowercase();
-            if seen.insert(key.clone()) {
-                out.push(make_language_entry_in(d, &key));
+        if !ext.canonical_codes.is_empty() {
+            let mut extras: Vec<(&str, &str)> = ext
+                .canonical_codes
+                .iter()
+                .filter(|(lower, _)| {
+                    !DEFAULT_LANGUAGE_ORDER
+                        .iter()
+                        .any(|&c| c.eq_ignore_ascii_case(lower))
+                })
+                .map(|(lower, code)| (lower.as_ref(), code.as_ref()))
+                .collect();
+            extras.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (lower, _) in extras {
+                out.push(make_language_entry_in(ext, lower));
             }
         }
         out
@@ -347,34 +440,100 @@ impl LocaleService {
 
     fn build_full_translation_index(&self) -> TranslationIndex {
         let guard = self.state.read();
-        let d = &guard.discovered;
-        let mut ordered_codes = Vec::with_capacity(d.sources.len());
-        let mut seen = HashSet::new();
-        for &code in DEFAULT_LANGUAGE_ORDER {
-            let key = code.to_ascii_lowercase();
-            if d.sources.contains_key(&key) && seen.insert(key.clone()) {
-                ordered_codes.push(key);
-            }
+        let ext = &guard.external;
+        let ordered_codes = collect_ordered_locale_codes(ext);
+        let mut table =
+            CompactLocaleMap::with_capacity_and_hasher(DEFAULT_LOCALE_CAPACITY, FastBuildHasher);
+        let mut inflate_scratch = Vec::with_capacity(65_536);
+        let mut builder = TranslationIndexBuilder::new();
+        for code in &ordered_codes {
+            load_locale_strings_into(code.as_str(), ext, &mut table, &mut inflate_scratch);
+            builder.ingest_table(&mut table);
         }
-        let mut rest: Vec<String> = d
-            .sources
-            .keys()
-            .filter(|k| !seen.contains(*k))
-            .cloned()
-            .collect();
-        rest.sort();
-        ordered_codes.extend(rest);
-
-        let tables: Vec<FastLocaleMap> = ordered_codes
-            .iter()
-            .map(|c| load_locale_strings(c, &d.sources))
-            .collect();
-        let refs: Vec<&FastLocaleMap> = tables.iter().collect();
-        build_translation_index(&refs)
+        builder.finish()
     }
 }
 
-fn merge_discovered_locales(dst: &mut DiscoveredLocales, src: DiscoveredLocales) {
+struct TranslationIndexBuilder {
+    pool: Vec<Box<str>>,
+    folded: Vec<Box<str>>,
+    pool_ids: HashMap<LocaleStr, u32, FastBuildHasher>,
+    by_key: HashMap<LocaleStr, Vec<u32>, FastBuildHasher>,
+}
+
+impl TranslationIndexBuilder {
+    fn new() -> Self {
+        Self {
+            pool: Vec::with_capacity(16_384),
+            folded: Vec::with_capacity(16_384),
+            pool_ids: HashMap::with_capacity_and_hasher(16_384, FastBuildHasher),
+            by_key: HashMap::with_capacity_and_hasher(DEFAULT_LOCALE_CAPACITY, FastBuildHasher),
+        }
+    }
+
+    fn ingest_table(&mut self, table: &mut CompactLocaleMap) {
+        for (key, value) in table.drain() {
+            let val_str = value.as_str();
+            if val_str.trim().is_empty() {
+                continue;
+            }
+            let id = if let Some(&existing) = self.pool_ids.get(val_str) {
+                existing
+            } else {
+                let next_id = u32::try_from(self.pool.len()).unwrap_or(u32::MAX);
+                self.pool.push(Box::from(val_str));
+                self.folded.push(fold_lowercase_box(val_str));
+                self.pool_ids.insert(value, next_id);
+                next_id
+            };
+            let list = if let Some(existing) = self.by_key.get_mut(key.as_str()) {
+                existing
+            } else {
+                self.by_key.entry(key).or_default()
+            };
+            if !list
+                .iter()
+                .any(|&other| self.folded[other as usize] == self.folded[id as usize])
+            {
+                list.push(id);
+            }
+        }
+    }
+
+    fn finish(self) -> TranslationIndex {
+        drop(self.pool_ids);
+        let mut sorted_groups: Vec<(LocaleStr, Vec<u32>)> = self.by_key.into_iter().collect();
+        sorted_groups.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        finalize_translation_index(
+            self.pool,
+            &self.folded,
+            sorted_groups.into_iter().map(|(_, g)| g),
+        )
+    }
+}
+
+fn collect_ordered_locale_codes(ext: &ExternalLocales) -> Vec<LocaleStr> {
+    let mut ordered = Vec::with_capacity(DEFAULT_LANGUAGE_ORDER.len() + ext.sources.len());
+    let mut seen: HashSet<&str> = HashSet::new();
+    for &code in DEFAULT_LANGUAGE_ORDER {
+        if ext.has_locale(code) && seen.insert(code) {
+            ordered.push(LocaleStr::Borrowed(code));
+        }
+    }
+    if !ext.sources.is_empty() {
+        let mut rest: Vec<Box<str>> = ext
+            .sources
+            .keys()
+            .filter(|k| !seen.contains(k.as_ref()))
+            .cloned()
+            .collect();
+        rest.sort();
+        ordered.extend(rest.into_iter().map(LocaleStr::Owned));
+    }
+    ordered
+}
+
+fn merge_external_locales(dst: &mut ExternalLocales, src: ExternalLocales) {
     for (lower, list) in src.sources {
         let entry = dst.sources.entry(lower).or_default();
         for item in list {
@@ -392,53 +551,48 @@ fn merge_discovered_locales(dst: &mut DiscoveredLocales, src: DiscoveredLocales)
 }
 
 fn rebuild_active_catalog(guard: &mut LocaleState) {
-    let fallback = Arc::new(load_locale_strings(
-        FALLBACK_LANGUAGE,
-        &guard.discovered.sources,
-    ));
+    let fallback = Arc::new(load_locale_strings(FALLBACK_LANGUAGE, &guard.external));
     let active_code = guard.catalog.active_code.clone();
-    let active_merged = build_merged_for(&active_code, &fallback, &guard.discovered.sources);
+    let active = build_active_overlay(active_code.as_str(), &guard.external);
     guard.catalog = Arc::new(LocaleCatalog {
         fallback,
         active_code,
-        active_merged,
+        active,
     });
     guard.generation = guard.generation.wrapping_add(1);
     guard.reverse_index = None;
 }
 
-fn build_merged_for(
-    code: &str,
-    fallback: &Arc<FastLocaleMap>,
-    sources: &HashMap<String, Vec<LocaleSource>>,
-) -> Arc<FastLocaleMap> {
+fn build_active_overlay(code: &str, external: &ExternalLocales) -> Option<Arc<CompactLocaleMap>> {
     if code.eq_ignore_ascii_case(FALLBACK_LANGUAGE) {
-        return Arc::clone(fallback);
+        return None;
     }
-    let mut merged = (**fallback).clone();
-    merged.extend(load_locale_strings(&code.to_ascii_lowercase(), sources));
-    Arc::new(merged)
+    let table = with_ascii_lower(code, |lower| load_locale_strings(lower, external));
+    Some(Arc::new(table))
 }
 
-fn resolve_culture_in(metadata: &HashMap<String, LocaleMetadata>, code: &str) -> String {
-    if let Some(meta) = metadata.get(&code.to_ascii_lowercase())
-        && !meta.culture.trim().is_empty()
-    {
-        return meta.culture.clone();
-    }
-    resolve_default_culture(code).to_owned()
+fn resolve_culture_in(external: &ExternalLocales, code: &str) -> String {
+    with_ascii_lower(code, |lower| {
+        if let Some((_, culture)) = external.metadata_for(lower)
+            && !culture.trim().is_empty()
+        {
+            return culture.to_owned();
+        }
+        resolve_default_culture(code).to_owned()
+    })
 }
 
-fn make_language_entry_in(d: &DiscoveredLocales, lower_key: &str) -> LanguageEntry {
-    let code = d
-        .canonical_codes
-        .get(lower_key)
-        .cloned()
-        .unwrap_or_else(|| lower_key.to_owned());
-    let name = d
-        .metadata
-        .get(lower_key)
-        .map(|m| m.name.trim())
+fn make_language_entry_in(ext: &ExternalLocales, lower_key: &str) -> LanguageEntry {
+    let code = if let Some(entry) = find_embedded_locale(lower_key) {
+        entry.code.to_owned()
+    } else {
+        ext.canonical_codes
+            .get(lower_key)
+            .map_or_else(|| lower_key.to_owned(), |c| c.as_ref().to_owned())
+    };
+    let name = ext
+        .metadata_for(lower_key)
+        .map(|(name, _)| name.trim())
         .filter(|n| !n.is_empty())
         .map_or_else(|| code.clone(), str::to_owned);
     LanguageEntry { code, name }
@@ -529,29 +683,6 @@ impl<'de> Deserialize<'de> for MaybeString {
     }
 }
 
-struct LocaleMergeVisitor<'a, S>(&'a mut HashMap<String, String, S>);
-
-impl<'de, S: BuildHasher> Visitor<'de> for LocaleMergeVisitor<'_, S> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON object mapping translation keys to strings")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        while let Some((key, MaybeString(maybe_text))) = map.next_entry::<String, MaybeString>()? {
-            let Some(text) = maybe_text else {
-                continue;
-            };
-            if key.is_empty() || key.starts_with('_') || key == text {
-                continue;
-            }
-            insert_merged_entry(self.0, key, text);
-        }
-        Ok(())
-    }
-}
-
 struct LocaleStagingVisitor<'a>(&'a mut Vec<(String, String)>);
 
 impl<'de> Visitor<'de> for LocaleStagingVisitor<'_> {
@@ -572,6 +703,19 @@ impl<'de> Visitor<'de> for LocaleStagingVisitor<'_> {
             self.0.push((key, text));
         }
         Ok(())
+    }
+}
+
+fn insert_compact_entry(target: &mut CompactLocaleMap, key: LocaleStr, text: LocaleStr) {
+    match target.entry(key) {
+        Entry::Occupied(mut occupied) => {
+            if !text.as_str().trim().is_empty() {
+                occupied.insert(text);
+            }
+        }
+        Entry::Vacant(vacant) => {
+            vacant.insert(text);
+        }
     }
 }
 
@@ -616,19 +760,42 @@ pub fn merge_locale_json<S: BuildHasher>(
     Ok(())
 }
 
-fn merge_locale_json_streaming<S: BuildHasher>(
-    target: &mut HashMap<String, String, S>,
+fn merge_external_locale_json_atomic(
+    target: &mut CompactLocaleMap,
     utf8_json: &[u8],
 ) -> Result<(), VnCoreError> {
     if utf8_json.is_empty() {
         return Err(VnCoreError::InvalidArg("locale JSON cannot be empty"));
     }
     let payload = strip_utf8_bom(utf8_json);
+    let mut staged = Vec::new();
     let mut de = serde_json::Deserializer::from_slice(payload);
-    de.deserialize_map(LocaleMergeVisitor(target))
+    de.deserialize_map(LocaleStagingVisitor(&mut staged))
         .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))?;
     de.end()
-        .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))
+        .map_err(|_| VnCoreError::InvalidArg("invalid locale JSON"))?;
+    for (key, text) in staged {
+        insert_compact_entry(
+            target,
+            LocaleStr::Owned(key.into_boxed_str()),
+            LocaleStr::Owned(text.into_boxed_str()),
+        );
+    }
+    Ok(())
+}
+
+fn fold_lowercase_box(value: &str) -> Box<str> {
+    if value.is_ascii() {
+        if !value.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Box::from(value);
+        }
+        let mut out = String::with_capacity(value.len());
+        for b in value.bytes() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        }
+        return out.into_boxed_str();
+    }
+    value.to_lowercase().into_boxed_str()
 }
 
 /// Builds a case-insensitive reverse translation index across multiple locale tables.
@@ -636,38 +803,48 @@ fn merge_locale_json_streaming<S: BuildHasher>(
 pub fn build_translation_index<S: BuildHasher>(
     tables: &[&HashMap<String, String, S>],
 ) -> TranslationIndex {
-    // Each distinct string is stored once; groups and lists hold `u32` ids so that
-    // every spelling of a group shares one list instead of cloning its strings.
     let mut pool: Vec<Box<str>> = Vec::new();
-    let mut pool_ids: HashMap<String, u32> = HashMap::new();
-    let mut by_key: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    let mut pool_ids: HashMap<&str, u32, FastBuildHasher> = HashMap::with_hasher(FastBuildHasher);
+    let mut folded: Vec<Box<str>> = Vec::new();
+    let mut by_key: HashMap<&str, Vec<u32>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
     for table in tables {
         for (key, value) in *table {
             if value.trim().is_empty() {
                 continue;
             }
-            let list = by_key.entry(key.as_str()).or_default();
-            if list
-                .iter()
-                .any(|&id| eq_icase_unicode(&pool[id as usize], value))
-            {
-                continue;
-            }
-            let id = *pool_ids.entry(value.clone()).or_insert_with(|| {
-                pool.push(value.as_str().into());
+            let id = *pool_ids.entry(value.as_str()).or_insert_with(|| {
+                pool.push(Box::from(value.as_str()));
+                folded.push(fold_lowercase_box(value.as_str()));
                 u32::try_from(pool.len() - 1).unwrap_or(u32::MAX)
             });
-            list.push(id);
+            let list = by_key.entry(key.as_str()).or_default();
+            if !list
+                .iter()
+                .any(|&other| folded[other as usize] == folded[id as usize])
+            {
+                list.push(id);
+            }
         }
     }
     drop(pool_ids);
+    let mut sorted_groups: Vec<(&str, Vec<u32>)> = by_key.into_iter().collect();
+    sorted_groups.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    finalize_translation_index(pool, &folded, sorted_groups.into_iter().map(|(_, g)| g))
+}
 
+fn finalize_translation_index(
+    pool: Vec<Box<str>>,
+    folded: &[Box<str>],
+    groups: impl Iterator<Item = Vec<u32>>,
+) -> TranslationIndex {
     let mut index = TranslationIndex {
         pool,
-        ..TranslationIndex::default()
+        lists: Vec::with_capacity(DEFAULT_LOCALE_CAPACITY),
+        by_norm: HashMap::with_capacity_and_hasher(folded.len(), FastBuildHasher),
     };
-    for (_, group) in by_key {
-        index.add_group(&group);
+    for group in groups {
+        index.add_group(&group, folded);
     }
     index.pool.shrink_to_fit();
     index.lists.shrink_to_fit();
@@ -680,33 +857,33 @@ pub fn build_translation_index<S: BuildHasher>(
 pub struct TranslationIndex {
     pool: Vec<Box<str>>,
     lists: Vec<Box<[u32]>>,
-    by_norm: HashMap<Box<str>, u32>,
+    by_norm: HashMap<Box<str>, u32, FastBuildHasher>,
 }
 
 impl TranslationIndex {
-    fn add_group(&mut self, group: &[u32]) {
+    fn add_group(&mut self, group: &[u32], folded: &[Box<str>]) {
         let group_list = u32::try_from(self.lists.len()).unwrap_or(u32::MAX);
         self.lists.push(group.to_owned().into_boxed_slice());
         for &text_id in group {
-            let norm: Box<str> = self.pool[text_id as usize].to_lowercase().into();
-            let Some(list_id) = self.by_norm.get(&norm).copied() else {
-                self.by_norm.insert(norm, group_list);
+            let norm = &folded[text_id as usize];
+            let Some(list_id) = self.by_norm.get_mut(norm) else {
+                self.by_norm.insert(norm.clone(), group_list);
                 continue;
             };
             // Copy-on-write: other spellings may share the existing list.
-            let existing = &self.lists[list_id as usize];
+            let existing = &self.lists[*list_id as usize];
             let mut merged: Vec<u32> = existing.to_vec();
             for &candidate in group {
-                if !merged.iter().any(|&e| {
-                    eq_icase_unicode(&self.pool[e as usize], &self.pool[candidate as usize])
-                }) {
+                if !merged
+                    .iter()
+                    .any(|&e| folded[e as usize] == folded[candidate as usize])
+                {
                     merged.push(candidate);
                 }
             }
             if merged.len() != existing.len() {
                 self.lists.push(merged.into_boxed_slice());
-                let new_id = u32::try_from(self.lists.len() - 1).unwrap_or(u32::MAX);
-                self.by_norm.insert(norm, new_id);
+                *list_id = u32::try_from(self.lists.len() - 1).unwrap_or(u32::MAX);
             }
         }
     }
@@ -715,77 +892,159 @@ impl TranslationIndex {
 /// Queries a reverse index built by [`build_translation_index`].
 #[must_use]
 pub fn find_translations_in_index(index: &TranslationIndex, text: &str) -> Vec<String> {
-    let norm = text.to_lowercase();
-    match index.by_norm.get(norm.as_str()) {
-        Some(&list_id) if !index.lists[list_id as usize].is_empty() => index.lists[list_id as usize]
+    let lookup = |norm: &str| match index.by_norm.get(norm) {
+        Some(&list_id) if !index.lists[list_id as usize].is_empty() => index.lists
+            [list_id as usize]
             .iter()
             .map(|&id| index.pool[id as usize].to_string())
             .collect(),
         _ => vec![text.to_owned()],
+    };
+    if text.is_ascii() {
+        with_ascii_lower(text, lookup)
+    } else {
+        let norm = text.to_lowercase();
+        lookup(&norm)
     }
-}
-
-fn eq_icase_unicode(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
 }
 
 fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
-#[derive(Deserialize)]
-struct LocaleMetadataEnvelope {
-    #[serde(default, rename = "_metadata")]
-    metadata: Option<Value>,
-}
+struct OwnedMetaObject(Option<LocaleStr>, Option<LocaleStr>);
 
-fn parse_locale_metadata(utf8_json: &[u8]) -> Option<(Option<String>, Option<String>)> {
-    let payload = strip_utf8_bom(utf8_json);
-    let envelope: LocaleMetadataEnvelope = serde_json::from_slice(payload).ok()?;
-    let Some(Value::Object(meta)) = envelope.metadata else {
-        return Some((None, None));
-    };
-    let name = meta.get("name").and_then(Value::as_str).map(str::to_owned);
-    let culture = meta
-        .get("culture")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    Some((name, culture))
-}
+struct OwnedMetaObjectVisitor;
 
-fn register_source(
-    code: &str,
-    source: LocaleSource,
-    bytes: &[u8],
-    discovered: &mut DiscoveredLocales,
-) {
-    let Some((name, culture)) = parse_locale_metadata(bytes) else {
-        return;
-    };
-    let lower = code.to_ascii_lowercase();
-    discovered
-        .canonical_codes
-        .entry(lower.clone())
-        .or_insert_with(|| code.to_owned());
-    discovered
-        .sources
-        .entry(lower.clone())
-        .or_default()
-        .push(source);
-    if name.as_deref().is_some_and(|n| !n.trim().is_empty())
-        || culture.as_deref().is_some_and(|c| !c.trim().is_empty())
-    {
-        discovered.metadata.insert(
-            lower,
-            LocaleMetadata {
-                name: name.unwrap_or_else(|| code.to_owned()),
-                culture: culture.unwrap_or_else(|| "en-US".to_owned()),
-            },
-        );
+impl<'de> Visitor<'de> for OwnedMetaObjectVisitor {
+    type Value = OwnedMetaObject;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("locale _metadata value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut name, mut culture) = (None, None);
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "name" => {
+                    name = map
+                        .next_value::<MaybeString>()?
+                        .0
+                        .map(|s| LocaleStr::Owned(s.into_boxed_str()));
+                }
+                "culture" => {
+                    culture = map
+                        .next_value::<MaybeString>()?
+                        .0
+                        .map(|s| LocaleStr::Owned(s.into_boxed_str()));
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(OwnedMetaObject(name, culture))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(OwnedMetaObject(None, None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(OwnedMetaObject(None, None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(OwnedMetaObject(None, None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(OwnedMetaObject(None, None))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(OwnedMetaObject(None, None))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(OwnedMetaObject(None, None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(OwnedMetaObject(None, None))
     }
 }
 
-fn discover_external_dir(dir: &Path, discovered: &mut DiscoveredLocales) {
+impl<'de> Deserialize<'de> for OwnedMetaObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(OwnedMetaObjectVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct ExternalMetadataEnvelope {
+    #[serde(default, rename = "_metadata")]
+    metadata: Option<OwnedMetaObject>,
+}
+
+fn parse_external_locale_metadata(
+    utf8_json: &[u8],
+) -> Option<(Option<LocaleStr>, Option<LocaleStr>)> {
+    let payload = strip_utf8_bom(utf8_json);
+    let envelope: ExternalMetadataEnvelope = serde_json::from_slice(payload).ok()?;
+    match envelope.metadata {
+        Some(OwnedMetaObject(name, culture)) => Some((name, culture)),
+        None => Some((None, None)),
+    }
+}
+
+fn build_locale_metadata(
+    code: &str,
+    name: Option<LocaleStr>,
+    culture: Option<LocaleStr>,
+) -> Option<LocaleMetadata> {
+    let has_name = name.as_ref().is_some_and(|n| !n.as_str().trim().is_empty());
+    let has_culture = culture
+        .as_ref()
+        .is_some_and(|c| !c.as_str().trim().is_empty());
+    if !has_name && !has_culture {
+        return None;
+    }
+    Some(LocaleMetadata {
+        name: name.unwrap_or_else(|| LocaleStr::Owned(Box::from(code))),
+        culture: culture.unwrap_or(LocaleStr::Borrowed("en-US")),
+    })
+}
+
+fn register_external_source(
+    code: &str,
+    path: PathBuf,
+    bytes: &[u8],
+    external: &mut ExternalLocales,
+) {
+    let Some((name, culture)) = parse_external_locale_metadata(bytes) else {
+        return;
+    };
+    let lower: Box<str> = code.to_ascii_lowercase().into_boxed_str();
+    if find_embedded_locale(&lower).is_none() {
+        external
+            .canonical_codes
+            .entry(lower.clone())
+            .or_insert_with(|| Box::from(code));
+    }
+    external
+        .sources
+        .entry(lower.clone())
+        .or_default()
+        .push(path);
+    if let Some(meta) = build_locale_metadata(code, name, culture) {
+        external.metadata.insert(lower, meta);
+    }
+}
+
+fn discover_external_dir(dir: &Path, external: &mut ExternalLocales) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -805,35 +1064,74 @@ fn discover_external_dir(dir: &Path, discovered: &mut DiscoveredLocales) {
             continue;
         }
         if let Ok(bytes) = fs::read(&path) {
-            register_source(&code, LocaleSource::ExternalFile(path), &bytes, discovered);
+            register_external_source(&code, path, &bytes, external);
         }
     }
 }
 
-fn load_locale_strings(
+fn load_locale_strings(lower_code: &str, external: &ExternalLocales) -> CompactLocaleMap {
+    let mut dict =
+        CompactLocaleMap::with_capacity_and_hasher(DEFAULT_LOCALE_CAPACITY, FastBuildHasher);
+    let mut inflate_scratch = Vec::new();
+    load_locale_strings_into(lower_code, external, &mut dict, &mut inflate_scratch);
+    dict
+}
+
+fn load_embedded_locale_into(
+    embedded: &'static defaults::EmbeddedLocaleEntry,
+    dict: &mut CompactLocaleMap,
+    inflate_scratch: &mut Vec<u8>,
+) {
+    match embedded.payload {
+        defaults::EmbeddedLocalePayload::StaticEn => {
+            defaults::for_each_embedded_en(|k, v| {
+                insert_compact_entry(dict, LocaleStr::Borrowed(k), LocaleStr::Borrowed(v));
+            });
+        }
+        defaults::EmbeddedLocalePayload::Deflated {
+            bytes,
+            uncompressed_len,
+        } => {
+            defaults::for_each_embedded_deflated(
+                bytes,
+                uncompressed_len,
+                inflate_scratch,
+                |k, v| {
+                    insert_compact_entry(
+                        dict,
+                        LocaleStr::Borrowed(k),
+                        LocaleStr::Owned(Box::from(v)),
+                    );
+                },
+            );
+        }
+    }
+}
+
+fn load_locale_strings_into(
     lower_code: &str,
-    sources: &HashMap<String, Vec<LocaleSource>>,
-) -> FastLocaleMap {
-    let mut dict = FastLocaleMap::default();
-    defaults::apply_built_in_defaults(lower_code, &mut dict);
-    let Some(list) = sources.get(lower_code) else {
-        return dict;
-    };
-    for source in list {
-        match source {
-            LocaleSource::Embedded(bytes) => {
-                let _ = merge_locale_json_streaming(&mut dict, bytes);
-            }
-            LocaleSource::ExternalFile(path) => {
-                if is_valid_external_locale_file(path)
-                    && let Ok(bytes) = fs::read(path)
-                {
-                    let _ = merge_locale_json(&mut dict, &bytes);
-                }
+    external: &ExternalLocales,
+    dict: &mut CompactLocaleMap,
+    inflate_scratch: &mut Vec<u8>,
+) {
+    dict.clear();
+    defaults::for_each_built_in_default(lower_code, |k, v| {
+        dict.insert(LocaleStr::Borrowed(k), LocaleStr::Borrowed(v));
+    });
+    if let Some(embedded) = find_embedded_locale(lower_code) {
+        load_embedded_locale_into(embedded, dict, inflate_scratch);
+    }
+    if !external.sources.is_empty()
+        && let Some(paths) = external.sources.get(lower_code)
+    {
+        for path in paths {
+            if is_valid_external_locale_file(path)
+                && let Ok(bytes) = fs::read(path)
+            {
+                let _ = merge_external_locale_json_atomic(dict, &bytes);
             }
         }
     }
-    dict
 }
 
 #[cfg(test)]
@@ -868,13 +1166,48 @@ mod tests {
 
         let idx = build_translation_index(&[&en, &vi]);
         // "Đóng" keeps the original group list; only "close" was widened.
-        assert_eq!(find_translations_in_index(&idx, "đóng"), vec!["Close", "Đóng"]);
+        assert_eq!(
+            find_translations_in_index(&idx, "đóng"),
+            vec!["Close", "Đóng"]
+        );
         assert_eq!(
             find_translations_in_index(&idx, "close"),
             vec!["Close", "Đóng", "Shut"]
         );
-        assert_eq!(find_translations_in_index(&idx, "shut"), vec!["Shut", "Close"]);
+        assert_eq!(
+            find_translations_in_index(&idx, "shut"),
+            vec!["Shut", "Close"]
+        );
         assert_eq!(find_translations_in_index(&idx, "open"), vec!["Open"]);
+    }
+
+    #[test]
+    fn reverse_index_retains_first_spelling_per_key_when_unicode_values_overlap() {
+        let first = HashMap::from([
+            ("a".to_owned(), "ĐÓNG".to_owned()),
+            ("b".to_owned(), "đóng".to_owned()),
+        ]);
+        let second = HashMap::from([
+            ("a".to_owned(), "Đóng".to_owned()),
+            ("b".to_owned(), "Закрыть".to_owned()),
+        ]);
+        let third = HashMap::from([
+            ("a".to_owned(), "Close".to_owned()),
+            ("b".to_owned(), "ЗАКРЫТЬ".to_owned()),
+        ]);
+        let index = build_translation_index(&[&first, &second, &third]);
+        assert_eq!(
+            find_translations_in_index(&index, "đóng"),
+            ["ĐÓNG", "Close", "Закрыть"]
+        );
+        assert_eq!(
+            find_translations_in_index(&index, "закрыть"),
+            ["đóng", "Закрыть"]
+        );
+        assert_eq!(
+            find_translations_in_index(&index, "CLOSE"),
+            ["ĐÓNG", "Close"]
+        );
     }
 
     #[test]
@@ -971,5 +1304,132 @@ mod tests {
         assert_eq!(svc.keys_for_language("huge"), [] as [String; 0]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn all_embedded_locales_match_english_keys_placeholders_and_direction() {
+        let svc = LocaleService::new(&[]);
+        let en_keys = svc.keys_for_language("en");
+        let placeholders = |s: &str| {
+            let mut out = Vec::new();
+            let mut rest = s;
+            while let Some((_, after)) = rest.split_once('{') {
+                let Some((token, tail)) = after.split_once('}') else {
+                    break;
+                };
+                out.push(token.to_owned());
+                rest = tail;
+            }
+            out.sort();
+            out.dedup();
+            out
+        };
+        let en_ph: Vec<_> = en_keys.iter().map(|k| placeholders(&svc.get(k))).collect();
+        assert_eq!(svc.available_languages().len(), 17);
+        for &code in DEFAULT_LANGUAGE_ORDER {
+            let culture = svc.set_language(code);
+            assert_eq!(svc.current_culture(), culture);
+            assert_eq!(is_rtl_culture(&culture), code == "ar");
+            assert_eq!(svc.keys_for_language(code), en_keys, "{code}");
+            for (k, expected) in en_keys.iter().zip(&en_ph) {
+                assert_eq!(placeholders(&svc.get(k)), *expected, "{code}/{k}");
+            }
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn count_borrowed_entries(map: &CompactLocaleMap) -> (usize, usize) {
+        let keys = map
+            .keys()
+            .filter(|k| matches!(k, LocaleStr::Borrowed(_)))
+            .count();
+        let vals = map
+            .values()
+            .filter(|v| matches!(v, LocaleStr::Borrowed(_)))
+            .count();
+        (keys, vals)
+    }
+
+    #[cfg(not(miri))]
+    fn assert_embedded_entry_matches_disk_json(
+        locales_dir: &Path,
+        entry: &defaults::EmbeddedLocaleEntry,
+    ) {
+        let raw = fs::read(locales_dir.join(format!("{}.json", entry.code))).unwrap();
+        let parsed_meta = parse_external_locale_metadata(&raw)
+            .and_then(|(n, c)| build_locale_metadata(entry.code, n, c));
+        let expected_meta = parsed_meta
+            .as_ref()
+            .map(|m| (m.name.as_str(), m.culture.as_str()));
+        assert_eq!(
+            entry.meta, expected_meta,
+            "metadata mismatch for {}",
+            entry.code
+        );
+
+        let mut expected_map: HashMap<String, String> = HashMap::new();
+        defaults::for_each_built_in_default(entry.code, |k, v| {
+            expected_map.insert(k.to_owned(), v.to_owned());
+        });
+        merge_locale_json(&mut expected_map, &raw).unwrap();
+
+        let loaded = load_locale_strings(entry.code, &ExternalLocales::default());
+        assert_eq!(
+            loaded.len(),
+            expected_map.len(),
+            "entry count mismatch for {}",
+            entry.code
+        );
+        for (k, expected_val) in &expected_map {
+            let actual = loaded
+                .get(k.as_str())
+                .map_or("<missing>", LocaleStr::as_str);
+            assert_eq!(
+                actual,
+                expected_val.as_str(),
+                "value mismatch for {}/{k}",
+                entry.code
+            );
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn fast_embedded_metadata_matches_full_parse_and_borrows_static_strings() {
+        let locales_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("Locales");
+        for entry in defaults::EMBEDDED_LOCALES {
+            assert_embedded_entry_matches_disk_json(&locales_dir, entry);
+        }
+
+        let svc = LocaleService::new(&[]);
+        {
+            let state = svc.state.read();
+            assert_eq!(state.external.sources.capacity(), 0);
+            assert_eq!(state.external.canonical_codes.capacity(), 0);
+            assert_eq!(state.external.metadata.capacity(), 0);
+            assert!(state.catalog.active.is_none());
+
+            let total = state.catalog.fallback.len();
+            let (borrowed_keys, borrowed_vals) = count_borrowed_entries(&state.catalog.fallback);
+            assert_eq!(
+                borrowed_keys, total,
+                "all embedded keys should be zero-copy"
+            );
+            assert_eq!(
+                borrowed_vals, total,
+                "all embedded 'en' values should be zero-copy"
+            );
+        }
+
+        let _ = svc.set_language("vi");
+        let state = svc.state.read();
+        let active = state.catalog.active.as_ref().unwrap();
+        let (borrowed_vi_keys, _) = count_borrowed_entries(active);
+        assert_eq!(borrowed_vi_keys, active.len());
     }
 }

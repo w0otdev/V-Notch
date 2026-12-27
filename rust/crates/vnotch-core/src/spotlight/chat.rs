@@ -111,7 +111,8 @@ pub fn spotlight_saved_chat_title(messages: &[SpotlightAiMessage]) -> String {
 /// Prunes conversation history for an AI API request (`ChatSession.RequestContext`).
 #[must_use]
 pub fn prune_chat_request_context(messages: &[SpotlightAiMessage]) -> Vec<SpotlightAiMessage> {
-    let mut history: Vec<SpotlightAiMessage> = Vec::new();
+    let mut kept_indices = [0usize; MAX_CONTEXT_MESSAGES];
+    let mut kept_len = 0usize;
     let mut characters = 0usize;
     let mut i = messages.len();
     while i > 0 {
@@ -123,19 +124,27 @@ pub fn prune_chat_request_context(messages: &[SpotlightAiMessage]) -> Vec<Spotli
             }
             continue;
         }
-        let msg_chars = msg.content.encode_utf16().count();
-        if history.len() >= MAX_CONTEXT_MESSAGES
-            || (history.len() > 1 && characters + msg_chars > MAX_CONTEXT_CHARS)
+        let msg_chars = if msg.content.is_ascii() {
+            msg.content.len()
+        } else {
+            msg.content.encode_utf16().count()
+        };
+        if kept_len >= MAX_CONTEXT_MESSAGES
+            || (kept_len > 1 && characters + msg_chars > MAX_CONTEXT_CHARS)
         {
             break;
         }
-        history.push(msg.clone());
+        kept_indices[kept_len] = i;
+        kept_len += 1;
         characters += msg_chars;
     }
-    while history.last().is_some_and(|m| m.role != "user") {
-        history.pop();
+    while kept_len > 0 && messages[kept_indices[kept_len - 1]].role != "user" {
+        kept_len -= 1;
     }
-    history.reverse();
+    let mut history = Vec::with_capacity(kept_len);
+    for &idx in kept_indices[..kept_len].iter().rev() {
+        history.push(messages[idx].clone());
+    }
     history
 }
 
@@ -755,16 +764,10 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
     }
 
     fn next_hex_token() -> Result<String, VnCoreError> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes)
             .map_err(|e| VnCoreError::Failure(format!("random token failed: {e}")))?;
-        let mut out = String::with_capacity(32);
-        for b in bytes {
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0F)]));
-        }
-        Ok(out)
+        Ok(crate::encode_hex_lower(&bytes))
     }
 }
 
@@ -875,13 +878,14 @@ fn validate_manifest(manifest: &ChatManifest, expected_id: &str) -> Result<(), V
 /// Computes uppercase SHA-256 hex digest of `bytes` (`Convert.ToHexString(SHA256.HashData(bytes))`).
 #[must_use]
 pub fn sha256_upper_hex(bytes: &[u8]) -> String {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02X}");
+    let mut buf = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        buf[i * 2] = HEX_UPPER[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX_UPPER[(b & 0x0F) as usize];
     }
-    out
+    std::str::from_utf8(&buf).unwrap_or_default().to_owned()
 }
 
 const DOTNET_UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;

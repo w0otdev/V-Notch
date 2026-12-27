@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use vnotch_core::VnCoreError;
 use vnotch_core::translation::{
     SelectionBounds, ShiftKeyEvent, ShiftTapState, can_send_unicode_input, is_combobox_class_name,
-    is_edit_class_name, is_listbox_class_name, is_scintilla_class_name, resolve_selection_range,
-    sanitize_input, selection_valid_bounds,
+    is_edit_class_name, is_listbox_class_name, is_scintilla_class_name, normalize_app_name,
+    resolve_selection_range, sanitize_input, selection_valid_bounds,
 };
 use windows::Win32::Foundation::{HWND as ComHwnd, POINT as ComPoint};
 use windows::Win32::System::Com::{
@@ -23,8 +23,8 @@ use windows::Win32::System::Com::{
     IGlobalInterfaceTable, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetElemsize, SafeArrayGetLBound,
-    SafeArrayGetUBound, SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::{
@@ -45,7 +45,8 @@ use windows::core::{BSTR, GUID, Interface};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, SetEvent,
+    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -165,6 +166,12 @@ impl Drop for LegacySelection {
 }
 
 impl LegacySelection {
+    /// Foreground window at capture time. A queued observation can outlive that foreground.
+    #[must_use]
+    pub const fn source_window(&self) -> isize {
+        self.window
+    }
+
     fn resolve<T: Interface>(&self, cookie: u32) -> Option<T> {
         if cookie == 0 {
             return None;
@@ -541,32 +548,78 @@ fn unite_bounds(acc: &mut [f64; 4], other: [f64; 4]) {
     acc[3] = bottom - acc[1];
 }
 
+struct OwnedSafeArray(*mut SAFEARRAY);
+
+impl Drop for OwnedSafeArray {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by COM and has not yet been destroyed.
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+        }
+    }
+}
+
+unsafe fn safearray_1d_len(
+    arr: *mut SAFEARRAY,
+    elem_bytes: usize,
+    max_elems: usize,
+) -> Option<usize> {
+    // SAFETY: Caller passes a valid non-null `SAFEARRAY` pointer.
+    let (dim, elem_size) = unsafe { (SafeArrayGetDim(arr), SafeArrayGetElemsize(arr)) };
+    if dim != 1 || usize::try_from(elem_size).ok() != Some(elem_bytes) {
+        return None;
+    }
+    // SAFETY: Queries 1-D SAFEARRAY bounds on a verified 1-D `SAFEARRAY`.
+    let (low, high) = unsafe {
+        (
+            SafeArrayGetLBound(arr, 1).unwrap_or(0),
+            SafeArrayGetUBound(arr, 1).unwrap_or(-1),
+        )
+    };
+    (i64::from(high) - i64::from(low))
+        .checked_add(1)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0 && n <= max_elems)
+}
+
+fn read_safearray_quads(arr: *mut SAFEARRAY, acc: &mut [f64; 4]) {
+    const MAX_SAFEARRAY_FLOATS: usize = 4096;
+    let owned = OwnedSafeArray(arr);
+    // SAFETY: `owned.0` is a non-null `SAFEARRAY` alive until `owned` drops.
+    let Some(len) =
+        (unsafe { safearray_1d_len(owned.0, std::mem::size_of::<f64>(), MAX_SAFEARRAY_FLOATS) })
+    else {
+        return;
+    };
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Locks 1-D SAFEARRAY of `len` `f64` values and reads unaligned elements safely.
+    unsafe {
+        if SafeArrayAccessData(owned.0, &raw mut ptr).is_ok() && !ptr.is_null() {
+            let base = ptr.cast::<f64>();
+            for q in 0..(len / 4) {
+                let idx = q * 4;
+                let quad = [
+                    base.add(idx).read_unaligned(),
+                    base.add(idx + 1).read_unaligned(),
+                    base.add(idx + 2).read_unaligned(),
+                    base.add(idx + 3).read_unaligned(),
+                ];
+                unite_bounds(acc, quad);
+            }
+            let _ = SafeArrayUnaccessData(owned.0);
+        }
+    }
+}
+
 fn accumulate_range_rects(range: &IUIAutomationTextRange, acc: &mut [f64; 4]) {
-    // SAFETY: Reads COM `SAFEARRAY` of `f64` bounding quads; `SafeArrayUnaccessData` pairs access.
+    // SAFETY: `GetBoundingRectangles` transfers ownership of a COM `SAFEARRAY` freed by `OwnedSafeArray`.
     let Ok(arr) = (unsafe { range.GetBoundingRectangles() }) else {
         return;
     };
-    if arr.is_null() {
-        return;
-    }
-    // SAFETY: `arr` is non-null SAFEARRAY allocated by `GetBoundingRectangles`.
-    let (dim, elem_size) = unsafe { (SafeArrayGetDim(arr), SafeArrayGetElemsize(arr)) };
-    if dim != 1 || elem_size != u32::try_from(std::mem::size_of::<f64>()).unwrap_or(8) {
-        return;
-    }
-    // SAFETY: Queries 1-D SAFEARRAY bounds and element data pointer.
-    unsafe {
-        let low = SafeArrayGetLBound(arr, 1).unwrap_or(0);
-        let high = SafeArrayGetUBound(arr, 1).unwrap_or(-1);
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        if high >= low && SafeArrayAccessData(arr, &raw mut ptr).is_ok() && !ptr.is_null() {
-            let len = usize::try_from(high - low + 1).unwrap_or(0);
-            let floats = std::slice::from_raw_parts(ptr.cast::<f64>(), len);
-            for quad in floats.as_chunks::<4>().0 {
-                unite_bounds(acc, *quad);
-            }
-            let _ = SafeArrayUnaccessData(arr);
-        }
+    if !arr.is_null() {
+        read_safearray_quads(arr, acc);
     }
 }
 
@@ -759,6 +812,7 @@ impl UiaScanReader {
     }
 
     fn mark_seen(&mut self, el: &IUIAutomationElement) -> bool {
+        const MAX_RUNTIME_ID_ELEMS: usize = 64;
         // SAFETY: Reads cached `UIA_RuntimeIdPropertyId` SAFEARRAY<i32> to deduplicate visited nodes.
         let Ok(val) = (unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }) else {
             return false;
@@ -769,21 +823,21 @@ impl UiaScanReader {
         // SAFETY: `val` is `VT_ARRAY | VT_I4`; `SafeArrayAccessData`/`UnaccessData` read the `i32` IDs.
         unsafe {
             let arr: *const SAFEARRAY = val.Anonymous.Anonymous.Anonymous.parray;
-            if arr.is_null() {
-                return false;
-            }
             let arr_mut = arr.cast_mut();
-            let low = SafeArrayGetLBound(arr_mut, 1).unwrap_or(0);
-            let high = SafeArrayGetUBound(arr_mut, 1).unwrap_or(-1);
-            if high < low || high - low > 64 {
+            let Some(len) = (!arr_mut.is_null())
+                .then(|| {
+                    safearray_1d_len(arr_mut, std::mem::size_of::<i32>(), MAX_RUNTIME_ID_ELEMS)
+                })
+                .flatten()
+            else {
                 return false;
-            }
+            };
             let mut ptr: *mut c_void = std::ptr::null_mut();
             if SafeArrayAccessData(arr_mut, &raw mut ptr).is_err() || ptr.is_null() {
                 return false;
             }
-            let len = usize::try_from(high - low + 1).unwrap_or(0);
-            let key = std::slice::from_raw_parts(ptr.cast::<i32>(), len).to_vec();
+            let base = ptr.cast::<i32>();
+            let key: Vec<i32> = (0..len).map(|i| base.add(i).read_unaligned()).collect();
             let _ = SafeArrayUnaccessData(arr_mut);
             !self.visited.insert(key)
         }
@@ -1067,11 +1121,8 @@ impl UiaScanReader {
                 break;
             }
             if cached_is_password(&el) {
-                if depth == 0 {
-                    *protected_input = true;
-                    return None;
-                }
-                break;
+                *protected_input = true;
+                return None;
             }
             if self.mark_seen(&el) {
                 break;
@@ -1330,13 +1381,46 @@ fn capture_native_fallback(
 ///
 /// # Errors
 /// Returns [`VnCoreError::Failure`] when COM UIAutomation initialization fails or handle table is exhausted.
+fn is_blocked_system_process_name(name: &str) -> bool {
+    let stem = normalize_app_name(name.trim());
+    stem.eq_ignore_ascii_case("logonui")
+        || stem.eq_ignore_ascii_case("credentialuibroker")
+        || stem.eq_ignore_ascii_case("lockapp")
+}
+
+fn is_blocked_system_pid(pid: u32) -> bool {
+    // SAFETY: Queries limited process info solely to inspect the executable image name.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return true;
+    }
+    let mut buf = [0_u16; 1024];
+    let mut len = u32::try_from(buf.len()).unwrap_or(1024);
+    // SAFETY: `handle` is valid and `buf` holds `len` writable UTF-16 code units.
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len) };
+    // SAFETY: `handle` was opened by `OpenProcess` above.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok == 0 || len == 0 {
+        return true;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe_name = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    is_blocked_system_process_name(exe_name)
+}
+
 fn window_capture_pid(window: HWND, allow_self: bool) -> Option<u32> {
     let mut pid = 0_u32;
     // SAFETY: `pid` is a valid stack pointer.
     unsafe { GetWindowThreadProcessId(window, &raw mut pid) };
     // SAFETY: `GetCurrentProcessId` requires no preconditions.
     let self_pid = unsafe { GetCurrentProcessId() };
-    (!window.is_null() && pid != 0 && (allow_self || pid != self_pid)).then_some(pid)
+    (!window.is_null()
+        && pid != 0
+        && (allow_self || pid != self_pid)
+        && !is_blocked_system_pid(pid))
+    .then_some(pid)
 }
 
 fn create_git_table() -> Result<IGlobalInterfaceTable, VnCoreError> {
@@ -2334,14 +2418,17 @@ unsafe extern "system" fn win_event_proc(
     if hwnd.is_null() {
         return;
     }
-    if !WIN_EVENT_ALLOW_SELF.get() {
-        let mut pid = 0_u32;
-        // SAFETY: `pid` is a valid stack pointer.
-        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-        // SAFETY: `GetCurrentProcessId` has no preconditions.
-        if pid == unsafe { GetCurrentProcessId() } {
-            return;
-        }
+    let mut pid = 0_u32;
+    // SAFETY: `pid` is a valid stack pointer.
+    unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: `GetCurrentProcessId` has no preconditions.
+    if (!WIN_EVENT_ALLOW_SELF.get() && pid == unsafe { GetCurrentProcessId() })
+        || is_blocked_system_pid(pid)
+    {
+        return;
     }
     WIN_EVENT_DEADLINE.set(Some(Instant::now() + WIN_EVENT_DEBOUNCE));
 }
@@ -2952,5 +3039,26 @@ mod tests {
         assert!(LEGACY_SELECTIONS.acquire(id3).is_none());
         let mut drained = Vec::new();
         assert_eq!(events.drain_into(&mut drained, 16), 2);
+    }
+
+    #[test]
+    fn owned_safearray_reads_quads_and_destroys_backing_array() {
+        use windows::Win32::System::Ole::SafeArrayCreateVector;
+        use windows::Win32::System::Variant::VT_R8;
+
+        // SAFETY: Allocates a 1-D 4-element `f64` SAFEARRAY owned by `read_safearray_quads`.
+        let arr = unsafe { SafeArrayCreateVector(VT_R8, 0, 4) };
+        assert!(!arr.is_null());
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `arr` is a newly created 4-element `VT_R8` SAFEARRAY.
+        unsafe {
+            assert!(SafeArrayAccessData(arr, &raw mut ptr).is_ok());
+            std::slice::from_raw_parts_mut(ptr.cast::<f64>(), 4)
+                .copy_from_slice(&[10.0, 20.0, 100.0, 50.0]);
+            assert!(SafeArrayUnaccessData(arr).is_ok());
+        }
+        let mut acc = [0.0_f64; 4];
+        read_safearray_quads(arr, &mut acc);
+        assert_eq!(acc, [10.0, 20.0, 100.0, 50.0]);
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::settings::search::normalize;
+use crate::settings::search::{EMPTY_QUERY_WORD, PreparedQueryWord, normalize};
 
 use super::catalog::SpotlightResultKind;
 use super::ranker::{PreparedSpotlightQuery, RankerInput, SpotlightSearchItem, score_search_item};
@@ -77,7 +77,7 @@ impl DirChangeProbe for NoopDirChangeProbe {
 #[derive(Debug)]
 pub struct DirectoryCacheTicket {
     /// Canonical cache key.
-    pub path: String,
+    pub path: Arc<str>,
     /// Cached entries if hit and valid.
     pub entries: Option<Arc<Vec<CachedDirectoryEntry>>>,
     /// Slot generation when ticket was issued.
@@ -85,6 +85,7 @@ pub struct DirectoryCacheTicket {
 }
 
 struct DirCacheSlot<S> {
+    key: Arc<str>,
     change_state: S,
     entries: Option<Arc<Vec<CachedDirectoryEntry>>>,
     generation: u64,
@@ -95,8 +96,8 @@ struct DirCacheSlot<S> {
 /// Bounded `512`-slot / `8 MiB` directory cache with O(1) amortized LRU eviction.
 pub struct DirectoryCache<P: DirChangeProbe> {
     probe: P,
-    slots: HashMap<String, DirCacheSlot<P::State>>,
-    lru_queue: VecDeque<(String, u64)>,
+    slots: HashMap<Arc<str>, DirCacheSlot<P::State>>,
+    lru_queue: VecDeque<(Arc<str>, u64)>,
     next_tick: u64,
     total_bytes: usize,
 }
@@ -130,34 +131,37 @@ impl<P: DirChangeProbe> DirectoryCache<P> {
     pub fn read(&mut self, path: &str) -> DirectoryCacheTicket {
         self.next_tick = self.next_tick.wrapping_add(1);
         let tick = self.next_tick;
-        let path_owned = path.to_owned();
-        let changed = self.touch_or_insert_slot(path, &path_owned, tick);
-        self.lru_queue.push_back((path_owned.clone(), tick));
-        if changed && let Some(slot) = self.slots.get_mut(path) {
+        let (key, changed) = self.touch_or_insert_slot(path, tick);
+        self.lru_queue.push_back((Arc::clone(&key), tick));
+        if changed && let Some(slot) = self.slots.get_mut(key.as_ref()) {
             self.total_bytes = self.total_bytes.saturating_sub(slot.bytes);
             slot.bytes = 0;
             slot.entries = None;
             slot.generation = slot.generation.wrapping_add(1);
         }
         self.trim();
-        let (entries, generation) = self.slots.get(path).map_or((None, 0), |s| {
+        let (entries, generation) = self.slots.get(key.as_ref()).map_or((None, 0), |s| {
             (s.entries.as_ref().map(Arc::clone), s.generation)
         });
         DirectoryCacheTicket {
-            path: path_owned,
+            path: key,
             entries,
             generation,
         }
     }
 
-    fn touch_or_insert_slot(&mut self, path: &str, path_owned: &str, tick: u64) -> bool {
+    fn touch_or_insert_slot(&mut self, path: &str, tick: u64) -> (Arc<str>, bool) {
         if let Some(slot) = self.slots.get_mut(path) {
             slot.lru_tick = tick;
-            return self
-                .probe
-                .has_changed(&mut slot.change_state, path, DIR_CHANGE_RECONCILE_MS);
+            let key = Arc::clone(&slot.key);
+            let changed =
+                self.probe
+                    .has_changed(&mut slot.change_state, path, DIR_CHANGE_RECONCILE_MS);
+            return (key, changed);
         }
+        let key: Arc<str> = Arc::from(path);
         let mut slot = DirCacheSlot {
+            key: Arc::clone(&key),
             change_state: P::State::default(),
             entries: None,
             generation: 0,
@@ -167,8 +171,8 @@ impl<P: DirChangeProbe> DirectoryCache<P> {
         let changed = self
             .probe
             .has_changed(&mut slot.change_state, path, DIR_CHANGE_RECONCILE_MS);
-        self.slots.insert(path_owned.to_owned(), slot);
-        changed
+        self.slots.insert(Arc::clone(&key), slot);
+        (key, changed)
     }
 
     /// Publishes enumerated `entries` if `ticket` is still live at the same generation.
@@ -285,21 +289,23 @@ pub fn scan_cached_entries(
     out_matches: &mut Vec<SpotlightSearchItem>,
 ) -> bool {
     let prepared = PreparedSpotlightQuery::new(ctx.query);
-    let norm_q = prepared
-        .as_ref()
-        .map_or("", PreparedSpotlightQuery::norm_query);
     let explicit = is_explicit_path(ctx.query);
-    if !explicit && norm_q.is_empty() {
+    if !explicit && prepared.is_none() {
         return true;
     }
-    let finder = (!explicit).then(|| memchr::memmem::Finder::new(norm_q.as_bytes()));
+    let mut word_stack = [EMPTY_QUERY_WORD; 8];
+    let mut word_heap = Vec::new();
+    let words = prepared.as_ref().map_or([].as_slice(), |q| {
+        q.prepare_words(&mut word_stack, &mut word_heap)
+    });
+    let mut scratch = Vec::new();
     let mut state = ScanAccum {
-        finder: finder.as_ref(),
         prepared: prepared.as_ref(),
-        multiword: norm_q.contains(' '),
+        words,
         explicit,
         subdirs: out_subdirs,
         matches: out_matches,
+        scratch: &mut scratch,
     };
     for (idx, entry) in ctx.entries.iter().enumerate() {
         if idx.trailing_zeros() >= 6 && ctx.should_stop() {
@@ -310,37 +316,21 @@ pub fn scan_cached_entries(
     true
 }
 
-struct ScanAccum<'a> {
-    finder: Option<&'a memchr::memmem::Finder<'a>>,
-    prepared: Option<&'a PreparedSpotlightQuery>,
-    multiword: bool,
+struct ScanAccum<'a, 'q, 's> {
+    prepared: Option<&'q PreparedSpotlightQuery>,
+    words: &'q [PreparedQueryWord<'q>],
     explicit: bool,
-    subdirs: &'a mut Vec<String>,
-    matches: &'a mut Vec<SpotlightSearchItem>,
+    subdirs: &'s mut Vec<String>,
+    matches: &'s mut Vec<SpotlightSearchItem>,
+    scratch: &'s mut Vec<&'a str>,
 }
 
-fn scan_single_cached_entry(
-    ctx: &ScanDirContext<'_>,
-    entry: &CachedDirectoryEntry,
-    accum: &mut ScanAccum<'_>,
+fn record_visible_cached_entry(
+    full_path: String,
+    name: &str,
+    (score, is_folder, kind): (f64, bool, SpotlightResultKind),
+    accum: &mut ScanAccum<'_, '_, '_>,
 ) {
-    if entry.name == "." || entry.name == ".." || should_skip_entry(entry, accum.explicit) {
-        return;
-    }
-    let is_folder = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    let kind = classify_local_entry_kind(is_folder, &entry.name);
-    let name_score = cached_file_name_score(entry, kind, accum);
-    if !accum.explicit && !is_folder && name_score <= 0.0 {
-        return;
-    }
-    let Some(full_path) = visible_entry_path(ctx, &entry.name, is_folder) else {
-        return;
-    };
-    let score = if accum.explicit && starts_with_icase(&full_path, ctx.query) {
-        score_explicit_cached_entry(ctx, entry, &full_path, kind)
-    } else {
-        name_score
-    };
     if score > 0.0 {
         if is_folder {
             accum.subdirs.push(full_path.clone());
@@ -349,7 +339,7 @@ fn scan_single_cached_entry(
             accum.matches,
             LocalMatchInfo {
                 full_path: &full_path,
-                name: &entry.name,
+                name,
                 score,
                 kind,
             },
@@ -359,23 +349,57 @@ fn scan_single_cached_entry(
     }
 }
 
-fn cached_file_name_score(
-    entry: &CachedDirectoryEntry,
-    kind: SpotlightResultKind,
-    accum: &ScanAccum<'_>,
+fn scan_single_cached_entry<'a>(
+    ctx: &ScanDirContext<'a>,
+    entry: &'a CachedDirectoryEntry,
+    accum: &mut ScanAccum<'a, '_, '_>,
+) {
+    if entry.name == "." || entry.name == ".." || should_skip_entry(entry, accum.explicit) {
+        return;
+    }
+    let is_folder = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let lexical_score = cached_file_lexical_score(entry, accum);
+    if !accum.explicit && !is_folder && lexical_score <= 0.0 {
+        return;
+    }
+    let kind = classify_local_entry_kind(is_folder, &entry.name);
+    let name_score = if lexical_score > 0.0 {
+        accum.prepared.map_or(0.0, |q| {
+            q.adjust_file_kind_score(lexical_score, (&entry.name, &entry.normalized, kind))
+        })
+    } else {
+        0.0
+    };
+    let Some(full_path) = visible_entry_path(ctx, &entry.name, is_folder) else {
+        return;
+    };
+    let score = if accum.explicit && starts_with_icase(&full_path, ctx.query) {
+        score_explicit_cached_entry(ctx, entry, &full_path, kind)
+    } else {
+        name_score
+    };
+    record_visible_cached_entry(full_path, &entry.name, (score, is_folder, kind), accum);
+}
+
+fn cached_file_lexical_score<'a>(
+    entry: &'a CachedDirectoryEntry,
+    accum: &mut ScanAccum<'a, '_, '_>,
 ) -> f64 {
     if accum.explicit {
         return 0.0;
     }
-    let matches = accum
-        .finder
-        .is_some_and(|finder| finder.find(entry.normalized.as_bytes()).is_some());
-    if !matches && !accum.multiword {
+    let Some(query) = accum.prepared else {
+        return 0.0;
+    };
+    let phrase_matched = query.has_phrase_match(&entry.normalized);
+    if !phrase_matched && !query.is_multiword() {
         return 0.0;
     }
-    accum.prepared.map_or(0.0, |query| {
-        query.score_normalized_file_name(&entry.name, &entry.normalized, kind)
-    })
+    query.score_normalized_file_lexical_with_scratch(
+        &entry.normalized,
+        phrase_matched,
+        (accum.words, accum.scratch),
+    )
 }
 
 fn score_explicit_cached_entry(
@@ -463,11 +487,14 @@ pub fn classify_local_entry_kind(is_folder: bool, name: &str) -> SpotlightResult
 }
 
 fn join_dir_child(dir: &str, name: &str) -> String {
-    if dir.ends_with('\\') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}\\{name}")
+    let needs_sep = !dir.ends_with('\\');
+    let mut out = String::with_capacity(dir.len() + usize::from(needs_sep) + name.len());
+    out.push_str(dir);
+    if needs_sep {
+        out.push('\\');
     }
+    out.push_str(name);
+    out
 }
 
 #[cfg(test)]
@@ -518,6 +545,33 @@ mod tests {
         assert!(cache.slot_count() <= MAX_DIR_CACHE_SLOTS);
         assert!(cache.read(r"C:\Dir000").entries.is_none());
         assert!(cache.read(r"C:\Dir599").entries.is_some());
+    }
+
+    #[test]
+    fn dir_cache_lru_order_retains_touched_slot_and_reuses_arc_key() {
+        let mut cache = DirectoryCache::new(NoopDirChangeProbe);
+        for i in 0..MAX_DIR_CACHE_SLOTS {
+            let path = format!(r"C:\Lru{i:03}");
+            let ticket = cache.read(&path);
+            cache.publish(
+                &ticket,
+                vec![CachedDirectoryEntry::new(format!("doc_{i}.txt"), 0)],
+            );
+        }
+        let first_hit = cache.read(r"C:\Lru000");
+        let second_hit = cache.read(r"C:\Lru000");
+        assert!(first_hit.entries.is_some());
+        assert!(Arc::ptr_eq(&first_hit.path, &second_hit.path));
+
+        let extra_ticket = cache.read(r"C:\LruExtra");
+        cache.publish(
+            &extra_ticket,
+            vec![CachedDirectoryEntry::new("extra.txt", 0)],
+        );
+        assert_eq!(cache.slot_count(), MAX_DIR_CACHE_SLOTS);
+        assert!(cache.read(r"C:\Lru000").entries.is_some());
+        assert!(cache.read(r"C:\LruExtra").entries.is_some());
+        assert!(cache.read(r"C:\Lru001").entries.is_none());
     }
 
     #[test]

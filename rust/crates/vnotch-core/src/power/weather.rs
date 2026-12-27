@@ -78,6 +78,21 @@ pub const fn describe_weather_code(code: i32) -> &'static str {
     }
 }
 
+/// Compact monochrome symbols supported by the shell's icon font fallbacks.
+#[must_use]
+pub const fn weather_icon(code: i32, is_day: bool) -> &'static str {
+    match code {
+        0 | 1 if is_day => "☀",
+        0 | 1 => "☾",
+        2 if is_day => "⛅",
+        45 | 48 => "🌫",
+        51..=67 | 80..=82 => "☂",
+        71..=77 | 85 | 86 => "❄",
+        95 | 96 | 99 => "⛈",
+        _ => "☁",
+    }
+}
+
 /// Maps a WMO weather code to its localization resource key.
 #[must_use]
 pub const fn weather_localization_key(code: i32) -> &'static str {
@@ -496,6 +511,15 @@ mod tests {
         {
             ProptestConfig::default()
         }
+    }
+
+    #[test]
+    fn compact_icons_follow_local_daylight_and_precipitation() {
+        assert_ne!(weather_icon(0, true), weather_icon(0, false));
+        assert_eq!(weather_icon(61, true), weather_icon(82, false));
+        assert_ne!(weather_icon(61, true), weather_icon(75, true));
+        assert_ne!(weather_icon(95, true), weather_icon(3, true));
+        assert_ne!(weather_icon(-1, false), "");
     }
 
     #[test]

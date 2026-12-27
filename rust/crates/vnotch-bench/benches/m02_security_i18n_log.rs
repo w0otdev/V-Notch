@@ -17,6 +17,7 @@ use vnotch_core::i18n::LocaleService;
 use vnotch_core::log::capture_policy::DiagnosticLogCapturePolicy;
 use vnotch_core::log::runtime_log::{LogLevel, RuntimeLogEngine};
 use vnotch_core::security::integrity::compute_bufread_sha256_hex;
+use vnotch_core::security::paths::paths_overlap;
 use vnotch_core::security::scrubber::{scrub, scrub_into};
 use vnotch_rust::exports::m02::{VnBufferTransformRequest, vn_sec_scrub_utf8};
 
@@ -190,6 +191,58 @@ fn bench_log_cas_8_threads(c: &mut Criterion, policy: &DiagnosticLogCapturePolic
     });
 }
 
+fn bench_locale_hotpaths(c: &mut Criterion) {
+    let locales = LocaleService::new(&[]);
+    let _ = locales.set_language("vi");
+    c.bench_function("m02_locale_lookup_get", |b| {
+        b.iter(|| locales.get_with(black_box("common.close"), |s| black_box(s.len())));
+    });
+    c.bench_function("m02_locale_service_new", |b| {
+        b.iter(|| {
+            let svc = LocaleService::new(black_box(&[]));
+            black_box(svc.get_with("common.close", str::len))
+        });
+    });
+    c.bench_function("m02_locale_set_language_switch", |b| {
+        let mut toggle = false;
+        b.iter(|| {
+            toggle = !toggle;
+            let lang = if toggle { "ja" } else { "vi" };
+            black_box(locales.set_language(black_box(lang)))
+        });
+    });
+    c.bench_function("m02_locale_find_translations_cold", |b| {
+        b.iter(|| {
+            locales.release_translation_index();
+            black_box(locales.find_translations(black_box("Close")))
+        });
+    });
+}
+
+fn bench_paths_overlap_hotpath(c: &mut Criterion) {
+    c.bench_function("m02_paths_overlap_batch", |b| {
+        let pairs = [
+            (
+                r"C:\Users\Alice\AppData\Local\V-Notch\",
+                r"c:/users/alice/appdata/local/v-notch/logs/app.log",
+            ),
+            (
+                r"C:\Users\Alice\AppData\Local\V-Notch",
+                r"C:\Users\Alice\AppData\Local\V-Notch-Backup",
+            ),
+            (r"\\server\share\dir\", r"//SERVER/SHARE/dir/sub/file.txt"),
+            (r"D:\Projects\V-Notch\rust", r"C:\Projects\V-Notch\rust"),
+        ];
+        b.iter(|| {
+            let mut hits = 0usize;
+            for &(a, c_path) in &pairs {
+                hits += usize::from(paths_overlap(black_box(a), black_box(c_path)));
+            }
+            black_box(hits)
+        });
+    });
+}
+
 fn bench_i18n_and_log(c: &mut Criterion) {
     let policy = DiagnosticLogCapturePolicy::new();
     let mut tick = 10_000i64;
@@ -200,13 +253,8 @@ fn bench_i18n_and_log(c: &mut Criterion) {
         });
     });
     bench_log_cas_8_threads(c, &policy);
-
-    let locales = LocaleService::new(&[]);
-    let _ = locales.set_language("vi");
-    c.bench_function("m02_locale_lookup_get", |b| {
-        b.iter(|| locales.get_with(black_box("common.close"), |s| black_box(s.len())));
-    });
-
+    bench_locale_hotpaths(c);
+    bench_paths_overlap_hotpath(c);
     bench_runtime_log_enqueue_10k(c);
 
     let payload_64mib = vec![0x5Au8; 64 * 1024 * 1024];

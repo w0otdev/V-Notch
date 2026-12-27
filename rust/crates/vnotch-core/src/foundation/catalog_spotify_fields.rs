@@ -93,7 +93,7 @@ impl<'de> TrackFieldAcc<'de> {
         let title_str = self.title.as_deref().unwrap_or("");
         let title_score = match_loose_fast(
             title_str,
-            acc.expected_title,
+            (acc.expected_title, &acc.title_finder),
             (100, 72),
             (scratch, scratch_bytes),
         );
@@ -103,7 +103,7 @@ impl<'de> TrackFieldAcc<'de> {
         let art_str = self.artist.as_deref().unwrap_or("");
         let mut s = match_loose_fast(
             art_str,
-            acc.expected_artist,
+            (acc.expected_artist, &acc.artist_finder),
             (35, 22),
             (scratch, scratch_bytes),
         );
@@ -123,7 +123,7 @@ impl<'de> TrackFieldAcc<'de> {
 #[inline]
 fn match_loose_fast(
     cand: &str,
-    expected: &str,
+    (expected, finder): (&str, &memchr::memmem::Finder<'_>),
     scores: (i32, i32),
     scratch: (&mut String, &mut Vec<u8>),
 ) -> i32 {
@@ -131,7 +131,7 @@ fn match_loose_fast(
     let (scratch_str, scratch_bytes) = scratch;
     if cand.is_ascii() && expected.is_ascii() {
         normalize_loose_ascii_bytes(cand.as_bytes(), scratch_bytes);
-        spotify_match_normalized_bytes(scratch_bytes, expected.as_bytes(), exact, contains)
+        spotify_match_normalized_bytes(scratch_bytes, (expected.as_bytes(), finder), scores)
     } else {
         normalize_for_loose_match_into(cand, scratch_str);
         spotify_match_normalized_score(scratch_str, expected, exact, contains)

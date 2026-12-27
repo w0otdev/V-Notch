@@ -26,7 +26,8 @@ PACKAGED_DOCS = {
     "docs/TERMS_OF_SERVICE.md",
     "docs/TERMS_OF_SERVICE_VI.md",
     "docs/THIRD_PARTY_NOTICES.md",
-    "docs/licenses/Hardcodet.NotifyIcon.Wpf-MIT.txt",
+    "docs/licenses/OnnxRuntime-1.24.4.txt",
+    "docs/licenses/DirectML-1.15.4.txt",
 }
 
 

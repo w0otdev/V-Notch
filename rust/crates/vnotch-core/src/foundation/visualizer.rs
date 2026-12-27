@@ -133,7 +133,13 @@ fn validate_step_bars(
     Ok(())
 }
 
-fn check_bars_settled(current: Option<&[f64]>, smoothed: Option<&[f64]>, bar_count: usize) -> bool {
+/// True when the smoothed heights have reached the same resting tolerance as the WPF renderer.
+#[must_use]
+pub fn check_bars_settled(
+    current: Option<&[f64]>,
+    smoothed: Option<&[f64]>,
+    bar_count: usize,
+) -> bool {
     let (Some(cur), Some(smo)) = (current, smoothed) else {
         return true;
     };

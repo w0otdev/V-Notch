@@ -102,6 +102,21 @@ pub const fn is_valid_blur_dimensions(w: i32, h: i32, radius: i32) -> bool {
         && (w as i64) * (h as i64) <= (i32::MAX as i64) / 4
 }
 
+#[inline]
+fn apply_bgr_lut_in_place(pixels: &mut [u8], lut: &[u8; 256]) {
+    let (chunks, tail) = pixels.as_chunks_mut::<4>();
+    for chunk in chunks {
+        chunk[0] = lut[usize::from(chunk[0])];
+        chunk[1] = lut[usize::from(chunk[1])];
+        chunk[2] = lut[usize::from(chunk[2])];
+    }
+    if let [b, g, r] = tail {
+        *b = lut[usize::from(*b)];
+        *g = lut[usize::from(*g)];
+        *r = lut[usize::from(*r)];
+    }
+}
+
 /// Multiplies BGR channels in-place by `factor` clamped to `[0.0, 1.0]`, preserving alpha.
 ///
 /// # Errors
@@ -125,14 +140,7 @@ pub fn darken_pixels_in_place(pixels: &mut [u8], factor: f32) -> Result<(), VnCo
             lut[usize::from(v)] = (f32::from(v) * clamped) as u8;
         }
     }
-    for chunk in pixels.chunks_mut(4) {
-        if chunk.len() < 3 {
-            break;
-        }
-        chunk[0] = lut[usize::from(chunk[0])];
-        chunk[1] = lut[usize::from(chunk[1])];
-        chunk[2] = lut[usize::from(chunk[2])];
-    }
+    apply_bgr_lut_in_place(pixels, &lut);
     Ok(())
 }
 
@@ -157,14 +165,7 @@ pub fn brighten_bgra_in_place(pixels: &mut [u8], factor: f32) {
             lut[usize::from(v)] = (f32::from(v) * safe_factor).min(255.0) as u8;
         }
     }
-    for chunk in pixels.chunks_mut(4) {
-        if chunk.len() < 3 {
-            break;
-        }
-        chunk[0] = lut[usize::from(chunk[0])];
-        chunk[1] = lut[usize::from(chunk[1])];
-        chunk[2] = lut[usize::from(chunk[2])];
-    }
+    apply_bgr_lut_in_place(pixels, &lut);
 }
 
 /// Performs a horizontal sliding-window box blur from `source` to `target` (tightly packed BGRA).
@@ -176,8 +177,13 @@ pub fn box_blur_horizontal(
     target: &mut [u8],
     dims: [i32; 3],
 ) -> Result<(), VnCoreError> {
-    let spec = validate_packed_spec([source.len(), target.len()], dims)?;
-    box_blur_horizontal_strided(source, target, spec);
+    let spec = validate_packed_spec::<4>([source.len(), target.len()], dims)?;
+    if spec.radius == 0 {
+        let byte_len = spec.width * spec.height * 4;
+        target[..byte_len].copy_from_slice(&source[..byte_len]);
+        return Ok(());
+    }
+    box_blur_horizontal_strided::<4>(source, target, spec);
     Ok(())
 }
 
@@ -190,8 +196,32 @@ pub fn box_blur_vertical(
     target: &mut [u8],
     dims: [i32; 3],
 ) -> Result<(), VnCoreError> {
-    let spec = validate_packed_spec([source.len(), target.len()], dims)?;
-    box_blur_vertical_strided(source, target, spec);
+    let spec = validate_packed_spec::<4>([source.len(), target.len()], dims)?;
+    if spec.radius == 0 {
+        let byte_len = spec.width * spec.height * 4;
+        target[..byte_len].copy_from_slice(&source[..byte_len]);
+        return Ok(());
+    }
+    box_blur_vertical_strided::<4>(source, target, spec);
+    Ok(())
+}
+
+/// Applies one separable box filter to a tightly packed, single-channel coverage mask.
+/// Uses the same clamping and fixed-point rounding as the BGRA filter.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] for invalid dimensions, radius or buffer sizes.
+pub fn box_blur_alpha(
+    pixels: &mut [u8],
+    scratch: &mut [u8],
+    dims: [i32; 3],
+) -> Result<(), VnCoreError> {
+    let spec = validate_packed_spec::<1>([pixels.len(), scratch.len()], dims)?;
+    if spec.radius == 0 {
+        return Ok(());
+    }
+    box_blur_horizontal_strided::<1>(pixels, scratch, spec);
+    box_blur_vertical_strided::<1>(scratch, pixels, spec);
     Ok(())
 }
 
@@ -207,14 +237,14 @@ pub fn fast_blur_bgra32(
     if params.passes < 0 || !params.darken_factor.is_finite() {
         return Err(VnCoreError::InvalidArg("invalid fast-blur parameters"));
     }
-    let spec = validate_packed_spec(
+    let spec = validate_packed_spec::<4>(
         [pixels.len(), scratch.len()],
         [params.width, params.height, params.radius],
     )?;
     if params.radius >= 1 {
         for _ in 0..params.passes {
-            box_blur_horizontal_strided(pixels, scratch, spec);
-            box_blur_vertical_strided(scratch, pixels, spec);
+            box_blur_horizontal_strided::<4>(pixels, scratch, spec);
+            box_blur_vertical_strided::<4>(scratch, pixels, spec);
         }
     }
     let packed_len = spec.width * spec.height * 4;
@@ -252,15 +282,15 @@ pub fn composite_subject_layers(
     let (wf, hf) = (w as f32, h as f32);
     let ellipse_x = norm_x * wf;
     let ellipse_y = norm_y * hf;
-    let rx = (wf * 0.18).max(norm_w * wf * 0.55);
-    let ry = (hf * 0.22).max(norm_h * hf * 0.55);
+    let inv_width = 1.0 / (wf * 0.18).max(norm_w * wf * 0.55);
+    let inv_height = 1.0 / (hf * 0.22).max(norm_h * hf * 0.55);
 
     for y in 0..h {
         #[allow(clippy::cast_precision_loss, reason = "y < 16384")]
-        let dy = (y as f32 - ellipse_y) / ry;
+        let dy = (y as f32 - ellipse_y) * inv_height;
         let bg_row = &mut background[y * bg_s..y * bg_s + w * 4];
         let sub_row = &subject_layer[y * sub_s..y * sub_s + w * 4];
-        blend_composite_row(bg_row, sub_row, [ellipse_x, rx, dy * dy]);
+        blend_composite_row(bg_row, sub_row, [ellipse_x, inv_width, dy * dy]);
     }
     Ok(())
 }
@@ -339,8 +369,8 @@ fn blur_subject_background(
         radius: bg_radius,
     };
     for _ in 0..2 {
-        box_blur_horizontal_strided(background, scratch, to_scratch);
-        box_blur_vertical_strided(scratch, background, to_bg);
+        box_blur_horizontal_strided::<4>(background, scratch, to_scratch);
+        box_blur_vertical_strided::<4>(scratch, background, to_bg);
     }
 }
 
@@ -361,8 +391,8 @@ fn blur_and_brighten_subject(
             dst_stride: packed_stride,
             radius: sub_radius,
         };
-        box_blur_horizontal_strided(subject_layer, scratch, spec);
-        box_blur_vertical_strided(scratch, subject_layer, spec);
+        box_blur_horizontal_strided::<4>(subject_layer, scratch, spec);
+        box_blur_vertical_strided::<4>(scratch, subject_layer, spec);
     }
     brighten_bgra_in_place(subject_layer, sub_brighten);
 }
@@ -371,7 +401,10 @@ fn blur_and_brighten_subject(
     clippy::cast_sign_loss,
     reason = "Dimensions are positive and checked against i32::MAX / 4"
 )]
-fn validate_packed_spec(lens: [usize; 2], dims: [i32; 3]) -> Result<BlurPlaneSpec, VnCoreError> {
+fn validate_packed_spec<const CHANNELS: usize>(
+    lens: [usize; 2],
+    dims: [i32; 3],
+) -> Result<BlurPlaneSpec, VnCoreError> {
     let [src_len, dst_len] = lens;
     let [w, h, radius] = dims;
     if !is_valid_blur_dimensions(w, h, radius) {
@@ -379,10 +412,12 @@ fn validate_packed_spec(lens: [usize; 2], dims: [i32; 3]) -> Result<BlurPlaneSpe
     }
     let width = w as usize;
     let height = h as usize;
-    let stride = width * 4;
+    let stride = width * CHANNELS;
     let needed = stride * height;
     if src_len < needed || dst_len < needed {
-        return Err(VnCoreError::InvalidArg("blur buffer smaller than W*H*4"));
+        return Err(VnCoreError::InvalidArg(
+            "blur buffer smaller than packed image",
+        ));
     }
     Ok(BlurPlaneSpec {
         width,
@@ -393,7 +428,11 @@ fn validate_packed_spec(lens: [usize; 2], dims: [i32; 3]) -> Result<BlurPlaneSpe
     })
 }
 
-fn box_blur_horizontal_strided(source: &[u8], target: &mut [u8], spec: BlurPlaneSpec) {
+fn box_blur_horizontal_strided<const CHANNELS: usize>(
+    source: &[u8],
+    target: &mut [u8],
+    spec: BlurPlaneSpec,
+) {
     let window = 2 * spec.radius + 1;
     let reciprocal = window_reciprocal(window).unwrap_or(1u32 << 24);
     #[allow(clippy::cast_sign_loss, reason = "radius >= 0")]
@@ -402,17 +441,13 @@ fn box_blur_horizontal_strided(source: &[u8], target: &mut [u8], spec: BlurPlane
     let last_x = spec.width - 1;
 
     for y in 0..spec.height {
-        let src = &source[y * spec.src_stride..y * spec.src_stride + spec.width * 4];
-        let dst = &mut target[y * spec.dst_stride..y * spec.dst_stride + spec.width * 4];
-        let mut sum = [
-            u32::from(src[0]) * first_edge_count,
-            u32::from(src[1]) * first_edge_count,
-            u32::from(src[2]) * first_edge_count,
-            u32::from(src[3]) * first_edge_count,
-        ];
+        let src = &source[y * spec.src_stride..y * spec.src_stride + spec.width * CHANNELS];
+        let dst = &mut target[y * spec.dst_stride..y * spec.dst_stride + spec.width * CHANNELS];
+        let mut sum: [u32; CHANNELS] =
+            std::array::from_fn(|c| u32::from(src[c]) * first_edge_count);
         for dx in 1..=radius {
-            let nx = dx.min(last_x) * 4;
-            for c in 0..4 {
+            let nx = dx.min(last_x) * CHANNELS;
+            for c in 0..CHANNELS {
                 sum[c] += u32::from(src[nx + c]);
             }
         }
@@ -421,10 +456,10 @@ fn box_blur_horizontal_strided(source: &[u8], target: &mut [u8], spec: BlurPlane
 }
 
 #[inline]
-fn blur_horizontal_row(
+fn blur_horizontal_row<const CHANNELS: usize>(
     src: &[u8],
     dst: &mut [u8],
-    sum: &mut [u32; 4],
+    sum: &mut [u32; CHANNELS],
     geom_and_recip: ([usize; 2], u32),
 ) {
     let ([width, radius], reciprocal) = geom_and_recip;
@@ -447,21 +482,21 @@ fn blur_horizontal_row(
     clippy::cast_possible_truncation,
     reason = "sum[c] * reciprocal >> 24 fits u8"
 )]
-fn blur_horiz_clamped(
+fn blur_horiz_clamped<const CHANNELS: usize>(
     src: &[u8],
     dst: &mut [u8],
-    sum: &mut [u32; 4],
+    sum: &mut [u32; CHANNELS],
     cfg: (std::ops::Range<usize>, [usize; 2], u32),
 ) {
     let (range, [radius, last_x], reciprocal) = cfg;
     for x in range {
-        let out_off = x * 4;
-        for c in 0..4 {
+        let out_off = x * CHANNELS;
+        for c in 0..CHANNELS {
             dst[out_off + c] = ((sum[c] * reciprocal) >> 24) as u8;
         }
-        let out_x = x.saturating_sub(radius) * 4;
-        let in_x = (x + 1 + radius).min(last_x) * 4;
-        for c in 0..4 {
+        let out_x = x.saturating_sub(radius) * CHANNELS;
+        let in_x = (x + 1 + radius).min(last_x) * CHANNELS;
+        for c in 0..CHANNELS {
             sum[c] = sum[c] + u32::from(src[in_x + c]) - u32::from(src[out_x + c]);
         }
     }
@@ -472,36 +507,39 @@ fn blur_horiz_clamped(
     clippy::cast_possible_truncation,
     reason = "sum[c] * reciprocal >> 24 fits u8"
 )]
-fn blur_horiz_interior(src: &[u8], dst: &mut [u8], sum: &mut [u32; 4], cfg: ([usize; 3], u32)) {
+fn blur_horiz_interior<const CHANNELS: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    sum: &mut [u32; CHANNELS],
+    cfg: ([usize; 3], u32),
+) {
     let ([start, end, radius], reciprocal) = cfg;
     if start >= end {
         return;
     }
     let count = end - start;
-    let (dst_px, _) = dst[start * 4..end * 4].as_chunks_mut::<4>();
-    let (in_px, _) = src[(start + radius + 1) * 4..].as_chunks::<4>();
-    let (out_px, _) = src[(start - radius) * 4..].as_chunks::<4>();
+    let (dst_px, _) = dst[start * CHANNELS..end * CHANNELS].as_chunks_mut::<CHANNELS>();
+    let (in_px, _) = src[(start + radius + 1) * CHANNELS..].as_chunks::<CHANNELS>();
+    let (out_px, _) = src[(start - radius) * CHANNELS..].as_chunks::<CHANNELS>();
     for ((d, &inp), &outp) in dst_px.iter_mut().zip(&in_px[..count]).zip(&out_px[..count]) {
-        *d = [
-            ((sum[0] * reciprocal) >> 24) as u8,
-            ((sum[1] * reciprocal) >> 24) as u8,
-            ((sum[2] * reciprocal) >> 24) as u8,
-            ((sum[3] * reciprocal) >> 24) as u8,
-        ];
-        sum[0] = sum[0] + u32::from(inp[0]) - u32::from(outp[0]);
-        sum[1] = sum[1] + u32::from(inp[1]) - u32::from(outp[1]);
-        sum[2] = sum[2] + u32::from(inp[2]) - u32::from(outp[2]);
-        sum[3] = sum[3] + u32::from(inp[3]) - u32::from(outp[3]);
+        for c in 0..CHANNELS {
+            d[c] = ((sum[c] * reciprocal) >> 24) as u8;
+            sum[c] = sum[c] + u32::from(inp[c]) - u32::from(outp[c]);
+        }
     }
 }
 
-fn box_blur_vertical_strided(source: &[u8], target: &mut [u8], spec: BlurPlaneSpec) {
+fn box_blur_vertical_strided<const CHANNELS: usize>(
+    source: &[u8],
+    target: &mut [u8],
+    spec: BlurPlaneSpec,
+) {
     let window = 2 * spec.radius + 1;
     let reciprocal = window_reciprocal(window).unwrap_or(1u32 << 24);
     #[allow(clippy::cast_sign_loss, reason = "radius >= 0")]
     let radius = spec.radius as usize;
     let first_edge_count = i32::try_from(radius + 1).unwrap_or(1);
-    let row_bytes = spec.width * 4;
+    let row_bytes = spec.width * CHANNELS;
     let mut sums = [0i32; VERTICAL_STRIP_WIDTH];
 
     for strip in (0..row_bytes).step_by(VERTICAL_STRIP_WIDTH) {
@@ -600,16 +638,14 @@ fn step_vertical_row(
 }
 
 #[inline]
-fn compute_blend_weight(distance_squared: f32, feather: f32) -> f32 {
+fn compute_blend_weight(distance_squared: f32, inv_feather: f32) -> f32 {
     if distance_squared <= 1.0 {
         return 1.0;
     }
-    let outer = (1.0 + feather) * (1.0 + feather);
-    if distance_squared >= outer {
+    let u = (distance_squared.sqrt() - 1.0) * inv_feather;
+    if u >= 1.0 {
         return 0.0;
     }
-    let dist = distance_squared.sqrt();
-    let u = (dist - 1.0) / feather;
     1.0 - u * u * (3.0 - 2.0 * u)
 }
 
@@ -624,8 +660,9 @@ fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 
 fn blend_composite_row(bg_row: &mut [u8], sub_row: &[u8], ellipse: [f32; 3]) {
     const FEATHER: f32 = 0.40;
+    const INV_FEATHER: f32 = 2.5;
     const OUTER_SQ: f32 = (1.0 + FEATHER) * (1.0 + FEATHER);
-    let [ellipse_x, rx, dy_sq] = ellipse;
+    let [ellipse_x, inv_rx, dy_sq] = ellipse;
     let (bg_pxs, _) = bg_row.as_chunks_mut::<4>();
     if dy_sq >= OUTER_SQ {
         for bg_px in bg_pxs {
@@ -636,14 +673,14 @@ fn blend_composite_row(bg_row: &mut [u8], sub_row: &[u8], ellipse: [f32; 3]) {
     let (sub_pxs, _) = sub_row.as_chunks::<4>();
     for (x, (bg_px, sub_px)) in bg_pxs.iter_mut().zip(sub_pxs.iter()).enumerate() {
         #[allow(clippy::cast_precision_loss, reason = "x < 16384")]
-        let dx = (x as f32 - ellipse_x) / rx;
+        let dx = (x as f32 - ellipse_x) * inv_rx;
         let d2 = dx * dx + dy_sq;
         if d2 <= 1.0 {
             *bg_px = [sub_px[0], sub_px[1], sub_px[2], 255];
         } else if d2 >= OUTER_SQ {
             bg_px[3] = 255;
         } else {
-            let t = compute_blend_weight(d2, FEATHER);
+            let t = compute_blend_weight(d2, INV_FEATHER);
             blend_pixel_feather(bg_px, *sub_px, t);
         }
     }
@@ -771,6 +808,46 @@ mod tests {
         {
             ProptestConfig::default()
         }
+    }
+
+    #[test]
+    fn alpha_blur_matches_bgra_at_clamped_edges_and_strip_boundaries() -> Result<(), VnCoreError> {
+        for dims in [[1, 1, 4], [3, 5, 8], [17, 2, 0], [43, 13, 3], [527, 7, 2]] {
+            let [width, height, _] = dims;
+            let count = usize::try_from(width * height).unwrap();
+            let mut alpha: Vec<u8> = (0u8..=255)
+                .cycle()
+                .take(count)
+                .map(|n| n.wrapping_mul(53))
+                .collect();
+            let mut bgra: Vec<u8> = alpha.iter().flat_map(|&a| [a / 2, 0, 1, a]).collect();
+            let mut scratch = vec![0; bgra.len()];
+            box_blur_horizontal(&bgra, &mut scratch, dims)?;
+            box_blur_vertical(&scratch, &mut bgra, dims)?;
+            box_blur_alpha(&mut alpha, &mut scratch[..count], dims)?;
+            let (pixels, remainder) = bgra.as_chunks::<4>();
+            assert_eq!(remainder, &[] as &[u8]);
+            assert!(
+                alpha.iter().copied().eq(pixels.iter().map(|p| p[3])),
+                "{dims:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alpha_blur_rejects_invalid_geometry_before_writing() {
+        let mut pixels = [71; 12];
+        for dims in [
+            [4, 4, 1],
+            [0, 4, 1],
+            [3, 4, -1],
+            [3, 4, MAX_BLUR_RADIUS + 1],
+        ] {
+            assert!(box_blur_alpha(&mut pixels, &mut [0; 16], dims).is_err());
+        }
+        assert!(box_blur_alpha(&mut pixels, &mut [0; 11], [4, 3, 1]).is_err());
+        assert_eq!(pixels, [71; 12]);
     }
 
     #[test]

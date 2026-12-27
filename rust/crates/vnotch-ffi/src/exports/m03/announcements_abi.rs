@@ -10,7 +10,7 @@ use crate::sys::m03::{
 };
 
 /// Fetches unseen pinned GitHub Discussions announcements (`vn_announcements_fetch_unseen_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req_json` and `out_json` inside ffi_guard"
@@ -38,7 +38,7 @@ pub extern "system" fn vn_announcements_fetch_unseen_utf8(
 }
 
 /// Marks announcement IDs as seen in local cache (`vn_announcements_mark_seen_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req_json` and `out_count` inside ffi_guard"

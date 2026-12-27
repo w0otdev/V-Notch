@@ -2410,8 +2410,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "vnotch-app"
+version = "2.7.0"
+dependencies = [
+ "crossbeam-channel",
+ "image",
+ "parking_lot",
+ "postcard",
+ "rayon",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "vnotch-core",
+ "vnotch-ffi",
+ "windows",
+ "windows-core",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "vnotch-bench"
-version = "2.6.1"
+version = "2.7.0"
 dependencies = [
  "criterion",
  "image",
@@ -2425,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "vnotch-core"
-version = "2.6.1"
+version = "2.7.0"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -2457,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "vnotch-ffi"
-version = "2.6.1"
+version = "2.7.0"
 dependencies = [
  "base64",
  "crossbeam-channel",
@@ -2480,7 +2501,7 @@ dependencies = [
 
 [[package]]
 name = "vnotch-uninstall"
-version = "2.6.1"
+version = "2.7.0"
 dependencies = [
  "serde_json",
  "vnotch-core",

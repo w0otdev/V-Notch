@@ -1,12 +1,32 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$InstallerPath,
-    [Parameter(Mandatory)][string]$Version,
+    [string]$Version = '',
     [string]$PrivateKeyPath,
     [string]$PublicKeyPath = (Join-Path $PSScriptRoot '../Security/update-public-key.pem'),
     [switch]$RequireAuthenticode
 )
 $ErrorActionPreference = 'Stop'
+function Get-WorkspaceVersion([string]$CargoTomlPath) {
+    $inSection = $false
+    foreach ($line in (Get-Content -LiteralPath $CargoTomlPath)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(.+)\]$') {
+            $inSection = ($Matches[1].Trim() -eq 'workspace.package')
+            continue
+        }
+        if ($inSection -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    throw "Could not find [workspace.package] version in $CargoTomlPath."
+}
+
+if (-not $Version) {
+    $cargoTomlPath = Join-Path $PSScriptRoot '../rust/Cargo.toml'
+    $Version = Get-WorkspaceVersion $cargoTomlPath
+}
+if ($Version -match '^[vV](?=[0-9])') { $Version = $Version.Substring(1) }
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
     if (-not $pwsh) {
@@ -23,7 +43,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
     return
 }
 $installer = Get-Item -LiteralPath $InstallerPath
-if ($installer.Name -cnotin @('V-Notch-Setup.exe', 'V-Notch-Setup-SelfContained.exe')) {
+if ($installer.Name -cne 'V-Notch-Setup.exe') {
     throw 'Unexpected installer name.'
 }
 $parsedVersion = $null
@@ -36,8 +56,25 @@ if ($installer.Length -le 0 -or $installer.Length -gt 500MB) { throw 'Invalid in
 if ($RequireAuthenticode) {
     & (Join-Path $PSScriptRoot 'Assert-InstallerSignatures.ps1') -InstallerPath $installer.FullName
 }
-$privatePem = if ($PrivateKeyPath) { [IO.File]::ReadAllText([IO.Path]::GetFullPath($PrivateKeyPath)) } elseif ($env:VNOTCH_UPDATE_SIGNING_KEY_PEM) { $env:VNOTCH_UPDATE_SIGNING_KEY_PEM } else { $env:VNOTCH_UPDATE_SIGNING_PRIVATE_KEY_PEM }
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$discoveredKeyPath = @(
+    $PrivateKeyPath,
+    $env:VNOTCH_UPDATE_SIGNING_KEY_PEM_PATH,
+    (Join-Path $repoRoot '..\VNotchReleaseKeys\update-2026-09-private.pem')
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+$privatePem = if ($PrivateKeyPath) {
+    [IO.File]::ReadAllText([IO.Path]::GetFullPath($PrivateKeyPath))
+} elseif ($env:VNOTCH_UPDATE_SIGNING_KEY_PEM) {
+    $env:VNOTCH_UPDATE_SIGNING_KEY_PEM
+} elseif ($env:VNOTCH_UPDATE_SIGNING_PRIVATE_KEY_PEM) {
+    $env:VNOTCH_UPDATE_SIGNING_PRIVATE_KEY_PEM
+} elseif ($discoveredKeyPath) {
+    [IO.File]::ReadAllText([IO.Path]::GetFullPath($discoveredKeyPath))
+} else {
+    ''
+}
 if ([string]::IsNullOrWhiteSpace($privatePem)) { throw 'VNOTCH_UPDATE_SIGNING_KEY_PEM is required. Unsigned releases are not published.' }
+$utf8NoBom = [Text.UTF8Encoding]::new($false)
 $key = [Security.Cryptography.ECDsa]::Create()
 $verifier = [Security.Cryptography.ECDsa]::Create()
 try {
@@ -56,7 +93,21 @@ try {
     [IO.File]::WriteAllBytes($installer.FullName + '.manifest.json', $bytes)
     [IO.File]::WriteAllBytes($installer.FullName + '.manifest.sig', $signature)
     # Keep the original asset contract for clients released before signed manifests.
-    [IO.File]::WriteAllText($installer.FullName + '.sha256', "$hash  $($installer.Name)`n")
+    [IO.File]::WriteAllText($installer.FullName + '.sha256', "$hash  $($installer.Name)`n", $utf8NoBom)
+    if ($installer.Directory -and $installer.Directory.Name -ieq 'installers') {
+        $checksumLines = @(
+            'V-Notch-Setup.exe.sha256',
+            'V-Notch.exe.sha256'
+        ) | Sort-Object | ForEach-Object {
+            $sidecarPath = Join-Path $installer.DirectoryName $_
+            if (Test-Path -LiteralPath $sidecarPath -PathType Leaf) {
+                ([IO.File]::ReadAllText($sidecarPath)).TrimEnd("`r", "`n")
+            }
+        } | Where-Object { $_ }
+        if ($checksumLines.Count -gt 0) {
+            [IO.File]::WriteAllText((Join-Path $installer.DirectoryName 'checksums.txt'), ($checksumLines -join "`n") + "`n", $utf8NoBom)
+        }
+    }
     Write-Host "Signed update manifest for $($installer.Name) ($Version)."
 } finally {
     $privatePem = $null

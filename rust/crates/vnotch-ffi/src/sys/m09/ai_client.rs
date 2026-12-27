@@ -32,6 +32,7 @@ const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
 const MAX_503_RETRIES: usize = 2;
 const MAX_RETRY_AFTER_SECS: u64 = 15;
 const MAX_NON_STREAM_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BALANCE_BODY_BYTES: usize = 64 * 1024;
 
 /// JSON request DTO accepted by `vn_spotlight_ai_start_stream` and `vn_spotlight_ai_send_once`.
 #[derive(Debug, Clone, Deserialize)]
@@ -78,6 +79,7 @@ impl SpotlightAiClient {
     /// Returns [`VnCoreError::Failure`] if building the `reqwest::Client` fails.
     pub fn new(queue: Arc<EventQueue<SpotlightEvent>>) -> Result<Self, VnCoreError> {
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
@@ -157,6 +159,18 @@ impl SpotlightAiClient {
     /// Returns [`VnCoreError::Unauthorized`] or [`VnCoreError::Failure`].
     pub fn get_balance(&self, api_key: &str) -> Result<String, VnCoreError> {
         self.fetch_balance_url(api_key, DEEPSEEK_BALANCE_URL)
+    }
+
+    /// Asynchronous counterpart for the native Spotlight footer. Dropping the
+    /// future cancels the HTTP read when the account or privacy mode changes.
+    ///
+    /// # Errors
+    /// Returns an authorization, transport or response format error.
+    pub async fn get_balance_async(&self, api_key: &str) -> Result<String, VnCoreError> {
+        if !validate_api_key(api_key) {
+            return Err(VnCoreError::Unauthorized("spotlight.ai.authError"));
+        }
+        fetch_balance_async(&self.http, api_key.trim(), DEEPSEEK_BALANCE_URL).await
     }
 
     /// Fetches and formats balance from an explicit test loopback URL.
@@ -571,6 +585,35 @@ fn emit_stream_error(
     });
 }
 
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    limit_msg: &'static str,
+) -> Result<Vec<u8>, VnCoreError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| !usize::try_from(len).is_ok_and(|n| n <= max_bytes))
+    {
+        return Err(VnCoreError::LimitExceeded(limit_msg));
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(4096, |n| n.min(max_bytes));
+    let mut bytes = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| VnCoreError::Failure(format!("read failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(VnCoreError::LimitExceeded(limit_msg));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn execute_non_stream(
     client: &reqwest::Client,
     prep: PreparedAiRequest,
@@ -585,13 +628,12 @@ async fn execute_non_stream(
         let (key, diag) = resolve_provider_error(i32::from(status), false);
         return Err(VnCoreError::Failure(format!("{key}: {diag}")));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| VnCoreError::Failure(format!("read failed: {e}")))?;
-    if bytes.len() > MAX_NON_STREAM_BODY_BYTES {
-        return Err(VnCoreError::LimitExceeded("AI response exceeded 4 MiB"));
-    }
+    let bytes = read_bounded_body(
+        resp,
+        MAX_NON_STREAM_BODY_BYTES,
+        "AI response exceeded 4 MiB",
+    )
+    .await?;
     let body_str = std::str::from_utf8(&bytes)
         .map_err(|_| VnCoreError::Failure("AI response invalid UTF-8".to_owned()))?;
     let text = extract_response_text(body_str, prep.provider)
@@ -620,11 +662,15 @@ async fn fetch_balance_async(
         let (key, diag) = resolve_provider_error(i32::from(status), false);
         return Err(VnCoreError::Failure(format!("{key}: {diag}")));
     }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| VnCoreError::Failure(format!("balance body failed: {e}")))?;
-    format_deepseek_balance(&body)
+    let bytes = read_bounded_body(
+        resp,
+        MAX_BALANCE_BODY_BYTES,
+        "balance response exceeded 64 KiB",
+    )
+    .await?;
+    let body = std::str::from_utf8(&bytes)
+        .map_err(|_| VnCoreError::Failure("balance response invalid UTF-8".to_owned()))?;
+    format_deepseek_balance(body)
 }
 
 fn extract_header_usage(provider: AiProvider, headers: &HeaderMap) -> AiUsageSnapshot {

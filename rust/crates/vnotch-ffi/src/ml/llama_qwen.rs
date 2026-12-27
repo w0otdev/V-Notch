@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use vnotch_core::translation::policy::{
+    CPU_AVX2_ASSETS, CPU_NOAVX_ASSETS, NupkgAssetSpec, VULKAN_ASSETS, find_asset_sha256,
+};
 use vnotch_core::translation::{
     JsonBoundaryState, OutputBudgetInput, PromptKind, SPECIALIST_STOP_SEQUENCES,
     compute_output_budget, compute_trim_stop_sequence_end, qwen_try_read_output,
@@ -17,8 +20,9 @@ use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
 use crate::ml::{
-    OwnedModule, current_module_dir, load_library_restricted, resolve_proc, resolve_proc_opt,
-    runtime_missing, to_wide_null,
+    OwnedModule, current_module_dir, load_library_restricted, open_locked_non_reparse_dll,
+    resolve_proc, resolve_proc_opt, runtime_missing, to_wide_null, validate_allowed_runtime_dir,
+    verify_locked_dll_sha256,
 };
 
 /// Opaque llama.cpp model pointer (`struct llama_model*`).
@@ -332,69 +336,112 @@ impl LlamaApi {
         }
     }
 
-    fn try_load_optional_dll(path: &Path, deps: &mut Vec<OwnedModule>) {
-        if path.is_file()
-            && let Ok(m) = load_library_restricted(&to_wide_null(&path.to_string_lossy()))
-        {
-            deps.push(m);
+    fn lock_and_verify_manifest(
+        dir: &Path,
+        specs: &[NupkgAssetSpec<'_>],
+    ) -> Result<Vec<File>, VnCoreError> {
+        let mut locks = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let mut file = open_locked_non_reparse_dll(&dir.join(spec.name))?;
+            verify_locked_dll_sha256(&mut file, spec.sha256_hex)?;
+            locks.push(file);
         }
+        Ok(locks)
     }
 
-    fn try_load_vulkan_dir(vulkan_dir: &Path, cpu_dirs: &[PathBuf]) -> Result<Self, VnCoreError> {
-        let llama_path = vulkan_dir.join("llama.dll");
-        let base_path = vulkan_dir.join("ggml-base.dll");
-        let vk_path = vulkan_dir.join("ggml-vulkan.dll");
-        if !llama_path.is_file() || !base_path.is_file() || !vk_path.is_file() {
-            return Err(runtime_missing("vulkan runtime assets incomplete"));
+    fn verify_and_lock_cpu_dll(cpu_dir: &Path) -> Result<File, VnCoreError> {
+        let cpu_path = cpu_dir.join("ggml-cpu.dll");
+        let mut file = open_locked_non_reparse_dll(&cpu_path)?;
+        let is_avx2 = cpu_dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("avx2"));
+        let is_noavx = cpu_dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("noavx"));
+        let avx2_sha = find_asset_sha256(&CPU_AVX2_ASSETS, "ggml-cpu.dll");
+        let noavx_sha = find_asset_sha256(&CPU_NOAVX_ASSETS, "ggml-cpu.dll");
+        let ok = if is_avx2 {
+            avx2_sha.is_some_and(|h| verify_locked_dll_sha256(&mut file, h).is_ok())
+        } else if is_noavx {
+            noavx_sha.is_some_and(|h| verify_locked_dll_sha256(&mut file, h).is_ok())
+        } else {
+            avx2_sha.is_some_and(|h| verify_locked_dll_sha256(&mut file, h).is_ok())
+                || noavx_sha.is_some_and(|h| verify_locked_dll_sha256(&mut file, h).is_ok())
+        };
+        if !ok {
+            return Err(VnCoreError::Unauthorized(
+                "ggml-cpu.dll sha256 digest mismatch",
+            ));
         }
-        let mut deps = Vec::new();
-        // Load Vulkan's ggml-base first so CPU DLLs bind against it (`TranslationNativeRuntime.cs:164`).
-        deps.push(load_library_restricted(&to_wide_null(
-            &base_path.to_string_lossy(),
-        ))?);
-        Self::try_load_optional_dll(&vulkan_dir.join("ggml.dll"), &mut deps);
-        deps.push(load_library_restricted(&to_wide_null(
-            &vk_path.to_string_lossy(),
-        ))?);
+        Ok(file)
+    }
 
+    fn load_vulkan_cpu_and_llama(
+        llama_path: &Path,
+        cpu_dirs: &[PathBuf],
+        deps: &mut Vec<OwnedModule>,
+    ) -> Result<OwnedModule, VnCoreError> {
         let mut last_err = None;
         for cpu_dir in cpu_dirs {
-            let cpu_path = cpu_dir.join("ggml-cpu.dll");
-            if !cpu_path.is_file() {
+            let Ok(_cpu_lock) = Self::verify_and_lock_cpu_dll(cpu_dir) else {
                 continue;
-            }
+            };
+            let cpu_path = cpu_dir.join("ggml-cpu.dll");
             if let Ok(cpu_mod) = load_library_restricted(&to_wide_null(&cpu_path.to_string_lossy()))
                 && let Ok(llama) =
                     load_library_restricted(&to_wide_null(&llama_path.to_string_lossy()))
             {
                 deps.push(cpu_mod);
-                // SAFETY: `llama` and all Vulkan/CPU deps are loaded via restricted search.
-                let api = unsafe { Self::from_modules(deps, llama) }?;
-                (api.backend_init)();
-                return Ok(api);
+                return Ok(llama);
             }
             last_err = Some(runtime_missing("failed loading vulkan ggml-cpu/llama"));
         }
         Err(last_err.unwrap_or_else(|| runtime_missing("missing ggml-cpu.dll for vulkan")))
     }
 
-    fn try_load_cpu_dir(dir: &Path) -> Result<Self, VnCoreError> {
-        let llama_path = dir.join("llama.dll");
-        if !llama_path.is_file() {
-            return Err(runtime_missing("llama.dll not found"));
+    fn try_load_vulkan_dir(vulkan_dir: &Path, cpu_dirs: &[PathBuf]) -> Result<Self, VnCoreError> {
+        let vk_locks = Self::lock_and_verify_manifest(vulkan_dir, &VULKAN_ASSETS)?;
+        let mut deps = Vec::with_capacity(4);
+        // Load Vulkan's ggml-base first so CPU DLLs bind against it (`TranslationNativeRuntime.cs:164`).
+        for req in ["ggml-base.dll", "ggml.dll", "ggml-vulkan.dll"] {
+            deps.push(load_library_restricted(&to_wide_null(
+                &vulkan_dir.join(req).to_string_lossy(),
+            ))?);
         }
-        let mut deps = Vec::new();
-        for req in ["ggml-base.dll", "ggml-cpu.dll"] {
+        let llama =
+            Self::load_vulkan_cpu_and_llama(&vulkan_dir.join("llama.dll"), cpu_dirs, &mut deps)?;
+        drop(vk_locks);
+        // SAFETY: `llama` and all Vulkan/CPU deps are loaded via restricted search.
+        let api = unsafe { Self::from_modules(deps, llama) }?;
+        (api.backend_init)();
+        Ok(api)
+    }
+
+    fn try_load_cpu_dir(dir: &Path) -> Result<Self, VnCoreError> {
+        let is_avx2 = dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("avx2"));
+        let is_noavx = dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("noavx"));
+        let cpu_locks = if is_avx2 {
+            Self::lock_and_verify_manifest(dir, &CPU_AVX2_ASSETS)?
+        } else if is_noavx {
+            Self::lock_and_verify_manifest(dir, &CPU_NOAVX_ASSETS)?
+        } else {
+            Self::lock_and_verify_manifest(dir, &CPU_AVX2_ASSETS)
+                .or_else(|_| Self::lock_and_verify_manifest(dir, &CPU_NOAVX_ASSETS))?
+        };
+        let mut deps = Vec::with_capacity(3);
+        for req in ["ggml-base.dll", "ggml-cpu.dll", "ggml.dll"] {
             let p = dir.join(req);
-            if !p.is_file() {
-                return Err(runtime_missing(format!("missing runtime DLL {req}")));
-            }
             deps.push(load_library_restricted(&to_wide_null(
                 &p.to_string_lossy(),
             ))?);
         }
-        Self::try_load_optional_dll(&dir.join("ggml.dll"), &mut deps);
+        let llama_path = dir.join("llama.dll");
         let llama = load_library_restricted(&to_wide_null(&llama_path.to_string_lossy()))?;
+        drop(cpu_locks);
         // SAFETY: `llama` was successfully loaded with restricted directory search.
         let api = unsafe { Self::from_modules(deps, llama) }?;
         (api.backend_init)();
@@ -402,6 +449,7 @@ impl LlamaApi {
     }
 
     fn load_from_dir(runtime_dir: &Path, prefer_gpu: bool) -> Result<Self, VnCoreError> {
+        validate_allowed_runtime_dir(runtime_dir, true)?;
         if !verify_system_vc_runtime("vcruntime140.dll")
             || !verify_system_vc_runtime("vcruntime140_1.dll")
             || !verify_system_vc_runtime("msvcp140.dll")
@@ -460,6 +508,7 @@ fn acquire_llama_api(
             .ok_or_else(|| runtime_missing("module dir unknown"))?
             .join("translation"),
     };
+    validate_allowed_runtime_dir(&dir, true)?;
     let mut guard = LLAMA_API
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1381,15 +1430,16 @@ mod tests {
 
     #[test]
     fn missing_llama_dll_returns_runtime_missing() {
-        let err = LlamaApi::load_from_dir(Path::new(r"C:\nonexistent\llama_dir"), false)
-            .err()
-            .map(|e| {
-                matches!(
-                    e,
-                    VnCoreError::Translation(TranslationError::RuntimeMissing(_))
-                )
-            });
-        assert_eq!(err, Some(true));
+        let missing = std::env::temp_dir().join("__vnotch_nonexistent_llama_dir__");
+        let err = LlamaApi::load_from_dir(&missing, false);
+        assert!(matches!(
+            err,
+            Err(VnCoreError::Translation(TranslationError::RuntimeMissing(
+                _
+            )))
+        ));
+        let disallowed = LlamaApi::load_from_dir(Path::new(r"C:\nonexistent\llama_dir"), false);
+        assert!(matches!(disallowed, Err(VnCoreError::Unauthorized(_))));
     }
 
     #[test]

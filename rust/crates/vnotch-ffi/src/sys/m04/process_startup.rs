@@ -1,6 +1,7 @@
 //! Win32 process snapshot (`Toolhelp32`), image/AUMID resolution, and HKCU Run startup management.
 
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 
 use vnotch_core::VnCoreError;
@@ -14,8 +15,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -385,21 +387,97 @@ fn open_run_key(create_if_missing: bool) -> Result<Option<OwnedRegKey>, i32> {
 /// # Errors
 /// Returns the Win32 `LSTATUS` error code if opening or updating the registry key fails.
 pub fn startup_set_enabled_u16(enable: bool, exe_path: &[u16]) -> Result<(), i32> {
-    let Some(key) = open_run_key(enable)? else {
+    let value = enable.then(|| quoted_path(exe_path));
+    write_startup(false, value.as_deref())
+}
+
+fn quoted_path(exe_path: &[u16]) -> Vec<u16> {
+    let mut quoted = Vec::with_capacity(exe_path.len() + 3);
+    quoted.push(u16::from(b'"'));
+    quoted.extend_from_slice(exe_path);
+    quoted.push(u16::from(b'"'));
+    quoted.push(0);
+    quoted
+}
+
+const PREVIEW_VALUE: *const u16 = windows_sys::core::w!("V-Notch Native Preview");
+
+/// A snapshot for rolling back the preview's own startup preference.
+/// The installed application's entry belongs to the WPF process.
+pub struct PreviewStartup(Option<Vec<u16>>);
+
+impl PreviewStartup {
+    /// # Errors
+    /// Returns the registry error if Windows cannot read the preview entry.
+    pub fn read() -> std::io::Result<Self> {
+        let mut value = vec![0_u16; MAX_PATH_CHARS + 3];
+        let mut bytes =
+            u32::try_from(size_of_val(value.as_slice())).map_err(std::io::Error::other)?;
+        // SAFETY: Both names are static UTF-16 strings. RegGetValueW receives
+        // the byte capacity of the buffer and ensures a terminated REG_SZ.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY_W.as_ptr(),
+                PREVIEW_VALUE,
+                RRF_RT_REG_SZ,
+                null_mut(),
+                value.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        match status {
+            ERROR_FILE_NOT_FOUND => Ok(Self(None)),
+            ERROR_SUCCESS => {
+                value.truncate(bytes as usize / size_of::<u16>());
+                Ok(Self(Some(value)))
+            }
+            error => Err(std::io::Error::from_raw_os_error(error.cast_signed())),
+        }
+    }
+
+    /// Whether the native preview is registered to start at sign-in.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Set the preview to start the running executable, or restore the exact
+    /// previous command when a settings save fails.
+    ///
+    /// # Errors
+    /// Returns a path or registry error without changing the installed entry.
+    pub fn set_enabled(&self, enable: bool) -> std::io::Result<()> {
+        let path;
+        let command = if enable == self.enabled() {
+            self.0.as_deref()
+        } else if enable {
+            let exe = std::env::current_exe()?;
+            path = quoted_path(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
+            Some(path.as_slice())
+        } else {
+            None
+        };
+        write_startup(true, command).map_err(std::io::Error::from_raw_os_error)
+    }
+}
+
+fn write_startup(preview: bool, command: Option<&[u16]>) -> Result<(), i32> {
+    let Some(key) = open_run_key(command.is_some())? else {
         return Ok(());
     };
-    let rc = if enable {
-        let mut quoted = Vec::with_capacity(exe_path.len() + 3);
-        quoted.push(u16::from(b'"'));
-        quoted.extend_from_slice(exe_path);
-        quoted.push(u16::from(b'"'));
-        quoted.push(0);
-        let byte_len = u32::try_from(quoted.len() * 2).unwrap_or(u32::MAX);
-        // SAFETY: `quoted` is NUL-terminated UTF-16 of `byte_len` bytes.
+    let name = if preview {
+        PREVIEW_VALUE
+    } else {
+        APP_VALUE_W.as_ptr()
+    };
+    let rc = if let Some(quoted) = command {
+        let byte_len = u32::try_from(size_of_val(quoted)).map_err(|_| 87)?;
+        // SAFETY: Both names and the private caller's UTF-16 command are NUL-terminated.
         unsafe {
             RegSetValueExW(
                 key.0,
-                APP_VALUE_W.as_ptr(),
+                name,
                 0,
                 REG_SZ,
                 quoted.as_ptr().cast::<u8>(),
@@ -407,10 +485,10 @@ pub fn startup_set_enabled_u16(enable: bool, exe_path: &[u16]) -> Result<(), i32
             )
         }
     } else {
-        // SAFETY: `APP_VALUE_W` is static NUL-terminated UTF-16.
-        unsafe { RegDeleteValueW(key.0, APP_VALUE_W.as_ptr()) }
+        // SAFETY: Both names are static NUL-terminated UTF-16.
+        unsafe { RegDeleteValueW(key.0, name) }
     };
-    if rc == ERROR_SUCCESS || (!enable && rc == ERROR_FILE_NOT_FOUND) {
+    if rc == ERROR_SUCCESS || (command.is_none() && rc == ERROR_FILE_NOT_FOUND) {
         Ok(())
     } else {
         Err(rc.cast_signed())

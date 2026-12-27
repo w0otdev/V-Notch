@@ -657,9 +657,17 @@ impl HtmlMdState {
             }
             "input" => self.handle_input_tag(e),
             "a" => {
-                self.link_href = attr_value(e, b"href");
-                self.link_text_start = Some(self.target().len());
-                self.target().push('[');
+                let safe_href = attr_value(e, b"href")
+                    .map(|h| h.trim().to_owned())
+                    .filter(|h| is_safe_markdown_href(h));
+                if let Some(href) = safe_href {
+                    self.link_href = Some(href);
+                    self.link_text_start = Some(self.target().len());
+                    self.target().push('[');
+                } else {
+                    self.link_href = None;
+                    self.link_text_start = None;
+                }
             }
             "table" | "tr" | "th" | "td" => self.handle_open_table_tag(name),
             _ => {}
@@ -741,8 +749,9 @@ impl HtmlMdState {
     }
 
     fn handle_close_link(&mut self) {
-        if self.link_text_start.take().is_some() {
-            let href = self.link_href.take().unwrap_or_default();
+        if self.link_text_start.take().is_some()
+            && let Some(href) = self.link_href.take().filter(|h| is_safe_markdown_href(h))
+        {
             let target = self.target();
             target.push_str("](");
             target.push_str(&href);
@@ -934,6 +943,18 @@ fn next_html_attr<'a>(bytes: &mut &'a [u8]) -> Option<(&'a [u8], HtmlAttrValue<'
     }
     *bytes = trim_ascii_ws(&bytes[1..]);
     Some((name, HtmlAttrValue::Value(take_html_attr_value(bytes))))
+}
+
+fn is_safe_markdown_href(href: &str) -> bool {
+    let trimmed = href.trim();
+    trimmed.len() > 8
+        && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+        && !matches!(trimmed.as_bytes().get(8), Some(b'/' | b'?' | b'#'))
+        && !trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'(' | b')' | b'<' | b'>')
+        })
 }
 
 fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
@@ -1133,6 +1154,26 @@ mod tests {
         assert!(md.contains("\n\n> Keep this setting.\n\n"), "got: {md}");
         assert!(md.contains("```\nexample()\n```"), "got: {md}");
         assert!(md.contains("| Version |\n| --- |\n| 2.4 |"), "got: {md}");
+        assert!(
+            md.contains("[release notes](https://example.com/notes)"),
+            "got: {md}"
+        );
+    }
+
+    #[test]
+    fn html_to_markdown_strips_unsafe_and_non_https_link_schemes() {
+        let html = r##"<p><a href="https://github.com/w0otdev/V-Notch">safe</a> <a href="javascript:alert(1)">js</a> <a href="file:///C:/Windows/win.ini">file</a> <a href="data:text/html,hi">data</a> <a href="http://example.com">http</a> <a href="#anchor">hash</a></p>"##;
+        let md = html_to_markdown(html);
+        assert!(
+            md.contains("[safe](https://github.com/w0otdev/V-Notch)"),
+            "got: {md}"
+        );
+        assert!(!md.contains("javascript:"), "got: {md}");
+        assert!(!md.contains("file://"), "got: {md}");
+        assert!(!md.contains("data:"), "got: {md}");
+        assert!(!md.contains("http://example.com"), "got: {md}");
+        assert!(!md.contains("#anchor"), "got: {md}");
+        assert!(md.contains("js file data http hash"), "got: {md}");
     }
 
     fn miri_config() -> ProptestConfig {

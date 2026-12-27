@@ -2,7 +2,7 @@
 
 use vnotch_core::power::{
     WeatherActiveFlags, WeatherSettingsInput, clean_city, decide_weather_settings_change,
-    describe_weather_code, weather_can_refresh, weather_localization_key,
+    describe_weather_code, weather_can_refresh, weather_icon, weather_localization_key,
 };
 
 use super::pods::{
@@ -16,7 +16,7 @@ use crate::sys::m05::{WeatherEngineHost, WeatherHostSettings};
 static WEATHER_HOSTS: HandleRegistry<WeatherEngineHost> = HandleRegistry::new();
 
 /// Creates a `WeatherEngineHandle` (`vn_weather_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment before writing inside ffi_guard"
@@ -35,7 +35,7 @@ pub extern "system" fn vn_weather_create(session: i64, out_handle: *mut i64) -> 
 }
 
 /// Destroys a `WeatherEngineHandle` (`vn_weather_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_weather_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if WEATHER_HOSTS.remove(handle) {
@@ -47,7 +47,7 @@ pub extern "system" fn vn_weather_destroy(handle: i64) -> i32 {
 }
 
 /// Applies JSON settings to a `WeatherEngineHandle` (`vn_weather_apply_settings`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 JSON slice inside ffi_guard"
@@ -72,7 +72,7 @@ pub extern "system" fn vn_weather_apply_settings(
 }
 
 /// Triggers an immediate weather refresh for `manual_city_utf8` (when non-empty) (`vn_weather_refresh`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 city slice pointer and length inside ffi_guard"
@@ -96,7 +96,7 @@ pub extern "system" fn vn_weather_refresh(
 }
 
 /// Serializes the latest cached weather snapshot as UTF-8 JSON (`vn_weather_snapshot`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_json` nullness and alignment before writing inside ffi_guard"
@@ -113,8 +113,8 @@ pub extern "system" fn vn_weather_snapshot(handle: i64, out_json: *mut VnOwnedBy
     })
 }
 
-/// Formats a WMO weather code as English description (`kind == 0`) or localization key (`kind == 1`) (`vn_weather_format_code`).
-#[unsafe(no_mangle)]
+/// Formats a WMO code as a description (0), localization key (1), or night/day symbol (2/3).
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_utf8` nullness and alignment inside ffi_guard"
@@ -128,6 +128,7 @@ pub extern "system" fn vn_weather_format_code(
         let text = match kind {
             0 => describe_weather_code(code),
             1 => weather_localization_key(code),
+            2 | 3 => weather_icon(code, kind == 3),
             _ => return Err(VnStatus::InvalidArg),
         };
         // SAFETY: `write_owned_string` validates non-null and alignment.
@@ -136,7 +137,7 @@ pub extern "system" fn vn_weather_format_code(
 }
 
 /// Strips control chars and trims surrounding whitespace from a city name (`vn_weather_clean_city_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 input slice and output VnOwnedBytes alignment inside ffi_guard"
@@ -168,7 +169,7 @@ const fn decode_weather_flags(bits: u8) -> WeatherActiveFlags {
 }
 
 /// Evaluates weather module refresh permission and settings-change action (`vn_weather_evaluate_module_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned request/output POD pointers and UTF-8 city slices inside ffi_guard"

@@ -19,6 +19,10 @@ const MAX_LINE_UTF16_UNITS: usize = 4096;
 const MAX_TICKS: i64 = 864_000_000_000;
 const TICKS_PER_MS: i64 = 10_000;
 const TICKS_PER_SEC: f64 = 10_000_000.0;
+const MIN_WORD_FALLBACK_TICKS: i64 = 400 * TICKS_PER_MS;
+const DEFAULT_WORD_FALLBACK_TICKS: i64 = 500 * TICKS_PER_MS;
+const MAX_WORD_FALLBACK_TICKS: i64 = 5_000 * TICKS_PER_MS;
+const MAX_LRC_TIMESTAMPS_PER_LINE: usize = 64;
 
 const NS_TTML: &[u8] = b"http://www.w3.org/ns/ttml";
 const NS_TTML_META: &[u8] = b"http://www.w3.org/ns/ttml#metadata";
@@ -206,7 +210,65 @@ pub fn parse_lyrics(
     let mut out = ParsedLyrics::default();
     parse_lyrics_dispatch(bytes, utf16_le, kind, &mut out)?;
     out.lines.sort_by_key(|line| line.start_ticks);
+    let has_multiple_lines = out.lines.len() > 1;
+    backfill_zero_duration_words(&mut out, has_multiple_lines);
     Ok(out)
+}
+
+pub(crate) fn backfill_zero_duration_words(out: &mut ParsedLyrics, fallback_last_line: bool) {
+    for line_idx in 0..out.lines.len() {
+        let line = out.lines[line_idx];
+        if line.word_count == 0 {
+            continue;
+        }
+        let w_start = line.word_offset as usize;
+        let w_end = w_start
+            .saturating_add(line.word_count as usize)
+            .min(out.words.len());
+        let next_lines = &out.lines[line_idx + 1..];
+        for i in w_start..w_end {
+            let start = out.words[i].start_ticks;
+            if out.words[i].end_ticks <= start {
+                let inferred = infer_word_end_ticks(
+                    &out.words[i + 1..w_end],
+                    start,
+                    next_lines,
+                    fallback_last_line,
+                );
+                out.words[i].end_ticks = inferred.min(MAX_TICKS).max(start);
+            }
+        }
+    }
+}
+
+fn infer_word_end_ticks(
+    later_words: &[ParsedLyricWord],
+    start: i64,
+    next_lines: &[ParsedLyricLine],
+    fallback_last_line: bool,
+) -> i64 {
+    if let Some(next_word_start) = later_words
+        .iter()
+        .map(|w| w.start_ticks)
+        .find(|&t| t > start)
+    {
+        return next_word_start;
+    }
+    if let Some(next_line_start) = next_lines
+        .iter()
+        .map(|l| l.start_ticks)
+        .find(|&t| t > start)
+    {
+        return next_line_start.clamp(
+            start.saturating_add(MIN_WORD_FALLBACK_TICKS),
+            start.saturating_add(MAX_WORD_FALLBACK_TICKS),
+        );
+    }
+    if fallback_last_line {
+        start.saturating_add(DEFAULT_WORD_FALLBACK_TICKS)
+    } else {
+        start
+    }
 }
 
 fn parse_lyrics_dispatch(
@@ -281,6 +343,8 @@ pub fn parse_lrc_mux_response(json_bytes: &[u8]) -> Option<(String, ParsedLyrics
     let mut out = ParsedLyrics::default();
     parse_timed_json(&root, false, &mut out);
     out.lines.sort_by_key(|line| line.start_ticks);
+    let has_multiple_lines = out.lines.len() > 1;
+    backfill_zero_duration_words(&mut out, has_multiple_lines);
     if out.lines.is_empty() {
         None
     } else {
@@ -293,84 +357,139 @@ pub fn parse_lrc_mux_response(json_bytes: &[u8]) -> Option<(String, ParsedLyrics
 pub fn parse_enhanced(time_ticks: i64, source: &str) -> (String, Vec<ParsedLyricWord>) {
     let mut output = String::with_capacity(source.len());
     let mut words = Vec::new();
-    let mut segment_start = 0usize;
-    let mut word_start_ticks = 0i64;
-    let mut total_tags = 0usize;
-    let mut pos = 0usize;
+    let (mut segment_start, mut word_start, mut pos) = (0usize, time_ticks, 0usize);
+    let (mut total_tags, mut overflow) = (0usize, false);
     while pos < source.len() {
         if source.as_bytes()[pos] == b'<'
             && let Some((tag_end, next_ticks)) = parse_enhanced_word_tag(&source[pos..])
         {
-            let seg = &source[segment_start..pos];
-            let span = (word_start_ticks, next_ticks);
-            push_enhanced_segment(seg, (span, total_tags), &mut output, &mut words);
+            let start = if total_tags == 0 {
+                time_ticks
+            } else {
+                word_start
+            };
+            let span = ((start, next_ticks), total_tags == 0);
+            overflow |=
+                push_enhanced_segment(&source[segment_start..pos], span, &mut output, &mut words);
             total_tags += 1;
-            word_start_ticks = next_ticks;
+            word_start = next_ticks;
             segment_start = pos + tag_end;
             pos = segment_start;
             continue;
         }
         pos += source[pos..].chars().next().map_or(1, char::len_utf8);
     }
-    let tail_span = ((word_start_ticks, word_start_ticks), total_tags);
-    push_enhanced_segment(&source[segment_start..], tail_span, &mut output, &mut words);
-    if total_tags == 0
-        || total_tags > MAX_WORDS_PER_LINE
-        || !validate_words(time_ticks, &output, &words)
-    {
+    finish_enhanced_line(
+        (&source[segment_start..], total_tags),
+        (time_ticks, word_start, overflow),
+        &mut output,
+        &mut words,
+    );
+    (output, words)
+}
+
+fn finish_enhanced_line(
+    tail_and_tags: (&str, usize),
+    ticks_and_overflow: (i64, i64, bool),
+    output: &mut String,
+    words: &mut Vec<ParsedLyricWord>,
+) {
+    let (tail, total_tags) = tail_and_tags;
+    let (time_ticks, word_start, mut overflow) = ticks_and_overflow;
+    if !tail.is_empty() {
+        if total_tags == 0 {
+            output.push_str(tail);
+        } else {
+            let tail_span = ((word_start, word_start), false);
+            overflow |= push_enhanced_segment(tail, tail_span, output, words);
+        }
+    }
+    let effective = words
+        .first()
+        .map_or(time_ticks, |w| time_ticks.min(w.start_ticks));
+    if overflow || !validate_words(effective, output, words) {
         words.clear();
     }
-    (output, words)
 }
 
 fn push_enhanced_segment(
     slice: &str,
-    timing_and_idx: ((i64, i64), usize),
+    timing_and_leading: ((i64, i64), bool),
     output: &mut String,
     words: &mut Vec<ParsedLyricWord>,
-) {
-    let (span_ticks, total_tags) = timing_and_idx;
+) -> bool {
+    let (span_ticks, is_leading) = timing_and_leading;
     let offset = output.len();
     output.push_str(slice);
-    if total_tags > 0 && total_tags <= MAX_WORDS_PER_LINE {
-        words.push(ParsedLyricWord {
-            start_ticks: span_ticks.0,
-            end_ticks: span_ticks.1,
-            utf8_offset: u32::try_from(offset).unwrap_or(u32::MAX),
-            utf8_len: u32::try_from(slice.len()).unwrap_or(u32::MAX),
-        });
+    if slice.is_empty() || (is_leading && slice.trim().is_empty()) {
+        return false;
     }
+    if words.len() >= MAX_WORDS_PER_LINE {
+        return true;
+    }
+    let start = words
+        .last()
+        .map_or(span_ticks.0, |prev| span_ticks.0.max(prev.start_ticks));
+    let end = span_ticks.1.max(start);
+    words.push(ParsedLyricWord {
+        start_ticks: start,
+        end_ticks: end,
+        utf8_offset: u32::try_from(offset).unwrap_or(u32::MAX),
+        utf8_len: u32::try_from(slice.len()).unwrap_or(u32::MAX),
+    });
+    false
 }
 
 /// Attempts to parse a single `[mm:ss.ff] text` LRC line, returning `(ticks, text_start, text_len)` byte offsets.
 #[must_use]
 pub fn try_parse_lrc_line(raw_line: &str) -> Option<(i64, usize, usize)> {
+    let (timestamps, start, len) = parse_lrc_line_timestamps(raw_line)?;
+    Some((*timestamps.first()?, start, len))
+}
+
+fn parse_lrc_line_timestamps(raw_line: &str) -> Option<(Vec<i64>, usize, usize)> {
     let trimmed_start = raw_line.len() - raw_line.trim_start().len();
     let trimmed_end = raw_line.trim_end().len();
     if trimmed_end <= trimmed_start {
         return None;
     }
     let line = &raw_line[trimmed_start..trimmed_end];
-    if line.len() < 10 || !line.starts_with('[') {
+    let (timestamps, cursor) = collect_leading_lrc_timestamps(line);
+    if timestamps.is_empty() {
         return None;
     }
-    let close_bracket = line.find(']')?;
-    if close_bracket < 5 {
-        return None;
-    }
-    let timestamp = &line[1..close_bracket];
-    let rest = &line[close_bracket + 1..];
-    let text_rel_start = close_bracket + 1 + (rest.len() - rest.trim_start().len());
-    let text_rel_end = close_bracket + 1 + rest.trim_end().len();
+    let rest = &line[cursor..];
+    let text_rel_start = cursor + (rest.len() - rest.trim_start().len());
+    let text_rel_end = cursor + rest.trim_end().len();
     if text_rel_end <= text_rel_start {
         return None;
     }
-    let ticks = parse_lrc_timestamp(timestamp)?;
     Some((
-        ticks,
+        timestamps,
         trimmed_start + text_rel_start,
         text_rel_end - text_rel_start,
     ))
+}
+
+fn collect_leading_lrc_timestamps(line: &str) -> (Vec<i64>, usize) {
+    let mut timestamps = Vec::new();
+    let mut cursor = 0usize;
+    while timestamps.len() < MAX_LRC_TIMESTAMPS_PER_LINE {
+        let rest = &line[cursor..];
+        let ws = rest.len() - rest.trim_start().len();
+        let Some(after_open) = rest[ws..].strip_prefix('[') else {
+            break;
+        };
+        let Some(close_rel) = after_open.find(']') else {
+            break;
+        };
+        let Some(ticks) = parse_lrc_timestamp(&after_open[..close_rel]) else {
+            break;
+        };
+        timestamps.push(ticks);
+        cursor += ws + close_rel + 2;
+    }
+    (timestamps, cursor)
 }
 
 /// Normalizes a YouTube/TimedText cue string, optionally stripping `<...>` XML tags and decoding HTML entities.
@@ -630,18 +749,7 @@ fn parse_line_format(source: &str, kind: LineKind, filter_credit: bool, out: &mu
         }
         match kind {
             LineKind::Lrc => {
-                let Some((time, start, len)) = try_parse_lrc_line(line) else {
-                    continue;
-                };
-                let label = &line[start..start + len];
-                if label.encode_utf16().count() > MAX_LINE_UTF16_UNITS {
-                    continue;
-                }
-                let (text, words) = parse_enhanced(time, label);
-                if filter_credit && is_credit_header_line(&text, time) {
-                    continue;
-                }
-                out.push_line(time, &text, &words);
+                push_lrc_line(line, filter_credit, out);
             }
             LineKind::Yrc => {
                 if let Some((time, text, words)) = try_parse_timed_word_line(line, '(', ')', false)
@@ -655,6 +763,28 @@ fn parse_line_format(source: &str, kind: LineKind, filter_credit: bool, out: &mu
                 }
             }
         }
+    }
+}
+
+fn push_lrc_line(line: &str, filter_credit: bool, out: &mut ParsedLyrics) {
+    let Some((timestamps, start, len)) = parse_lrc_line_timestamps(line) else {
+        return;
+    };
+    let label = &line[start..start + len];
+    if utf16_unit_len(label) > MAX_LINE_UTF16_UNITS {
+        return;
+    }
+    let multi = timestamps.len() > 1;
+    for time in timestamps {
+        let (text, words) = parse_enhanced(time, label);
+        let effective_time = words
+            .first()
+            .filter(|w| !multi || time.saturating_sub(w.start_ticks) <= MAX_WORD_FALLBACK_TICKS)
+            .map_or(time, |w| time.min(w.start_ticks));
+        if filter_credit && is_credit_header_line(&text, effective_time) {
+            continue;
+        }
+        out.push_line(effective_time, &text, &words);
     }
 }
 
@@ -677,7 +807,34 @@ fn try_parse_timed_word_line(
         (open_tag, close_tag),
         word_times_relative,
     )?;
-    finalize_timed_word_line(i64::from(line_start_ms) * TICKS_PER_MS, &text, words)
+    finalize_timed_word_line(i64::from(line_start_ms) * TICKS_PER_MS, &text, &words)
+}
+
+fn append_timed_word_segment(
+    text: &mut String,
+    text_utf16_len: &mut usize,
+    words: &mut Vec<ParsedLyricWord>,
+    ctx: (i32, i32, i32, bool, &str),
+) -> bool {
+    let (line_start_ms, w_time_ms, w_dur_ms, word_times_relative, word_sv) = ctx;
+    let word_offset = text.len();
+    let add_len = utf16_unit_len(word_sv);
+    if *text_utf16_len + add_len > MAX_LINE_UTF16_UNITS {
+        return false;
+    }
+    *text_utf16_len += add_len;
+    text.push_str(word_sv);
+    if !word_sv.is_empty() && words.len() < MAX_WORDS_PER_LINE {
+        let (word_start_ticks, word_end_ticks) =
+            compute_word_ticks(line_start_ms, w_time_ms, w_dur_ms, word_times_relative);
+        words.push(ParsedLyricWord {
+            start_ticks: word_start_ticks,
+            end_ticks: word_end_ticks,
+            utf8_offset: u32::try_from(word_offset).unwrap_or(u32::MAX),
+            utf8_len: u32::try_from(word_sv.len()).unwrap_or(u32::MAX),
+        });
+    }
+    true
 }
 
 fn parse_timed_word_body(
@@ -687,35 +844,31 @@ fn parse_timed_word_body(
     word_times_relative: bool,
 ) -> Option<(String, Vec<ParsedLyricWord>)> {
     let (open_tag, close_tag) = tags;
-    let mut text = String::new();
-    let mut words = Vec::new();
+    let (mut text, mut text_utf16_len, mut words) = (String::new(), 0usize, Vec::new());
     while !rest.is_empty() {
         if rest.starts_with(open_tag)
             && let Some((consumed, w_time_ms, w_dur_ms, word_sv)) =
                 parse_timed_word_segment(rest, open_tag, close_tag)
         {
-            let word_offset = text.len();
-            if text.encode_utf16().count() + word_sv.encode_utf16().count() > MAX_LINE_UTF16_UNITS {
+            let ctx = (
+                line_start_ms,
+                w_time_ms,
+                w_dur_ms,
+                word_times_relative,
+                word_sv,
+            );
+            if !append_timed_word_segment(&mut text, &mut text_utf16_len, &mut words, ctx) {
                 return None;
-            }
-            text.push_str(word_sv);
-            if !word_sv.is_empty() && words.len() < MAX_WORDS_PER_LINE {
-                let (word_start_ticks, word_end_ticks) =
-                    compute_word_ticks(line_start_ms, w_time_ms, w_dur_ms, word_times_relative);
-                words.push(ParsedLyricWord {
-                    start_ticks: word_start_ticks,
-                    end_ticks: word_end_ticks,
-                    utf8_offset: u32::try_from(word_offset).unwrap_or(u32::MAX),
-                    utf8_len: u32::try_from(word_sv.len()).unwrap_or(u32::MAX),
-                });
             }
             rest = &rest[consumed..];
             continue;
         }
         let ch = rest.chars().next()?;
-        if text.encode_utf16().count() + ch.len_utf16() > MAX_LINE_UTF16_UNITS {
+        let ch_len = ch.len_utf16();
+        if text_utf16_len + ch_len > MAX_LINE_UTF16_UNITS {
             return None;
         }
+        text_utf16_len += ch_len;
         text.push(ch);
         rest = &rest[ch.len_utf8()..];
     }
@@ -755,8 +908,8 @@ fn compute_word_ticks(
         (word_start_ms * TICKS_PER_MS, word_end_ms * TICKS_PER_MS)
     } else {
         let word_start_ticks = i64::from(w_time_ms) * TICKS_PER_MS;
-        let end_ms = w_time_ms.wrapping_add(clamped_dur);
-        let raw_end_ticks = i64::from(end_ms) * TICKS_PER_MS;
+        let end_ms = i64::from(w_time_ms).saturating_add(i64::from(clamped_dur));
+        let raw_end_ticks = end_ms.saturating_mul(TICKS_PER_MS);
         (word_start_ticks, raw_end_ticks.max(word_start_ticks))
     }
 }
@@ -764,39 +917,25 @@ fn compute_word_ticks(
 fn finalize_timed_word_line(
     line_ticks: i64,
     text: &str,
-    mut words: Vec<ParsedLyricWord>,
+    words: &[ParsedLyricWord],
 ) -> Option<(i64, String, Vec<ParsedLyricWord>)> {
-    let lead_bytes = text.len() - text.trim_start().len();
-    let trimmed = text.trim();
+    let (trimmed, mut valid_words) = trim_text_and_words(text, words, true);
     if trimmed.is_empty() {
         return None;
     }
-    let final_len = trimmed.len();
-    let mut valid_words = Vec::with_capacity(words.len());
-    for w in words.drain(..) {
-        let mut off = i64::from(w.utf8_offset) - i64::try_from(lead_bytes).ok()?;
-        let mut len = i64::from(w.utf8_len);
-        if off < 0 {
-            len += off;
-            off = 0;
-        }
-        let final_len_i64 = i64::try_from(final_len).ok()?;
-        if off + len > final_len_i64 {
-            len = final_len_i64 - off;
-        }
-        if len > 0 && off >= 0 && off + len <= final_len_i64 {
-            valid_words.push(ParsedLyricWord {
-                start_ticks: w.start_ticks,
-                end_ticks: w.end_ticks,
-                utf8_offset: u32::try_from(off).ok()?,
-                utf8_len: u32::try_from(len).ok()?,
-            });
-        }
+    let mut prev_start: Option<i64> = None;
+    for w in &mut valid_words {
+        w.start_ticks = prev_start.map_or(w.start_ticks, |prev| w.start_ticks.max(prev));
+        w.end_ticks = w.end_ticks.max(w.start_ticks);
+        prev_start = Some(w.start_ticks);
     }
-    if is_credit_header_line(trimmed, line_ticks) {
+    let effective_ticks = valid_words
+        .first()
+        .map_or(line_ticks, |first| line_ticks.min(first.start_ticks));
+    if is_credit_header_line(trimmed, effective_ticks) {
         return None;
     }
-    Some((line_ticks, trimmed.to_owned(), valid_words))
+    Some((effective_ticks, trimmed.to_owned(), valid_words))
 }
 
 fn parse_netease_json(root: &Value, out: &mut ParsedLyrics) {
@@ -990,6 +1129,7 @@ struct XmlParseState {
     in_body: bool,
     in_cue: bool,
     words_valid: bool,
+    pending_space: bool,
     body_depth: usize,
     cue_depth: usize,
     line_begin: i64,
@@ -1009,6 +1149,7 @@ impl XmlParseState {
             in_body: false,
             in_cue: false,
             words_valid: true,
+            pending_space: false,
             body_depth: 0,
             cue_depth: 0,
             line_begin: 0,
@@ -1042,17 +1183,22 @@ impl XmlParseState {
         if !ready {
             return;
         }
-        if !frame.begin_valid
-            || !frame.end_valid
-            || frame.begin < self.line_begin
-            || frame.end < frame.begin
-            || frame.end > self.line_end
-        {
+        if !frame.begin_valid || (frame.has_end && !frame.end_valid) {
             self.words_valid = false;
-        } else if self.words.len() <= MAX_WORDS_PER_LINE {
+            return;
+        }
+        let start = self
+            .words
+            .last()
+            .map_or(frame.begin, |prev| frame.begin.max(prev.start_ticks));
+        let raw_end = if frame.has_end { frame.end } else { start };
+        let end = raw_end.max(start);
+        self.line_begin = self.line_begin.min(start);
+        self.line_end = self.line_end.max(end);
+        if self.words.len() <= MAX_WORDS_PER_LINE {
             self.words.push(ParsedLyricWord {
-                start_ticks: frame.begin,
-                end_ticks: frame.end,
+                start_ticks: start,
+                end_ticks: end,
                 utf8_offset: u32::try_from(frame.offset).unwrap_or(u32::MAX),
                 utf8_len: u32::try_from(self.text.len() - frame.offset).unwrap_or(u32::MAX),
             });
@@ -1061,12 +1207,8 @@ impl XmlParseState {
 
     fn flush_cue_line(&mut self, output: &mut ParsedLyrics) {
         if self.mode == XmlMode::Amll {
-            let slice = if self.words_valid {
-                self.words.as_slice()
-            } else {
-                &[]
-            };
-            output.push_line(self.line_begin, &self.text, slice);
+            let (trimmed, words) = trim_text_and_words(&self.text, &self.words, self.words_valid);
+            output.push_line(self.line_begin, trimmed, &words);
             return;
         }
         let normalized = normalize_cue_text(&self.text, true);
@@ -1079,11 +1221,8 @@ impl XmlParseState {
         if !self.in_cue || depth == 0 {
             return;
         }
-        let parent = self.frames[depth - 1];
-        if self.mode == XmlMode::Amll
-            && (!parent.content
-                || (!parent.preserve && value.trim().is_empty() && value.contains(['\r', '\n'])))
-        {
+        if self.mode == XmlMode::Amll {
+            self.push_amll_cue_text(value, depth);
             return;
         }
         let add_len = utf16_unit_len(value);
@@ -1094,6 +1233,109 @@ impl XmlParseState {
         self.text_utf16_len += add_len;
         self.text.push_str(value);
     }
+
+    fn push_amll_cue_text(&mut self, value: &str, depth: usize) {
+        if !self.frames[depth - 1].content {
+            return;
+        }
+        if value.contains(['\r', '\n']) {
+            self.push_amll_multiline_text(value, depth);
+            return;
+        }
+        self.append_amll_fragment(value, depth);
+    }
+
+    fn push_amll_multiline_text(&mut self, value: &str, depth: usize) {
+        if value.trim().is_empty() {
+            if !self.text.is_empty() && !self.text.ends_with(char::is_whitespace) {
+                self.pending_space = true;
+            }
+            return;
+        }
+        if value.starts_with(char::is_whitespace)
+            && !self.text.is_empty()
+            && !self.text.ends_with(char::is_whitespace)
+        {
+            self.pending_space = true;
+        }
+        let collapsed: Vec<&str> = value
+            .split(['\r', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.append_amll_fragment(&collapsed.join(" "), depth);
+        if value.ends_with(char::is_whitespace)
+            && !self.text.is_empty()
+            && !self.text.ends_with(char::is_whitespace)
+        {
+            self.pending_space = true;
+        }
+    }
+
+    fn append_amll_fragment(&mut self, fragment: &str, depth: usize) {
+        if fragment.is_empty() {
+            return;
+        }
+        if self.pending_space {
+            self.pending_space = false;
+            if !fragment.starts_with(char::is_whitespace)
+                && !self.text.is_empty()
+                && !self.text.ends_with(char::is_whitespace)
+            {
+                if self.text_utf16_len + 1 > MAX_LINE_UTF16_UNITS {
+                    self.words_valid = false;
+                    return;
+                }
+                let old_len = self.text.len();
+                self.text.push(' ');
+                self.text_utf16_len += 1;
+                for frame in &mut self.frames[self.cue_depth + 1..depth] {
+                    if frame.offset == old_len {
+                        frame.offset += 1;
+                    }
+                }
+            }
+        }
+        let add_len = utf16_unit_len(fragment);
+        if self.text_utf16_len + add_len > MAX_LINE_UTF16_UNITS {
+            self.words_valid = false;
+            return;
+        }
+        self.text_utf16_len += add_len;
+        self.text.push_str(fragment);
+    }
+}
+
+fn trim_text_and_words<'a>(
+    text: &'a str,
+    words: &[ParsedLyricWord],
+    words_valid: bool,
+) -> (&'a str, Vec<ParsedLyricWord>) {
+    let lead = text.len() - text.trim_start().len();
+    let trimmed = text.trim();
+    if !words_valid || trimmed.is_empty() || words.is_empty() {
+        return (trimmed, Vec::new());
+    }
+    if lead == 0 && trimmed.len() == text.len() {
+        return (trimmed, words.to_vec());
+    }
+    let max_len = trimmed.len();
+    let mut adjusted = Vec::with_capacity(words.len());
+    for &w in words {
+        let start = (w.utf8_offset as usize).saturating_sub(lead);
+        let end = ((w.utf8_offset as usize).saturating_add(w.utf8_len as usize))
+            .saturating_sub(lead)
+            .min(max_len);
+        if end > start && trimmed.is_char_boundary(start) && trimmed.is_char_boundary(end) {
+            adjusted.push(ParsedLyricWord {
+                start_ticks: w.start_ticks,
+                end_ticks: w.end_ticks,
+                utf8_offset: u32::try_from(start).unwrap_or(u32::MAX),
+                utf8_len: u32::try_from(end - start).unwrap_or(u32::MAX),
+            });
+        }
+    }
+    (trimmed, adjusted)
 }
 
 fn parse_xml(xml: &str, mode: XmlMode, output: &mut ParsedLyrics) -> Result<(), VnCoreError> {
@@ -1227,8 +1469,9 @@ fn handle_xml_element(
     output: &mut ParsedLyrics,
 ) -> Result<(), VnCoreError> {
     let amll = state.mode == XmlMode::Amll;
-    let is_ttml = matches!(ctx.ns_res, ResolveResult::Bound(ns) if ns.as_ref() == NS_TTML);
     let is_unbound = matches!(ctx.ns_res, ResolveResult::Unbound);
+    let is_ttml =
+        is_unbound || matches!(ctx.ns_res, ResolveResult::Bound(ns) if ns.as_ref() == NS_TTML);
     let name = ctx.e.local_name();
     let tag = name.as_ref();
     if ctx.depth == 0 {
@@ -1269,6 +1512,15 @@ fn apply_xml_element_state(
     role_and_summary: (XmlElementRole, XmlAttrSummary),
 ) {
     let (role, summary) = role_and_summary;
+    if !frame.has_end && summary.has_dur {
+        frame.has_end = true;
+        if frame.begin_valid && summary.dur_valid {
+            let computed = frame.begin.saturating_add(summary.dur);
+            if computed <= MAX_TICKS {
+                (frame.end_valid, frame.end) = (true, computed);
+            }
+        }
+    }
     if summary.suppressed {
         frame.content = false;
     }
@@ -1277,29 +1529,37 @@ fn apply_xml_element_state(
             state.in_body = true;
             state.body_depth = depth;
         }
-        XmlElementRole::Cue => {
-            let valid = if state.mode == XmlMode::Amll {
-                frame.begin_valid && frame.end_valid && frame.end > frame.begin
-            } else if summary.has_ms || summary.has_seconds {
-                clamp_youtube_xml_timestamp(summary.ms, summary.sec, !summary.has_ms)
-                    .inspect(|&ticks| frame.begin = ticks)
-                    .is_some()
-            } else {
-                false
-            };
-            if valid {
-                state.in_cue = true;
-                state.cue_depth = depth;
-                state.line_begin = frame.begin;
-                state.line_end = frame.end;
-                state.text.clear();
-                state.text_utf16_len = 0;
-                state.words.clear();
-                state.words_valid = true;
-                frame.content = true;
-            }
-        }
+        XmlElementRole::Cue => open_xml_cue_frame(state, frame, depth, summary),
         XmlElementRole::Plain => {}
+    }
+}
+
+fn open_xml_cue_frame(
+    state: &mut XmlParseState,
+    frame: &mut XmlFrame,
+    depth: usize,
+    summary: XmlAttrSummary,
+) {
+    let valid = if state.mode == XmlMode::Amll {
+        frame.begin_valid && frame.end_valid && frame.end > frame.begin
+    } else if summary.has_ms || summary.has_seconds {
+        clamp_youtube_xml_timestamp(summary.ms, summary.sec, !summary.has_ms)
+            .inspect(|&ticks| frame.begin = ticks)
+            .is_some()
+    } else {
+        false
+    };
+    if valid {
+        state.in_cue = true;
+        state.cue_depth = depth;
+        state.line_begin = frame.begin;
+        state.line_end = frame.end;
+        state.text.clear();
+        state.text_utf16_len = 0;
+        state.words.clear();
+        state.words_valid = true;
+        state.pending_space = false;
+        frame.content = true;
     }
 }
 
@@ -1310,8 +1570,11 @@ fn apply_xml_element_state(
 #[derive(Clone, Copy, Default)]
 struct XmlAttrSummary {
     suppressed: bool,
+    has_dur: bool,
+    dur_valid: bool,
     has_ms: bool,
     has_seconds: bool,
+    dur: i64,
     ms: i64,
     sec: f64,
 }
@@ -1361,10 +1624,19 @@ fn apply_xml_attr(
                 (frame.end_valid, frame.end) = (true, t);
             }
         }
+        (ResolveResult::Unbound, b"dur") => {
+            summary.has_dur = true;
+            if let Some(d) = parse_ttml_clock_time(value) {
+                (summary.dur_valid, summary.dur) = (true, d);
+            }
+        }
         (ResolveResult::Bound(ns), b"space") if ns.as_ref() == NS_XML && value == "preserve" => {
             frame.preserve = true;
         }
-        (ResolveResult::Bound(ns), b"role") if ns.as_ref() == NS_TTML_META => {
+        (ns_res, b"role")
+            if matches!(&ns_res, ResolveResult::Bound(ns) if ns.as_ref() == NS_TTML_META)
+                || matches!(&ns_res, ResolveResult::Unknown(p) if p == b"ttm") =>
+        {
             summary.suppressed = matches!(value, "x-translation" | "x-roman" | "x-bg");
         }
         (ResolveResult::Unbound, b"t" | b"start") if mode == XmlMode::Youtube => {
@@ -1389,38 +1661,76 @@ fn apply_youtube_attr(name: &[u8], value: &str, summary: &mut XmlAttrSummary) {
 }
 
 fn parse_ttml_clock_time(raw: &str) -> Option<i64> {
-    let input = raw.strip_suffix('s').unwrap_or(raw);
-    if input.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let mut parts = [""; 3];
-    let mut count = 0usize;
-    for part in input.split(':') {
-        if count == 3 {
-            return None;
-        }
-        parts[count] = part;
-        count += 1;
-    }
-    let mut seconds = 0.0f64;
-    for (idx, part) in parts[..count].iter().enumerate() {
-        let number = parse_clock_segment(part, idx + 1 == count)?;
-        if count > 1 && (idx > 0 || count == 2) && number >= 60.0 {
-            return None;
-        }
-        seconds = seconds * 60.0 + number;
-    }
-    if seconds > 86_400.0 {
+    let seconds = if let Some(s) = parse_ttml_metric_time(trimmed) {
+        s
+    } else {
+        parse_ttml_colon_time(trimmed.strip_suffix('s').unwrap_or(trimmed))?
+    };
+    if !seconds.is_finite() || !(0.0..=86_400.0).contains(&seconds) {
         return None;
     }
     #[allow(
         clippy::cast_possible_truncation,
         reason = "seconds is finite and in [0, 86400]"
     )]
-    Some((seconds * TICKS_PER_SEC) as i64)
+    Some((seconds * TICKS_PER_SEC).round() as i64)
 }
 
-fn parse_clock_segment(part: &str, allow_fraction: bool) -> Option<f64> {
+fn parse_ttml_metric_time(trimmed: &str) -> Option<f64> {
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        return parse_clock_segment(ms, true, 86_400_000.0).map(|v| v / 1000.0);
+    }
+    if let Some(m) = trimmed.strip_suffix('m') {
+        return parse_clock_segment(m, true, 1_440.0).map(|v| v * 60.0);
+    }
+    if let Some(h) = trimmed.strip_suffix('h') {
+        return parse_clock_segment(h, true, 24.0).map(|v| v * 3600.0);
+    }
+    None
+}
+
+fn parse_ttml_colon_time(input: &str) -> Option<f64> {
+    if input.is_empty() {
+        return None;
+    }
+    let mut parts = [""; 4];
+    let mut count = 0usize;
+    for part in input.split(':') {
+        if count == 4 {
+            return None;
+        }
+        parts[count] = part;
+        count += 1;
+    }
+    match count {
+        1 => parse_clock_segment(parts[0], true, 86_400.0),
+        2 => {
+            let m = parse_clock_segment(parts[0], false, 1_440.0)?;
+            let s = parse_clock_segment(parts[1], true, 60.0)?;
+            (s < 60.0).then_some(m * 60.0 + s)
+        }
+        3 => {
+            let h = parse_clock_segment(parts[0], false, 24.0)?;
+            let m = parse_clock_segment(parts[1], false, 60.0)?;
+            let s = parse_clock_segment(parts[2], true, 60.0)?;
+            (m < 60.0 && s < 60.0).then_some(h * 3600.0 + m * 60.0 + s)
+        }
+        4 => {
+            let h = parse_clock_segment(parts[0], false, 24.0)?;
+            let m = parse_clock_segment(parts[1], false, 60.0)?;
+            let s = parse_clock_segment(parts[2], false, 60.0)?;
+            let f = parse_clock_segment(parts[3], false, 30.0)?;
+            (m < 60.0 && s < 60.0 && f < 30.0).then_some(h * 3600.0 + m * 60.0 + s + f / 30.0)
+        }
+        _ => None,
+    }
+}
+
+fn parse_clock_segment(part: &str, allow_fraction: bool, max_val: f64) -> Option<f64> {
     let mut number = 0.0f64;
     let mut scale = 1.0f64;
     let mut dot = false;
@@ -1441,7 +1751,7 @@ fn parse_clock_segment(part: &str, allow_fraction: bool) -> Option<f64> {
         } else {
             number = number * 10.0 + d;
         }
-        if number > 86_400.0 {
+        if number > max_val {
             return None;
         }
     }
@@ -1498,6 +1808,16 @@ mod tests {
             }
         }
         assert_eq!(decode_html_entities("&"), "&");
+    }
+
+    #[test]
+    fn final_lrc_timestamp_ends_the_last_word_without_creating_an_empty_word() {
+        let (text, words) = parse_enhanced(10_000_000, "<00:01.00>Đêm <00:02.00>東京<00:03.00>");
+        assert_eq!(text, "Đêm 東京");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[1].utf8_offset, 6);
+        assert_eq!(words[1].utf8_len, 6);
+        assert_eq!(words[1].end_ticks, 30_000_000);
     }
 
     #[test]
@@ -1582,5 +1902,150 @@ mod tests {
                 prop_assert!(text.is_char_boundary(end));
             }
         }
+    }
+
+    #[test]
+    fn compute_word_ticks_saturates_without_i32_wraparound() {
+        let (start, end) = compute_word_ticks(0, i32::MAX - 5, 100, false);
+        assert_eq!(start, i64::from(i32::MAX - 5) * TICKS_PER_MS);
+        assert!(end > start);
+    }
+
+    #[test]
+    fn timed_word_body_enforces_exact_utf16_unit_limit_including_surrogates() {
+        let exact_ascii = format!("[1000,500](1000,500){}", "a".repeat(MAX_LINE_UTF16_UNITS));
+        let parsed =
+            parse_lyrics(exact_ascii.as_bytes(), false, LyricFormatKind::NetEaseYrc).unwrap();
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(
+            parsed.line_text(&parsed.lines[0]).len(),
+            MAX_LINE_UTF16_UNITS
+        );
+
+        // Surrogate pair '🎵' takes 2 UTF-16 code units; 4094 + 2 = 4096 fits, +1 overflows.
+        let exact_surrogate = format!(
+            "[1000,500](1000,500){}🎵",
+            "a".repeat(MAX_LINE_UTF16_UNITS - 2)
+        );
+        let ok = parse_lyrics(
+            exact_surrogate.as_bytes(),
+            false,
+            LyricFormatKind::NetEaseYrc,
+        )
+        .unwrap();
+        assert_eq!(ok.lines.len(), 1);
+
+        let over_surrogate = format!(
+            "[1000,500](1000,500){}🎵",
+            "a".repeat(MAX_LINE_UTF16_UNITS - 1)
+        );
+        let rejected = parse_lyrics(
+            over_surrogate.as_bytes(),
+            false,
+            LyricFormatKind::NetEaseYrc,
+        )
+        .unwrap();
+        assert_eq!(rejected.lines, [] as [ParsedLyricLine; 0]);
+    }
+
+    #[test]
+    fn enhanced_lrc_handles_consecutive_tags_leading_text_rounding_and_backfill() {
+        let src = b"[00:01.00]Hello <00:01.50><00:01.60>world\n[00:03.00]<00:02.99>Hi <00:03.50>there <00:03.49>now";
+        let parsed = parse_lyrics(src, false, LyricFormatKind::Lrc).unwrap();
+        assert_eq!(parsed.lines.len(), 2);
+
+        let w0 = parsed.line_words(&parsed.lines[0]);
+        assert_eq!(parsed.line_text(&parsed.lines[0]), "Hello world");
+        assert_eq!(w0.len(), 2);
+        assert_eq!(
+            (w0[0].start_ticks, w0[0].end_ticks),
+            (10_000_000, 15_000_000)
+        );
+        assert_eq!(
+            (w0[1].start_ticks, w0[1].end_ticks),
+            (16_000_000, 29_900_000)
+        );
+
+        assert_eq!(parsed.lines[1].start_ticks, 29_900_000);
+        let w1 = parsed.line_words(&parsed.lines[1]);
+        assert_eq!(w1.len(), 3);
+        assert_eq!(w1[0].start_ticks, 29_900_000);
+        assert_eq!(w1[2].start_ticks, 35_000_000);
+        assert_eq!(w1[2].end_ticks, 40_000_000);
+    }
+
+    #[test]
+    fn lrc_expands_multi_timestamp_lines_and_yrc_tolerates_rounding() {
+        assert_eq!(
+            try_parse_lrc_line("[00:10.00][00:40.00]Chorus"),
+            Some((100_000_000, 20, 6))
+        );
+        let lrc = parse_lyrics(
+            b"[00:10.00][00:40.00]Chorus\n[00:20.00]Verse",
+            false,
+            LyricFormatKind::Lrc,
+        )
+        .unwrap();
+        assert_eq!(lrc.lines.len(), 3);
+        assert_eq!(lrc.lines[0].start_ticks, 100_000_000);
+        assert_eq!(lrc.lines[1].start_ticks, 200_000_000);
+        assert_eq!(lrc.lines[2].start_ticks, 400_000_000);
+        assert_eq!(lrc.line_text(&lrc.lines[2]), "Chorus");
+
+        let yrc = parse_lyrics(
+            b"[10000,3000](9990,500)Hello (10480,500)world (10470,400)now",
+            false,
+            LyricFormatKind::NetEaseYrc,
+        )
+        .unwrap();
+        assert_eq!(yrc.lines[0].start_ticks, 99_900_000);
+        let words = yrc.line_words(&yrc.lines[0]);
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[2].start_ticks, 104_800_000);
+        assert_eq!(words[2].end_ticks, 108_700_000);
+    }
+
+    #[test]
+    fn ttml_preserves_pretty_spacing_overshoots_and_xbg_trim() {
+        let xml = br#"<tt><body><div>
+            <p begin="00:10.000" end="00:14.000">
+              <span begin="00:09.999" end="00:12.000">Hello</span>
+              <span begin="00:12.000" end="00:14.005">world</span>
+            </p>
+            <p xml:space="preserve" begin="00:15.000" end="00:18.000">
+              <span begin="00:15.000" end="00:16.500">Clean </span><span ttm:role="x-bg">(bg)</span>
+            </p>
+        </div></body></tt>"#;
+        let parsed = parse_lyrics(xml, false, LyricFormatKind::Ttml).unwrap();
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.line_text(&parsed.lines[0]), "Hello world");
+        assert_eq!(parsed.lines[0].start_ticks, 99_990_000);
+        let w0 = parsed.line_words(&parsed.lines[0]);
+        assert_eq!((w0[0].utf8_offset, w0[0].utf8_len), (0, 5));
+        assert_eq!((w0[1].utf8_offset, w0[1].utf8_len), (6, 5));
+        assert_eq!(w0[1].end_ticks, 140_050_000);
+
+        assert_eq!(parsed.line_text(&parsed.lines[1]), "Clean");
+        let w1 = parsed.line_words(&parsed.lines[1]);
+        assert_eq!(w1.len(), 1);
+        assert_eq!((w1[0].utf8_offset, w1[0].utf8_len), (0, 5));
+    }
+
+    #[test]
+    fn ttml_supports_dur_and_extended_clock_formats() {
+        let xml = br#"<tt><body><div>
+            <p begin=" 1500ms " dur="2.5s"><span dur="800ms" begin="1500ms">Fast</span></p>
+        </div></body></tt>"#;
+        let parsed = parse_lyrics(xml, false, LyricFormatKind::Ttml).unwrap();
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].start_ticks, 15_000_000);
+        let w = parsed.line_words(&parsed.lines[0]);
+        assert_eq!((w[0].start_ticks, w[0].end_ticks), (15_000_000, 23_000_000));
+
+        assert_eq!(parse_ttml_clock_time(" 1500ms "), Some(15_000_000));
+        assert_eq!(parse_ttml_clock_time("1.5m"), Some(900_000_000));
+        assert_eq!(parse_ttml_clock_time("0.5h"), Some(18_000_000_000));
+        assert_eq!(parse_ttml_clock_time("65:12.500"), Some(39_125_000_000));
+        assert_eq!(parse_ttml_clock_time("00:01:02:15"), Some(625_000_000));
     }
 }

@@ -4,19 +4,35 @@ param(
 )
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
-$appPath = Join-Path $repoRoot 'bin\Debug\net10.0-windows10.0.19041.0\win-x64\V-Notch.exe'
-if (-not (Test-Path -LiteralPath $appPath)) { throw 'Build and start the updated V-Notch app first.' }
-$outputDirectory = Split-Path $appPath -Parent
-$assemblyPath = Join-Path $outputDirectory 'V-Notch.dll'
-$nativePath = Join-Path $outputDirectory 'vnotch_rust.dll'
-if (-not (Test-Path -LiteralPath $assemblyPath) -or -not (Test-Path -LiteralPath $nativePath)) {
-    throw 'The updated managed and Rust native binaries are required for this preview.'
+$appCandidates = @(
+    (Join-Path $repoRoot 'rust\target\dev-run\V-Notch.exe'),
+    (Join-Path $repoRoot 'rust\target\dev-fast\V-Notch.exe'),
+    (Join-Path $repoRoot 'rust\target\x86_64-pc-windows-msvc\dev-fast\V-Notch.exe'),
+    (Join-Path $repoRoot 'rust\target\release\V-Notch.exe'),
+    (Join-Path $repoRoot 'rust\target\x86_64-pc-windows-msvc\release\V-Notch.exe'),
+    (Join-Path $repoRoot 'rust\target\debug\V-Notch.exe'),
+    (Join-Path $repoRoot 'rust\target\x86_64-pc-windows-msvc\debug\V-Notch.exe')
+)
+
+$appPath = $appCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $appPath) {
+    throw 'Build and start the updated V-Notch app first (.\scripts\r.ps1).'
 }
-foreach ($source in @('App.xaml.cs', 'Controls\AiQuotaBanner.cs', 'Windows\MainWindow.AiUsage.cs', 'Windows\MainWindow.AiQuotaPreview.cs', 'Windows\MainWindow.AppNotification.cs')) {
-    if ((Get-Item -LiteralPath (Join-Path $repoRoot $source)).LastWriteTimeUtc -gt (Get-Item -LiteralPath $assemblyPath).LastWriteTimeUtc) {
-        throw 'The app binary predates the quota preview code. Build and restart V-Notch first; no dialog was opened.'
+
+$binaryTicks = (Get-Item -LiteralPath $appPath).LastWriteTimeUtc.Ticks
+foreach ($sourceDir in @(
+    (Join-Path $repoRoot 'rust\crates\vnotch-app\src'),
+    (Join-Path $repoRoot 'rust\crates\vnotch-core\src\ai_usage')
+)) {
+    if (-not (Test-Path -LiteralPath $sourceDir -PathType Container)) { continue }
+    $newer = Get-ChildItem -LiteralPath $sourceDir -Filter '*.rs' -Recurse -File |
+        Where-Object { $_.LastWriteTimeUtc.Ticks -gt $binaryTicks } |
+        Select-Object -First 1
+    if ($newer) {
+        throw 'The app binary predates the quota preview code. Build and restart V-Notch first (.\scripts\r.ps1); no dialog was opened.'
     }
 }
+
 $previewProcess = Start-Process -FilePath $appPath -ArgumentList @('--preview-quota', "$Threshold", $Provider) -WindowStyle Hidden -PassThru -Wait
 if ($previewProcess.ExitCode -ne 0) {
     throw 'The updated V-Notch app must be running. No preview was accepted; no Windows notification was sent.'

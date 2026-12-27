@@ -19,13 +19,14 @@ use vnotch_core::media::spotify::{
 
 use super::http_shared::{
     MAX_TEXT_RESPONSE_BYTES, MediaEvent, decode_base64, http_client, next_job_id,
-    read_limited_bytes, resolve_media_queue, runtime,
+    read_limited_bytes, resolve_media_queue, runtime, try_acquire_media_fetch_slot,
 };
 use crate::events::EventQueue;
 
 const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STEP_HTTP_TIMEOUT: Duration = Duration::from_millis(8000);
 const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CANVAS_REQUEST_BYTES: usize = 32 * 1024;
 
 const DEFAULT_TOTP_VER: &str = "61";
 const DEFAULT_TOTP_SECRET_B64: &str =
@@ -77,11 +78,24 @@ impl TokenState {
     }
 }
 
+struct InFlightCanvasJob {
+    job_id: u64,
+    abort: tokio::task::AbortHandle,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
 /// Native Spotify Canvas resolver with a 128-entry in-memory URL cache.
 pub struct SpotifyCanvasHost {
     lru: Mutex<BoundedLruCache<String, String>>,
     tokens: Arc<tokio::sync::Mutex<TokenState>>,
     queue: Arc<EventQueue<MediaEvent>>,
+    in_flight: Mutex<Option<InFlightCanvasJob>>,
+}
+
+impl Drop for SpotifyCanvasHost {
+    fn drop(&mut self) {
+        self.cancel_in_flight();
+    }
 }
 
 impl SpotifyCanvasHost {
@@ -92,6 +106,21 @@ impl SpotifyCanvasHost {
             lru: Mutex::new(BoundedLruCache::new(128)),
             tokens: Arc::new(tokio::sync::Mutex::new(TokenState::new())),
             queue: resolve_media_queue(session_handle),
+            in_flight: Mutex::new(None),
+        }
+    }
+
+    /// Cancels any active lookup and synchronously releases its fetch-gate permit.
+    pub fn cancel_in_flight(&self) {
+        if let Some(job) = self.in_flight.lock().take() {
+            job.abort.abort();
+        }
+    }
+
+    fn clear_in_flight_if_matches(&self, job_id: u64) {
+        let mut guard = self.in_flight.lock();
+        if guard.as_ref().is_some_and(|job| job.job_id == job_id) {
+            drop(guard.take());
         }
     }
 
@@ -109,6 +138,9 @@ impl SpotifyCanvasHost {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] if request JSON is malformed or missing identifiers.
     pub fn fetch_async(self: &Arc<Self>, req_json: &[u8]) -> Result<u64, VnCoreError> {
+        if req_json.len() > MAX_CANVAS_REQUEST_BYTES {
+            return Err(VnCoreError::LimitExceeded("Canvas request exceeds 32 KiB"));
+        }
         let req: SpotifyCanvasFetchRequestJson = serde_json::from_slice(req_json)
             .map_err(|_| VnCoreError::InvalidArg("invalid Canvas fetch request JSON"))?;
         let key = build_canvas_key(&req)?;
@@ -124,19 +156,42 @@ impl SpotifyCanvasHost {
         if let Some(hit) = self.lru.lock().get(&key).cloned() {
             return Ok(self.push_canvas_event(job_id, key, Some(hit)));
         }
+        self.spawn_canvas_lookup(job_id, key, req)?;
+        Ok(job_id)
+    }
+
+    fn spawn_canvas_lookup(
+        self: &Arc<Self>,
+        job_id: u64,
+        key: String,
+        req: SpotifyCanvasFetchRequestJson,
+    ) -> Result<(), VnCoreError> {
+        self.cancel_in_flight();
         let rt = runtime()?;
+        let Some(fetch_slot) = try_acquire_media_fetch_slot() else {
+            let _ = self.push_canvas_event(job_id, key, None);
+            return Ok(());
+        };
         let this = Arc::clone(self);
-        rt.spawn(async move {
+        let task_key = key.clone();
+        let mut guard = self.in_flight.lock();
+        let join = rt.spawn(async move {
             let resolved = tokio::time::timeout(TOTAL_REQUEST_TIMEOUT, this.resolve_pipeline(&req))
                 .await
                 .ok()
                 .flatten();
             if let Some(ref url) = resolved {
-                this.lru.lock().insert(key.clone(), url.clone());
+                this.lru.lock().insert(task_key.clone(), url.clone());
             }
-            this.push_canvas_event(job_id, key, resolved);
+            this.clear_in_flight_if_matches(job_id);
+            this.push_canvas_event(job_id, task_key, resolved);
         });
-        Ok(job_id)
+        *guard = Some(InFlightCanvasJob {
+            job_id,
+            abort: join.abort_handle(),
+            _permit: fetch_slot,
+        });
+        Ok(())
     }
 
     async fn resolve_pipeline(&self, req: &SpotifyCanvasFetchRequestJson) -> Option<String> {
@@ -652,5 +707,25 @@ mod tests {
             let html = format!(r#"<video id="canvas_vid"><source src="{url}" /></video>"#);
             assert_eq!(parse_download_page(&html), None, "accepted {url}");
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn cancel_in_flight_releases_fetch_permit_synchronously() {
+        let rt = runtime().unwrap();
+        let permit = try_acquire_media_fetch_slot().unwrap();
+        let join = rt.spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let host = SpotifyCanvasHost::new(0, "");
+        *host.in_flight.lock() = Some(InFlightCanvasJob {
+            job_id: 99,
+            abort: join.abort_handle(),
+            _permit: permit,
+        });
+        host.cancel_in_flight();
+        assert!(host.in_flight.lock().is_none());
+        let reacquired = try_acquire_media_fetch_slot();
+        assert!(reacquired.is_some());
     }
 }

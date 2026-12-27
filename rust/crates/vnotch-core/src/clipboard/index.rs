@@ -3,10 +3,58 @@
 use std::borrow::Borrow;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use zeroize::{Zeroize, Zeroizing};
 
 use super::model::{ClipboardEntry, ClipboardKind, ClipboardLabel, EntryId};
+
+/// Fast non-cryptographic 64-bit Fx-style hasher for internal `EntryId`/fingerprint maps.
+#[derive(Default)]
+struct FastFxHasher(u64);
+
+impl FastFxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.add_word(u64::from_le_bytes(c));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.add_word(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastFxHasher>>;
 
 /// Computes 64-bit FNV-1a hash (`CBF29CE484222325` offset, `1099511628211` prime).
 #[must_use]
@@ -208,23 +256,27 @@ fn starts_with_folded(s: &str, target: &[char]) -> bool {
 }
 
 fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.len() == 1 {
+    let nlen = needle.len();
+    if nlen == 1 {
         let target = needle[0].to_ascii_lowercase();
         let upper = needle[0].to_ascii_uppercase();
         return memchr::memchr2(target, upper, haystack).is_some();
     }
     let n0_lo = needle[0].to_ascii_lowercase();
     let n0_hi = needle[0].to_ascii_uppercase();
-    let tail = &needle[1..];
+    let last_off = nlen - 1;
+    let last_byte = needle[last_off];
+    let mid = &needle[1..last_off];
     let mut pos = 0usize;
-    while pos + needle.len() <= haystack.len() {
-        let Some(rel) =
-            memchr::memchr2(n0_lo, n0_hi, &haystack[pos..=haystack.len() - needle.len()])
+    while pos + nlen <= haystack.len() {
+        let Some(rel) = memchr::memchr2(n0_lo, n0_hi, &haystack[pos..=haystack.len() - nlen])
         else {
             return false;
         };
         let start = pos + rel;
-        if haystack[start + 1..start + needle.len()].eq_ignore_ascii_case(tail) {
+        if haystack[start + last_off].eq_ignore_ascii_case(&last_byte)
+            && haystack[start + 1..start + last_off].eq_ignore_ascii_case(mid)
+        {
             return true;
         }
         pos = start + 1;
@@ -529,10 +581,10 @@ impl Borrow<str> for SecretFp {
 /// Unified in-memory clipboard entry index with fingerprint dedup, descending time order, and `O(1)` category counts.
 #[derive(Debug, Default)]
 pub struct ClipboardIndex {
-    entries: HashMap<EntryId, ClipboardEntry>,
-    fingerprints: [HashMap<SecretFp, Vec<EntryId>>; 2],
+    entries: FastMap<EntryId, ClipboardEntry>,
+    fingerprints: [FastMap<SecretFp, Vec<EntryId>>; 2],
     ordered: BTreeSet<(Reverse<i64>, EntryId)>,
-    counts: HashMap<String, i32>,
+    counts: FastMap<String, i32>,
 }
 
 impl ClipboardIndex {
@@ -667,7 +719,7 @@ const fn kind_count_key(kind: ClipboardKind) -> &'static str {
     }
 }
 
-fn adjust_entry_counts(counts: &mut HashMap<String, i32>, entry: &ClipboardEntry, delta: i32) {
+fn adjust_entry_counts(counts: &mut FastMap<String, i32>, entry: &ClipboardEntry, delta: i32) {
     if entry.is_personal {
         return;
     }
@@ -684,7 +736,7 @@ fn adjust_entry_counts(counts: &mut HashMap<String, i32>, entry: &ClipboardEntry
     }
 }
 
-fn adjust_exact_count(map: &mut HashMap<String, i32>, key: &str, delta: i32) {
+fn adjust_exact_count(map: &mut FastMap<String, i32>, key: &str, delta: i32) {
     if let Some(v) = map.get_mut(key) {
         *v += delta;
         if *v <= 0 {
@@ -695,7 +747,7 @@ fn adjust_exact_count(map: &mut HashMap<String, i32>, key: &str, delta: i32) {
     }
 }
 
-fn adjust_icase_count(map: &mut HashMap<String, i32>, key: &str, delta: i32) {
+fn adjust_icase_count(map: &mut FastMap<String, i32>, key: &str, delta: i32) {
     if map.contains_key(key) {
         adjust_exact_count(map, key, delta);
         return;
@@ -723,7 +775,7 @@ pub struct SearchTextCache {
     max_characters: usize,
     max_entries: usize,
     characters: usize,
-    map: HashMap<EntryId, usize>,
+    map: FastMap<EntryId, usize>,
     nodes: Vec<CacheNode>,
     free: Vec<usize>,
     head: Option<usize>,
@@ -744,7 +796,7 @@ impl SearchTextCache {
             max_characters,
             max_entries,
             characters: 0,
-            map: HashMap::new(),
+            map: FastMap::default(),
             nodes: Vec::new(),
             free: Vec::new(),
             head: None,
@@ -855,7 +907,8 @@ impl SearchTextCache {
 
     fn compact_storage(&mut self) {
         let mut compact_nodes = Vec::with_capacity(self.map.len());
-        let mut compact_map = HashMap::with_capacity(self.map.len());
+        let mut compact_map =
+            FastMap::with_capacity_and_hasher(self.map.len(), BuildHasherDefault::default());
         let mut cur = self.head;
         while let Some(idx) = cur {
             let next = self.nodes[idx].next;

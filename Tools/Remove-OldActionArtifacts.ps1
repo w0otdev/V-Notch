@@ -22,8 +22,6 @@ foreach ($run in (Read-Pages 'actions/runs?per_page=100' '.workflow_runs[] | {id
     }
 }
 
-# Keep the source artifacts and validation runs for the pending 2.6.1 signing.
-$pinned = @(48918091098L, 48918094946L, 48919640203L, 48919644947L, 48919647917L)
 $latest = @{}
 $successful = @{}
 $nativePairs = @{}
@@ -31,14 +29,10 @@ $candidates = foreach ($artifact in $artifacts | Sort-Object { [long]$_.id } -De
     $source = $artifact.workflow_run
     $run = $runs[[long]$source.id]
     if (-not $run -or $activeBranches.ContainsKey($run.head_branch)) { continue }
-    # CI and signing jobs can download native and release inputs across branches.
-    if ($activeBranches.Count -and $artifact.name -match '^(tested-native|prepared-release-|unsigned-)') { continue }
+    # CI jobs can download tested native artifacts across branches.
+    if ($activeBranches.Count -and $artifact.name -match '^tested-native') { continue }
     $scope = "$($source.head_repository_id)/$($run.workflow_id)/$($run.event)/$($source.head_branch)"
-    $family = $artifact.name -replace '-manual-[0-9a-f]{32}$', '-manual'
-    if ($family -match '^unsigned-(payload|extractor|installer)-') {
-        $family = $family -replace '-[0-9]+$', ''
-    }
-    $key = "$scope/$family"
+    $key = "$scope/$($artifact.name)"
     $keep = $false
     if (-not $latest.ContainsKey($key)) { $latest[$key] = $true; $keep = $true }
     if ($run.conclusion -eq 'success' -and -not $successful.ContainsKey($key)) {
@@ -54,7 +48,7 @@ $candidates = foreach ($artifact in $artifacts | Sort-Object { [long]$_.id } -De
         }
         if ($nativePairs[$scope] -eq $run.id) { $keep = $true }
     }
-    if (-not $keep -and $run.id -notin $pinned -and $artifact.name -notlike 'prepared-release-*') {
+    if (-not $keep) {
         $artifact
     }
 }

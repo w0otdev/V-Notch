@@ -1,7 +1,5 @@
 //! Application and release version parsing, formatting, and comparison.
 
-use std::cmp::Ordering;
-
 /// Parsed 4-part version plus optional `SemVer` prerelease slice bounds inside the original string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedReleaseVersion {
@@ -72,137 +70,19 @@ pub fn resolve_app_version(assembly: &AssemblyVersionInput, informational: Optio
 /// Parses a release version (`[v|V]major.minor[.build[.rev]][-pre][+meta]`).
 #[must_use]
 pub fn try_parse_release_version(raw: &str) -> Option<ParsedReleaseVersion> {
-    let mut value = raw.trim();
-    if value.is_empty() {
-        return None;
-    }
-    if value.starts_with(['v', 'V']) {
-        value = &value[1..];
-    }
-    if let Some((head, meta)) = value.split_once('+') {
-        if !valid_identifiers(meta, true) {
-            return None;
-        }
-        value = head;
-    }
-    let prerelease = if let Some((head, pre)) = value.split_once('-') {
-        if !valid_identifiers(pre, false) {
-            return None;
-        }
-        value = head;
-        pre.split('.').map(str::to_owned).collect()
-    } else {
-        Vec::new()
-    };
-
-    let (major, minor, build, revision) = parse_dotnet_version(value)?;
-    Some(ParsedReleaseVersion {
-        major,
-        minor,
-        build,
-        revision,
-        prerelease,
+    crate::updater::version::try_parse_release_version(raw).map(|parsed| ParsedReleaseVersion {
+        major: parsed.version.major,
+        minor: parsed.version.minor,
+        build: parsed.version.build,
+        revision: parsed.version.revision,
+        prerelease: parsed.version.prerelease,
     })
 }
 
 /// Compares two release version strings (`-1`, `0`, `1`), returning `0` if either is invalid.
 #[must_use]
 pub fn compare_versions(left: &str, right: &str) -> i32 {
-    let (Some(a), Some(b)) = (
-        try_parse_release_version(left),
-        try_parse_release_version(right),
-    ) else {
-        return 0;
-    };
-
-    let num_cmp =
-        (a.major, a.minor, a.build, a.revision).cmp(&(b.major, b.minor, b.build, b.revision));
-    if num_cmp != Ordering::Equal {
-        return ordering_to_i32(num_cmp);
-    }
-    if a.prerelease.is_empty() || b.prerelease.is_empty() {
-        return match (a.prerelease.is_empty(), b.prerelease.is_empty()) {
-            (true, false) => 1,
-            (false, true) => -1,
-            _ => 0,
-        };
-    }
-
-    let len = a.prerelease.len().min(b.prerelease.len());
-    for i in 0..len {
-        let cmp = compare_prerelease_ident(&a.prerelease[i], &b.prerelease[i]);
-        if cmp != Ordering::Equal {
-            return ordering_to_i32(cmp);
-        }
-    }
-    ordering_to_i32(a.prerelease.len().cmp(&b.prerelease.len()))
-}
-
-const fn ordering_to_i32(ord: Ordering) -> i32 {
-    match ord {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
-}
-
-fn compare_prerelease_ident(a: &str, b: &str) -> Ordering {
-    let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
-    let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
-    match (a_num, b_num) {
-        (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => a.cmp(b),
-    }
-}
-
-fn valid_identifiers(value: &str, allow_numeric_leading_zeros: bool) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    for part in value.split('.') {
-        if part.is_empty() {
-            return false;
-        }
-        let mut all_digits = true;
-        for b in part.bytes() {
-            if !(b.is_ascii_alphanumeric() || b == b'-') {
-                return false;
-            }
-            if !b.is_ascii_digit() {
-                all_digits = false;
-            }
-        }
-        if !allow_numeric_leading_zeros && part.len() > 1 && part.starts_with('0') && all_digits {
-            return false;
-        }
-    }
-    true
-}
-
-fn parse_dotnet_version(s: &str) -> Option<(i32, i32, i32, i32)> {
-    let mut parts = [0i32; 4];
-    let mut count = 0usize;
-    for seg in s.split('.') {
-        if count >= 4 {
-            return None;
-        }
-        parts[count] = parse_non_negative_i32(seg)?;
-        count += 1;
-    }
-    if !(2..=4).contains(&count) {
-        return None;
-    }
-    Some((parts[0], parts[1], parts[2], parts[3]))
-}
-
-fn parse_non_negative_i32(s: &str) -> Option<i32> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    trimmed.parse::<i32>().ok()
+    crate::updater::version::compare_versions(left, right)
 }
 
 #[cfg(test)]

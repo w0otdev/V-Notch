@@ -1,7 +1,6 @@
 //! Naturally aligned `#[repr(C)]` ABI 2.2 POD structs and pointer/buffer validation helpers.
 
 use std::ffi::c_void;
-use std::ptr;
 
 use serde::Serialize;
 use vnotch_core::perf::{PerfSampleInput, PerfSnapshot, PerfTimestamp};
@@ -486,14 +485,8 @@ const _: () = assert!(size_of::<VnRestartCheckRequest>() == 32);
 /// # Safety
 /// Caller must ensure `ptr` (when `len > 0`) points to `len` readable bytes for `'a`.
 pub unsafe fn read_byte_slice<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], VnStatus> {
-    if len == 0 {
-        return Ok(&[]);
-    }
-    if ptr.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    // SAFETY: Caller guarantees `ptr` points to `len` valid readable bytes for lifetime `'a`.
-    Ok(unsafe { std::slice::from_raw_parts(ptr, len as usize) })
+    // SAFETY: Propagated caller precondition on `(ptr, len)`.
+    unsafe { crate::abi::read_bytes_slice(ptr, len) }
 }
 
 /// Converts a raw `(ptr, len)` pair into a validated UTF-8 `&str` (`len == 0` -> `""`).
@@ -505,27 +498,19 @@ pub unsafe fn read_byte_slice<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], 
 /// Caller must ensure `ptr` (when `len > 0`) points to `len` readable bytes for `'a`.
 pub unsafe fn read_utf8_slice<'a>(ptr: *const u8, len: u32) -> Result<&'a str, VnStatus> {
     // SAFETY: Propagated caller precondition on `(ptr, len)`.
-    let bytes = unsafe { read_byte_slice(ptr, len)? };
-    std::str::from_utf8(bytes).map_err(|_| VnStatus::InvalidArg)
+    unsafe { crate::abi::read_utf8_slice(ptr, len) }
 }
 
-/// Writes `VnOwnedBytes` into non-null `out`.
+/// Writes `VnOwnedBytes` into non-null, aligned `out`.
 ///
 /// # Errors
-/// Returns [`VnStatus::InvalidArg`] if `out` is null or [`VnStatus::LimitExceeded`] if too large.
+/// Returns [`VnStatus::InvalidArg`] if `out` is null/misaligned or [`VnStatus::LimitExceeded`] if too large.
 ///
 /// # Safety
-/// `out` must be non-null and writable for `VnOwnedBytes`.
+/// `out` must be non-null, aligned, and writable for `VnOwnedBytes`.
 pub unsafe fn write_owned_bytes(out: *mut VnOwnedBytes, bytes: Vec<u8>) -> Result<(), VnStatus> {
-    if out.is_null() {
-        return Err(VnStatus::InvalidArg);
-    }
-    let owned = VnOwnedBytes::from_vec(bytes).map_err(|e| VnStatus::from(&e))?;
-    // SAFETY: `out` was verified non-null and caller guarantees writeability.
-    unsafe {
-        ptr::write(out, owned);
-    }
-    Ok(())
+    // SAFETY: `write_owned_bytes_out` validates nullness and alignment before writing.
+    unsafe { crate::abi::write_owned_bytes_out(out, bytes) }
 }
 
 /// Serializes `value` as JSON and writes it as `VnOwnedBytes` into `out`.

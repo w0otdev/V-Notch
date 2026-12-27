@@ -1009,20 +1009,23 @@ fn scan_recorders_and_mic_fast(mic_needles: &[String]) -> ProcessScanAcc {
 fn poll_recorders_and_mic_fast(
     raw_names: &[String],
     display_names: &[String],
-    obs_log: &mut ObsIncrementalLog,
+    obs_log: &Mutex<ObsIncrementalLog>,
 ) -> (RecorderPollResult, Vec<u32>) {
     let needles = build_mic_needles(raw_names, display_names);
     let scan = scan_recorders_and_mic_fast(&needles);
     let [has_obs, has_bandicam, ffmpeg_recording] = scan.recorders;
-    let obs_recording = if has_obs {
-        poll_obs_latest_log(obs_log)
-    } else {
-        obs_log.reset();
-        false
-    };
     let bandicam_recording = has_bandicam && is_bandicam_recording_locked();
     let capture_overlay_visible =
         detect_capture_overlay_window_fast(&scan.clipping_host_pids, &scan.capture_tool_pids);
+    let obs_recording = if has_obs {
+        poll_obs_latest_log(obs_log)
+    } else {
+        let mut guard = obs_log.lock();
+        if !guard.path.as_os_str().is_empty() || guard.position != 0 || guard.is_active() {
+            guard.reset();
+        }
+        false
+    };
     let mut mask = 0u8;
     if obs_recording {
         mask |= RecorderPollResult::BIT_OBS;
@@ -1059,9 +1062,9 @@ fn find_latest_obs_log_path() -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-fn poll_obs_latest_log(obs_log: &mut ObsIncrementalLog) -> bool {
+fn poll_obs_latest_log(obs_log: &Mutex<ObsIncrementalLog>) -> bool {
     let Some(path) = find_latest_obs_log_path() else {
-        obs_log.reset();
+        obs_log.lock().reset();
         return false;
     };
     let wide = to_wide_null(&path.to_string_lossy());
@@ -1078,22 +1081,23 @@ fn poll_obs_latest_log(obs_log: &mut ObsIncrementalLog) -> bool {
         )
     };
     if raw == INVALID_HANDLE_VALUE {
-        return obs_log.is_active();
+        return obs_log.lock().is_active();
     }
     let file = OwnedWinHandle(raw);
     let Some((file_id, length)) = query_open_file_identity(file.0) else {
-        return obs_log.is_active();
+        return obs_log.lock().is_active();
     };
-    if obs_log.path != path || obs_log.file_id != file_id || length < obs_log.position {
-        obs_log.tailer.reset();
-        obs_log.position = 0;
-        obs_log.file_id = file_id;
-        obs_log.path = path;
+    let mut guard = obs_log.lock();
+    if guard.path != path || guard.file_id != file_id || length < guard.position {
+        guard.tailer.reset();
+        guard.position = 0;
+        guard.file_id = file_id;
+        guard.path = path;
     }
-    if obs_log.position < length {
-        read_obs_log_chunks(file.0, obs_log, length);
+    if guard.position < length {
+        read_obs_log_chunks(file.0, &mut guard, length);
     }
-    obs_log.is_active()
+    guard.is_active()
 }
 
 fn query_open_file_identity(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<(u64, u64)> {
@@ -1283,44 +1287,43 @@ fn enum_overlay_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
     }
     // SAFETY: Caller passes valid `&mut OverlayEnumCtx` in `lparam` during synchronous `EnumWindows`.
     let ctx = unsafe { &mut *(lparam as *mut OverlayEnumCtx<'_>) };
-    if !is_visible_uncloaked_window(hwnd) {
+    // SAFETY: `IsWindowVisible` checks basic Win32 HWND visibility.
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
         return 1;
     }
-    let mut cls_buf = [0u16; 128];
-    // SAFETY: `cls_buf` accepts up to 128 UTF-16 code units.
-    let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), 128) };
-    let Ok(cls_usize) = usize::try_from(cls_len) else {
-        return 1;
-    };
-    if cls_usize == 0 {
-        return 1;
-    }
-    let mut cls_utf8 = [0u8; 512];
-    let class_name = wide_z_to_utf8_stack(&cls_buf[..cls_usize.min(cls_buf.len())], &mut cls_utf8);
-    if is_capture_overlay(class_name, "", false) {
-        ctx.found = true;
-        return 0;
-    }
-    if ctx.clipping_host_pids.is_empty() && ctx.capture_tool_pids.is_empty() {
-        return 1;
-    }
-    let mut pid = 0u32;
-    // SAFETY: `pid` receives owning process ID for `hwnd`.
-    let _ = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-    if ctx.clipping_host_pids.contains(&pid)
-        || (ctx.capture_tool_pids.contains(&pid) && is_borderless_fullscreen(hwnd, ctx))
-    {
+    if is_capture_overlay_candidate(hwnd, ctx) && is_window_uncloaked(hwnd) {
         ctx.found = true;
         return 0;
     }
     1
 }
 
-fn is_visible_uncloaked_window(hwnd: HWND) -> bool {
-    // SAFETY: `IsWindowVisible` checks basic Win32 HWND visibility.
-    if unsafe { IsWindowVisible(hwnd) } == 0 {
+fn is_capture_overlay_candidate(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
+    let mut cls_buf = [0u16; 128];
+    // SAFETY: `cls_buf` accepts up to 128 UTF-16 code units.
+    let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), 128) };
+    let Ok(cls_usize) = usize::try_from(cls_len) else {
+        return false;
+    };
+    if cls_usize == 0 {
         return false;
     }
+    let mut cls_utf8 = [0u8; 512];
+    let class_name = wide_z_to_utf8_stack(&cls_buf[..cls_usize.min(cls_buf.len())], &mut cls_utf8);
+    if is_capture_overlay(class_name, "", false) {
+        return true;
+    }
+    if ctx.clipping_host_pids.is_empty() && ctx.capture_tool_pids.is_empty() {
+        return false;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `pid` receives owning process ID for `hwnd`.
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    ctx.clipping_host_pids.contains(&pid)
+        || (ctx.capture_tool_pids.contains(&pid) && is_borderless_fullscreen(hwnd, ctx))
+}
+
+fn is_window_uncloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: Query `DWMWA_CLOAKED` into 4-byte `cloaked`.
     let hr = unsafe {
@@ -1385,7 +1388,7 @@ impl PrivacyInner {
         let (rec, mic_pids) = poll_recorders_and_mic_fast(
             &collected.mic_raw_names,
             &collected.mic_apps,
-            &mut self.obs_log.lock(),
+            &self.obs_log,
         );
         append_recorder_names(&mut collected.screen_apps, rec);
 

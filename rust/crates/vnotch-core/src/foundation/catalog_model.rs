@@ -82,5 +82,7 @@ pub(super) struct RelaxedAccumulator<'a> {
     pub(super) best_score: i32,
     pub(super) expected_title: &'a str,
     pub(super) expected_artist: &'a str,
+    pub(super) title_finder: memchr::memmem::Finder<'a>,
+    pub(super) artist_finder: memchr::memmem::Finder<'a>,
     pub(super) target_ms: i64,
 }

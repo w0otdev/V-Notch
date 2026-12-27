@@ -509,25 +509,25 @@ fn apply_single_session_volume(vol: &ISimpleAudioVolume, clamped: f32) -> i32 {
     hr
 }
 
-fn try_cached_session_volume(
-    guard: &mut SetVolumeCache,
-    process_id: u32,
-    clamped: f32,
-    now: u64,
-) -> Option<i32> {
+fn take_cached_session_volume(process_id: u32, now: u64) -> Option<(ISimpleAudioVolume, u64)> {
     let is_sys = process_id == 0;
+    let mut guard = SET_CACHE.lock();
     let cache_valid = guard.volume.is_some()
         && guard.pid == process_id
         && guard.is_system == is_sys
         && now.saturating_sub(guard.tick) < SET_CACHE_LIFETIME_MS;
     if cache_valid && let Some(ref vol) = guard.volume {
-        let hr = apply_single_session_volume(vol, clamped);
-        if hr >= 0 {
-            return Some(hr);
-        }
+        return Some((vol.clone(), guard.tick));
     }
     guard.volume = None;
     None
+}
+
+fn invalidate_set_cache_if_tick(used_tick: u64) {
+    let mut guard = SET_CACHE.lock();
+    if guard.tick == used_tick {
+        guard.volume = None;
+    }
 }
 
 fn apply_volume_to_matching_sessions(
@@ -558,11 +558,14 @@ fn apply_volume_to_matching_sessions(
 pub fn set_session_volume(process_id: u32, scalar: f32) -> i32 {
     let _com = ComMtaGuard::enter();
     let clamped = scalar.clamp(0.0, 1.0);
-    let mut guard = SET_CACHE.lock();
     // SAFETY: `GetTickCount64` has no preconditions.
     let now = unsafe { GetTickCount64() };
-    if let Some(hr) = try_cached_session_volume(&mut guard, process_id, clamped, now) {
-        return hr;
+    if let Some((vol, cached_tick)) = take_cached_session_volume(process_id, now) {
+        let hr = apply_single_session_volume(&vol, clamped);
+        if hr >= 0 {
+            return hr;
+        }
+        invalidate_set_cache_if_tick(cached_tick);
     }
     let Ok(snap) = build_session_list(false) else {
         return -2_147_467_259_i32;
@@ -575,6 +578,7 @@ pub fn set_session_volume(process_id: u32, scalar: f32) -> i32 {
     if matched_count == 1
         && let Some(vol) = cache_candidate
     {
+        let mut guard = SET_CACHE.lock();
         guard.volume = Some(vol);
         guard.pid = process_id;
         guard.is_system = process_id == 0;
@@ -665,9 +669,48 @@ fn read_version_block(exe_path_z: &[u16]) -> Option<Vec<u8>> {
     Some(ver_data)
 }
 
+#[allow(
+    clippy::cast_lossless,
+    reason = "u16::from is not const inside const fn byte widening to UTF-16"
+)]
+const fn encode_ascii_u16<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const VAR_FILE_INFO_TRANSLATION_W: [u16; 25] = encode_ascii_u16(b"\\VarFileInfo\\Translation\0");
+const STRING_FILE_INFO_PREFIX_W: [u16; 16] = encode_ascii_u16(b"\\StringFileInfo\\");
+const FILE_DESC_SUFFIX_W: [u16; 17] = encode_ascii_u16(b"\\FileDescription\0");
+
+fn hex_nibble_u16(n: u16) -> u16 {
+    let d = n & 0xF;
+    if d < 10 {
+        u16::from(b'0') + d
+    } else {
+        u16::from(b'a') + (d - 10)
+    }
+}
+
+fn build_file_description_key_w(lang: u16, cp: u16) -> [u16; 41] {
+    let mut buf = [0u16; 41];
+    buf[..16].copy_from_slice(&STRING_FILE_INFO_PREFIX_W);
+    for (idx, val) in [(16, lang), (20, cp)] {
+        buf[idx] = hex_nibble_u16(val >> 12);
+        buf[idx + 1] = hex_nibble_u16(val >> 8);
+        buf[idx + 2] = hex_nibble_u16(val >> 4);
+        buf[idx + 3] = hex_nibble_u16(val);
+    }
+    buf[24..].copy_from_slice(&FILE_DESC_SUFFIX_W);
+    buf
+}
+
 fn query_translation_desc(ver_data: &[u8], lang: u16, cp: u16) -> Option<String> {
-    let key = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription\0");
-    let key_w: Vec<u16> = key.encode_utf16().collect();
+    let key_w = build_file_description_key_w(lang, cp);
     let (mut desc_ptr, mut chars) = (std::ptr::null_mut::<c_void>(), 0u32);
     // SAFETY: `VerQueryValueW` points into `ver_data` when non-zero & `chars > 1`.
     if unsafe {
@@ -698,13 +741,12 @@ fn extract_version_description(exe_path_z: &[u16]) -> String {
     let Some(ver_data) = read_version_block(exe_path_z) else {
         return String::new();
     };
-    let sub_block: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
     let (mut trans_ptr, mut bytes) = (std::ptr::null_mut::<c_void>(), 0u32);
     // SAFETY: `VerQueryValueW` returns pointer into `ver_data`.
     if unsafe {
         VerQueryValueW(
             ver_data.as_ptr().cast(),
-            sub_block.as_ptr(),
+            VAR_FILE_INFO_TRANSLATION_W.as_ptr(),
             &raw mut trans_ptr,
             &raw mut bytes,
         )
@@ -991,4 +1033,23 @@ pub fn audio_mixer_command(
 #[must_use]
 pub fn is_valid_mixer_handle(handle: i64) -> bool {
     AUDIO_MIXERS.acquire(handle).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VAR_FILE_INFO_TRANSLATION_W, build_file_description_key_w};
+
+    #[test]
+    fn stack_utf16_version_keys_match_utf16_literals() {
+        let expected_trans: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+        assert_eq!(VAR_FILE_INFO_TRANSLATION_W.as_slice(), expected_trans);
+
+        let expected_desc: Vec<u16> = "\\StringFileInfo\\040904b0\\FileDescription\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            build_file_description_key_w(0x0409, 0x04B0).as_slice(),
+            expected_desc
+        );
+    }
 }

@@ -14,9 +14,9 @@ use tokio::runtime::{Builder, Runtime};
 use vnotch_core::VnCoreError;
 
 #[cfg(feature = "ffi-exports")]
-const IO_WORKER_THREADS: usize = 4;
+const IO_WORKER_THREADS: usize = 2;
 #[cfg(feature = "ffi-exports")]
-const IO_MAX_BLOCKING_THREADS: usize = 128;
+const IO_MAX_BLOCKING_THREADS: usize = 32;
 #[cfg(feature = "ffi-exports")]
 const IO_KEEP_ALIVE_SECS: u64 = 10;
 #[cfg(feature = "ffi-exports")]

@@ -226,7 +226,17 @@ pub fn clamp_capture_origin(
 /// Computes rim width in physical pixels (`LiquidGlassController.ComputeRimWidth`).
 #[must_use]
 pub fn compute_rim_width(normalized_radius: f64, output_scale: f64, min_half: f64) -> f64 {
-    (normalized_radius.clamp(0.02, 0.95) * 100.0 * output_scale).clamp(3.0, min_half)
+    let safe_half = if min_half.is_finite() {
+        min_half.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_scale = if output_scale.is_finite() {
+        output_scale.max(0.0)
+    } else {
+        1.0
+    };
+    safe_half.min((normalized_radius.clamp(0.02, 0.95) * 100.0 * safe_scale).max(3.0))
 }
 
 /// Evaluates the edge lens optical profile (`LiquidGlassController.LensProfile`).
@@ -487,6 +497,15 @@ mod tests {
         assert!(!is_gpu_geometry_valid(98.0, 40.0, 100.0, 40.0));
         assert_eq!(grow_pixel_buffer_capacity(0, 100), 4096);
         assert_eq!(grow_pixel_buffer_capacity(100_000, 101_000), 125_000);
+    }
+
+    #[test]
+    fn compute_rim_width_handles_small_zero_and_nan_min_half() {
+        assert!((compute_rim_width(0.25, 1.0, 1.5) - 1.5).abs() < 1e-12);
+        assert!((compute_rim_width(0.25, 1.0, 0.0) - 0.0).abs() < 1e-12);
+        assert!((compute_rim_width(0.25, 1.0, f64::NAN) - 0.0).abs() < 1e-12);
+        assert!((compute_rim_width(0.25, f64::NAN, 50.0) - 25.0).abs() < 1e-12);
+        assert!((compute_rim_width(f64::NAN, 1.0, 50.0) - 3.0).abs() < 1e-12);
     }
 
     proptest! {

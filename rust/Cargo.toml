@@ -3,12 +3,13 @@ resolver = "2"
 members = [
     "crates/vnotch-core",
     "crates/vnotch-ffi",
+    "crates/vnotch-app",
     "crates/vnotch-uninstall",
     "crates/vnotch-bench",
 ]
 
 [workspace.package]
-version = "2.6.1"
+version = "2.7.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -41,8 +42,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",
-    "Win32_Devices_HumanInterfaceDevice",
-    "Win32_UI_Input_XboxController",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
@@ -83,6 +82,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 windows = { version = "0.62", features = [
     "ApplicationModel",
+    "Data_Xml_Dom",
     "Devices_Enumeration",
     "Devices_Radios",
     "Devices_Bluetooth",
@@ -100,6 +100,7 @@ windows = { version = "0.62", features = [
     "Media_MediaProperties",
     "Security_Authorization_AppCapabilityAccess",
     "Storage_Streams",
+    "System",
     "UI_Notifications",
     "UI_Notifications_Management",
     "Win32_Devices_FunctionDiscovery",
@@ -129,6 +130,7 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Notifications",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
@@ -172,10 +174,65 @@ debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "unwind" # MANDATORY: vnotch-ffi uses std::panic::catch_unwind at every extern "C" boundary
 strip = "symbols"
+
+# Optimize cold third-party dependencies and the one-shot uninstaller for size,
+# use opt-level = "s" on vnotch-ffi (keeps vectorization/AVX2 intrinsics intact
+# while curbing Win32/COM/HTTP host code bloat), and keep vnotch-app, vnotch-core,
+# and hot search/concurrency/codec dependencies at opt-level = 3 for full FPS/DSP.
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.vnotch-ffi]
+opt-level = "s"
+
+[profile.release.package.vnotch-uninstall]
+opt-level = "z"
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.rayon]
+opt-level = 3
+
+[profile.release.package.rayon-core]
+opt-level = 3
+
+[profile.release.package.parking_lot]
+opt-level = 3
+
+[profile.release.package.parking_lot_core]
+opt-level = 3
+
+[profile.release.package.crossbeam-channel]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
 
 [profile.bench]
 opt-level = 3
@@ -184,12 +241,18 @@ codegen-units = 1
 
 [profile.dev-fast]
 inherits = "dev"
-opt-level = 1
+incremental = true
+opt-level = 2
 debug = 0
+debug-assertions = false
+overflow-checks = false
 lto = false
 codegen-units = 256
 
 [profile.dev-fast.package."*"]
+opt-level = 2
+
+[profile.dev-fast.package.vnotch-core]
 opt-level = 2
 
 [patch.crates-io]

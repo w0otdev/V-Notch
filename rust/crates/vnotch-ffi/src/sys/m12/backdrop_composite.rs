@@ -261,6 +261,7 @@ struct Scratch {
     overlay_checks: Vec<OverlayCheck>,
     printed_layers: Vec<PrintedLayer>,
     live_windows: Vec<LiveWindow>,
+    enum_state: Option<LayerEnumState>,
     async_legacy_refresh: bool,
 }
 
@@ -809,25 +810,45 @@ fn compose_with_screen(
         return false;
     }
     prune_compose_caches(scratch);
+    let mut state = scratch
+        .enum_state
+        .take()
+        .unwrap_or_else(|| LayerEnumState::new(area, false));
+    let ok = compose_layer_passes(
+        scratch,
+        &mut state,
+        (screen, area, width, height),
+        (out, out_metrics),
+    );
+    scratch.enum_state = Some(state);
+    ok
+}
+
+fn compose_layer_passes(
+    scratch: &mut Scratch,
+    state: &mut LayerEnumState,
+    (screen, area, width, height): (HDC, RECT, i32, i32),
+    (out, out_metrics): (&mut Vec<u32>, &mut ComposeMetrics),
+) -> bool {
     let mut had_full_print = false;
     for _ in 0..=(MAX_WINDOWS * 2) {
         let mut metrics = ComposeMetrics {
             any_full_print: had_full_print,
             ..ComposeMetrics::new()
         };
-        let mut state = LayerEnumState::new(area, false);
+        state.reset(area);
         state.bad_hwnds.clone_from(&scratch.bad);
         state.overlay_checks.clone_from(&scratch.overlay_checks);
-        collect_layers(&mut state);
+        collect_layers(state);
         DEBUG_INFO[22].store(
             i32::try_from(state.layers.len()).unwrap_or(0),
             Ordering::Relaxed,
         );
-        if !render_layer_stack(scratch, screen, (&mut state, area), &mut metrics) {
+        if !render_layer_stack(scratch, screen, (state, area), &mut metrics) {
             return false;
         }
         had_full_print |= metrics.any_full_print;
-        if state.layers.is_empty() || !retry_mismatched_layer(scratch, screen, area, &state) {
+        if state.layers.is_empty() || !retry_mismatched_layer(scratch, screen, area, state) {
             *out_metrics = metrics;
             out.resize(usize::try_from(width * height).unwrap_or(0), 0);
             for (d, s) in out.iter_mut().zip(scratch.target.as_slice()) {
@@ -952,6 +973,10 @@ fn compute_wallpaper_rect(area: RECT) -> RECT {
     }
 }
 
+fn layer_needs_full_print(layer: &WindowLayer, full_content: &[isize]) -> bool {
+    layer.live_wallpaper || full_content.contains(&layer.hwnd)
+}
+
 fn composite_window_layer(
     scratch: &mut Scratch,
     screen: HDC,
@@ -964,7 +989,7 @@ fn composite_window_layer(
     let Some((hit, hw, hh)) = validate_layer_hit(layer, area) else {
         return false;
     };
-    let needs_full = scratch.full_content.contains(&layer.hwnd);
+    let needs_full = layer_needs_full_print(layer, &scratch.full_content);
     if let Some(region) = scratch.window_capture.read_window(
         layer.hwnd,
         (
@@ -1233,6 +1258,40 @@ fn try_serve_printed_cache(
     None
 }
 
+struct AsyncPrintJob {
+    worker_job: Arc<AsyncRefresh>,
+    layer: WindowLayer,
+    hit: RECT,
+    needs_full: bool,
+}
+
+fn print_worker_tx() -> Option<&'static crossbeam_channel::Sender<AsyncPrintJob>> {
+    const PRINT_WORKER_COUNT: usize = 2;
+    static TX: OnceLock<Option<crossbeam_channel::Sender<AsyncPrintJob>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = crossbeam_channel::bounded::<AsyncPrintJob>(MAX_WINDOWS);
+        let mut spawned = 0_usize;
+        // Two bounded MPMC workers ensure a single hung legacy PrintWindow call cannot stall all refreshes.
+        for idx in 0..PRINT_WORKER_COUNT {
+            let worker_rx = rx.clone();
+            if std::thread::Builder::new()
+                .name(format!("VNotchPrint-{idx}"))
+                .spawn(move || {
+                    let mut temp = Scratch::default();
+                    while let Ok(job) = worker_rx.recv() {
+                        run_async_print_worker(&mut temp, &job);
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        (spawned > 0).then_some(tx)
+    })
+    .as_ref()
+}
+
 fn spawn_async_print_refresh(
     entry: &mut PrintedLayer,
     layer: WindowLayer,
@@ -1251,25 +1310,23 @@ fn spawn_async_print_refresh(
         done: AtomicBool::new(false),
         result: Mutex::new(None),
     });
-    let worker_job = Arc::clone(&job);
-    if std::thread::Builder::new()
-        .name("VNotchPrint".into())
-        .spawn(move || run_async_print_worker(&worker_job, layer, hit, needs_full))
+    let queued = print_worker_tx().is_some_and(|tx| {
+        tx.try_send(AsyncPrintJob {
+            worker_job: Arc::clone(&job),
+            layer,
+            hit,
+            needs_full,
+        })
         .is_ok()
-    {
+    });
+    if queued {
         entry.refresh = Some(job);
     } else {
         PENDING_LEGACY_REFRESHES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-fn run_async_print_worker(
-    worker_job: &AsyncRefresh,
-    layer: WindowLayer,
-    hit: RECT,
-    needs_full: bool,
-) {
-    let mut temp = Scratch::default();
+fn run_async_print_worker(temp: &mut Scratch, job: &AsyncPrintJob) {
     // SAFETY: acquires desktop screen DC on this helper thread.
     let screen = unsafe { GetDC(core::ptr::null_mut()) };
     let mut res = AsyncRefreshResult {
@@ -1280,11 +1337,16 @@ fn run_async_print_worker(
     };
     if !screen.is_null() {
         let mut ignored = ComposeMetrics::new();
-        if temp
-            .window
-            .ensure(screen, hit.right - hit.left, hit.bottom - hit.top)
-            && perform_print_capture(&mut temp, screen, (&layer, hit, needs_full), &mut ignored)
-        {
+        if temp.window.ensure(
+            screen,
+            job.hit.right - job.hit.left,
+            job.hit.bottom - job.hit.top,
+        ) && perform_print_capture(
+            temp,
+            screen,
+            (&job.layer, job.hit, job.needs_full),
+            &mut ignored,
+        ) {
             res = AsyncRefreshResult {
                 ok: true,
                 full: ignored.any_full_print,
@@ -1297,8 +1359,8 @@ fn run_async_print_worker(
             let _ = ReleaseDC(core::ptr::null_mut(), screen);
         }
     }
-    *worker_job.result.lock() = Some(res);
-    worker_job.done.store(true, Ordering::Release);
+    *job.worker_job.result.lock() = Some(res);
+    job.worker_job.done.store(true, Ordering::Release);
     PENDING_LEGACY_REFRESHES.fetch_sub(1, Ordering::Relaxed);
 }
 
@@ -1645,7 +1707,7 @@ fn collect_sample_bounds(area: RECT, state: &LayerEnumState, scratch: &Scratch) 
 }
 
 fn is_layer_verified(layer: &WindowLayer, live_overlay: bool, scratch: &Scratch) -> bool {
-    if layer.from_wgc {
+    if layer.from_wgc || layer.live_wallpaper {
         return true;
     }
     if live_overlay {
@@ -1869,5 +1931,33 @@ mod tests {
         assert!(!update_live_capture(&mut live, 101, (7, 8), (false, 3_000)));
         assert!(!update_live_capture(&mut live, 202, (7, 8), (true, 1_000)));
         assert!(!update_live_capture(&mut live, 202, (7, 8), (false, 3_001)));
+    }
+
+    #[test]
+    fn live_wallpaper_layer_forces_full_print_and_stays_verified() {
+        let scratch = Scratch::default();
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let wallpaper = WindowLayer {
+            hwnd: 0x1025E,
+            window: rect,
+            visible: rect,
+            from_wgc: false,
+            live_wallpaper: true,
+            pid: 7320,
+            thread: 1,
+        };
+        assert!(layer_needs_full_print(&wallpaper, &scratch.full_content));
+        assert!(is_layer_verified(&wallpaper, false, &scratch));
+        let normal = WindowLayer {
+            live_wallpaper: false,
+            ..wallpaper
+        };
+        assert!(!layer_needs_full_print(&normal, &scratch.full_content));
+        assert!(!is_layer_verified(&normal, false, &scratch));
     }
 }

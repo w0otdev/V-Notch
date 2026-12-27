@@ -2,21 +2,15 @@
 param(
     [switch]$Full,
     [string]$BaseRef,
-    [Parameter(HelpMessage = 'Reuse the previous pre-push build in artifacts/pre-push.')]
+    [Parameter(HelpMessage = 'Skip formatting/clippy checks and run tests only.')]
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRoot = Split-Path $PSScriptRoot -Parent
-# Publish and coverage builds can remove each other's PDBs when they share obj/bin.
-# Keep the complete validation graph separate,
-# and use the same paths for restore, build, and --no-build test execution.
 $validationArtifacts = Join-Path $repoRoot 'artifacts/pre-push'
 $validationLock = $null
-$validationArguments = @(
-    "-p:ArtifactsPath=$validationArtifacts"
-)
 Push-Location $repoRoot
 
 try {
@@ -84,7 +78,7 @@ try {
         'TERMS_OF_SERVICE.md', 'TERMS_OF_SERVICE_VI.md', 'THIRD_PARTY_NOTICES.md',
         'docs/PRIVACY_POLICY.md', 'docs/PRIVACY_POLICY_VI.md',
         'docs/TERMS_OF_SERVICE.md', 'docs/TERMS_OF_SERVICE_VI.md',
-        'docs/THIRD_PARTY_NOTICES.md', 'docs/licenses/Hardcodet.NotifyIcon.Wpf-MIT.txt'
+        'docs/THIRD_PARTY_NOTICES.md'
     )
     $nonPackagedDocs = @('README.md', 'README_VI.md', 'CONTRIBUTING.md', 'GLOBAL_RELEASE_AUDIT.md', 'DEVOPS_PIPELINE_AUDIT.md')
 
@@ -104,23 +98,26 @@ try {
     $configuredPython = & git config --get vnotch.python
     $candidates = if ($configuredPython) { $configuredPython } else { 'python', 'python3', 'py' }
     $python = $null
+    $pythonArgs = @()
     foreach ($candidate in $candidates) {
         $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
         if (-not $command) { continue }
-        $pythonArgs = @()
-        if ($candidate -eq 'py') { $pythonArgs = @('-3') }
+        $candidateArgs = @()
+        if ($candidate -eq 'py') { $candidateArgs = @('-3') }
         # Windows Store aliases can resolve successfully and still exit 9009.
         try {
-            & $command @pythonArgs -c 'import sys; sys.exit(sys.version_info.major != 3)' 2>$null
-            if ($LASTEXITCODE -eq 0) { $python = $command; break }
+            & $command @candidateArgs -c 'import sys; sys.exit(sys.version_info.major != 3)' 2>$null
+            if ($LASTEXITCODE -eq 0) { $python = $command; $pythonArgs = $candidateArgs; break }
         } catch { continue }
     }
     if (-not $python) {
         throw 'A working Python 3 is required. Install it on PATH or run git config --local vnotch.python "<path to python executable>".'
     }
+
     Invoke-Step 'Validate locales (Tools/validate_locales.py)' {
         & $python @pythonArgs Tools/validate_locales.py
     }
+
     if ($Full -or (@($changed | Where-Object { $_ -like '.github/*' }).Count -gt 0)) {
         Invoke-Step 'Run pipeline gate Python tests' {
             & $python @pythonArgs -m unittest discover -s .github/scripts -p 'test_*.py'
@@ -133,12 +130,7 @@ try {
         }
     }
 
-    $needsLockedRestore = $Full -or (@($changed | Where-Object {
-        $_ -like '*.csproj' -or $_ -like '*packages.lock.json' -or $_ -like 'Directory.*.props' -or $_ -eq 'global.json'
-    }).Count -gt 0)
-
-    # Keep ownership through --no-build tests, which load DLLs from this directory.
-    # The OS releases the handle even if a hook is interrupted.
+    # Serialize concurrent pre-push hooks so cargo target locks never contend silently.
     [void][IO.Directory]::CreateDirectory($validationArtifacts)
     $lockPath = Join-Path $validationArtifacts '.validation.lock'
     $reportedWait = $false
@@ -146,7 +138,6 @@ try {
         try {
             $validationLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
         } catch [IO.IOException] {
-            # EAGAIN on Unix, sharing/lock violation on Windows.
             if (($_.Exception.HResult -band 0xffff) -notin 11, 32, 33) { throw }
             if (-not $reportedWait) {
                 Write-Host 'Waiting for the other pre-push check to finish...'
@@ -156,72 +147,49 @@ try {
         }
     }
 
-    if ($needsLockedRestore) {
-        Invoke-Step 'Restore solution (--locked-mode)' {
-            & dotnet restore V-Notch.sln --locked-mode -nologo -v:q @validationArguments
-        }
-    }
+    $manifestPath = 'rust/Cargo.toml'
 
     if (-not $SkipBuild) {
-        # A standalone dotnet test can also be using this checkout's cached build.
-        $testBin = (Join-Path $validationArtifacts 'bin/VNotch.Tests') + [IO.Path]::DirectorySeparatorChar
-        foreach ($testHostProcess in @(Get-Process -Name testhost -ErrorAction SilentlyContinue)) {
-            $testHostPath = $testHostProcess.Path
-            if ($testHostPath -and $testHostPath.StartsWith($testBin, [StringComparison]::OrdinalIgnoreCase)) {
-                Write-Host "Waiting for testhost ($($testHostProcess.Id)) to release the pre-push build..."
-                $testHostProcess.WaitForExit()
-            }
+        Invoke-Step 'Check Rust formatting (cargo fmt --check)' {
+            & cargo fmt --manifest-path $manifestPath --all -- --check
         }
-        Invoke-Step 'Build Release (-warnaserror)' {
-            & dotnet build V-Notch.sln --configuration Release -warnaserror -nologo -v:q -clp:NoSummary -m @validationArguments
+        Invoke-Step 'Lint Rust workspace (cargo clippy -D warnings)' {
+            & cargo clippy --manifest-path $manifestPath --workspace --all-targets -- -D warnings
         }
     }
 
     if ($Full) {
-        Invoke-Step 'Run full non-desktop test suite' {
-            & dotnet test Tests/VNotch.Tests.csproj --configuration Release --no-build --no-restore @validationArguments `
-                --filter 'Category!=DesktopIntegration' --blame-hang-timeout 60s --logger 'console;verbosity=minimal'
+        Invoke-Step 'Run full Rust workspace test suite' {
+            & cargo test --manifest-path $manifestPath --workspace
         }
     } else {
-        $allTestFiles = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'Tests') -Filter '*Tests.cs' -File)
-        $matchedClasses = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-
+        $crates = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $runWorkspace = $false
         foreach ($path in $changed) {
-            if ($path -match '^Tests/([^/]+)\.cs$') {
-                $stem = $Matches[1]
-                if ($stem -match 'Tests$') {
-                    [void]$matchedClasses.Add($stem)
-                }
+            if ($path -match '^rust/crates/([^/]+)/') {
+                [void]$crates.Add($Matches[1])
                 continue
             }
-
-            if ($path -notmatch '\.(cs|xaml|cpp|h)$') { continue }
-
-            $fileName = [IO.Path]::GetFileName($path)
-            $base = $fileName -replace '\.(xaml\.cs|xaml|cs|cpp|h)$', ''
-            if ($base.Length -lt 4) { continue }
-
-            $shortStem = $base -replace '(?:Service|Helper|ViewModel|Control|Window|Module|Provider|Manager|Controller|Policy|Pipeline|Cache|Native)$', ''
-            foreach ($testFile in $allTestFiles) {
-                $testBase = [IO.Path]::GetFileNameWithoutExtension($testFile.Name)
-                if ($testBase.IndexOf($base, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                    ($shortStem.Length -ge 5 -and $testBase.IndexOf($shortStem, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
-                    [void]$matchedClasses.Add($testBase)
-                }
+            if ($path -in @('rust/Cargo.toml', 'rust/Cargo.lock', 'app.manifest') -or
+                $path -like 'Locales/*' -or $path -like 'Assets/*' -or
+                $path -like 'Security/*' -or $path -like 'Tests/golden/*') {
+                $runWorkspace = $true
             }
         }
 
-        if ($matchedClasses.Count -gt 0) {
-            $selected = @($matchedClasses | Sort-Object | Select-Object -First 30)
-            $classFilter = ($selected | ForEach-Object { "FullyQualifiedName~.$_." }) -join '|'
-            $filter = "Category!=DesktopIntegration&($classFilter)"
-            Write-Host ("Matched {0} test class(es): {1}" -f $selected.Count, ($selected -join ', '))
-            Invoke-Step 'Run affected unit tests' {
-                & dotnet test Tests/VNotch.Tests.csproj --configuration Release --no-build --no-restore @validationArguments `
-                    --filter $filter --blame-hang-timeout 60s --logger 'console;verbosity=minimal'
+        if ($runWorkspace) {
+            Invoke-Step 'Run affected Rust workspace tests' {
+                & cargo test --manifest-path $manifestPath --workspace
+            }
+        } elseif ($crates.Count -gt 0) {
+            $selected = @($crates | Sort-Object)
+            Write-Host ("Matched {0} Rust crate(s): {1}" -f $selected.Count, ($selected -join ', '))
+            $packageArgs = @(foreach ($crate in $selected) { '-p'; $crate })
+            Invoke-Step 'Run affected Rust crate tests' {
+                & cargo test --manifest-path $manifestPath @packageArgs
             }
         } else {
-            Write-Host 'No directly matching *Tests.cs for changed files; build + locale gates passed.' -ForegroundColor Yellow
+            Write-Host 'No directly matching Rust crate for changed files; fmt, clippy & locale gates passed.' -ForegroundColor Yellow
             Write-Host 'Tip: run "pwsh Tools/Test-PrePush.ps1 -Full" when touching shared core infrastructure.' -ForegroundColor DarkGray
         }
     }

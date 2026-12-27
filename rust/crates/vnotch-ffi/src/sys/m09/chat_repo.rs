@@ -88,6 +88,7 @@ impl ChatRepoActor {
 
         let handle = thread::Builder::new()
             .name("vn-chat-actor".to_owned())
+            .stack_size(512 * 1024)
             .spawn(move || actor_loop(store, &worker_queue, worker_events.as_ref(), rx))
             .map_err(|e| VnCoreError::Failure(format!("chat actor spawn failed: {e}")))?;
 

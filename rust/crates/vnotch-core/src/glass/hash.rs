@@ -28,13 +28,6 @@ fn read_u64_le(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-#[inline]
-fn read_u32_le(bytes: &[u8]) -> u32 {
-    let mut buf = [0u8; 4];
-    buf.copy_from_slice(bytes);
-    u32::from_le_bytes(buf)
-}
-
 struct Hash64State {
     acc_lo0: [u64; 4],
     acc_hi0: [u64; 4],
@@ -66,33 +59,46 @@ impl Hash64State {
         }
     }
 
-    fn step(&mut self, chunk: &[u8; 64]) {
-        for lane in 0..4 {
-            let v0 = read_u64_le(&chunk[lane * 8..lane * 8 + 8]);
-            let x0 = v0 ^ self.idx_vec[lane];
-            self.idx_vec[lane] = self.idx_vec[lane].wrapping_add(K_IDX_PRIME);
-            let v1 = read_u64_le(&chunk[32 + lane * 8..32 + lane * 8 + 8]);
-            let x1 = v1 ^ self.idx_vec[lane];
-            self.idx_vec[lane] = self.idx_vec[lane].wrapping_add(K_IDX_PRIME);
+    #[inline]
+    fn mix_word(acc_lo: &mut u64, acc_hi: &mut u64, word: u64, idx: u64) {
+        let x = word ^ idx;
+        let p_lo = (x & 0xFFFF_FFFF).wrapping_mul(MULT_LO);
+        let p_hi = (x >> 32).wrapping_mul(MULT_HI);
+        *acc_lo = (*acc_lo ^ word.wrapping_add(p_hi))
+            .rotate_left(31)
+            .wrapping_add(p_lo);
+        *acc_hi = (*acc_hi ^ x.wrapping_add(p_lo))
+            .rotate_left(27)
+            .wrapping_add(p_hi);
+    }
 
-            let p0_lo = (x0 & 0xFFFF_FFFF).wrapping_mul(MULT_LO);
-            let p0_hi = (x0 >> 32).wrapping_mul(MULT_HI);
-            let p1_lo = (x1 & 0xFFFF_FFFF).wrapping_mul(MULT_LO);
-            let p1_hi = (x1 >> 32).wrapping_mul(MULT_HI);
-
-            self.acc_lo0[lane] = (self.acc_lo0[lane] ^ v0.wrapping_add(p0_hi))
-                .rotate_left(31)
-                .wrapping_add(p0_lo);
-            self.acc_hi0[lane] = (self.acc_hi0[lane] ^ x0.wrapping_add(p0_lo))
-                .rotate_left(27)
-                .wrapping_add(p0_hi);
-            self.acc_lo1[lane] = (self.acc_lo1[lane] ^ v1.wrapping_add(p1_hi))
-                .rotate_left(31)
-                .wrapping_add(p1_lo);
-            self.acc_hi1[lane] = (self.acc_hi1[lane] ^ x1.wrapping_add(p1_lo))
-                .rotate_left(27)
-                .wrapping_add(p1_hi);
+    fn process_chunks(&mut self, chunks: &[[u8; 64]]) {
+        let (mut acc_lo0, mut acc_hi0) = (self.acc_lo0, self.acc_hi0);
+        let (mut acc_lo1, mut acc_hi1) = (self.acc_lo1, self.acc_hi1);
+        let mut idx_vec = self.idx_vec;
+        for chunk in chunks {
+            let (words, _) = chunk.as_chunks::<8>();
+            for lane in 0..4 {
+                let idx0 = idx_vec[lane];
+                let idx1 = idx0.wrapping_add(K_IDX_PRIME);
+                idx_vec[lane] = idx1.wrapping_add(K_IDX_PRIME);
+                Self::mix_word(
+                    &mut acc_lo0[lane],
+                    &mut acc_hi0[lane],
+                    u64::from_le_bytes(words[lane]),
+                    idx0,
+                );
+                Self::mix_word(
+                    &mut acc_lo1[lane],
+                    &mut acc_hi1[lane],
+                    u64::from_le_bytes(words[4 + lane]),
+                    idx1,
+                );
+            }
         }
+        (self.acc_lo0, self.acc_hi0) = (acc_lo0, acc_hi0);
+        (self.acc_lo1, self.acc_hi1) = (acc_lo1, acc_hi1);
+        self.idx_vec = idx_vec;
     }
 
     fn fold(&self) -> (u64, u64) {
@@ -133,9 +139,7 @@ pub fn frame_hash_128(data: &[u8]) -> (u64, u64) {
     if data.len() >= 64 {
         let mut state = Hash64State::new(lo, hi);
         let (chunks, rem) = data.as_chunks::<64>();
-        for chunk in chunks {
-            state.step(chunk);
-        }
+        state.process_chunks(chunks);
         offset = data.len() - rem.len();
         (lo, hi) = state.fold();
     }
@@ -172,25 +176,49 @@ fn hash_tail_words_and_bytes(
     (lo, hi)
 }
 
-fn hash_fingerprint_row(row: &[u8], cols_px: usize, step: usize, lanes: &mut [u64; 4]) {
-    let words = row.len() >> 3;
+#[inline]
+fn hash_fingerprint_words_strided(words: &[[u8; 8]], step: usize, lanes: &mut [u64; 4]) {
+    let [mut l0, mut l1, mut l2, mut l3] = *lanes;
+    let word_count = words.len();
+    let (step2, step3, step4) = (step * 2, step * 3, step * 4);
     let mut idx = 0usize;
-    while idx + 3 * step < words {
-        lanes[0] = (lanes[0] ^ read_u64_le(&row[idx * 8..idx * 8 + 8])).wrapping_mul(FNV_PRIME);
-        lanes[1] = (lanes[1] ^ read_u64_le(&row[(idx + step) * 8..(idx + step) * 8 + 8]))
-            .wrapping_mul(FNV_PRIME);
-        lanes[2] = (lanes[2] ^ read_u64_le(&row[(idx + 2 * step) * 8..(idx + 2 * step) * 8 + 8]))
-            .wrapping_mul(FNV_PRIME);
-        lanes[3] = (lanes[3] ^ read_u64_le(&row[(idx + 3 * step) * 8..(idx + 3 * step) * 8 + 8]))
-            .wrapping_mul(FNV_PRIME);
-        idx += 4 * step;
+    while idx + step3 < word_count {
+        l0 = (l0 ^ u64::from_le_bytes(words[idx])).wrapping_mul(FNV_PRIME);
+        l1 = (l1 ^ u64::from_le_bytes(words[idx + step])).wrapping_mul(FNV_PRIME);
+        l2 = (l2 ^ u64::from_le_bytes(words[idx + step2])).wrapping_mul(FNV_PRIME);
+        l3 = (l3 ^ u64::from_le_bytes(words[idx + step3])).wrapping_mul(FNV_PRIME);
+        idx += step4;
     }
-    while idx < words {
-        lanes[0] = (lanes[0] ^ read_u64_le(&row[idx * 8..idx * 8 + 8])).wrapping_mul(FNV_PRIME);
+    while idx < word_count {
+        l0 = (l0 ^ u64::from_le_bytes(words[idx])).wrapping_mul(FNV_PRIME);
         idx += step;
     }
-    if (cols_px & 1) != 0 {
-        let tail = read_u32_le(&row[(cols_px - 1) * 4..(cols_px - 1) * 4 + 4]);
+    *lanes = [l0, l1, l2, l3];
+}
+
+#[inline]
+fn hash_fingerprint_row(row: &[u8], cols_px: usize, step: usize, lanes: &mut [u64; 4]) {
+    let (words, rem) = row.as_chunks::<8>();
+    if step == 1 {
+        let [mut l0, mut l1, mut l2, mut l3] = *lanes;
+        let (quads, tail) = words.as_chunks::<4>();
+        for q in quads {
+            l0 = (l0 ^ u64::from_le_bytes(q[0])).wrapping_mul(FNV_PRIME);
+            l1 = (l1 ^ u64::from_le_bytes(q[1])).wrapping_mul(FNV_PRIME);
+            l2 = (l2 ^ u64::from_le_bytes(q[2])).wrapping_mul(FNV_PRIME);
+            l3 = (l3 ^ u64::from_le_bytes(q[3])).wrapping_mul(FNV_PRIME);
+        }
+        for w in tail {
+            l0 = (l0 ^ u64::from_le_bytes(*w)).wrapping_mul(FNV_PRIME);
+        }
+        *lanes = [l0, l1, l2, l3];
+    } else {
+        hash_fingerprint_words_strided(words, step, lanes);
+    }
+    if (cols_px & 1) != 0
+        && let [b0, b1, b2, b3] = *rem
+    {
+        let tail = u32::from_le_bytes([b0, b1, b2, b3]);
         lanes[3] = (lanes[3] ^ u64::from(tail)).wrapping_mul(FNV_PRIME);
     }
 }

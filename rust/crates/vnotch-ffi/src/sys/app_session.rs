@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use vnotch_core::VnCoreError;
 use vnotch_core::i18n::LocaleService;
 use vnotch_core::seam::FileReparseInspector;
+use vnotch_core::security::paths::validate_delete_path;
 use vnotch_core::setup::APP_NAME;
 use vnotch_core::setup::install::{
     InstallRequest, SetupInstallHost, SetupInstallOptions, SetupInstallOutcome, SetupProgress,
@@ -29,7 +30,7 @@ use super::setup_fs::{
 use super::setup_reg::{configure_startup, register_uninstall};
 use super::setup_shell::{create_shortcuts, stop_running_vnotch_instances};
 
-const EVENT_QUEUE_CAPACITY: usize = 4096;
+const EVENT_QUEUE_CAPACITY: usize = 256;
 const PREWARM_DELAY_MS: u64 = 1200;
 
 /// Optional JSON configuration passed to `vn_session_create`.
@@ -143,7 +144,9 @@ impl AppSession {
             install_jobs: Arc::new(Mutex::new(HashMap::new())),
             next_job_id: AtomicU64::new(1),
             locale_service,
-            app_version: cfg.app_version.unwrap_or_else(|| "2.6.1".to_owned()),
+            app_version: cfg
+                .app_version
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
         })
     }
 
@@ -256,39 +259,35 @@ struct InstallJobRun<'a> {
 
 static RECOVERY_NONCE: AtomicU64 = AtomicU64::new(1);
 
-fn allocate_unique_recovery_dir(temp_root: &Path, job_id: u64) -> PathBuf {
+fn allocate_unique_recovery_dir(temp_root: &Path, job_id: u64) -> Result<PathBuf, VnCoreError> {
+    validate_delete_path(temp_root, &[], &Win32ReparseInspector)?;
     let base = temp_root.join(APP_NAME);
-    let _ = std::fs::create_dir_all(&base);
+    validate_delete_path(&base, &[], &Win32ReparseInspector)?;
+    std::fs::create_dir_all(&base).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    validate_delete_path(&base, &[], &Win32ReparseInspector)?;
     let pid = std::process::id();
     let epoch_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    loop {
+    for _ in 0..64 {
         let seq = RECOVERY_NONCE.fetch_add(1, Ordering::Relaxed);
         let candidate = base.join(format!("job-{job_id}-{pid}-{epoch_ms}-{seq}.recovery"));
-        if std::fs::create_dir(&candidate).is_ok() || !base.is_dir() {
-            return candidate;
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(VnCoreError::Failure(e.to_string())),
         }
     }
+    Err(VnCoreError::Failure(
+        "Failed to allocate unique recovery directory".to_owned(),
+    ))
 }
 
-fn run_install_job_blocking(run: &InstallJobRun<'_>) {
-    let folders = query_known_setup_folders();
-    let recovery_dir = allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id);
-    let _lease = super::app_file_cleanup::CleanupLease::acquire(&recovery_dir);
-    let combined_cancel = AtomicBool::new(
-        run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire),
-    );
-    let mut host = Win32InstallHost {
-        roaming_app_data: folders.roaming_app_data,
-        app_version: run.app_version.to_owned(),
-    };
-    let req = InstallRequest {
-        options: run.options,
-        recovery_dir: &recovery_dir,
-        cancel: Some(&combined_cancel),
-    };
-    let res = execute_install(&req, &mut host, &mut |progress: SetupProgress| {
+fn forward_install_progress<'a>(
+    run: &'a InstallJobRun<'_>,
+    combined_cancel: &'a AtomicBool,
+) -> impl FnMut(SetupProgress) + 'a {
+    move |progress: SetupProgress| {
         if run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire) {
             combined_cancel.store(true, Ordering::Release);
         }
@@ -301,7 +300,40 @@ fn run_install_job_blocking(run: &InstallJobRun<'_>) {
             total_steps: progress.total_steps,
             is_indeterminate: progress.is_indeterminate,
         });
-    });
+    }
+}
+
+fn run_install_job_blocking(run: &InstallJobRun<'_>) {
+    let folders = query_known_setup_folders();
+    let recovery_dir = match allocate_unique_recovery_dir(Path::new(&folders.temp_dir), run.job_id)
+    {
+        Ok(dir) => dir,
+        Err(err) => {
+            push_install_outcome(run.job_id, Err(err), run.queue);
+            return;
+        }
+    };
+    let _lease = match super::app_file_cleanup::CleanupLease::acquire(&recovery_dir) {
+        Ok(lease) => lease,
+        Err(err) => {
+            push_install_outcome(run.job_id, Err(err), run.queue);
+            return;
+        }
+    };
+    let combined_cancel = AtomicBool::new(
+        run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire),
+    );
+    let mut host = Win32InstallHost {
+        roaming_app_data: folders.roaming_app_data,
+        app_version: run.app_version.to_owned(),
+    };
+    let req = InstallRequest {
+        options: run.options,
+        recovery_dir: &recovery_dir,
+        cancel: Some(&combined_cancel),
+    };
+    let mut on_progress = forward_install_progress(run, &combined_cancel);
+    let res = execute_install(&req, &mut host, &mut on_progress);
     push_install_outcome(run.job_id, res, run.queue);
 }
 
@@ -393,8 +425,8 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn allocate_unique_recovery_dir_never_collides_across_same_job_id() {
         let temp_root = std::env::temp_dir().join(format!("vnotch-rec-{}", std::process::id()));
-        let first = allocate_unique_recovery_dir(&temp_root, 1);
-        let second = allocate_unique_recovery_dir(&temp_root, 1);
+        let first = allocate_unique_recovery_dir(&temp_root, 1).unwrap();
+        let second = allocate_unique_recovery_dir(&temp_root, 1).unwrap();
         assert_ne!(first, second);
         assert!(first.is_dir());
         assert!(second.is_dir());

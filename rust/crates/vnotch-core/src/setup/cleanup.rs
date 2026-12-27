@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::VnCoreError;
 use crate::seam::FileReparseInspector;
-use crate::security::paths::{SafeDeleteMode, is_reparse_point_attr, safe_delete_path};
+use crate::security::paths::{
+    SafeDeleteMode, is_directory_attr, is_reparse_point_attr, safe_delete_path,
+};
 
 use super::manifest::read_manifest_from_dir;
 use super::paths::validate_directory;
@@ -24,6 +26,20 @@ pub trait AtomicVerifyDeleter: Send + Sync {
     /// # Errors
     /// Returns [`VnCoreError`] on sharing violation, blocked reparse point, or OS failure.
     fn verify_and_delete(&self, path: &Path, expected_sha256: &str) -> Result<bool, VnCoreError>;
+
+    /// Removes one validated empty directory without following reparse points.
+    ///
+    /// Returns `Ok(true)` if removed, `Ok(false)` if absent, or `Err` on failure.
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError`] on blocked reparse point, non-empty directory, or OS failure.
+    fn remove_empty_dir(&self, path: &Path) -> Result<bool, VnCoreError> {
+        match fs::remove_dir(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(VnCoreError::Failure(e.to_string())),
+        }
+    }
 }
 
 /// Single owned file scheduled for verified deletion.
@@ -256,31 +272,51 @@ pub fn remove_installed_app_files(
         safe_delete_path(&manifest_path, SafeDeleteMode::File, &[], inspector)?;
     }
 
-    prune_empty_dirs(&root, &targets, preserved);
+    prune_empty_dirs(&root, &targets, inspector, deleter);
+    if !preserved {
+        let _ = try_remove_safe_empty_dir(&root, inspector, deleter);
+    }
     Ok(preserved)
 }
 
-fn prune_empty_dirs(root: &Path, targets: &[super::manifest::InstalledFile], preserved: bool) {
+fn try_remove_safe_empty_dir(
+    dir: &Path,
+    inspector: &dyn FileReparseInspector,
+    deleter: &dyn AtomicVerifyDeleter,
+) -> bool {
+    let Ok(Some(meta)) = inspector.inspect_entry(dir) else {
+        return false;
+    };
+    if is_reparse_point_attr(meta.attributes) || !is_directory_attr(meta.attributes) {
+        return false;
+    }
+    matches!(deleter.remove_empty_dir(dir), Ok(true))
+}
+
+fn prune_empty_dirs(
+    root: &Path,
+    targets: &[super::manifest::InstalledFile],
+    inspector: &dyn FileReparseInspector,
+    deleter: &dyn AtomicVerifyDeleter,
+) {
     let root_str = root.to_string_lossy();
     for entry in targets {
         let full = root.join(&entry.path);
         let mut parent = full.parent();
         while let Some(dir) = parent {
             let dir_str = dir.to_string_lossy();
-            if !dir_str
-                .get(..root_str.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&root_str))
+            if dir_str.eq_ignore_ascii_case(&root_str)
+                || !dir_str
+                    .get(..root_str.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&root_str))
             {
                 break;
             }
-            if fs::remove_dir(dir).is_err() || dir_str.eq_ignore_ascii_case(&root_str) {
+            if !try_remove_safe_empty_dir(dir, inspector, deleter) {
                 break;
             }
             parent = dir.parent();
         }
-    }
-    if !preserved && root.is_dir() {
-        let _ = fs::remove_dir(root);
     }
 }
 
@@ -560,5 +596,40 @@ mod tests {
         ));
         assert!(is_path_relation_protected(r"C:\App", r"c:\app\data"));
         assert!(!is_path_relation_protected(r"C:\App2", r"c:\app"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn prune_empty_dirs_skips_reparse_directories() {
+        struct ReparseSubdirInspector {
+            blocked: PathBuf,
+        }
+        impl FileReparseInspector for ReparseSubdirInspector {
+            fn inspect_entry(&self, path: &Path) -> Result<Option<FileEntryMeta>, VnCoreError> {
+                if path == self.blocked {
+                    return Ok(Some(FileEntryMeta {
+                        attributes: 0x10 | 0x400,
+                        reparse_tag: 0xA000_0003,
+                    }));
+                }
+                StdInspector.inspect_entry(path)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("vnotch-prune-rep-{}", std::process::id()));
+        let sub = base.join("junction_sub");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sub).unwrap();
+        let inspector = ReparseSubdirInspector {
+            blocked: sub.clone(),
+        };
+        let targets = vec![InstalledFile {
+            path: "junction_sub/a.dll".to_owned(),
+            sha256: "0".repeat(64),
+        }];
+
+        prune_empty_dirs(&base, &targets, &inspector, &StdVerifyDeleter);
+        assert!(sub.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

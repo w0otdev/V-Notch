@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use vnotch_core::spotlight::{
     CachedDirectoryEntry, DIR_CHANGE_RECONCILE_MS, DirChangeProbe, DirectoryCache,
     LOCAL_WALK_ENTRIES_PER_TURN, LOCAL_WALK_MAX_RESULTS, RankerInput, ScanDirContext,
@@ -152,13 +152,6 @@ pub struct LocalWalkOutcome {
 #[derive(Default)]
 pub struct LocalFileSearchSession {
     cancelled: AtomicBool,
-    state: RwLock<LocalWalkOutcomeState>,
-}
-
-#[derive(Default)]
-struct LocalWalkOutcomeState {
-    results: Vec<SpotlightSearchItem>,
-    partial: bool,
 }
 
 impl LocalFileSearchSession {
@@ -173,27 +166,16 @@ impl LocalFileSearchSession {
         self.cancelled.store(true, Ordering::Release);
     }
 
-    /// Runs a synchronous round-robin directory walk and updates session results.
+    /// Runs a synchronous round-robin directory walk.
     #[must_use]
     pub fn run(&self, req: &LocalWalkRequest) -> LocalWalkOutcome {
         if self.cancelled.load(Ordering::Acquire) {
-            let empty = LocalWalkOutcome {
+            return LocalWalkOutcome {
                 items: Vec::new(),
                 partial: false,
             };
-            self.set_results(Vec::new(), false);
-            return empty;
         }
-        self.set_results(Vec::new(), false);
-        let outcome = execute_local_walk(req, &self.cancelled);
-        self.set_results(outcome.items.clone(), outcome.partial);
-        outcome
-    }
-
-    fn set_results(&self, items: Vec<SpotlightSearchItem>, partial: bool) {
-        let mut guard = self.state.write();
-        guard.results = items;
-        guard.partial = partial;
+        execute_local_walk(req, &self.cancelled)
     }
 }
 

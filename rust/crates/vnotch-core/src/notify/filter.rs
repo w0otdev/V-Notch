@@ -12,8 +12,7 @@ pub const DUPLICATE_CONTENT_WINDOW_MS: i64 = 8_000;
 pub const MAX_NOTIFICATION_AGE_MS: i64 = 30_000;
 
 const MAX_APP_CHARS_U16: usize = 48;
-const MAX_TITLE_CHARS_U16: usize = 120;
-const MAX_BODY_CHARS_U16: usize = 220;
+const ASCII_SCRATCH_BYTES: usize = 220;
 
 const fn is_unicode_ws(ch: char) -> bool {
     matches!(
@@ -148,7 +147,7 @@ fn collapse_ascii_single_line_into(input: &str, cap: usize, out: &mut String) {
         out.push_str(input);
         return;
     }
-    let mut buf = [0u8; MAX_BODY_CHARS_U16];
+    let mut buf = [0u8; ASCII_SCRATCH_BYTES];
     let mut len = 0usize;
     let mut pending_space = false;
     for &b in bytes {
@@ -180,7 +179,7 @@ fn collapse_ascii_single_line_into(input: &str, cap: usize, out: &mut String) {
 /// Collapses runs of whitespace/newlines into single ASCII spaces, writing into `out`.
 pub fn collapse_single_line_into(input: &str, max_u16_units: usize, out: &mut String) {
     out.clear();
-    if input.is_ascii() && max_u16_units <= MAX_BODY_CHARS_U16 {
+    if max_u16_units <= ASCII_SCRATCH_BYTES && input.is_ascii() {
         collapse_ascii_single_line_into(input, max_u16_units, out);
         return;
     }
@@ -223,30 +222,17 @@ struct BodyNormState {
     u16_len: usize,
     pending_space: bool,
     pending_newline: bool,
-    newline_count: u32,
 }
 
 impl BodyNormState {
     fn flush_sep(&mut self, out: &mut String, max_u16: usize) -> bool {
-        if self.pending_newline {
+        if self.pending_newline || self.pending_space {
             if self.u16_len + 1 >= max_u16 {
                 return false;
             }
-            if self.newline_count < 1 {
-                out.push('\n');
-                self.newline_count += 1;
-            } else {
-                out.push(' ');
-            }
+            out.push(if self.pending_newline { '\n' } else { ' ' });
             self.u16_len += 1;
             self.pending_newline = false;
-            self.pending_space = false;
-        } else if self.pending_space {
-            if self.u16_len + 1 >= max_u16 {
-                return false;
-            }
-            out.push(' ');
-            self.u16_len += 1;
             self.pending_space = false;
         }
         true
@@ -254,21 +240,19 @@ impl BodyNormState {
 }
 
 struct AsciiBodyBuf {
-    buf: [u8; MAX_BODY_CHARS_U16],
+    buf: [u8; ASCII_SCRATCH_BYTES],
     len: usize,
     pending_space: bool,
     pending_nl: bool,
-    has_nl: bool,
 }
 
 impl AsciiBodyBuf {
     const fn new() -> Self {
         Self {
-            buf: [0u8; MAX_BODY_CHARS_U16],
+            buf: [0u8; ASCII_SCRATCH_BYTES],
             len: 0,
             pending_space: false,
             pending_nl: false,
-            has_nl: false,
         }
     }
     #[inline]
@@ -277,12 +261,7 @@ impl AsciiBodyBuf {
             if self.len + 1 >= cap {
                 return false;
             }
-            self.buf[self.len] = if self.pending_nl && !self.has_nl {
-                self.has_nl = true;
-                b'\n'
-            } else {
-                b' '
-            };
+            self.buf[self.len] = if self.pending_nl { b'\n' } else { b' ' };
             self.len += 1;
             self.pending_nl = false;
             self.pending_space = false;
@@ -326,17 +305,17 @@ fn normalize_ascii_body_into(bytes: &[u8], cap: usize, out: &mut String) {
     }
 }
 
-/// Normalizes notification body text into `out`, keeping at most one `'\n'`.
+/// Preserves explicit line breaks between non-empty lines of notification text.
 pub fn normalize_body_text_into(input: &str, max_u16_units: usize, out: &mut String) {
     out.clear();
-    if input.is_ascii() && max_u16_units <= MAX_BODY_CHARS_U16 {
+    if max_u16_units <= ASCII_SCRATCH_BYTES && input.is_ascii() {
         normalize_ascii_body_into(input.as_bytes(), max_u16_units, out);
         return;
     }
     let mut st = BodyNormState::default();
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\r' || ch == '\n' {
+        if matches!(ch, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
             if ch == '\r' && chars.peek() == Some(&'\n') {
                 let _ = chars.next();
             }
@@ -364,7 +343,7 @@ pub fn normalize_body_text_into(input: &str, max_u16_units: usize, out: &mut Str
     }
 }
 
-/// Normalizes notification body text, keeping at most one `'\n'` and collapsing extra runs to spaces.
+/// Normalizes whitespace and collapses consecutive blank lines into a single break.
 #[must_use]
 pub fn normalize_body_text(input: &str, max_u16_units: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_u16_units));
@@ -528,7 +507,10 @@ impl SeenNotificationRing {
         input: NotificationEvalInput<'_>,
         out: &mut NotificationEvalScratch,
     ) -> Option<u64> {
-        if is_self_notification(input.app_id, input.app_name) || is_stale_notification(&input) {
+        if is_self_notification(input.app_id, input.app_name)
+            || is_stale_notification(&input)
+            || (input.creation_unix_ms > 0 && input.creation_unix_ms <= self.seeded_watermark_ms)
+        {
             out.app.clear();
             out.title.clear();
             out.body.clear();
@@ -545,6 +527,10 @@ impl SeenNotificationRing {
             input.creation_unix_ms
         };
         if self.is_duplicate(input.notification_id, content_hash, effective_time) {
+            if input.notification_id != 0 && !self.contains_id(input.notification_id) {
+                // Remember the rejected toast without extending the content window.
+                self.record(input.notification_id, 0, effective_time);
+            }
             return None;
         }
         self.record(input.notification_id, content_hash, effective_time);
@@ -634,8 +620,8 @@ fn normalize_fields_into(input: NotificationEvalInput<'_>, out: &mut Notificatio
     if out.app.is_empty() {
         out.app = extract_friendly_app_name_from_aumid(input.app_id);
     }
-    collapse_single_line_into(input.title, MAX_TITLE_CHARS_U16, &mut out.title);
-    normalize_body_text_into(input.body, MAX_BODY_CHARS_U16, &mut out.body);
+    normalize_body_text_into(input.title, input.title.len(), &mut out.title);
+    normalize_body_text_into(input.body, input.body.len(), &mut out.body);
 
     strip_app_title_prefix(&out.app, &mut out.title, &out.body);
 
@@ -673,6 +659,59 @@ mod tests {
         {
             ProptestConfig::default()
         }
+    }
+
+    #[test]
+    fn long_notifications_keep_the_end_of_the_title_and_body() {
+        let title = "Thông báo ".repeat(20) + "🔔";
+        let body = "abcd ".repeat(100) + "last";
+        let result = SeenNotificationRing::new().evaluate_and_format(NotificationEvalInput {
+            notification_id: 1,
+            creation_unix_ms: 1,
+            now_unix_ms: 1,
+            app_id: "app",
+            app_name: "Mail",
+            title: &title,
+            body: &body,
+        });
+        assert_eq!(result.normalized_title, title);
+        assert_eq!(result.normalized_body, body);
+    }
+
+    #[test]
+    fn rejected_duplicate_stays_rejected_after_content_window() {
+        let mut ring = SeenNotificationRing::new();
+        let input = |id, now| NotificationEvalInput {
+            notification_id: id,
+            creation_unix_ms: i64::from(id) * 1000,
+            now_unix_ms: now,
+            app_id: "mail",
+            app_name: "Mail",
+            title: "Inbox",
+            body: "Message",
+        };
+        assert!(ring.evaluate_and_format(input(1, 1000)).accepted);
+        assert!(!ring.evaluate_and_format(input(2, 2000)).accepted);
+        assert!(!ring.evaluate_and_format(input(2, 11000)).accepted);
+        assert!(ring.evaluate_and_format(input(11, 11000)).accepted);
+    }
+
+    #[test]
+    fn startup_watermark_excludes_evicted_seed_ids() {
+        let mut ring = SeenNotificationRing::new();
+        for id in 1..=80 {
+            ring.seed_existing_id(id, 1000 + i64::from(id));
+        }
+        let result = ring.evaluate_and_format(NotificationEvalInput {
+            notification_id: 1,
+            creation_unix_ms: 1001,
+            now_unix_ms: 1100,
+            app_id: "mail",
+            app_name: "Mail",
+            title: "old",
+            body: "",
+        });
+        assert!(!result.accepted);
     }
 
     #[test]
@@ -717,6 +756,39 @@ mod tests {
     }
 
     #[test]
+    fn notification_lines_survive_normalization_and_title_promotion() {
+        assert_eq!(
+            normalize_body_text(" first\r\n \r\nsecond \n third\rlast ", 64),
+            "first\nsecond\nthird\nlast"
+        );
+        let result = SeenNotificationRing::new().evaluate_and_format(NotificationEvalInput {
+            notification_id: 1,
+            creation_unix_ms: 1,
+            now_unix_ms: 1,
+            app_id: "app",
+            app_name: "Mail",
+            title: "Mail",
+            body: "tin mới\r\nđã gửi\n\nđã nhận\u{2028}đã đọc",
+        });
+        assert_eq!(result.normalized_title, "tin mới");
+        assert_eq!(result.normalized_body, "đã gửi\nđã nhận\nđã đọc");
+    }
+
+    #[test]
+    fn multiline_toast_title_keeps_explicit_breaks() {
+        let result = SeenNotificationRing::new().evaluate_and_format(NotificationEvalInput {
+            notification_id: 1,
+            creation_unix_ms: 1,
+            now_unix_ms: 1,
+            app_id: "app",
+            app_name: "Mail",
+            title: "Mail: first\r\nsecond\nthird",
+            body: "",
+        });
+        assert_eq!(result.normalized_title, "first\nsecond\nthird");
+    }
+
+    #[test]
     fn vertical_tab_collapses_identically_in_ascii_and_unicode_paths() {
         assert_eq!(collapse_single_line("a\x0Bb", 64), "a b");
         assert_eq!(collapse_single_line("a\x0Bb\u{00A0}c", 64), "a b c");
@@ -735,15 +807,16 @@ mod tests {
         #![proptest_config(miri_safe_proptest_config())]
 
         #[test]
-        fn normalized_texts_never_exceed_u16_bounds(s in "\\PC*") {
-            let line = collapse_single_line(&s, MAX_TITLE_CHARS_U16);
+        fn normalized_texts_never_exceed_u16_bounds(s in "\\PC*", limit in 0usize..400) {
+            let line = collapse_single_line(&s, limit);
             let u16_count: usize = line.chars().map(char::len_utf16).sum();
-            prop_assert!(u16_count <= MAX_TITLE_CHARS_U16);
+            prop_assert!(u16_count <= limit);
 
-            let body = normalize_body_text(&s, MAX_BODY_CHARS_U16);
+            let body = normalize_body_text(&s, limit);
             let body_u16: usize = body.chars().map(char::len_utf16).sum();
-            prop_assert!(body_u16 <= MAX_BODY_CHARS_U16);
-            prop_assert!(body.matches('\n').count() <= 1);
+            prop_assert!(body_u16 <= limit);
+            prop_assert!(!body.contains("\n\n"));
+            prop_assert!(!body.contains('\r'));
         }
     }
 }

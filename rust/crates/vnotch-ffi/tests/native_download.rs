@@ -42,7 +42,9 @@ fn response(raw: &'static [u8], max_bytes: usize) -> Result<Vec<u8>, VnCoreError
         read_request_headers(&mut stream);
         let _ = stream.write_all(raw);
     });
-    let result = DownloadRequest::new(config(url, max_bytes)).unwrap().send();
+    let result = DownloadRequest::new_http_loopback_for_test(config(url, max_bytes))
+        .unwrap()
+        .send();
     server.join().unwrap();
     result
 }
@@ -78,11 +80,18 @@ fn fetches_bounded_body_and_rejects_oversized_headers_and_chunks() {
 #[test]
 fn rejects_invalid_config_and_pre_cancel_without_network() {
     assert!(DownloadRequest::new(config("file:///C:/Windows/win.ini".to_owned(), 10)).is_err());
+    assert!(DownloadRequest::new(config("http://example.com/image.png".to_owned(), 10)).is_err());
+    assert!(DownloadRequest::new(config("http://127.0.0.1:1".to_owned(), 10)).is_err());
     assert!(
         DownloadRequest::new(config("https://user:password@example.com/".to_owned(), 10)).is_err()
     );
-    assert!(DownloadRequest::new(config("http://127.0.0.1:1".to_owned(), 0)).is_err());
-    let request = DownloadRequest::new(config("http://127.0.0.1:1".to_owned(), 10)).unwrap();
+    assert!(
+        DownloadRequest::new_http_loopback_for_test(config("http://127.0.0.1:1".to_owned(), 0))
+            .is_err()
+    );
+    let request =
+        DownloadRequest::new_http_loopback_for_test(config("http://127.0.0.1:1".to_owned(), 10))
+            .unwrap();
     request.cancel();
     assert!(matches!(request.send(), Err(VnCoreError::Cancelled)));
 }
@@ -91,7 +100,7 @@ fn rejects_invalid_config_and_pre_cancel_without_network() {
 fn cancels_a_pending_body_read_promptly() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let request = Arc::new(
-        DownloadRequest::new(config(
+        DownloadRequest::new_http_loopback_for_test(config(
             format!("http://{}/", listener.local_addr().unwrap()),
             10,
         ))

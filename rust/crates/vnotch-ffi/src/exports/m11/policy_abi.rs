@@ -18,7 +18,7 @@ use crate::abi::{VnOwnedBytes, ffi_guard};
 use crate::sys::m11::detect_system_ram_gib;
 
 /// Detects total installed physical RAM in GiB (`vn_transhardware_detect_ram_gib_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_transhardware_detect_ram_gib_v2(out_ram_gib: *mut f64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_ram_gib)?;
@@ -27,7 +27,7 @@ pub extern "system" fn vn_transhardware_detect_ram_gib_v2(out_ram_gib: *mut f64)
 }
 
 /// Checks whether installed RAM meets model requirement (`vn_transhardware_fits_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_transhardware_fits_v2(
     ram_gib: f64,
     min_ram_gib: i32,
@@ -40,7 +40,7 @@ pub extern "system" fn vn_transhardware_fits_v2(
 }
 
 /// Returns recommended built-in translation model ID (`vn_transhardware_recommended_id_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_transhardware_recommended_id_v2(
     req: *const VnHardwareRecommendReq,
     out_utf8: *mut VnOwnedBytes,
@@ -53,7 +53,7 @@ pub extern "system" fn vn_transhardware_recommended_id_v2(
 }
 
 /// Validates a custom translation model ID (`vn_custom_translation_models_is_valid_id_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_custom_translation_models_is_valid_id_v2(
     id_utf8: *const u8,
     id_len: u32,
@@ -67,7 +67,7 @@ pub extern "system" fn vn_custom_translation_models_is_valid_id_v2(
 }
 
 /// Validates a 64-char SHA-256 hex string (`vn_custom_translation_models_is_valid_sha256_hex_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_custom_translation_models_is_valid_sha256_hex_v2(
     hash_utf8: *const u8,
     hash_len: u32,
@@ -81,7 +81,7 @@ pub extern "system" fn vn_custom_translation_models_is_valid_sha256_hex_v2(
 }
 
 /// Validates allowlisted model download URI components (`vn_translation_model_store_is_allowed_uri_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_model_store_is_allowed_uri_v2(
     req: *const VnTranslationUriCheckReq,
     out_allowed: *mut u8,
@@ -99,7 +99,7 @@ pub extern "system" fn vn_translation_model_store_is_allowed_uri_v2(
 }
 
 /// Normalizes an application exe/process name (`vn_translation_app_normalize_name_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_app_normalize_name_v2(
     name_utf8: *const u8,
     name_len: u32,
@@ -112,7 +112,7 @@ pub extern "system" fn vn_translation_app_normalize_name_v2(
 }
 
 /// Parses and deduplicates joined app identifiers (`vn_translation_app_parse_joined_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_app_parse_joined_v2(
     apps_utf8: *const u8,
     apps_len: u32,

@@ -14,7 +14,7 @@ use crate::ai_usage::claude_bridge::{
 };
 use crate::error::VnCoreError;
 use crate::seam::FileReparseInspector;
-use crate::security::paths::{is_reparse_point_attr, validate_delete_path};
+use crate::security::paths::{is_directory_attr, is_reparse_point_attr, validate_delete_path};
 
 const MAX_CLAUDE_SETTINGS_BYTES: usize = 1024 * 1024;
 static CLAUDE_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -53,11 +53,31 @@ pub fn remove_claude_usage_bridge(
     write_settings_atomic(settings_path, &patched_json, &original, &policy)?;
 
     let claude_json = data_dir.join("claude.json");
-    ensure_no_reparse_ancestors(&claude_json, &policy)?;
-    if claude_json.exists() {
-        fs::remove_file(&claude_json).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-    }
+    remove_claude_json_safely(&claude_json, &policy)?;
     Ok(true)
+}
+
+fn remove_claude_json_safely(
+    claude_json: &Path,
+    policy: &ClaudePathPolicy<'_>,
+) -> Result<(), VnCoreError> {
+    ensure_no_reparse_ancestors(claude_json, policy)?;
+    let Some(meta) = policy.inspector.inspect_entry(claude_json)? else {
+        return Ok(());
+    };
+    if is_reparse_point_attr(meta.attributes) || is_directory_attr(meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "Usage files cannot follow symbolic links or junctions.".to_owned(),
+        ));
+    }
+    match fs::symlink_metadata(claude_json) {
+        Ok(sm) if sm.file_type().is_symlink() || sm.is_dir() => Err(VnCoreError::Failure(
+            "Usage files cannot follow symbolic links or junctions.".to_owned(),
+        )),
+        Ok(_) => policy.inspector.remove_entry(claude_json, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(VnCoreError::Failure(e.to_string())),
+    }
 }
 
 fn ensure_no_reparse_ancestors(
@@ -80,7 +100,12 @@ fn ensure_no_reparse_ancestors(
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, VnCoreError> {
-    let meta = fs::metadata(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    if meta.file_type().is_symlink() {
+        return Err(VnCoreError::Failure(
+            "Usage files cannot follow symbolic links or junctions.".to_owned(),
+        ));
+    }
     if meta.len() > max_bytes as u64 {
         return Err(VnCoreError::LimitExceeded("Usage file too large."));
     }
@@ -92,8 +117,15 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, VnCoreErro
 }
 
 fn next_claude_temp_file_name() -> String {
-    let nonce = CLAUDE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    format!(".vnotch-claude-{}-{nonce}.tmp", std::process::id())
+    let seq = CLAUDE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let rand_hex = crate::setup::random_token_hex_128().unwrap_or_else(|_| format!("{nanos:032x}"));
+    format!(
+        ".vnotch-claude-{}-{nanos:x}-{seq}-{rand_hex}.tmp",
+        std::process::id()
+    )
 }
 
 fn write_settings_atomic(
@@ -122,8 +154,20 @@ fn write_settings_atomic(
         .and_then(|()| f.sync_all())
         .map_err(|e| VnCoreError::Failure(e.to_string()))?;
     drop(f);
-    if let Err(err) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
+    rename_temp_safely(&temp, path, policy)
+}
+
+fn rename_temp_safely(
+    temp: &Path,
+    path: &Path,
+    policy: &ClaudePathPolicy<'_>,
+) -> Result<(), VnCoreError> {
+    if let Err(err) = ensure_no_reparse_ancestors(path, policy) {
+        let _ = fs::remove_file(temp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(temp, path) {
+        let _ = fs::remove_file(temp);
         return Err(VnCoreError::Failure(err.to_string()));
     }
     Ok(())

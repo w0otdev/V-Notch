@@ -131,6 +131,10 @@ pub struct EngineConfigureDto {
     pub top_k: Option<i32>,
     /// Idle minutes before model weight unload (`0` disables idle eviction).
     pub model_idle_minutes: Option<i32>,
+    /// Cache lifetime in minutes. Omitted fields keep the current budget.
+    pub cache_minutes: Option<i32>,
+    /// Maximum number of translations retained in memory. Zero disables caching.
+    pub cache_entries: Option<i32>,
     /// Decode CPU threads (`0 = auto`).
     pub threads: Option<i32>,
     /// Prompt batch CPU threads (`0 = auto`).
@@ -201,6 +205,26 @@ pub struct TranslateSubmitOutcome {
     pub cached_json: Option<String>,
 }
 
+fn is_lite(model_id: &str) -> bool {
+    matches!(model_id, "ct2-lite" | "small100-int8-v1")
+}
+
+fn profile_prompt(root: &Path, id: &str) -> PromptKind {
+    if let Some(model) = BUILTIN_GGUF_CATALOG.iter().find(|profile| profile.id == id) {
+        return model.prompt_kind;
+    }
+    if vnotch_core::translation::policy::is_valid_custom_model_id(id)
+        && let Some(model) = super::custom_registry::Registry::installed(root).get(id)
+    {
+        return match model.prompt_kind {
+            1 => PromptKind::TranslateGemma,
+            2 => PromptKind::Hunyuan,
+            _ => PromptKind::General,
+        };
+    }
+    PromptKind::General
+}
+
 fn default_auto() -> String {
     "auto".to_owned()
 }
@@ -223,6 +247,19 @@ struct SharedRuntimeConfig {
     cache_dir: PathBuf,
     model_id: String,
     options: TranslationOptions,
+}
+
+fn validate_model_id(model_id: &str) -> Result<(), VnCoreError> {
+    if model_id.is_empty()
+        || model_id == "."
+        || model_id == ".."
+        || !model_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(VnCoreError::InvalidArg("invalid modelId"));
+    }
+    Ok(())
 }
 
 impl SharedRuntimeConfig {
@@ -463,6 +500,7 @@ impl TranslationEngine {
         let io_shared = Arc::clone(shared);
         let io_thread = thread::Builder::new()
             .name("vnotch-m11-io".to_owned())
+            .stack_size(512 * 1024)
             .spawn(move || run_io_worker(&io_shared, &io_rx))
             .map_err(|e| VnCoreError::Failure(format!("spawn io worker failed: {e}")))?;
         Ok(((ml_tx, io_tx), (ml_thread, io_thread)))
@@ -479,6 +517,9 @@ impl TranslationEngine {
             serde_json::from_str::<EngineConfigDto>(cfg_json)
                 .map_err(|_| VnCoreError::InvalidArg("invalid engine config JSON"))?
         };
+        if let Some(ref id) = dto.model_id {
+            validate_model_id(id)?;
+        }
         let target_hwnd = dto.target_hwnd.unwrap_or(0);
         let shared = Arc::new(EngineShared {
             config: Mutex::new(SharedRuntimeConfig::from_dto(&dto)),
@@ -546,6 +587,9 @@ impl TranslationEngine {
     pub fn configure(&self, options_json: &str) -> Result<(), VnCoreError> {
         let dto: EngineConfigureDto = serde_json::from_str(options_json)
             .map_err(|_| VnCoreError::InvalidArg("invalid configure JSON"))?;
+        if let Some(ref id) = dto.model_id {
+            validate_model_id(id)?;
+        }
         let mut cfg = self
             .shared
             .config
@@ -555,6 +599,7 @@ impl TranslationEngine {
             cfg.model_id.clone_from(id);
         }
         Self::apply_numeric_options(&mut cfg.options, &dto);
+        self.configure_cache(&mut cfg.options, &dto);
         if let Some(v) = dto.threads {
             cfg.options.threads = v.clamp(0, 64);
         }
@@ -570,12 +615,32 @@ impl TranslationEngine {
         Ok(())
     }
 
+    fn configure_cache(&self, options: &mut TranslationOptions, dto: &EngineConfigureDto) {
+        let entries = dto
+            .cache_entries
+            .unwrap_or(options.cache_entries)
+            .clamp(0, 512);
+        let minutes = dto
+            .cache_minutes
+            .unwrap_or(options.cache_minutes)
+            .clamp(1, 240);
+        if (entries, minutes) != (options.cache_entries, options.cache_minutes) {
+            *self
+                .shared
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                TranslationLruCache::new(entries, minutes);
+            options.cache_entries = entries;
+            options.cache_minutes = minutes;
+        }
+    }
+
     /// Enqueues async model preparation (`vn_translation_prepare`).
     ///
     /// # Errors
     /// Returns `LimitExceeded` if queue is full or `Failure` if worker stopped.
     pub fn prepare(&self, model_id: &str) -> Result<u64, VnCoreError> {
-        let (job_id, cancel) = self.alloc_job();
         let resolved_id = if model_id.is_empty() {
             self.shared
                 .config
@@ -586,6 +651,8 @@ impl TranslationEngine {
         } else {
             model_id.to_owned()
         };
+        validate_model_id(&resolved_id)?;
+        let (job_id, cancel) = self.alloc_job();
         self.enqueue_ml(
             job_id,
             MlCommand::Prepare {
@@ -1436,10 +1503,7 @@ impl MlWorkerState {
             .llama
             .as_ref()
             .is_some_and(|l| l.requested_gpu_layers > 0 && l.effective_gpu_layers == 0);
-        let prompt_kind = BUILTIN_GGUF_CATALOG
-            .iter()
-            .find(|p| p.id == model_id)
-            .map_or(PromptKind::General, |p| p.prompt_kind);
+        let prompt_kind = profile_prompt(&cfg.models_root, model_id);
         match self.run_llama_attempt(cfg, prompt_kind, args) {
             Ok(mut res) => {
                 res.used_cpu_fallback = load_fallback;
@@ -1508,7 +1572,7 @@ impl MlWorkerState {
                 "translation.summaryIncompleteInput".to_owned(),
             ));
         }
-        let is_general = model_id != "ct2-lite"
+        let is_general = !is_lite(model_id)
             && BUILTIN_GGUF_CATALOG
                 .iter()
                 .find(|p| p.id == model_id)
@@ -1537,7 +1601,13 @@ impl MlWorkerState {
             .as_deref()
             .unwrap_or(&cfg.model_id)
             .to_owned();
+        validate_model_id(&model_id)?;
         Self::validate_summarize_request(&job.req, &model_id)?;
+        if profile_prompt(&cfg.models_root, &model_id) != PromptKind::General {
+            return Err(VnCoreError::Failure(
+                "translation.summaryModelRequired".into(),
+            ));
+        }
         let _ = self.ensure_llama(&cfg, &model_id, &job.cancel)?;
         match self.run_summarize_attempt(&cfg, job) {
             Ok(sum) => Ok(sum),
@@ -1565,7 +1635,8 @@ impl MlWorkerState {
             .as_deref()
             .unwrap_or(&cfg.model_id)
             .to_owned();
-        if model_id == "ct2-lite" {
+        validate_model_id(&model_id)?;
+        if is_lite(&model_id) {
             return self.execute_ct2_lite(&cfg, &model_id, args);
         }
         self.execute_llama_with_recovery(&cfg, &model_id, args)
@@ -1629,8 +1700,17 @@ fn run_prepare_cmd(state: &mut MlWorkerState, args: &PrepareArgs<'_>) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    match state.ensure_llama(&cfg, args.model_id, args.cancel) {
-        Ok(_) => {
+    let prepared = if args.cancel.load(Ordering::Acquire) {
+        Err(VnCoreError::Translation(TranslationError::Cancelled))
+    } else if is_lite(args.model_id) {
+        state.ensure_lite(&cfg, args.model_id).map(|_| ())
+    } else {
+        state
+            .ensure_llama(&cfg, args.model_id, args.cancel)
+            .map(|_| ())
+    };
+    match prepared {
+        Ok(()) => {
             state.last_used = Instant::now();
             args.shared.publish(TranslationEvent::Completed {
                 job_id: args.job_id,
@@ -1979,15 +2059,25 @@ fn handle_ensure_vulkan_cmd(io_rt: &IoRuntime<'_>, job_id: u64, cancel: &AtomicB
     io_rt.shared.finish_job(job_id);
 }
 
+pub(crate) fn verify_vulkan_assets_on_disk(runtime_dir: &Path) -> bool {
+    for asset in VULKAN_ASSETS {
+        let Ok(mut file) = crate::ml::open_locked_non_reparse_dll(&runtime_dir.join(asset.name))
+        else {
+            return false;
+        };
+        if crate::ml::verify_locked_dll_sha256(&mut file, asset.sha256_hex).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 fn run_ensure_vulkan_io(
     io_rt: &IoRuntime<'_>,
     runtime_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<serde_json::Value, VnCoreError> {
-    if VULKAN_ASSETS
-        .iter()
-        .all(|a| runtime_dir.join(a.name).is_file())
-    {
+    if verify_vulkan_assets_on_disk(runtime_dir) {
         return Ok(serde_json::json!({
             "runtimeDir": runtime_dir.to_string_lossy(),
             "alreadyPresent": true,
@@ -2009,6 +2099,35 @@ fn run_ensure_vulkan_io(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lite_catalog_id_uses_its_installed_directory_and_rejects_summary() {
+        for id in ["ct2-lite", "small100-int8-v1"] {
+            assert!(is_lite(id));
+            let request = SummarizeRequestDto {
+                text: "Example".into(),
+                language: "en".into(),
+                model_id: Some(id.into()),
+                input_truncated: false,
+            };
+            assert!(MlWorkerState::validate_summarize_request(&request, id).is_err());
+        }
+        assert!(!is_lite("custom-example"));
+    }
+
+    #[test]
+    fn changing_cache_budget_purges_old_entries() -> Result<(), VnCoreError> {
+        let engine = TranslationEngine::create("")?;
+        let raw = r#"{"text":"hello","sourceLang":"en","targetLang":"vi"}"#;
+        let request = serde_json::from_str(raw).unwrap();
+        engine.insert_cache_for_test(&request, "xin chào");
+        assert!(engine.cache_lookup(raw)?.is_some());
+        engine.configure(r#"{"threads":2}"#)?;
+        assert!(engine.cache_lookup(raw)?.is_some());
+        engine.configure(r#"{"cacheEntries":0,"cacheMinutes":1}"#)?;
+        assert!(engine.cache_lookup(raw)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn release_idle_respects_zero_idle_minutes_guard() {
@@ -2196,20 +2315,26 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn ensure_vulkan_runtime_completes_when_assets_already_exist() {
-        let dir = std::env::temp_dir().join("vnotch-m11-vulkan-present");
+    fn verify_vulkan_assets_on_disk_rejects_dummy_bytes() {
+        let dir = std::env::temp_dir().join("vnotch-m11-vulkan-tamper");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for asset in VULKAN_ASSETS {
-            std::fs::write(dir.join(asset.name), b"stub").unwrap();
+            std::fs::write(dir.join(asset.name), [1_u8, 2, 3, 4]).unwrap();
         }
-        let cfg = serde_json::json!({ "runtimeDir": dir.to_string_lossy() }).to_string();
-        let engine = TranslationEngine::create(&cfg).unwrap();
-        assert!(engine.ensure_vulkan_runtime().is_ok());
-        assert!(wait_for_event_substring(
-            &engine,
-            r#"alreadyPresent\":true"#
-        ));
+        assert!(!verify_vulkan_assets_on_disk(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_model_id_rejects_traversal_and_invalid_chars() {
+        assert!(validate_model_id("translategemma-4b").is_ok());
+        assert!(validate_model_id("custom-0123456789abcdef0123456789abcdef").is_ok());
+        assert!(validate_model_id("ct2-lite").is_ok());
+        for bad in [
+            "", ".", "..", "../evil", r"a\b", "a/b", "C:foo", "bad\0id", "bad id",
+        ] {
+            assert!(validate_model_id(bad).is_err(), "{bad}");
+        }
     }
 }

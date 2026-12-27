@@ -11,7 +11,7 @@
       "expectedAccepted": true,
       "expectedApp": "Discord",
       "expectedTitle": "Alex Message",
-      "expectedBody": "Line one here\nLine two Line three"
+      "expectedBody": "Line one here\nLine two\nLine three"
     },
     {
       "name": "msix-aumid-and-title-prefix-strip",

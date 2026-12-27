@@ -293,8 +293,9 @@ pub fn evaluate_should_publish(p: &MediaPublishInputs) -> bool {
         reason = "Position delta in ticks matches C++ double math"
     )]
     let pos_diff_sec =
-        ((p.position_ticks - p.last_position_ticks) as f64 / TICKS_PER_SECOND as f64).abs();
-    let significant_jump = pos_diff_sec >= if p.is_throttled { 5.0 } else { 1.5 };
+        p.position_ticks.abs_diff(p.last_position_ticks) as f64 / TICKS_PER_SECOND as f64;
+    let jump_threshold_sec = if p.is_throttled { 5.0 } else { 1.5 };
+    let significant_jump = pos_diff_sec >= jump_threshold_sec;
     let in_startup_sync = p.now_utc_ticks <= p.startup_sync_until_utc_ticks;
     let startup_timeline_sync = in_startup_sync
         && p.is_playing
@@ -308,7 +309,7 @@ pub fn evaluate_should_publish(p: &MediaPublishInputs) -> bool {
         || p.timeline_changed
         || p.source_changed
         || p.pip_changed
-        || (significant_jump && !p.is_throttled)
+        || significant_jump
         || p.seek_capability_changed
         || p.throttle_changed
         || startup_timeline_sync
@@ -349,5 +350,41 @@ mod tests {
             get_awaiting_metadata_poll_interval_ticks(8_000 * TICKS_PER_MS),
             3 * TICKS_PER_SECOND
         );
+    }
+
+    #[test]
+    fn evaluate_should_publish_applies_throttled_threshold_without_overflow() {
+        let base = MediaPublishInputs {
+            force_refresh: false,
+            metadata_changed: false,
+            thumbnail_changed: false,
+            playback_changed: false,
+            timeline_changed: false,
+            source_changed: false,
+            pip_changed: false,
+            throttle_changed: false,
+            seek_capability_changed: false,
+            is_throttled: true,
+            is_playing: true,
+            position_ticks: 2 * TICKS_PER_SECOND,
+            last_position_ticks: 0,
+            duration_ticks: 60 * TICKS_PER_SECOND,
+            now_utc_ticks: 100,
+            startup_sync_until_utc_ticks: 0,
+        };
+        assert!(!evaluate_should_publish(&base));
+        assert!(evaluate_should_publish(&MediaPublishInputs {
+            position_ticks: 6 * TICKS_PER_SECOND,
+            ..base
+        }));
+        assert!(evaluate_should_publish(&MediaPublishInputs {
+            is_throttled: false,
+            ..base
+        }));
+        assert!(evaluate_should_publish(&MediaPublishInputs {
+            position_ticks: 10,
+            last_position_ticks: i64::MIN,
+            ..base
+        }));
     }
 }

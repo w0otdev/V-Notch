@@ -1,6 +1,6 @@
 //! Safe domain logic for Spotlight calculator evaluation and locale-aware formatting.
 
-use std::borrow::Cow;
+use std::fmt::{self, Write as _};
 use std::num::ParseFloatError;
 
 /// Locale-specific decimal separator and minus sign used by the Spotlight calculator.
@@ -48,8 +48,9 @@ pub fn try_evaluate_calculator(
     if expression.is_empty() {
         return None;
     }
-    let canonical = normalize_query_separators(expression, locale);
-    let value = try_evaluate_canonical(&canonical)?;
+    let mut stack = [0u8; MAX_EXPR_LEN];
+    let canonical = normalize_query_separators_stack(expression, locale, &mut stack)?;
+    let value = try_evaluate_canonical(canonical)?;
     let display = format_calc_value(value, locale);
     Some(CalculatorResult {
         value,
@@ -78,6 +79,46 @@ pub fn try_evaluate_canonical(query: &str) -> Option<f64> {
     Some(val)
 }
 
+struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+}
+
+impl<const N: usize> fmt::Write for StackStr<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+fn trim_formatted_decimal_bytes(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    if let Some(dot_idx) = memchr::memchr(b'.', bytes) {
+        while end > dot_idx + 1 && bytes[end - 1] == b'0' {
+            end -= 1;
+        }
+        if end == dot_idx + 1 {
+            end -= 1;
+        }
+    }
+    let slice = &bytes[..end];
+    if slice == b"-0" { b"0" } else { slice }
+}
+
 /// Formats `value` using `.NET` `"0.##########"` rules with localized separators.
 #[must_use]
 pub fn format_calc_value(value: f64, locale: &LocaleNumberFormat) -> String {
@@ -85,80 +126,94 @@ pub fn format_calc_value(value: f64, locale: &LocaleNumberFormat) -> String {
         return String::new();
     }
     let clean = if value == 0.0 { 0.0 } else { value };
-    let mut formatted = format!("{clean:.10}");
-    if let Some(dot_idx) = formatted.find('.') {
-        while formatted.ends_with('0') {
-            formatted.pop();
+    let default_locale = (locale.decimal_separator.is_empty() || locale.decimal_separator == ".")
+        && (locale.negative_sign.is_empty() || locale.negative_sign == "-");
+
+    let mut stack = StackStr::<64>::new();
+    if write!(&mut stack, "{clean:.10}").is_ok() {
+        let trimmed = trim_formatted_decimal_bytes(&stack.buf[..stack.len]);
+        let trimmed_str = std::str::from_utf8(trimmed).unwrap_or_default();
+        if default_locale {
+            return trimmed_str.to_owned();
         }
-        if formatted.len() == dot_idx + 1 {
-            formatted.pop();
-        }
+        return format_localized_bytes(trimmed, locale);
     }
-    if formatted == "-0" {
+
+    let mut formatted = format!("{clean:.10}");
+    let trimmed_len = trim_formatted_decimal_bytes(formatted.as_bytes()).len();
+    if formatted.as_bytes()[..trimmed_len] == *b"-0" {
         formatted.clear();
         formatted.push('0');
+    } else {
+        formatted.truncate(trimmed_len);
     }
-    if (locale.decimal_separator.is_empty() || locale.decimal_separator == ".")
-        && (locale.negative_sign.is_empty() || locale.negative_sign == "-")
-    {
+    if default_locale {
         return formatted;
     }
-    apply_locale_separators(formatted, locale)
+    format_localized_bytes(formatted.as_bytes(), locale)
 }
 
-fn normalize_query_separators<'a>(
-    expression: &'a str,
-    locale: &LocaleNumberFormat,
-) -> Cow<'a, str> {
-    let replace_dec = !locale.decimal_separator.is_empty()
-        && locale.decimal_separator != "."
-        && expression.contains(&locale.decimal_separator);
-    let replace_neg = !locale.negative_sign.is_empty()
-        && locale.negative_sign != "-"
-        && expression.contains(&locale.negative_sign);
-    if !replace_dec && !replace_neg {
-        return Cow::Borrowed(expression);
-    }
-    let mut out = if replace_dec {
-        expression.replace(&locale.decimal_separator, ".")
+fn format_localized_bytes(canonical: &[u8], locale: &LocaleNumberFormat) -> String {
+    let dec = if locale.decimal_separator.is_empty() {
+        "."
     } else {
-        expression.to_owned()
+        locale.decimal_separator.as_str()
     };
-    if replace_neg {
-        out = out.replace(&locale.negative_sign, "-");
-    }
-    Cow::Owned(out)
-}
-
-fn apply_locale_separators(mut canonical: String, locale: &LocaleNumberFormat) -> String {
-    let dec_byte = (locale.decimal_separator.len() == 1 && locale.decimal_separator.is_ascii())
-        .then(|| locale.decimal_separator.as_bytes()[0]);
-    let neg_byte = (locale.negative_sign.len() == 1 && locale.negative_sign.is_ascii())
-        .then(|| locale.negative_sign.as_bytes()[0]);
-    if let (Some(db), Some(nb)) = (dec_byte, neg_byte) {
-        // SAFETY invariant not needed: `canonical` is ASCII from `{clean:.10}`, and `db`/`nb` are ASCII bytes.
-        if let Ok(bytes) = std::str::from_utf8(&[db, nb]) {
-            let _ = bytes;
-            let mut raw = canonical.into_bytes();
-            for b in &mut raw {
-                if *b == b'.' {
-                    *b = db;
-                } else if *b == b'-' {
-                    *b = nb;
-                }
-            }
-            return String::from_utf8(raw).unwrap_or_default();
-        }
-    }
-    let mut out = String::with_capacity(canonical.len() + 4);
-    for ch in canonical.drain(..) {
-        match ch {
-            '-' if !locale.negative_sign.is_empty() => out.push_str(&locale.negative_sign),
-            '.' if !locale.decimal_separator.is_empty() => out.push_str(&locale.decimal_separator),
-            _ => out.push(ch),
+    let neg = if locale.negative_sign.is_empty() {
+        "-"
+    } else {
+        locale.negative_sign.as_str()
+    };
+    let mut out = String::with_capacity(canonical.len() + dec.len() + neg.len());
+    for &b in canonical {
+        match b {
+            b'-' => out.push_str(neg),
+            b'.' => out.push_str(dec),
+            _ => out.push(b as char),
         }
     }
     out
+}
+
+fn normalize_query_separators_stack<'a>(
+    expression: &'a str,
+    locale: &LocaleNumberFormat,
+    stack: &'a mut [u8; MAX_EXPR_LEN],
+) -> Option<&'a str> {
+    let dec = locale.decimal_separator.as_str();
+    let neg = locale.negative_sign.as_str();
+    let replace_dec = !dec.is_empty() && dec != ".";
+    let replace_neg = !neg.is_empty() && neg != "-";
+    if (!replace_dec || !expression.contains(dec)) && (!replace_neg || !expression.contains(neg)) {
+        return (expression.len() <= MAX_EXPR_LEN).then_some(expression);
+    }
+    let mut rest = expression;
+    let mut out_len = 0usize;
+    while !rest.is_empty() {
+        if out_len >= MAX_EXPR_LEN {
+            return None;
+        }
+        if replace_dec && let Some(after) = rest.strip_prefix(dec) {
+            stack[out_len] = b'.';
+            out_len += 1;
+            rest = after;
+            continue;
+        }
+        if replace_neg && let Some(after) = rest.strip_prefix(neg) {
+            stack[out_len] = b'-';
+            out_len += 1;
+            rest = after;
+            continue;
+        }
+        let b = rest.as_bytes()[0];
+        if !b.is_ascii() {
+            return None;
+        }
+        stack[out_len] = b;
+        out_len += 1;
+        rest = &rest[1..];
+    }
+    std::str::from_utf8(&stack[..out_len]).ok()
 }
 
 fn validate_expression_chars(bytes: &[u8]) -> bool {
@@ -258,13 +313,41 @@ fn parse_factor(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<f64> {
     parse_number_literal(bytes, pos)
 }
 
+fn finish_number_literal(raw: &[u8], fast: Option<(u64, usize)>) -> Option<f64> {
+    const POW10: [f64; 11] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+    if let Some((acc, frac_digits)) = fast
+        && frac_digits < POW10.len()
+    {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "digits <= 15 implies acc < 10^15 < 2^53 (exact in f64)"
+        )]
+        let val = if frac_digits == 0 {
+            acc as f64
+        } else {
+            (acc as f64) / POW10[frac_digits]
+        };
+        return Some(val);
+    }
+    let slice = std::str::from_utf8(raw).ok()?;
+    let parsed: Result<f64, ParseFloatError> = slice.parse();
+    let val = parsed.ok()?;
+    val.is_finite().then_some(val)
+}
+
 fn parse_number_literal(bytes: &[u8], pos: &mut usize) -> Option<f64> {
     let start = *pos;
-    let mut dots = 0u32;
-    let mut digits = 0u32;
+    let (mut dots, mut digits, mut frac_digits) = (0u32, 0u32, 0usize);
+    let (mut acc, mut fast_ok) = (0u64, true);
     while let Some(&b) = bytes.get(*pos) {
         if b.is_ascii_digit() {
             digits += 1;
+            frac_digits += usize::from(dots == 1);
+            if fast_ok && digits <= 15 {
+                acc = acc * 10 + u64::from(b - b'0');
+            } else {
+                fast_ok = false;
+            }
             *pos += 1;
         } else if b == b'.' {
             dots += 1;
@@ -279,10 +362,7 @@ fn parse_number_literal(bytes: &[u8], pos: &mut usize) -> Option<f64> {
     if digits == 0 || *pos == start {
         return None;
     }
-    let slice = std::str::from_utf8(&bytes[start..*pos]).ok()?;
-    let parsed: Result<f64, ParseFloatError> = slice.parse();
-    let val = parsed.ok()?;
-    val.is_finite().then_some(val)
+    finish_number_literal(&bytes[start..*pos], fast_ok.then_some((acc, frac_digits)))
 }
 
 #[cfg(test)]

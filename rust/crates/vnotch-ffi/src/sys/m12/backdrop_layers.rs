@@ -9,9 +9,9 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::IntersectRect;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_COLORKEY,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, LWA_COLORKEY, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -66,6 +66,8 @@ pub struct WindowLayer {
     pub visible: RECT,
     /// Whether this layer prefers WGC over `PrintWindow`.
     pub from_wgc: bool,
+    /// Whether this layer is a desktop shell host carrying a live wallpaper child.
+    pub live_wallpaper: bool,
     /// Owning process ID.
     pub pid: u32,
     /// Owning thread ID.
@@ -136,6 +138,20 @@ impl LayerEnumState {
         }
     }
 
+    /// Resets per-pass enumeration buffers while preserving heap capacities for reuse.
+    pub fn reset(&mut self, area: RECT) {
+        self.area = area;
+        self.layers.clear();
+        self.self_rects.clear();
+        self.uncovered.clear();
+        let initial = rect_from_win32(area);
+        if initial.is_non_empty() {
+            self.uncovered.push(initial);
+        }
+        self.coverage_overflow = false;
+        self.unsupported = false;
+    }
+
     /// Returns `true` when collected opaque layers cover the entire strip without gaps.
     #[must_use]
     pub fn is_fully_covered(&self) -> bool {
@@ -176,6 +192,64 @@ fn is_cloaked(hwnd: HWND) -> bool {
         )
     };
     hr >= 0 && cloaked != 0
+}
+
+fn eq_ascii_utf16(slice: &[u16], ascii: &[u8]) -> bool {
+    slice.len() == ascii.len()
+        && slice
+            .iter()
+            .zip(ascii)
+            .all(|(&unit, &byte)| unit == u16::from(byte))
+}
+
+fn is_live_wallpaper_child_class(class_utf16: &[u16], child_pid: u32, parent_pid: u32) -> bool {
+    if class_utf16.is_empty()
+        || eq_ascii_utf16(class_utf16, b"SHELLDLL_DefView")
+        || eq_ascii_utf16(class_utf16, b"SysListView32")
+        || eq_ascii_utf16(class_utf16, b"SysHeader32")
+    {
+        return false;
+    }
+    if child_pid != 0 && parent_pid != 0 && child_pid != parent_pid {
+        return true;
+    }
+    !eq_ascii_utf16(class_utf16, b"WorkerW")
+        && !eq_ascii_utf16(
+            class_utf16,
+            b"Windows.UI.Composition.DesktopWindowContentBridge",
+        )
+}
+
+fn has_live_wallpaper_child(hwnd: HWND, parent_pid: u32) -> bool {
+    const MAX_DIRECT_CHILDREN: usize = 32;
+    let mut cls = [0u16; 64];
+    // SAFETY: `GetWindow` traverses direct child windows of valid `hwnd`.
+    let mut child = unsafe { GetWindow(hwnd, GW_CHILD) };
+    for _ in 0..MAX_DIRECT_CHILDREN {
+        if child.is_null() {
+            break;
+        }
+        // SAFETY: `child` is a non-null HWND returned by `GetWindow`.
+        if unsafe { IsWindowVisible(child) != 0 } {
+            let mut child_pid = 0u32;
+            // SAFETY: `child_pid` points to stack storage; `cls` is a 64-unit UTF-16 buffer.
+            let len = unsafe {
+                let _ = GetWindowThreadProcessId(child, &raw mut child_pid);
+                GetClassNameW(child, cls.as_mut_ptr(), 64)
+            };
+            let slice = &cls[..usize::try_from(len.max(0)).unwrap_or(0)];
+            if is_live_wallpaper_child_class(slice, child_pid, parent_pid) {
+                return true;
+            }
+        }
+        // SAFETY: advances to next sibling window handle.
+        child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+    }
+    false
+}
+
+fn desktop_shell_live_wallpaper(hwnd: HWND, parent_pid: u32) -> Option<bool> {
+    is_desktop_shell(hwnd).then(|| has_live_wallpaper_child(hwnd, parent_pid))
 }
 
 fn is_desktop_shell(hwnd: HWND) -> bool {
@@ -256,51 +330,86 @@ fn should_skip_layered_or_unsupported(
     None
 }
 
+#[derive(Clone, Copy)]
+struct LayerMeta {
+    hwnd: isize,
+    pid: u32,
+    thread: u32,
+    ex: isize,
+    live_wallpaper: bool,
+}
+
+fn record_self_window(hwnd: HWND, state: &mut LayerEnumState) {
+    let mut own = RECT::default();
+    // SAFETY: `own` is a valid stack `RECT`.
+    if state.self_rects.len() < MAX_SELF && unsafe { GetWindowRect(hwnd, &raw mut own) } != 0 {
+        state.self_rects.push(own);
+    }
+}
+
+fn is_bad_overlay(hwnd_raw: isize, ex: isize, state: &LayerEnumState) -> bool {
+    is_unredirected_tool_overlay(ex)
+        && state
+            .overlay_checks
+            .iter()
+            .any(|c| c.hwnd == hwnd_raw && c.bad)
+}
+
+fn read_eligible_ex_style(
+    hwnd: HWND,
+    hwnd_raw: isize,
+    state: &mut LayerEnumState,
+) -> Result<isize, BOOL> {
+    if state.bad_hwnds.contains(&hwnd_raw) {
+        return Err(1);
+    }
+    // SAFETY: `GetWindowLongPtrW` reads `GWL_EXSTYLE` for valid `hwnd`.
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if is_bad_overlay(hwnd_raw, ex, state) {
+        return Err(1);
+    }
+    if let Some(res) = should_skip_layered_or_unsupported(hwnd, ex, state) {
+        return Err(res);
+    }
+    if is_cloaked(hwnd) {
+        return Err(1);
+    }
+    Ok(ex)
+}
+
 fn handle_layer(hwnd: HWND, state: &mut LayerEnumState) -> BOOL {
     // SAFETY: Win32 window state queries accept any `HWND` enumerated by `EnumWindows`.
-    if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } || is_desktop_shell(hwnd) {
+    if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
         return 1;
     }
     let mut pid = 0u32;
     // SAFETY: `pid` points to valid stack storage.
     let thread = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-    let hwnd_raw = hwnd as isize;
+    let live_wallpaper = match desktop_shell_live_wallpaper(hwnd, pid) {
+        Some(true) => true,
+        Some(false) => return 1,
+        None => false,
+    };
     if pid == state.self_pid {
-        let mut own = RECT::default();
-        // SAFETY: `own` is a valid stack `RECT`.
-        if state.self_rects.len() < MAX_SELF && unsafe { GetWindowRect(hwnd, &raw mut own) } != 0 {
-            state.self_rects.push(own);
-        }
+        record_self_window(hwnd, state);
         return 1;
     }
-    if state.bad_hwnds.contains(&hwnd_raw) {
-        return 1;
-    }
-    // SAFETY: `GetWindowLongPtrW` reads `GWL_EXSTYLE` for valid `hwnd`.
-    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    if is_unredirected_tool_overlay(ex)
-        && state
-            .overlay_checks
-            .iter()
-            .any(|c| c.hwnd == hwnd_raw && c.bad)
-    {
-        return 1;
-    }
-    if let Some(res) = should_skip_layered_or_unsupported(hwnd, ex, state) {
-        return res;
-    }
-    if is_cloaked(hwnd) {
-        return 1;
-    }
-    push_visible_layer(hwnd, (hwnd_raw, pid, thread, ex), state)
+    let hwnd_raw = hwnd as isize;
+    let ex = match read_eligible_ex_style(hwnd, hwnd_raw, state) {
+        Ok(ex) => ex,
+        Err(res) => return res,
+    };
+    let meta = LayerMeta {
+        hwnd: hwnd_raw,
+        pid,
+        thread,
+        ex,
+        live_wallpaper,
+    };
+    push_visible_layer(hwnd, meta, state)
 }
 
-fn push_visible_layer(
-    hwnd: HWND,
-    meta: (isize, u32, u32, isize),
-    state: &mut LayerEnumState,
-) -> BOOL {
-    let (hwnd_raw, pid, thread, ex) = meta;
+fn push_visible_layer(hwnd: HWND, meta: LayerMeta, state: &mut LayerEnumState) -> BOOL {
     let Some(frame) = read_frame_bounds(hwnd) else {
         return 1;
     };
@@ -317,14 +426,15 @@ fn push_visible_layer(
         return BOOL::from(state.layers.len() < MAX_WINDOWS);
     }
     state.layers.push(WindowLayer {
-        hwnd: hwnd_raw,
+        hwnd: meta.hwnd,
         window,
         visible: frame,
         from_wgc: false,
-        pid,
-        thread,
+        live_wallpaper: meta.live_wallpaper,
+        pid: meta.pid,
+        thread: meta.thread,
     });
-    if (ex & EX_LAYERED_MASK) == 0 && !is_unredirected_tool_overlay(ex) {
+    if (meta.ex & EX_LAYERED_MASK) == 0 && !is_unredirected_tool_overlay(meta.ex) {
         cover_opaque_layer(
             &mut state.uncovered,
             &mut state.coverage_overflow,
@@ -342,4 +452,37 @@ unsafe extern "system" fn collect_layer_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
     // SAFETY: `lparam` was created from `&mut LayerEnumState` in `collect_layers` for the duration of `EnumWindows`.
     let state = unsafe { &mut *(lparam as *mut LayerEnumState) };
     handle_layer(hwnd, state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn live_wallpaper_child_classifier_matches_external_renderers_and_skips_stock_shell() {
+        for (cls, child_pid, expected) in [
+            ("WPEDesktopDX11Window", 9684, true),
+            ("CefBrowserWindow", 4444, true),
+            ("CustomInProcessWallpaper", 7320, true),
+            ("SHELLDLL_DefView", 7320, false),
+            ("SHELLDLL_DefView", 9684, false),
+            ("WorkerW", 7320, false),
+            (
+                "Windows.UI.Composition.DesktopWindowContentBridge",
+                7320,
+                false,
+            ),
+            ("", 9684, false),
+        ] {
+            assert_eq!(
+                is_live_wallpaper_child_class(&utf16(cls), child_pid, 7320),
+                expected,
+                "class={cls} child_pid={child_pid}"
+            );
+        }
+    }
 }

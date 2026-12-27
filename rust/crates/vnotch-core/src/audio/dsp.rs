@@ -306,20 +306,38 @@ const fn complex_mul(v: ComplexF32, w: ComplexF32) -> ComplexF32 {
     }
 }
 
+type BitRevSlot = OnceLock<Box<[(u16, u16)]>>;
+
+fn bit_reverse_pairs(n: usize) -> &'static [(u16, u16)] {
+    static PAIRS: [BitRevSlot; 11] = [const { OnceLock::new() }; 11];
+    let slot = (n.trailing_zeros() as usize) - 2;
+    PAIRS[slot].get_or_init(|| {
+        let mut pairs = Vec::with_capacity(n / 2);
+        let i2 = n >> 1;
+        let mut j = 0usize;
+        for i in 0..n.saturating_sub(1) {
+            if i < j {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "n <= MAX_FFT_LENGTH (4096) fits in u16"
+                )]
+                pairs.push((i as u16, j as u16));
+            }
+            let mut k = i2;
+            while k <= j {
+                j -= k;
+                k >>= 1;
+            }
+            j += k;
+        }
+        pairs.into_boxed_slice()
+    })
+}
+
 fn bit_reverse_permute(data: &mut [ComplexF32]) {
-    let n = data.len();
-    let i2 = n >> 1;
-    let mut j = 0usize;
-    for i in 0..n.saturating_sub(1) {
-        if i < j {
-            data.swap(i, j);
-        }
-        let mut k = i2;
-        while k <= j {
-            j -= k;
-            k >>= 1;
-        }
-        j += k;
+    let pairs = bit_reverse_pairs(data.len());
+    for &(a, b) in pairs {
+        data.swap(usize::from(a), usize::from(b));
     }
 }
 
@@ -339,7 +357,27 @@ const fn complex_sub(a: ComplexF32, b: ComplexF32) -> ComplexF32 {
     }
 }
 
+fn fft_radix4_stage1(data: &mut [ComplexF32]) {
+    for blk in data.as_chunks_mut::<4>().0 {
+        let [x0, x1, x2, x3] = *blk;
+        let ab = complex_add(x0, x1);
+        let amb = complex_sub(x0, x1);
+        let cd = complex_add(x2, x3);
+        let d = complex_sub(x2, x3);
+        // Multiply by FFT_TWIDDLES[2] = (0.0, -1.0): (d.y, -d.x)
+        let cmd = ComplexF32 { x: d.y, y: -d.x };
+        blk[0] = complex_add(ab, cd);
+        blk[2] = complex_sub(ab, cd);
+        blk[1] = complex_add(amb, cmd);
+        blk[3] = complex_sub(amb, cmd);
+    }
+}
+
 fn fft_radix4_stage(data: &mut [ComplexF32], l1: usize) {
+    if l1 == 1 {
+        fft_radix4_stage1(data);
+        return;
+    }
     let stage = &FFT_TWIDDLES[l1 - 1..2 * l1 - 1];
     let next_lo = &FFT_TWIDDLES[2 * l1 - 1..3 * l1 - 1];
     let next_hi = &FFT_TWIDDLES[3 * l1 - 1..4 * l1 - 1];
@@ -347,14 +385,21 @@ fn fft_radix4_stage(data: &mut [ComplexF32], l1: usize) {
         let (q0, rest) = blk.split_at_mut(l1);
         let (q1, rest) = rest.split_at_mut(l1);
         let (q2, q3) = rest.split_at_mut(l1);
-        for k in 0..l1 {
-            let (x0, x2) = (q0[k], q2[k]);
-            let (x1, x3) = (complex_mul(q1[k], stage[k]), complex_mul(q3[k], stage[k]));
+        for (((((c0, c1), c2), c3), &ws), (&wlo, &whi)) in q0
+            .iter_mut()
+            .zip(q1.iter_mut())
+            .zip(q2.iter_mut())
+            .zip(q3.iter_mut())
+            .zip(stage)
+            .zip(next_lo.iter().zip(next_hi))
+        {
+            let (x0, x2) = (*c0, *c2);
+            let (x1, x3) = (complex_mul(*c1, ws), complex_mul(*c3, ws));
             let (ab, amb) = (complex_add(x0, x1), complex_sub(x0, x1));
-            let cd = complex_mul(complex_add(x2, x3), next_lo[k]);
-            let cmd = complex_mul(complex_sub(x2, x3), next_hi[k]);
-            (q0[k], q2[k]) = (complex_add(ab, cd), complex_sub(ab, cd));
-            (q1[k], q3[k]) = (complex_add(amb, cmd), complex_sub(amb, cmd));
+            let cd = complex_mul(complex_add(x2, x3), wlo);
+            let cmd = complex_mul(complex_sub(x2, x3), whi);
+            (*c0, *c2) = (complex_add(ab, cd), complex_sub(ab, cd));
+            (*c1, *c3) = (complex_add(amb, cmd), complex_sub(amb, cmd));
         }
     }
 }
@@ -589,14 +634,47 @@ struct FrameLayout {
     format: MixFormat,
 }
 
-fn mix_frame_loop(buffer: &[u8], total_frames: usize, layout: FrameLayout, out_mono: &mut [f32]) {
+fn mix_stereo_f32(buffer: &[u8], out: &mut [f32]) {
+    let (frames, _) = buffer[..out.len() * 8].as_chunks::<8>();
+    for (dst, f) in out.iter_mut().zip(frames) {
+        let l_raw = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
+        let r_raw = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+        let l = if l_raw.is_finite() { l_raw } else { 0.0 };
+        let r = if r_raw.is_finite() { r_raw } else { 0.0 };
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::manual_midpoint,
+            reason = "f32 promoted to f64 cannot overflow; branchless parity with C++ `(l + r) / 2.0`"
+        )]
+        let mono_val = ((f64::from(l) + f64::from(r)) * 0.5) as f32;
+        *dst = mono_val;
+    }
+}
+
+fn mix_stereo_i16(buffer: &[u8], out: &mut [f32]) {
+    const INV_I16: f32 = 1.0 / 32_768.0;
+    let (frames, _) = buffer[..out.len() * 4].as_chunks::<4>();
+    for (dst, f) in out.iter_mut().zip(frames) {
+        let l = f32::from(i16::from_le_bytes([f[0], f[1]])) * INV_I16;
+        let r = f32::from(i16::from_le_bytes([f[2], f[3]])) * INV_I16;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::manual_midpoint,
+            reason = "f32 promoted to f64 cannot overflow; branchless parity with C++ `(l + r) / 2.0`"
+        )]
+        let mono_val = ((f64::from(l) + f64::from(r)) * 0.5) as f32;
+        *dst = mono_val;
+    }
+}
+
+fn mix_generic_frames(buffer: &[u8], layout: FrameLayout, out: &mut [f32]) {
     let bytes_per_frame = layout.bps * layout.channels;
     #[allow(
         clippy::cast_precision_loss,
         reason = "channels <= 64 is exact in IEEE-754 binary64"
     )]
     let ch_f64 = layout.channels as f64;
-    for (frame, dst) in out_mono[..total_frames].iter_mut().enumerate() {
+    for (frame, dst) in out.iter_mut().enumerate() {
         let frame_offset = frame * bytes_per_frame;
         let mut mixed = 0.0_f64;
         if layout.sample_width > 0 {
@@ -617,6 +695,33 @@ fn mix_frame_loop(buffer: &[u8], total_frames: usize, layout: FrameLayout, out_m
         )]
         let mono_val = (mixed / ch_f64) as f32;
         *dst = mono_val;
+    }
+}
+
+fn mix_frame_loop(buffer: &[u8], total_frames: usize, layout: FrameLayout, out_mono: &mut [f32]) {
+    const INV_I16: f32 = 1.0 / 32_768.0;
+    let out = &mut out_mono[..total_frames];
+    match (
+        layout.format.is_float,
+        layout.format.bits_per_sample,
+        layout.channels,
+    ) {
+        (true, 32, 2) => mix_stereo_f32(buffer, out),
+        (true, 32, 1) => {
+            let (frames, _) = buffer[..total_frames * 4].as_chunks::<4>();
+            for (dst, f) in out.iter_mut().zip(frames) {
+                let v = f32::from_le_bytes(*f);
+                *dst = if v.is_finite() { v } else { 0.0 };
+            }
+        }
+        (false, 16, 2) => mix_stereo_i16(buffer, out),
+        (false, 16, 1) => {
+            let (frames, _) = buffer[..total_frames * 2].as_chunks::<2>();
+            for (dst, f) in out.iter_mut().zip(frames) {
+                *dst = f32::from(i16::from_le_bytes(*f)) * INV_I16;
+            }
+        }
+        _ => mix_generic_frames(buffer, layout, out),
     }
 }
 

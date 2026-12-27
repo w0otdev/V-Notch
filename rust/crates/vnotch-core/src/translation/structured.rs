@@ -96,7 +96,8 @@ pub fn is_social_icon(url: Option<&str>, label: &str) -> bool {
     let host = host_port.split(':').next().unwrap_or(host_port);
     let host_ok = host.eq_ignore_ascii_case("fbcdn.net")
         || (host.len() > ".fbcdn.net".len()
-            && host[host.len() - ".fbcdn.net".len()..].eq_ignore_ascii_case(".fbcdn.net"));
+            && host.as_bytes()[host.len() - ".fbcdn.net".len()..]
+                .eq_ignore_ascii_case(b".fbcdn.net"));
     host_ok && path.starts_with("/images/emoji.php/") && contains_only_icons_inner(label, false)
 }
 
@@ -484,6 +485,18 @@ mod tests {
 
         let missing_col = "| X |\n| --- |\n| three |";
         assert!(verify_structured_translation(&sig, missing_col).is_err());
+    }
+
+    #[test]
+    fn social_icon_suffix_can_start_inside_a_multibyte_hostname() {
+        assert!(!is_social_icon(
+            Some("https://例12345678/images/emoji.php/x"),
+            "😭"
+        ));
+        assert!(is_social_icon(
+            Some("https://例.FBCDN.NET/images/emoji.php/x"),
+            "😭"
+        ));
     }
 
     #[test]

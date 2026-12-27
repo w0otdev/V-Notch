@@ -33,3 +33,28 @@ pub mod updater;
 pub mod webcam;
 
 pub use error::{TranslationError, VnCoreError};
+
+#[must_use]
+pub(crate) fn encode_hex(bytes: &[u8], uppercase: bool) -> String {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let table = if uppercase { UPPER } else { LOWER };
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(table[usize::from(b >> 4)]));
+        out.push(char::from(table[usize::from(b & 0x0F)]));
+    }
+    out
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    encode_hex(bytes, false)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn encode_hex_upper(bytes: &[u8]) -> String {
+    encode_hex(bytes, true)
+}

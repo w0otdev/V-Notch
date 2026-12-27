@@ -25,7 +25,7 @@ use crate::sys::m05::{
 static COUNTDOWN_HOSTS: HandleRegistry<CountdownHost> = HandleRegistry::new();
 
 /// Creates a `CountdownHandle` (`vn_countdown_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and natural alignment before writing inside ffi_guard"
@@ -44,7 +44,7 @@ pub extern "system" fn vn_countdown_create(session: i64, out_handle: *mut i64) -
 }
 
 /// Destroys a `CountdownHandle` (`vn_countdown_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_countdown_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if COUNTDOWN_HOSTS.remove(handle) {
@@ -56,7 +56,7 @@ pub extern "system" fn vn_countdown_destroy(handle: i64) -> i32 {
 }
 
 /// Executes a countdown state-machine command (`0=tick, 1=start, 2=pause, 3=resume, 4=reset, 5=adjust_dir, 6=set_custom_ticks, 7=snapshot`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_snapshot` nullness and natural alignment inside ffi_guard"
@@ -92,7 +92,7 @@ pub extern "system" fn vn_countdown_command(
 }
 
 /// Parses a human countdown duration string into 100ns ticks (`vn_countdown_parse_duration`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 input and output pointers inside ffi_guard"
@@ -118,7 +118,7 @@ pub extern "system" fn vn_countdown_parse_duration(
 }
 
 /// Writes canonical calendar strip geometry (`vn_calendar_get_geometry_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_geom` nullness and natural alignment inside ffi_guard"
@@ -132,7 +132,7 @@ pub extern "system" fn vn_calendar_get_geometry_v2(out_geom: *mut VnCalendarGeom
 }
 
 /// Advances calendar wheel scroll accumulator by one wheel event (`vn_calendar_scroll_step`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates input/output POD nullness and natural alignment inside ffi_guard"
@@ -154,7 +154,7 @@ pub extern "system" fn vn_calendar_scroll_step(
 }
 
 /// Formats remaining 100ns countdown ticks as `MM:SS` or `HH:MM:SS` (`vn_countdown_format_remaining`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_utf8` nullness and alignment inside ffi_guard"
@@ -171,7 +171,7 @@ pub extern "system" fn vn_countdown_format_remaining(
 }
 
 /// Computes stepped countdown duration ticks and changed flag (`vn_countdown_adjust_ticks_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -195,7 +195,7 @@ pub extern "system" fn vn_countdown_adjust_ticks_v2(
 }
 
 /// Computes normalized elapsed progress in `[0.0, 1.0]` (`vn_countdown_progress_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -213,7 +213,7 @@ pub extern "system" fn vn_countdown_progress_v2(
 }
 
 /// Clamps custom countdown duration ticks to canonical `[5s, 7d]` bounds (`vn_countdown_clamp_ticks_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -228,7 +228,7 @@ pub extern "system" fn vn_countdown_clamp_ticks_v2(ticks: i64, out_clamped: *mut
 }
 
 /// Clamps calendar day index to `[0, TOTAL_DAYS - 1]` (`vn_calendar_clamp_index_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -241,7 +241,7 @@ pub extern "system" fn vn_calendar_clamp_index_v2(idx: i32, out_clamped: *mut i3
 }
 
 /// Computes calendar strip center index from strip X offset (`vn_calendar_center_index_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -254,7 +254,7 @@ pub extern "system" fn vn_calendar_center_index_v2(strip_x: f64, out_center_idx:
 }
 
 /// Computes calendar highlight ring X position for `center_idx` (`vn_calendar_highlight_x_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -270,7 +270,7 @@ pub extern "system" fn vn_calendar_highlight_x_v2(
 }
 
 /// Computes calendar strip X offset for `center_idx` (`vn_calendar_strip_x_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"

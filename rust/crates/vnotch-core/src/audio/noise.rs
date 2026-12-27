@@ -483,16 +483,18 @@ impl NoiseSynthPair {
         } else {
             0.0
         };
+        let (mut volume, mut gain, norm) = (self.volume, self.gain, self.norm);
+        let (left, right) = (&mut self.left, &mut self.right);
         for [l_slot, r_slot] in out.as_chunks_mut::<2>().0 {
-            self.volume += coefs.c12 * (target_vol - self.volume);
-            self.gain = if self.gain < target_gain {
-                (self.gain + fade_up).min(target_gain)
+            volume += coefs.c12 * (target_vol - volume);
+            gain = if gain < target_gain {
+                (gain + fade_up).min(target_gain)
             } else {
-                (self.gain - fade_down).max(target_gain)
+                (gain - fade_down).max(target_gain)
             };
-            let scale = self.gain * self.volume * 0.5;
-            let l = (soft_limit(step(&mut self.left, coefs) * self.norm) * scale).clamp(-1.0, 1.0);
-            let r = (soft_limit(step(&mut self.right, coefs) * self.norm) * scale).clamp(-1.0, 1.0);
+            let scale = gain * volume * 0.5;
+            let l = (soft_limit(step(left, coefs) * norm) * scale).clamp(-1.0, 1.0);
+            let r = (soft_limit(step(right, coefs) * norm) * scale).clamp(-1.0, 1.0);
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "Clamped to [-1.0, 1.0] * 32767.0"
@@ -500,7 +502,8 @@ impl NoiseSynthPair {
             let (li, ri) = ((l * 32_767.0) as i16, (r * 32_767.0) as i16);
             (*l_slot, *r_slot) = (li, ri);
         }
-        self.gain <= 0.0 && target_gain <= 0.0
+        (self.volume, self.gain) = (volume, gain);
+        gain <= 0.0 && target_gain <= 0.0
     }
 
     /// Fills an interleaved stereo `i16` buffer (`2 * frames`) with zero heap allocations.

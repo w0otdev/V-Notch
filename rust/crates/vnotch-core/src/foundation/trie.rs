@@ -22,6 +22,30 @@ impl Default for TrieNode {
     }
 }
 
+const SYMBOL_TABLE: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut b = 0u8;
+    loop {
+        let lower = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+        if lower >= b'a' && lower <= b'z' {
+            t[b as usize] = lower - b'a';
+        } else if lower >= b'0' && lower <= b'9' {
+            t[b as usize] = 26 + (lower - b'0');
+        } else if lower == b'_' {
+            t[b as usize] = 36;
+        } else if lower == b'-' {
+            t[b as usize] = 37;
+        } else if lower == b'.' {
+            t[b as usize] = 38;
+        }
+        if b == 255 {
+            break;
+        }
+        b += 1;
+    }
+    t
+};
+
 impl KeywordTrie {
     /// Builds a keyword trie from ASCII keyword patterns.
     ///
@@ -53,20 +77,8 @@ impl KeywordTrie {
 
     #[inline]
     const fn symbol(b: u8) -> Option<usize> {
-        let lower = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
-        if lower >= b'a' && lower <= b'z' {
-            Some((lower - b'a') as usize)
-        } else if lower >= b'0' && lower <= b'9' {
-            Some(26 + (lower - b'0') as usize)
-        } else if lower == b'_' {
-            Some(36)
-        } else if lower == b'-' {
-            Some(37)
-        } else if lower == b'.' {
-            Some(38)
-        } else {
-            None
-        }
+        let s = SYMBOL_TABLE[b as usize];
+        if s == 0xFF { None } else { Some(s as usize) }
     }
 
     /// Returns `true` if `text` matches a complete keyword stored in the trie.

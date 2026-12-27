@@ -31,7 +31,7 @@ static SPOTLIGHT_ENGINES: ImmortalRegistry<Arc<SpotlightSearchEngine>> = Immorta
 
 /// Creates a bounded `4096`-slot Spotlight event queue bound to `target_hwnd` (`0` disables `PostMessageW`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_event_session_create(
     target_hwnd: isize,
     out_session: *mut i64,
@@ -45,7 +45,7 @@ pub extern "system" fn vn_spotlight_event_session_create(
 
 /// Drains up to `max_items` queued Spotlight events serialized as a UTF-8 JSON array.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_event_session_poll(
     session: i64,
     max_items: u32,
@@ -66,7 +66,7 @@ pub extern "system" fn vn_spotlight_event_session_poll(
 
 /// Destroys a Spotlight event session handle.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_event_session_destroy(session: i64) -> i32 {
     ffi_guard(|| {
         if destroy_spotlight_event_session(session) {
@@ -79,7 +79,7 @@ pub extern "system" fn vn_spotlight_event_session_destroy(session: i64) -> i32 {
 
 /// Creates a persistent [`SpotlightSearchEngine`] handle registered in [`ImmortalRegistry`].
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_create(
     session: i64,
     prefs_json_utf8: *const u8,
@@ -98,7 +98,7 @@ pub extern "system" fn vn_spotlight_engine_create(
 
 /// Destroys a [`SpotlightSearchEngine`] handle (releasing and joining its IPC receiver thread cleanly).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if SPOTLIGHT_ENGINES.remove(handle) {
@@ -111,7 +111,7 @@ pub extern "system" fn vn_spotlight_engine_destroy(handle: i64) -> i32 {
 
 /// Warms up the engine's Start Menu and `shell:AppsFolder` application index.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_warmup(handle: i64) -> i32 {
     ffi_guard(|| {
         let engine = SPOTLIGHT_ENGINES
@@ -124,7 +124,7 @@ pub extern "system" fn vn_spotlight_engine_warmup(handle: i64) -> i32 {
 
 /// Updates locale number format, excluded roots, and preferences from UTF-8 JSON.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_update_prefs(
     handle: i64,
     prefs_json_utf8: *const u8,
@@ -141,7 +141,7 @@ pub extern "system" fn vn_spotlight_engine_update_prefs(
 
 /// Executes a preferences command (`0..=5`) returning JSON snapshot in `out_resp_json`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_prefs_command(
     handle: i64,
     req: *const VnSpotlightPrefsCmdReq,
@@ -162,7 +162,7 @@ pub extern "system" fn vn_spotlight_engine_prefs_command(
 
 /// Executes a usage command (`0..=3`) returning JSON stats in `out_resp_json`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_usage_command(
     handle: i64,
     req: *const VnSpotlightUsageCmdReq,
@@ -184,7 +184,7 @@ pub extern "system" fn vn_spotlight_engine_usage_command(
 
 /// Submits a search query using `LatestQuery` single-flight generation cancellation.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_submit_query(
     handle: i64,
     req: *const VnSpotlightQueryReq,
@@ -204,7 +204,7 @@ pub extern "system" fn vn_spotlight_engine_submit_query(
 
 /// Cancels any active query on `handle`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_cancel_query(handle: i64) -> i32 {
     ffi_guard(|| {
         let engine = SPOTLIGHT_ENGINES
@@ -217,7 +217,7 @@ pub extern "system" fn vn_spotlight_engine_cancel_query(handle: i64) -> i32 {
 
 /// Cancels the supplied generation without affecting a newer query.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_cancel_query_generation(
     handle: i64,
     generation: u64,
@@ -233,7 +233,7 @@ pub extern "system" fn vn_spotlight_engine_cancel_query_generation(
 
 /// Records an item launch event from UTF-8 JSON into the engine usage store.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_record_launch(
     handle: i64,
     launch_json_utf8: *const u8,
@@ -250,7 +250,7 @@ pub extern "system" fn vn_spotlight_engine_record_launch(
 
 /// Executes or reveals a Spotlight target string and writes its `SystemActionKind` code.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_execute_target(
     handle: i64,
     req: *const VnSpotlightExecuteReq,
@@ -272,7 +272,7 @@ pub extern "system" fn vn_spotlight_engine_execute_target(
 
 /// Reports whether Windows Search and Everything backends are currently available.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_engine_status(
     handle: i64,
     out_wsearch_available: *mut u8,
@@ -292,7 +292,7 @@ pub extern "system" fn vn_spotlight_engine_status(
 
 /// Resolves Spotlight panel measure width (`vn_spotlight_layout_resolve_measure_width_v2`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_layout_resolve_measure_width_v2(
     actual_width: f64,
     configured_width: f64,
@@ -308,7 +308,7 @@ pub extern "system" fn vn_spotlight_layout_resolve_measure_width_v2(
 
 /// Calculates Spotlight entrance size (`vn_spotlight_layout_calculate_entrance_size_v2`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_layout_calculate_entrance_size_v2(
     req: *const VnSpotlightEntranceSizeReq,
     out_size: *mut VnSpotlightEntranceSizeOut,
@@ -330,7 +330,7 @@ pub extern "system" fn vn_spotlight_layout_calculate_entrance_size_v2(
 
 /// Extracts fallback label UTF-8 byte prefix length (`vn_spotlight_system_catalog_extract_fallback_len_v2`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_system_catalog_extract_fallback_len_v2(
     keywords_utf8: *const u8,
     keywords_len: u32,
@@ -346,7 +346,7 @@ pub extern "system" fn vn_spotlight_system_catalog_extract_fallback_len_v2(
 
 /// Determines whether localized string matches its fallback key (`vn_spotlight_system_catalog_should_use_fallback_v2`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_system_catalog_should_use_fallback_v2(
     req: *const VnSpotlightFallbackReq,
     out_use_fallback: *mut u8,
@@ -362,7 +362,7 @@ pub extern "system" fn vn_spotlight_system_catalog_should_use_fallback_v2(
 
 /// Validates Spotlight target string safety (`vn_spotlight_launcher_is_target_string_safe_v2`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_launcher_is_target_string_safe_v2(
     target_utf8: *const u8,
     target_len: u32,
@@ -377,7 +377,7 @@ pub extern "system" fn vn_spotlight_launcher_is_target_string_safe_v2(
 
 /// Checks for `shell:AppsFolder\` prefix (`vn_spotlight_launcher_is_apps_folder_target_v2`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotlight_launcher_is_apps_folder_target_v2(
     target_utf8: *const u8,
     target_len: u32,

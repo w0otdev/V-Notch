@@ -119,10 +119,12 @@ impl TransportAction {
 /// Session lookup hint resolved from the active snapshot.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionHint<'a> {
-    /// Exact `source_app_id|0x...` session identity key when available.
+    /// Exact `source_app_id|ordinal` session identity key when available.
     pub session_key: Option<&'a str>,
     /// Fallback source application AUMID.
     pub app_id: Option<&'a str>,
+    /// Active track title hint for disambiguating multi-session apps.
+    pub track: Option<&'a str>,
 }
 
 /// Result of dispatching an SMTC transport command on the WinRT worker.
@@ -203,16 +205,118 @@ fn compute_seek_target(position_ticks: i64, start_ticks: i64, end_ticks: i64) ->
     start_ticks.max(0).saturating_add(clamped)
 }
 
+#[cfg(any(test, all(windows, not(miri))))]
+fn stable_session_key(aumid: &str, ordinal: usize) -> String {
+    format!("{aumid}|{ordinal}")
+}
+
+#[cfg(any(test, all(windows, not(miri))))]
+fn extrapolate_live_position(
+    (pos, start, end): (i64, i64, i64),
+    (updated_utc_ticks, now_utc_ticks): (i64, i64),
+    (is_playing, rate): (bool, f64),
+) -> i64 {
+    if !is_playing || updated_utc_ticks <= 0 || now_utc_ticks <= updated_utc_ticks {
+        return pos;
+    }
+    let elapsed = (now_utc_ticks - updated_utc_ticks).clamp(0, 3_600 * 10_000_000);
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "Bounded 1-hour elapsed tick delta fits f64/i64 cleanly"
+    )]
+    let delta = (elapsed as f64 * rate.clamp(0.0, 8.0)).round() as i64;
+    let live = pos.saturating_add(delta);
+    if end > start {
+        live.clamp(start, end)
+    } else {
+        live
+    }
+}
+
+#[cfg(any(test, all(windows, not(miri))))]
+fn title_matches_hint(session_title: &str, hint_track: &str) -> bool {
+    let a = session_title.trim();
+    let b = hint_track.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let al = a.to_ascii_lowercase();
+    let bl = b.to_ascii_lowercase();
+    al.contains(&bl) || bl.contains(&al)
+}
+
+#[cfg(any(test, all(windows, not(miri))))]
+#[derive(Debug, Clone, Copy)]
+struct SessionCandidate<'a> {
+    session_key: &'a str,
+    app_id: &'a str,
+    title: &'a str,
+    is_playing: bool,
+}
+
+#[cfg(any(test, all(windows, not(miri))))]
+fn select_session_candidate(
+    candidates: &[SessionCandidate<'_>],
+    hint: SessionHint<'_>,
+) -> Option<usize> {
+    let key = hint.session_key.filter(|s| !s.is_empty());
+    let app = hint.app_id.filter(|s| !s.is_empty());
+    let track = hint.track.filter(|s| !s.is_empty());
+    let exact_key = key.and_then(|k| candidates.iter().position(|c| c.session_key == k));
+    if let Some(idx) = exact_key {
+        let same_app_count = candidates
+            .iter()
+            .filter(|c| c.app_id.eq_ignore_ascii_case(candidates[idx].app_id))
+            .count();
+        if same_app_count <= 1 || track.is_none_or(|t| title_matches_hint(candidates[idx].title, t))
+        {
+            return Some(idx);
+        }
+    }
+    if let (Some(a), Some(t)) = (app, track)
+        && let Some(idx) = candidates
+            .iter()
+            .position(|c| c.app_id.eq_ignore_ascii_case(a) && title_matches_hint(c.title, t))
+    {
+        return Some(idx);
+    }
+    if exact_key.is_some() {
+        return exact_key;
+    }
+    app.and_then(|a| {
+        candidates
+            .iter()
+            .position(|c| c.app_id.eq_ignore_ascii_case(a) && c.is_playing)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .position(|c| c.app_id.eq_ignore_ascii_case(a))
+            })
+    })
+}
+
+#[cfg(all(windows, not(miri)))]
+fn current_utc_dotnet_ticks() -> i64 {
+    const UNIX_EPOCH_DOTNET_TICKS: i64 = 621_355_968_000_000_000;
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let ticks = i64::try_from(elapsed.as_nanos() / 100).unwrap_or(0);
+    UNIX_EPOCH_DOTNET_TICKS.saturating_add(ticks)
+}
+
 #[cfg(all(windows, not(miri)))]
 mod winrt_impl {
     use super::{
         DIRTY_CURRENT, DIRTY_MEDIA_PROPS, DIRTY_PLAYBACK, DIRTY_SESSIONS, DIRTY_TIMELINE,
-        FILETIME_TO_DOTNET_TICKS, RewindTracker, SessionHint, SmtcDirtyFlags, SmtcRawSession,
-        TransportAction, TransportOutcome, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-        VK_MEDIA_PREV_TRACK, compute_seek_target,
+        FILETIME_TO_DOTNET_TICKS, RewindTracker, SessionCandidate, SessionHint, SmtcDirtyFlags,
+        SmtcRawSession, TransportAction, TransportOutcome, VK_MEDIA_NEXT_TRACK,
+        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, compute_seek_target, current_utc_dotnet_ticks,
+        extrapolate_live_position, select_session_candidate, stable_session_key,
     };
     use crate::sys::m04::win32_misc::send_extended_key_tap;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::Arc;
     use vnotch_core::VnCoreError;
     use vnotch_core::media::platform::is_browser_app;
@@ -223,16 +327,54 @@ mod winrt_impl {
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     };
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-    use windows::core::Interface;
 
     struct BoundSession {
         session: SmtcSession,
+        source_app_id: String,
+        session_key: String,
         media_tok: Option<i64>,
         playback_tok: Option<i64>,
         timeline_tok: Option<i64>,
     }
 
     impl BoundSession {
+        fn bind(
+            dirty: &Arc<SmtcDirtyFlags>,
+            session: SmtcSession,
+            source_app_id: String,
+            session_key: String,
+        ) -> Self {
+            let d1 = Arc::clone(dirty);
+            let media_tok = session
+                .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                    d1.mark(DIRTY_MEDIA_PROPS);
+                    Ok(())
+                }))
+                .ok();
+            let d2 = Arc::clone(dirty);
+            let playback_tok = session
+                .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                    d2.mark(DIRTY_PLAYBACK);
+                    Ok(())
+                }))
+                .ok();
+            let d3 = Arc::clone(dirty);
+            let timeline_tok = session
+                .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                    d3.mark(DIRTY_TIMELINE);
+                    Ok(())
+                }))
+                .ok();
+            Self {
+                session,
+                source_app_id,
+                session_key,
+                media_tok,
+                playback_tok,
+                timeline_tok,
+            }
+        }
+
         fn revoke(self) {
             if let Some(tok) = self.media_tok {
                 let _ = self.session.RemoveMediaPropertiesChanged(tok);
@@ -252,7 +394,7 @@ mod winrt_impl {
         dirty: Arc<SmtcDirtyFlags>,
         sessions_tok: i64,
         current_tok: i64,
-        bound: HashMap<usize, BoundSession>,
+        bound: Vec<BoundSession>,
         rewind: RewindTracker,
     }
 
@@ -296,46 +438,68 @@ mod winrt_impl {
                 dirty,
                 sessions_tok,
                 current_tok,
-                bound: HashMap::new(),
+                bound: Vec::new(),
                 rewind: RewindTracker::default(),
             })
         }
 
-        /// Reads all active SMTC sessions asynchronously, binding new sessions once and revoking stale hooks.
+        fn rebind_sessions(&mut self) -> Result<(), VnCoreError> {
+            for bound in self.bound.drain(..) {
+                bound.revoke();
+            }
+            let list = self
+                .manager
+                .GetSessions()
+                .map_err(|e| VnCoreError::Failure(format!("SMTC GetSessions failed: {e}")))?;
+            let count = list.Size().unwrap_or(0);
+            let mut ordinals: HashMap<String, usize> = HashMap::new();
+            for idx in 0..count {
+                let Ok(session) = list.GetAt(idx) else {
+                    continue;
+                };
+                let Ok(aumid_h) = session.SourceAppUserModelId() else {
+                    continue;
+                };
+                let source_app_id = aumid_h.to_string_lossy();
+                let entry = ordinals
+                    .entry(source_app_id.to_ascii_lowercase())
+                    .or_insert(0);
+                let session_key = stable_session_key(&source_app_id, *entry);
+                *entry += 1;
+                self.bound.push(BoundSession::bind(
+                    &self.dirty,
+                    session,
+                    source_app_id,
+                    session_key,
+                ));
+            }
+            Ok(())
+        }
+
+        /// Reads all active SMTC sessions asynchronously, rebinding handlers only when sessions change.
         ///
         /// # Errors
         /// Returns [`VnCoreError::Failure`] if WinRT enumeration fails.
-        pub async fn collect_sessions(&mut self) -> Result<Vec<SmtcRawSession>, VnCoreError> {
+        pub async fn collect_sessions(
+            &mut self,
+            force_rebind: bool,
+        ) -> Result<Vec<SmtcRawSession>, VnCoreError> {
+            if force_rebind || self.bound.is_empty() {
+                self.rebind_sessions()?;
+            }
             let current_aumid = self
                 .manager
                 .GetCurrentSession()
                 .ok()
                 .and_then(|s| s.SourceAppUserModelId().ok())
                 .map(|h| h.to_string_lossy());
-            let list = self
-                .manager
-                .GetSessions()
-                .map_err(|e| VnCoreError::Failure(format!("SMTC GetSessions failed: {e}")))?;
-            let count = list.Size().unwrap_or(0);
-            let mut active_ids = HashSet::with_capacity(usize::try_from(count).unwrap_or(0));
-            let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-            for idx in 0..count {
-                let Ok(session) = list.GetAt(idx) else {
-                    continue;
-                };
-                let identity = session.as_raw() as usize;
-                active_ids.insert(identity);
-                self.bind_session_once(identity, &session);
-                if let Ok(Some(raw)) = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    read_single_session(&session, identity, current_aumid.as_deref()),
-                )
-                .await
-                {
-                    out.push(raw);
-                }
+            let (out, stale) = read_bound_sessions(&self.bound, current_aumid.as_deref()).await;
+            if stale && !force_rebind {
+                self.rebind_sessions()?;
+                let (refreshed, _) =
+                    read_bound_sessions(&self.bound, current_aumid.as_deref()).await;
+                return Ok(refreshed);
             }
-            self.unbind_stale_sessions(&active_ids);
             Ok(out)
         }
 
@@ -346,7 +510,7 @@ mod winrt_impl {
             action: TransportAction,
             position_ticks: i64,
         ) -> TransportOutcome {
-            let target = self.pick_session(hint);
+            let target = self.pick_session(hint).await;
             match action {
                 TransportAction::TogglePlayPause => Self::dispatch_toggle(target.as_ref()).await,
                 TransportAction::Next => self.dispatch_next(target.as_ref()).await,
@@ -357,8 +521,7 @@ mod winrt_impl {
 
         async fn dispatch_toggle(target: Option<&SmtcSession>) -> TransportOutcome {
             if let Some(sess) = target
-                && let Ok(op) = sess.TryTogglePlayPauseAsync()
-                && op.await.is_ok_and(|ok| ok)
+                && try_toggle_session(sess).await
             {
                 return TransportOutcome::Handled(true);
             }
@@ -369,8 +532,7 @@ mod winrt_impl {
         async fn dispatch_next(&mut self, target: Option<&SmtcSession>) -> TransportOutcome {
             self.rewind.reset();
             if let Some(sess) = target {
-                if is_skip_enabled(sess, true)
-                    && let Ok(op) = sess.TrySkipNextAsync()
+                if let Ok(op) = sess.TrySkipNextAsync()
                     && op.await.is_ok_and(|ok| ok)
                 {
                     return TransportOutcome::Handled(true);
@@ -391,11 +553,11 @@ mod winrt_impl {
                 let aumid = sess
                     .SourceAppUserModelId()
                     .map_or_default(|s| s.to_string_lossy());
-                let raw_tl = read_raw_timeline(sess);
+                let live_tl = read_live_timeline(sess);
                 let now = std::time::Instant::now();
-                if self.rewind.should_rewind(&aumid, raw_tl, now) {
+                if self.rewind.should_rewind(&aumid, live_tl, now) {
                     self.rewind.record(&aumid, now);
-                    if try_change_position(sess, raw_tl.2.max(0)).await
+                    if try_change_position(sess, live_tl.2.max(0)).await
                         || try_seek_timeline_edge(sess, false).await.is_some()
                     {
                         return TransportOutcome::SeekedToTimelineEdge {
@@ -405,8 +567,7 @@ mod winrt_impl {
                     }
                 }
                 self.rewind.reset();
-                if is_skip_enabled(sess, false)
-                    && let Ok(op) = sess.TrySkipPreviousAsync()
+                if let Ok(op) = sess.TrySkipPreviousAsync()
                     && op.await.is_ok_and(|ok| ok)
                 {
                     return TransportOutcome::Handled(true);
@@ -431,89 +592,25 @@ mod winrt_impl {
             TransportOutcome::Handled(try_change_position(sess, clamped).await)
         }
 
-        fn pick_session(&self, hint: SessionHint<'_>) -> Option<SmtcSession> {
-            let key = hint.session_key.filter(|s| !s.is_empty());
-            let app = hint.app_id.filter(|s| !s.is_empty());
-            if (key.is_some() || app.is_some())
-                && let Ok(list) = self.manager.GetSessions()
+        async fn pick_session(&mut self, hint: SessionHint<'_>) -> Option<SmtcSession> {
+            if self.bound.is_empty() {
+                let _ = self.rebind_sessions();
+            }
+            if let Some(sess) = select_bound_session(&self.bound, hint).await {
+                return Some(sess);
+            }
+            if self.rebind_sessions().is_ok()
+                && let Some(sess) = select_bound_session(&self.bound, hint).await
             {
-                let mut app_match = None;
-                for idx in 0..list.Size().unwrap_or(0) {
-                    let Ok(sess) = list.GetAt(idx) else {
-                        continue;
-                    };
-                    let Ok(id) = sess.SourceAppUserModelId() else {
-                        continue;
-                    };
-                    let aumid = id.to_string_lossy();
-                    if key.is_some_and(|k| format!("{aumid}|{:#x}", sess.as_raw() as usize) == k) {
-                        return Some(sess);
-                    }
-                    if app_match.is_none() && app.is_some_and(|p| aumid.eq_ignore_ascii_case(p)) {
-                        app_match = Some(sess);
-                    }
-                }
-                if app_match.is_some() {
-                    return app_match;
-                }
+                return Some(sess);
             }
             self.manager.GetCurrentSession().ok()
-        }
-
-        fn bind_session_once(&mut self, identity: usize, session: &SmtcSession) {
-            if self.bound.contains_key(&identity) {
-                return;
-            }
-            let d1 = Arc::clone(&self.dirty);
-            let media_tok = session
-                .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                    d1.mark(DIRTY_MEDIA_PROPS);
-                    Ok(())
-                }))
-                .ok();
-            let d2 = Arc::clone(&self.dirty);
-            let playback_tok = session
-                .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                    d2.mark(DIRTY_PLAYBACK);
-                    Ok(())
-                }))
-                .ok();
-            let d3 = Arc::clone(&self.dirty);
-            let timeline_tok = session
-                .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                    d3.mark(DIRTY_TIMELINE);
-                    Ok(())
-                }))
-                .ok();
-            self.bound.insert(
-                identity,
-                BoundSession {
-                    session: session.clone(),
-                    media_tok,
-                    playback_tok,
-                    timeline_tok,
-                },
-            );
-        }
-
-        fn unbind_stale_sessions(&mut self, active_ids: &HashSet<usize>) {
-            let stale: Vec<usize> = self
-                .bound
-                .keys()
-                .copied()
-                .filter(|id| !active_ids.contains(id))
-                .collect();
-            for id in stale {
-                if let Some(bound) = self.bound.remove(&id) {
-                    bound.revoke();
-                }
-            }
         }
     }
 
     impl Drop for WinRtSmtcAdapter {
         fn drop(&mut self) {
-            for (_, bound) in self.bound.drain() {
+            for bound in self.bound.drain(..) {
                 bound.revoke();
             }
             let _ = self.manager.RemoveSessionsChanged(self.sessions_tok);
@@ -521,20 +618,103 @@ mod winrt_impl {
         }
     }
 
+    async fn read_bound_sessions(
+        bound: &[BoundSession],
+        current_aumid: Option<&str>,
+    ) -> (Vec<SmtcRawSession>, bool) {
+        let mut out = Vec::with_capacity(bound.len());
+        let mut stale = false;
+        for entry in bound {
+            if entry.session.SourceAppUserModelId().is_err() {
+                stale = true;
+                continue;
+            }
+            if let Ok(Some(raw)) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                read_single_session(entry, current_aumid),
+            )
+            .await
+            {
+                out.push(raw);
+            }
+        }
+        (out, stale)
+    }
+
+    async fn collect_candidate_titles(
+        bound: &[BoundSession],
+        hint: SessionHint<'_>,
+    ) -> Vec<String> {
+        let multi_same_app = hint.app_id.is_some_and(|app| {
+            bound
+                .iter()
+                .filter(|b| b.source_app_id.eq_ignore_ascii_case(app))
+                .count()
+                > 1
+        });
+        let need_titles = multi_same_app && hint.track.is_some_and(|t| !t.is_empty());
+        let mut titles = Vec::with_capacity(bound.len());
+        for entry in bound {
+            let title = if need_titles
+                && hint
+                    .app_id
+                    .is_some_and(|a| entry.source_app_id.eq_ignore_ascii_case(a))
+            {
+                read_session_title(&entry.session).await
+            } else {
+                String::new()
+            };
+            titles.push(title);
+        }
+        titles
+    }
+
+    async fn select_bound_session(
+        bound: &[BoundSession],
+        hint: SessionHint<'_>,
+    ) -> Option<SmtcSession> {
+        if bound.is_empty() {
+            return None;
+        }
+        let titles = collect_candidate_titles(bound, hint).await;
+        let candidates: Vec<SessionCandidate<'_>> = bound
+            .iter()
+            .zip(&titles)
+            .map(|(entry, title)| SessionCandidate {
+                session_key: &entry.session_key,
+                app_id: &entry.source_app_id,
+                title,
+                is_playing: read_playback_info(&entry.session).0,
+            })
+            .collect();
+        select_session_candidate(&candidates, hint).map(|idx| bound[idx].session.clone())
+    }
+
+    async fn read_session_title(session: &SmtcSession) -> String {
+        let Ok(op) = session.TryGetMediaPropertiesAsync() else {
+            return String::new();
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(200), op)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|p| p.Title().ok())
+            .map_or_default(|s| s.to_string_lossy())
+    }
+
     async fn read_single_session(
-        session: &SmtcSession,
-        identity: usize,
+        bound: &BoundSession,
         current_aumid: Option<&str>,
     ) -> Option<SmtcRawSession> {
-        let source_app_id = session.SourceAppUserModelId().ok()?.to_string_lossy();
+        let source_app_id = bound.source_app_id.clone();
         let is_os_current = current_aumid.is_some_and(|cur| cur == source_app_id);
-        let (is_playing, playback_rate, is_seek_enabled) = read_playback_info(session);
+        let (is_playing, playback_rate, is_seek_enabled) = read_playback_info(&bound.session);
         let (position_ticks, duration_ticks, seek_start_ticks, last_updated_utc_ticks) =
-            read_timeline_fields(session);
-        let (title, artist, album, has_thumbnail) = read_media_properties(session).await;
+            read_timeline_fields(&bound.session);
+        let (title, artist, album, has_thumbnail) = read_media_properties(&bound.session).await;
 
         Some(SmtcRawSession {
-            session_key: format!("{source_app_id}|{identity:#x}"),
+            session_key: bound.session_key.clone(),
             source_app_id,
             title,
             artist,
@@ -551,19 +731,51 @@ mod winrt_impl {
         })
     }
 
-    fn is_skip_enabled(session: &SmtcSession, next: bool) -> bool {
-        let Ok(playback) = session.GetPlaybackInfo() else {
+    async fn try_play(session: &SmtcSession) -> bool {
+        let Ok(op) = session.TryPlayAsync() else {
             return false;
         };
-        let Ok(controls) = playback.Controls() else {
+        op.await.is_ok_and(|ok| ok)
+    }
+
+    async fn try_pause(session: &SmtcSession) -> bool {
+        let Ok(op) = session.TryPauseAsync() else {
             return false;
         };
-        let res = if next {
-            controls.IsNextEnabled()
+        op.await.is_ok_and(|ok| ok)
+    }
+
+    async fn try_toggle_session(session: &SmtcSession) -> bool {
+        let playback = session.GetPlaybackInfo().ok();
+        let playing = playback
+            .as_ref()
+            .and_then(|p| p.PlaybackStatus().ok())
+            .is_some_and(|st| st == PlaybackStatus::Playing);
+        let controls = playback.as_ref().and_then(|p| p.Controls().ok());
+        let can_pause = controls
+            .as_ref()
+            .and_then(|c| c.IsPauseEnabled().ok())
+            .unwrap_or(false);
+        let can_play = controls
+            .as_ref()
+            .and_then(|c| c.IsPlayEnabled().ok())
+            .unwrap_or(false);
+        if playing && can_pause && try_pause(session).await {
+            return true;
+        }
+        if !playing && can_play && try_play(session).await {
+            return true;
+        }
+        if let Ok(op) = session.TryTogglePlayPauseAsync()
+            && op.await.is_ok_and(|ok| ok)
+        {
+            return true;
+        }
+        if playing {
+            try_pause(session).await
         } else {
-            controls.IsPreviousEnabled()
-        };
-        res.unwrap_or(false)
+            try_play(session).await
+        }
     }
 
     fn read_raw_timeline(session: &SmtcSession) -> (bool, i64, i64, i64) {
@@ -574,6 +786,25 @@ mod winrt_impl {
         let start = tl.StartTime().map_or(0, |t| t.Duration);
         let end = tl.EndTime().map_or(0, |t| t.Duration);
         (true, pos, start, end)
+    }
+
+    fn read_live_timeline(session: &SmtcSession) -> (bool, i64, i64, i64) {
+        let Ok(tl) = session.GetTimelineProperties() else {
+            return (false, 0, 0, 0);
+        };
+        let pos = tl.Position().map_or(0, |t| t.Duration);
+        let start = tl.StartTime().map_or(0, |t| t.Duration);
+        let end = tl.EndTime().map_or(0, |t| t.Duration);
+        let updated = tl.LastUpdatedTime().map_or(0, |dt| {
+            dt.UniversalTime.saturating_add(FILETIME_TO_DOTNET_TICKS)
+        });
+        let (is_playing, rate, _) = read_playback_info(session);
+        let live_pos = extrapolate_live_position(
+            (pos, start, end),
+            (updated, current_utc_dotnet_ticks()),
+            (is_playing, rate),
+        );
+        (true, live_pos, start, end)
     }
 
     async fn try_change_position(session: &SmtcSession, target_ticks: i64) -> bool {
@@ -589,8 +820,22 @@ mod winrt_impl {
             return None;
         }
         if to_end {
-            if end <= 0 || !try_change_position(session, end).await {
+            if end <= 0 {
                 return None;
+            }
+            let (is_playing, _, _) = read_playback_info(session);
+            // Paused HTML5 media stays frozen on the final frame unless playback resumes
+            // briefly so the `ended` event fires and triggers autoplay next.
+            let target = if is_playing {
+                end
+            } else {
+                (end - 2_000_000).max(start)
+            };
+            if !try_change_position(session, target).await {
+                return None;
+            }
+            if !is_playing {
+                let _ = try_play(session).await;
             }
             Some((end - start).max(0))
         } else if try_change_position(session, start.max(0)).await {
@@ -694,5 +939,82 @@ mod tests {
         assert_eq!(compute_seek_target(1500, 0, 1000), 1000);
         assert_eq!(compute_seek_target(250, 10_000, 11_000), 10_250);
         assert_eq!(compute_seek_target(2_500, 10_000, 11_000), 11_000);
+    }
+
+    fn sample_candidates() -> [SessionCandidate<'static>; 3] {
+        [
+            SessionCandidate {
+                session_key: "chrome.exe|0",
+                app_id: "chrome.exe",
+                title: "Idle Tab Video",
+                is_playing: false,
+            },
+            SessionCandidate {
+                session_key: "chrome.exe|1",
+                app_id: "chrome.exe",
+                title: "Active Song - YouTube",
+                is_playing: true,
+            },
+            SessionCandidate {
+                session_key: "Spotify.exe|0",
+                app_id: "Spotify.exe",
+                title: "Spotify Track",
+                is_playing: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn stable_session_key_and_candidate_selection_prefer_key_and_title() {
+        assert_eq!(stable_session_key("chrome.exe", 0), "chrome.exe|0");
+        assert_eq!(stable_session_key("chrome.exe", 1), "chrome.exe|1");
+        let list = sample_candidates();
+        let pick = |k, app, track| {
+            let hint = SessionHint {
+                session_key: k,
+                app_id: app,
+                track,
+            };
+            select_session_candidate(&list, hint)
+        };
+        let song = Some("Active Song");
+        assert_eq!(
+            pick(Some("chrome.exe|1"), Some("chrome.exe"), song),
+            Some(1)
+        );
+        assert_eq!(
+            pick(Some("chrome.exe|0"), Some("chrome.exe"), song),
+            Some(1)
+        );
+        assert_eq!(
+            pick(Some("chrome.exe|9"), Some("chrome.exe"), None),
+            Some(1)
+        );
+        assert_eq!(
+            pick(Some("Spotify.exe|0"), Some("Spotify.exe"), Some("Other")),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn extrapolate_live_position_advances_only_while_playing_and_clamps() {
+        let t0 = 639_000_000_000_000_000_i64;
+        let ten_sec = 10 * 10_000_000_i64;
+        let dur = 60 * 10_000_000_i64;
+        // Paused session keeps raw position.
+        assert_eq!(
+            extrapolate_live_position((0, 0, dur), (t0, t0 + ten_sec), (false, 1.0)),
+            0
+        );
+        // Playing session advances by elapsed * rate.
+        assert_eq!(
+            extrapolate_live_position((0, 0, dur), (t0, t0 + ten_sec), (true, 1.5)),
+            15 * 10_000_000
+        );
+        // Clamps to end bound.
+        assert_eq!(
+            extrapolate_live_position((0, 0, dur), (t0, t0 + 100 * 10_000_000), (true, 1.0)),
+            dur
+        );
     }
 }

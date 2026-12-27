@@ -327,9 +327,8 @@ pub(crate) fn normalize_loose_ascii_bytes(value: &[u8], out: &mut Vec<u8>) {
 #[inline]
 pub(crate) fn spotify_match_normalized_bytes(
     cand: &[u8],
-    exp: &[u8],
-    exact: i32,
-    contains: i32,
+    (exp, finder): (&[u8], &memchr::memmem::Finder<'_>),
+    (exact, contains): (i32, i32),
 ) -> i32 {
     if cand.is_empty() || exp.is_empty() {
         return 0;
@@ -337,7 +336,7 @@ pub(crate) fn spotify_match_normalized_bytes(
     if cand == exp {
         return exact;
     }
-    if cand.len() >= exp.len() && cand.windows(exp.len()).any(|w| w == exp) {
+    if cand.len() >= exp.len() && finder.find(cand).is_some() {
         contains
     } else {
         0

@@ -31,7 +31,7 @@ fn config_pod_to_json(pod: VnSelectionReaderConfigPod) -> Result<String, VnStatu
 }
 
 /// Creates a UIAutomation/double-Shift selection reader (`vn_selection_reader_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_selection_reader_create(
     _session: i64,
     cfg: *const VnSelectionReaderConfigPod,
@@ -51,7 +51,7 @@ pub extern "system" fn vn_selection_reader_create(
 }
 
 /// Destroys a selection reader handle (`vn_selection_reader_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_selection_reader_destroy(reader: i64) -> i32 {
     ffi_guard(|| {
         if SELECTION_READERS.remove(reader) {
@@ -63,7 +63,7 @@ pub extern "system" fn vn_selection_reader_destroy(reader: i64) -> i32 {
 }
 
 /// Updates selection reader policy dynamically (`vn_selection_reader_set_options`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_selection_reader_set_options(
     reader: i64,
     cfg: *const VnSelectionReaderConfigPod,
@@ -76,7 +76,7 @@ pub extern "system" fn vn_selection_reader_set_options(
 }
 
 /// Requests an asynchronous foreground selection scan (`vn_selection_reader_request_manual`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_selection_reader_request_manual(
     reader: i64,
     out_version: *mut u64,
@@ -90,7 +90,7 @@ pub extern "system" fn vn_selection_reader_request_manual(
 }
 
 /// Requests replacement of a captured selection (`vn_selection_reader_replace`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_selection_reader_replace(
     reader: i64,
     req: *const VnSelectionReplaceRequest,
@@ -110,7 +110,7 @@ pub extern "system" fn vn_selection_reader_replace(
 }
 
 /// Drains queued `SelectionEvent` items as a JSON array (`vn_selection_reader_events_drain`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_selection_reader_events_drain(
     reader: i64,
     max_events: u32,

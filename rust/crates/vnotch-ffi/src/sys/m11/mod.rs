@@ -34,4 +34,4 @@ pub fn detect_system_ram_gib() -> f64 {
     }
 }
 
-pub(crate) mod custom_registry;
+pub mod custom_registry;

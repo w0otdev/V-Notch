@@ -13,6 +13,33 @@ use crate::sys::m05::{NotificationMonitorHost, read_aumid_logo_bytes, resolve_ap
 
 static NOTIFY_HOSTS: HandleRegistry<NotificationMonitorHost> = HandleRegistry::new();
 
+/// Invokes the default action for the displayed Windows notification, identified by ID, source and time.
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "ABI entry validates the counted UTF-8 input and output pointer before dispatch"
+)]
+pub extern "system" fn vn_notify_activate_notification(
+    id: u32,
+    creation_unix_ms: i64,
+    req: *const VnNotifyActivateRequest,
+    out_activated: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        if out_activated.is_null() {
+            return Err(VnStatus::InvalidArg);
+        }
+        // SAFETY: The caller keeps the request and its counted UTF-8 slice alive through dispatch.
+        let request = unsafe { read_aligned_pod(req) }?;
+        // SAFETY: The request contains the pinned application ID and its byte count.
+        let source = unsafe { read_utf8_slice(request.app_id_utf8, request.id_len) }?;
+        let activated =
+            crate::sys::m05::toast_activation::activate_notification(id, creation_unix_ms, source);
+        // SAFETY: The caller supplies writable storage and we checked it before invoking the action.
+        unsafe { write_u8_flag(out_activated, activated) }
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BannerMetricsJsonRequest {
@@ -30,7 +57,7 @@ struct BannerMetricsJsonRequest {
 }
 
 /// Creates a `NotificationMonitorHandle` (`vn_notify_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment before writing inside ffi_guard"
@@ -49,7 +76,7 @@ pub extern "system" fn vn_notify_create(session: i64, enabled: u8, out_handle: *
 }
 
 /// Destroys a `NotificationMonitorHandle` (`vn_notify_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_notify_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if NOTIFY_HOSTS.remove(handle) {
@@ -61,7 +88,7 @@ pub extern "system" fn vn_notify_destroy(handle: i64) -> i32 {
 }
 
 /// Enables or pauses WinRT notification ingestion (`vn_notify_set_enabled`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_notify_set_enabled(handle: i64, enabled: u8) -> i32 {
     ffi_guard(|| {
         let host = NOTIFY_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
@@ -71,7 +98,7 @@ pub extern "system" fn vn_notify_set_enabled(handle: i64, enabled: u8) -> i32 {
 }
 
 /// Attempts to focus a visible window matching the notification source app (`vn_notify_activate_app`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request pointer alignment and output byte pointer inside ffi_guard"
@@ -99,7 +126,7 @@ pub extern "system" fn vn_notify_activate_app(
 }
 
 /// Computes notification banner metrics from UTF-8 JSON (`vn_notify_compute_banner_metrics`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 input slice and output VnOwnedBytes alignment inside ffi_guard"
@@ -136,7 +163,7 @@ pub extern "system" fn vn_notify_compute_banner_metrics(
 }
 
 /// Extracts fallback avatar initials from `(title, app_name)` (`vn_notify_extract_initials`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request pointer alignment and output VnOwnedBytes alignment inside ffi_guard"
@@ -159,7 +186,7 @@ pub extern "system" fn vn_notify_extract_initials(
 }
 
 /// Resolves an application icon file path if directly available (`vn_notify_resolve_app_icon_source`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request pointer alignment and output VnOwnedBytes alignment inside ffi_guard"
@@ -187,7 +214,7 @@ pub extern "system" fn vn_notify_resolve_app_icon_source(
 }
 
 /// Loads packaged application logo bytes (`64x64` PNG) for an AUMID (`vn_notify_load_aumid_logo`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 input slice and output VnOwnedBytes alignment inside ffi_guard"
@@ -223,7 +250,7 @@ struct EvalNotifyJsonRequest {
 }
 
 /// Controls dedup ring state (`op == 0`: reset, `op == 1`: `seed_existing_id`) (`vn_notify_control`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_notify_control(
     handle: i64,
     op: u32,
@@ -242,7 +269,7 @@ pub extern "system" fn vn_notify_control(
 }
 
 /// Evaluates and formats a notification payload via `NotificationMonitorHost` (`vn_notify_evaluate_and_format_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 JSON input and VnOwnedBytes output alignment inside ffi_guard"
@@ -254,7 +281,7 @@ pub extern "system" fn vn_notify_evaluate_and_format_v2(
     out_res_json: *mut VnOwnedBytes,
 ) -> i32 {
     ffi_guard(|| {
-        if req_len == 0 {
+        if out_res_json.is_null() || !out_res_json.is_aligned() || req_len == 0 {
             return Err(VnStatus::InvalidArg);
         }
         let host = NOTIFY_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;

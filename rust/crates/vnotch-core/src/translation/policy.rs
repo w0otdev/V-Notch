@@ -133,7 +133,25 @@ static GEMMA4_31B_ASSETS: [ModelAsset; 1] = [ModelAsset {
 }];
 
 /// Built-in GGUF catalog matching `TranslationModelCatalog.All`.
-pub static BUILTIN_GGUF_CATALOG: [BuiltinModelProfile; 8] = [
+pub static BUILTIN_GGUF_CATALOG: [BuiltinModelProfile; 9] = [
+    BuiltinModelProfile {
+        id: "qwen3-4b-instruct-2507-q4km-v1",
+        display_name: "Qwen3 4B Instruct",
+        repo_id: "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        revision: "a06e946bb6b655725eafa393f4a9745d460374c9",
+        prompt_kind: PromptKind::General,
+        minimum_ram_gib: 8,
+        gpu_gib: 4,
+        translation_rating: 3,
+        tier: "light",
+        license: "Apache 2.0",
+        assets: &[ModelAsset {
+            name: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            repo_path: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            size_bytes: 2_497_281_120,
+            sha256_hex: "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+        }],
+    },
     BuiltinModelProfile {
         id: "translategemma-4b",
         display_name: "TranslateGemma 4B",
@@ -253,19 +271,19 @@ pub const fn recommended_model_id(
     vram_gib: f64,
     logical_processors: i32,
 ) -> Option<&'static str> {
-    if ram_gib < 7.5 {
+    if !ram_gib.is_finite() || ram_gib < 7.5 {
         return None;
     }
-    if ram_gib >= 47.5 && vram_gib >= 23.5 {
+    if ram_gib >= 47.5 && vram_gib.is_finite() && vram_gib >= 23.5 {
         return Some("gemma4-31b");
     }
-    if ram_gib >= 31.5 && vram_gib >= 19.5 {
+    if ram_gib >= 31.5 && vram_gib.is_finite() && vram_gib >= 19.5 {
         return Some("gemma4-26b");
     }
-    if ram_gib >= 23.5 && vram_gib >= 11.5 && logical_processors >= 8 {
+    if ram_gib >= 23.5 && vram_gib.is_finite() && vram_gib >= 11.5 && logical_processors >= 8 {
         return Some("translategemma-12b");
     }
-    if ram_gib >= 15.5 && vram_gib >= 7.5 && logical_processors >= 8 {
+    if ram_gib >= 15.5 && vram_gib.is_finite() && vram_gib >= 7.5 && logical_processors >= 8 {
         return Some("hunyuan-mt-7b");
     }
     Some("translategemma-4b")
@@ -321,6 +339,25 @@ fn ends_with_icase(s: &str, suffix: &str) -> bool {
     s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+fn has_valid_dns_labels(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_valid_subdomain_of(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len() && ends_with_icase(host, suffix) && has_valid_dns_labels(host)
+}
+
 /// Returns `true` if a model download URL points to `huggingface.co` or `*.hf.co` over HTTPS default port with no userinfo.
 #[must_use]
 pub fn is_allowed_model_download_uri(
@@ -329,12 +366,17 @@ pub fn is_allowed_model_download_uri(
     is_default_port: bool,
     host: &str,
 ) -> bool {
-    if scheme != "https" || user_info_len != 0 || !is_default_port {
+    if !scheme.eq_ignore_ascii_case("https")
+        || user_info_len != 0
+        || !is_default_port
+        || host.contains('@')
+        || !has_valid_dns_labels(host)
+    {
         return false;
     }
     host.eq_ignore_ascii_case("huggingface.co")
-        || ends_with_icase(host, ".huggingface.co")
-        || ends_with_icase(host, ".hf.co")
+        || is_valid_subdomain_of(host, ".huggingface.co")
+        || is_valid_subdomain_of(host, ".hf.co")
 }
 
 /// Returns `true` if a runtime `NuPkg` URL points to `api.nuget.org` or `*.nuget.org` over HTTPS default port with no userinfo.
@@ -345,10 +387,15 @@ pub fn is_allowed_runtime_download_uri(
     is_default_port: bool,
     host: &str,
 ) -> bool {
-    if scheme != "https" || user_info_len != 0 || !is_default_port {
+    if !scheme.eq_ignore_ascii_case("https")
+        || user_info_len != 0
+        || !is_default_port
+        || host.contains('@')
+        || !has_valid_dns_labels(host)
+    {
         return false;
     }
-    host.eq_ignore_ascii_case("api.nuget.org") || ends_with_icase(host, ".nuget.org")
+    host.eq_ignore_ascii_case("api.nuget.org") || is_valid_subdomain_of(host, ".nuget.org")
 }
 
 /// Strips a trailing `.exe` suffix (ASCII case-insensitive).
@@ -680,6 +727,15 @@ pub struct NupkgAssetSpec<'a> {
     pub sha256_hex: &'a str,
 }
 
+/// Looks up the expected SHA-256 hex digest for `name` in an asset manifest.
+#[must_use]
+pub fn find_asset_sha256<'a>(assets: &[NupkgAssetSpec<'a>], name: &str) -> Option<&'a str> {
+    assets
+        .iter()
+        .find(|spec| spec.name.eq_ignore_ascii_case(name))
+        .map(|spec| spec.sha256_hex)
+}
+
 /// Extracts and SHA-256-verifies pinned assets from a `.nupkg` ZIP reader within `max_total_bytes`.
 ///
 /// # Errors
@@ -750,7 +806,11 @@ fn resolve_entry_name<R: Read + Seek>(
     )))
 }
 
-fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), VnCoreError> {
+/// Verifies a computed 32-byte SHA-256 digest against a 64-character hex string.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] on malformed hex or [`VnCoreError::Unauthorized`] on mismatch.
+pub fn verify_sha256_digest(actual: &[u8; 32], expected_hex: &str) -> Result<(), VnCoreError> {
     if expected_hex.len() != 64 {
         return Err(VnCoreError::InvalidArg(
             "expected sha256 hex must be 64 chars",
@@ -768,7 +828,6 @@ fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), VnCoreError
         let lo = hex_nibble(chunk[1]).ok_or(VnCoreError::InvalidArg("invalid sha256 hex"))?;
         expected[idx] = (hi << 4) | lo;
     }
-    let actual: [u8; 32] = Sha256::digest(bytes).into();
     let mut diff = 0u8;
     for (a, b) in actual.iter().zip(expected.iter()) {
         diff |= a ^ b;
@@ -779,6 +838,15 @@ fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), VnCoreError
         ));
     }
     Ok(())
+}
+
+/// Computes SHA-256 over `bytes` and verifies it matches `expected_hex`.
+///
+/// # Errors
+/// Returns [`VnCoreError::InvalidArg`] on malformed hex or [`VnCoreError::Unauthorized`] on mismatch.
+pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), VnCoreError> {
+    let actual: [u8; 32] = Sha256::digest(bytes).into();
+    verify_sha256_digest(&actual, expected_hex)
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {
@@ -828,6 +896,70 @@ pub const VULKAN_ASSETS: [NupkgAssetSpec<'static>; 4] = [
     NupkgAssetSpec {
         name: "ggml.dll",
         sha256_hex: "7465A5E0B304255A62FB2E5D01C106CC39FC0F4362BFD99FF99ACB1278CACCCC",
+    },
+];
+
+/// Pinned CTranslate2 runtime DLLs and SHA-256 digests.
+pub const CT2_RUNTIME_ASSETS: [NupkgAssetSpec<'static>; 2] = [
+    NupkgAssetSpec {
+        name: "ctranslate2.dll",
+        sha256_hex: "A9009AD682A2C5A11F6942C3B8DAC68189D629685EF02FBC3E1AB6E4C6082AB8",
+    },
+    NupkgAssetSpec {
+        name: "libiomp5md.dll",
+        sha256_hex: "982233366B0AFCDA1E0F55A0B134097E35B779613F54DDB69E685E6CD06B755F",
+    },
+];
+
+/// Pinned `llama.cpp` CPU AVX2 runtime DLLs and SHA-256 digests.
+pub const CPU_AVX2_ASSETS: [NupkgAssetSpec<'static>; 4] = [
+    NupkgAssetSpec {
+        name: "ggml-base.dll",
+        sha256_hex: "09835B5FAEC3ACC7E88F0DDEE1DDF8A303108C9664FC581C6B5BFF03F1032353",
+    },
+    NupkgAssetSpec {
+        name: "ggml-cpu.dll",
+        sha256_hex: "5C579F09D7B4F782C534B03F5962FF82CDDDF9374AA443175F9DB3CBC86B7B3C",
+    },
+    NupkgAssetSpec {
+        name: "ggml.dll",
+        sha256_hex: "44EC41894EB611C9BB86055CEDB6759603FCB6A9DC994ABCCB15F08A031B486A",
+    },
+    NupkgAssetSpec {
+        name: "llama.dll",
+        sha256_hex: "1AA8F6F65386B7B977F9A0BB631D6D7E2A30D3BEB3F5747E80E1B114F4885FB8",
+    },
+];
+
+/// Pinned `llama.cpp` CPU non-AVX runtime DLLs and SHA-256 digests.
+pub const CPU_NOAVX_ASSETS: [NupkgAssetSpec<'static>; 4] = [
+    NupkgAssetSpec {
+        name: "ggml-base.dll",
+        sha256_hex: "57803FBA605D6E3EAE4BFC48BF6B120C03DDD3926AD5A0E3BB2B11598B20F598",
+    },
+    NupkgAssetSpec {
+        name: "ggml-cpu.dll",
+        sha256_hex: "BB3D65715350DF4B9F2D605367E7063E27C40146330E6ED9807598C41AEC08A5",
+    },
+    NupkgAssetSpec {
+        name: "ggml.dll",
+        sha256_hex: "905EC5EA9DB9BD1E795CF2CB4F7F9399C50E82A74379EFE75815DE7715DA45CF",
+    },
+    NupkgAssetSpec {
+        name: "llama.dll",
+        sha256_hex: "6E18361B4FDCE03588C19CC21A818FFCB4D3326D3DEBAA898AF4CC27FD10C877",
+    },
+];
+
+/// Pinned ONNX Runtime + DirectML DLLs and SHA-256 digests.
+pub const ORT_DIRECTML_ASSETS: [NupkgAssetSpec<'static>; 2] = [
+    NupkgAssetSpec {
+        name: "onnxruntime.dll",
+        sha256_hex: "E7EEDEC6A6F26DC39DC948276A75EF6D2BEE3FFF944D874CEED0BBD3B97BFF40",
+    },
+    NupkgAssetSpec {
+        name: "DirectML.dll",
+        sha256_hex: "9C9E6D822561C6C41B90E6994B3E8857CF1D66DBFB1E0C4C799C7C89B4E92DA1",
     },
 ];
 
@@ -881,5 +1013,50 @@ mod tests {
             );
             assert!(matches!(res, Err(VnCoreError::InvalidArg(_))), "{bad}");
         }
+    }
+
+    #[test]
+    fn rejects_nan_ram_and_malformed_allowlist_hosts() {
+        assert_eq!(recommended_model_id(f64::NAN, 24.0, 16), None);
+        assert_eq!(recommended_model_id(f64::INFINITY, 24.0, 16), None);
+        assert_eq!(
+            recommended_model_id(48.0, f64::NAN, 16),
+            Some("translategemma-4b")
+        );
+
+        for bad_host in [
+            ".hf.co",
+            ".huggingface.co",
+            "foo..hf.co",
+            "-bad.hf.co",
+            "u@cdn.hf.co",
+        ] {
+            assert!(
+                !is_allowed_model_download_uri("https", 0, true, bad_host),
+                "{bad_host}"
+            );
+        }
+        assert!(is_allowed_model_download_uri(
+            "HTTPS",
+            0,
+            true,
+            "cdn-lfs.hf.co"
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_runtime_allowlist_hosts() {
+        assert!(!is_allowed_runtime_download_uri(
+            "https",
+            0,
+            true,
+            ".nuget.org"
+        ));
+        assert!(is_allowed_runtime_download_uri(
+            "HTTPS",
+            0,
+            true,
+            "dist.nuget.org"
+        ));
     }
 }

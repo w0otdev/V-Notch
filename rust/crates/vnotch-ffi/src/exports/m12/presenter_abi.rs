@@ -114,7 +114,7 @@ fn create_presenter_open_result(
 }
 
 /// Creates a unified D3D9Ex presenter and optional D3D11 glass pipeline.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_presenter_create(
     req: *const VnGlassPresenterCreateRequest,
     out_res: *mut VnGlassPresenterOpenResult,
@@ -142,7 +142,7 @@ pub extern "system" fn vn_glass_presenter_create(
 }
 
 /// Recreates device, D3D9 surface, and D3D11 glass pipeline on device loss/display change.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_presenter_recreate(
     handle: i64,
     req: *const VnGlassPresenterRecreateRequest,
@@ -179,7 +179,7 @@ pub extern "system" fn vn_glass_presenter_recreate(
 }
 
 /// Queries D3D9Ex device health (`*out_healthy = 1` when `S_OK`, `0` otherwise).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_presenter_check_device(
     handle: i64,
     hwnd: isize,
@@ -202,7 +202,7 @@ pub extern "system" fn vn_glass_presenter_check_device(
 }
 
 /// Destroys a presenter handle and releases D3D9Ex/D3D11 COM ownership.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_presenter_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if PRESENTERS.remove(handle) {
@@ -214,7 +214,7 @@ pub extern "system" fn vn_glass_presenter_destroy(handle: i64) -> i32 {
 }
 
 /// Resets presenter capture and pyramid targets without destroying the D3D9 device.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_presenter_reset(handle: i64) -> i32 {
     ffi_guard(|| {
         let Some(lease) = PRESENTERS.acquire(handle) else {
@@ -226,7 +226,7 @@ pub extern "system" fn vn_glass_presenter_reset(handle: i64) -> i32 {
 }
 
 /// Configures capture pacing interval in milliseconds.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_presenter_set_interval(handle: i64, interval_ms: f64) -> i32 {
     ffi_guard(|| {
         if !interval_ms.is_finite() || interval_ms <= 0.0 {
@@ -241,7 +241,7 @@ pub extern "system" fn vn_glass_presenter_set_interval(handle: i64, interval_ms:
 }
 
 /// Returns borrowed `IDirect3DDevice9Ex*` for M13 `vn_webcam_gpu_create` interop.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_presenter_get_d3d9_device(
     handle: i64,
     out_device9_ptr: *mut isize,
@@ -263,7 +263,7 @@ pub extern "system" fn vn_glass_presenter_get_d3d9_device(
 }
 
 /// Renders desktop capture (DXGI/WGC) through Dual-Kawase + lens refraction.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_gpu_render_v2(
     handle: i64,
     frame: *const VnGpuFrame,
@@ -296,7 +296,7 @@ pub extern "system" fn vn_glass_gpu_render_v2(
 }
 
 /// Renders opaque top-level windows directly on GPU without CPU readback.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_gpu_render_windows_v2(
     handle: i64,
     frame: *const VnGpuFrame,
@@ -328,7 +328,7 @@ pub extern "system" fn vn_glass_gpu_render_windows_v2(
 }
 
 /// Uploads CPU-composited/Magnifier BGRA pixels and renders Dual-Kawase + refraction on GPU.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_gpu_render_pixels_v2(
     handle: i64,
     frame: *const VnGpuFrame,
@@ -376,7 +376,7 @@ fn valid_pixel_slice(f: &GpuFrame, sl: &VnPixelUploadSlice) -> bool {
 }
 
 /// Waits for either `interrupt_event` or a new WGC window frame on the presenter.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_gpu_wait_backdrop_v2(
     handle: i64,
     interrupt_event: isize,
@@ -413,7 +413,7 @@ pub extern "system" fn vn_glass_gpu_wait_backdrop_v2(
 }
 
 /// Waits up to `timeout_ms` (`<= 8`) for GPU fence completion.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_gpu_wait_ready_v2(
     handle: i64,
     timeout_ms: u32,
@@ -438,7 +438,7 @@ pub extern "system" fn vn_glass_gpu_wait_ready_v2(
 }
 
 /// Presents a completed GPU frame onto the presenter's persistent `IDirect3DSurface9`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_gpu_present_ready_v2(handle: i64, out_hresult: *mut i32) -> i32 {
     ffi_guard(|| {
         if !valid_mut_ptr(out_hresult) {
@@ -459,7 +459,7 @@ pub extern "system" fn vn_glass_gpu_present_ready_v2(handle: i64, out_hresult: *
 }
 
 /// Reads GPU capture diagnostics and atomically takes the `capture_frames_delta` counter.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_gpu_diagnostics(
     handle: i64,
     out_diag: *mut VnGpuDiagnostics,

@@ -4,7 +4,7 @@ mod currency_abi;
 mod engine_abi;
 mod pods;
 mod policy_abi;
-mod rates_abi;
+pub mod rates_abi;
 mod selection_abi;
 mod text_abi;
 

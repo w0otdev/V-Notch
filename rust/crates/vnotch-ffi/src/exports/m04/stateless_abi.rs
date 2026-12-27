@@ -66,7 +66,7 @@ use super::pods::{
 // ---------------------------------------------------------------------------
 
 /// Computes physical screen position from DIP local coordinates and origin.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_calc_screen_geometry_v2(
     req: *const VnScreenPosRequest,
     out_pos: *mut VnScreenPosOut,
@@ -96,7 +96,7 @@ pub extern "system" fn vn_shell_calc_screen_geometry_v2(
 }
 
 /// Computes notch window outer and safe-content rectangles for monitor metrics.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_notch_compute_geometry_v2(
     req: *const VnNotchGeometryRequest,
     out_geom: *mut VnNotchGeometryV2,
@@ -131,7 +131,7 @@ pub extern "system" fn vn_shell_notch_compute_geometry_v2(
 }
 
 /// Resolves notch pixel origin inside a monitor rectangle from normalized fractions.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_notch_position_resolve(
     req: *const VnNotchPositionRequest,
     out_x: *mut i32,
@@ -164,7 +164,7 @@ pub extern "system" fn vn_notch_position_resolve(
 }
 
 /// Computes pixel rounded-rectangle GDI region parameters from DIP bounds.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_calc_rounded_region_v2(
     req: *const VnRoundedRegionRequest,
     out_region: *mut VnRoundedWindowRegionV2,
@@ -194,7 +194,7 @@ pub extern "system" fn vn_shell_calc_rounded_region_v2(
 }
 
 /// Clamps translation popup placement inside monitor work bounds.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_translation_clamp_placement_v2(
     req: *const VnTranslationClampRequest,
     out_x: *mut f64,
@@ -222,7 +222,7 @@ pub extern "system" fn vn_shell_translation_clamp_placement_v2(
 }
 
 /// Computes maximum translation popup and panel heights in DIPs.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_translation_compute_popup_limits_v2(
     work_height: f64,
     dpi_scale_y: f64,
@@ -241,7 +241,7 @@ pub extern "system" fn vn_shell_translation_compute_popup_limits_v2(
 }
 
 /// Computes translation viewport height and change flag.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_translation_compute_viewport_height_v2(
     req: *const VnViewportHeightRequest,
     out_height: *mut f64,
@@ -264,7 +264,7 @@ pub extern "system" fn vn_shell_translation_compute_viewport_height_v2(
 }
 
 /// Computes updated translation drag position in screen pixels.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_translation_compute_drag_position_v2(
     req: *const VnDragPositionRequest,
     out_x: *mut i32,
@@ -296,7 +296,7 @@ pub fn calc_centered_bounds_helper(req: CenteredBoundsRequest) -> (i32, i32, i32
 }
 
 /// Computes horizontally centered `(x, width, height)` pixel bounds for an overlay window.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_calc_centered_bounds_v2(
     req: *const VnCenteredBoundsRequest,
     out_bounds: *mut VnCenteredBoundsOut,
@@ -317,7 +317,7 @@ pub extern "system" fn vn_shell_calc_centered_bounds_v2(
 }
 
 /// Computes expanded notch width in DIPs (`flags: bit0=no_widget, bit1=lyrics, bit2=music_expanded`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_compute_expanded_width_v2(flags: u32, out_width: *mut f64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_width)?;
@@ -332,7 +332,7 @@ pub extern "system" fn vn_shell_compute_expanded_width_v2(flags: u32, out_width:
 }
 
 /// Computes effective notch visibility (`flags: bit0=visible, bit1=fullscreen_hidden, bit2=idle_hidden`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_is_effectively_visible_v2(flags: u32, out_visible: *mut u8) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_visible)?;
@@ -347,7 +347,7 @@ pub extern "system" fn vn_shell_is_effectively_visible_v2(flags: u32, out_visibl
 }
 
 /// Scales DIPs into physical pixels using round-half-to-even.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_calc_scaled_pixels_v2(
     dip: f64,
     scale: f64,
@@ -361,7 +361,7 @@ pub extern "system" fn vn_shell_calc_scaled_pixels_v2(
 }
 
 /// Computes the clamped normalized horizontal anchor ratio `[0.0, 1.0]` within a screen span.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_notch_position_from_anchor_v2(
     anchor_x: f64,
     screen_left: i32,
@@ -381,7 +381,7 @@ pub extern "system" fn vn_notch_position_from_anchor_v2(
 // ---------------------------------------------------------------------------
 
 /// Computes target tab slot with 30% hysteresis around `current_target`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_nav_tabs_target_slot_hysteresis_v2(
     req: *const VnNavSlotHysteresisRequest,
     out_slot: *mut i32,
@@ -402,7 +402,7 @@ pub extern "system" fn vn_shell_nav_tabs_target_slot_hysteresis_v2(
 }
 
 /// Computes horizontal translation offset for neighbor nav tab item.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_nav_tabs_neighbor_offset_v2(
     req: *const VnNavNeighborOffsetRequest,
     out_offset: *mut f64,
@@ -418,7 +418,7 @@ pub extern "system" fn vn_shell_nav_tabs_neighbor_offset_v2(
 }
 
 /// Parses comma/whitespace-delimited unique UTF-8 tab keys into caller slice buffer.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_nav_tabs_parse_unique_tokens_v2(
     raw_utf8: *const u8,
     raw_len: u32,
@@ -462,7 +462,7 @@ pub extern "system" fn vn_shell_nav_tabs_parse_unique_tokens_v2(
 }
 
 /// Classifies continuous touch/pointer swipe displacement and velocity.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_gesture_evaluate_move_v2(
     req: *const VnGestureMoveRequest,
     out_res: *mut VnGestureMoveOut,
@@ -491,7 +491,7 @@ pub extern "system" fn vn_shell_gesture_evaluate_move_v2(
 }
 
 /// Classifies gesture release as tap and/or double-tap.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_gesture_evaluate_end_v2(
     req: *const VnGestureEndRequest,
     out_is_tap: *mut u8,
@@ -551,7 +551,7 @@ fn step_drag_state(st_pod: &mut VnAppNotifyDragStateV2, p: VnDragStepRequest) ->
 }
 
 /// Steps notification card drag physics (`VnAppNotifyDragStateV2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_appnotify_step_drag_v2(
     io_state: *mut VnAppNotifyDragStateV2,
     req: *const VnDragStepRequest,
@@ -569,7 +569,7 @@ pub extern "system" fn vn_shell_appnotify_step_drag_v2(
 }
 
 /// Evaluates notification card release dismissal vs click.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_appnotify_eval_release_v2(
     req: *const VnDragReleaseRequest,
     out_res: *mut VnDragReleaseOut,
@@ -599,7 +599,7 @@ pub extern "system" fn vn_shell_appnotify_eval_release_v2(
 }
 
 /// Steps high-resolution volume scroll wheel sub-notch accumulator and suppression.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_step_volume_wheel_v2(
     io_state: *mut VnVolumeWheelStateV2,
     req: *const VnVolumeWheelStepRequest,
@@ -643,7 +643,7 @@ pub extern "system" fn vn_shell_step_volume_wheel_v2(
 }
 
 /// Checks whether `(px, py)` falls inside the 3px top-edge reveal strip above notch bounds.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_is_top_edge_reveal_v2(
     req: *const VnTopEdgeZoneRequest,
     out_in_zone: *mut u8,
@@ -666,7 +666,7 @@ pub extern "system" fn vn_shell_is_top_edge_reveal_v2(
 }
 
 /// Parses UTF-8 hotkey expressions (e.g., `"Ctrl+Shift+V"`) into modifier bitmask and key span.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_hotkey_parse_modifiers_utf8(
     text_utf8: *const u8,
     text_len: u32,
@@ -692,7 +692,7 @@ pub extern "system" fn vn_hotkey_parse_modifiers_utf8(
 }
 
 /// Returns whether `(modifiers, vk)` is an OS-reserved Windows shortcut.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_hotkey_is_os_reserved(
     modifiers: u32,
     vk: u32,
@@ -710,7 +710,7 @@ pub extern "system" fn vn_hotkey_is_os_reserved(
 // ---------------------------------------------------------------------------
 
 /// Queries effective per-monitor DPI scale around pixel point `(center_x, center_y)`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_monitor_get_scale(
     center_x: i32,
     center_y: i32,
@@ -724,7 +724,7 @@ pub extern "system" fn vn_monitor_get_scale(
 }
 
 /// Resolves stable `PnP` monitor device ID for a Win32 GDI device name (`UTF-8` -> `VnOwnedBytes`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_monitor_get_device_id_utf8(
     dev_name_utf8: *const u8,
     dev_len: u32,
@@ -742,7 +742,7 @@ pub extern "system" fn vn_monitor_get_device_id_utf8(
 }
 
 /// Evaluates whether `notch_hwnd` should hide for fullscreen window `hwnd`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_fullscreen_should_hide_v2(
     hwnd: isize,
     notch_hwnd: isize,
@@ -762,7 +762,7 @@ pub extern "system" fn vn_shell_fullscreen_should_hide_v2(
 }
 
 /// Classifies `hwnd` as `0=None`, `1=Exclusive`, or `2=Windowed` fullscreen.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_fullscreen_detect_type_v2(
     hwnd: isize,
     notch_hwnd: isize,
@@ -778,7 +778,7 @@ pub extern "system" fn vn_shell_fullscreen_detect_type_v2(
 }
 
 /// Probes whether `self_hwnd` top-edge notch strip is occluded by any higher top-level window.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_desktop_edge_probe_notch_obscured(
     self_hwnd: isize,
     out_obscured: *mut u8,
@@ -792,7 +792,7 @@ pub extern "system" fn vn_desktop_edge_probe_notch_obscured(
 }
 
 /// Probes external windows against the notch's resting screen rectangle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_desktop_edge_probe_notch_rect_obscured(
     self_hwnd: isize,
     notch_rect: *const VnWin32Rect,
@@ -816,7 +816,7 @@ pub extern "system" fn vn_desktop_edge_probe_notch_rect_obscured(
 }
 
 /// Returns an anchor above the desktop or an unobscured overlapping taskbar (`HWND_NOTOPMOST` fallback).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_desktop_layer_insert_after(
     window: i64,
     out_insert_after: *mut i64,
@@ -830,7 +830,7 @@ pub extern "system" fn vn_win32_get_desktop_layer_insert_after(
 }
 
 /// Invalidates the cached desktop `WorkerW`/`SHELLDLL_DefView` host HWNDs.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_invalidate_desktop_host_cache() -> i32 {
     ffi_guard(|| {
         invalidate_desktop_host_cache();
@@ -839,7 +839,7 @@ pub extern "system" fn vn_win32_invalidate_desktop_host_cache() -> i32 {
 }
 
 /// Checks placement above the desktop or an unobscured taskbar and returns the required anchor HWND.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_is_window_directly_above_desktop_v2(
     window: i64,
     out_above: *mut u8,
@@ -856,7 +856,7 @@ pub extern "system" fn vn_win32_is_window_directly_above_desktop_v2(
 }
 
 /// Returns the nearest `HMONITOR` handle for `hwnd` (`0` when `hwnd == 0`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_monitor_from_window_v2(hwnd: isize, out_monitor: *mut isize) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_monitor)?;
@@ -866,7 +866,7 @@ pub extern "system" fn vn_monitor_from_window_v2(hwnd: isize, out_monitor: *mut 
 }
 
 /// Returns whether `hwnd`'s Win32 class name is in the blocked shell/IME set.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_fullscreen_is_blocked_window(
     hwnd: isize,
     out_blocked: *mut u8,
@@ -879,7 +879,7 @@ pub extern "system" fn vn_shell_fullscreen_is_blocked_window(
 }
 
 /// Returns whether a UTF-8 Win32 class name is in the blocked shell/IME set.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_fullscreen_is_blocked_class_utf8(
     name_utf8: *const u8,
     name_len: u32,
@@ -895,7 +895,7 @@ pub extern "system" fn vn_shell_fullscreen_is_blocked_class_utf8(
 }
 
 /// Evaluates whether topmost Z-order re-assertion should be throttled.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_zorder_should_throttle_topmost_v2(
     req: *const VnZOrderThrottleRequest,
     out_throttle: *mut u8,
@@ -911,7 +911,7 @@ pub extern "system" fn vn_shell_zorder_should_throttle_topmost_v2(
 }
 
 /// Computes the two-stage Z-order re-assertion burst delays in milliseconds.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_zorder_compute_burst_delays_v2(
     duration_ms: i64,
     aggressive: u8,
@@ -932,7 +932,7 @@ pub extern "system" fn vn_shell_zorder_compute_burst_delays_v2(
 }
 
 /// Returns whether a `WinEvent` foreground notification should be processed for `hwnd`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_zorder_should_process_foreground_v2(
     event_type: u32,
     hwnd: i64,
@@ -954,7 +954,7 @@ pub extern "system" fn vn_shell_zorder_should_process_foreground_v2(
 // ---------------------------------------------------------------------------
 
 /// Captures a snapshot of active OS processes into `buffer[..capacity]`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_process_snapshot(
     buffer: *mut VnProcessEntry,
     capacity: i32,
@@ -987,7 +987,7 @@ pub extern "system" fn vn_process_snapshot(
 }
 
 /// Resolves stem name and full executable path for `pid` into owned UTF-8 buffers.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_process_resolver_get_name_and_exec_utf8(
     pid: u32,
     out_info: *mut VnProcessInfoOut,
@@ -998,20 +998,36 @@ pub extern "system" fn vn_process_resolver_get_name_and_exec_utf8(
             return Err(VnStatus::Fail);
         };
         let name_owned = VnOwnedBytes::from_string(name).map_err(to_status)?;
-        let exec_owned = VnOwnedBytes::from_string(exec).map_err(to_status)?;
-        write_out(
+        let exec_owned = match VnOwnedBytes::from_string(exec).map_err(to_status) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // SAFETY: `name_owned` was allocated above and ownership has not transferred to caller.
+                unsafe {
+                    let _ = crate::abi::free_owned_bytes(name_owned.ptr, name_owned.len);
+                }
+                return Err(err);
+            }
+        };
+        if let Err(err) = write_out(
             out_info,
             VnProcessInfoOut {
                 name_utf8: name_owned,
                 exec_utf8: exec_owned,
             },
-        )?;
+        ) {
+            // SAFETY: Ownership was not transferred because `write_out` failed.
+            unsafe {
+                let _ = crate::abi::free_owned_bytes(name_owned.ptr, name_owned.len);
+                let _ = crate::abi::free_owned_bytes(exec_owned.ptr, exec_owned.len);
+            }
+            return Err(err);
+        }
         Ok(())
     })
 }
 
 /// Returns whether a UTF-8 process priority setting selects `"High"`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_process_priority_is_high_utf8(
     priority_utf8: *const u8,
     len: u32,
@@ -1027,7 +1043,7 @@ pub extern "system" fn vn_process_priority_is_high_utf8(
 }
 
 /// Returns whether the `V-Notch` HKCU Run startup registry value exists.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_startup_is_enabled(out_enabled: *mut u8) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_enabled)?;
@@ -1037,7 +1053,7 @@ pub extern "system" fn vn_startup_is_enabled(out_enabled: *mut u8) -> i32 {
 }
 
 /// Validates and updates the `V-Notch` HKCU Run startup registry entry.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_startup_set_enabled_utf8(
     enable: u8,
     exe_path_utf8: *const u8,
@@ -1079,7 +1095,7 @@ pub extern "system" fn vn_startup_set_enabled_utf8(
 }
 
 /// Evaluates startup greeting typography rules for `lang_utf8`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_startup_greeting_policy_utf8(
     lang_utf8: *const u8,
     lang_len: u32,
@@ -1101,7 +1117,7 @@ pub extern "system" fn vn_startup_greeting_policy_utf8(
 }
 
 /// Returns whether a UTF-8 path is eligible for local filesystem icon probing.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_icon_can_probe_local_path_v2(
     path_utf8: *const u8,
     path_len: u32,
@@ -1117,7 +1133,7 @@ pub extern "system" fn vn_file_icon_can_probe_local_path_v2(
 }
 
 /// Computes how many entries to evict from the file icon cache.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_icon_compute_evict_count_v2(
     current_count: i32,
     max_cache_size: i32,
@@ -1133,7 +1149,7 @@ pub extern "system" fn vn_file_icon_compute_evict_count_v2(
 }
 
 /// Classifies a UTF-8 file extension into `VnFileIconExtensionFlagsV2`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_icon_classify_extension_utf8(
     ext_utf8: *const u8,
     ext_len: u32,
@@ -1161,7 +1177,7 @@ pub extern "system" fn vn_file_icon_classify_extension_utf8(
 }
 
 /// Parses `.msc` XML `<Icon Index="..." File="...">` attributes in UTF-8.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_icon_parse_msc_icon_xml_utf8(
     xml_utf8: *const u8,
     xml_len: u32,
@@ -1187,7 +1203,7 @@ pub extern "system" fn vn_file_icon_parse_msc_icon_xml_utf8(
 }
 
 /// Extracts and decodes an icon or shell thumbnail to premultiplied/raw top-down BGRA8 `VnOwnedBytes`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_get_icon_or_thumbnail_utf8(
     req: *const VnShellIconRequest,
     out_header: *mut VnShellIconHeader,
@@ -1229,7 +1245,7 @@ pub extern "system" fn vn_shell_get_icon_or_thumbnail_utf8(
 }
 
 /// Computes the next stopwatch due timestamp in ticks, clamped against `i64` overflow.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_ui_scheduled_timer_compute_due_timestamp(
     now_timestamp: i64,
     interval_seconds: f64,
@@ -1244,7 +1260,7 @@ pub extern "system" fn vn_ui_scheduled_timer_compute_due_timestamp(
 }
 
 /// Computes the clamped ceiling wake-up delay in milliseconds `[1.0, i32::MAX as f64]`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_ui_scheduled_timer_compute_wakeup_delay_ms(
     next_timestamp: i64,
     now_timestamp: i64,
@@ -1259,7 +1275,7 @@ pub extern "system" fn vn_ui_scheduled_timer_compute_wakeup_delay_ms(
 }
 
 /// Checks whether UTF-8 `name` is a 32-hex GUID name (`vn_app_file_cleanup_is_guid_name_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_is_guid_name_v2(
     name_utf8: *const u8,
     name_len: u32,
@@ -1274,7 +1290,7 @@ pub extern "system" fn vn_app_file_cleanup_is_guid_name_v2(
 }
 
 /// Checks whether `first` (`name`) is `<second>.<32-hex>.tmp` (`vn_app_file_cleanup_is_atomic_temporary_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_is_atomic_temporary_v2(
     req: *const VnTwoUtf8SlicesRequest,
     out_is_temp: *mut u8,
@@ -1291,7 +1307,7 @@ pub extern "system" fn vn_app_file_cleanup_is_atomic_temporary_v2(
 }
 
 /// Evaluates cleanup deletion eligibility (`vn_app_file_cleanup_should_delete_candidate_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_should_delete_candidate_v2(
     req: *const VnCleanupCandidateRequest,
     out_should_delete: *mut u8,
@@ -1311,7 +1327,7 @@ pub extern "system" fn vn_app_file_cleanup_should_delete_candidate_v2(
 }
 
 /// Checks whether `first` (`path`) and `second` (`active`) overlap hierarchically (`vn_app_file_cleanup_is_path_relation_protected_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_is_path_relation_protected_v2(
     req: *const VnTwoUtf8SlicesRequest,
     out_protected: *mut u8,
@@ -1328,7 +1344,7 @@ pub extern "system" fn vn_app_file_cleanup_is_path_relation_protected_v2(
 }
 
 /// Evaluates coalescing action queue enqueue/worker-start flags (`vn_coalescing_action_queue_evaluate_post_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_coalescing_action_queue_evaluate_post_v2(
     key_already_pending: u8,
     is_running: u8,
@@ -1351,7 +1367,7 @@ pub extern "system" fn vn_coalescing_action_queue_evaluate_post_v2(
 }
 
 /// Builds the canonical UTF-8 font fallback chain (`vn_text_build_font_spec_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_text_build_font_spec_v2(
     fallbacks_utf8: *const u8,
     fallbacks_len: u32,
@@ -1367,8 +1383,8 @@ pub extern "system" fn vn_text_build_font_spec_v2(
     })
 }
 
-/// Snaps requested font weight for bundled SF Pro Display (`vn_text_snap_bundled_weight_v2`).
-#[unsafe(no_mangle)]
+/// Snaps requested font weight for bundled SF Pro Rounded Heavy (`vn_text_snap_bundled_weight_v2`).
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_text_snap_bundled_weight_v2(
     requested_weight: i32,
     is_bundled_sf_pro: u8,
@@ -1384,7 +1400,7 @@ pub extern "system" fn vn_text_snap_bundled_weight_v2(
 }
 
 /// Resolves WPF text rendering policy (`vn_text_resolve_rendering_policy_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_text_resolve_rendering_policy_v2(
     element_role: i32,
     has_explicit_rendering_mode: u8,
@@ -1415,7 +1431,7 @@ pub extern "system" fn vn_text_resolve_rendering_policy_v2(
 /// Looks up or stores an entry in the native 256-slot `FileIconProvider` cache (`vn_file_icon_cache_op_v2`).
 ///
 /// `packed_op`: `bits 0..=3 = op (0=Lookup, 1=StorePos, 2=StoreNeg)`, `bits 8..=15 = kind (0..=4)`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_icon_cache_op_v2(
     packed_op: u32,
     raw_utf8: *const u8,
@@ -1444,7 +1460,7 @@ pub extern "system" fn vn_file_icon_cache_op_v2(
 }
 
 /// Invalidates file/app icon slots for `path_utf8`, writing 3 cleared slot indices into `out_slots3` (`vn_file_icon_cache_invalidate_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_icon_cache_invalidate_v2(
     path_utf8: *const u8,
     path_len: u32,
@@ -1467,7 +1483,7 @@ pub extern "system" fn vn_file_icon_cache_invalidate_v2(
 }
 
 /// Trims the native 256-slot icon cache to `max_entries` (`<= 0` clears all), writing the 4x`u64` positive mask (`vn_file_icon_cache_trim_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_icon_cache_trim_v2(max_entries: i32, out_mask4: *mut u64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_mask4)?;
@@ -1490,7 +1506,7 @@ pub extern "system" fn vn_file_icon_cache_trim_v2(max_entries: i32, out_mask4: *
 }
 
 /// Validates and resolves an `.msc` file's icon target path and index (`vn_file_icon_resolve_msc_target_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_icon_resolve_msc_target_v2(
     msc_utf8: *const u8,
     msc_len: u32,

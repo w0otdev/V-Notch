@@ -1,19 +1,20 @@
 //! Native Win32 background temporary-artifact sweeper and ref-counted path lease table (`AppFileCleanupService`).
 
-use std::fs::{self, OpenOptions};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use vnotch_core::VnCoreError;
 use vnotch_core::setup::cleanup::{
     CleanupCandidateMetrics, CleanupPolicySpec, CleanupSweepRequest, is_path_relation_protected,
     should_delete_candidate,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, GetFullPathNameW,
-};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, GetFullPathNameW};
+
+use super::setup_fs::{WalkScope, delete_entry_by_handle, pin_safe_ancestors};
 
 static ACTIVE_LEASES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
@@ -22,11 +23,17 @@ pub struct CleanupLease(String);
 
 impl CleanupLease {
     /// Acquires protection before an operation creates its temporary files.
-    #[must_use]
-    pub fn acquire(path: &Path) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`VnCoreError::Failure`] if the path cannot be normalized and protected.
+    pub fn acquire(path: &Path) -> Result<Self, VnCoreError> {
         let path = path.to_string_lossy().into_owned();
-        let _ = manage_cleanup_lease(0, &path);
-        Self(path)
+        if !manage_cleanup_lease(0, &path) {
+            return Err(VnCoreError::Failure(
+                "cleanup lease path could not be normalized".to_owned(),
+            ));
+        }
+        Ok(Self(path))
     }
 }
 
@@ -146,17 +153,10 @@ fn is_safe_norm_path(root: &str, path: &str) -> bool {
     if is_drive_root_or_unc(root) || !is_within_norm_root(root, path) {
         return false;
     }
-    let mut cur = Some(Path::new(path));
-    while let Some(p) = cur {
-        let Ok(meta) = fs::symlink_metadata(p) else {
-            return false;
-        };
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-        cur = p.parent().filter(|parent| !parent.as_os_str().is_empty());
-    }
-    true
+    matches!(
+        pin_safe_ancestors(Path::new(path), WalkScope::FullChainAnyReparse),
+        Ok(Some(_))
+    )
 }
 
 fn is_within_norm_root(root: &str, path: &str) -> bool {
@@ -200,7 +200,6 @@ impl ScanBudget {
 
 #[derive(Clone)]
 struct FileStamp {
-    path: PathBuf,
     norm: String,
     bytes: i64,
     creation_ft: i64,
@@ -356,7 +355,7 @@ fn read_candidate_snapshot(
         } else {
             let len = i64::try_from(meta.file_size()).ok()?;
             bytes = bytes.checked_add(len)?;
-            files.push(build_file_stamp(cur, cur_norm, len, &meta));
+            files.push(build_file_stamp(cur_norm, len, &meta));
         }
     }
     Some(CandidateSnapshot {
@@ -391,9 +390,8 @@ fn meta_activity_ft(meta: &fs::Metadata) -> i64 {
     c.max(w)
 }
 
-fn build_file_stamp(path: PathBuf, norm: String, bytes: i64, meta: &fs::Metadata) -> FileStamp {
+fn build_file_stamp(norm: String, bytes: i64, meta: &fs::Metadata) -> FileStamp {
     FileStamp {
-        path,
         norm,
         bytes,
         creation_ft: i64::try_from(meta.creation_time()).unwrap_or(i64::MAX),
@@ -432,13 +430,12 @@ fn delete_candidate_entries(
         {
             break;
         }
-        let probe = OpenOptions::new().read(true).share_mode(0).open(&file.path);
-        if let Ok(lock_handle) = probe {
-            drop(lock_handle);
-            if fs::remove_file(&file.path).is_ok() {
-                deleted = deleted.saturating_add(1);
-                reclaimed = reclaimed.saturating_add(file.bytes);
-            }
+        if matches!(
+            delete_entry_by_handle(Path::new(&file.norm), false),
+            Ok(true)
+        ) {
+            deleted = deleted.saturating_add(1);
+            reclaimed = reclaimed.saturating_add(file.bytes);
         }
     }
     for dir in cand.dirs.iter().rev() {
@@ -446,7 +443,7 @@ fn delete_candidate_entries(
             break;
         }
         if is_safe_norm_path(root, dir) {
-            let _ = fs::remove_dir(dir);
+            let _ = delete_entry_by_handle(Path::new(dir), true);
         }
     }
     (deleted, reclaimed)

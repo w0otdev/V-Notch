@@ -1,6 +1,5 @@
 //! Async HTTP upstream clients for all 17 synced and fallback lyrics providers.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +19,9 @@ use vnotch_core::lyrics::{
 };
 use vnotch_core::media::youtube::{YoutubeParseKind, parse_youtube_payload};
 
-use super::http_shared::{MAX_TEXT_RESPONSE_BYTES, decode_base64, http_client, read_limited_bytes};
+use super::http_shared::{
+    MAX_TEXT_RESPONSE_BYTES, decode_base64, http_client, is_public_ip_addr, read_limited_bytes,
+};
 use super::lyrics_providers::{
     LyricsCacheEntry, LyricsFetchRequestJson, LyricsSessionHost, SubtitleConfigJson,
     fetch_youtube_subtitles,
@@ -152,11 +153,8 @@ fn is_safe_public_https(url: &Url) -> bool {
     if host.eq_ignore_ascii_case("localhost") || !host.contains('.') {
         return false;
     }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => !v4.is_private() && !v4.is_loopback() && !v4.is_link_local(),
-            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
-        };
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
+        return is_public_ip_addr(ip);
     }
     true
 }
@@ -246,7 +244,7 @@ async fn resolve_structured_or_redirect(
     bytes: &[u8],
     meta: Option<LyricsLookupMeta<'_>>,
 ) -> ProviderOutcome {
-    // Raw lyrics are trusted only after an exact catalog/track-ID lookup.
+    // Reject direct responses whose embedded track metadata contradicts the requested track.
     if meta.is_some_and(|meta| !lyrics_payload_matches(bytes, meta)) {
         return ProviderOutcome::Miss;
     }
@@ -1123,7 +1121,7 @@ mod tests {
     ];
 
     #[test]
-    fn direct_providers_reject_unverified_or_mismatched_identity() {
+    fn direct_providers_reject_mismatched_identity_and_accept_metadata_less_payloads() {
         let meta = LyricsLookupMeta {
             title: "Nothing 4 Free",
             artist: "Stick",
@@ -1141,17 +1139,19 @@ mod tests {
                 ));
             }
             assert!(matches!(
-                wrap_matched_payload(provider, b"[00:01.00]unverified", meta),
-                ProviderOutcome::Miss
-            ));
-            let bytes = serde_json::to_vec(&serde_json::json!({
-                "title": meta.title, "artist": meta.artist, "syncedLyrics": "[00:01.00]correct"
-            }))
-            .unwrap();
-            assert!(matches!(
-                wrap_matched_payload(provider, &bytes, meta),
+                wrap_matched_payload(provider, b"[00:01.00]<00:01.00>Hi <00:01.50>there", meta),
                 ProviderOutcome::Hit(_)
             ));
+            for artist in [meta.artist, "Stick, Guest"] {
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "title": meta.title, "artist": artist, "syncedLyrics": "[00:01.00]correct"
+                }))
+                .unwrap();
+                assert!(matches!(
+                    wrap_matched_payload(provider, &bytes, meta),
+                    ProviderOutcome::Hit(_)
+                ));
+            }
         }
     }
 

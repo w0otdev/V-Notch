@@ -88,6 +88,21 @@ fn try_get_window_bounds(hwnd: HWND) -> Option<RECT> {
     (unsafe { GetWindowRect(hwnd, &raw mut rect) } != 0).then_some(rect)
 }
 
+fn has_ascii_prefix_icase_u16(class_name: &[u16], prefix: &[u8]) -> bool {
+    class_name.len() >= prefix.len()
+        && prefix
+            .iter()
+            .zip(class_name)
+            .all(|(&expected, &code_unit)| {
+                u8::try_from(code_unit).is_ok_and(|byte| byte.eq_ignore_ascii_case(&expected))
+            })
+}
+
+fn is_third_party_shell_class_u16(class_name: &[u16]) -> bool {
+    has_ascii_prefix_icase_u16(class_name, b"MyFinder")
+        || has_ascii_prefix_icase_u16(class_name, b"MyDock")
+}
+
 /// Returns whether `hwnd`'s Win32 class name is in the blocked shell/IME set.
 #[must_use]
 pub fn fullscreen_is_blocked_class(hwnd: isize) -> bool {
@@ -101,7 +116,8 @@ pub fn fullscreen_is_blocked_class(hwnd: isize) -> bool {
         return false;
     }
     let count = usize::try_from(len).unwrap_or(0).min(buf.len());
-    is_blocked_window_class_u16(&buf[..count])
+    let slice = &buf[..count];
+    is_blocked_window_class_u16(slice) || is_third_party_shell_class_u16(slice)
 }
 
 /// Returns the nearest `HMONITOR` handle for `hwnd` (or `0` when `hwnd == 0`).
@@ -292,6 +308,14 @@ pub fn fullscreen_should_hide(
     should_hide_for_fullscreen_type(kind, policy)
 }
 
+// Excludes tool and click-through shell overlays such as `MyFinderApp`
+// (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) and `MyFinderAppDesktopBg`
+// (`WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT`).
+const fn is_excluded_obscuring_ex_style(ex_style: u32) -> bool {
+    ((ex_style & WS_EX_TOOLWINDOW) != 0 && (ex_style & WS_EX_APPWINDOW) == 0)
+        || (ex_style & WS_EX_TRANSPARENT) != 0
+}
+
 fn is_candidate_obscuring_window(hwnd: HWND, ctx: &DesktopProbeCtx) -> bool {
     if hwnd == ctx.notch_hwnd {
         return false;
@@ -312,9 +336,7 @@ fn is_candidate_obscuring_window(hwnd: HWND, ctx: &DesktopProbeCtx) -> bool {
     }
     // SAFETY: `GetWindowLongW(GWL_EXSTYLE)` is a cheap user32 read.
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) }.cast_unsigned();
-    if ((ex_style & WS_EX_TOOLWINDOW) != 0 && (ex_style & WS_EX_APPWINDOW) == 0)
-        || (ex_style & WS_EX_TRANSPARENT) != 0
-    {
+    if is_excluded_obscuring_ex_style(ex_style) {
         return false;
     }
     let mut raw_rect = empty_rect();
@@ -549,6 +571,49 @@ pub fn invalidate_desktop_host_cache() {
     DESKTOP_HOST_CACHE.store(0, Ordering::Release);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellBarProbe {
+    NoOverlap,
+    Unobscured,
+    Obscured,
+}
+
+fn intersect_rect(first: RECT, second: RECT) -> RECT {
+    RECT {
+        left: first.left.max(second.left),
+        top: first.top.max(second.top),
+        right: first.right.min(second.right),
+        bottom: first.bottom.min(second.bottom),
+    }
+}
+
+fn probe_shell_bar_class(window: HWND, notch_rect: RECT, class: *const u16) -> ShellBarProbe {
+    let mut status = ShellBarProbe::NoOverlap;
+    // SAFETY: `class` is a static NUL-terminated UTF-16 string.
+    let mut taskbar = unsafe { FindWindowExW(null_mut(), null_mut(), class, null()) };
+    while !taskbar.is_null() {
+        let mut bar_rect = empty_rect();
+        // SAFETY: User32 validates enumerated HWNDs; `bar_rect` is a valid out-parameter.
+        let visible = unsafe {
+            IsWindowVisible(taskbar) != 0
+                && IsIconic(taskbar) == 0
+                && GetWindowRect(taskbar, &raw mut bar_rect) != 0
+        };
+        if visible && rects_intersect(notch_rect, bar_rect) && !is_window_cloaked(taskbar) {
+            status = ShellBarProbe::Unobscured;
+            // Only probe the shell bar strip. The host has transparent padding
+            // below it, which can overlap maximized apps without covering the notch.
+            let overlap = intersect_rect(notch_rect, bar_rect);
+            if desktop_edge_probe_notch_rect_obscured(window as isize, overlap) {
+                return ShellBarProbe::Obscured;
+            }
+        }
+        // SAFETY: `taskbar` is the previous sibling and `class` remains valid.
+        taskbar = unsafe { FindWindowExW(null_mut(), taskbar, class, null()) };
+    }
+    status
+}
+
 fn should_keep_above_taskbar(window: HWND) -> bool {
     let mut notch_rect = empty_rect();
     // SAFETY: User32 validates the HWND; `notch_rect` is a valid stack out-parameter.
@@ -560,33 +625,12 @@ fn should_keep_above_taskbar(window: HWND) -> bool {
     for class in [
         windows_sys::w!("Shell_TrayWnd"),
         windows_sys::w!("Shell_SecondaryTrayWnd"),
+        windows_sys::w!("MyFinderApp"),
     ] {
-        // SAFETY: `class` is a static NUL-terminated UTF-16 string.
-        let mut taskbar = unsafe { FindWindowExW(null_mut(), null_mut(), class, null()) };
-        while !taskbar.is_null() {
-            let mut bar_rect = empty_rect();
-            // SAFETY: User32 validates enumerated HWNDs; `bar_rect` is a valid out-parameter.
-            let visible = unsafe {
-                IsWindowVisible(taskbar) != 0
-                    && IsIconic(taskbar) == 0
-                    && GetWindowRect(taskbar, &raw mut bar_rect) != 0
-            };
-            if visible && rects_intersect(notch_rect, bar_rect) && !is_window_cloaked(taskbar) {
-                overlaps_taskbar = true;
-                // Only probe the taskbar strip. The host has transparent padding
-                // below it, which can overlap maximized apps without covering the notch.
-                let overlap = RECT {
-                    left: notch_rect.left.max(bar_rect.left),
-                    top: notch_rect.top.max(bar_rect.top),
-                    right: notch_rect.right.min(bar_rect.right),
-                    bottom: notch_rect.bottom.min(bar_rect.bottom),
-                };
-                if desktop_edge_probe_notch_rect_obscured(window as isize, overlap) {
-                    return false;
-                }
-            }
-            // SAFETY: `taskbar` is the previous sibling and `class` remains valid.
-            taskbar = unsafe { FindWindowExW(null_mut(), taskbar, class, null()) };
+        match probe_shell_bar_class(window, notch_rect, class) {
+            ShellBarProbe::Obscured => return false,
+            ShellBarProbe::Unobscured => overlaps_taskbar = true,
+            ShellBarProbe::NoOverlap => {}
         }
     }
     overlaps_taskbar
@@ -651,4 +695,61 @@ pub fn is_window_directly_above_desktop(window: i64) -> (bool, i64) {
         return (false, non_topmost_desktop_anchor(prev));
     }
     (false, non_topmost_desktop_anchor(anchor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn mydockfinder_ex_styles_and_classes_never_obscure_notch() {
+        let myfinder_ex_style = 0x0820_0088_u32;
+        assert!(is_excluded_obscuring_ex_style(myfinder_ex_style));
+        assert!(is_excluded_obscuring_ex_style(
+            WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
+        ));
+        assert!(is_excluded_obscuring_ex_style(WS_EX_TRANSPARENT));
+        assert!(!is_excluded_obscuring_ex_style(0));
+        assert!(!is_excluded_obscuring_ex_style(
+            WS_EX_TOOLWINDOW | WS_EX_APPWINDOW
+        ));
+
+        assert!(is_third_party_shell_class_u16(&utf16("MyFinderApp")));
+        assert!(is_third_party_shell_class_u16(&utf16(
+            "MyFinderAppDesktopBg"
+        )));
+        assert!(is_third_party_shell_class_u16(&utf16("myfinder_topbar")));
+        assert!(is_third_party_shell_class_u16(&utf16(
+            "MyDockFinderCaptureHwnd"
+        )));
+        assert!(!is_third_party_shell_class_u16(&utf16(
+            "Chrome_WidgetWin_1"
+        )));
+        assert!(!is_third_party_shell_class_u16(&utf16("MyFind")));
+    }
+
+    #[test]
+    fn shell_bar_strip_intersection_clips_to_overlap() {
+        let notch = RECT {
+            left: 800,
+            top: 0,
+            right: 1248,
+            bottom: 120,
+        };
+        let bar = RECT {
+            left: 0,
+            top: 0,
+            right: 2048,
+            bottom: 24,
+        };
+        let strip = intersect_rect(notch, bar);
+        assert_eq!(
+            (strip.left, strip.top, strip.right, strip.bottom),
+            (800, 0, 1248, 24)
+        );
+    }
 }

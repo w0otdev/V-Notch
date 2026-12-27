@@ -209,6 +209,9 @@ pub fn normalize_thumbprint(value: &str) -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UpdateSecurityPolicy {
+    /// Require a valid Authenticode signature and certificate chain even when allowlists are empty.
+    #[serde(default)]
+    pub require_authenticode: bool,
     /// Allowed certificate simple subject names (case-insensitive).
     pub allowed_publisher_names: Vec<String>,
     /// Allowed certificate SHA-1 thumbprints (space-stripped uppercase).
@@ -225,44 +228,61 @@ impl UpdateSecurityPolicy {
         installer_path: &str,
         verifier: &dyn AuthenticodeVerifier,
     ) -> Result<String, String> {
-        let publishers: HashSet<String> = self
+        let (publishers, thumbprints) = self.normalized_allowlists();
+        if !self.require_authenticode {
+            let pub_count = i32::try_from(publishers.len()).unwrap_or(i32::MAX);
+            let thumb_count = i32::try_from(thumbprints.len()).unwrap_or(i32::MAX);
+            match evaluate_allowlist(pub_count, thumb_count) {
+                0 => return Ok("No additional Authenticode policy configured; signed manifest verification is still required.".to_owned()),
+                1 => return Err("Authenticode allowlist is incomplete (needs both publisher and thumbprint).".to_owned()),
+                _ => {}
+            }
+        }
+        let details = verifier
+            .inspect_signature(installer_path)
+            .map_err(|e| format!("Installer has no valid Authenticode signature: {e}"))?;
+        validate_authenticode_details(&details, &publishers, &thumbprints)?;
+        Ok(String::new())
+    }
+
+    fn normalized_allowlists(&self) -> (HashSet<String>, HashSet<String>) {
+        let publishers = self
             .allowed_publisher_names
             .iter()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        let thumbprints: HashSet<String> = self
+        let thumbprints = self
             .allowed_certificate_thumbprints
             .iter()
             .map(|s| normalize_thumbprint(s))
             .filter(|s| !s.is_empty())
             .collect();
-
-        let pub_count = i32::try_from(publishers.len()).unwrap_or(i32::MAX);
-        let thumb_count = i32::try_from(thumbprints.len()).unwrap_or(i32::MAX);
-        match evaluate_allowlist(pub_count, thumb_count) {
-            0 => return Ok("No additional Authenticode policy configured; signed manifest verification is still required.".to_owned()),
-            1 => return Err("Authenticode allowlist is incomplete (needs both publisher and thumbprint).".to_owned()),
-            _ => {}
-        }
-
-        let details = verifier
-            .inspect_signature(installer_path)
-            .map_err(|e| format!("Installer has no valid Authenticode signature: {e}"))?;
-        if !details.is_valid_signature {
-            return Err("Installer Authenticode signature is invalid.".to_owned());
-        }
-        if !thumbprints.contains(&normalize_thumbprint(&details.thumbprint)) {
-            return Err("Installer certificate thumbprint is not allowlisted.".to_owned());
-        }
-        if !publishers.contains(&details.publisher.trim().to_ascii_lowercase()) {
-            return Err("Installer certificate publisher is not allowlisted.".to_owned());
-        }
-        if !details.is_chain_valid {
-            return Err("Installer Authenticode certificate chain is invalid.".to_owned());
-        }
-        Ok(String::new())
+        (publishers, thumbprints)
     }
+}
+
+fn validate_authenticode_details(
+    details: &crate::seam::AuthenticodeDetails,
+    publishers: &HashSet<String>,
+    thumbprints: &HashSet<String>,
+) -> Result<(), String> {
+    if !details.is_valid_signature {
+        return Err("Installer Authenticode signature is invalid.".to_owned());
+    }
+    if !details.is_chain_valid {
+        return Err("Installer Authenticode certificate chain is invalid.".to_owned());
+    }
+    if !thumbprints.is_empty() && !thumbprints.contains(&normalize_thumbprint(&details.thumbprint))
+    {
+        return Err("Installer certificate thumbprint is not allowlisted.".to_owned());
+    }
+    if !publishers.is_empty()
+        && !publishers.contains(&details.publisher.trim().to_ascii_lowercase())
+    {
+        return Err("Installer certificate publisher is not allowlisted.".to_owned());
+    }
+    Ok(())
 }
 
 /// Returns `true` when `url` is an HTTPS official V-Notch GitHub release download URL.
@@ -418,13 +438,7 @@ pub fn compute_sha256_hex(reader: &mut dyn Read) -> Result<String, VnCoreError> 
 /// Formats raw bytes as uppercase ASCII hex.
 #[must_use]
 pub fn encode_upper_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
+    crate::encode_hex_upper(bytes)
 }
 
 /// Persisted update check cache matching `UpdateService.CheckCache` (`SchemaVersion = 3`).
@@ -485,6 +499,7 @@ mod tests {
         );
 
         let incomplete = UpdateSecurityPolicy {
+            require_authenticode: false,
             allowed_publisher_names: vec!["V-Notch".to_owned()],
             allowed_certificate_thumbprints: Vec::new(),
         };
@@ -498,6 +513,69 @@ mod tests {
             incomplete
                 .verify_installer_signature("x.exe", &FakeAuth(valid))
                 .is_err()
+        );
+    }
+
+    fn fake_details((valid, chain): (bool, bool), pub_name: &str, thumb: &str) -> FakeAuth {
+        FakeAuth(AuthenticodeDetails {
+            is_valid_signature: valid,
+            thumbprint: thumb.to_owned(),
+            publisher: pub_name.to_owned(),
+            is_chain_valid: chain,
+        })
+    }
+
+    #[test]
+    fn require_authenticode_enforces_signature_and_chain() {
+        let required_empty = UpdateSecurityPolicy {
+            require_authenticode: true,
+            ..Default::default()
+        };
+        assert!(
+            required_empty
+                .verify_installer_signature("x.exe", &fake_details((false, true), "", ""))
+                .is_err()
+        );
+        assert!(
+            required_empty
+                .verify_installer_signature("x.exe", &fake_details((true, false), "", ""))
+                .is_err()
+        );
+        assert!(
+            required_empty
+                .verify_installer_signature("x.exe", &fake_details((true, true), "Any", "AA BB"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn require_authenticode_enforces_partial_publisher_allowlist() {
+        let publisher_only = UpdateSecurityPolicy {
+            require_authenticode: true,
+            allowed_publisher_names: vec!["V-Notch Publisher".to_owned()],
+            allowed_certificate_thumbprints: Vec::new(),
+        };
+        let wrong_pub = AuthenticodeDetails {
+            is_valid_signature: true,
+            thumbprint: "AABB".to_owned(),
+            publisher: "Untrusted Corp".to_owned(),
+            is_chain_valid: true,
+        };
+        assert!(
+            publisher_only
+                .verify_installer_signature("x.exe", &FakeAuth(wrong_pub))
+                .is_err()
+        );
+        let right_pub = AuthenticodeDetails {
+            is_valid_signature: true,
+            thumbprint: "AABB".to_owned(),
+            publisher: "  v-notch publisher ".to_owned(),
+            is_chain_valid: true,
+        };
+        assert!(
+            publisher_only
+                .verify_installer_signature("x.exe", &FakeAuth(right_pub))
+                .is_ok()
         );
     }
 

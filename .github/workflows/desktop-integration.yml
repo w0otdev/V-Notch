@@ -24,19 +24,10 @@ jobs:
     name: Desktop integration tests
     runs-on: windows-latest
     timeout-minutes: 45
-    env:
-      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
-      VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
-      # Release feed outage tests register HTTP hooks through the isolated test DLL.
-      VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
-      VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
     steps:
-      # actions/checkout@v4.2.2
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-
-      # actions/setup-dotnet@v4.3.1
 
       - name: Fingerprint validation inputs
         id: reuse-key
@@ -59,119 +50,118 @@ jobs:
           CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
         run: python .github/scripts/ci_reuse.py check desktop
 
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          global-json-file: global.json
-          cache: true
-          cache-dependency-path: |
-            packages.lock.json
-            Tests/packages.lock.json
-
-      - name: Restore .NET Release build cache
-        if: steps.reuse.outputs.hit != 'true'
-        id: dotnet-build-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            bin/**/V-Notch.*
-            bin/**/VNotch.*
-            obj
-            Tests/bin/**/VNotch.Tests.*
-            Tests/obj
-            Projects/*/bin
-            Projects/*/obj
-            .cache/dotnet-inputs.json
-          key: ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-
-
-      - name: Restore unchanged .NET input timestamps
-        if: steps.reuse.outputs.hit != 'true'
-        run: python .github/scripts/build_cache.py .cache/dotnet-inputs.json
-
-      - name: Restore
-        if: steps.reuse.outputs.hit != 'true'
-        run: dotnet restore V-Notch.sln --locked-mode
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         if: ${{ steps.reuse.outputs.hit != 'true' && (inputs.use-tested-native) }}
         with:
           name: tested-native
           path: artifacts/native
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: ${{ steps.reuse.outputs.hit != 'true' && (inputs.use-tested-native) }}
+
+      - name: Identify Rust toolchain for cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $toolchain = rustc --verbose --version
+          if ($LASTEXITCODE -ne 0) { throw 'Could not identify the Rust toolchain.' }
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($toolchain -join "`n")
+          $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Restore Rust build cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: rust-build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          name: tested-native-hooks
-          path: artifacts/native-hooks
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            rust/target
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-v2-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-v2-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-
 
       - name: Build Rust native artifacts for standalone run
         if: ${{ steps.reuse.outputs.hit != 'true' && (!inputs.use-tested-native) }}
         shell: pwsh
         run: |
-          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi -p vnotch-uninstall
+          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-app -p vnotch-uninstall
           if ($LASTEXITCODE -ne 0) { throw 'Failed to compile Rust native artifacts.' }
           New-Item -ItemType Directory -Path artifacts/native -Force | Out-Null
-          foreach ($artifact in @('vnotch_rust.dll', 'vnotch-uninstall.exe')) {
+          foreach ($artifact in @('V-Notch.exe', 'vnotch-uninstall.exe')) {
             $candidate = @("rust/target/release/$artifact", "rust/target/x86_64-pc-windows-msvc/release/$artifact") |
               Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
             if (-not $candidate) { throw "Missing compiled Rust artifact: $artifact" }
             Copy-Item $candidate artifacts/native/ -Force
           }
 
-      - name: Build isolated native test hooks for standalone run
-        if: ${{ steps.reuse.outputs.hit != 'true' && (!inputs.use-tested-native) }}
+      - name: Verify native binaries and FFI export arity
+        if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: |
-          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi --features test-hooks --target-dir rust/target/test-hooks
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to compile native test hooks.' }
-          $candidates = @('rust/target/test-hooks/x86_64-pc-windows-msvc/release/vnotch_rust.dll', 'rust/target/test-hooks/release/vnotch_rust.dll')
-          $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $source) { throw 'Missing native test hook artifact.' }
-          New-Item -ItemType Directory -Path artifacts/native-hooks -Force | Out-Null
-          Copy-Item -LiteralPath $source -Destination artifacts/native-hooks/vnotch_rust.dll
-
-      - name: Build
-        if: steps.reuse.outputs.hit != 'true'
-        id: dotnet-build
-        run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror
-
-      - name: Check desktop test native exports
-        if: steps.reuse.outputs.hit != 'true'
-        run: python .github/scripts/check_ffi_exports.py --dll Tests/bin/Release/net10.0-windows10.0.19041.0/win-x64/vnotch_rust.dll --test-hooks
-
-      - name: Save .NET Release build cache
-        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            bin/**/V-Notch.*
-            bin/**/VNotch.*
-            obj
-            Tests/bin/**/VNotch.Tests.*
-            Tests/obj
-            Projects/*/bin
-            Projects/*/obj
-            .cache/dotnet-inputs.json
-          key: ${{ steps.dotnet-build-cache.outputs.cache-primary-key }}
+          foreach ($artifact in @('V-Notch.exe', 'vnotch-uninstall.exe')) {
+            $path = "artifacts/native/$artifact"
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing tested native binary: $path"
+            }
+          }
+          python .github/scripts/check_ffi_exports.py
+          if ($LASTEXITCODE -ne 0) { throw 'FFI export check failed.' }
 
       - name: Prepare desktop and audio prerequisites
         if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: ./Tools/Initialize-DesktopTestRunner.ps1
 
-      # Hosted VMs are disposable even though Windows reports UserInteractive=true.
-      # Desktop.runsettings opts in; DesktopTestMode also verifies hosted-runner
-      # identity, keeping visible tests disabled on local and self-hosted machines.
-      - name: Test (desktop integration)
+      - name: Test (pure-Rust workspace & desktop integration)
         if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         env:
+          VNOTCH_RUN_DESKTOP_TESTS: '1'
           VNOTCH_TEST_GITHUB_TOKEN: ${{ github.token }}
-        run: >-
-          dotnet test Tests/VNotch.Tests.csproj --configuration Release --no-build --no-restore
-          --settings Tests/Desktop.runsettings --results-directory artifacts/desktop-test-results
-          --logger "trx;LogFileName=desktop-integration.trx" --logger "console;verbosity=normal"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $resultsDir = 'artifacts/desktop-test-results'
+          New-Item -ItemType Directory -Path $resultsDir -Force | Out-Null
+          $logPath = Join-Path $resultsDir 'desktop-integration.log'
+          $jsonPath = Join-Path $resultsDir 'desktop-integration.json'
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $lines = & cargo test --manifest-path rust/Cargo.toml --workspace 2>&1 | Tee-Object -FilePath $logPath
+          $exitCode = $LASTEXITCODE
+          $lines | ForEach-Object { Write-Host $_ }
+
+          $suites = 0
+          $passed = 0
+          $failed = 0
+          $ignored = 0
+          foreach ($line in $lines) {
+            if ("$line" -match 'test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;') {
+              $suites++
+              $passed += [int]$Matches[1]
+              $failed += [int]$Matches[2]
+              $ignored += [int]$Matches[3]
+            }
+          }
+          $executed = $passed + $failed
+          $total = $executed + $ignored
+          $status = if ($exitCode -eq 0 -and $failed -eq 0 -and $suites -gt 0) { 'completed' } else { 'failed' }
+
+          [ordered]@{
+            status = $status
+            exitCode = $exitCode
+            suites = $suites
+            total = $total
+            executed = $executed
+            passed = $passed
+            failed = $failed
+            ignored = $ignored
+          } | ConvertTo-Json | Set-Content -LiteralPath $jsonPath -Encoding utf8
+
+          if ($exitCode -ne 0) {
+            throw "Rust desktop integration test suite exited with code $exitCode."
+          }
 
       - name: Require executed desktop tests
         if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled()) }}
@@ -183,7 +173,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: desktop-test-results
-          path: artifacts/desktop-test-results/**/*.trx
+          path: |
+            artifacts/desktop-test-results/**/*.json
+            artifacts/desktop-test-results/**/*.log
           if-no-files-found: error
           retention-days: 14
 

@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use image::{RgbImage, codecs::jpeg::JpegEncoder};
+use vnotch_core::clipboard::classifier::classify_groups;
 use vnotch_core::clipboard::index::{
     ClipboardIndex, SearchEvalInput, SearchTextCache, evaluate_entry_search, parse_category_filter,
     tokenize_query,
@@ -163,6 +164,13 @@ fn bench_sensitive_analyze(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
     group.bench_function("sensitive_analyze_combining_nfc", |b| {
         b.iter(|| black_box(analyze(black_box(&combining_nfc), "Browser", "msedge.exe")));
+    });
+    group.bench_function("classifier_groups_1kb_benign", |b| {
+        b.iter(|| black_box(classify_groups(black_box(&benign_1k))));
+    });
+    let work_1k = format!("{benign_1k} Urgent project deadline invoice receipt checkout");
+    group.bench_function("classifier_groups_1kb_matched", |b| {
+        b.iter(|| black_box(classify_groups(black_box(&work_1k))));
     });
 }
 

@@ -14,43 +14,56 @@ function Assert-Rejected([scriptblock]$Action, [string]$Message) {
     throw "Desktop gate accepted invalid input; expected: $Message"
 }
 
-function Write-Report([int]$Total, [int]$Executed, [int]$Passed, [int]$Failed,
-    [int]$SkippedResults = 0, [int]$SkippedCounter = 0, [string]$Outcome = 'Completed') {
-    $results = (@(1..$SkippedResults | Where-Object { $SkippedResults -gt 0 } | ForEach-Object {
-        '<UnitTestResult testName="Skipped test" outcome="NotExecuted" />'
-    }) -join '')
-    @"
-<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
-  <Results>$results</Results>
-  <ResultSummary outcome="$Outcome">
-    <Counters total="$Total" executed="$Executed" passed="$Passed" failed="$Failed" notExecuted="$SkippedCounter" />
-  </ResultSummary>
-</TestRun>
-"@ | Set-Content -LiteralPath (Join-Path $temporary 'desktop.trx')
+function Write-Report(
+    [int]$Suites,
+    [int]$Total,
+    [int]$Executed,
+    [int]$Passed,
+    [int]$Failed,
+    [int]$Ignored = 0,
+    [string]$Status = 'completed'
+) {
+    [ordered]@{
+        status = $Status
+        suites = $Suites
+        total = $Total
+        executed = $Executed
+        passed = $Passed
+        failed = $Failed
+        ignored = $Ignored
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $temporary 'desktop-integration.json') -Encoding utf8
 }
 
 try {
-    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'Exactly one desktop TRX'
-    Write-Report 10 10 10 0
+    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'Exactly one desktop test JSON report'
+
+    Write-Report -Suites 4 -Total 12 -Executed 10 -Passed 10 -Failed 0 -Ignored 2
     & $gate -ResultsDirectory $temporary
-    # The user's actual failure: xUnit skips seven facts but VSTest reports zero
-    # in the summary counter. Report the skips without accepting the failed run.
-    Write-Report 10 3 2 1 -SkippedResults 7 -Outcome 'Failed'
-    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'total 10, executed 3, passed 2, failed 1, skipped 7'
-    Write-Report 10 10 10 0 -SkippedResults 1
-    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'skipped 1'
-    Write-Report 10 10 10 0 -SkippedCounter 1
-    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'skipped 1'
-    Write-Report 10 9 9 0
+    Assert-Rejected { & $gate -ResultsDirectory $temporary -DisallowIgnored } 'ignored 2'
+
+    Write-Report -Suites 4 -Total 10 -Executed 10 -Passed 10 -Failed 0 -Ignored 0
+    & $gate -ResultsDirectory $temporary -DisallowIgnored
+
+    Write-Report -Suites 3 -Total 10 -Executed 3 -Passed 2 -Failed 1 -Ignored 7 -Status 'failed'
+    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'suites 3, total 10, executed 3, passed 2, failed 1, ignored 7, status failed'
+
+    Write-Report -Suites 3 -Total 10 -Executed 9 -Passed 9 -Failed 0 -Ignored 0
     Assert-Rejected { & $gate -ResultsDirectory $temporary } 'executed 9'
-    Write-Report 10 10 9 1 -Outcome 'Failed'
+
+    Write-Report -Suites 3 -Total 10 -Executed 10 -Passed 9 -Failed 1 -Status 'completed'
     Assert-Rejected { & $gate -ResultsDirectory $temporary } 'failed 1'
-    Write-Report 0 0 0 0
-    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'total 0'
-    Write-Report 10 10 10 0 -Outcome 'Aborted'
-    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'Desktop gate failed'
-    Copy-Item -LiteralPath (Join-Path $temporary 'desktop.trx') -Destination (Join-Path $temporary 'duplicate.trx')
-    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'Exactly one desktop TRX'
+
+    Write-Report -Suites 0 -Total 0 -Executed 0 -Passed 0 -Failed 0 -Ignored 0
+    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'suites 0'
+
+    Write-Report -Suites 2 -Total 5 -Executed 0 -Passed 0 -Failed 0 -Ignored 5
+    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'executed 0'
+
+    Write-Report -Suites 2 -Total 10 -Executed 10 -Passed 10 -Failed 0 -Ignored 0 -Status 'aborted'
+    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'status aborted'
+
+    Copy-Item -LiteralPath (Join-Path $temporary 'desktop-integration.json') -Destination (Join-Path $temporary 'duplicate.json')
+    Assert-Rejected { & $gate -ResultsDirectory $temporary } 'Exactly one desktop test JSON report'
 
     # Exercise setup's refusal path without downloading/installing anything or
     # changing local services. Even a self-hosted Actions environment must fail.

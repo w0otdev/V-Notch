@@ -1,6 +1,7 @@
 # Third-party notices - V-Notch
 
-**Reviewed document date:** October 31, 2026
+**Reviewed document date:** December 13, 2026
+**Source baseline:** V-Notch 2.7.0 (unreleased development source)
 **Status:** Attribution inventory; not a certification of license compliance. Reconcile the bundled release with its dependency lockfile, SBOM and actual included assets before distribution.
 
 V-Notch includes third-party components and assets listed below. Their licenses
@@ -28,37 +29,39 @@ Removal does not retroactively resolve obligations for previous distributions.
 
 ## Thinking Orbs
 
-`Controls/ThinkingOrbGeometry*.cs`, `Controls/AgentOrbGeometry*.cs` and
-`Controls/ThinkingOrb.Agent.cs` adapt the Working, Composing, Searching,
+The native Rust Thinking Orb renderer in `rust/crates/vnotch-app` and
+`rust/crates/vnotch-core` adapts the Working, Composing, Searching,
 Listening, Shaping and Solving particle geometry, presets and transitions from
 [Thinking Orbs by Jakub Antalik](https://github.com/Jakubantalik/thinking-orbs/tree/de85557ca220332586d070d8788c0e1d6e877a0d),
-as demonstrated in [Details.so Orb 01](https://www.details.so/vault/orb-01).
-The renderer is adapted for WPF, with visibility-aware scheduling and reduced
-motion support. Chat uses the Details demo's interpolated 40px presets and
-480ms blur/fade transition; its golden vectors are recorded in
-`Tests/Fixtures/agent-orb-details-golden.json`. Copyright (c) 2026 Jakub Antalik,
-MIT; the full license is bundled
+as demonstrated in [Details.so Orb 01](https://www.details.so/vault/orb-01),
+with visibility-aware scheduling and reduced motion support. Chat uses the
+Details demo's interpolated 40px presets and 480ms blur/fade transition; its
+golden vectors are recorded in `Tests/Fixtures/agent-orb-details-golden.json`.
+Copyright (c) 2026 Jakub Antalik, MIT; the full license is bundled
 as `licenses/ThinkingOrbs-MIT.txt`.
 
 ## SVG and icon assets
 
 Spotlight's file, folder, application fallback and calculator vectors in
-`UI/SpotlightSolidIcons.cs` use the filled paths from
+`rust/crates/vnotch-app/src/spotlight_solid_icons.rs` use the filled paths from
 [Phosphor Icons](https://github.com/phosphor-icons/core/tree/2b75f3ad12b420c9504ef05df8d2564a28f8500e/assets/fill)
 at revision `2b75f3ad12b420c9504ef05df8d2564a28f8500e`, retrieved December 10, 2026:
 `file`, `file-code`, `file-text`, `file-zip`, `file-pdf`, `file-image`, `file-audio`,
 `file-video`, `folder`, `app-window` and `calculator` (each `*-fill.svg`). The SVG
-paths are unchanged, scaled from a 256-unit viewport to the existing 24-unit WPF
-icon canvas and rendered in the existing foreground color. Copyright (c) 2023
-Phosphor Icons, MIT; the complete license ships as `licenses/PhosphorIcons-MIT.txt`.
+paths are unchanged, scaled from a 256-unit viewport to a 24-unit icon canvas
+and rendered in the active foreground color. Copyright (c) 2023 Phosphor Icons,
+MIT; the complete license ships as `licenses/PhosphorIcons-MIT.txt`.
 These are open-source alternatives, not Apple's SF Symbols.
 
-`Assets/*.svg` and `Services/icons/*.svg` include locally modified vector
-assets and brand marks. Files identifying SVG Repo retain their SVG Repo source
-comment. Brand marks remain trademarks of their respective owners; no endorsement
-is implied. Verify **each file** against its original source URL, creator, precise license/version, required attribution, modification history and permission to use or distribute; replace any untraceable or noncompliant asset before shipping. Trademark attribution does not grant copyright or trademark permission.
+`Assets/**/*.svg` includes locally modified vector assets and brand marks.
+Files identifying SVG Repo retain their SVG Repo source comment. Brand marks
+remain trademarks of their respective owners; no endorsement is implied. Verify
+**each file** against its original source URL, creator, precise license/version,
+required attribution, modification history and permission to use or distribute;
+replace any untraceable or noncompliant asset before shipping. Trademark
+attribution does not grant copyright or trademark permission.
 
-## NuGet libraries
+## Bundled native runtime packages
 
 ### AI provider logos
 
@@ -81,24 +84,35 @@ OpenAI, Gemini and DeepSeek remain trademarks of their respective owners.
 
 | Library | License | Source |
 | --- | --- | --- |
-| CommunityToolkit.Mvvm 8.4.0 | MIT | <https://github.com/CommunityToolkit/dotnet> |
-| Hardcodet.NotifyIcon.Wpf 2.0.1 | MIT; package LICENSE checked | <https://github.com/hardcodet/wpf-notifyicon/tree/0a9d1a92914db8fb6b1cca1f073469644cd9bf3b> |
-| LanguageDetection.Ai 1.1.0 | Apache-2.0 (package license URL) | <https://www.nuget.org/packages/LanguageDetection.Ai/1.1.0> |
-| LLamaSharp 0.27.0 | MIT | <https://github.com/SciSharp/LLamaSharp/tree/v0.27.0> |
-| LLamaSharp.Backend.Cpu / LLamaSharp.Backend.Vulkan.Windows 0.27.0 | MIT core; included native dependency notices in `Assets/Translation/Licenses/` | <https://github.com/SciSharp/LLamaSharp/tree/v0.27.0> |
-| Markdig 0.41.3 | BSD-2-Clause | <https://github.com/xoofx/markdig> |
-| ReverseMarkdown 6.3.0 | MIT | <https://www.nuget.org/packages/ReverseMarkdown/6.3.0> |
-| AngleSharp 1.5.2 | MIT | <https://www.nuget.org/packages/AngleSharp/1.5.2> |
-| Microsoft.Extensions.DependencyInjection 8.0.1 | MIT | <https://dot.net/> |
-| Microsoft.ML.OnnxRuntime.DirectML 1.24.4 | MIT | <https://github.com/microsoft/onnxruntime> |
-| Microsoft.AI.DirectML 1.15.4 | Microsoft Software License; bundled terms in `licenses/DirectML-1.15.4.txt` | <https://github.com/microsoft/DirectML> |
-| Microsoft.Web.WebView2 1.0.4078.44 | Microsoft Software License | <https://github.com/MicrosoftEdge/WebView2Feedback> |
-| Vortice.Direct3D9 3.8.3 | MIT | <https://github.com/amerkoleci/Vortice.Windows> |
-| Vortice.DXGI 3.8.3 | MIT | <https://github.com/amerkoleci/Vortice.Windows> |
+| LLamaSharp.Backend.Cpu / LLamaSharp.Backend.Vulkan.Windows 0.27.0 (native DLLs) | MIT core; included native dependency notices in `Assets/Translation/Licenses/` | <https://github.com/SciSharp/LLamaSharp/tree/v0.27.0> |
+| Microsoft.ML.OnnxRuntime.DirectML 1.24.4 (native `onnxruntime.dll`) | MIT; bundled terms in `licenses/OnnxRuntime-1.24.4.txt` | <https://github.com/microsoft/onnxruntime> |
+| Microsoft.AI.DirectML 1.15.4 (native `DirectML.dll`) | Microsoft Software License; bundled terms in `licenses/DirectML-1.15.4.txt` | <https://github.com/microsoft/DirectML> |
 
-**Distribution requirements:** A source link and license label are not substitutes for including the applicable complete license/copyright texts and any mandatory NOTICE or attribution statements in each distribution where required. Audit direct **and transitive** dependencies and bundled native/runtime assets against the exact shipped binaries; classifications other than the specifically checked NotifyIcon package remain inherited from the supplied inventory and are **not independently verified**. Review Microsoft/WebView2 redistribution conditions. Keep corresponding permission records and an SBOM in release records.
+**Distribution requirements:** A source link and license label are not substitutes for including the applicable complete license/copyright texts and any mandatory NOTICE or attribution statements in each distribution where required. Audit direct **and transitive** Rust crate dependencies (`rust/Cargo.lock`) and bundled native/runtime assets against the exact shipped binaries. Keep corresponding permission records and an SBOM in release records.
 
 ## External APIs and retrieved content (not bundled open-source assets)
+
+### Online lyrics providers
+
+The lyrics subsystem can contact the provider selected in Settings, including
+BetterLyrics and BetterLyrics Portato (`lyrics-api.boidu.dev`), BiniLyrics
+(`lyrics-api.binimum.org`), PaxSenix (`lyrics.paxsenix.org`), LyricsPlus
+(`lyricsplus.prjktla.workers.dev`, `lyrics-plus-backend.vercel.app`), SimpMusic
+(`api-lyrics.simpmusic.org`), Unison (`unison.boidu.dev`,
+`unison.betterlyrics.org`), KuGou (`lyrics.kugou.com`), LRCLIB
+(`lrclib.net`), Musixmatch (`apic-desktop.musixmatch.com`), Genius
+(`genius.com`), Qobuzify (`api.qobuzify.app`), Megalobiz
+(`www.megalobiz.com`), YouTube Music (`music.youtube.com`) and Apple Music
+lookup endpoints (`itunes.apple.com`). These services provide retrieved
+content and are not bundled components. Their licenses, terms, availability,
+and permissions remain the responsibility of each provider and the user.
+
+### Control Center network services
+
+The Network menu can measure TCP connection latency against the local gateway
+and `1.1.1.1`, and can request the public address visible to
+`api.ipify.org`. DNS presets may configure Cloudflare, Google, Quad9 or
+AdGuard resolvers. These are runtime services, not bundled dependencies.
 
 [AMLL TTML DB](https://github.com/amll-dev/amll-ttml-db) supplies community TTML timing through GitHub raw files, looked up by Spotify track ID. Contributor-authored portions use [CC0 1.0](https://github.com/amll-dev/amll-ttml-db/blob/main/LICENSE); externally sourced data retains its original provider terms, as stated in the [upstream README](https://github.com/amll-dev/amll-ttml-db#共享协议). V-Notch retrieves individual files on demand and keeps parsed lyrics in memory; it does not bundle the database.
 
@@ -111,10 +125,15 @@ Canvas is experimental, off by default and requires explicit in-app acknowledgem
 - Keep the YOLOX model, complete upstream license and provenance together in each distribution; reassess permissions and inference contracts before any replacement. Review previously distributed YOLO11 assets separately.
 - Generate an SBOM from the actual build (including transitive packages, models, fonts, icons, UI assets, installer, and embedded binaries); capture exact licenses and notices.
 - For every SVG/icon/font/media asset, record file path, source link, author, license, required attribution, modification and replacement decision; remove unverifiable assets.
-- Bundle the full required third-party license texts and NOTICE statements with source and installer as applicable; validate separately for Windows/WebView2 runtimes.
+- Bundle the full required third-party license texts and NOTICE statements with source and installer as applicable.
 - Verify that the repository's Apache-2.0 `LICENSE` describes only material the project can legally license; third-party components retain their own licenses.
-- The current tray dependency is MIT-licensed `Hardcodet.NotifyIcon.Wpf 2.0.1`; its complete package license is shipped in `licenses/Hardcodet.NotifyIcon.Wpf-MIT.txt`. Earlier releases containing 1.1.0 retain their separate CPOL review obligations.
-- Optional offline translation uses the pinned Qwen model described below, not the earlier M2M100/MADLAD research candidates. Tokenizers.DotNet is restricted to the benchmark project and is not a production dependency. Do not distribute research model assets as part of the app.
+- The native Windows tray implementation in `vnotch-app` replaced `Hardcodet.NotifyIcon.Wpf`; earlier releases containing `Hardcodet.NotifyIcon.Wpf` 1.1.0 retain their separate CPOL review obligations.
+- Optional offline translation uses the pinned Qwen model described below, not the earlier M2M100/MADLAD research candidates. Do not distribute research model assets as part of the app.
+- The optional lightweight translation profile uses SMaLL-100 INT8 from
+  `solavr/small100-ctranslate2-int8`. It is downloaded on demand from Hugging
+  Face, is not bundled in the installer, and carries the upstream model's
+  license and notice. See `docs/TRANSLATION_LITE.md` and
+  `Assets/Translation/Licenses/` for the pinned revision and license evidence.
 
 ## Reference links
 
@@ -147,103 +166,17 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FO
 OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-### Release notes formatting
-
-ReverseMarkdown 6.3.0 and AngleSharp 1.5.2 convert release feed HTML to Markdown.
-
-#### ReverseMarkdown
-
-The MIT License (MIT)
-
-Copyright (c) 2015 Babu Annamalai
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-#### AngleSharp
-
-The MIT License (MIT)
-
-Copyright (c) 2013 - 2026 AngleSharp
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
 ### Offline translation runtime and optional model
 
-The default model is [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507), quantized as Q4_K_M by [Unsloth](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) (Apache-2.0). The download is pinned to revision `a06e946bb6b655725eafa393f4a9745d460374c9`; exact filename, size, SHA-256, original model revision and provenance limits are in `Assets/Translation/model-provenance.json` and `Models/TranslationModelProfile.cs`. Model weights are downloaded or imported only on the user's explicit action and are excluded from the installer. The unchanged upstream Apache-2.0 text is distributed in `Assets/Translation/Licenses/Qwen-Apache-2.0.txt`.
+The default model is [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507), quantized as Q4_K_M by [Unsloth](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) (Apache-2.0). The download is pinned to revision `a06e946bb6b655725eafa393f4a9745d460374c9`; exact filename, size, SHA-256, original model revision and provenance limits are in `Assets/Translation/model-provenance.json` and `rust/crates/vnotch-core/src/translation/policy.rs`. Model weights are downloaded or imported only on the user's explicit action and are excluded from the installer. The unchanged upstream Apache-2.0 text is distributed in `Assets/Translation/Licenses/Qwen-Apache-2.0.txt`.
 
-LLamaSharp 0.27.0 and its CPU/Windows Vulkan backends are included as runtime dependencies. Full collected license/copyright notices are distributed in `Assets/Translation/Licenses/LLamaSharp-Native-CPU.txt`, `LLamaSharp-Native-Vulkan.txt` and `LLamaSharp-Managed-Dependencies.txt`. These include the SciSharp/llama.cpp/ggml MIT notices and applicable bundled vendor texts. The package-declared llama.cpp revision differs from the tag's submodule reference; this is documented in the collected notices. The upstream backend packages do not provide an exact binary build SBOM; conversion and binary builds were not independently reproduced.
-
-LanguageDetection.Ai 1.1.0 (Kasper Rune Sogaard, Pēteris Ņikiforovs, Nakatani Shuyo) provides local language identification under Apache-2.0. Original Java library author: Nakatani Shuyo; the .NET project was forked from TechnikEmpire/language-detection. Its unchanged upstream license is distributed in `Assets/Translation/Licenses/LanguageDetection-Apache-2.0.txt`; package source reference `e2d35ba3502081119693f2155486825f7bd8a727`.
+Native `llama.cpp` / `ggml` binaries from `LLamaSharp.Backend.Cpu` and optional `LLamaSharp.Backend.Vulkan.Windows` 0.27.0 are loaded dynamically as runtime dependencies. Full collected license/copyright notices are distributed in `Assets/Translation/Licenses/LLamaSharp-Native-CPU.txt` and `LLamaSharp-Native-Vulkan.txt`. These include the SciSharp/llama.cpp/ggml MIT notices and applicable bundled vendor texts. The package-declared llama.cpp revision differs from the tag's submodule reference; this is documented in the collected notices. The upstream backend packages do not provide an exact binary build SBOM; conversion and binary builds were not independently reproduced.
 
 The translation runtime depends on the installed Microsoft Visual C++ v14 x64 runtime (including OpenMP) and, for GPU acceleration, the GPU driver's Vulkan loader. Those system runtimes are not copied from a developer machine or redistributed by this feature. Install Microsoft's redistributable using its official installer; see [Microsoft's supported runtime downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). The app reports a missing runtime without installing anything automatically.
 
-### Markdig 0.41.3 — BSD-2-Clause
-
-Markdown parsing. Copyright (c) 2018-2019, Alexandre Mutel.
-
-Complete upstream license: <https://raw.githubusercontent.com/xoofx/markdig/7ff8db9016593b71f9ae17d9b2b053fbd54e9cdf/license.txt>
-
-~~~text
-Copyright (c) 2018-2019, Alexandre Mutel
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without modification
-, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-~~~
-
 ### OverShifted/LiquidGlass - MIT
 
-Copyright (c) 2026 Sepehr Kalanaki (OverShifted). The adapted refraction formulas and noise in Shaders/LiquidGlassRefraction.hlsl, and its compiled .ps output, are based on this project. V-Notch contains a modified HLSL adaptation for its WPF rendering pipeline. License reference commit: 3797fa541c1f026c521a75885ee271f03bdf9f0f; the original adaptation commit is not recorded.
+Copyright (c) 2026 Sepehr Kalanaki (OverShifted). The adapted refraction formulas and noise in Shaders/LiquidGlassRefraction.hlsl are based on this project. V-Notch contains a modified HLSL adaptation for its Direct3D 11 rendering pipeline. License reference commit: 3797fa541c1f026c521a75885ee271f03bdf9f0f; the original adaptation commit is not recorded.
 
 Complete upstream license: <https://raw.githubusercontent.com/OverShifted/LiquidGlass/3797fa541c1f026c521a75885ee271f03bdf9f0f/LICENSE>
 
@@ -303,4 +236,4 @@ SOFTWARE.
 
 ### Additional optional translation models
 
-The selectable catalog also includes TranslateGemma 4B/12B (Gemma terms), Hunyuan-MT 7B (Tencent Hunyuan terms), Qwen2.5 14B, Qwen3 14B, Qwen3.5 27B and Gemma 4 26B A4B/31B (Apache-2.0). Weights are not bundled. Community GGUF conversions are identified separately from the original publishers. Pinned revisions, asset sizes and SHA-256 values are in `Models/TranslationModelCatalog.cs`. The source button in Settings opens the selected repository and its license information before download.
+The selectable catalog also includes TranslateGemma 4B/12B (Gemma terms), Hunyuan-MT 7B (Tencent Hunyuan terms), Qwen2.5 14B, Qwen3 14B, Qwen3.5 27B and Gemma 4 26B A4B/31B (Apache-2.0). Weights are not bundled. Community GGUF conversions are identified separately from the original publishers. Pinned revisions, asset sizes and SHA-256 values are in `rust/crates/vnotch-core/src/translation/policy.rs`. The source button in Settings opens the selected repository and its license information before download.

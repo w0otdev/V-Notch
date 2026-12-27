@@ -357,6 +357,45 @@ pub fn normalize_artwork_url(url: &str) -> String {
         .replace("\\u002f", "/")
 }
 
+/// Returns `true` when `url` is an HTTPS `*.sndcdn.com` or `*.soundcloud.com` artwork URL.
+#[must_use]
+pub fn is_trusted_artwork_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = trimmed.get(8..).filter(|_| {
+        trimmed
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    }) else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    is_trusted_soundcloud_host(host)
+}
+
+fn is_trusted_soundcloud_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "sndcdn.com"
+        || lower.ends_with(".sndcdn.com")
+        || lower == "soundcloud.com"
+        || lower.ends_with(".soundcloud.com")
+}
+
 /// Upgrades legacy `SoundCloud` artwork thumbnail suffixes (`-large`, `-t50x50`, etc.) to `-t500x500`.
 #[must_use]
 pub fn upgrade_artwork_url_high_res(url: &str) -> String {
@@ -431,5 +470,18 @@ mod tests {
             upgrade_artwork_url_high_res("https://i1.sndcdn.com/artworks-abc-large.jpg"),
             "https://i1.sndcdn.com/artworks-abc-t500x500.jpg"
         );
+        assert!(is_trusted_artwork_url(
+            "https://i1.sndcdn.com/artworks-abc-t500x500.jpg"
+        ));
+        assert!(is_trusted_artwork_url("https://a1.soundcloud.com/art.jpg"));
+        assert!(!is_trusted_artwork_url(
+            "http://i1.sndcdn.com/artworks-abc.jpg"
+        ));
+        assert!(!is_trusted_artwork_url(
+            "https://evil-sndcdn.com/artworks-abc.jpg"
+        ));
+        assert!(!is_trusted_artwork_url(
+            "https://i1.sndcdn.com@evil.test/art.jpg"
+        ));
     }
 }

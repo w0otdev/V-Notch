@@ -73,7 +73,7 @@ impl SetupInstallHost for Host<'_> {
 }
 
 /// Runs the same Rust transaction used by production setup with injectable registration callbacks.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_install_with_callbacks(
     json: *const u8,
     len: u32,
@@ -104,7 +104,8 @@ fn run(
         .unwrap_or_default()
         .as_nanos();
     let recovery = root.join(format!("{}-{stamp}.recovery", std::process::id()));
-    let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&recovery);
+    let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&recovery)
+        .map_err(|e| VnStatus::from(&e))?;
     let request = InstallRequest {
         options: &config.options,
         recovery_dir: &recovery,

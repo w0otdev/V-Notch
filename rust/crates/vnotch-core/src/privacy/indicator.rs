@@ -391,7 +391,10 @@ impl CapabilityUsageCache {
                 .as_ref()
                 .is_some_and(|snap| snap.iter().all(Vec::is_empty));
         if reuse_empty {
-            return Ok(self.snapshot.as_ref().unwrap_or_else(|| unreachable!()));
+            return self
+                .snapshot
+                .as_ref()
+                .ok_or_else(|| VnCoreError::Failure("missing privacy snapshot".to_owned()));
         }
 
         let prev = self.snapshot.as_ref();
@@ -402,11 +405,10 @@ impl CapabilityUsageCache {
             refresh_cap_slot(prev, 3, full_scan, &mut scanner)?,
             refresh_cap_slot(prev, 4, full_scan, &mut scanner)?,
         ];
-        self.snapshot = Some(next);
         if full_scan {
             self.next_full_scan_ms = now_ms.saturating_add(30_000);
         }
-        Ok(self.snapshot.as_ref().unwrap_or_else(|| unreachable!()))
+        Ok(self.snapshot.insert(next))
     }
 }
 

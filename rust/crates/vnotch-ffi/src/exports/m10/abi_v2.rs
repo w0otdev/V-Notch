@@ -46,7 +46,7 @@ static MEDIA_VOLUME_HOSTS: HandleRegistry<MediaSessionVolumeHost> = HandleRegist
 // ---------------------------------------------------------------------------
 
 /// Creates an M10 event queue session handle bound to `target_hwnd` (`vn_media_events_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_events_create(target_hwnd: isize, out_session: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_session)?;
@@ -56,7 +56,7 @@ pub extern "system" fn vn_media_events_create(target_hwnd: isize, out_session: *
 }
 
 /// Destroys an M10 event queue session handle (`vn_media_events_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_events_destroy(session: i64) -> i32 {
     ffi_guard(|| {
         if !destroy_media_event_session(session) {
@@ -67,7 +67,7 @@ pub extern "system" fn vn_media_events_destroy(session: i64) -> i32 {
 }
 
 /// Drains up to `max_events` queued `MediaEvent` items as a JSON array (`vn_media_events_drain`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_events_drain(
     session: i64,
     max_events: u32,
@@ -89,7 +89,7 @@ pub extern "system" fn vn_media_events_drain(
 // ---------------------------------------------------------------------------
 
 /// Creates an opaque `MediaEngine` handle (`vn_media_engine_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_create(
     session_handle: i64,
     config_json: *const u8,
@@ -107,7 +107,7 @@ pub extern "system" fn vn_media_engine_create(
 }
 
 /// Destroys a `MediaEngine` handle (`vn_media_engine_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_destroy(engine: i64) -> i32 {
     ffi_guard(|| {
         if let Some(host) = MEDIA_ENGINES.acquire(engine) {
@@ -121,7 +121,7 @@ pub extern "system" fn vn_media_engine_destroy(engine: i64) -> i32 {
 }
 
 /// Starts event-driven WinRT SMTC and dedicated STA UIA monitoring (`vn_media_engine_start`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_start(engine: i64) -> i32 {
     ffi_guard(|| {
         let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
@@ -130,7 +130,7 @@ pub extern "system" fn vn_media_engine_start(engine: i64) -> i32 {
 }
 
 /// Stops WinRT SMTC and STA UIA monitoring cleanly (`vn_media_engine_stop`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_stop(engine: i64) -> i32 {
     ffi_guard(|| {
         let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
@@ -140,7 +140,7 @@ pub extern "system" fn vn_media_engine_stop(engine: i64) -> i32 {
 }
 
 /// Serializes the latest published media snapshot as JSON into `out_json` (`vn_media_engine_snapshot`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_snapshot(engine: i64, out_json: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_json)?;
@@ -151,7 +151,7 @@ pub extern "system" fn vn_media_engine_snapshot(engine: i64, out_json: *mut VnOw
 }
 
 /// Sends a transport control command (`0=Toggle, 1=Next, 2=Prev, 3=Seek`) (`vn_media_engine_transport`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_transport(
     engine: i64,
     action: i32,
@@ -168,7 +168,7 @@ pub extern "system" fn vn_media_engine_transport(
 }
 
 /// Toggles pinning for a session key (`vn_media_engine_toggle_pin`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_toggle_pin(
     engine: i64,
     req: *const VnTogglePinRequest,
@@ -186,7 +186,7 @@ pub extern "system" fn vn_media_engine_toggle_pin(
 }
 
 /// Activates or navigates back on the tracked browser media window (`vn_media_engine_browser_tab_action`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_browser_tab_action(
     engine: i64,
     action: u32,
@@ -202,7 +202,7 @@ pub extern "system" fn vn_media_engine_browser_tab_action(
 }
 
 /// Evaluates the 60 Hz UI progress frame POD (`vn_media_engine_progress_tick`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_progress_tick(
     engine: i64,
     now_utc_ticks: i64,
@@ -227,7 +227,7 @@ pub extern "system" fn vn_media_engine_progress_tick(
 }
 
 /// Notifies `ProgressEngine` of an explicit user scrub/seek (`vn_media_engine_seek_notify`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_seek_notify(
     engine: i64,
     target_ticks: i64,
@@ -263,7 +263,7 @@ fn parse_artwork_bounds_req<'a>(
 }
 
 /// Detects non-letterboxed content bounds in a 32bpp BGRA pixel buffer (`vn_media_artwork_detect_bounds`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_artwork_detect_bounds(
     req: *const VnArtworkBoundsRequest,
     out_bounds: *mut VnArtworkBoundsResult,
@@ -285,7 +285,7 @@ pub extern "system" fn vn_media_artwork_detect_bounds(
 }
 
 /// Detects Spotify Desktop's `300x300` SMTC logo card and writes inner square cover bounds (`w = 0, h = 0` when clean).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_artwork_detect_spotify_cover(
     req: *const VnArtworkBoundsRequest,
     out_bounds: *mut VnArtworkBoundsResult,
@@ -310,7 +310,7 @@ pub extern "system" fn vn_media_artwork_detect_spotify_cover(
 // ---------------------------------------------------------------------------
 
 /// Creates an opaque `LyricsSession` handle (`vn_lyrics_session_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_lyrics_session_create(
     session_handle: i64,
     cache_capacity: u32,
@@ -325,7 +325,7 @@ pub extern "system" fn vn_lyrics_session_create(
 }
 
 /// Destroys a `LyricsSession` handle (`vn_lyrics_session_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_lyrics_session_destroy(lyrics: i64) -> i32 {
     ffi_guard(|| {
         if !LYRICS_SESSIONS.remove(lyrics) {
@@ -336,7 +336,7 @@ pub extern "system" fn vn_lyrics_session_destroy(lyrics: i64) -> i32 {
 }
 
 /// Schedules an async lyrics search job, returning `job_id` (`vn_lyrics_fetch_async`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_lyrics_fetch_async(
     lyrics: i64,
     req_json: *const u8,
@@ -356,7 +356,7 @@ pub extern "system" fn vn_lyrics_fetch_async(
 }
 
 /// Schedules an async `YouTube` subtitle job, returning `job_id` (`vn_lyrics_fetch_subtitles_async`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_lyrics_fetch_subtitles_async(
     lyrics: i64,
     req: *const VnSubtitleFetchRequest,
@@ -378,7 +378,7 @@ pub extern "system" fn vn_lyrics_fetch_subtitles_async(
 }
 
 /// Updates subtitle preference configuration JSON (`vn_lyrics_configure_subtitles`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_lyrics_configure_subtitles(
     lyrics: i64,
     config_json: *const u8,
@@ -399,7 +399,7 @@ pub extern "system" fn vn_lyrics_configure_subtitles(
 // ---------------------------------------------------------------------------
 
 /// Creates a `SpotifyCanvas` handle (`vn_spotify_canvas_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotify_canvas_create(
     session_handle: i64,
     cache_dir_utf8: *const u8,
@@ -417,9 +417,12 @@ pub extern "system" fn vn_spotify_canvas_create(
 }
 
 /// Destroys a `SpotifyCanvas` handle (`vn_spotify_canvas_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotify_canvas_destroy(canvas: i64) -> i32 {
     ffi_guard(|| {
+        if let Some(host) = SPOTIFY_CANVASES.acquire(canvas) {
+            host.cancel_in_flight();
+        }
         if !SPOTIFY_CANVASES.remove(canvas) {
             return Err(VnStatus::InvalidArg);
         }
@@ -428,7 +431,7 @@ pub extern "system" fn vn_spotify_canvas_destroy(canvas: i64) -> i32 {
 }
 
 /// Schedules an async Spotify Canvas lookup, returning `job_id` (`vn_spotify_canvas_fetch_async`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotify_canvas_fetch_async(
     canvas: i64,
     req_json: *const u8,
@@ -448,7 +451,7 @@ pub extern "system" fn vn_spotify_canvas_fetch_async(
 }
 
 /// Clears in-memory and disk Spotify Canvas caches (`vn_spotify_canvas_clear_cache`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_spotify_canvas_clear_cache(canvas: i64) -> i32 {
     ffi_guard(|| {
         let host = SPOTIFY_CANVASES
@@ -464,7 +467,7 @@ pub extern "system" fn vn_spotify_canvas_clear_cache(canvas: i64) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Attaches or clears the `WM_VNOTCH_WAKE` (`0x8101`) target HWND on an existing M10 event queue (`vn_media_events_set_wake_hwnd`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_events_set_wake_hwnd(events_handle: i64, hwnd: isize) -> i32 {
     ffi_guard(|| {
         let queue = acquire_media_event_session(events_handle).ok_or(VnStatus::InvalidArg)?;
@@ -473,8 +476,18 @@ pub extern "system" fn vn_media_events_set_wake_hwnd(events_handle: i64, hwnd: i
     })
 }
 
+/// Updates the policy of the currently pinned session without toggling the pin.
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
+pub extern "system" fn vn_media_engine_set_keep_pinned(engine: i64, enabled: u8) -> i32 {
+    ffi_guard(|| {
+        let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
+        host.set_keep_pinned(enabled != 0);
+        Ok(())
+    })
+}
+
 /// Toggles runtime browser URL inspection on a `MediaEngine` handle (`vn_media_engine_set_browser_url_inspection`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_set_browser_url_inspection(engine: i64, enabled: u8) -> i32 {
     ffi_guard(|| {
         let host = MEDIA_ENGINES.acquire(engine).ok_or(VnStatus::InvalidArg)?;
@@ -484,7 +497,7 @@ pub extern "system" fn vn_media_engine_set_browser_url_inspection(engine: i64, e
 }
 
 /// Resolves a fallback HTTPS artwork URL (`YouTube` or `SoundCloud` oEmbed) when SMTC omits real cover art.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_engine_resolve_artwork_url(
     engine: i64,
     req_json: *const u8,
@@ -504,7 +517,7 @@ pub extern "system" fn vn_media_engine_resolve_artwork_url(
 }
 
 /// Extracts a normalized 11-char `YouTube` video ID from UTF-8 URL or title text (`vn_media_try_get_youtube_video_id_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_try_get_youtube_video_id_v2(
     input_utf8: *const u8,
     input_len: u32,
@@ -523,7 +536,7 @@ pub extern "system" fn vn_media_try_get_youtube_video_id_v2(
 }
 
 /// Computes WASAPI audio session candidate score (`vn_media_session_volume_compute_score_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_session_volume_compute_score_v2(
     req: *const VnVolumeSessionScoreReq,
     out_score: *mut f64,
@@ -545,7 +558,7 @@ pub extern "system" fn vn_media_session_volume_compute_score_v2(
 }
 
 /// Extracts semicolon-separated executable name candidates from `source_app_id` (`vn_media_session_volume_get_process_name_candidates_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_session_volume_get_process_name_candidates_v2(
     source_app_id_utf8: *const u8,
     len: u32,
@@ -565,7 +578,7 @@ pub extern "system" fn vn_media_session_volume_get_process_name_candidates_v2(
 }
 
 /// Checks whether a WASAPI session matches `source_app_id` (`vn_media_session_volume_matches_source_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_session_volume_matches_source_v2(
     req: *const VnVolumeSessionMatchReq,
     out_matches: *mut u8,
@@ -589,7 +602,7 @@ pub extern "system" fn vn_media_session_volume_matches_source_v2(
 }
 
 /// Resolves matching OS process IDs for `source_app_id` as a JSON `u32` array (`vn_media_session_volume_get_process_ids_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_session_volume_get_process_ids_v2(
     source_app_id_utf8: *const u8,
     len: u32,
@@ -606,7 +619,7 @@ pub extern "system" fn vn_media_session_volume_get_process_ids_v2(
 }
 
 /// Evaluates one UI progress render step (`vn_media_progress_eval_render_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_progress_eval_render_v2(
     req: *const VnProgressRenderEvalReq,
     out_eval: *mut VnProgressRenderEvalOut,
@@ -640,7 +653,7 @@ pub extern "system" fn vn_media_progress_eval_render_v2(
 }
 
 /// Clamps user UI seek target ticks with end-of-track safety margin (`vn_media_progress_clamp_seek_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_progress_clamp_seek_v2(
     target_ticks: i64,
     duration_ticks: i64,
@@ -656,7 +669,7 @@ pub extern "system" fn vn_media_progress_clamp_seek_v2(
 }
 
 /// Classifies whether a session uses browser/web progress tolerances (`vn_media_is_browser_progress_source_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_is_browser_progress_source_v2(
     platform_and_yt_flag: i32,
     app_id_utf8: *const u8,
@@ -677,7 +690,7 @@ pub extern "system" fn vn_media_is_browser_progress_source_v2(
 }
 
 /// Evaluates whether the logical media session instance changed (`vn_media_has_logical_session_changed_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_has_logical_session_changed_v2(
     req: *const VnLogicalSessionChangeReq,
     out_changed: *mut u8,
@@ -703,7 +716,7 @@ pub extern "system" fn vn_media_has_logical_session_changed_v2(
 }
 
 /// Evaluates active lyric index and adaptive next timer wakeup in milliseconds (`vn_lyrics_eval_timeline_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_lyrics_eval_timeline_v2(
     req: *const VnLyricTimelineReq,
     out_eval: *mut LyricTimelineEval,
@@ -717,7 +730,7 @@ pub extern "system" fn vn_lyrics_eval_timeline_v2(
 }
 
 /// Normalizes a comma-separated lyrics provider priority list into newline-joined canonical names (`vn_lyrics_normalize_provider_order_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_lyrics_normalize_provider_order_v2(
     raw_utf8: *const u8,
     raw_len: u32,
@@ -738,7 +751,7 @@ pub extern "system" fn vn_lyrics_normalize_provider_order_v2(
 }
 
 /// Creates an opaque `MediaVolumeHandle` (`vn_media_volume_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_volume_create(out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_handle)?;
@@ -750,7 +763,7 @@ pub extern "system" fn vn_media_volume_create(out_handle: *mut i64) -> i32 {
 }
 
 /// Destroys a `MediaVolumeHandle` (`vn_media_volume_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_volume_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if MEDIA_VOLUME_HOSTS.remove(handle) {
@@ -762,7 +775,7 @@ pub extern "system" fn vn_media_volume_destroy(handle: i64) -> i32 {
 }
 
 /// Executes a coarse WASAPI per-session volume command (`0=Get, 1=Set, 2=ToggleMute, 3=Invalidate`) (`vn_media_volume_command_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_media_volume_command_v2(
     handle: i64,
     req: *const VnMediaVolumeCommandReq,

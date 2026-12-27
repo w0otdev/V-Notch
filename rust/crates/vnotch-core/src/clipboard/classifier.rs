@@ -1,6 +1,9 @@
 //! Offline clipboard content classification, color parsing, traits, and auto-grouping.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
+
+use aho_corasick::AhoCorasick;
 
 use super::model::{ClipboardCapture, ClipboardKind};
 
@@ -437,10 +440,10 @@ pub fn try_extract_hex_color(text: &str) -> Option<String> {
     let mut found: Option<&str> = None;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] != b'#' {
-            i += 1;
-            continue;
-        }
+        let Some(rel) = memchr::memchr(b'#', &bytes[i..]) else {
+            break;
+        };
+        i += rel;
         if i > 0
             && let Some(prev) = text[..i].chars().next_back()
             && is_word_or_hash(prev)
@@ -482,6 +485,164 @@ fn pick_hex_match_len(text: &str, hash_idx: usize, hex_len: usize) -> Option<usi
     None
 }
 
+#[derive(Clone, Copy)]
+struct GroupPatternMeta {
+    group_idx: u8,
+    ctx_bit: u8,
+    is_strong: bool,
+    ends_alnum: bool,
+}
+
+struct GroupMatchers {
+    ascii_ac: Option<AhoCorasick>,
+    ascii_meta: Vec<GroupPatternMeta>,
+    all_ac: Option<AhoCorasick>,
+    all_meta: Vec<GroupPatternMeta>,
+}
+
+#[derive(Default)]
+struct GroupPatternLists {
+    ascii_pats: Vec<&'static str>,
+    ascii_meta: Vec<GroupPatternMeta>,
+    all_pats: Vec<&'static str>,
+    all_meta: Vec<GroupPatternMeta>,
+}
+
+impl GroupPatternLists {
+    fn push(&mut self, pat: &'static str, meta: GroupPatternMeta) {
+        self.all_pats.push(pat);
+        self.all_meta.push(meta);
+        if pat.is_ascii() {
+            self.ascii_pats.push(pat);
+            self.ascii_meta.push(meta);
+        }
+    }
+
+    fn append_group(&mut self, group_idx: u8, strong: &[&'static str], ctx: &[&'static str]) {
+        for &pat in strong {
+            let ends_alnum = pat.chars().next_back().is_some_and(char::is_alphanumeric);
+            self.push(
+                pat,
+                GroupPatternMeta {
+                    group_idx,
+                    ctx_bit: 0,
+                    is_strong: true,
+                    ends_alnum,
+                },
+            );
+        }
+        for (c_idx, &pat) in ctx.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation, reason = "c_idx < 8")]
+            let ctx_bit = 1u8 << (c_idx as u8);
+            let ends_alnum = pat.chars().next_back().is_some_and(char::is_alphanumeric);
+            self.push(
+                pat,
+                GroupPatternMeta {
+                    group_idx,
+                    ctx_bit,
+                    is_strong: false,
+                    ends_alnum,
+                },
+            );
+        }
+    }
+}
+
+fn group_matchers() -> &'static GroupMatchers {
+    static MATCHERS: OnceLock<GroupMatchers> = OnceLock::new();
+    MATCHERS.get_or_init(|| {
+        let rules: [(&[&str], &[&str]); 6] = [
+            (&WORK_STRONG, &WORK_CTX),
+            (&IDEAS_STRONG, &IDEAS_CTX),
+            (&EMAIL_STRONG, &EMAIL_CTX),
+            (&SHOP_STRONG, &SHOP_CTX),
+            (&RECEIPT_STRONG, &RECEIPT_CTX),
+            (&IMP_STRONG, &[]),
+        ];
+        let mut lists = GroupPatternLists::default();
+        for (group_idx, &(strong, ctx)) in rules.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation, reason = "group_idx < 6")]
+            lists.append_group(group_idx as u8, strong, ctx);
+        }
+        GroupMatchers {
+            ascii_ac: AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(&lists.ascii_pats)
+                .ok(),
+            ascii_meta: lists.ascii_meta,
+            all_ac: AhoCorasick::new(&lists.all_pats).ok(),
+            all_meta: lists.all_meta,
+        }
+    })
+}
+
+#[inline]
+fn record_group_hit(meta: GroupPatternMeta, mask: &mut u32, ctx_hits: &mut [u8; 6]) -> bool {
+    let g = usize::from(meta.group_idx);
+    let group_bit = 1u32 << g;
+    if meta.is_strong {
+        *mask |= group_bit;
+    } else {
+        ctx_hits[g] |= meta.ctx_bit;
+        if ctx_hits[g].count_ones() >= 2 {
+            *mask |= group_bit;
+        }
+    }
+    *mask == 0b11_1111
+}
+
+fn classify_groups_ascii(bytes: &[u8], matchers: &GroupMatchers) -> u32 {
+    let Some(ref ac) = matchers.ascii_ac else {
+        return 0;
+    };
+    let mut mask = 0u32;
+    let mut ctx_hits = [0u8; 6];
+    for mat in ac.find_overlapping_iter(bytes) {
+        let meta = matchers.ascii_meta[mat.pattern().as_usize()];
+        if (mask & (1u32 << meta.group_idx)) != 0 {
+            continue;
+        }
+        let (start, end) = (mat.start(), mat.end());
+        let start_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end_ok = !meta.ends_alnum || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if start_ok && end_ok && record_group_hit(meta, &mut mask, &mut ctx_hits) {
+            break;
+        }
+    }
+    mask
+}
+
+fn classify_groups_unicode(prefix: &str, matchers: &GroupMatchers) -> u32 {
+    let Some(ref ac) = matchers.all_ac else {
+        return 0;
+    };
+    let lowered = prefix.to_lowercase();
+    let mut mask = 0u32;
+    let mut ctx_hits = [0u8; 6];
+    for mat in ac.find_overlapping_iter(&lowered) {
+        let meta = matchers.all_meta[mat.pattern().as_usize()];
+        if (mask & (1u32 << meta.group_idx)) != 0 {
+            continue;
+        }
+        let (start, end) = (mat.start(), mat.end());
+        let start_ok = start == 0
+            || lowered[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_alphanumeric());
+        let end_ok = !meta.ends_alnum
+            || end == lowered.len()
+            || lowered[end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| !ch.is_alphanumeric());
+        if start_ok && end_ok && record_group_hit(meta, &mut mask, &mut ctx_hits) {
+            break;
+        }
+    }
+    mask
+}
+
 /// Computes the 6-bit auto-group mask (`Work`, `Ideas`, `Email`, `Shopping`, `Receipts`, `Important`).
 #[must_use]
 pub fn classify_groups(text: &str) -> u32 {
@@ -489,27 +650,12 @@ pub fn classify_groups(text: &str) -> u32 {
     if prefix.trim().is_empty() {
         return 0;
     }
-    let lowered = prefix.to_lowercase();
-    let mut mask = 0u32;
-    if matches_group_rule(&lowered, &WORK_STRONG, &WORK_CTX) {
-        mask |= 1 << 0;
+    let matchers = group_matchers();
+    if prefix.is_ascii() {
+        classify_groups_ascii(prefix.as_bytes(), matchers)
+    } else {
+        classify_groups_unicode(prefix, matchers)
     }
-    if matches_group_rule(&lowered, &IDEAS_STRONG, &IDEAS_CTX) {
-        mask |= 1 << 1;
-    }
-    if matches_group_rule(&lowered, &EMAIL_STRONG, &EMAIL_CTX) {
-        mask |= 1 << 2;
-    }
-    if matches_group_rule(&lowered, &SHOP_STRONG, &SHOP_CTX) {
-        mask |= 1 << 3;
-    }
-    if matches_group_rule(&lowered, &RECEIPT_STRONG, &RECEIPT_CTX) {
-        mask |= 1 << 4;
-    }
-    if matches_group_rule(&lowered, &IMP_STRONG, &[]) {
-        mask |= 1 << 5;
-    }
-    mask
 }
 
 /// Returns `true` if `name` matches Windows temporary screenshot filename `{...}.png`.
@@ -545,53 +691,6 @@ pub fn classify_group_names(text: &str) -> Vec<&'static str> {
         out.push("Email");
     }
     out
-}
-
-fn matches_group_rule(lowered: &str, strong: &[&str], context: &[&str]) -> bool {
-    if strong.iter().any(|s| contains_phrase_lowered(lowered, s)) {
-        return true;
-    }
-    let mut hits = 0usize;
-    for c in context {
-        if contains_phrase_lowered(lowered, c) {
-            hits += 1;
-            if hits >= 2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn contains_phrase_lowered(lowered: &str, phrase: &str) -> bool {
-    let phrase_ends_alnum = phrase
-        .chars()
-        .next_back()
-        .is_some_and(char::is_alphanumeric);
-    let mut offset = 0usize;
-    while offset < lowered.len() {
-        let Some(rel) = lowered[offset..].find(phrase) else {
-            return false;
-        };
-        let start = offset + rel;
-        let end = start + phrase.len();
-        let start_ok = start == 0
-            || lowered[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| !ch.is_alphanumeric());
-        let end_ok = !phrase_ends_alnum
-            || end == lowered.len()
-            || lowered[end..]
-                .chars()
-                .next()
-                .is_some_and(|ch| !ch.is_alphanumeric());
-        if start_ok && end_ok {
-            return true;
-        }
-        offset = end;
-    }
-    false
 }
 
 /// Returns `true` if `text` contains an email address token.
@@ -665,8 +764,9 @@ pub fn looks_like_code(text: &str) -> bool {
 }
 
 fn has_arrow_block(text: &str) -> bool {
-    for (idx, _) in text.match_indices("=>") {
-        if text[idx + 2..].trim_start().starts_with('{') {
+    let bytes = text.as_bytes();
+    for idx in memchr::memchr_iter(b'=', bytes) {
+        if bytes.get(idx + 1) == Some(&b'>') && text[idx + 2..].trim_start().starts_with('{') {
             return true;
         }
     }

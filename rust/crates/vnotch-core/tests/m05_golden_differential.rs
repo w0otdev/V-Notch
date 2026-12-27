@@ -587,7 +587,7 @@ fn check_bridge_and_poll_policy(root: &Value) -> TestResult {
         if let Some(exp) = item.get("expectedCommand").and_then(Value::as_str) {
             assert_eq!(cmd, exp);
         }
-        assert!(cmd.starts_with("powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "));
+        assert!(cmd.starts_with(r#""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "#));
     }
     for item in jarr(root, "pollPolicyCases")? {
         let mut policy = AiUsagePollPolicy::default();

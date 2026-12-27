@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path, validate_delete_path};
 use vnotch_core::translation::{custom_manifest::CustomManifest, policy::is_valid_custom_model_id};
 
-pub(crate) struct Registry {
+/// Verified metadata owned by a single translation profile.
+pub struct Registry {
     root: PathBuf,
     profiles: BTreeMap<String, CustomManifest>,
 }
@@ -29,6 +30,28 @@ pub(crate) enum Command {
     },
 }
 impl Registry {
+    /// Load validated metadata, excluding legacy references to external files.
+    #[must_use]
+    pub fn installed(root: &Path) -> BTreeMap<String, CustomManifest> {
+        let Ok(mut registry) = Self::new(&root.to_string_lossy()) else {
+            return BTreeMap::new();
+        };
+        registry
+            .profiles
+            .retain(|_, model| model.model_path.is_none());
+        registry.profiles
+    }
+
+    /// Commit the same two markers as the managed importer.
+    ///
+    /// # Errors
+    /// Returns an error when validation or atomic persistence fails.
+    pub fn install(root: &Path, id: String, manifest: CustomManifest) -> Result<(), VnStatus> {
+        let mut registry = Self::new(&root.to_string_lossy())?;
+        registry
+            .command(Command::Commit { id, manifest })
+            .map(|_| ())
+    }
     pub(crate) fn new(path: &str) -> Result<Self, VnStatus> {
         let root = std::path::absolute(path).map_err(|_| VnStatus::InvalidArg)?;
         let mut profiles = BTreeMap::new();
@@ -54,6 +77,9 @@ impl Registry {
                     .collect::<Vec<_>>()
             )),
             Command::Forget { id } => {
+                if !is_valid_custom_model_id(&id) {
+                    return Err(VnStatus::InvalidArg);
+                }
                 self.profiles.remove(&id);
                 Ok(json!(true))
             }
@@ -74,7 +100,8 @@ impl Registry {
     fn persist(&self, id: &str, manifest: &CustomManifest) -> Result<(), VnStatus> {
         let dir = self.root.join(id);
         validate_delete_path(&dir, &[], &Win32ReparseInspector).map_err(|e| VnStatus::from(&e))?;
-        let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&dir);
+        let _lease = crate::sys::app_file_cleanup::CleanupLease::acquire(&dir)
+            .map_err(|e| VnStatus::from(&e))?;
         let json = serde_json::to_string(manifest).map_err(|_| VnStatus::Fail)?;
         super::super::m03::settings_transfer::write(
             &dir.join("verified.txt").to_string_lossy(),
@@ -90,20 +117,7 @@ impl Registry {
             return;
         }
         let dir = self.root.join(id);
-        for name in [
-            "model.gguf",
-            "verified.txt",
-            "custom.json.part",
-            "custom.json",
-        ] {
-            let _ = safe_delete_path(
-                &dir.join(name),
-                SafeDeleteMode::File,
-                &[],
-                &Win32ReparseInspector,
-            );
-        }
-        let _ = std::fs::remove_dir(dir);
+        let _ = safe_delete_path(&dir, SafeDeleteMode::Directory, &[], &Win32ReparseInspector);
     }
 }
 fn read_manifest(dir: &Path) -> Option<CustomManifest> {
@@ -114,4 +128,30 @@ fn read_manifest(dir: &Path) -> Option<CustomManifest> {
         return None;
     }
     serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forget_rejects_invalid_id_and_rollback_safely_deletes_dir() {
+        let root = std::env::temp_dir().join(format!("vnotch-creg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "custom-0123456789abcdef0123456789abcdef";
+        let staged = root.join(id);
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("custom.json.part"), b"{}").unwrap();
+
+        let mut reg = Registry::new(&root.to_string_lossy()).unwrap();
+        assert_eq!(
+            reg.command(Command::Forget {
+                id: "../evil".to_owned(),
+            }),
+            Err(VnStatus::InvalidArg)
+        );
+        assert!(reg.command(Command::Rollback { id: id.to_owned() }).is_ok());
+        assert!(!staged.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

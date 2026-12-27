@@ -1,19 +1,17 @@
 //! Diagnostic ring buffers, rate-limited log capture, and debounced anomaly detection.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use super::sampling::{PerfSampleInput, PerfSnapshot};
 use crate::error::VnCoreError;
+pub use crate::log::capture_policy::{DiagnosticLogCapturePolicy, MAX_ENTRIES_PER_SECOND};
 
 /// Maximum entries retained in the diagnostic anomaly ring buffer.
 pub const DIAG_LOG_CAPACITY: usize = 200;
 /// Maximum entries retained in the service log ring buffer.
 pub const SERVICE_LOG_CAPACITY: usize = 500;
-/// Maximum service log entries captured per 1000 ms window.
-pub const MAX_ENTRIES_PER_SECOND: u32 = 32;
 
 /// Diagnostic health level matching `VNotch.Models.PerformanceHealthLevel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,53 +46,6 @@ pub struct DiagnosticLogEntry {
     pub category: String,
     /// Human-readable diagnostic message.
     pub message: String,
-}
-
-/// Lock-free 32-entries-per-second rate limiter matching `DiagnosticLogCapturePolicy`.
-#[derive(Debug)]
-pub struct DiagnosticLogCapturePolicy {
-    window_and_count: AtomicI64,
-}
-
-impl Default for DiagnosticLogCapturePolicy {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DiagnosticLogCapturePolicy {
-    /// Creates an initialized rate limiter (`state = -1`).
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            window_and_count: AtomicI64::new(-1),
-        }
-    }
-
-    /// Attempts to reserve a log slot for `tick_count_ms`, returning `true` if allowed.
-    pub fn try_capture(&self, tick_count_ms: i64) -> bool {
-        let window = (tick_count_ms / 1000) << 32;
-        for _ in 0..4 {
-            let prev = self.window_and_count.load(Ordering::Acquire);
-            let count = if (prev & !0xFFFF_FFFF_i64) == window {
-                u32::try_from(prev & 0xFFFF_FFFF).unwrap_or(0)
-            } else {
-                0
-            };
-            if count >= MAX_ENTRIES_PER_SECOND {
-                return false;
-            }
-            let next = window | i64::from(count + 1);
-            if self
-                .window_and_count
-                .compare_exchange(prev, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return true;
-            }
-        }
-        false
-    }
 }
 
 /// Pure input metrics passed into [`AnomalyDetector::evaluate`].

@@ -9,7 +9,9 @@ use super::pods::{
     VnSystemMemoryV2, VnSystemMonitorStateV2, from_core_snapshot, read_utf8_slice,
     to_core_deterministic_sample, to_core_sample_input, write_owned_bytes,
 };
-use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
+use crate::abi::{
+    VnOwnedBytes, VnStatus, ensure_aligned_out, ffi_guard, read_aligned, write_aligned,
+};
 use crate::handles::HandleRegistry;
 use crate::sys::m03::{
     PerfMonitorHost, find_best_gpu_adapter, recommend_hardware_tier, sysmon_read_memory,
@@ -19,28 +21,23 @@ use crate::sys::m03::{
 static PERF_MONITORS: HandleRegistry<PerfMonitorHost> = HandleRegistry::new();
 
 /// Creates a `PerfMonitorHandle` (`vn_perf_monitor_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_perf` non-null before writing inside ffi_guard"
 )]
 pub extern "system" fn vn_perf_monitor_create(_session: i64, out_perf: *mut i64) -> i32 {
     ffi_guard(|| {
-        if out_perf.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_perf)?;
         let host = PerfMonitorHost::new(false);
         let handle = PERF_MONITORS.insert(host).map_err(|e| VnStatus::from(&e))?;
-        // SAFETY: `out_perf` is non-null caller-allocated `i64`.
-        unsafe {
-            ptr::write(out_perf, handle);
-        }
-        Ok(())
+        // SAFETY: `out_perf` was validated non-null and aligned above.
+        unsafe { write_aligned(out_perf, handle) }
     })
 }
 
 /// Destroys a `PerfMonitorHandle` and stops its background PDH sampler thread (`vn_perf_monitor_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_perf_monitor_destroy(perf: i64) -> i32 {
     ffi_guard(|| {
         if PERF_MONITORS.remove(perf) {
@@ -52,7 +49,7 @@ pub extern "system" fn vn_perf_monitor_destroy(perf: i64) -> i32 {
 }
 
 /// Enables or pauses PDH GPU counter sampling on `perf` (`vn_perf_monitor_set_gpu_sampling`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_perf_monitor_set_gpu_sampling(perf: i64, enable: u8) -> i32 {
     ffi_guard(|| {
         let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
@@ -62,7 +59,7 @@ pub extern "system" fn vn_perf_monitor_set_gpu_sampling(perf: i64, enable: u8) -
 }
 
 /// Samples OS/GPU telemetry and evaluates anomalies into `out_snapshot` (`vn_perf_monitor_sample_snapshot`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `input` and `out_snapshot` pointers inside ffi_guard"
@@ -73,25 +70,20 @@ pub extern "system" fn vn_perf_monitor_sample_snapshot(
     out_snapshot: *mut VnPerfSnapshotPod,
 ) -> i32 {
     ffi_guard(|| {
-        if input.is_null() || out_snapshot.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_snapshot)?;
+        // SAFETY: `read_aligned` verifies `input` is non-null and aligned.
+        let pod_in = unsafe { read_aligned(input)? };
         let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
-        // SAFETY: `input` is verified non-null `VnPerfSampleInputPod`.
-        let pod_in = unsafe { ptr::read(input) };
         let core_in = to_core_sample_input(&pod_in);
         let snap = host.tick(&core_in);
         let pod_out = from_core_snapshot(&snap);
-        // SAFETY: `out_snapshot` is verified non-null writable `VnPerfSnapshotPod`.
-        unsafe {
-            ptr::write(out_snapshot, pod_out);
-        }
-        Ok(())
+        // SAFETY: `out_snapshot` was validated non-null and aligned above.
+        unsafe { write_aligned(out_snapshot, pod_out) }
     })
 }
 
 /// Evaluates anomalies over caller-supplied deterministic OS/render inputs (`vn_perf_monitor_sample_snapshot_with_inputs`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req` and `out_snap` pointers inside ffi_guard"
@@ -102,25 +94,20 @@ pub extern "system" fn vn_perf_monitor_sample_snapshot_with_inputs(
     out_snap: *mut VnPerfSnapshotPod,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() || out_snap.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_snap)?;
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let pod_in = unsafe { read_aligned(req)? };
         let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
-        // SAFETY: `req` is verified non-null `VnPerfSampleInputsPod`.
-        let pod_in = unsafe { ptr::read(req) };
         let (core_in, base_snap, ts) = to_core_deterministic_sample(&pod_in);
         let snap = host.sample_snapshot_with_inputs(&core_in, base_snap, ts);
         let pod_out = from_core_snapshot(&snap);
-        // SAFETY: `out_snap` is verified non-null writable `VnPerfSnapshotPod`.
-        unsafe {
-            ptr::write(out_snap, pod_out);
-        }
-        Ok(())
+        // SAFETY: `out_snap` was validated non-null and aligned above.
+        unsafe { write_aligned(out_snap, pod_out) }
     })
 }
 
 /// Serializes diagnostic (`log_kind == 0`) or service (`log_kind == 1`) logs as `postcard` bytes.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_postcard` before delegating to `write_owned_bytes`"
@@ -144,7 +131,7 @@ pub extern "system" fn vn_perf_monitor_get_logs(
 }
 
 /// Returns the category code used for the localized health summary.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "checked byte output in ffi_guard"
@@ -162,7 +149,7 @@ pub extern "system" fn vn_perf_monitor_latest_health_alert(perf: i64, out: *mut 
 }
 
 /// Clears diagnostic (`0`) or service (`1`) log ring buffer (`vn_perf_monitor_clear_logs`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_perf_monitor_clear_logs(perf: i64, log_kind: u32) -> i32 {
     ffi_guard(|| {
         if log_kind > 1 {
@@ -175,7 +162,7 @@ pub extern "system" fn vn_perf_monitor_clear_logs(perf: i64, log_kind: u32) -> i
 }
 
 /// Increments or decrements verbose log capture reference count (`vn_perf_monitor_set_verbose_capture`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_perf_monitor_set_verbose_capture(perf: i64, enable: u8) -> i32 {
     ffi_guard(|| {
         let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
@@ -185,7 +172,7 @@ pub extern "system" fn vn_perf_monitor_set_verbose_capture(perf: i64, enable: u8
 }
 
 /// Pushes a runtime diagnostic log entry (`vn_perf_monitor_push_runtime_log`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req` and embedded UTF-8 slice pointers inside ffi_guard"
@@ -195,12 +182,9 @@ pub extern "system" fn vn_perf_monitor_push_runtime_log(
     req: *const VnPerfLogPushRequest,
 ) -> i32 {
     ffi_guard(|| {
-        if req.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
         let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
-        // SAFETY: `req` is non-null caller pointer.
-        let r = unsafe { ptr::read(req) };
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         let severity = match r.severity {
             0 => PerfHealthLevel::Nominal,
             1 => PerfHealthLevel::Warning,
@@ -217,7 +201,7 @@ pub extern "system" fn vn_perf_monitor_push_runtime_log(
 }
 
 /// Unconditionally appends a log entry to diagnostic (`0`) or service (`1`) logs (`vn_perf_monitor_push_direct_log`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req` and embedded UTF-8 slice pointers inside ffi_guard"
@@ -228,12 +212,12 @@ pub extern "system" fn vn_perf_monitor_push_direct_log(
     req: *const VnPerfLogPushRequest,
 ) -> i32 {
     ffi_guard(|| {
-        if log_kind > 1 || req.is_null() {
+        if log_kind > 1 {
             return Err(VnStatus::InvalidArg);
         }
         let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
-        // SAFETY: `req` is non-null caller pointer.
-        let r = unsafe { ptr::read(req) };
+        // SAFETY: `read_aligned` verifies `req` is non-null and aligned.
+        let r = unsafe { read_aligned(req)? };
         let severity = match r.severity {
             0 => PerfHealthLevel::Nominal,
             1 => PerfHealthLevel::Warning,
@@ -257,7 +241,7 @@ pub extern "system" fn vn_perf_monitor_push_direct_log(
 }
 
 /// Reads cached `(process_gpu, global_gpu)` percentages lock-free without running `SampleSnapshot` (`vn_perf_monitor_get_gpu_usage`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_process_percent` and `out_global_percent` inside ffi_guard"
@@ -268,22 +252,20 @@ pub extern "system" fn vn_perf_monitor_get_gpu_usage(
     out_global_percent: *mut f64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_process_percent.is_null() || out_global_percent.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_process_percent)?;
+        ensure_aligned_out(out_global_percent)?;
         let host = PERF_MONITORS.acquire(perf).ok_or(VnStatus::InvalidArg)?;
         let (proc_gpu, global_gpu) = host.gpu_usage();
-        // SAFETY: Output pointers verified non-null.
+        // SAFETY: Output pointers were validated non-null and aligned above.
         unsafe {
-            ptr::write(out_process_percent, proc_gpu);
-            ptr::write(out_global_percent, global_gpu);
+            write_aligned(out_process_percent, proc_gpu)?;
+            write_aligned(out_global_percent, global_gpu)
         }
-        Ok(())
     })
 }
 
 /// Queries the highest-scoring DXGI hardware GPU adapter as UTF-8 `VnOwnedBytes` (`vn_gpu_monitor_find_best_adapter_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_name_utf8` and `out_dedicated_vram` inside ffi_guard"
@@ -293,36 +275,29 @@ pub extern "system" fn vn_gpu_monitor_find_best_adapter_utf8(
     out_dedicated_vram: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_name_utf8.is_null() || out_dedicated_vram.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_name_utf8)?;
+        ensure_aligned_out(out_dedicated_vram)?;
         let (name, vram) = find_best_gpu_adapter().map_err(|_| VnStatus::Fail)?;
-        // SAFETY: Output pointers verified non-null.
+        // SAFETY: Output pointers were validated non-null and aligned above.
         unsafe {
-            ptr::write(out_dedicated_vram, vram);
-            write_owned_bytes(out_name_utf8, name.into_bytes())?;
+            write_aligned(out_dedicated_vram, vram)?;
+            write_owned_bytes(out_name_utf8, name.into_bytes())
         }
-        Ok(())
     })
 }
 
 /// Probes host RAM, CPU logical cores, DXGI VRAM, and battery status (`vn_perf_preset_recommend_hardware_tier`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `out_preset_id` non-null inside ffi_guard"
 )]
 pub extern "system" fn vn_perf_preset_recommend_hardware_tier(out_preset_id: *mut i32) -> i32 {
     ffi_guard(|| {
-        if out_preset_id.is_null() {
-            return Err(VnStatus::InvalidArg);
-        }
+        ensure_aligned_out(out_preset_id)?;
         let tier = recommend_hardware_tier();
-        // SAFETY: `out_preset_id` verified non-null.
-        unsafe {
-            ptr::write(out_preset_id, tier);
-        }
-        Ok(())
+        // SAFETY: `out_preset_id` was validated non-null and aligned above.
+        unsafe { write_aligned(out_preset_id, tier) }
     })
 }
 
@@ -360,7 +335,7 @@ fn sysmon_to_pod(s: SystemMonitorState) -> VnSystemMonitorStateV2 {
 }
 
 /// Resets system monitor sampling state (`vn_sysmon_reset_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates pointer nullness and alignment inside ffi_guard"
@@ -377,7 +352,7 @@ pub extern "system" fn vn_sysmon_reset_v2(state: *mut VnSystemMonitorStateV2) ->
 }
 
 /// Samples OS CPU usage into `state` and writes smoothed percentage (`vn_sysmon_sample_cpu_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates pointer nullness and alignment inside ffi_guard"
@@ -407,7 +382,7 @@ pub extern "system" fn vn_sysmon_sample_cpu_v2(
 }
 
 /// Samples OS network throughput into `state` and writes down/up rates (`vn_sysmon_sample_network_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates pointer nullness, alignment, and disjointness inside ffi_guard"
@@ -442,7 +417,7 @@ pub extern "system" fn vn_sysmon_sample_network_v2(
 }
 
 /// Reads OS physical and optional installed RAM counters (`vn_sysmon_read_memory_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates pointer nullness and alignment inside ffi_guard"

@@ -1,6 +1,5 @@
 //! Path policy, UNC detection, safe tree deletion, and legacy `AppData` migration.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -107,30 +106,59 @@ fn is_unc_impl(path: &str, treat_file_localhost_as_unc: bool) -> bool {
 /// Returns `true` if two Windows paths refer to the same path or one is an ancestor of the other.
 #[must_use]
 pub fn paths_overlap(first: &str, second: &str) -> bool {
-    let a = normalize_win_path_key(first);
-    let b = normalize_win_path_key(second);
+    let a = norm_win_slice(first).as_bytes();
+    let b = norm_win_slice(second).as_bytes();
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    a.eq_ignore_ascii_case(&b) || is_ancestor_of(&a, &b) || is_ancestor_of(&b, &a)
+    win_bytes_eq(a, b) || is_win_ancestor(a, b) || is_win_ancestor(b, a)
 }
 
-fn normalize_win_path_key(raw: &str) -> String {
-    let replaced = raw.trim().replace('/', r"\");
-    let mut trimmed = replaced.as_str();
-    while trimmed.len() > 3 && trimmed.ends_with('\\') {
-        trimmed = &trimmed[..trimmed.len() - 1];
+#[inline]
+fn norm_win_slice(raw: &str) -> &str {
+    let mut s = raw.trim();
+    while s.len() > 3 && matches!(s.as_bytes().last(), Some(b'\\' | b'/')) {
+        s = &s[..s.len() - 1];
     }
-    trimmed.to_owned()
+    s
 }
 
-fn is_ancestor_of(parent: &str, child: &str) -> bool {
-    let pb = parent.as_bytes();
-    let cb = child.as_bytes();
-    if cb.len() <= pb.len() || !cb[..pb.len()].eq_ignore_ascii_case(pb) {
+#[inline]
+const fn win_byte_eq(a: u8, b: u8) -> bool {
+    let na = if a == b'/' {
+        b'\\'
+    } else {
+        a.to_ascii_lowercase()
+    };
+    let nb = if b == b'/' {
+        b'\\'
+    } else {
+        b.to_ascii_lowercase()
+    };
+    na == nb
+}
+
+#[inline]
+fn win_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| win_byte_eq(x, y))
+}
+
+#[inline]
+fn is_win_ancestor(parent: &[u8], child: &[u8]) -> bool {
+    if child.len() <= parent.len() || !win_bytes_eq(parent, &child[..parent.len()]) {
         return false;
     }
-    parent.ends_with('\\') || cb.get(pb.len()) == Some(&b'\\')
+    matches!(parent.last(), Some(b'\\' | b'/'))
+        || matches!(child.get(parent.len()), Some(b'\\' | b'/'))
+}
+
+fn normalize_win_path_key(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = norm_win_slice(raw);
+    if trimmed.contains('/') {
+        std::borrow::Cow::Owned(trimmed.replace('/', r"\"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
 }
 
 /// Checks whether a Windows path string is fully qualified (drive root or UNC).
@@ -172,13 +200,16 @@ fn windows_path_root(path: &str) -> Option<&str> {
 }
 
 fn is_redirected_app_data(path: &str, allowed_unc_roots: &[String]) -> bool {
-    let normalized_path = normalize_win_path_key(path);
+    let normalized_path = norm_win_slice(path).as_bytes();
     allowed_unc_roots.iter().any(|root| {
-        let r = normalize_win_path_key(root);
-        r.starts_with(r"\\")
-            && !r.starts_with(r"\\?\")
-            && !r.starts_with(r"\\.\")
-            && (normalized_path.eq_ignore_ascii_case(&r) || is_ancestor_of(&r, &normalized_path))
+        let r = norm_win_slice(root).as_bytes();
+        let starts_unc =
+            r.len() >= 2 && matches!(r[0], b'\\' | b'/') && matches!(r[1], b'\\' | b'/');
+        let is_device_prefix =
+            r.len() >= 4 && matches!(r[2], b'?' | b'.') && matches!(r[3], b'\\' | b'/');
+        starts_unc
+            && !is_device_prefix
+            && (win_bytes_eq(normalized_path, r) || is_win_ancestor(r, normalized_path))
     })
 }
 
@@ -192,16 +223,14 @@ pub fn is_drive_root(path: &str) -> bool {
     if path.contains('\0') {
         return false;
     }
-    let trimmed_raw = path.trim();
-    if trimmed_raw.is_empty() {
+    let trimmed = norm_win_slice(path);
+    if trimmed.is_empty() {
         return false;
     }
-    let normalized = normalize_win_path_key(trimmed_raw);
-    let trimmed = normalized.as_str();
     let Some(root) = windows_path_root(trimmed) else {
         return false;
     };
-    trimmed.eq_ignore_ascii_case(trim_ending_separators(root))
+    win_bytes_eq(trimmed.as_bytes(), trim_ending_separators(root).as_bytes())
 }
 
 /// Returns `true` if `path` or any non-root ancestor has a blocked reparse point (junction/symlink).
@@ -216,7 +245,7 @@ pub fn has_blocked_reparse_point(
         .to_str()
         .ok_or(VnCoreError::InvalidArg("path must be valid UTF-8"))?;
     let normalized = normalize_win_path_key(raw);
-    let trimmed = normalized.as_str();
+    let trimmed = normalized.as_ref();
     let trimmed_root = windows_path_root(trimmed).map_or("", trim_ending_separators);
     let mut current = Some(Path::new(trimmed));
     while let Some(node) = current {
@@ -286,7 +315,7 @@ pub fn validate_delete_path(
         ));
     }
     let normalized = normalize_win_path_key(raw);
-    let trimmed = normalized.as_str();
+    let trimmed = normalized.as_ref();
     let root = windows_path_root(trimmed)
         .ok_or_else(|| VnCoreError::Failure("refusing deletion without path root".to_owned()))?;
     if trimmed.eq_ignore_ascii_case(trim_ending_separators(root)) {
@@ -330,7 +359,8 @@ fn validate_ancestors(
     Ok(())
 }
 
-/// Safely deletes a file, directory tree, or shortcut directory using a two-stage BFS validation pass.
+/// Safely deletes a file, directory tree, or shortcut directory using validation and
+/// OS-safe entry removal.
 ///
 /// # Errors
 /// Returns `VnCoreError::Failure` if any ancestor or child is a blocked reparse point or I/O fails.
@@ -342,18 +372,124 @@ pub fn safe_delete_path(
 ) -> Result<(), VnCoreError> {
     validate_delete_path(path, allowed_unc_roots, inspector)?;
     match mode {
-        SafeDeleteMode::File => remove_file_if_present(path),
+        SafeDeleteMode::File => remove_entry_if_present(path, false, inspector),
         SafeDeleteMode::Directory => delete_directory_tree(path, inspector),
         SafeDeleteMode::ShortcutDirectory => delete_shortcut_dir(path, inspector),
     }
 }
 
-fn remove_file_if_present(path: &Path) -> Result<(), VnCoreError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(VnCoreError::Failure(err.to_string())),
+fn remove_entry_if_present(
+    path: &Path,
+    is_directory: bool,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
+    let Some(meta) = inspector.inspect_entry(path)? else {
+        return Ok(());
+    };
+    if is_reparse_point_attr(meta.attributes) && is_blocked_reparse_tag(meta.reparse_tag) {
+        return Err(VnCoreError::Failure(
+            "deletion blocked by reparse point".to_owned(),
+        ));
     }
+    if is_directory != is_directory_attr(meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "deletion target changed type during validation".to_owned(),
+        ));
+    }
+    inspector.remove_entry(path, is_directory)
+}
+
+fn enqueue_or_remove_child_for_delete(
+    child: PathBuf,
+    inspector: &dyn FileReparseInspector,
+    stack: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), VnCoreError> {
+    let Some(child_meta) = inspector.inspect_entry(&child)? else {
+        return Ok(());
+    };
+    if is_reparse_point_attr(child_meta.attributes)
+        && is_blocked_reparse_tag(child_meta.reparse_tag)
+    {
+        return Err(VnCoreError::Failure(
+            "deletion blocked by child reparse point".to_owned(),
+        ));
+    }
+    let child_is_dir = is_directory_attr(child_meta.attributes);
+    if child_is_dir && !is_reparse_point_attr(child_meta.attributes) {
+        stack.push((child, false));
+    } else {
+        remove_entry_if_present(&child, child_is_dir, inspector)?;
+    }
+    Ok(())
+}
+
+fn expand_dir_for_delete(
+    dir: &Path,
+    inspector: &dyn FileReparseInspector,
+    stack: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), VnCoreError> {
+    let Some(meta) = inspector.inspect_entry(dir)? else {
+        return Ok(());
+    };
+    if is_reparse_point_attr(meta.attributes) && is_blocked_reparse_tag(meta.reparse_tag) {
+        return Err(VnCoreError::Failure(
+            "deletion blocked by child reparse point".to_owned(),
+        ));
+    }
+    if !is_directory_attr(meta.attributes) || is_reparse_point_attr(meta.attributes) {
+        return remove_entry_if_present(dir, is_directory_attr(meta.attributes), inspector);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(VnCoreError::Failure(err.to_string())),
+    };
+    stack.push((dir.to_path_buf(), true));
+    for entry in entries {
+        let entry = entry.map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        enqueue_or_remove_child_for_delete(entry.path(), inspector, stack)?;
+    }
+    Ok(())
+}
+
+fn scan_dir_reparse_children(
+    dir: &Path,
+    inspector: &dyn FileReparseInspector,
+    stack: &mut Vec<PathBuf>,
+) -> Result<(), VnCoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(VnCoreError::Failure(err.to_string())),
+    };
+    for entry in entries {
+        let child = entry
+            .map_err(|e| VnCoreError::Failure(e.to_string()))?
+            .path();
+        let Some(meta) = inspector.inspect_entry(&child)? else {
+            continue;
+        };
+        if is_reparse_point_attr(meta.attributes) && is_blocked_reparse_tag(meta.reparse_tag) {
+            return Err(VnCoreError::Failure(
+                "deletion blocked by child reparse point".to_owned(),
+            ));
+        }
+        if is_directory_attr(meta.attributes) && !is_reparse_point_attr(meta.attributes) {
+            stack.push(child);
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_blocked_reparse_in_tree(
+    root: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        scan_dir_reparse_children(&dir, inspector, &mut stack)?;
+    }
+    Ok(())
 }
 
 fn delete_directory_tree(
@@ -369,54 +505,19 @@ fn delete_directory_tree(
             "blocked reparse point at target directory".to_owned(),
         ));
     }
-    if !is_directory_attr(root_meta.attributes) {
-        return remove_file_if_present(path);
+    if !is_directory_attr(root_meta.attributes) || is_reparse_point_attr(root_meta.attributes) {
+        return remove_entry_if_present(path, is_directory_attr(root_meta.attributes), inspector);
     }
-
-    let (files, dirs) = collect_validated_subtree(path, inspector)?;
-    for file in files {
-        remove_file_if_present(&file)?;
-    }
-    for dir in dirs.into_iter().rev() {
-        match fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(VnCoreError::Failure(err.to_string())),
+    ensure_no_blocked_reparse_in_tree(path, inspector)?;
+    let mut stack = vec![(path.to_path_buf(), false)];
+    while let Some((dir, expanded)) = stack.pop() {
+        if expanded {
+            remove_entry_if_present(&dir, true, inspector)?;
+        } else {
+            expand_dir_for_delete(&dir, inspector, &mut stack)?;
         }
     }
     Ok(())
-}
-
-fn collect_validated_subtree(
-    root: &Path,
-    inspector: &dyn FileReparseInspector,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), VnCoreError> {
-    let mut dirs = vec![root.to_path_buf()];
-    let mut files = Vec::new();
-    let mut queue = VecDeque::from([root.to_path_buf()]);
-
-    while let Some(dir) = queue.pop_front() {
-        let entries = fs::read_dir(&dir).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| VnCoreError::Failure(e.to_string()))?;
-            let child = entry.path();
-            let Some(meta) = inspector.inspect_entry(&child)? else {
-                continue;
-            };
-            if is_reparse_point_attr(meta.attributes) && is_blocked_reparse_tag(meta.reparse_tag) {
-                return Err(VnCoreError::Failure(
-                    "deletion blocked by child reparse point".to_owned(),
-                ));
-            }
-            if is_directory_attr(meta.attributes) {
-                dirs.push(child.clone());
-                queue.push_back(child);
-            } else {
-                files.push(child);
-            }
-        }
-    }
-    Ok((files, dirs))
 }
 
 fn delete_shortcut_dir(
@@ -438,10 +539,10 @@ fn delete_shortcut_dir(
             "shortcut is a blocked reparse point".to_owned(),
         ));
     }
-    remove_file_if_present(&shortcut)?;
+    remove_entry_if_present(&shortcut, false, inspector)?;
     let mut remaining = fs::read_dir(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
     if remaining.next().is_none() {
-        let _ = fs::remove_dir(path);
+        remove_entry_if_present(path, true, inspector)?;
     }
     Ok(())
 }
@@ -449,7 +550,8 @@ fn delete_shortcut_dir(
 /// Migrates legacy `%LOCALAPPDATA%\VNotch` into `%LOCALAPPDATA%\V-Notch`, preserving conflicts.
 ///
 /// # Errors
-/// Returns `VnCoreError::InvalidArg` if `local_app_data` is empty.
+/// Returns `VnCoreError::InvalidArg` if `local_app_data` is empty, or `VnCoreError::Failure`
+/// when the source tree cannot be inspected, moved, or removed safely.
 pub fn migrate_legacy_local_data(
     local_app_data: &Path,
     inspector: &dyn FileReparseInspector,
@@ -462,17 +564,13 @@ pub fn migrate_legacy_local_data(
         return Ok(());
     }
     let destination = local_app_data.join(DIRECTORY_NAME);
-    if ensure_ordinary_ancestors(&source, inspector).is_err()
-        || ensure_ordinary_ancestors(&destination, inspector).is_err()
-    {
-        return Ok(());
-    }
+    ensure_ordinary_ancestors(&source, inspector)?;
+    ensure_ordinary_ancestors(&destination, inspector)?;
     let ctx = MigrationContext {
         canonical_root: &destination,
         inspector,
     };
-    let _ = move_directory_tree(&source, &destination, Path::new(""), &ctx);
-    Ok(())
+    move_directory_tree(&source, &destination, Path::new(""), &ctx).map(|_| ())
 }
 
 struct MigrationContext<'a> {
@@ -498,45 +596,167 @@ fn ensure_ordinary_ancestors(
     Ok(())
 }
 
+fn ensure_safe_dir_all(
+    dir: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
+    ensure_ordinary_ancestors(dir, inspector)?;
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && inspector.inspect_entry(cur)?.is_none() {
+        missing.push(cur.to_path_buf());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    for component in missing.into_iter().rev() {
+        match fs::create_dir(&component) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(VnCoreError::Failure(err.to_string())),
+        }
+        let Some(meta) = inspector.inspect_entry(&component)? else {
+            return Err(VnCoreError::Failure(
+                "created migration directory disappeared".to_owned(),
+            ));
+        };
+        if is_reparse_point_attr(meta.attributes) || !is_directory_attr(meta.attributes) {
+            return Err(VnCoreError::Failure(
+                "legacy migration directory became a reparse point".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_migration_dir_target(
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    ctx: &MigrationContext<'_>,
+) -> Result<PathBuf, VnCoreError> {
+    ensure_ordinary_ancestors(source, ctx.inspector)?;
+    ensure_ordinary_ancestors(destination, ctx.inspector)?;
+    let source_meta = ctx
+        .inspector
+        .inspect_entry(source)?
+        .ok_or(VnCoreError::Failure(
+            "legacy migration source disappeared".to_owned(),
+        ))?;
+    if is_reparse_point_attr(source_meta.attributes) || !is_directory_attr(source_meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "legacy migration source is not an ordinary directory".to_owned(),
+        ));
+    }
+    let destination_meta = ctx.inspector.inspect_entry(destination)?;
+    if destination_meta.is_some_and(|meta| is_reparse_point_attr(meta.attributes)) {
+        return Err(VnCoreError::Failure(
+            "legacy migration destination is a reparse point".to_owned(),
+        ));
+    }
+    let dest_dir = if destination_meta.is_some_and(|meta| !is_directory_attr(meta.attributes)) {
+        conflict_destination(ctx.canonical_root, relative, ctx.inspector)?
+    } else {
+        destination.to_path_buf()
+    };
+    ensure_safe_dir_all(&dest_dir, ctx.inspector)?;
+    Ok(dest_dir)
+}
+
+fn migrate_dir_entry(
+    entry: std::io::Result<fs::DirEntry>,
+    dest_dir: &Path,
+    relative: &Path,
+    ctx: &MigrationContext<'_>,
+) -> Result<bool, VnCoreError> {
+    let child = entry
+        .map_err(|e| VnCoreError::Failure(e.to_string()))?
+        .path();
+    let Some(meta) = ctx.inspector.inspect_entry(&child)? else {
+        return Err(VnCoreError::Failure(
+            "legacy migration entry disappeared during scan".to_owned(),
+        ));
+    };
+    if is_reparse_point_attr(meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "legacy migration encountered a reparse point".to_owned(),
+        ));
+    }
+    let Some(name) = child.file_name() else {
+        return Err(VnCoreError::Failure(
+            "legacy migration encountered an unnamed entry".to_owned(),
+        ));
+    };
+    let (next_rel, next_dst) = (relative.join(name), dest_dir.join(name));
+    if is_directory_attr(meta.attributes) {
+        move_directory_tree(&child, &next_dst, &next_rel, ctx)
+    } else {
+        move_single_file(&child, &next_dst, &next_rel, ctx)
+    }
+}
+
 fn move_directory_tree(
     source: &Path,
     destination: &Path,
     relative: &Path,
     ctx: &MigrationContext<'_>,
-) -> Result<(), VnCoreError> {
-    ensure_ordinary_ancestors(source, ctx.inspector)?;
-    ensure_ordinary_ancestors(destination, ctx.inspector)?;
-    let dest_dir = if destination.is_file() {
-        conflict_destination(ctx.canonical_root, relative, ctx.inspector)?
-    } else {
-        destination.to_path_buf()
-    };
-    fs::create_dir_all(&dest_dir).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-
+) -> Result<bool, VnCoreError> {
+    let dest_dir = validate_migration_dir_target(source, destination, relative, ctx)?;
     let entries = fs::read_dir(source).map_err(|e| VnCoreError::Failure(e.to_string()))?;
-    for entry in entries.flatten() {
-        let child = entry.path();
-        let Ok(Some(meta)) = ctx.inspector.inspect_entry(&child) else {
-            continue;
-        };
-        if is_reparse_point_attr(meta.attributes) {
-            continue;
-        }
-        let Some(name) = child.file_name() else {
-            continue;
-        };
-        let next_rel = relative.join(name);
-        let next_dst = dest_dir.join(name);
-        if is_directory_attr(meta.attributes) {
-            let _ = move_directory_tree(&child, &next_dst, &next_rel, ctx);
-        } else {
-            let _ = move_single_file(&child, &next_dst, &next_rel, ctx);
-        }
+    let mut has_locked = false;
+    for entry in entries {
+        has_locked |= migrate_dir_entry(entry, &dest_dir, relative, ctx)?;
     }
-    if fs::read_dir(source).is_ok_and(|mut it| it.next().is_none()) {
-        let _ = fs::remove_dir(source);
+    remove_empty_migration_source(source, ctx.inspector, has_locked)?;
+    Ok(has_locked)
+}
+
+fn remove_empty_migration_source(
+    source: &Path,
+    inspector: &dyn FileReparseInspector,
+    has_locked: bool,
+) -> Result<(), VnCoreError> {
+    let mut remaining = fs::read_dir(source).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    if remaining.next().is_some() {
+        if has_locked {
+            return Ok(());
+        }
+        return Err(VnCoreError::Failure(
+            "legacy migration left entries in the source directory".to_owned(),
+        ));
+    }
+    let meta = inspector
+        .inspect_entry(source)?
+        .ok_or(VnCoreError::Failure(
+            "legacy migration source disappeared before removal".to_owned(),
+        ))?;
+    if is_reparse_point_attr(meta.attributes) || !is_directory_attr(meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "legacy migration source became a reparse point".to_owned(),
+        ));
+    }
+    inspector.remove_entry(source, true)
+}
+
+fn validate_ordinary_file_src(
+    src: &Path,
+    inspector: &dyn FileReparseInspector,
+) -> Result<(), VnCoreError> {
+    ensure_ordinary_ancestors(src, inspector)?;
+    let meta = inspector.inspect_entry(src)?.ok_or(VnCoreError::Failure(
+        "legacy migration source file disappeared".to_owned(),
+    ))?;
+    if is_reparse_point_attr(meta.attributes) || is_directory_attr(meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "legacy migration source entry is not an ordinary file".to_owned(),
+        ));
     }
     Ok(())
+}
+
+fn is_windows_sharing_or_lock_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32 | 33))
 }
 
 fn move_single_file(
@@ -544,17 +764,33 @@ fn move_single_file(
     dst: &Path,
     relative: &Path,
     ctx: &MigrationContext<'_>,
-) -> Result<(), VnCoreError> {
+) -> Result<bool, VnCoreError> {
+    validate_ordinary_file_src(src, ctx.inspector)?;
     ensure_ordinary_ancestors(dst, ctx.inspector)?;
-    let target = if dst.exists() {
+    let dst_meta = ctx.inspector.inspect_entry(dst)?;
+    if dst_meta.is_some_and(|meta| is_reparse_point_attr(meta.attributes)) {
+        return Err(VnCoreError::Failure(
+            "legacy migration destination entry is a reparse point".to_owned(),
+        ));
+    }
+    let target = if dst_meta.is_some() {
         conflict_destination(ctx.canonical_root, relative, ctx.inspector)?
     } else {
         dst.to_path_buf()
     };
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+        ensure_safe_dir_all(parent, ctx.inspector)?;
     }
-    fs::rename(src, &target).map_err(|e| VnCoreError::Failure(e.to_string()))
+    if ctx.inspector.inspect_entry(&target)?.is_some() {
+        return Err(VnCoreError::Failure(
+            "legacy migration destination is invalid or appeared concurrently".to_owned(),
+        ));
+    }
+    match fs::rename(src, &target) {
+        Ok(()) => Ok(false),
+        Err(err) if is_windows_sharing_or_lock_error(&err) => Ok(true),
+        Err(err) => Err(VnCoreError::Failure(err.to_string())),
+    }
 }
 
 fn conflict_destination(
@@ -564,13 +800,33 @@ fn conflict_destination(
 ) -> Result<PathBuf, VnCoreError> {
     let base = canonical_root.join(MIGRATION_CONFLICTS_DIR).join(relative);
     ensure_ordinary_ancestors(&base, inspector)?;
-    if !base.exists() {
+    if let Some(meta) = inspector.inspect_entry(&base)? {
+        if is_reparse_point_attr(meta.attributes) {
+            return Err(VnCoreError::Failure(
+                "legacy migration conflict path is a reparse point".to_owned(),
+            ));
+        }
+    } else {
         return Ok(base);
     }
-    let nonce = CONFLICT_NONCE.fetch_add(1, Ordering::Relaxed);
-    let mut os = base.into_os_string();
-    os.push(format!(".{nonce:016x}"));
-    Ok(PathBuf::from(os))
+    for _ in 0..64 {
+        let nonce = CONFLICT_NONCE.fetch_add(1, Ordering::Relaxed);
+        let mut os = base.as_os_str().to_os_string();
+        os.push(format!(".{nonce:016x}"));
+        let candidate = PathBuf::from(os);
+        match inspector.inspect_entry(&candidate)? {
+            Some(meta) if is_reparse_point_attr(meta.attributes) => {
+                return Err(VnCoreError::Failure(
+                    "legacy migration conflict path is a reparse point".to_owned(),
+                ));
+            }
+            Some(_) => {}
+            None => return Ok(candidate),
+        }
+    }
+    Err(VnCoreError::Failure(
+        "failed to allocate unique legacy migration conflict path".to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -732,6 +988,20 @@ mod tests {
         assert_eq!(fs::read_dir(conflicts).unwrap().count(), 2);
     }
 
+    #[cfg(not(miri))]
+    #[test]
+    fn migrate_legacy_local_data_reports_destination_failures() {
+        let temp = TestTempDir::new("migrate-error");
+        let legacy = temp.path().join(LEGACY_DIRECTORY_NAME);
+        let destination = temp.path().join(DIRECTORY_NAME);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("settings.json"), "legacy").unwrap();
+        fs::write(&destination, "destination-file").unwrap();
+
+        assert!(migrate_legacy_local_data(temp.path(), &StdMetaInspector).is_err());
+        assert!(legacy.join("settings.json").exists());
+    }
+
     #[test]
     fn drive_root_and_delete_safety_flags_match_policy() {
         assert!(is_drive_root(r"C:\"));
@@ -765,5 +1035,90 @@ mod tests {
         );
         assert!(!has_blocked_reparse_point(Path::new(r"C:\safe\dir"), &inspector).unwrap());
         assert!(has_blocked_reparse_point(Path::new(r"C:\bad\link"), &inspector).unwrap());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn safe_delete_directory_removes_bottom_up_via_inspector() {
+        use parking_lot::Mutex;
+
+        struct RecordingInspector {
+            removed: Mutex<Vec<(String, bool)>>,
+        }
+        impl FileReparseInspector for RecordingInspector {
+            fn inspect_entry(&self, path: &Path) -> Result<Option<FileEntryMeta>, VnCoreError> {
+                StdMetaInspector.inspect_entry(path)
+            }
+            fn remove_entry(&self, path: &Path, is_directory: bool) -> Result<(), VnCoreError> {
+                self.removed
+                    .lock()
+                    .push((path.to_string_lossy().into_owned(), is_directory));
+                if is_directory {
+                    fs::remove_dir(path).map_err(|e| VnCoreError::Failure(e.to_string()))
+                } else {
+                    fs::remove_file(path).map_err(|e| VnCoreError::Failure(e.to_string()))
+                }
+            }
+        }
+
+        let temp = TestTempDir::new("safe-delete-bottom-up");
+        let target = temp.path().join("tree");
+        fs::create_dir_all(target.join("nested")).unwrap();
+        fs::write(target.join("top.txt"), "top").unwrap();
+        fs::write(target.join("nested").join("leaf.txt"), "leaf").unwrap();
+
+        let inspector = RecordingInspector {
+            removed: Mutex::new(Vec::new()),
+        };
+        safe_delete_path(&target, SafeDeleteMode::Directory, &[], &inspector).unwrap();
+        assert!(!target.exists());
+        let ops = inspector.removed.lock();
+        assert_eq!(ops.len(), 4);
+        assert!(ops.last().unwrap().1);
+    }
+
+    #[cfg(not(miri))]
+    struct BlockedChildInspector {
+        blocked: PathBuf,
+        removed: parking_lot::Mutex<Vec<PathBuf>>,
+    }
+    #[cfg(not(miri))]
+    impl FileReparseInspector for BlockedChildInspector {
+        fn inspect_entry(&self, path: &Path) -> Result<Option<FileEntryMeta>, VnCoreError> {
+            if path == self.blocked {
+                return Ok(Some(FileEntryMeta {
+                    attributes: FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                    reparse_tag: 0xA000_0003,
+                }));
+            }
+            StdMetaInspector.inspect_entry(path)
+        }
+        fn remove_entry(&self, path: &Path, is_directory: bool) -> Result<(), VnCoreError> {
+            self.removed.lock().push(path.to_path_buf());
+            if is_directory {
+                fs::remove_dir(path).map_err(|e| VnCoreError::Failure(e.to_string()))
+            } else {
+                fs::remove_file(path).map_err(|e| VnCoreError::Failure(e.to_string()))
+            }
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn safe_delete_directory_preserves_siblings_when_blocked_reparse_child_exists() {
+        let temp = TestTempDir::new("safe-delete-blocked-child");
+        let target = temp.path().join("owned");
+        let sibling = target.join("first.txt");
+        let blocked = target.join("link");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(&sibling, "original data").unwrap();
+
+        let inspector = BlockedChildInspector {
+            blocked,
+            removed: parking_lot::Mutex::new(Vec::new()),
+        };
+        assert!(safe_delete_path(&target, SafeDeleteMode::Directory, &[], &inspector).is_err());
+        assert!(sibling.exists());
+        assert!(inspector.removed.lock().is_empty());
     }
 }

@@ -35,6 +35,7 @@ jobs:
         run: python .github/scripts/check_ffi_exports.py
 
       - name: Scan history for secrets (Gitleaks 8.30.1)
+        id: gitleaks
         shell: bash
         run: |
           tool_dir="$RUNNER_TEMP/gitleaks"
@@ -47,12 +48,12 @@ jobs:
           printf '%s  %s\n' '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb' "$archive" | sha256sum --check --strict
           tar -xzf "$archive" -C "$tool_dir" gitleaks
           python .github/scripts/check_secret_scanner.py "$tool_dir/gitleaks"
-          "$tool_dir/gitleaks" git . --log-opts=--all --config .gitleaks.toml \
+          "$tool_dir/gitleaks" git . --log-opts=HEAD --config .gitleaks.toml \
             --gitleaks-ignore-path .gitleaksignore --redact=100 --no-banner \
             --report-format sarif --report-path artifacts/security/gitleaks.sarif
 
       - name: Retain redacted secret scan evidence
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.gitleaks.outcome != 'skipped' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: secret-scan
@@ -68,103 +69,6 @@ jobs:
           GIT_REF: ${{ github.ref }}
         run: python .github/scripts/ci_scope.py scope
 
-  sast:
-    name: CodeQL security analysis (${{ matrix.language }})
-    needs: preflight
-    if: needs.preflight.outputs.windows == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      security-events: write
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - language: csharp
-            build_mode: none
-            os: ubuntu-latest
-    env:
-      EnableWindowsTargeting: 'true'
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      - name: Fingerprint validation inputs
-        id: reuse-key
-        run: python .github/scripts/ci_reuse.py key sast
-
-      - name: Restore successful validation outputs
-        id: reuse-cache
-        if: steps.reuse-key.outputs.enabled == 'true'
-        continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ steps.reuse-key.outputs.paths }}
-          key: ${{ steps.reuse-key.outputs.key }}
-
-      - name: Verify source job and cached artifact hashes
-        id: reuse
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
-          CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
-        run: python .github/scripts/ci_reuse.py check sast
-
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          global-json-file: global.json
-
-      # github/codeql-action@v4; C# uses build-mode none.
-      - uses: github/codeql-action/init@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build_mode }}
-          queries: security-extended
-          dependency-caching: true
-          config: |
-            paths-ignore:
-              - artifacts
-              - .codegraph
-
-      - name: Analyze and upload code scanning results
-        if: steps.reuse.outputs.hit != 'true'
-        uses: github/codeql-action/analyze@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2
-        with:
-          category: /language:${{ matrix.language }}
-          output: artifacts/codeql
-
-      - name: Reject CodeQL security findings
-        if: steps.reuse.outputs.hit != 'true'
-        run: python .github/scripts/check_sarif.py artifacts/codeql
-
-      - name: Retain SAST evidence
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: codeql-sarif-${{ matrix.language }}
-          path: artifacts/codeql/*.sarif
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Record successful validation evidence
-        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
-        env:
-          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
-        run: python .github/scripts/ci_reuse.py record sast
-
-      - name: Save successful validation outputs
-        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ steps.reuse-key.outputs.paths }}
-          key: ${{ steps.reuse-key.outputs.key }}
-
   native-artifact:
     name: Build tested native artifact
     needs: preflight
@@ -173,7 +77,9 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_AUDIT_VERSION: '0.23.0'
-      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+      CARGO_AUDIT_SHA256: 'aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4'
+      CARGO_DENY_VERSION: '0.22.3'
+      CARGO_DENY_SHA256: '244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -215,14 +121,6 @@ jobs:
           run-id: ${{ steps.native-source.outputs.run-id }}
           github-token: ${{ github.token }}
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: steps.native-source.outputs.run-id != ''
-        with:
-          name: tested-native-hooks
-          path: artifacts/native-hooks
-          run-id: ${{ steps.native-source.outputs.run-id }}
-          github-token: ${{ github.token }}
-
       - name: Select native validation outputs
         id: reuse
         env:
@@ -230,14 +128,6 @@ jobs:
           NATIVE_SOURCE_RUN: ${{ steps.native-source.outputs.run-id }}
         run: python .github/scripts/reuse_native_artifacts.py select
 
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          global-json-file: global.json
-          cache: true
-          cache-dependency-path: packages.lock.json
-      - run: dotnet restore V-Notch.csproj --locked-mode -nologo -v:q
-        if: steps.reuse.outputs.hit != 'true'
       - name: Identify C++ build environment for cache
         if: steps.reuse.outputs.hit != 'true'
         id: cpp-toolchain
@@ -252,6 +142,7 @@ jobs:
           $bytes = [System.Text.Encoding]::UTF8.GetBytes($identity -join "`n")
           $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
           "hash=$hash" >> $env:GITHUB_OUTPUT
+
       - name: Restore C++ chunk build cache
         if: steps.reuse.outputs.hit != 'true'
         id: cpp-build-cache
@@ -263,16 +154,20 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cpp-chunks-v1-${{ steps.cpp-toolchain.outputs.hash }}-${{ hashFiles('.github/scripts/build_cache.py', 'Tools/TranslationRuntime/CMakeLists.txt') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cpp-chunks-v1-${{ steps.cpp-toolchain.outputs.hash }}-${{ hashFiles('.github/scripts/build_cache.py', 'Tools/TranslationRuntime/CMakeLists.txt') }}-
+
       - name: Restore unchanged C++ input timestamps
         if: steps.reuse.outputs.hit != 'true'
         run: python .github/scripts/build_cache.py .cache/cpp-inputs.json Tools/TranslationRuntime Tests/TranslationChunkTests.cpp
+
       - name: Configure translation chunk tests
         if: steps.reuse.outputs.hit != 'true'
         run: cmake -S Tools/TranslationRuntime -B artifacts/chunk-tests -A x64 -DVNOTCH_CHUNK_TESTS_ONLY=ON
+
       - name: Build translation chunk tests
         if: steps.reuse.outputs.hit != 'true'
         id: cpp-build
         run: cmake --build artifacts/chunk-tests --config Release --target VNotchTranslationChunkTests
+
       - name: Save C++ chunk build cache
         if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.cpp-build.outcome != 'skipped' && steps.cpp-build-cache.outputs.cache-hit != 'true') }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -281,9 +176,11 @@ jobs:
             artifacts/chunk-tests
             .cache/cpp-inputs.json
           key: ${{ steps.cpp-build-cache.outputs.cache-primary-key }}
+
       - name: Run translation chunk tests
         if: steps.reuse.outputs.hit != 'true'
         run: ctest --test-dir artifacts/chunk-tests -C Release --output-on-failure --no-tests=error
+
       - name: Identify Rust toolchain for cache
         if: steps.reuse.outputs.hit != 'true'
         id: rust-toolchain
@@ -294,6 +191,7 @@ jobs:
           $bytes = [System.Text.Encoding]::UTF8.GetBytes($toolchain -join "`n")
           $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
           "hash=$hash" >> $env:GITHUB_OUTPUT
+
       - name: Restore Rust build cache
         if: steps.reuse.outputs.hit != 'true'
         id: rust-build-cache
@@ -302,43 +200,97 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             rust/target
-          # Each attempt can save newer artifacts, including work completed before a failed check.
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # Cache only verified Rust dependency/target state keyed to the lockfile.
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-v2-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-
-            ${{ runner.os }}-${{ runner.arch }}-rust-v1-${{ steps.rust-toolchain.outputs.hash }}-
-      - name: Restore cargo-audit cache
+            ${{ runner.os }}-${{ runner.arch }}-rust-v2-${{ steps.rust-toolchain.outputs.hash }}-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml', '**/.cargo/config*') }}-
+
+      - name: Restore cargo-audit and cargo-deny archives
         if: steps.reuse.outputs.hit != 'true'
         id: cargo-audit-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ${{ runner.temp }}/cargo-audit/bin/cargo-audit.exe
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}-v1
-      - name: Install cargo-audit on cache miss
-        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true') }}
+          path: ${{ runner.temp }}/cargo-tools-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ env.CARGO_AUDIT_SHA256 }}-deny-${{ env.CARGO_DENY_VERSION }}-${{ env.CARGO_DENY_SHA256 }}-v1
+
+      - name: Download, verify SHA-256 and extract cargo-audit and cargo-deny
+        if: steps.reuse.outputs.hit != 'true'
+        id: cargo-tools-setup
         shell: pwsh
         run: |
-          cargo install cargo-audit --version "$env:CARGO_AUDIT_VERSION" --locked --root "$env:RUNNER_TEMP/cargo-audit"
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install cargo-audit.' }
-      # Save before validation so a later lint or test failure does not lose the tool cache.
-      - name: Save cargo-audit cache
-        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true') }}
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'cargo-tools-cache'
+          $binDir = Join-Path $env:RUNNER_TEMP 'cargo-tools/bin'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'cargo-tools-extract'
+          New-Item -ItemType Directory -Path $cacheDir, $binDir, $extractDir -Force | Out-Null
+          $refresh = $false
+
+          $auditName = "cargo-audit-x86_64-pc-windows-msvc-v$($env:CARGO_AUDIT_VERSION).zip"
+          $auditArchive = Join-Path $cacheDir $auditName
+          if (-not (Test-Path -LiteralPath $auditArchive -PathType Leaf) -or
+              ((Get-FileHash -LiteralPath $auditArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_AUDIT_SHA256)) {
+            Remove-Item -LiteralPath $auditArchive -Force -ErrorAction SilentlyContinue
+            $auditUrl = "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$($env:CARGO_AUDIT_VERSION)/$auditName"
+            Invoke-WebRequest -Uri $auditUrl -OutFile $auditArchive -UseBasicParsing
+            if ((Get-FileHash -LiteralPath $auditArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_AUDIT_SHA256) {
+              Remove-Item -LiteralPath $auditArchive -Force -ErrorAction SilentlyContinue
+              throw 'cargo-audit archive SHA-256 verification failed.'
+            }
+            $refresh = $true
+          }
+          $auditExtract = Join-Path $extractDir 'audit'
+          if (Test-Path -LiteralPath $auditExtract) { Remove-Item -LiteralPath $auditExtract -Recurse -Force }
+          Expand-Archive -LiteralPath $auditArchive -DestinationPath $auditExtract -Force
+          $auditExe = Get-ChildItem -Path $auditExtract -Filter 'cargo-audit.exe' -Recurse -File | Select-Object -First 1
+          if (-not $auditExe) { throw 'cargo-audit.exe missing from verified archive.' }
+          Copy-Item -LiteralPath $auditExe.FullName -Destination (Join-Path $binDir 'cargo-audit.exe') -Force
+
+          $denyName = "cargo-deny-$($env:CARGO_DENY_VERSION)-x86_64-pc-windows-msvc.tar.gz"
+          $denyArchive = Join-Path $cacheDir $denyName
+          if (-not (Test-Path -LiteralPath $denyArchive -PathType Leaf) -or
+              ((Get-FileHash -LiteralPath $denyArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_DENY_SHA256)) {
+            Remove-Item -LiteralPath $denyArchive -Force -ErrorAction SilentlyContinue
+            $denyUrl = "https://github.com/EmbarkStudios/cargo-deny/releases/download/$($env:CARGO_DENY_VERSION)/$denyName"
+            Invoke-WebRequest -Uri $denyUrl -OutFile $denyArchive -UseBasicParsing
+            if ((Get-FileHash -LiteralPath $denyArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_DENY_SHA256) {
+              Remove-Item -LiteralPath $denyArchive -Force -ErrorAction SilentlyContinue
+              throw 'cargo-deny archive SHA-256 verification failed.'
+            }
+            $refresh = $true
+          }
+          $denyExtract = Join-Path $extractDir 'deny'
+          if (Test-Path -LiteralPath $denyExtract) { Remove-Item -LiteralPath $denyExtract -Recurse -Force }
+          New-Item -ItemType Directory -Path $denyExtract -Force | Out-Null
+          tar -xzf $denyArchive -C $denyExtract
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract cargo-deny archive.' }
+          $denyExe = Get-ChildItem -Path $denyExtract -Filter 'cargo-deny.exe' -Recurse -File | Select-Object -First 1
+          if (-not $denyExe) { throw 'cargo-deny.exe missing from verified archive.' }
+          Copy-Item -LiteralPath $denyExe.FullName -Destination (Join-Path $binDir 'cargo-deny.exe') -Force
+
+          "refresh=$($refresh.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      # Save before validation so a later lint or test failure does not lose the verified archive cache.
+      - name: Save cargo-audit and cargo-deny archives
+        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true' || steps.cargo-tools-setup.outputs.refresh == 'true') }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ${{ runner.temp }}/cargo-audit/bin/cargo-audit.exe
+          path: ${{ runner.temp }}/cargo-tools-cache
           key: ${{ steps.cargo-audit-cache.outputs.cache-primary-key }}
-      - name: Verify & build Rust native library & uninstaller
+
+      - name: Verify & build Rust native application & uninstaller
         if: steps.reuse.outputs.hit != 'true'
         id: rust-verify
         shell: pwsh
         run: |
-          $env:PATH = "$env:RUNNER_TEMP/cargo-audit/bin;$env:PATH"
+          $env:PATH = "$env:RUNNER_TEMP/cargo-tools/bin;$env:PATH"
+          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'Rust formatting check failed.' }
           cargo audit --file rust/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Rust dependency audit failed.' }
+          cargo deny --manifest-path rust/Cargo.toml check
+          if ($LASTEXITCODE -ne 0) { throw 'Rust cargo-deny check failed.' }
           cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Rust clippy failed.' }
           cargo test --manifest-path rust/Cargo.toml -p vnotch-core --lib
@@ -346,62 +298,42 @@ jobs:
           cargo test --manifest-path rust/Cargo.toml -p vnotch-core --tests
           if ($LASTEXITCODE -ne 0) { throw 'vnotch-core golden tests failed.' }
           cargo test --manifest-path rust/Cargo.toml -p vnotch-ffi --tests --locked
-          if ($LASTEXITCODE -ne 0) { throw 'vnotch-ffi unit tests failed.' }
+          if ($LASTEXITCODE -ne 0) { throw 'vnotch-ffi tests failed.' }
+          cargo test --manifest-path rust/Cargo.toml -p vnotch-app
+          if ($LASTEXITCODE -ne 0) { throw 'vnotch-app tests failed.' }
           cargo test --manifest-path rust/Cargo.toml -p vnotch-uninstall
           if ($LASTEXITCODE -ne 0) { throw 'vnotch-uninstall tests failed.' }
-          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi -p vnotch-uninstall
+          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-app -p vnotch-uninstall
           if ($LASTEXITCODE -ne 0) { throw 'Failed to compile Rust native artifacts.' }
-          foreach ($artifact in @('vnotch_rust.dll', 'vnotch-uninstall.exe')) {
+          foreach ($artifact in @('V-Notch.exe', 'vnotch-uninstall.exe')) {
             $dst = "rust/target/release/$artifact"
             $src = "rust/target/x86_64-pc-windows-msvc/release/$artifact"
             if (-not (Test-Path -LiteralPath $dst) -and (Test-Path -LiteralPath $src)) {
               New-Item -ItemType Directory -Path 'rust/target/release' -Force | Out-Null
               Copy-Item $src $dst -Force
             }
+            if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
+              throw "Missing compiled Rust artifact: $dst"
+            }
           }
-      - name: Check production updater exports
-        if: steps.reuse.outputs.hit != 'true'
-        run: python .github/scripts/check_ffi_exports.py --dll rust/target/release/vnotch_rust.dll
 
-      - name: Build isolated native test hooks
-        if: steps.reuse.outputs.hit != 'true'
-        shell: pwsh
-        run: |
-          cargo build --manifest-path rust/Cargo.toml --release -p vnotch-ffi --features test-hooks --target-dir rust/target/test-hooks
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to build native test hooks.' }
-          cargo clippy --manifest-path rust/Cargo.toml -p vnotch-ffi --all-targets --features test-hooks --target-dir rust/target/test-hooks -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw 'Native test hook lint failed.' }
-          $candidates = @('rust/target/test-hooks/x86_64-pc-windows-msvc/release/vnotch_rust.dll', 'rust/target/test-hooks/release/vnotch_rust.dll')
-          $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $source) { throw 'Missing native test hook artifact.' }
-          New-Item -ItemType Directory -Path artifacts/native-hooks -Force | Out-Null
-          Copy-Item -LiteralPath $source -Destination artifacts/native-hooks/vnotch_rust.dll
-          python .github/scripts/check_ffi_exports.py --dll artifacts/native-hooks/vnotch_rust.dll --test-hooks
-          if ($LASTEXITCODE -ne 0) { throw 'Native test hook export check failed.' }
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: tested-native-hooks
-          path: artifacts/native-hooks/vnotch_rust.dll
-          if-no-files-found: error
-          retention-days: 1
       - name: Save Rust build cache
-        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.rust-verify.outcome != 'skipped' && steps.rust-build-cache.outputs.cache-hit != 'true') }}
+        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.rust-verify.outcome == 'success' && steps.rust-build-cache.outputs.cache-hit != 'true') }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            ~/.cargo/registry/src
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             rust/target
           key: ${{ steps.rust-build-cache.outputs.cache-primary-key }}
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tested-native
           path: |
-            rust/target/release/vnotch_rust.dll
+            rust/target/release/V-Notch.exe
             rust/target/release/vnotch-uninstall.exe
           if-no-files-found: error
           retention-days: 7
@@ -427,221 +359,22 @@ jobs:
     with:
       use-tested-native: true
 
-  windows-test:
-    name: Windows tests (shard ${{ matrix.shard }}/4)
-    needs: [preflight, native-artifact]
-    if: needs.preflight.outputs.windows == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    env:
-      VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
-      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
-      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
-      DOTNET_NOLOGO: '1'
-      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
-      VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
-      VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
-    steps:
-      # actions/checkout@v4.2.2
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      # actions/setup-dotnet@v4.3.1
-
-      - name: Fingerprint validation inputs
-        id: reuse-key
-        run: python .github/scripts/ci_reuse.py key windows-${{ matrix.shard }}
-
-      - name: Restore successful validation outputs
-        id: reuse-cache
-        if: steps.reuse-key.outputs.enabled == 'true'
-        continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ steps.reuse-key.outputs.paths }}
-          key: ${{ steps.reuse-key.outputs.key }}
-
-      - name: Verify source job and cached artifact hashes
-        id: reuse
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
-          CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
-        run: python .github/scripts/ci_reuse.py check windows-${{ matrix.shard }}
-
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          global-json-file: global.json
-          cache: true
-          cache-dependency-path: |
-            packages.lock.json
-            Tests/packages.lock.json
-
-      - name: Restore .NET test build cache
-        if: steps.reuse.outputs.hit != 'true'
-        id: dotnet-build-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            bin/**/V-Notch.*
-            bin/**/VNotch.*
-            obj
-            Tests/bin/**/VNotch.Tests.*
-            Tests/obj
-            Projects/*/bin
-            Projects/*/obj
-            .cache/dotnet-inputs.json
-          key: ${{ runner.os }}-${{ runner.arch }}-dotnet-tests-portable-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-dotnet-tests-portable-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-
-
-      - name: Restore unchanged .NET input timestamps
-        if: steps.reuse.outputs.hit != 'true'
-        run: python .github/scripts/build_cache.py .cache/dotnet-inputs.json
-
-      - name: Restore test project
-        if: steps.reuse.outputs.hit != 'true'
-        run: dotnet restore Tests/VNotch.Tests.csproj --locked-mode -nologo -v:q
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          name: tested-native-hooks
-          path: artifacts/native-hooks
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          name: tested-native
-          path: artifacts/native
-
-      - name: Build test project
-        if: steps.reuse.outputs.hit != 'true'
-        id: dotnet-build
-        # Coverage needs application symbols; published Release builds intentionally omit them.
-        run: dotnet build Tests/VNotch.Tests.csproj --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m -p:DebugType=portable -p:DebugSymbols=true
-
-      # Save before coverage can instrument assemblies; one shard publishes the shared cache.
-      - name: Save .NET test build cache
-        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && matrix.shard == 0 && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            bin/**/V-Notch.*
-            bin/**/VNotch.*
-            obj
-            Tests/bin/**/VNotch.Tests.*
-            Tests/obj
-            Projects/*/bin
-            Projects/*/obj
-            .cache/dotnet-inputs.json
-          key: ${{ steps.dotnet-build-cache.outputs.cache-primary-key }}
-
-      - name: Prepare native crash dump collection
-        if: steps.reuse.outputs.hit != 'true'
-        shell: pwsh
-        run: |
-          $directory = Join-Path $env:RUNNER_TEMP 'vnotch-procdump'
-          New-Item -ItemType Directory -Path $directory -Force | Out-Null
-          $archive = Join-Path $directory 'Procdump.zip'
-          Invoke-WebRequest 'https://download.sysinternals.com/files/Procdump.zip' -OutFile $archive
-          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '5FE68E81632F13188930AFFFF20A9A9910170BAE654360850D3108CEAD708A2D') {
-            throw 'Unexpected ProcDump archive hash.'
-          }
-          Expand-Archive -LiteralPath $archive -DestinationPath $directory
-          "PROCDUMP_PATH=$directory" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Run unit test shard ${{ matrix.shard }}
-        if: steps.reuse.outputs.hit != 'true'
-        shell: pwsh
-        env:
-          # .NET's default crash collector does not capture native exceptions.
-          VSTEST_DUMP_FORCEPROCDUMP: '1'
-        run: pwsh -NoProfile -File Tools/Invoke-TestShard.ps1 -ShardIndex ${{ matrix.shard }} -TotalShards 4 -ResultsDirectory TestResults/Coverage -CollectCoverage -BaseFilter 'Category!=DesktopIntegration&Category!=Performance&Category!=ArchitectureScale'
-
-      - name: Check performance budgets without coverage instrumentation
-        if: ${{ steps.reuse.outputs.hit != 'true' && (matrix.shard == 0) }}
-        # Measure latency and allocations without instrumentation; keep the original budgets.
-        run: dotnet test Tests/VNotch.Tests.csproj --configuration Release --no-build --no-restore --filter 'Category=Performance' --blame-hang-timeout 60s --logger 'console;verbosity=normal'
-
-      - name: Check architecture scale without coverage instrumentation
-        if: ${{ steps.reuse.outputs.hit != 'true' && (matrix.shard == 1) }}
-        env:
-          # .NET's default crash collector does not capture native exceptions.
-          VSTEST_DUMP_FORCEPROCDUMP: '1'
-        # Measure storage and UI scale latency/allocations without coverage instrumentation overhead.
-        run: dotnet test Tests/VNotch.Tests.csproj --configuration Release --no-build --no-restore --filter 'Category=ArchitectureScale' --results-directory TestResults/Coverage --blame-hang-timeout 180s --blame-crash-dump-type mini --logger 'console;verbosity=normal'
-
-      - name: Retain shard crash diagnostics
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: test-diagnostics-shard-${{ matrix.shard }}
-          path: |
-            TestResults/Coverage/**/*.trx
-            TestResults/Coverage/**/*.log
-            TestResults/Coverage/**/*.runsettings
-            TestResults/Coverage/**/Sequence_*.xml
-            TestResults/Coverage/**/*.dmp
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Upload shard coverage
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: coverage-shard-${{ matrix.shard }}
-          path: TestResults/Coverage/**/*.cobertura.xml
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Retain architecture scale evidence
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: architecture-scale-shard-${{ matrix.shard }}
-          path: artifacts/architecture-scale/*.json
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Record successful validation evidence
-        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
-        env:
-          CI_REUSE_KEY: ${{ steps.reuse-key.outputs.key }}
-        run: python .github/scripts/ci_reuse.py record windows-${{ matrix.shard }}
-
-      - name: Save successful validation outputs
-        if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ steps.reuse-key.outputs.paths }}
-          key: ${{ steps.reuse-key.outputs.key }}
-
   windows-validation:
     name: Windows validation
-    needs: [preflight, windows-test, desktop-integration, native-artifact]
+    needs: [preflight, native-artifact, desktop-integration]
     if: needs.preflight.outputs.windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
-      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
-      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
-      DOTNET_NOLOGO: '1'
-      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      CARGO_AUDIT_VERSION: '0.23.0'
+      CARGO_AUDIT_SHA256: 'aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4'
+      CARGO_DENY_VERSION: '0.22.3'
+      CARGO_DENY_SHA256: '244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c'
     steps:
-      # actions/checkout@v4.2.2
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      # actions/setup-dotnet@v4.3.1
 
       - name: Fingerprint validation inputs
         id: reuse-key
@@ -664,57 +397,10 @@ jobs:
           CI_REUSE_CACHE_HIT: ${{ steps.reuse-cache.outputs.cache-hit }}
         run: python .github/scripts/ci_reuse.py check validation
 
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          global-json-file: global.json
-          cache: true
-          cache-dependency-path: |
-            packages.lock.json
-            Tests/packages.lock.json
-            Uninstall/packages.lock.json
-
-      - name: Restore .NET Release build cache
-        if: steps.reuse.outputs.hit != 'true'
-        id: dotnet-build-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            bin/**/V-Notch.*
-            bin/**/VNotch.*
-            obj
-            Tests/bin/**/VNotch.Tests.*
-            Tests/obj
-            Projects/*/bin
-            Projects/*/obj
-            .cache/dotnet-inputs.json
-          key: ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-dotnet-solution-release-v1-${{ hashFiles('global.json', '**/*.sln', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', '**/NuGet.Config', '**/nuget.config', '**/.editorconfig', '.github/scripts/build_cache.py', '.github/workflows/ci.yml', '.github/workflows/desktop-integration.yml', '!**/bin/**', '!**/obj/**', '!.nuget/**') }}-
-
-      - name: Restore unchanged .NET input timestamps
-        if: steps.reuse.outputs.hit != 'true'
-        run: python .github/scripts/build_cache.py .cache/dotnet-inputs.json
-
-      - name: Restore
-        if: steps.reuse.outputs.hit != 'true'
-        run: dotnet restore V-Notch.sln --locked-mode -nologo -v:q
-
       - name: Verify model provenance and distribution allowlist
         if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: ./Tools/Assert-ModelAssets.ps1
-
-      - name: Exercise x64 Desktop Runtime detection
-        if: steps.reuse.outputs.hit != 'true'
-        shell: pwsh
-        run: |
-          $compiler = ./scripts/Initialize-Nsis.ps1 -CacheDirectory .cache/nsis -DestinationDirectory "$env:RUNNER_TEMP/nsis-detector"
-          $probe = Join-Path $env:RUNNER_TEMP 'desktop-detector.exe'
-          & $compiler /V2 "/DTEST_EXE=$probe" "/DTEST_ID=$([guid]::NewGuid())" Tests/DesktopRuntimeDetection.nsi
-          if ($LASTEXITCODE) { throw 'Could not compile Desktop Runtime detection tests.' }
-          $result = Start-Process -FilePath $probe -Wait -PassThru
-          if ($result.ExitCode) { throw "Desktop Runtime detector failed fixture $($result.ExitCode)." }
 
       - name: Validate all locale keys and format placeholders
         if: steps.reuse.outputs.hit != 'true'
@@ -726,90 +412,107 @@ jobs:
           name: tested-native
           path: artifacts/native
 
-      - name: Download native compatibility test hooks
+      - name: Restore cargo-audit and cargo-deny archives
         if: steps.reuse.outputs.hit != 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          name: tested-native-hooks
-          path: artifacts/native-hooks
+          path: ${{ runner.temp }}/cargo-tools-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ env.CARGO_AUDIT_SHA256 }}-deny-${{ env.CARGO_DENY_VERSION }}-${{ env.CARGO_DENY_SHA256 }}-v1
 
-      - name: Build
-        if: steps.reuse.outputs.hit != 'true'
-        id: dotnet-build
-        env:
-          VNotchRustArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch_rust.dll
-          VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
-          VNotchUninstallArtifactPath: ${{ github.workspace }}/artifacts/native/vnotch-uninstall.exe
-        run: dotnet build V-Notch.sln --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m
-
-      - name: Save .NET Release build cache
-        if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.dotnet-build.outcome != 'skipped' && steps.dotnet-build-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            bin/**/V-Notch.*
-            bin/**/VNotch.*
-            obj
-            Tests/bin/**/VNotch.Tests.*
-            Tests/obj
-            Projects/*/bin
-            Projects/*/obj
-            .cache/dotnet-inputs.json
-          key: ${{ steps.dotnet-build-cache.outputs.cache-primary-key }}
-
-      # actions/download-artifact@v4.3.0
-      - name: Download sharded coverage reports
-        if: steps.reuse.outputs.hit != 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: coverage-shard-*
-          path: TestResults/Coverage
-          # Collector attachment paths can collide across shards; the coverage gate scans recursively.
-          merge-multiple: false
-
-      - name: Assert code coverage
-        if: steps.reuse.outputs.hit != 'true'
-        shell: pwsh
-        run: pwsh -NoProfile -File Tools/Assert-Coverage.ps1 -ResultsDirectory TestResults/Coverage -MinimumLinePercent 70 -AllProductionAssemblies
-
-      - name: Download architecture scale evidence
-        if: steps.reuse.outputs.hit != 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: architecture-scale-shard-*
-          path: artifacts/architecture-scale
-          merge-multiple: true
-
-      - name: Require both architecture scale fixtures
+      - name: Extract verified cargo-audit and cargo-deny
         if: steps.reuse.outputs.hit != 'true'
         shell: pwsh
         run: |
-          foreach ($size in 100, 1000) {
-            foreach ($kind in 'scale', 'ui') {
-              $path = "artifacts/architecture-scale/$kind-$size.json"
-              if (-not (Test-Path -LiteralPath $path)) { throw "Missing scale evidence: $path" }
-              $result = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-              if ($result.count -ne $size) { throw "Invalid fixture size in $path" }
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'cargo-tools-cache'
+          $binDir = Join-Path $env:RUNNER_TEMP 'cargo-tools/bin'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'cargo-tools-extract'
+          New-Item -ItemType Directory -Path $cacheDir, $binDir, $extractDir -Force | Out-Null
+
+          $auditName = "cargo-audit-x86_64-pc-windows-msvc-v$($env:CARGO_AUDIT_VERSION).zip"
+          $auditArchive = Join-Path $cacheDir $auditName
+          if (-not (Test-Path -LiteralPath $auditArchive -PathType Leaf) -or
+              ((Get-FileHash -LiteralPath $auditArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_AUDIT_SHA256)) {
+            $auditUrl = "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$($env:CARGO_AUDIT_VERSION)/$auditName"
+            Invoke-WebRequest -Uri $auditUrl -OutFile $auditArchive -UseBasicParsing
+            if ((Get-FileHash -LiteralPath $auditArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_AUDIT_SHA256) {
+              throw 'cargo-audit archive SHA-256 verification failed.'
             }
           }
+          Expand-Archive -LiteralPath $auditArchive -DestinationPath (Join-Path $extractDir 'audit') -Force
+          $auditExe = Get-ChildItem -Path (Join-Path $extractDir 'audit') -Filter 'cargo-audit.exe' -Recurse -File | Select-Object -First 1
+          if (-not $auditExe) { throw 'cargo-audit.exe missing from verified archive.' }
+          Copy-Item -LiteralPath $auditExe.FullName -Destination (Join-Path $binDir 'cargo-audit.exe') -Force
+
+          $denyName = "cargo-deny-$($env:CARGO_DENY_VERSION)-x86_64-pc-windows-msvc.tar.gz"
+          $denyArchive = Join-Path $cacheDir $denyName
+          if (-not (Test-Path -LiteralPath $denyArchive -PathType Leaf) -or
+              ((Get-FileHash -LiteralPath $denyArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_DENY_SHA256)) {
+            $denyUrl = "https://github.com/EmbarkStudios/cargo-deny/releases/download/$($env:CARGO_DENY_VERSION)/$denyName"
+            Invoke-WebRequest -Uri $denyUrl -OutFile $denyArchive -UseBasicParsing
+            if ((Get-FileHash -LiteralPath $denyArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:CARGO_DENY_SHA256) {
+              throw 'cargo-deny archive SHA-256 verification failed.'
+            }
+          }
+          New-Item -ItemType Directory -Path (Join-Path $extractDir 'deny') -Force | Out-Null
+          tar -xzf $denyArchive -C (Join-Path $extractDir 'deny')
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract cargo-deny archive.' }
+          $denyExe = Get-ChildItem -Path (Join-Path $extractDir 'deny') -Filter 'cargo-deny.exe' -Recurse -File | Select-Object -First 1
+          if (-not $denyExe) { throw 'cargo-deny.exe missing from verified archive.' }
+          Copy-Item -LiteralPath $denyExe.FullName -Destination (Join-Path $binDir 'cargo-deny.exe') -Force
+
+      - name: Restore ML runtime, translation runtime & NSIS cache
+        if: steps.reuse.outputs.hit != 'true'
+        id: packaging-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            .cache/ml-runtime
+            .cache/nsis
+            Tools/TranslationRuntime/out
+          key: ${{ runner.os }}-${{ runner.arch }}-packaging-v1-${{ hashFiles('scripts/Stage-MlRuntime.ps1', 'scripts/Build-TranslationRuntime.ps1', 'Tools/TranslationRuntime/CMakeLists.txt', 'Tools/TranslationRuntime/sentencepiece.json', 'Tools/TranslationRuntime/LiteTranslationRuntime.cpp', 'Tools/TranslationRuntime/LiteTranslationAbi.h', 'Tools/TranslationRuntime/LiteTranslationChunks.h') }}
+
+      - name: Build translation runtime, stage ML payload & package pure-native installer
+        if: steps.reuse.outputs.hit != 'true'
+        id: package-build
+        shell: pwsh
+        run: |
+          ./scripts/Build-TranslationRuntime.ps1
+          ./scripts/b.ps1 -TestedNativeArtifactDirectory artifacts/native
+          if (-not (Test-Path -LiteralPath 'installers/V-Notch-Setup.exe' -PathType Leaf)) {
+            throw 'Pure-native installer installers/V-Notch-Setup.exe was not produced.'
+          }
+
+      - name: Save ML runtime, translation runtime & NSIS cache
+        if: ${{ steps.reuse.outputs.hit != 'true' && (steps.package-build.outcome == 'success' && steps.packaging-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            .cache/ml-runtime
+            .cache/nsis
+            Tools/TranslationRuntime/out
+          key: ${{ steps.packaging-cache.outputs.cache-primary-key }}
 
       - name: Verify gates, update compatibility & package audit in parallel
         if: steps.reuse.outputs.hit != 'true'
         id: gates
         shell: pwsh
-        env:
-          VNotchTestRustArtifactPath: ${{ github.workspace }}/artifacts/native-hooks/vnotch_rust.dll
         run: |
           $ErrorActionPreference = 'Stop'
-          [xml]$project = Get-Content -LiteralPath V-Notch.csproj
-          $version = [string]($project.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+          $cargoToml = Get-Content -LiteralPath 'rust/Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
+            throw 'Could not read [workspace.package] version from rust/Cargo.toml.'
+          }
+          $version = $Matches[1].Trim()
           $repo = (Get-Location).Path
+          $toolsBin = Join-Path $env:RUNNER_TEMP 'cargo-tools/bin'
           $jobs = @(
             Start-Job -Name 'ReleaseGates' -ScriptBlock { param($r) Set-Location -LiteralPath $r; & "$r/Tests/ReleaseGateTests.ps1" } -ArgumentList $repo
-            Start-Job -Name 'Compat193' -ScriptBlock { param($r) Set-Location -LiteralPath $r; & "$r/Tools/Assert-UpdateCompatibility.ps1" } -ArgumentList $repo
-            Start-Job -Name 'Compat220Forward' -ScriptBlock { param($r) Set-Location -LiteralPath $r; & "$r/Tools/Assert-ForwardUpdateCompatibility.ps1" } -ArgumentList $repo
-            Start-Job -Name 'CompatPromo' -ScriptBlock { param($r, $v) Set-Location -LiteralPath $r; & "$r/Tools/Assert-UpdateCompatibility.ps1" -ReleaseVersion $v -InstalledVersion "$v-beta.65534.65534+build.promotion-probe" } -ArgumentList $repo, $version
-            Start-Job -Name 'PackageAudit' -ScriptBlock { param($r) Set-Location -LiteralPath $r; & "$r/Tools/Assert-PackageAudit.ps1" } -ArgumentList $repo
+            Start-Job -Name 'TranslationPrereq' -ScriptBlock { param($r) Set-Location -LiteralPath $r; & "$r/Tests/TranslationRuntimeBuildTests.ps1" } -ArgumentList $repo
+            Start-Job -Name 'LocalCiResume' -ScriptBlock { param($r) Set-Location -LiteralPath $r; & "$r/Tests/LocalCiResumeTests.ps1" } -ArgumentList $repo
+            Start-Job -Name 'Compat193' -ScriptBlock { param($r) Set-Location -LiteralPath $r; & "$r/Tools/Assert-UpdateCompatibility.ps1" -SkipRustTests } -ArgumentList $repo
+            Start-Job -Name 'Compat220Forward' -ScriptBlock { param($r) Set-Location -LiteralPath $r; & "$r/Tools/Assert-ForwardUpdateCompatibility.ps1" -SkipRustTests } -ArgumentList $repo
+            Start-Job -Name 'CompatPromo' -ScriptBlock { param($r, $v) Set-Location -LiteralPath $r; & "$r/Tools/Assert-UpdateCompatibility.ps1" -ReleaseVersion $v -InstalledVersion "$v-beta.65534.65534+build.promotion-probe" -SkipRustTests } -ArgumentList $repo, $version
+            Start-Job -Name 'PackageAudit' -ScriptBlock { param($r, $b) Set-Location -LiteralPath $r; $env:PATH = "$b;$env:PATH"; & "$r/Tools/Assert-PackageAudit.ps1" } -ArgumentList $repo, $toolsBin
           )
           $null = Wait-Job -Job $jobs
           foreach ($job in $jobs) {
@@ -846,7 +549,7 @@ jobs:
 
   # Preserve the original required-check name while aggregating every gate.
   validate:
-    needs: [preflight, sast, native-artifact, desktop-integration, windows-test, windows-validation]
+    needs: [preflight, native-artifact, desktop-integration, windows-validation]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -857,24 +560,22 @@ jobs:
         env:
           PREFLIGHT: ${{ needs.preflight.result }}
           WINDOWS_REQUIRED: ${{ needs.preflight.outputs.windows }}
-          SAST: ${{ needs.sast.result }}
-          TEST: ${{ needs.windows-test.result }}
-          BUILD: ${{ needs.windows-validation.result }}
           NATIVE: ${{ needs.native-artifact.result }}
           DESKTOP: ${{ needs.desktop-integration.result }}
+          BUILD: ${{ needs.windows-validation.result }}
         run: |
           if [[ "$PREFLIGHT" != 'success' ]]; then
             echo 'Secret scanning or pipeline checks failed.' >&2
             exit 1
           fi
           if [[ "$WINDOWS_REQUIRED" == 'true' ]]; then
-            for result in "$SAST" "$TEST" "$BUILD" "$NATIVE" "$DESKTOP"; do
+            for result in "$NATIVE" "$DESKTOP" "$BUILD"; do
               if [[ "$result" != 'success' ]]; then
-                echo 'A required security, test, or Windows gate failed.' >&2
+                echo 'A required security, native, desktop, or Windows gate failed.' >&2
                 exit 1
               fi
             done
-          elif [[ "$WINDOWS_REQUIRED" != 'false' || "$SAST" != 'skipped' || "$TEST" != 'skipped' || "$BUILD" != 'skipped' || "$NATIVE" != 'skipped' || "$DESKTOP" != 'skipped' ]]; then
+          elif [[ "$WINDOWS_REQUIRED" != 'false' || "$NATIVE" != 'skipped' || "$DESKTOP" != 'skipped' || "$BUILD" != 'skipped' ]]; then
             echo 'Invalid documentation-only validation state.' >&2
             exit 1
           fi

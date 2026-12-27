@@ -9,6 +9,11 @@ use std::process::Command;
 use std::ptr::{null, null_mut};
 
 use vnotch_core::VnCoreError;
+use vnotch_core::security::launcher::validate_url;
+use vnotch_core::spotlight::launcher::{
+    is_blocked_open_extension, is_directly_elevatable_extension, is_elevatable_shortcut_target,
+    is_lnk_shortcut, is_local_qualified_path,
+};
 use vnotch_core::spotlight::{
     ShellTargetFlags, SpotlightResultKind, SpotlightSearchItem, SystemActionKind,
     classify_system_action, get_extension, is_apps_folder_target, is_file_name_query,
@@ -16,14 +21,15 @@ use vnotch_core::spotlight::{
     resolve_shell_target, score_system_file, trim_quotes,
 };
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, BHID_PropertyStore, IEnumShellItems, ILFree, IShellItem,
+    BHID_EnumItems, BHID_PropertyStore, IEnumShellItems, ILFree, IShellItem, IShellLinkW,
     SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH,
-    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellLink,
 };
-use windows::core::{GUID, HRESULT, Interface as _, PCWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, Interface as _, PCWSTR};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Globalization::{CompareStringEx, LINGUISTIC_IGNORECASE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -210,6 +216,9 @@ fn cached_path_exists(target: &str) -> bool {
 
     const TTL: Duration = Duration::from_secs(5);
     static CACHE: OnceLock<parking_lot::Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    if !is_local_qualified_path(target) {
+        return false;
+    }
     let map_lock = CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::with_capacity(64)));
     let now = Instant::now();
     if let Some(&(exists, ts)) = map_lock.lock().get(target)
@@ -232,11 +241,17 @@ fn cached_path_exists(target: &str) -> bool {
 /// Returns `true` when a non-action Spotlight target satisfies the launcher allowlist (`SpotlightLauncher.cs:176-199`).
 #[must_use]
 pub(crate) fn is_allowed_launcher_target(target: &str) -> bool {
-    is_target_string_safe(target)
-        && !is_unc_path(target)
-        && (is_apps_folder_target(target)
-            || is_known_system_target(SpotlightResultKind::Settings, target)
-            || cached_path_exists(target))
+    if !is_target_string_safe(target) || is_unc_path(target) {
+        return false;
+    }
+    if is_apps_folder_target(target)
+        || is_known_system_target(SpotlightResultKind::Settings, target)
+    {
+        return true;
+    }
+    is_local_qualified_path(target)
+        && !is_blocked_open_extension(target)
+        && cached_path_exists(target)
 }
 
 /// Executes a Spotlight target string or reveals it in Explorer, returning the classified [`SystemActionKind`].
@@ -287,8 +302,86 @@ fn execute_non_reveal_target(target: &str) -> Result<SystemActionKind, VnCoreErr
     }
 }
 
+fn is_safe_open_uri_or_shell(target: &str) -> bool {
+    is_apps_folder_target(target)
+        || is_known_system_target(SpotlightResultKind::Settings, target)
+        || target.eq_ignore_ascii_case("shell:RecycleBinFolder")
+        || validate_url(target).0
+}
+
+fn validate_open_target(target: &str) -> Result<(), VnCoreError> {
+    if is_safe_open_uri_or_shell(target) {
+        return Ok(());
+    }
+    if !is_local_qualified_path(target) || is_blocked_open_extension(target) {
+        return Err(VnCoreError::InvalidArg("blocked launcher target"));
+    }
+    Ok(())
+}
+
 pub(crate) fn shell_execute_open(target: &str) -> Result<(), VnCoreError> {
+    validate_open_target(target)?;
     shell_execute_verb(target, open_verb(target)).map(|_| ())
+}
+
+fn resolve_lnk_target(shortcut_path: &str) -> Result<String, VnCoreError> {
+    type GetPathFn =
+        unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> HRESULT;
+
+    let _sta = StaScope::enter()?;
+    // SAFETY: Instantiates documented in-proc `ShellLink` COM class in an initialized STA apartment.
+    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| VnCoreError::Failure(format!("ShellLink CoCreateInstance failed: {e}")))?;
+    let persist: IPersistFile = link
+        .cast()
+        .map_err(|e| VnCoreError::Failure(format!("IPersistFile QI failed: {e}")))?;
+    let shortcut_h = HSTRING::from(shortcut_path);
+    // SAFETY: `persist` is a valid `IPersistFile` pointer and `shortcut_h` stays live during `Load`.
+    unsafe {
+        persist
+            .Load(PCWSTR(shortcut_h.as_ptr()), STGM_READ)
+            .map_err(|e| VnCoreError::Failure(format!("IPersistFile::Load failed: {e}")))?;
+    }
+    let mut buf = [0u16; 4096];
+    let raw_link = link.as_raw();
+    let buf_cap = i32::try_from(buf.len()).unwrap_or(4096);
+    // SAFETY: `raw_link` is a valid `IShellLinkW` pointer; vtable slot 3 is `IShellLinkW::GetPath`.
+    let hr = unsafe {
+        let vtbl = *raw_link.cast::<*const *const c_void>();
+        let get_path: GetPathFn = std::mem::transmute(*vtbl.add(3));
+        get_path(raw_link, buf.as_mut_ptr(), buf_cap, null_mut(), 0)
+    };
+    if hr.0 != 0 {
+        return Err(VnCoreError::InvalidArg("shortcut has no file target"));
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(String::from_utf16_lossy(&buf[..len]))
+}
+
+pub(crate) fn validate_elevatable_target(target: &str) -> Result<(), VnCoreError> {
+    if !is_target_string_safe(target)
+        || !is_local_qualified_path(target)
+        || !Path::new(target).is_file()
+    {
+        return Err(VnCoreError::InvalidArg("disallowed elevation target"));
+    }
+    if is_directly_elevatable_extension(target) {
+        return Ok(());
+    }
+    if is_lnk_shortcut(target) {
+        let resolved = resolve_lnk_target(target)?;
+        if is_elevatable_shortcut_target(&resolved) && Path::new(&resolved).is_file() {
+            return Ok(());
+        }
+    }
+    Err(VnCoreError::InvalidArg(
+        "target extension cannot be elevated",
+    ))
+}
+
+pub(crate) fn shell_execute_elevate(target: &str) -> Result<bool, VnCoreError> {
+    validate_elevatable_target(target)?;
+    shell_execute_verb(target, "runas")
 }
 
 fn open_verb(target: &str) -> &'static str {
@@ -322,7 +415,16 @@ pub(crate) fn target_capabilities(kind: SpotlightResultKind, target: &str) -> u3
     )
 }
 
+fn validate_verb_target(target: &str, verb: &str) -> Result<(), VnCoreError> {
+    if verb.eq_ignore_ascii_case("runas") {
+        validate_elevatable_target(target)
+    } else {
+        validate_open_target(target)
+    }
+}
+
 pub(crate) fn shell_execute_verb(target: &str, verb: &str) -> Result<bool, VnCoreError> {
+    validate_verb_target(target, verb)?;
     let target_w = to_wide_null(target)?;
     let verb_w = to_wide_null(verb)?;
     let mut info = SHELLEXECUTEINFOW {
@@ -844,5 +946,21 @@ mod tests {
             compare_strings_linguistic_icase(&long_a, &long_b),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn launcher_target_policy_blocks_relative_unc_and_script_extensions() {
+        assert!(!is_allowed_launcher_target("notepad.exe"));
+        assert!(!is_allowed_launcher_target(r"\\server\share\app.exe"));
+        assert!(!is_allowed_launcher_target(r"C:\Windows\System32\calc.hta"));
+        assert!(validate_open_target(r"C:\Tools\evil.vbs").is_err());
+        assert!(validate_open_target(r"C:\Tools\evil.url").is_err());
+        assert!(validate_open_target(r"C:\Tools\evil.hta").is_err());
+        assert!(validate_open_target("relative.exe").is_err());
+        assert!(validate_open_target("https://example.com").is_ok());
+        assert!(validate_open_target("ms-settings:display").is_ok());
+        assert!(validate_open_target("ms-settings:windowsupdate").is_ok());
+        assert!(validate_elevatable_target(r"C:\Tools\script.vbs").is_err());
+        assert!(validate_elevatable_target("relative.exe").is_err());
     }
 }

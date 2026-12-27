@@ -3,13 +3,13 @@
 use super::pods::{read_utf8_slice, to_status, write_out};
 use crate::abi::{VnStatus, ffi_guard};
 use crate::sys::m09::shell_launcher::{
-    shell_execute_open, shell_execute_verb, target_capabilities,
+    shell_execute_elevate, shell_execute_open, target_capabilities,
 };
 use vnotch_core::security::launcher::{UrlPrefixClass, validate_url};
 use vnotch_core::spotlight::SpotlightResultKind;
 
 /// Returns valid/reveal/elevate/copy/confirmation capability bits for an item.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_capabilities(
     target: *const u8,
     len: u32,
@@ -25,7 +25,7 @@ pub extern "system" fn vn_launcher_capabilities(
 }
 
 /// Elevates a validated file-backed item; cancellation is reported separately.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_elevate(
     target: *const u8,
     len: u32,
@@ -39,13 +39,13 @@ pub extern "system" fn vn_launcher_elevate(
         if target_capabilities(kind, target) & 4 == 0 {
             return Err(VnStatus::InvalidArg);
         }
-        let cancelled = shell_execute_verb(target, "runas").map_err(to_status)?;
+        let cancelled = shell_execute_elevate(target).map_err(to_status)?;
         write_out(out_cancelled, u8::from(cancelled))
     })
 }
 
 /// Opens an allowlisted URL, respecting external-link consent except for local settings.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_open_url(
     target: *const u8,
     len: u32,
@@ -65,7 +65,7 @@ pub extern "system" fn vn_launcher_open_url(
 }
 
 /// Returns the native allowlisted catalog for localized UI presentation.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_catalog(out: *mut crate::abi::VnOwnedBytes) -> i32 {
     use crate::abi::VnOwnedBytes;
     ffi_guard(|| {

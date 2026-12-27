@@ -3,6 +3,79 @@
 use super::catalog::{SpotlightResultKind, is_known_system_target, requires_system_confirmation};
 use super::visibility::starts_with_icase;
 
+const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    ".hta",
+    ".scf",
+    ".library-ms",
+    ".url",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".pif",
+    ".scr",
+];
+
+const DIRECT_ELEVATABLE_EXTENSIONS: &[&str] = &[".exe", ".msi", ".bat", ".cmd", ".msc", ".cpl"];
+
+fn normalized_extension(target: &str) -> &str {
+    let trimmed = target.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    super::visibility::get_extension(trimmed)
+}
+
+/// Returns `true` when `target` is a fully-qualified local drive path (`X:\...`), non-UNC, and free of ADS colons.
+#[must_use]
+pub fn is_local_qualified_path(target: &str) -> bool {
+    if !is_target_string_safe(target)
+        || !super::visibility::is_path_fully_qualified(target)
+        || super::visibility::is_unc_path(target)
+    {
+        return false;
+    }
+    let bytes = target.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !target[2..].contains(':')
+}
+
+/// Returns `true` when `target` has a dangerous active/script/remote-shortcut extension blocked from open.
+#[must_use]
+pub fn is_blocked_open_extension(target: &str) -> bool {
+    let ext = normalized_extension(target);
+    BLOCKED_OPEN_EXTENSIONS
+        .iter()
+        .any(|blocked| ext.eq_ignore_ascii_case(blocked))
+}
+
+/// Returns `true` when `target` has an extension eligible for direct `"runas"` elevation.
+#[must_use]
+pub fn is_directly_elevatable_extension(target: &str) -> bool {
+    let ext = normalized_extension(target);
+    DIRECT_ELEVATABLE_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+/// Returns `true` when `target` is a `.lnk` shortcut path.
+#[must_use]
+pub fn is_lnk_shortcut(target: &str) -> bool {
+    normalized_extension(target).eq_ignore_ascii_case(".lnk")
+}
+
+/// Returns `true` when a resolved `.lnk` target is a local fully-qualified `.exe` or `.msi`.
+#[must_use]
+pub fn is_elevatable_shortcut_target(resolved_target: &str) -> bool {
+    if !is_local_qualified_path(resolved_target) {
+        return false;
+    }
+    let ext = normalized_extension(resolved_target);
+    ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".msi")
+}
+
 /// Filesystem facts supplied by the platform adapter.
 #[derive(Clone, Copy, Default)]
 pub struct TargetFacts {
@@ -12,37 +85,52 @@ pub struct TargetFacts {
     pub directory: bool,
 }
 
+fn is_valid_capability_target(
+    kind: SpotlightResultKind,
+    target: &str,
+    local_qualified: bool,
+    facts: TargetFacts,
+) -> bool {
+    match kind {
+        SpotlightResultKind::Application => {
+            is_apps_folder_target(target)
+                || (local_qualified
+                    && !is_blocked_open_extension(target)
+                    && (facts.file || facts.directory))
+        }
+        SpotlightResultKind::File => local_qualified && facts.file,
+        SpotlightResultKind::Folder => local_qualified && facts.directory,
+        SpotlightResultKind::Settings | SpotlightResultKind::SystemAction => {
+            is_known_system_target(kind, target)
+        }
+        SpotlightResultKind::Calculation => false,
+    }
+}
+
 /// Launcher capability bits: valid, reveal, elevate, copy and confirmation required.
 #[must_use]
 pub fn target_capabilities(kind: SpotlightResultKind, target: &str, facts: TargetFacts) -> u32 {
-    let TargetFacts { file, directory } = facts;
     if kind == SpotlightResultKind::Calculation {
         return if target.trim().is_empty() { 0 } else { 8 };
     }
     if !is_target_string_safe(target) || super::visibility::is_unc_path(target) {
         return 0;
     }
-    let valid = match kind {
-        SpotlightResultKind::Application => is_apps_folder_target(target) || file || directory,
-        SpotlightResultKind::File => file,
-        SpotlightResultKind::Folder => directory,
-        SpotlightResultKind::Settings | SpotlightResultKind::SystemAction => {
-            is_known_system_target(kind, target)
-        }
-        SpotlightResultKind::Calculation => false,
-    };
-    if !valid {
+    let local_qualified = is_local_qualified_path(target);
+    if !is_valid_capability_target(kind, target, local_qualified, facts) {
         return 0;
     }
     let reveal = matches!(
         kind,
         SpotlightResultKind::File | SpotlightResultKind::Folder
-    ) || kind == SpotlightResultKind::Application && file;
-    let elevate = file
+    ) || kind == SpotlightResultKind::Application && facts.file;
+    let elevate = facts.file
+        && local_qualified
         && matches!(
             kind,
             SpotlightResultKind::Application | SpotlightResultKind::File
-        );
+        )
+        && (is_directly_elevatable_extension(target) || is_lnk_shortcut(target));
     1 | if reveal { 2 | 8 } else { 0 }
         | if elevate { 4 } else { 0 }
         | if requires_system_confirmation(kind, target) {
@@ -189,5 +277,63 @@ mod tests {
             classify_shell_target("missing", "Vendor.App!Id", ShellTargetFlags::default()),
             ShellTargetMode::PrefixAppsFolderWithAppId
         );
+    }
+
+    #[test]
+    fn enforces_qualified_local_paths_and_blocked_extensions() {
+        assert!(is_local_qualified_path(r"C:\Tools\app.exe"));
+        assert!(!is_local_qualified_path("app.exe"));
+        assert!(!is_local_qualified_path(r"C:relative.exe"));
+        assert!(!is_local_qualified_path(r"\\server\share\app.exe"));
+        assert!(!is_local_qualified_path(r"C:\Tools\app.exe:stream"));
+
+        for blocked in [
+            r"C:\a.hta",
+            r"C:\a.scf",
+            r"C:\a.library-ms",
+            r"C:\a.url",
+            r"C:\a.vbs",
+            r"C:\a.vbe",
+            r"C:\a.js",
+            r"C:\a.jse",
+            r"C:\a.wsf",
+            r"C:\a.wsh",
+            r"C:\a.pif",
+            r"C:\a.scr",
+            r"C:\a.HTA.",
+        ] {
+            assert!(
+                is_blocked_open_extension(blocked),
+                "expected blocked: {blocked}"
+            );
+        }
+        assert!(!is_blocked_open_extension(r"C:\a.exe"));
+    }
+
+    #[test]
+    fn enforces_elevation_capabilities_and_shortcut_targets() {
+        let file_facts = TargetFacts {
+            file: true,
+            directory: false,
+        };
+        assert_eq!(
+            target_capabilities(SpotlightResultKind::File, "relative.exe", file_facts),
+            0
+        );
+        assert_eq!(
+            target_capabilities(SpotlightResultKind::File, r"C:\notes.txt", file_facts) & 4,
+            0
+        );
+        assert_ne!(
+            target_capabilities(SpotlightResultKind::File, r"C:\tool.exe", file_facts) & 4,
+            0
+        );
+        assert_ne!(
+            target_capabilities(SpotlightResultKind::File, r"C:\app.lnk", file_facts) & 4,
+            0
+        );
+        assert!(is_elevatable_shortcut_target(r"C:\Program Files\app.exe"));
+        assert!(!is_elevatable_shortcut_target(r"C:\Scripts\run.bat"));
+        assert!(!is_elevatable_shortcut_target(r"\\server\share\app.exe"));
     }
 }

@@ -1,7 +1,8 @@
 //! Embedded baseline locale JSON payloads and built-in fallback key defaults.
 
-use std::collections::HashMap;
-use std::hash::BuildHasher;
+use std::io::Read as _;
+
+use flate2::read::DeflateDecoder;
 
 /// Preferred display order of built-in V-Notch languages.
 pub const DEFAULT_LANGUAGE_ORDER: &[&str] = &[
@@ -9,26 +10,108 @@ pub const DEFAULT_LANGUAGE_ORDER: &[&str] = &[
     "id",
 ];
 
-// Embedded via include_bytes! from root Locales/*.json (tracked by scripts/r.ps1).
-pub(crate) const EMBEDDED_LOCALES: &[(&str, &[u8])] = &[
-    ("en", include_bytes!("../../../../../Locales/en.json")),
-    ("vi", include_bytes!("../../../../../Locales/vi.json")),
-    ("zh", include_bytes!("../../../../../Locales/zh.json")),
-    ("pt", include_bytes!("../../../../../Locales/pt.json")),
-    ("ru", include_bytes!("../../../../../Locales/ru.json")),
-    ("ar", include_bytes!("../../../../../Locales/ar.json")),
-    ("ko", include_bytes!("../../../../../Locales/ko.json")),
-    ("es", include_bytes!("../../../../../Locales/es.json")),
-    ("fr", include_bytes!("../../../../../Locales/fr.json")),
-    ("de", include_bytes!("../../../../../Locales/de.json")),
-    ("ja", include_bytes!("../../../../../Locales/ja.json")),
-    ("hi", include_bytes!("../../../../../Locales/hi.json")),
-    ("it", include_bytes!("../../../../../Locales/it.json")),
-    ("tr", include_bytes!("../../../../../Locales/tr.json")),
-    ("pl", include_bytes!("../../../../../Locales/pl.json")),
-    ("nl", include_bytes!("../../../../../Locales/nl.json")),
-    ("id", include_bytes!("../../../../../Locales/id.json")),
-];
+pub(crate) enum EmbeddedLocalePayload {
+    StaticEn,
+    Deflated {
+        bytes: &'static [u8],
+        uncompressed_len: usize,
+    },
+}
+
+pub(crate) struct EmbeddedLocaleEntry {
+    pub code: &'static str,
+    pub meta: Option<(&'static str, &'static str)>,
+    pub payload: EmbeddedLocalePayload,
+}
+
+include!(concat!(env!("OUT_DIR"), "/embedded_locales.rs"));
+
+#[inline]
+pub(crate) fn embedded_key(index: usize) -> Option<&'static str> {
+    let end = *EMBEDDED_KEY_ENDS.get(index)? as usize;
+    let start = if index == 0 {
+        0
+    } else {
+        *EMBEDDED_KEY_ENDS.get(index - 1)? as usize
+    };
+    EMBEDDED_KEY_BLOB.get(start..end)
+}
+
+pub(crate) fn for_each_embedded_en(mut emit: impl FnMut(&'static str, &'static str)) {
+    let mut val_start = 0_usize;
+    let mut key_start = 0_usize;
+    for (&val_end_u32, &key_end_u32) in EMBEDDED_EN_VAL_ENDS.iter().zip(EMBEDDED_KEY_ENDS.iter()) {
+        let key_end = key_end_u32 as usize;
+        let val_end = val_end_u32 as usize;
+        if let (Some(key), Some(val)) = (
+            EMBEDDED_KEY_BLOB.get(key_start..key_end),
+            EMBEDDED_EN_VAL_BLOB.get(val_start..val_end),
+        ) {
+            emit(key, val);
+        }
+        key_start = key_end;
+        val_start = val_end;
+    }
+}
+
+fn read_varint(bytes: &[u8], cursor: &mut usize) -> Option<usize> {
+    let mut result = 0_usize;
+    let mut shift = 0_u32;
+    while *cursor < bytes.len() {
+        let byte = bytes[*cursor];
+        *cursor += 1;
+        if shift >= usize::BITS {
+            return None;
+        }
+        result |= usize::from(byte & 0x7F) << shift;
+        if (byte & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+pub(crate) fn for_each_embedded_deflated(
+    compressed: &[u8],
+    uncompressed_len: usize,
+    scratch: &mut Vec<u8>,
+    mut emit: impl FnMut(&'static str, &str),
+) {
+    scratch.clear();
+    if scratch.capacity() < uncompressed_len {
+        scratch.reserve(uncompressed_len - scratch.len());
+    }
+    let mut decoder = DeflateDecoder::new(compressed);
+    if decoder.read_to_end(scratch).is_err() {
+        return;
+    }
+    let data = scratch.as_slice();
+    let mut cursor = 0_usize;
+    let mut prev_plus_one = 0_usize;
+    while cursor < data.len() {
+        let Some(delta) = read_varint(data, &mut cursor) else {
+            break;
+        };
+        let Some(val_len) = read_varint(data, &mut cursor) else {
+            break;
+        };
+        let Some(key_idx) = prev_plus_one.checked_add(delta) else {
+            break;
+        };
+        prev_plus_one = key_idx.saturating_add(1);
+        let Some(end) = cursor.checked_add(val_len) else {
+            break;
+        };
+        let Some(val_bytes) = data.get(cursor..end) else {
+            break;
+        };
+        cursor = end;
+        if let (Some(key), Ok(val)) = (embedded_key(key_idx), std::str::from_utf8(val_bytes)) {
+            emit(key, val);
+        }
+    }
+}
 
 const DEFAULT_KEYS: [&str; 11] = [
     "common.new",
@@ -320,23 +403,27 @@ const BUILT_IN_DEFAULTS: &[(&str, [&str; 11])] = &[
 /// Resolves the default BCP-47 culture tag for a short language code.
 #[must_use]
 pub fn resolve_default_culture(lang: &str) -> &'static str {
-    match lang.to_ascii_lowercase().as_str() {
-        "vi" => "vi-VN",
-        "zh" => "zh-CN",
-        "pt" => "pt-BR",
-        "ru" => "ru-RU",
-        "ar" => "ar-SA",
-        "ko" => "ko-KR",
-        "es" => "es-ES",
-        "fr" => "fr-FR",
-        "de" => "de-DE",
-        "ja" => "ja-JP",
-        "hi" => "hi-IN",
-        "it" => "it-IT",
-        "tr" => "tr-TR",
-        "pl" => "pl-PL",
-        "nl" => "nl-NL",
-        "id" => "id-ID",
+    let bytes = lang.as_bytes();
+    if bytes.len() != 2 {
+        return "en-US";
+    }
+    match [bytes[0].to_ascii_lowercase(), bytes[1].to_ascii_lowercase()] {
+        [b'v', b'i'] => "vi-VN",
+        [b'z', b'h'] => "zh-CN",
+        [b'p', b't'] => "pt-BR",
+        [b'r', b'u'] => "ru-RU",
+        [b'a', b'r'] => "ar-SA",
+        [b'k', b'o'] => "ko-KR",
+        [b'e', b's'] => "es-ES",
+        [b'f', b'r'] => "fr-FR",
+        [b'd', b'e'] => "de-DE",
+        [b'j', b'a'] => "ja-JP",
+        [b'h', b'i'] => "hi-IN",
+        [b'i', b't'] => "it-IT",
+        [b't', b'r'] => "tr-TR",
+        [b'p', b'l'] => "pl-PL",
+        [b'n', b'l'] => "nl-NL",
+        [b'i', b'd'] => "id-ID",
         _ => "en-US",
     }
 }
@@ -345,10 +432,15 @@ pub fn resolve_default_culture(lang: &str) -> &'static str {
 #[must_use]
 pub fn is_rtl_culture(culture: &str) -> bool {
     let primary = culture.split(['-', '_']).next().unwrap_or(culture);
-    matches!(
-        primary.to_ascii_lowercase().as_str(),
-        "ar" | "he" | "iw" | "fa" | "ur" | "ps" | "sd" | "ug" | "yi" | "dv" | "syr"
-    )
+    let b = primary.as_bytes();
+    match b.len() {
+        2 => matches!(
+            &[b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()],
+            b"ar" | b"he" | b"iw" | b"fa" | b"ur" | b"ps" | b"sd" | b"ug" | b"yi" | b"dv"
+        ),
+        3 => primary.eq_ignore_ascii_case("syr"),
+        _ => false,
+    }
 }
 
 /// Maps RTL boolean to WPF `FlowDirection` integer (`1` = RTL, `0` = LTR).
@@ -358,15 +450,15 @@ pub const fn resolve_flow_direction(is_rtl: bool) -> i32 {
 }
 
 /// Seeds the 11 critical UI fallback keys matching `LocalizationService.ApplyBuiltInDefaults`.
-pub(crate) fn apply_built_in_defaults<S: BuildHasher>(
+pub(crate) fn for_each_built_in_default(
     code: &str,
-    dict: &mut HashMap<String, String, S>,
+    mut emit: impl FnMut(&'static str, &'static str),
 ) {
     let values = BUILT_IN_DEFAULTS
         .iter()
         .find(|(lang, _)| lang.eq_ignore_ascii_case(code))
         .map_or(EN_DEFAULTS, |(_, vals)| *vals);
     for (k, v) in DEFAULT_KEYS.into_iter().zip(values) {
-        dict.insert(k.to_owned(), v.to_owned());
+        emit(k, v);
     }
 }

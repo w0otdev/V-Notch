@@ -25,7 +25,35 @@ pub fn sanitize_wsearch_query(query: &str) -> String {
         filtered.push(ch);
         utf16_units += needed;
     }
-    filtered.trim().to_owned()
+    trim_string_in_place(&mut filtered);
+    filtered
+}
+
+fn trim_string_in_place(s: &mut String) {
+    let trimmed_end = s.trim_end().len();
+    s.truncate(trimmed_end);
+    let lead = s.len() - s.trim_start().len();
+    if lead > 0 {
+        s.drain(..lead);
+    }
+}
+
+fn sanitize_ascii_stack(query: &str, buf: &mut [u8; MAX_QUERY_UNITS]) -> Option<usize> {
+    if !query.is_ascii() {
+        return None;
+    }
+    let mut len = 0usize;
+    for &b in query.as_bytes() {
+        if b < 0x20 || matches!(b, b'"' | b'\'' | b'\\' | b'(' | b')' | b':' | b'*') {
+            continue;
+        }
+        if len >= MAX_QUERY_UNITS {
+            break;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    Some(len)
 }
 
 /// Escapes SQL `LIKE` wildcard characters (`%`, `_`, `[`).
@@ -228,6 +256,24 @@ pub struct WSearchSqlRequest<'a> {
     pub fetch: i32,
 }
 
+fn push_sanitized_name_predicate(sanitized: &str, sql: &mut String) -> Result<(), VnCoreError> {
+    let mut stack_buf = [0u8; MAX_QUERY_UNITS];
+    if let Some(len) = sanitize_ascii_stack(sanitized, &mut stack_buf) {
+        let clean = std::str::from_utf8(&stack_buf[..len]).unwrap_or("").trim();
+        if clean.is_empty() {
+            return Err(VnCoreError::InvalidArg("sanitized query is empty"));
+        }
+        push_name_predicate(clean, sql);
+    } else {
+        let clean = sanitize_wsearch_query(sanitized);
+        if clean.is_empty() {
+            return Err(VnCoreError::InvalidArg("sanitized query is empty"));
+        }
+        push_name_predicate(&clean, sql);
+    }
+    Ok(())
+}
+
 /// Builds a parameterized-safe Windows Search `SystemIndex` SQL query.
 ///
 /// # Errors
@@ -247,11 +293,7 @@ pub fn build_wsearch_query_sql(req: WSearchSqlRequest<'_>) -> Result<String, VnC
     if req.is_explicit_path {
         push_explicit_path_predicate(req.original, &mut sql)?;
     } else {
-        let clean = sanitize_wsearch_query(req.sanitized);
-        if clean.is_empty() {
-            return Err(VnCoreError::InvalidArg("sanitized query is empty"));
-        }
-        push_name_predicate(&clean, &mut sql);
+        push_sanitized_name_predicate(req.sanitized, &mut sql)?;
     }
     sql.push_str(") ");
     sql.push_str(&clean_scope);
@@ -308,15 +350,17 @@ fn push_name_predicate(sanitized: &str, out: &mut String) {
 }
 
 fn push_like_escaped(input: &str, out: &mut String) {
-    for ch in input.chars() {
-        if matches!(ch, '[' | '%' | '_') {
-            out.push('[');
-            out.push(ch);
-            out.push(']');
-        } else {
-            out.push(ch);
-        }
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = memchr::memchr3(b'[', b'%', b'_', &bytes[start..]) {
+        let pos = start + rel;
+        out.push_str(&input[start..pos]);
+        out.push('[');
+        out.push(bytes[pos] as char);
+        out.push(']');
+        start = pos + 1;
     }
+    out.push_str(&input[start..]);
 }
 
 /// Normalizes a Windows Search result path or `file:` URI into a local/UNC Windows path.
@@ -367,34 +411,89 @@ fn normalize_file_uri(mut rest: &str) -> String {
     out
 }
 
+fn decode_percent_run(
+    bytes: &[u8],
+    pos: &mut usize,
+    heap_pct: &mut Vec<u8>,
+    out: &mut String,
+) -> bool {
+    let mut stack_pct = [0u8; 64];
+    let mut stack_len = 0usize;
+    heap_pct.clear();
+    while *pos + 2 < bytes.len() && bytes[*pos] == b'%' {
+        let Some(val) = hex_pair(&bytes[*pos + 1..*pos + 3]) else {
+            break;
+        };
+        if val == 0 {
+            return false;
+        }
+        if heap_pct.is_empty() && stack_len < stack_pct.len() {
+            stack_pct[stack_len] = val;
+            stack_len += 1;
+        } else {
+            if heap_pct.is_empty() {
+                heap_pct.extend_from_slice(&stack_pct[..stack_len]);
+            }
+            heap_pct.push(val);
+        }
+        *pos += 3;
+    }
+    let pct_slice: &[u8] = if heap_pct.is_empty() {
+        &stack_pct[..stack_len]
+    } else {
+        heap_pct
+    };
+    push_decoded_slash_normalized(pct_slice, out);
+    true
+}
+
 fn decode_percent_utf8_into(input: &str, out: &mut String) -> bool {
     let bytes = input.as_bytes();
     let mut i = 0usize;
-    let mut pct_buf = Vec::new();
+    let mut heap_pct = Vec::new();
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() && hex_pair(&bytes[i + 1..i + 3]).is_some() {
-            pct_buf.clear();
-            while i + 2 < bytes.len() && bytes[i] == b'%' {
-                let Some(val) = hex_pair(&bytes[i + 1..i + 3]) else {
-                    break;
-                };
-                if val == 0 {
-                    return false;
-                }
-                pct_buf.push(val);
-                i += 3;
-            }
-            let decoded = String::from_utf8_lossy(&pct_buf);
-            for ch in decoded.chars() {
-                out.push(if ch == '/' { '\\' } else { ch });
-            }
-            continue;
+        let Some(rel) = memchr::memchr2(b'%', b'/', &bytes[i..]) else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        if rel > 0 {
+            out.push_str(&input[i..i + rel]);
+            i += rel;
         }
-        let ch = input[i..].chars().next().unwrap_or('\0');
-        out.push(if ch == '/' { '\\' } else { ch });
-        i += ch.len_utf8();
+        if bytes[i] == b'/' {
+            out.push('\\');
+            i += 1;
+        } else if i + 2 < bytes.len() && hex_pair(&bytes[i + 1..i + 3]).is_some() {
+            if !decode_percent_run(bytes, &mut i, &mut heap_pct, out) {
+                return false;
+            }
+        } else {
+            out.push('%');
+            i += 1;
+        }
     }
     true
+}
+
+#[inline]
+fn push_decoded_slash_normalized(raw: &[u8], out: &mut String) {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        if memchr::memchr(b'/', raw).is_none() {
+            out.push_str(s);
+        } else {
+            let mut start = 0usize;
+            while let Some(rel) = memchr::memchr(b'/', &raw[start..]) {
+                out.push_str(&s[start..start + rel]);
+                out.push('\\');
+                start += rel + 1;
+            }
+            out.push_str(&s[start..]);
+        }
+    } else {
+        for ch in String::from_utf8_lossy(raw).chars() {
+            out.push(if ch == '/' { '\\' } else { ch });
+        }
+    }
 }
 
 fn hex_pair(pair: &[u8]) -> Option<u8> {

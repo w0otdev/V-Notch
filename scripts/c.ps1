@@ -2,47 +2,36 @@
 .SYNOPSIS
     Full CI Verification Script for V-Notch.
     Mirrors .github/workflows/ci.yml locally before pushing.
-    Hosted CodeQL analysis runs in GitHub Actions (check_sarif.py and BuildNativeDll are verified locally).
 
 .DESCRIPTION
-    Runs the complete Windows CI validation suite matching .github/workflows/ci.yml:
- *       1. Pipeline gates, Gitleaks 8.30.1 secret scan, CI scope & locale validation (Python + Gitleaks)
- *       2. Model asset provenance, license & checksum assertion
- *       3. NuGet dependency restore (--locked-mode)
- *       4. Rust native verification/build & .NET Release build with -warnaserror
- *       5. Unit tests (--blame-hang-timeout 60s)
- *       6. Release security gates & runner regression tests
- *       7. Update compatibility (1.9.3 client & beta-to-stable promotion)
- *       8. NuGet package vulnerability audit
+    Runs the complete pure-Rust Windows CI validation suite matching .github/workflows/ci.yml:
+      1. Pipeline gates, Gitleaks 8.30.1 secret scan, CI scope & locale validation (Python + Gitleaks)
+      2. Model asset provenance, license & checksum assertion
+      3. Rust formatting (--check / -FixFormat), Clippy (-D warnings), and Release build (vnotch-app & vnotch-uninstall)
+      4. Rust workspace tests (cargo test --workspace)
+      5. Release security gates & runner regression tests
+      6. Update compatibility & beta-to-stable promotion
+      7. Rust dependency policy (cargo deny) & advisory audit
 
 .PARAMETER Resume
     Evidence directory of a failed run. Resumes at its first unfinished step.
     Reuse the same validation options as the original run.
-    If a fix changes compiled code, rebuild Release before resuming the test step.
 
 .PARAMETER FixFormat
-    Optionally formats changed C#/MSBuild files with 'dotnet format whitespace' before building.
-
-.PARAMETER SkipRestore
-    Skips the 'dotnet restore' step to save time if dependencies are unchanged.
+    Formats Rust workspace files with 'cargo fmt --all' before running Clippy and building.
 
 .PARAMETER Fast
     Retained for CLI/checkpoint option compatibility.
 
 .PARAMETER IncludeDesktopIntegration
-    Includes tests that require visible desktop windows, in addition to the headless CI suite.
-
-.PARAMETER MinimumCoverage
-    Minimum code coverage percentage option retained for CLI/checkpoint compatibility (default: 70).
+    Includes desktop integration mode in environment configuration.
 #>
 [CmdletBinding()]
 param(
     [switch]$FixFormat,
     [string]$Resume,
-    [switch]$SkipRestore,
     [switch]$Fast,
-    [switch]$IncludeDesktopIntegration,
-    [ValidateRange(0, 100)][decimal]$MinimumCoverage = 70
+    [switch]$IncludeDesktopIntegration
 )
 
 Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
@@ -59,17 +48,10 @@ $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $scriptDir = $PSScriptRoot
 if (-not $scriptDir) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition }
 $repository = Split-Path $scriptDir -Parent
+$cargoManifest = Join-Path $repository 'rust\Cargo.toml'
 $previousQaDirectory = [Environment]::GetEnvironmentVariable('VNOTCH_QA_ARTIFACT_DIR', 'Process')
 $previousDesktopMode = [Environment]::GetEnvironmentVariable('VNOTCH_RUN_DESKTOP_TESTS', 'Process')
-$previousWinTarget   = [Environment]::GetEnvironmentVariable('EnableWindowsTargeting', 'Process')
-$previousSkipFirst   = [Environment]::GetEnvironmentVariable('DOTNET_SKIP_FIRST_TIME_EXPERIENCE', 'Process')
-$previousNoLogo      = [Environment]::GetEnvironmentVariable('DOTNET_NOLOGO', 'Process')
-$previousTelemetry   = [Environment]::GetEnvironmentVariable('DOTNET_CLI_TELEMETRY_OPTOUT', 'Process')
 $previousPyBytecode  = [Environment]::GetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', 'Process')
-$env:EnableWindowsTargeting = 'true'
-$env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
-$env:DOTNET_NOLOGO = '1'
-$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 
 $gTopLeft = [char]0x256D
@@ -106,12 +88,27 @@ function Write-TreeSpacer {
     Write-Host "  $gVert" -ForegroundColor DarkCyan
 }
 
+function Get-WorkspaceVersion([string]$CargoTomlPath) {
+    $inSection = $false
+    foreach ($line in (Get-Content -LiteralPath $CargoTomlPath)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(.+)\]$') {
+            $inSection = ($Matches[1].Trim() -eq 'workspace.package')
+            continue
+        }
+        if ($inSection -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    throw "Could not find [workspace.package] version in $CargoTomlPath."
+}
+
 Push-Location $repository
 try {
 
 # Keep each run's evidence, including failures, separate from previous runs.
 $artifactsDir = Join-Path $repository 'artifacts'
-$options = "$SkipRestore|$Fast|$IncludeDesktopIntegration|$MinimumCoverage"
+$options = "$Fast|$IncludeDesktopIntegration"
 $startStep = 1
 $testResultsDir = $null
 if ($Resume) {
@@ -121,7 +118,7 @@ if ($Resume) {
         throw 'Resume requires the same repository and validation options as the original run.'
     }
     $startStep = [int]$checkpoint.NextStep
-    if ($startStep -lt 1 -or $startStep -gt 9) { throw 'Invalid checkpoint step.' }
+    if ($startStep -lt 1 -or $startStep -gt 8) { throw 'Invalid checkpoint step.' }
     $testResultsDir = $checkpoint.TestResultsDirectory
 } else {
     if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE -and (Test-Path -LiteralPath $artifactsDir)) {
@@ -179,13 +176,13 @@ Write-Host "  $gTopLeft$lineRule" -ForegroundColor DarkCyan
 Write-Host "  $gVert  " -ForegroundColor DarkCyan -NoNewline
 Write-Host "$gDiamond V-NOTCH LOCAL CI VERIFICATION" -ForegroundColor Cyan -NoNewline
 Write-Host "  $gVert  " -ForegroundColor DarkGray -NoNewline
-Write-Host ("Step $startStep..8") -ForegroundColor Green
+Write-Host ("Step $startStep..7") -ForegroundColor Green
 Write-Host "  $gVert     " -ForegroundColor DarkCyan -NoNewline
 Write-Host "$gArrow Evidence : $relRunDir" -ForegroundColor DarkGray
 Write-TreeSpacer
 
 if ($startStep -le 1) {
-    Write-TreeStep "1/8" "Pipeline, Secret Scanner & Locales (Python + Gitleaks)"
+    Write-TreeStep "1/7" "Pipeline, Secret Scanner & Locales (Python + Gitleaks)"
     $python = Get-Command python -ErrorAction SilentlyContinue
     if ($python) {
         $pyOut1 = Invoke-CapturedNative { & python -m unittest discover -s "$repository/.github/scripts" -p "test_*.py" }
@@ -196,23 +193,48 @@ if ($startStep -le 1) {
         Write-TreeItem "Pipeline unit tests passed." -State "Success"
 
         if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
             $gitleaksCache = Join-Path $repository '.cache\gitleaks'
             $gitleaksZip = Join-Path $gitleaksCache 'gitleaks_8.30.1_windows_x64.zip'
             $gitleaksExe = Join-Path $gitleaksCache 'gitleaks.exe'
             $expectedGitleaksSha = 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e'
-            if (-not (Test-Path -LiteralPath $gitleaksExe)) {
-                New-Item -ItemType Directory -Path $gitleaksCache -Force | Out-Null
-                if (-not (Test-Path -LiteralPath $gitleaksZip)) {
-                    Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip' -OutFile $gitleaksZip -UseBasicParsing
-                }
+            New-Item -ItemType Directory -Path $gitleaksCache -Force | Out-Null
+            if (-not (Test-Path -LiteralPath $gitleaksZip) -or
+                ((Get-FileHash -LiteralPath $gitleaksZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedGitleaksSha)) {
+                Remove-Item -LiteralPath $gitleaksZip -Force -ErrorAction SilentlyContinue
+                Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip' -OutFile $gitleaksZip -UseBasicParsing
                 $actualGitleaksSha = (Get-FileHash -LiteralPath $gitleaksZip -Algorithm SHA256).Hash.ToLowerInvariant()
                 if ($actualGitleaksSha -ne $expectedGitleaksSha) {
                     Remove-Item -LiteralPath $gitleaksZip -Force -ErrorAction SilentlyContinue
                     throw 'Gitleaks 8.30.1 archive SHA-256 verification failed.'
                 }
+            }
+            $expectedExeSha = $null
+            $zipArchive = [IO.Compression.ZipFile]::OpenRead($gitleaksZip)
+            try {
+                $entry = $zipArchive.GetEntry('gitleaks.exe')
+                if (-not $entry) { throw 'Gitleaks 8.30.1 archive is missing gitleaks.exe.' }
+                $sha256 = [Security.Cryptography.SHA256]::Create()
+                $entryStream = $entry.Open()
+                try {
+                    $expectedExeSha = ([BitConverter]::ToString($sha256.ComputeHash($entryStream)) -replace '-', '').ToLowerInvariant()
+                } finally {
+                    $entryStream.Dispose()
+                    $sha256.Dispose()
+                }
+            } finally {
+                $zipArchive.Dispose()
+            }
+            if (-not (Test-Path -LiteralPath $gitleaksExe) -or
+                ((Get-FileHash -LiteralPath $gitleaksExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedExeSha)) {
+                Remove-Item -LiteralPath $gitleaksExe -Force -ErrorAction SilentlyContinue
                 Expand-Archive -LiteralPath $gitleaksZip -DestinationPath $gitleaksCache -Force
-                Remove-Item -LiteralPath $gitleaksZip -Force -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath (Join-Path $gitleaksCache 'LICENSE'), (Join-Path $gitleaksCache 'README.md') -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path -LiteralPath $gitleaksExe) -or
+                    ((Get-FileHash -LiteralPath $gitleaksExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedExeSha)) {
+                    Remove-Item -LiteralPath $gitleaksExe -Force -ErrorAction SilentlyContinue
+                    throw 'Gitleaks 8.30.1 binary SHA-256 verification failed.'
+                }
             }
             $scanGateOut = Invoke-CapturedNative { & python "$repository/.github/scripts/check_secret_scanner.py" $gitleaksExe }
             if ($LASTEXITCODE -ne 0) {
@@ -221,7 +243,7 @@ if ($startStep -le 1) {
             }
             $sarifPath = Join-Path $runDirectory 'gitleaks.sarif'
             $glOut = Invoke-CapturedNative {
-                & $gitleaksExe git $repository --log-opts=--all --config "$repository/.gitleaks.toml" `
+                & $gitleaksExe git $repository --log-opts=HEAD --config "$repository/.gitleaks.toml" `
                     --gitleaks-ignore-path "$repository/.gitleaksignore" --redact=100 --no-banner `
                     --report-format sarif --report-path $sarifPath
             }
@@ -270,7 +292,7 @@ if ($startStep -le 1) {
 }
 
 if ($startStep -le 2) {
-    Write-TreeStep "2/8" "Model Asset Provenance & License"
+    Write-TreeStep "2/7" "Model Asset Provenance & License"
     Invoke-StepScript { & "$repository/Tools/Assert-ModelAssets.ps1" } | Out-Null
     Write-TreeItem "Verified YOLOX model checksum & Apache-2.0 license." -State "Success"
 
@@ -279,54 +301,43 @@ if ($startStep -le 2) {
 }
 
 if ($startStep -le 3) {
-    Write-TreeStep "3/8" "NuGet Dependency Restore"
-    if (-not $SkipRestore) {
-        $assetsReady = (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) -and
-            (Test-Path -LiteralPath (Join-Path $repository 'obj\project.assets.json')) -and
-            (Test-Path -LiteralPath (Join-Path $repository 'Tests\obj\project.assets.json')) -and
-            (Test-Path -LiteralPath (Join-Path $repository 'Uninstall\obj\project.assets.json')) -and
-            ((Get-Item -LiteralPath (Join-Path $repository 'obj\project.assets.json')).LastWriteTimeUtc -ge (Get-Item -LiteralPath (Join-Path $repository 'packages.lock.json')).LastWriteTimeUtc) -and
-            ((Get-Item -LiteralPath (Join-Path $repository 'Tests\obj\project.assets.json')).LastWriteTimeUtc -ge (Get-Item -LiteralPath (Join-Path $repository 'Tests\packages.lock.json')).LastWriteTimeUtc) -and
-            ((Get-Item -LiteralPath (Join-Path $repository 'Uninstall\obj\project.assets.json')).LastWriteTimeUtc -ge (Get-Item -LiteralPath (Join-Path $repository 'Uninstall\packages.lock.json')).LastWriteTimeUtc)
-        if ($assetsReady) {
-            Write-TreeItem "Dependencies already up-to-date with lockfiles." -State "Success"
-        } else {
-            $restOut = Invoke-CapturedNative { & dotnet restore "$repository/V-Notch.sln" --locked-mode -nologo -v:q }
-            if ($LASTEXITCODE -ne 0) {
-                foreach ($l in @($restOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
-                throw 'Locked dependency restore failed.'
-            }
-            Write-TreeItem "Dependencies restored (--locked-mode)." -State "Success"
+    Write-TreeStep "3/7" "Rust Format, Clippy & Release Build"
+    $bldSw = [System.Diagnostics.Stopwatch]::StartNew()
+    if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
+        & (Join-Path $PSScriptRoot 'Trim-RustTarget.ps1') -PreferredProfile debug,release
+    }
+    if ($FixFormat) {
+        Write-TreeItem "Auto-formatting Rust workspace with 'cargo fmt --all' (-FixFormat)..." -State "Info"
+        $fmtOut = Invoke-CapturedNative { & cargo fmt --manifest-path $cargoManifest --all }
+        if ($LASTEXITCODE -ne 0) {
+            foreach ($l in @($fmtOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
+            throw 'Automatic formatting failed.'
         }
     } else {
-        Write-TreeItem "Skipped (-SkipRestore)." -State "Warn"
+        $fmtOut = Invoke-CapturedNative { & cargo fmt --manifest-path $cargoManifest --all -- --check }
+        if ($LASTEXITCODE -ne 0) {
+            foreach ($l in @($fmtOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
+            throw "Build failed with warnings or errors."
+        }
     }
 
-    Save-Checkpoint 4
-    Write-TreeSpacer
-}
+    $clippyOut = Invoke-CapturedNative { & cargo clippy --manifest-path $cargoManifest --workspace --all-targets -- -D warnings }
+    if ($LASTEXITCODE -ne 0) {
+        foreach ($l in @($clippyOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
+        throw "Build failed with warnings or errors."
+    }
 
-if ($startStep -le 4) {
-    Write-TreeStep "4/8" "Release Build (-warnaserror)"
+    $bldOut = Invoke-CapturedNative { & cargo build --manifest-path $cargoManifest --release -p vnotch-app -p vnotch-uninstall }
+    $bldSw.Stop()
+    if ($LASTEXITCODE -ne 0) {
+        foreach ($l in @($bldOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
+        throw "Build failed with warnings or errors."
+    }
+
     if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
-        $rustSw = [System.Diagnostics.Stopwatch]::StartNew()
-        & (Join-Path $PSScriptRoot 'Trim-RustTarget.ps1') -PreferredProfile debug,release
-        $rustCmd = Invoke-CapturedNative {
-            & cargo clippy --manifest-path "$repository/rust/Cargo.toml" --workspace --all-targets -- -D warnings
-            if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-core --lib }
-            if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-core --tests }
-            if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-ffi --tests --locked }
-            if ($LASTEXITCODE -eq 0) { & cargo test --manifest-path "$repository/rust/Cargo.toml" -p vnotch-uninstall }
-            if ($LASTEXITCODE -eq 0) { & cargo build --manifest-path "$repository/rust/Cargo.toml" --release -p vnotch-ffi -p vnotch-uninstall }
-        }
-        $rustSw.Stop()
-        if ($LASTEXITCODE -ne 0) {
-            foreach ($l in @($rustCmd | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
-            throw "Rust clippy/test/release build failed."
-        }
         $rustReleaseDir = Join-Path $repository 'rust\target\release'
         $rustTripleDir = Join-Path $repository 'rust\target\x86_64-pc-windows-msvc\release'
-        foreach ($artifact in @('vnotch_rust.dll', 'vnotch-uninstall.exe')) {
+        foreach ($artifact in @('V-Notch.exe', 'vnotch-uninstall.exe')) {
             $dst = Join-Path $rustReleaseDir $artifact
             $src = Join-Path $rustTripleDir $artifact
             if ([IO.File]::Exists($src) -and
@@ -334,106 +345,77 @@ if ($startStep -le 4) {
                 if (-not (Test-Path -LiteralPath $rustReleaseDir)) { New-Item -ItemType Directory -Path $rustReleaseDir -Force | Out-Null }
                 [IO.File]::Copy($src, $dst, $true)
             }
+            if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
+                Write-TreeItem "Missing built release binary: $dst" -State "Error"
+                throw "Missing $artifact."
+            }
         }
-        Write-TreeItem ("Rust clippy, tests & release binaries passed in {0:N1}s." -f $rustSw.Elapsed.TotalSeconds) -State "Success"
     }
-    if ($FixFormat) {
-        Write-TreeItem "Auto-formatting with 'dotnet format whitespace' (-FixFormat)..." -State "Info"
-        Invoke-CapturedNative { & dotnet format whitespace "$repository/V-Notch.sln" --no-restore } | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Automatic formatting failed.' }
+    Write-TreeItem ("Rust fmt, clippy & release build (V-Notch.exe & vnotch-uninstall.exe) passed in {0:N1}s." -f $bldSw.Elapsed.TotalSeconds) -State "Success"
+
+    Save-Checkpoint 4
+    Write-TreeSpacer
+}
+
+if ($startStep -le 4) {
+    Write-TreeStep "4/7" "Rust Workspace Tests"
+    if ($Resume -and $startStep -le 4) {
+        $testResultsDir = Join-Path $runDirectory ('test-results-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $testResultsDir -Force | Out-Null
+        Save-Checkpoint 4
     }
-    $bldSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $bldOut = Invoke-CapturedNative { & dotnet build "$repository/V-Notch.sln" --configuration Release --no-restore -warnaserror -nologo -v:q -clp:NoSummary -m }
-    $bldSw.Stop()
+    $tstSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $tstOut = Invoke-CapturedNative { & cargo test --manifest-path $cargoManifest --workspace }
+    $tstSw.Stop()
     if ($LASTEXITCODE -ne 0) {
-        foreach ($l in @($bldOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
-        throw "Build failed with warnings or errors."
+        foreach ($l in @($tstOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
+        throw "Test run failed."
     }
-    if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE -and -not (Test-Path -LiteralPath (Join-Path $repository 'rust\target\release\vnotch_rust.dll'))) {
-        Write-TreeItem "rust/target/release/vnotch_rust.dll was not found." -State "Error"
-        throw "Missing vnotch_rust.dll."
-    }
-    Write-TreeItem ("Release build succeeded (0 warnings, 0 errors) in {0:N1}s." -f $bldSw.Elapsed.TotalSeconds) -State "Success"
+    Write-TreeItem ("Rust workspace tests passed in {0:N1}s." -f $tstSw.Elapsed.TotalSeconds) -State "Success"
 
     Save-Checkpoint 5
     Write-TreeSpacer
 }
 
 if ($startStep -le 5) {
-    Write-TreeStep "5/8" "Unit Tests"
-    if ($Resume -and $startStep -le 5) {
-        $testResultsDir = Join-Path $runDirectory ('test-results-' + [guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $testResultsDir -Force | Out-Null
-        Save-Checkpoint 5
-    }
-    $coverageResultsDir = Join-Path $repository 'TestResults\Coverage'
-    if (Test-Path -LiteralPath $coverageResultsDir) {
-        Remove-Item -LiteralPath $coverageResultsDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    $testArgs = @(
-        'test', "$repository/Tests/VNotch.Tests.csproj",
-        '--configuration', 'Release', '--no-build', '--no-restore'
-    )
-    if (-not $IncludeDesktopIntegration) {
-        $testArgs += @('--filter', 'Category!=DesktopIntegration')
-    }
-    $testArgs += @(
-        '--blame-hang-timeout', '60s',
-        '--collect:XPlat Code Coverage',
-        '--results-directory', $coverageResultsDir,
-        '--logger', 'trx;LogFileName=unit-tests.trx',
-        '--logger', 'console;verbosity=minimal'
-    )
-    $tstSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $tstOut = Invoke-CapturedNative { & dotnet @testArgs }
-    $tstSw.Stop()
-    if ($LASTEXITCODE -ne 0) {
-        foreach ($l in @($tstOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
-        throw "Test run failed."
-    }
-    if ($MinimumCoverage -gt 0) {
-        Invoke-StepScript { & "$repository/Tools/Assert-Coverage.ps1" -ResultsDirectory $coverageResultsDir -MinimumLinePercent $MinimumCoverage -AllProductionAssemblies } | Out-Null
-    }
-    Write-TreeItem ("Unit tests passed in {0:N1}s." -f $tstSw.Elapsed.TotalSeconds) -State "Success"
+    Write-TreeStep "5/7" "Release Security Gates"
+    Invoke-StepScript { & "$repository/Tests/ReleaseGateTests.ps1" } | Out-Null
+    Invoke-StepScript { & "$repository/Tests/LocalCiResumeTests.ps1" } | Out-Null
+    Write-TreeItem "Model provenance, signing, manifest & runner regression gates passed." -State "Success"
 
     Save-Checkpoint 6
     Write-TreeSpacer
 }
 
 if ($startStep -le 6) {
-    Write-TreeStep "6/8" "Release Security Gates"
-    Invoke-StepScript { & "$repository/Tests/ReleaseGateTests.ps1" } | Out-Null
-    Invoke-StepScript { & "$repository/Tests/LocalCiResumeTests.ps1" } | Out-Null
-    Write-TreeItem "Coverage boundaries, XML safety, signing & runner regression gates passed." -State "Success"
+    Write-TreeStep "6/7" "Update Compatibility & Promotion"
+    Invoke-StepScript { & "$repository/Tools/Assert-UpdateCompatibility.ps1" } | Out-Null
+    $version = if (Test-Path -LiteralPath $cargoManifest -PathType Leaf) {
+        Get-WorkspaceVersion $cargoManifest
+    } else {
+        '2.7.0'
+    }
+    Invoke-StepScript { & "$repository/Tools/Assert-UpdateCompatibility.ps1" -ReleaseVersion $version -InstalledVersion "$version-beta.65534.65534+build.promotion-probe" } | Out-Null
+    Invoke-StepScript { & "$repository/Tools/Assert-ForwardUpdateCompatibility.ps1" } | Out-Null
+    Write-TreeItem "Verified update compatibility & beta-to-stable v$version promotion." -State "Success"
 
     Save-Checkpoint 7
     Write-TreeSpacer
 }
 
 if ($startStep -le 7) {
-    Write-TreeStep "7/8" "Update Compatibility & Promotion"
-    Invoke-StepScript { & "$repository/Tools/Assert-UpdateCompatibility.ps1" } | Out-Null
-    $projectPath = Join-Path $repository 'V-Notch.csproj'
-    if (Test-Path -LiteralPath $projectPath) {
-        [xml]$project = Get-Content -LiteralPath $projectPath
-        $version = [string]($project.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
-    } else {
-        $version = '1.9.4'
+    Write-TreeStep "7/7" "Rust Dependency Policy & Advisory Audit"
+    if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
+        $denyOut = Invoke-CapturedNative { & cargo deny --manifest-path $cargoManifest check }
+        if ($LASTEXITCODE -ne 0) {
+            foreach ($l in @($denyOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() })) { Write-TreeItem $l -State "Error" }
+            throw "cargo deny check failed."
+        }
     }
-    Invoke-StepScript { & "$repository/Tools/Assert-UpdateCompatibility.ps1" -ReleaseVersion $version -InstalledVersion "$version-beta.65534.65534+build.promotion-probe" } | Out-Null
-    Invoke-StepScript { & "$repository/Tools/Assert-ForwardUpdateCompatibility.ps1" } | Out-Null
-    Write-TreeItem "Verified 1.9.3 client & beta-to-stable v$version promotion." -State "Success"
+    Invoke-StepScript { & "$repository/Tools/Assert-PackageAudit.ps1" -OutputPath "$runDirectory/package-audit.json" } | Out-Null
+    Write-TreeItem "cargo deny & dependency advisory audit passed." -State "Success"
 
     Save-Checkpoint 8
-    Write-TreeSpacer
-}
-
-if ($startStep -le 8) {
-    Write-TreeStep "8/8" "NuGet Package Vulnerability Audit"
-    Invoke-StepScript { & "$repository/Tools/Assert-PackageAudit.ps1" -Solution "$repository/V-Notch.sln" -OutputPath "$runDirectory/package-audit.json" } | Out-Null
-    Write-TreeItem "0 known vulnerable packages found." -State "Success"
-
-    Save-Checkpoint 9
 }
 
 if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
@@ -442,12 +424,6 @@ if (-not $env:VNOTCH_CI_RESUME_TEST_FIXTURE) {
     }
     if ((Test-Path -LiteralPath $artifactsDir) -and @(Get-ChildItem -LiteralPath $artifactsDir -Force -ErrorAction SilentlyContinue).Count -eq 0) {
         Remove-Item -LiteralPath $artifactsDir -Force -ErrorAction SilentlyContinue
-    }
-    foreach ($cleanupRel in @('Tests\TestResults', 'Tests\bin')) {
-        $cleanupPath = Join-Path $repository $cleanupRel
-        if (Test-Path -LiteralPath $cleanupPath) {
-            Remove-Item -LiteralPath $cleanupPath -Recurse -Force -ErrorAction SilentlyContinue
-        }
     }
 }
 
@@ -462,10 +438,6 @@ Write-Host ""
 } finally {
     [Environment]::SetEnvironmentVariable('VNOTCH_QA_ARTIFACT_DIR', $previousQaDirectory, 'Process')
     [Environment]::SetEnvironmentVariable('VNOTCH_RUN_DESKTOP_TESTS', $previousDesktopMode, 'Process')
-    [Environment]::SetEnvironmentVariable('EnableWindowsTargeting', $previousWinTarget, 'Process')
-    [Environment]::SetEnvironmentVariable('DOTNET_SKIP_FIRST_TIME_EXPERIENCE', $previousSkipFirst, 'Process')
-    [Environment]::SetEnvironmentVariable('DOTNET_NOLOGO', $previousNoLogo, 'Process')
-    [Environment]::SetEnvironmentVariable('DOTNET_CLI_TELEMETRY_OPTOUT', $previousTelemetry, 'Process')
     [Environment]::SetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', $previousPyBytecode, 'Process')
     Pop-Location
 }

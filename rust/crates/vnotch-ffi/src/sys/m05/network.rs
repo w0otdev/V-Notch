@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -89,9 +90,27 @@ struct NetworkListManagerVtbl {
     base_iunknown_idispatch: [usize; 7],
     get_networks: usize,
     get_network: usize,
-    get_network_connections: usize,
+    get_network_connections: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
     get_network_connection: usize,
+    get_is_connected_to_internet: usize,
+    get_is_connected: usize,
+    get_connectivity: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+}
+
+#[repr(C)]
+struct EnumNetworkConnectionsVtbl {
+    base_iunknown_idispatch: [usize; 7],
+    get_new_enum: usize,
+    next: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32,
+}
+
+#[repr(C)]
+struct NetworkConnectionVtbl {
+    base_iunknown_idispatch: [usize; 7],
+    get_network: usize,
     get_is_connected_to_internet: unsafe extern "system" fn(*mut c_void, *mut i16) -> i32,
+    get_is_connected: unsafe extern "system" fn(*mut c_void, *mut i16) -> i32,
+    get_connectivity: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
 }
 
 #[repr(C)]
@@ -99,10 +118,61 @@ struct RawComInterface {
     vtbl: *const NetworkListManagerVtbl,
 }
 
+#[repr(C)]
+struct RawEnumConnections {
+    vtbl: *const EnumNetworkConnectionsVtbl,
+}
+
+#[repr(C)]
+struct RawNetworkConnection {
+    vtbl: *const NetworkConnectionVtbl,
+}
+
+#[allow(
+    clippy::cast_lossless,
+    reason = "u16::from is not const inside const fn byte widening to UTF-16"
+)]
+const fn encode_ascii_u16<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const NAME_SERVER_W: [u16; b"NameServer\0".len()] = encode_ascii_u16(b"NameServer\0");
+const PROXY_ENABLE_W: [u16; b"ProxyEnable\0".len()] = encode_ascii_u16(b"ProxyEnable\0");
+const PROXY_SERVER_W: [u16; b"ProxyServer\0".len()] = encode_ascii_u16(b"ProxyServer\0");
+const INTERNET_SETTINGS_W: [u16;
+    b"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0".len()] =
+    encode_ascii_u16(b"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0");
+
+#[derive(Clone, Copy)]
+struct AsciiIcaseStr<'a>(&'a str);
+
+impl PartialEq for AsciiIcaseStr<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiIcaseStr<'_> {}
+
+impl std::hash::Hash for AsciiIcaseStr<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for &b in self.0.as_bytes() {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+        state.write_u8(0xFF);
+    }
+}
+
 struct AdapterProbeMaps<'a> {
     wlan: &'a WlanSnapshot,
     media_map: &'a HashMap<u32, (bool, bool)>,
-    pnp_by_guid: &'a HashMap<String, PnpNetConnection>,
+    pnp_by_guid: &'a HashMap<AsciiIcaseStr<'a>, &'a PnpNetConnection>,
     include_details: bool,
 }
 
@@ -115,6 +185,108 @@ unsafe fn query_com_release(obj: *mut c_void) {
         let release_fn = std::mem::transmute_copy::<usize, ReleaseFn>(&slot);
         let _ = release_fn(obj);
     }
+}
+
+#[test]
+fn internet_flags_accept_either_protocol_but_exclude_local_only() {
+    assert!(has_internet_connectivity(0x42));
+    assert!(has_internet_connectivity(0x400));
+    assert!(!has_internet_connectivity(0x110));
+    assert!(!has_internet_connectivity(0));
+}
+
+#[test]
+fn connection_internet_check_handles_vpn_plus_ethernet_profiles() {
+    assert!(connection_has_internet(true, 0x42, 0));
+    assert!(connection_has_internet(true, 0x22, -1));
+    assert!(!connection_has_internet(true, 0x22, 0));
+    assert!(!connection_has_internet(false, 0x42, -1));
+}
+
+fn has_internet_connectivity(flags: i32) -> bool {
+    const NLM_CONNECTIVITY_IPV4_INTERNET: i32 = 0x40;
+    const NLM_CONNECTIVITY_IPV6_INTERNET: i32 = 0x400;
+    flags & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET) != 0
+}
+
+fn connection_has_internet(connected: bool, flags: i32, is_inet: i16) -> bool {
+    connected && (has_internet_connectivity(flags) || is_inet != 0)
+}
+
+unsafe fn query_connection_has_internet(conn: *mut c_void) -> bool {
+    let (mut is_connected, mut is_inet, mut flags) = (0_i16, 0_i16, 0_i32);
+    // SAFETY: `conn` is a valid `INetworkConnection` returned by `IEnumNetworkConnections::Next`.
+    unsafe {
+        let iface = &*conn.cast::<RawNetworkConnection>();
+        let conn_hr = ((*iface.vtbl).get_is_connected)(conn, &raw mut is_connected);
+        let inet_hr = ((*iface.vtbl).get_is_connected_to_internet)(conn, &raw mut is_inet);
+        let flags_hr = ((*iface.vtbl).get_connectivity)(conn, &raw mut flags);
+        connection_has_internet(
+            conn_hr < 0 || is_connected != 0,
+            if flags_hr >= 0 { flags } else { 0 },
+            if inet_hr >= 0 { is_inet } else { 0 },
+        )
+    }
+}
+
+unsafe fn any_network_connection_has_internet(nlm: *mut c_void) -> bool {
+    let mut enum_ptr: *mut c_void = ptr::null_mut();
+    // SAFETY: INetworkListManager slot 9 returns `IEnumNetworkConnections*`.
+    let hr = unsafe {
+        let iface = &*nlm.cast::<RawComInterface>();
+        ((*iface.vtbl).get_network_connections)(nlm, &raw mut enum_ptr)
+    };
+    if hr < 0 || enum_ptr.is_null() {
+        return false;
+    }
+    let mut found = false;
+    for _ in 0..64 {
+        let (mut conn, mut fetched) = (ptr::null_mut(), 0_u32);
+        // SAFETY: `enum_ptr` is a valid `IEnumNetworkConnections`; slot 8 is `Next`.
+        let next_hr = unsafe {
+            let iface = &*enum_ptr.cast::<RawEnumConnections>();
+            ((*iface.vtbl).next)(enum_ptr, 1, &raw mut conn, &raw mut fetched)
+        };
+        if next_hr != 0 || fetched == 0 || conn.is_null() {
+            if !conn.is_null() {
+                // SAFETY: Releases non-null pointer if returned alongside non-OK status.
+                unsafe { query_com_release(conn) };
+            }
+            break;
+        }
+        // SAFETY: `conn` is a valid `INetworkConnection`; release unconditionally after querying.
+        let has_inet = unsafe {
+            let ok = query_connection_has_internet(conn);
+            query_com_release(conn);
+            ok
+        };
+        if has_inet {
+            found = true;
+            break;
+        }
+    }
+    // SAFETY: Releases `IEnumNetworkConnections` acquired from `GetNetworkConnections`.
+    unsafe { query_com_release(enum_ptr) };
+    found
+}
+
+unsafe fn query_nlm_has_internet(nlm: *mut c_void) -> Option<bool> {
+    let mut flags = 0;
+    // SAFETY: INetworkListManager slot 13 writes a 32-bit NLM_CONNECTIVITY mask.
+    let call_hr = unsafe {
+        let iface = &*nlm.cast::<RawComInterface>();
+        ((*iface.vtbl).get_connectivity)(nlm, &raw mut flags)
+    };
+    if call_hr >= 0 && has_internet_connectivity(flags) {
+        return Some(true);
+    }
+    // VPN/WARP tunnels often downgrade global `GetConnectivity()` to LocalNetwork even while
+    // the underlying Ethernet/Wi-Fi `INetworkConnection` reports full Internet connectivity.
+    // SAFETY: `nlm` is a valid `INetworkListManager` interface pointer.
+    if unsafe { any_network_connection_has_internet(nlm) } {
+        return Some(true);
+    }
+    (call_hr >= 0).then_some(false)
 }
 
 fn query_os_internet_connectivity() -> Option<bool> {
@@ -134,15 +306,11 @@ fn query_os_internet_connectivity() -> Option<bool> {
         )
     };
     let verdict = if hr >= 0 && !nlm.is_null() {
-        let mut connected: i16 = 0;
-        // SAFETY: `nlm` implements `INetworkListManager` whose slot 11 is `get_IsConnectedToInternet`.
-        let call_hr = unsafe {
-            let iface = &*nlm.cast::<RawComInterface>();
-            ((*iface.vtbl).get_is_connected_to_internet)(nlm, &raw mut connected)
-        };
+        // SAFETY: `nlm` is a valid `INetworkListManager` acquired from `CoCreateInstance`.
+        let out = unsafe { query_nlm_has_internet(nlm) };
         // SAFETY: Releases `nlm` acquired from `CoCreateInstance`.
         unsafe { query_com_release(nlm) };
-        (call_hr >= 0).then_some(connected != 0)
+        out
     } else {
         None
     };
@@ -220,7 +388,6 @@ fn is_adapter_dns_dhcp(adapter_guid_ascii: &str) -> bool {
 }
 
 fn query_dns_name_server(hkey: HKEY) -> (u32, u32, [u16; 128]) {
-    let val_name = to_wide_null("NameServer");
     let mut kind = 0u32;
     let mut buf = [0u16; 128];
     let mut cb = u32::try_from(size_of::<[u16; 128]>()).unwrap_or(256);
@@ -228,7 +395,7 @@ fn query_dns_name_server(hkey: HKEY) -> (u32, u32, [u16; 128]) {
     let rc = unsafe {
         RegQueryValueExW(
             hkey,
-            val_name.as_ptr(),
+            NAME_SERVER_W.as_ptr(),
             ptr::null(),
             &raw mut kind,
             buf.as_mut_ptr().cast::<u8>(),
@@ -238,10 +405,21 @@ fn query_dns_name_server(hkey: HKEY) -> (u32, u32, [u16; 128]) {
     (rc, kind, buf)
 }
 
+const fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xe000) == 0x2000
+}
+
+fn should_replace_ipv6(current: Option<Ipv6Addr>, candidate: Ipv6Addr) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    !is_global_unicast_v6(cur) && !candidate.is_unicast_link_local()
+}
+
 unsafe fn collect_unicast_ips(mut cur: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> (String, u8, String) {
     let mut ipv4 = String::new();
     let mut prefix = 0u8;
-    let mut ipv6 = String::new();
+    let mut best_v6: Option<Ipv6Addr> = None;
     while !cur.is_null() {
         // SAFETY: `cur` walks the OS-populated `FirstUnicastAddress` linked list.
         let node = unsafe { &*cur };
@@ -257,17 +435,15 @@ unsafe fn collect_unicast_ips(mut cur: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> (S
                     ipv4 = v4.to_string();
                     prefix = node.OnLinkPrefixLength;
                 }
-                IpAddr::V6(v6)
-                    if (ipv6.is_empty() || v6.octets()[0..2] != [0xfe, 0x80])
-                        && (ipv6.is_empty() || !ipv6.starts_with('2')) =>
-                {
-                    ipv6 = v6.to_string();
+                IpAddr::V6(v6) if should_replace_ipv6(best_v6, v6) => {
+                    best_v6 = Some(v6);
                 }
                 _ => {}
             }
         }
         cur = node.Next;
     }
+    let ipv6 = best_v6.map_or_else(String::new, |v| v.to_string());
     (ipv4, prefix, ipv6)
 }
 
@@ -357,7 +533,7 @@ fn resolve_adapter_flags(
         is_up,
         item.IfType == IF_TYPE_ETHERNET || item.IfType == IF_TYPE_WIFI,
     ));
-    let pnp = ctx.pnp_by_guid.get(&guid_str.to_ascii_uppercase());
+    let pnp = ctx.pnp_by_guid.get(&AsciiIcaseStr(guid_str)).copied();
     AdapterStateFlags {
         admin_enabled: pnp.is_none_or(|c| c.admin_enabled),
         is_up,
@@ -445,10 +621,9 @@ fn enumerate_raw_adapters(wlan: &WlanSnapshot, include_details: bool) -> Vec<Raw
     } else {
         Vec::new()
     };
-    let pnp_by_guid: HashMap<String, PnpNetConnection> = pnp_list
+    let pnp_by_guid: HashMap<AsciiIcaseStr<'_>, &PnpNetConnection> = pnp_list
         .iter()
-        .cloned()
-        .map(|c| (c.guid.clone(), c))
+        .map(|c| (AsciiIcaseStr(c.guid.as_str()), c))
         .collect();
     let ctx = AdapterProbeMaps {
         wlan,
@@ -501,28 +676,26 @@ fn query_ip_helper_adapters(ctx: &AdapterProbeMaps<'_>) -> Vec<RawAdapterInput> 
 }
 
 fn read_proxy_values(hkey: HKEY) -> ProxyConfigInput {
-    let enable_name = to_wide_null("ProxyEnable");
     let mut enable_val = 0u32;
     let mut cb_dword = 4u32;
     // SAFETY: Reads 4-byte `ProxyEnable` DWORD from `hkey`.
     let _ = unsafe {
         RegQueryValueExW(
             hkey,
-            enable_name.as_ptr(),
+            PROXY_ENABLE_W.as_ptr(),
             ptr::null(),
             ptr::null_mut(),
             (&raw mut enable_val).cast::<u8>(),
             &raw mut cb_dword,
         )
     };
-    let server_name = to_wide_null("ProxyServer");
     let mut buf = [0u16; 256];
     let mut cb_str = u32::try_from(size_of::<[u16; 256]>()).unwrap_or(512);
     // SAFETY: Reads `ProxyServer` wide string into `buf`.
     let rc_str = unsafe {
         RegQueryValueExW(
             hkey,
-            server_name.as_ptr(),
+            PROXY_SERVER_W.as_ptr(),
             ptr::null(),
             ptr::null_mut(),
             buf.as_mut_ptr().cast::<u8>(),
@@ -540,13 +713,12 @@ fn read_proxy_values(hkey: HKEY) -> ProxyConfigInput {
 }
 
 fn query_system_proxy() -> ProxyConfigInput {
-    let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: Opens `HKCU` Internet Settings key for reading.
     if unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            subkey.as_ptr(),
+            INTERNET_SETTINGS_W.as_ptr(),
             0,
             KEY_READ,
             &raw mut hkey,
@@ -915,28 +1087,60 @@ fn measure_latency_summary(local_only: bool) -> String {
     }
 }
 
+async fn read_bounded_public_ip(mut resp: reqwest::Response) -> Result<String, VnCoreError> {
+    const MAX_PUBLIC_IP_BYTES: usize = 256;
+
+    if !resp.status().is_success() {
+        return Err(VnCoreError::Failure(format!(
+            "public ip status {}",
+            resp.status().as_u16()
+        )));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| !usize::try_from(len).is_ok_and(|n| n <= MAX_PUBLIC_IP_BYTES))
+    {
+        return Err(VnCoreError::LimitExceeded("public ip response too large"));
+    }
+    let mut buf = Vec::with_capacity(64);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| VnCoreError::Failure(format!("public ip body failed: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_PUBLIC_IP_BYTES {
+            return Err(VnCoreError::LimitExceeded("public ip response too large"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| VnCoreError::Failure("invalid public ip response".to_owned()))?;
+    let trimmed = text.trim();
+    let _ = trimmed
+        .parse::<IpAddr>()
+        .map_err(|_| VnCoreError::Failure("invalid public ip response".to_owned()))?;
+    Ok(trimmed.to_owned())
+}
+
 fn fetch_public_ip(local_only: bool) -> Result<String, VnCoreError> {
     if local_only {
         return Err(VnCoreError::InvalidArg("local-only mode active"));
     }
     super::shared_runtime()?.block_on(async {
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(crate::sys::m08::http::SsrfSafeDnsResolver))
             .timeout(Duration::from_secs(4))
             .build()
             .map_err(|e| VnCoreError::Failure(format!("http client error: {e}")))?;
-        let text = client
+        let resp = client
             .get("https://api.ipify.org")
             .send()
             .await
-            .map_err(|e| VnCoreError::Failure(format!("public ip fetch failed: {e}")))?
-            .text()
-            .await
-            .map_err(|e| VnCoreError::Failure(format!("public ip body failed: {e}")))?;
-        let trimmed = text.trim();
-        let _ = trimmed
-            .parse::<IpAddr>()
-            .map_err(|_| VnCoreError::Failure("invalid public ip response".to_owned()))?;
-        Ok(trimmed.to_owned())
+            .map_err(|e| VnCoreError::Failure(format!("public ip fetch failed: {e}")))?;
+        read_bounded_public_ip(resp).await
     })
 }
 
@@ -964,5 +1168,60 @@ pub fn execute_network_action(action: u32, arg: &str) -> Result<String, VnCoreEr
         NET_ACTION_SWITCH_TO_ETHERNET => switch_to_ethernet_direct(arg),
         NET_ACTION_SWITCH_TO_WIFI => switch_to_wifi_direct(arg),
         _ => Err(VnCoreError::InvalidArg("unknown network action")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pnp_guid_lookup_is_case_insensitive_and_wide_literals_match() {
+        let conn = PnpNetConnection {
+            guid: "{ABCDEF01-2345-6789-ABCD-EF0123456789}".to_owned(),
+            friendly_name: "Ethernet".to_owned(),
+            description: "Ethernet Adapter".to_owned(),
+            admin_enabled: true,
+            is_physical: true,
+        };
+        let mut map = HashMap::new();
+        map.insert(AsciiIcaseStr(conn.guid.as_str()), &conn);
+        assert_eq!(
+            map.get(&AsciiIcaseStr("{abcdef01-2345-6789-abcd-ef0123456789}"))
+                .map(|c| c.friendly_name.as_str()),
+            Some("Ethernet")
+        );
+        assert_eq!(NAME_SERVER_W.as_slice(), to_wide_null("NameServer"));
+        assert_eq!(PROXY_ENABLE_W.as_slice(), to_wide_null("ProxyEnable"));
+        assert_eq!(PROXY_SERVER_W.as_slice(), to_wide_null("ProxyServer"));
+        assert_eq!(
+            INTERNET_SETTINGS_W.as_slice(),
+            to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        );
+    }
+
+    #[test]
+    fn ipv6_preference_preserves_global_3000_prefix_over_ula_and_link_local() {
+        let link_local_1: Ipv6Addr = "fe80::1".parse().unwrap();
+        let link_local_2: Ipv6Addr = "fe81::2".parse().unwrap();
+        let ula: Ipv6Addr = "fd00::1".parse().unwrap();
+        let global_2: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let global_3: Ipv6Addr = "3001:db8::1".parse().unwrap();
+
+        let pick = |addrs: &[Ipv6Addr]| -> Option<Ipv6Addr> {
+            let mut best = None;
+            for &addr in addrs {
+                if should_replace_ipv6(best, addr) {
+                    best = Some(addr);
+                }
+            }
+            best
+        };
+
+        assert_eq!(pick(&[global_3, ula, link_local_1]), Some(global_3));
+        assert_eq!(pick(&[global_2, ula, link_local_1]), Some(global_2));
+        assert_eq!(pick(&[link_local_1, link_local_2, ula]), Some(ula));
+        assert_eq!(pick(&[link_local_1, ula, global_3]), Some(global_3));
+        assert_eq!(pick(&[ula, link_local_2]), Some(ula));
     }
 }

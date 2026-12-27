@@ -1,11 +1,10 @@
 [CmdletBinding()]
-param(
-    [string]$TestAssemblyDirectory = (Join-Path $PSScriptRoot '../Tests/bin/Release/net10.0-windows10.0.19041.0/win-x64')
-)
+param()
+
 $ErrorActionPreference = 'Stop'
 
 # This changes machine audio configuration. Never run it on a developer machine
-# or a persistent self-hosted runner, even if Desktop.runsettings was selected.
+# or a persistent self-hosted runner.
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:RUNNER_OS -cne 'Windows' -or -not $IsWindows) {
     throw 'Desktop runner setup is restricted to disposable GitHub-hosted Windows runners.'
@@ -15,23 +14,83 @@ if (-not [Environment]::UserInteractive) {
 }
 if (-not $env:RUNNER_TEMP) { throw 'RUNNER_TEMP is required.' }
 
-# Use the same Core Audio API as the browser integration test. A running service
-# or a PnP device alone does not prove that Chrome can open a playback endpoint.
-Add-Type -Path (Join-Path $TestAssemblyDirectory 'NAudio.Core.dll')
-Add-Type -Path (Join-Path $TestAssemblyDirectory 'NAudio.Wasapi.dll')
+# Query Windows Core Audio directly via COM (IMMDeviceEnumerator) with no external
+# assembly dependencies. A running service alone does not prove an active render endpoint.
+if (-not ('VNotchCoreAudioProbe' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class VNotchCoreAudioProbe
+{
+    private const int ERender = 0;
+    private const int EMultimedia = 1;
+    private const uint DeviceStateActive = 0x00000001;
+
+    [ComImport]
+    [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    private class MMDeviceEnumeratorComObject { }
+
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceEnumerator
+    {
+        int EnumAudioEndpoints(int dataFlow, uint stateMask, out IntPtr devices);
+        [PreserveSig]
+        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint);
+    }
+
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDevice
+    {
+        int Activate(ref Guid iid, uint clsCtx, IntPtr activationParams, out IntPtr iface);
+        int OpenPropertyStore(uint stgmAccess, out IntPtr properties);
+        [PreserveSig]
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig]
+        int GetState(out uint state);
+    }
+
+    public static string TryGetActiveRenderEndpointId()
+    {
+        IMMDeviceEnumerator enumerator = null;
+        IMMDevice device = null;
+        try
+        {
+            enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+            int hr = enumerator.GetDefaultAudioEndpoint(ERender, EMultimedia, out device);
+            if (hr != 0 || device == null)
+            {
+                return null;
+            }
+            uint state = 0;
+            if (device.GetState(out state) != 0 || state != DeviceStateActive)
+            {
+                return null;
+            }
+            string id = null;
+            return device.GetId(out id) == 0 && !string.IsNullOrEmpty(id) ? id : "active-default-render";
+        }
+        catch (COMException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (device != null) Marshal.ReleaseComObject(device);
+            if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+        }
+    }
+}
+"@
+}
+
 function Test-DefaultRenderEndpoint {
-    $enumerator = [NAudio.CoreAudioApi.MMDeviceEnumerator]::new()
-    try {
-        if (-not $enumerator.HasDefaultAudioEndpoint(
-            [NAudio.CoreAudioApi.DataFlow]::Render, [NAudio.CoreAudioApi.Role]::Multimedia)) { return $false }
-        $device = $enumerator.GetDefaultAudioEndpoint(
-            [NAudio.CoreAudioApi.DataFlow]::Render, [NAudio.CoreAudioApi.Role]::Multimedia)
-        try {
-            if ($device.State -ne [NAudio.CoreAudioApi.DeviceState]::Active) { return $false }
-            Write-Host "Desktop audio output: $($device.FriendlyName)"
-            return $true
-        } finally { $device.Dispose() }
-    } finally { $enumerator.Dispose() }
+    $endpointId = [VNotchCoreAudioProbe]::TryGetActiveRenderEndpointId()
+    if ([string]::IsNullOrWhiteSpace($endpointId)) { return $false }
+    Write-Host "Desktop audio output active: $endpointId"
+    return $true
 }
 
 foreach ($name in 'AudioEndpointBuilder', 'Audiosrv') {
@@ -71,4 +130,4 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
     if (Test-DefaultRenderEndpoint) { return }
     Start-Sleep -Seconds 1
 }
-throw 'VB-CABLE installed but no active default render endpoint appeared. This runner cannot execute the browser audio gate.'
+throw 'VB-CABLE installed but no active default render endpoint appeared. This runner cannot execute the desktop audio gate.'

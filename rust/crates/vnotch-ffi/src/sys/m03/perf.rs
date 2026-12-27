@@ -686,7 +686,7 @@ pub fn legacy_pdh_reset() {
     LEGACY_PDH.lock().reset();
 }
 
-/// Stateful host for an ABI 2.2 `PerfMonitorHandle` owning [`PerfMonitorCore`] + exclusive PDH worker thread.
+/// Stateful host for an ABI 2.2 `PerfMonitorHandle` owning [`PerfMonitorCore`] + lazy PDH worker thread.
 pub struct PerfMonitorHost {
     core: Mutex<PerfMonitorCore>,
     start_mono_ms: u64,
@@ -695,7 +695,7 @@ pub struct PerfMonitorHost {
     gpu_wake: Arc<(StdMutex<()>, Condvar)>,
     gpu_stop: Arc<AtomicBool>,
     gpu_paused: Arc<AtomicBool>,
-    gpu_thread: Option<JoinHandle<()>>,
+    gpu_thread: Mutex<Option<JoinHandle<()>>>,
     best_gpu: (String, u64),
 }
 
@@ -733,7 +733,7 @@ struct SystemSamplerState {
 }
 
 impl PerfMonitorHost {
-    /// Creates a new `PerfMonitorHost` and starts its dedicated background PDH GPU sampler thread.
+    /// Creates a new `PerfMonitorHost`, deferring PDH GPU sampler thread startup while paused.
     #[must_use]
     pub fn new(start_paused: bool) -> Self {
         let mono_ms = Win32Clock.monotonic_ms();
@@ -743,12 +743,14 @@ impl PerfMonitorHost {
         let gpu_wake = Arc::new((StdMutex::new(()), Condvar::new()));
         let gpu_stop = Arc::new(AtomicBool::new(false));
         let gpu_paused = Arc::new(AtomicBool::new(start_paused));
-        let handle = spawn_gpu_sampler_thread(
-            Arc::clone(&gpu_packed),
-            Arc::clone(&gpu_wake),
-            Arc::clone(&gpu_stop),
-            Arc::clone(&gpu_paused),
-        );
+        let handle = (!start_paused).then(|| {
+            spawn_gpu_sampler_thread(
+                Arc::clone(&gpu_packed),
+                Arc::clone(&gpu_wake),
+                Arc::clone(&gpu_stop),
+                Arc::clone(&gpu_paused),
+            )
+        });
         Self {
             core: Mutex::new(PerfMonitorCore::new(mono_ms, utc_ticks, 0)),
             start_mono_ms: mono_ms,
@@ -764,13 +766,25 @@ impl PerfMonitorHost {
             gpu_wake,
             gpu_stop,
             gpu_paused,
-            gpu_thread: Some(handle),
+            gpu_thread: Mutex::new(handle),
             best_gpu,
         }
     }
 
-    /// Enables or pauses the background PDH GPU sampling thread.
+    /// Enables or pauses the background PDH GPU sampling thread (spawning lazily on first enable).
     pub fn set_gpu_sampling(&self, enable: bool) {
+        if enable {
+            let mut slot = self.gpu_thread.lock();
+            if slot.is_none() && !self.gpu_stop.load(Ordering::Acquire) {
+                *slot = Some(spawn_gpu_sampler_thread(
+                    Arc::clone(&self.gpu_packed),
+                    Arc::clone(&self.gpu_wake),
+                    Arc::clone(&self.gpu_stop),
+                    Arc::clone(&self.gpu_paused),
+                ));
+            }
+        }
+        let _guard = self.gpu_wake.0.lock();
         self.gpu_paused.store(!enable, Ordering::Release);
         self.gpu_wake.1.notify_all();
     }
@@ -921,9 +935,12 @@ impl PerfMonitorHost {
 
 impl Drop for PerfMonitorHost {
     fn drop(&mut self) {
-        self.gpu_stop.store(true, Ordering::Release);
-        self.gpu_wake.1.notify_all();
-        if let Some(handle) = self.gpu_thread.take() {
+        {
+            let _guard = self.gpu_wake.0.lock();
+            self.gpu_stop.store(true, Ordering::Release);
+            self.gpu_wake.1.notify_all();
+        }
+        if let Some(handle) = self.gpu_thread.lock().take() {
             let _ = handle.join();
         }
     }
@@ -937,6 +954,7 @@ fn spawn_gpu_sampler_thread(
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("vnotch-pdh-gpu".to_owned())
+        .stack_size(512 * 1024)
         .spawn(move || {
             let mut sampler = PdhGpuSampler::new();
             while !stop.load(Ordering::Acquire) {
@@ -946,7 +964,9 @@ fn spawn_gpu_sampler_thread(
                     let Ok(guard) = wake.0.lock() else {
                         break;
                     };
-                    let _ = wake.1.wait_timeout(guard, Duration::from_millis(500));
+                    drop(wake.1.wait_while(guard, |()| {
+                        paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire)
+                    }));
                     continue;
                 }
                 let sample = sampler.sample();
@@ -954,6 +974,9 @@ fn spawn_gpu_sampler_thread(
                 let Ok(guard) = wake.0.lock() else {
                     break;
                 };
+                if stop.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
+                    continue;
+                }
                 let _ = wake.1.wait_timeout(guard, Duration::from_millis(1000));
             }
         })
@@ -1106,4 +1129,20 @@ pub fn sysmon_read_memory(include_installed: bool) -> Result<SystemMemoryInfo, V
         mem.dwMemoryLoad,
         installed_kb,
     ))
+}
+
+#[cfg(test)]
+mod lazy_gpu_thread_tests {
+    use super::PerfMonitorHost;
+
+    #[test]
+    fn paused_perf_monitor_defers_pdh_thread_until_enabled() {
+        let host = PerfMonitorHost::new(true);
+        assert!(host.gpu_thread.lock().is_none());
+        assert_eq!(host.gpu_usage(), (0.0, 0.0));
+        host.set_gpu_sampling(true);
+        assert!(host.gpu_thread.lock().is_some());
+        host.set_gpu_sampling(false);
+        assert_eq!(host.gpu_usage(), (0.0, 0.0));
+    }
 }

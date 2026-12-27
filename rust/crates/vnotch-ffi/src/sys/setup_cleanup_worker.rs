@@ -1,14 +1,26 @@
 //! Detached cleanup runs the same verified native deletion code as the standalone uninstaller.
 use crate::sys::fs::Win32ReparseInspector;
-use crate::sys::setup_fs::{Win32AtomicVerifyDeleter, is_network_drive};
+use crate::sys::setup_fs::{
+    ELEVATED_DIR_SDDL, Win32AtomicVerifyDeleter, create_dir_with_sddl, get_known_folder_path,
+    is_network_drive, is_running_as_administrator,
+};
 use crate::sys::setup_shell::{spawn_self_delete_cmd, wait_for_process_exit};
 use base64::Engine as _;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use vnotch_core::VnCoreError;
+use vnotch_core::seam::FileReparseInspector;
+use vnotch_core::security::paths::{
+    is_directory_attr, is_reparse_point_attr, validate_delete_path,
+};
 use vnotch_core::setup::cleanup::{plan_install_cleanup, remove_installed_app_files};
+use vnotch_core::setup::random_token_hex_128;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::UI::Shell::FOLDERID_Windows;
 
 // The subprocess only loads/calls/unloads Rust. Paths are environment data, never script text.
 const BOOTSTRAP: &str = r#"
@@ -17,12 +29,14 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class VNotchCleanupBridge {
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr LoadLibraryW(string path);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr LoadLibraryExW(string path, IntPtr hFile, uint dwFlags);
     [DllImport("kernel32.dll", CharSet=CharSet.Ansi)] public static extern IntPtr GetProcAddress(IntPtr library, string name);
     [DllImport("kernel32.dll")] public static extern bool FreeLibrary(IntPtr library);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int Cleanup([MarshalAs(UnmanagedType.LPWStr)] string directory, uint length, uint owner);
     public static int Run(string library, string directory, uint owner) {
-        IntPtr handle = LoadLibraryW(library);
+        const uint LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100;
+        const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800;
+        IntPtr handle = LoadLibraryExW(library, IntPtr.Zero, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (handle == IntPtr.Zero) return 1;
         try {
             IntPtr proc = GetProcAddress(handle, "vn_setup_cleanup_detached");
@@ -44,37 +58,87 @@ pub(crate) struct WorkerPlan {
     pub environment: BTreeMap<String, String>,
 }
 
+fn resolve_elevated_windows_temp() -> PathBuf {
+    let windows = get_known_folder_path(&FOLDERID_Windows)
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| std::env::var("SystemRoot").ok())
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
+    Path::new(&windows).join("Temp")
+}
+
+fn resolve_non_admin_temp_root() -> PathBuf {
+    std::env::temp_dir().join("V-Notch")
+}
+
 pub(crate) fn prepare(directory: &str, owner: u32) -> Result<WorkerPlan, VnCoreError> {
-    if owner == 0 {
-        return Err(VnCoreError::InvalidArg("owner process id"));
+    let (plan, _pin) = prepare_pinned(directory, owner)?;
+    Ok(plan)
+}
+
+fn create_elevated_staging_folder(pid: u32, tok: &str) -> Result<PathBuf, VnCoreError> {
+    let win_temp = resolve_elevated_windows_temp();
+    validate_delete_path(&win_temp, &[], &Win32ReparseInspector)?;
+    let Some(meta) = Win32ReparseInspector.inspect_entry(&win_temp)? else {
+        return Err(VnCoreError::Failure(
+            "Windows Temp directory does not exist.".to_owned(),
+        ));
+    };
+    if is_reparse_point_attr(meta.attributes) || !is_directory_attr(meta.attributes) {
+        return Err(VnCoreError::Failure(
+            "Cleanup staging base cannot be a reparse point.".to_owned(),
+        ));
     }
+    let temp = win_temp.join(format!("V-Notch-{pid}-{tok}"));
+    validate_delete_path(&temp, &[], &Win32ReparseInspector)?;
+    create_dir_with_sddl(&temp, Some(ELEVATED_DIR_SDDL), false)?;
+    Ok(temp)
+}
+
+fn create_staging_folder(directory: &str) -> Result<PathBuf, VnCoreError> {
     plan_install_cleanup(
         Path::new(directory),
         None,
         &Win32ReparseInspector,
         &is_network_drive,
     )?;
+    let tok = random_token_hex_128()?;
+    let pid = std::process::id();
+    if is_running_as_administrator() {
+        return create_elevated_staging_folder(pid, &tok);
+    }
+    let root = resolve_non_admin_temp_root();
+    validate_delete_path(&root, &[], &Win32ReparseInspector)?;
+    create_dir_with_sddl(&root, None, true)?;
+    if let Some(meta) = Win32ReparseInspector.inspect_entry(&root)?
+        && is_reparse_point_attr(meta.attributes)
+    {
+        return Err(VnCoreError::Failure(
+            "Cleanup staging root cannot be a reparse point.".to_owned(),
+        ));
+    }
+    let temp = root.join(format!("cleanup-{pid}-{tok}"));
+    validate_delete_path(&temp, &[], &Win32ReparseInspector)?;
+    create_dir_with_sddl(&temp, None, false)?;
+    Ok(temp)
+}
+
+fn prepare_pinned(directory: &str, owner: u32) -> Result<(WorkerPlan, File), VnCoreError> {
+    if owner == 0 {
+        return Err(VnCoreError::InvalidArg("owner process id"));
+    }
     let source = crate::ml::current_module_dir()
         .ok_or(VnCoreError::InvalidArg("module path"))?
         .join("vnotch_rust.dll");
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temp = std::env::temp_dir()
-        .join("V-Notch")
-        .join(format!("cleanup-{}-{stamp}", std::process::id()));
-    vnotch_core::security::paths::validate_delete_path(&temp, &[], &Win32ReparseInspector)?;
-    if let Some(parent) = temp.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| io_error(&error))?;
-    }
-    std::fs::create_dir(&temp).map_err(|error| io_error(&error))?;
+    let temp = create_staging_folder(directory)?;
     let library = temp.join("vnotch_rust.dll");
-    if let Err(error) = copy_worker(&source, &library) {
-        discard_worker(&library);
-        return Err(error);
-    }
-    Ok(build_plan(directory, owner, &library))
+    let pin = match copy_worker(&source, &library) {
+        Ok(pin) => pin,
+        Err(error) => {
+            discard_worker(&library);
+            return Err(error);
+        }
+    };
+    Ok((build_plan(directory, owner, &library), pin))
 }
 
 fn build_plan(directory: &str, owner: u32, library: &Path) -> WorkerPlan {
@@ -109,13 +173,14 @@ fn build_plan(directory: &str, owner: u32, library: &Path) -> WorkerPlan {
 }
 
 pub(crate) fn schedule(directory: &str, owner: u32) -> Result<(), VnCoreError> {
-    let plan = prepare(directory, owner)?;
+    let (plan, pin) = prepare_pinned(directory, owner)?;
     let launch = std::process::Command::new(&plan.file_name)
         .args(&plan.arguments)
         .envs(&plan.environment)
         .current_dir(&plan.working_directory)
         .creation_flags(0x0800_0008)
         .spawn();
+    drop(pin);
     if let Err(error) = launch {
         if let Some(library) = plan.environment.get("VNOTCH_CLEANUP_LIBRARY") {
             discard_worker(Path::new(library));
@@ -134,21 +199,25 @@ pub(crate) fn run(directory: &str, owner: u32) -> Result<(), VnCoreError> {
     result
 }
 
-fn detached_folder() -> Result<std::path::PathBuf, VnCoreError> {
+fn detached_folder() -> Result<PathBuf, VnCoreError> {
     let folder = crate::ml::current_module_dir().ok_or(VnCoreError::InvalidArg("module path"))?;
-    let temp = std::env::temp_dir().join("V-Notch");
-    let expected = std::env::var_os("VNOTCH_CLEANUP_LIBRARY").map(std::path::PathBuf::from);
-    if folder.parent() != Some(temp.as_path())
+    let expected = std::env::var_os("VNOTCH_CLEANUP_LIBRARY").map(PathBuf::from);
+    let (expected_parent, expected_prefix) = if is_running_as_administrator() {
+        (resolve_elevated_windows_temp(), "V-Notch-")
+    } else {
+        (resolve_non_admin_temp_root(), "cleanup-")
+    };
+    if folder.parent() != Some(expected_parent.as_path())
         || !folder
             .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("cleanup-"))
+            .is_some_and(|n| n.to_string_lossy().starts_with(expected_prefix))
         || expected.as_deref() != Some(folder.join("vnotch_rust.dll").as_path())
     {
         return Err(VnCoreError::InvalidArg(
             "cleanup must run from a detached module",
         ));
     }
-    vnotch_core::security::paths::validate_delete_path(&folder, &[], &Win32ReparseInspector)?;
+    validate_delete_path(&folder, &[], &Win32ReparseInspector)?;
     Ok(folder)
 }
 
@@ -196,16 +265,55 @@ fn io_error(error: &std::io::Error) -> VnCoreError {
     VnCoreError::Failure(error.to_string())
 }
 
-fn copy_worker(source: &Path, target: &Path) -> Result<(), VnCoreError> {
-    let mut input = std::fs::File::open(source).map_err(|error| io_error(&error))?;
-    let mut output = std::fs::File::create_new(target).map_err(|error| io_error(&error))?;
+fn copy_worker(source: &Path, target: &Path) -> Result<File, VnCoreError> {
+    let mut input = File::open(source).map_err(|error| io_error(&error))?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(target)
+        .map_err(|error| io_error(&error))?;
     std::io::copy(&mut input, &mut output).map_err(|error| io_error(&error))?;
-    output.sync_all().map_err(|error| io_error(&error))
+    output.sync_all().map_err(|error| io_error(&error))?;
+    drop(output);
+    // Hold shared-read handle across `Command::spawn()` so attacker cannot replace the DLL first.
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(target)
+        .map_err(|error| io_error(&error))
 }
 fn discard_worker(library: &Path) {
     use vnotch_core::security::paths::{SafeDeleteMode, safe_delete_path};
     let _ = safe_delete_path(library, SafeDeleteMode::File, &[], &Win32ReparseInspector);
     if let Some(folder) = library.parent() {
         let _ = std::fs::remove_dir(folder);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_uses_load_library_ex_with_safe_search_flags() {
+        assert!(BOOTSTRAP.contains("LoadLibraryExW"));
+        assert!(BOOTSTRAP.contains("LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR"));
+        assert!(BOOTSTRAP.contains("LOAD_LIBRARY_SEARCH_SYSTEM32"));
+        assert!(!BOOTSTRAP.contains("LoadLibraryW("));
+    }
+
+    #[test]
+    fn worker_temp_root_targets_windows_temp_when_elevated() {
+        let elevated_base = resolve_elevated_windows_temp();
+        assert_eq!(
+            elevated_base.file_name().and_then(|n| n.to_str()),
+            Some("Temp")
+        );
+        let non_admin_root = resolve_non_admin_temp_root();
+        assert_eq!(
+            non_admin_root.file_name().and_then(|n| n.to_str()),
+            Some("V-Notch")
+        );
     }
 }

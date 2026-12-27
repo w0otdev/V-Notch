@@ -139,14 +139,41 @@ pub fn write_crash_report(crash_path: Option<&Path>, raw_report: &str, write_dis
     scrubbed
 }
 
+pub(crate) fn is_safe_non_symlink_path(path: &Path) -> bool {
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 fn try_append_crash_file(path: &Path, content: &str) {
     let _guard = crash_lock().lock();
+    if !is_safe_non_symlink_path(path) {
+        return;
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
         && fs::create_dir_all(parent).is_err()
     {
         return;
     }
+    if !is_safe_non_symlink_path(path) {
+        return;
+    }
     rotate_crash_file_if_needed(path);
+    if !is_safe_non_symlink_path(path) {
+        return;
+    }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(content.as_bytes());
         let _ = file.flush();
@@ -154,14 +181,20 @@ fn try_append_crash_file(path: &Path, content: &str) {
 }
 
 fn rotate_crash_file_if_needed(path: &Path) {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
     let len = i64::try_from(meta.len()).unwrap_or(i64::MAX);
     if !should_rotate_log(len) {
         return;
     }
     let backup = backup_path_for(path);
+    if fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     if backup.exists() {
         let _ = fs::remove_file(&backup);
     }

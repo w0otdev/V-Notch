@@ -1,5 +1,10 @@
 //! C ABI 2.2 exports and frozen ABI 2.1 compatibility shims organized by migration wave.
 
+#![allow(
+    clippy::must_use_candidate,
+    reason = "C ABI extern \"system\" entry points return VnStatus codes; no_mangle is gated behind cdylib-exports so static binaries dead-strip unused exports"
+)]
+
 pub mod m01;
 pub mod m02;
 pub mod m03;

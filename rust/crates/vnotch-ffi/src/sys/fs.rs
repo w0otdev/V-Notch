@@ -46,6 +46,10 @@ impl FileReparseInspector for Win32ReparseInspector {
             reparse_tag: data.dwReserved0,
         }))
     }
+
+    fn remove_entry(&self, path: &Path, is_directory: bool) -> Result<(), VnCoreError> {
+        super::setup_fs::delete_entry_by_handle(path, is_directory).map(|_| ())
+    }
 }
 
 fn trim_trailing_seps_os(path: &Path) -> &Path {

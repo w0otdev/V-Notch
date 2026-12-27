@@ -4,7 +4,7 @@ use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::sys::desktop_maintenance;
 
 /// Executes one bounded desktop maintenance command.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_desktop_maintenance(
     json: *const u8,
     len: u32,
@@ -27,7 +27,7 @@ pub extern "system" fn vn_desktop_maintenance(
 }
 
 /// Loads the bounded legacy setting-notice file into native memory.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setting_notices_create(path: *const u8, len: u32, out: *mut i64) -> i32 {
     ffi_guard(|| {
         write_out(out, 0)?;
@@ -40,7 +40,7 @@ pub extern "system" fn vn_setting_notices_create(path: *const u8, len: u32, out:
 }
 
 /// Queries (0), marks (1) or destroys (2) a notice store. Boolean result is returned as JSON.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setting_notices_action(
     handle: i64,
     json: *const u8,

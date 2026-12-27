@@ -219,27 +219,88 @@ pub fn parse_everything_reply_bytes(bytes: &[u8]) -> Vec<EverythingReplyRow> {
     let mut rows = Vec::with_capacity(count);
     let mut scratch = Vec::<u16>::with_capacity(128);
     for idx in 0..count {
-        let info = extract_reply_item_offsets(bytes, idx);
-        if info.name_len <= 0 {
+        let Some((flags, name_offset, path_offset)) = parse_item_record(bytes, idx) else {
+            continue;
+        };
+        let Ok(name_off) = usize::try_from(name_offset) else {
+            continue;
+        };
+        let Ok(path_off) = usize::try_from(path_offset) else {
+            continue;
+        };
+        if name_off >= bytes.len() || path_off >= bytes.len() {
             continue;
         }
-        let Some(name) = decode_utf16_slice(bytes, info.name_offset, info.name_len, &mut scratch)
-        else {
+        let Some(name) = decode_nul_utf16_single_pass(bytes, name_off, &mut scratch) else {
             continue;
         };
-        let parent = if info.path_len > 0 {
-            decode_utf16_slice(bytes, info.path_offset, info.path_len, &mut scratch)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let parent =
+            decode_nul_utf16_single_pass(bytes, path_off, &mut scratch).unwrap_or_default();
         rows.push(EverythingReplyRow {
             name,
             parent,
-            is_folder: info.is_folder != 0,
+            is_folder: (flags & EVERYTHING_ITEM_FOLDER_FLAG) != 0,
         });
     }
     rows
+}
+
+fn decode_nul_utf16_slow_tail(
+    ascii_prefix: &[u8],
+    rem_pairs: &[[u8; 2]],
+    scratch: &mut Vec<u16>,
+) -> Option<String> {
+    let mut out = String::with_capacity(ascii_prefix.len() + 64);
+    if let Ok(prefix) = std::str::from_utf8(ascii_prefix) {
+        out.push_str(prefix);
+    }
+    scratch.clear();
+    for &rem in rem_pairs {
+        if rem == [0, 0] {
+            break;
+        }
+        scratch.push(u16::from_le_bytes(rem));
+    }
+    for ch in char::decode_utf16(scratch.iter().copied()) {
+        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn decode_nul_utf16_single_pass(
+    bytes: &[u8],
+    offset: usize,
+    scratch: &mut Vec<u16>,
+) -> Option<String> {
+    let max_units = (bytes.len().saturating_sub(offset)) / 2;
+    let (pairs, _) = bytes[offset..offset + max_units * 2].as_chunks::<2>();
+    let mut ascii_buf = [0u8; 256];
+    let mut ascii_len = 0usize;
+
+    for (idx, &pair) in pairs.iter().enumerate() {
+        if pair == [0, 0] {
+            return (idx > 0)
+                .then(|| {
+                    std::str::from_utf8(&ascii_buf[..ascii_len])
+                        .ok()
+                        .map(str::to_owned)
+                })
+                .flatten();
+        }
+        if pair[1] == 0 && pair[0] < 0x80 && ascii_len < ascii_buf.len() {
+            ascii_buf[ascii_len] = pair[0];
+            ascii_len += 1;
+        } else {
+            return decode_nul_utf16_slow_tail(&ascii_buf[..ascii_len], &pairs[idx..], scratch);
+        }
+    }
+    (ascii_len > 0)
+        .then(|| {
+            std::str::from_utf8(&ascii_buf[..ascii_len])
+                .ok()
+                .map(str::to_owned)
+        })
+        .flatten()
 }
 
 fn parse_bounded_utf16_len(bytes: &[u8], offset: usize) -> i32 {
@@ -256,37 +317,6 @@ fn parse_bounded_utf16_len(bytes: &[u8], offset: usize) -> i32 {
         count += 1;
     }
     i32::try_from(count).unwrap_or(i32::MAX)
-}
-
-fn decode_utf16_slice(
-    bytes: &[u8],
-    offset: i32,
-    unit_len: i32,
-    scratch: &mut Vec<u16>,
-) -> Option<String> {
-    let start = usize::try_from(offset).ok()?;
-    let units = usize::try_from(unit_len).ok()?;
-    let byte_len = units.checked_mul(2)?;
-    let end = start.checked_add(byte_len)?;
-    let raw = bytes.get(start..end)?;
-    let (pairs, _) = raw.as_chunks::<2>();
-    let mut out = String::with_capacity(units);
-    for (idx, pair) in pairs.iter().enumerate() {
-        if pair[1] == 0 && pair[0] < 0x80 {
-            out.push(pair[0] as char);
-        } else {
-            scratch.clear();
-            scratch.reserve(units - idx);
-            for rem in &pairs[idx..] {
-                scratch.push(u16::from_le_bytes(*rem));
-            }
-            for ch in char::decode_utf16(scratch.iter().copied()) {
-                out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
-            }
-            return Some(out);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]

@@ -106,17 +106,15 @@ impl EntryId {
     /// Formats as lowercase 32-character hex (`Guid.ToString("N")`).
     #[must_use]
     pub fn to_n_string(&self) -> String {
-        let mut out = String::with_capacity(32);
-        write_be_hex(&self.0, &mut out, false);
-        out
+        let buf = format_n_bytes(&self.0);
+        std::str::from_utf8(&buf).unwrap_or_default().to_owned()
     }
 
     /// Formats as lowercase hyphenated UUID (`Guid.ToString("D")`).
     #[must_use]
     pub fn to_d_string(&self) -> String {
-        let mut out = String::with_capacity(36);
-        write_be_hex(&self.0, &mut out, true);
-        out
+        let buf = format_d_bytes(&self.0);
+        std::str::from_utf8(&buf).unwrap_or_default().to_owned()
     }
 }
 
@@ -161,28 +159,52 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn write_be_hex(bytes: &[u8; 16], out: &mut String, hyphens: bool) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
-    for (pos, &idx) in ORDER.iter().enumerate() {
-        if hyphens && matches!(pos, 4 | 6 | 8 | 10) {
-            out.push('-');
-        }
-        let val = bytes[idx];
-        out.push(HEX[(val >> 4) as usize] as char);
-        out.push(HEX[(val & 0x0F) as usize] as char);
+const GUID_HEX: &[u8; 16] = b"0123456789abcdef";
+const GUID_ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+
+#[inline]
+const fn format_n_bytes(bytes: &[u8; 16]) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    let mut i = 0usize;
+    while i < 16 {
+        let val = bytes[GUID_ORDER[i]];
+        buf[i * 2] = GUID_HEX[(val >> 4) as usize];
+        buf[i * 2 + 1] = GUID_HEX[(val & 0x0F) as usize];
+        i += 1;
     }
+    buf
+}
+
+#[inline]
+const fn format_d_bytes(bytes: &[u8; 16]) -> [u8; 36] {
+    let mut buf = [0u8; 36];
+    let mut out_pos = 0usize;
+    let mut i = 0usize;
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            buf[out_pos] = b'-';
+            out_pos += 1;
+        }
+        let val = bytes[GUID_ORDER[i]];
+        buf[out_pos] = GUID_HEX[(val >> 4) as usize];
+        buf[out_pos + 1] = GUID_HEX[(val & 0x0F) as usize];
+        out_pos += 2;
+        i += 1;
+    }
+    buf
 }
 
 impl fmt::Debug for EntryId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_d_string())
+        let buf = format_d_bytes(&self.0);
+        f.write_str(std::str::from_utf8(&buf).unwrap_or_default())
     }
 }
 
 impl fmt::Display for EntryId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_d_string())
+        let buf = format_d_bytes(&self.0);
+        f.write_str(std::str::from_utf8(&buf).unwrap_or_default())
     }
 }
 
@@ -197,7 +219,8 @@ impl FromStr for EntryId {
 impl Serialize for EntryId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
-            serializer.serialize_str(&self.to_d_string())
+            let buf = format_d_bytes(&self.0);
+            serializer.serialize_str(std::str::from_utf8(&buf).unwrap_or_default())
         } else {
             self.0.serialize(serializer)
         }
@@ -206,9 +229,20 @@ impl Serialize for EntryId {
 
 impl<'de> Deserialize<'de> for EntryId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryIdVisitor;
+        impl serde::de::Visitor<'_> for EntryIdVisitor {
+            type Value = EntryId;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a GUID string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<EntryId, E> {
+                EntryId::parse_str(v).ok_or_else(|| E::custom("invalid GUID"))
+            }
+        }
         if deserializer.is_human_readable() {
-            let s = String::deserialize(deserializer)?;
-            Self::parse_str(&s).ok_or_else(|| serde::de::Error::custom("invalid GUID"))
+            deserializer.deserialize_str(EntryIdVisitor)
         } else {
             <[u8; 16]>::deserialize(deserializer).map(Self)
         }
@@ -219,10 +253,60 @@ impl<'de> Deserialize<'de> for EntryId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct UtcTicks(pub i64);
 
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "val <= 99 fits in two ASCII digits"
+)]
+fn write_2d(buf: &mut [u8], pos: usize, val: u32) {
+    buf[pos] = b'0' + (val / 10) as u8;
+    buf[pos + 1] = b'0' + (val % 10) as u8;
+}
+
 impl UtcTicks {
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "All date/time fields are validated non-negative and bounded"
+    )]
+    fn format_iso_stack(self) -> Option<([u8; 28], usize)> {
+        let clamped = self.0.max(0);
+        let (days, rem_ticks) = (clamped / TICKS_PER_DAY, clamped % TICKS_PER_DAY);
+        let (year, month, day) = civil_from_days(days - DAYS_TO_UNIX_EPOCH);
+        if !(0..=9999).contains(&year) {
+            return None;
+        }
+        let (secs, sub_ticks) = (rem_ticks / TICKS_PER_SECOND, rem_ticks % TICKS_PER_SECOND);
+        let mut buf = *b"0000-00-00T00:00:00Z0000000Z";
+        let y = year as u32;
+        write_2d(&mut buf, 0, y / 100);
+        write_2d(&mut buf, 2, y % 100);
+        write_2d(&mut buf, 5, month as u32);
+        write_2d(&mut buf, 8, day as u32);
+        write_2d(&mut buf, 11, (secs / 3600) as u32);
+        write_2d(&mut buf, 14, ((secs % 3600) / 60) as u32);
+        write_2d(&mut buf, 17, (secs % 60) as u32);
+        if sub_ticks == 0 {
+            return Some((buf, 20));
+        }
+        buf[19] = b'.';
+        let mut rem = sub_ticks as u32;
+        for idx in (20..27).rev() {
+            buf[idx] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+        }
+        Some((buf, 28))
+    }
+
     /// Converts `UtcTicks` to an ISO-8601 UTC string compatible with `System.Text.Json`.
     #[must_use]
     pub fn to_iso_string(self) -> String {
+        if let Some((buf, len)) = self.format_iso_stack() {
+            return std::str::from_utf8(&buf[..len])
+                .unwrap_or_default()
+                .to_owned();
+        }
         let clamped = self.0.max(0);
         let days = clamped / TICKS_PER_DAY;
         let rem_ticks = clamped % TICKS_PER_DAY;
@@ -345,7 +429,11 @@ const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 impl Serialize for UtcTicks {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
-            serializer.serialize_str(&self.to_iso_string())
+            if let Some((buf, len)) = self.format_iso_stack() {
+                serializer.serialize_str(std::str::from_utf8(&buf[..len]).unwrap_or_default())
+            } else {
+                serializer.serialize_str(&self.to_iso_string())
+            }
         } else {
             self.0.serialize(serializer)
         }
@@ -354,18 +442,30 @@ impl Serialize for UtcTicks {
 
 impl<'de> Deserialize<'de> for UtcTicks {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UtcTicksVisitor;
+        impl serde::de::Visitor<'_> for UtcTicksVisitor {
+            type Value = UtcTicks;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an ISO-8601 UTC timestamp string or i64 ticks")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<UtcTicks, E> {
+                UtcTicks::parse_iso(v).ok_or_else(|| E::custom("invalid ISO UTC timestamp"))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<UtcTicks, E> {
+                Ok(UtcTicks(v))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<UtcTicks, E> {
+                i64::try_from(v)
+                    .map(UtcTicks)
+                    .map_err(|_| E::custom("UTC ticks overflow"))
+            }
+        }
         if deserializer.is_human_readable() {
-            #[derive(Deserialize)]
-            #[serde(untagged)]
-            enum Repr {
-                Text(String),
-                Ticks(i64),
-            }
-            match Repr::deserialize(deserializer)? {
-                Repr::Text(s) => Self::parse_iso(&s)
-                    .ok_or_else(|| serde::de::Error::custom("invalid ISO UTC timestamp")),
-                Repr::Ticks(t) => Ok(Self(t)),
-            }
+            deserializer.deserialize_any(UtcTicksVisitor)
         } else {
             i64::deserialize(deserializer).map(Self)
         }

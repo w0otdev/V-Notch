@@ -31,16 +31,35 @@ pub struct UriParts<'a> {
     pub abs_path: &'a str,
 }
 
-/// Checks whether a repository path targets official V-Notch repositories.
+/// Checks whether a repository path targets official V-Notch repositories without path traversal.
 #[must_use]
 pub fn is_official_repository_path(path: &str) -> bool {
-    if path.contains('\0') {
+    if path.contains(['\0', '\\'])
+        || path.contains("..")
+        || contains_ascii_icase(path.as_bytes(), b"%2e")
+        || contains_ascii_icase(path.as_bytes(), b"%5c")
+        || contains_ascii_icase(path.as_bytes(), b"%2f")
+    {
         return false;
     }
-    path.eq_ignore_ascii_case("/w0otdev/V-Notch")
-        || path.eq_ignore_ascii_case("/rainaku/V-Notch")
-        || starts_with_icase(path, "/w0otdev/V-Notch/")
-        || starts_with_icase(path, "/rainaku/V-Notch/")
+    let clean_path = path.split(['?', '#']).next().unwrap_or(path);
+    if clean_path.eq_ignore_ascii_case("/w0otdev/V-Notch")
+        || clean_path.eq_ignore_ascii_case("/rainaku/V-Notch")
+    {
+        return true;
+    }
+    let Some(rest) = strip_prefix_icase(clean_path, "/w0otdev/V-Notch/")
+        .or_else(|| strip_prefix_icase(clean_path, "/rainaku/V-Notch/"))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let tail = rest.strip_suffix('/').unwrap_or(rest);
+    !tail
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 /// Checks whether `host` is a trusted GitHub release asset CDN host.
@@ -245,10 +264,11 @@ pub fn parse_zone_identifier(content: &str) -> (Option<&str>, Option<&str>) {
 /// Validates whether a URL string belongs to an official GitHub V-Notch domain or `"about:internet"`.
 #[must_use]
 pub fn is_trusted_download_domain(url: &str) -> bool {
-    if url.trim().is_empty() || url.eq_ignore_ascii_case("about:internet") {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:internet") {
         return true;
     }
-    parse_https_url_parts(url).is_some_and(|parts| is_trusted_download_uri(&parts))
+    parse_https_url_parts(trimmed).is_some_and(|parts| is_trusted_download_uri(&parts))
 }
 
 fn is_trusted_https_repo_url(url: &str) -> bool {
@@ -298,16 +318,16 @@ pub fn evaluate_zone_origin(zone_content: &str) -> (bool, Option<String>) {
 #[must_use]
 pub fn check_download_origin(file_path: &Path) -> (bool, Option<String>) {
     let Some(path_str) = file_path.to_str() else {
-        return (true, None);
+        return (false, None);
     };
-    if path_str.trim().is_empty() || !file_path.exists() {
-        return (true, None);
+    if path_str.trim().is_empty() {
+        return (false, None);
     }
     let zone_path = format!("{path_str}:Zone.Identifier");
     match std::fs::read_to_string(zone_path) {
         Ok(content) => evaluate_zone_origin(&content),
         Err(err) if err.kind() == ErrorKind::NotFound => (true, None),
-        Err(_) => (true, None),
+        Err(_) => (false, None),
     }
 }
 
@@ -362,6 +382,18 @@ fn finalize_sha256_hex(hasher: Sha256) -> String {
 #[inline]
 fn starts_with_icase(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn strip_prefix_icase<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    starts_with_icase(s, prefix).then(|| &s[prefix.len()..])
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 #[inline]
@@ -433,7 +465,17 @@ mod tests {
         assert_eq!(referrer, Some("https://github.com/w0otdev/V-Notch"));
 
         assert!(is_trusted_download_domain(""));
+        assert!(is_trusted_download_domain("   "));
         assert!(is_trusted_download_domain("about:internet"));
+        assert!(!is_trusted_download_domain(
+            "https://github.com/w0otdev/V-Notch/../../evil/repo/releases"
+        ));
+        assert!(!is_trusted_download_domain(
+            "https://github.com/w0otdev/V-Notch/%2e%2e/evil/repo/releases"
+        ));
+        assert!(!is_trusted_download_domain(
+            "https://github.com/w0otdev/V-Notch\\..\\evil"
+        ));
         assert!(is_trusted_download_domain(
             "https://github.com/w0otdev/V-Notch/releases"
         ));
@@ -525,5 +567,34 @@ mod tests {
         );
         assert!(hasher.update(b"late").is_err());
         assert!(hasher.finish_hex().is_err());
+    }
+
+    #[test]
+    fn download_origin_fails_closed_on_empty_path_or_traversal_repo_uri() {
+        assert_eq!(check_download_origin(Path::new("")), (false, None));
+        assert_eq!(check_download_origin(Path::new("   ")), (false, None));
+        assert_eq!(
+            check_download_origin(Path::new(r"C:\NonExistent\VNotch\Missing.exe")),
+            (true, None)
+        );
+        #[cfg(windows)]
+        {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            let invalid_utf8 = OsString::from_wide(&[0xD800, u16::from(b'a')]);
+            assert_eq!(
+                check_download_origin(Path::new(&invalid_utf8)),
+                (false, None)
+            );
+        }
+        let parts = UriParts {
+            is_absolute: true,
+            scheme: "https",
+            port: 443,
+            user_info: "",
+            host: "github.com",
+            abs_path: "/w0otdev/V-Notch/../../evil/repo",
+        };
+        assert!(!is_trusted_download_uri(&parts));
     }
 }

@@ -271,7 +271,7 @@ fn owned_string_into(s: String, out: *mut VnOwnedBytes) -> Result<(), VnStatus> 
 // ============================================================================
 
 /// Scrubs UTF-8 input in caller-allocated output buffer (`out_changed = 0` when unchanged).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_scrub_utf8(
     req: *const VnBufferTransformRequest,
     out_len: *mut u32,
@@ -299,6 +299,26 @@ pub extern "system" fn vn_sec_scrub_utf8(
 }
 
 /// # Safety
+/// `req.out_buf` must be writable for `req.out_cap` bytes if non-null.
+unsafe fn disjoint_out_slice_mut<'a>(
+    input: &str,
+    req: &VnBufferTransformRequest,
+) -> Result<Option<&'a mut [u8]>, VnStatus> {
+    let cap = usize::try_from(req.out_cap).unwrap_or(0);
+    if req.out_buf.is_null() || cap == 0 {
+        return Ok(None);
+    }
+    crate::exports::m07::ensure_disjoint_slices(
+        input.as_ptr().addr(),
+        input.len(),
+        req.out_buf.addr(),
+        cap,
+    )?;
+    // SAFETY: Caller provides `req.out_buf` writable for `cap` bytes and disjoint from `input`.
+    Ok(Some(unsafe { slice::from_raw_parts_mut(req.out_buf, cap) }))
+}
+
+/// # Safety
 /// `out_len` and `out_changed` must be non-null; `req.out_buf` must be writable for `req.out_cap` bytes if non-null.
 unsafe fn scrub_utf8_into_buf(
     input: &str,
@@ -306,13 +326,10 @@ unsafe fn scrub_utf8_into_buf(
     out_len: *mut u32,
     out_changed: *mut u8,
 ) -> Result<(), VnStatus> {
-    let cap = usize::try_from(req.out_cap).unwrap_or(0);
+    // SAFETY: `disjoint_out_slice_mut` validates disjointness and caller guarantees writable `out_buf`.
+    let mut out_opt = unsafe { disjoint_out_slice_mut(input, req)? };
     let mut required = 0usize;
     let mut cursor = 0usize;
-    let mut out_opt = (!req.out_buf.is_null() && cap > 0).then(|| {
-        // SAFETY: Caller provides `req.out_buf` writable for `cap` bytes.
-        unsafe { slice::from_raw_parts_mut(req.out_buf, cap) }
-    });
     let changed = scrub_chunks(input, |chunk| {
         let src = chunk.as_bytes();
         let end = required.saturating_add(src.len());
@@ -339,7 +356,7 @@ unsafe fn scrub_utf8_into_buf(
 }
 
 /// Protects a UTF-8 secret via Win32 DPAPI into `"enc:<base64>"` UTF-8 bytes.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_dpapi_protect_utf8(
     req: *const VnBufferTransformRequest,
     out_len: *mut u32,
@@ -362,7 +379,7 @@ pub extern "system" fn vn_sec_dpapi_protect_utf8(
 }
 
 /// Unprotects UTF-8 `"enc:<base64>"` via Win32 DPAPI into zeroized plaintext buffer.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_dpapi_unprotect_utf8(
     req: *const VnBufferTransformRequest,
     out_len: *mut u32,
@@ -385,7 +402,7 @@ pub extern "system" fn vn_sec_dpapi_unprotect_utf8(
 }
 
 /// Creates a [`RuntimeLogEngine`] session handle in the loader-lock-safe [`ImmortalRegistry`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_log_create(
     req: *const VnRuntimeLogCreateRequest,
     out_handle: *mut i64,
@@ -413,7 +430,7 @@ pub extern "system" fn vn_log_create(
 }
 
 /// Flushes and shuts down a [`RuntimeLogEngine`] handle up to `timeout_ms`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_log_destroy(handle: i64, timeout_ms: u32) -> i32 {
     ffi_guard(|| {
         let Some(engine) = LOG_REGISTRY.acquire(handle) else {
@@ -425,7 +442,7 @@ pub extern "system" fn vn_log_destroy(handle: i64, timeout_ms: u32) -> i32 {
 }
 
 /// Scrubs and enqueues a runtime log entry, optionally returning the scrubbed UTF-8 message.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_log_write(
     handle: i64,
     req: *const VnRuntimeLogWriteRequest,
@@ -474,7 +491,7 @@ pub extern "system" fn vn_log_write(
 }
 
 /// Flushes pending runtime log entries up to `timeout_ms`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_log_flush(handle: i64, timeout_ms: u32) -> i32 {
     ffi_guard(|| {
         let Some(engine) = LOG_REGISTRY.acquire(handle) else {
@@ -485,7 +502,7 @@ pub extern "system" fn vn_log_flush(handle: i64, timeout_ms: u32) -> i32 {
 }
 
 /// Updates the runtime log minimum level and disk capture flag.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_log_set_level(handle: i64, min_level: i32, disk_enabled: u8) -> i32 {
     ffi_guard(|| {
         let Some(engine) = LOG_REGISTRY.acquire(handle) else {
@@ -498,7 +515,7 @@ pub extern "system" fn vn_log_set_level(handle: i64, min_level: i32, disk_enable
 }
 
 /// Clears runtime log files and optional crash log files safely on the writer thread.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_log_clear(
     handle: i64,
     crash_path_utf8: *const u8,
@@ -516,7 +533,7 @@ pub extern "system" fn vn_log_clear(
 }
 
 /// Lock-free diagnostic capture rate limiter (`<= 32` entries/sec).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_diagnostic_log_try_capture(
     state_window_and_count: *mut i64,
     tick_count_ms: i64,
@@ -540,7 +557,7 @@ pub extern "system" fn vn_diagnostic_log_try_capture(
 }
 
 /// Redacts a crash report, optionally writes it to disk (rotating over `2 MiB`), and returns owned UTF-8.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_crash_reporter_write_utf8(
     req: *const VnCrashReportWriteRequest,
     out_scrubbed_report: *mut VnOwnedBytes,
@@ -564,7 +581,7 @@ pub extern "system" fn vn_crash_reporter_write_utf8(
 }
 
 /// Checks `<file_path>:Zone.Identifier` ADS for untrusted origin URLs.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_integrity_check_origin_utf8(
     file_path_utf8: *const u8,
     path_len: u32,
@@ -593,7 +610,7 @@ pub extern "system" fn vn_sec_integrity_check_origin_utf8(
 }
 
 /// Streams a file and writes its 64-char lowercase hex SHA-256 into `req.out_buf`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_integrity_sha256_file_utf8(
     req: *const VnBufferTransformRequest,
     out_len: *mut u32,
@@ -615,7 +632,7 @@ pub extern "system" fn vn_sec_integrity_sha256_file_utf8(
 }
 
 /// Creates a [`LocaleService`] handle from optional JSON config (`{"externalDirs":[...]}`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_create(
     config_json: *const u8,
     json_len: u32,
@@ -640,7 +657,7 @@ pub extern "system" fn vn_locale_create(
 }
 
 /// Destroys a [`LocaleService`] handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if LOCALE_REGISTRY.remove(handle) {
@@ -652,7 +669,7 @@ pub extern "system" fn vn_locale_destroy(handle: i64) -> i32 {
 }
 
 /// Switches the active language (evicting inactive locales) and returns the resolved culture tag.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_set_language(
     handle: i64,
     lang_utf8: *const u8,
@@ -676,7 +693,7 @@ pub extern "system" fn vn_locale_set_language(
 }
 
 /// Looks up a localized string by UTF-8 key (`in_ptr`/`in_len`) into caller buffer (`out_buf`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_get(
     handle: i64,
     req: *const VnBufferTransformRequest,
@@ -703,7 +720,7 @@ pub extern "system" fn vn_locale_get(
 }
 
 /// Returns available languages as a JSON array (`[{"code":"en","name":"English"},...]`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_available_languages(
     handle: i64,
     out_json: *mut VnOwnedBytes,
@@ -724,7 +741,7 @@ pub extern "system" fn vn_locale_available_languages(
 }
 
 /// Finds all cross-language translations matching `text_utf8` as a JSON string array.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_find_translations(
     handle: i64,
     text_utf8: *const u8,
@@ -749,7 +766,7 @@ pub extern "system" fn vn_locale_find_translations(
 }
 
 /// Drops the cached reverse translation index; the next lookup rebuilds it.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_release_translation_index(handle: i64) -> i32 {
     ffi_guard(|| {
         let Some(service) = LOCALE_REGISTRY.acquire(handle) else {
@@ -761,7 +778,7 @@ pub extern "system" fn vn_locale_release_translation_index(handle: i64) -> i32 {
 }
 
 /// Coarse UNC detection (`file://localhost/...` returns `1` matching `path-unc-cases.json`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_local_path_is_unc_utf8(
     path_utf8: *const u8,
     path_len: u32,
@@ -784,7 +801,7 @@ pub extern "system" fn vn_sec_local_path_is_unc_utf8(
 }
 
 /// Safely deletes a file, directory tree, or shortcut directory with Win32 reparse-point checks.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_safe_delete_path_utf8(req: *const VnSafeDeleteRequest) -> i32 {
     ffi_guard(|| {
         // SAFETY: `req` validated inside `read_req`.
@@ -805,7 +822,7 @@ pub extern "system" fn vn_sec_safe_delete_path_utf8(req: *const VnSafeDeleteRequ
 }
 
 /// Validates an outbound URL against `SafeLauncher`'s allowlist.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_safe_launcher_validate_url_utf8(
     url_utf8: *const u8,
     url_len: u32,
@@ -834,7 +851,7 @@ pub extern "system" fn vn_sec_safe_launcher_validate_url_utf8(
 }
 
 /// Migrates legacy `VNotch` local data into `V-Notch` under `local_app_data_utf8` (or `%LOCALAPPDATA%` when empty).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_app_paths_migrate_legacy_utf8(
     local_app_data_utf8: *const u8,
     len: u32,
@@ -854,7 +871,7 @@ pub extern "system" fn vn_sec_app_paths_migrate_legacy_utf8(
 }
 
 /// Resolves the canonical application version string into `req.out_buf`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_app_version_resolve_utf8(
     req: *const VnAppVersionResolveRequest,
     out_len: *mut u32,
@@ -885,7 +902,7 @@ pub extern "system" fn vn_sec_app_version_resolve_utf8(
 }
 
 /// Protects arbitrary binary bytes via Win32 DPAPI into [`VnOwnedBytes`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_dpapi_protect_bytes(
     req: *const VnBufferTransformRequest,
     out_bytes: *mut VnOwnedBytes,
@@ -911,7 +928,7 @@ pub extern "system" fn vn_sec_dpapi_protect_bytes(
 }
 
 /// Unprotects arbitrary DPAPI ciphertext bytes into [`VnOwnedBytes`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_dpapi_unprotect_bytes(
     req: *const VnBufferTransformRequest,
     out_bytes: *mut VnOwnedBytes,
@@ -937,7 +954,7 @@ pub extern "system" fn vn_sec_dpapi_unprotect_bytes(
 }
 
 /// Parses `Zone.Identifier` content into UTF-8 JSON (`{"zoneId": i32, "hostUrl": Option<String>, "referrerUrl": Option<String>}`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_integrity_parse_zone_utf8(
     content_utf8: *const u8,
     content_len: u32,
@@ -958,7 +975,7 @@ pub extern "system" fn vn_sec_integrity_parse_zone_utf8(
 }
 
 /// Evaluates an integrity URL/host policy (`mode: 0..=3`) for UTF-8 input.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_integrity_eval_url_utf8(
     req: *const VnUrlEvalRequest,
     out_allowed: *mut u8,
@@ -981,7 +998,7 @@ pub extern "system" fn vn_sec_integrity_eval_url_utf8(
 }
 
 /// Discovers and merges external locale JSON files from `dir_utf8` into an existing [`LocaleService`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_discover_dir_utf8(
     handle: i64,
     dir_utf8: *const u8,
@@ -1000,7 +1017,7 @@ pub extern "system" fn vn_locale_discover_dir_utf8(
 }
 
 /// Returns a JSON array of all registered localization keys for `lang_utf8`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_keys_utf8(
     handle: i64,
     lang_utf8: *const u8,
@@ -1025,7 +1042,7 @@ pub extern "system" fn vn_locale_keys_utf8(
 }
 
 /// Resolves a language tag case-insensitively to its canonical registered code (`"en"` fallback).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_locale_canonical_language_utf8(
     handle: i64,
     lang_utf8: *const u8,
@@ -1048,7 +1065,7 @@ pub extern "system" fn vn_locale_canonical_language_utf8(
 }
 
 /// Validates safe-deletion eligibility and target metadata (`1=valid, 2=blocked_reparse, 4=exists, 8=is_dir`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_safe_delete_validate_utf8(
     req: *const VnSafeDeleteValidateRequest,
     out_flags: *mut u32,
@@ -1079,7 +1096,7 @@ pub extern "system" fn vn_sec_safe_delete_validate_utf8(
 }
 
 /// Checks whether two Windows paths overlap (case-insensitive normalized comparison).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_safe_delete_paths_overlap_utf8(
     req: *const VnPathsOverlapRequest,
     out_overlaps: *mut u8,
@@ -1103,7 +1120,7 @@ pub extern "system" fn vn_sec_safe_delete_paths_overlap_utf8(
 }
 
 /// Checks whether a Windows `dwReserved0` reparse tag is blocked for deletion (`!= OneDrive/cloud placeholder`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_safe_delete_is_blocked_reparse_tag(
     tag: u32,
     out_blocked: *mut u8,
@@ -1119,7 +1136,7 @@ pub extern "system" fn vn_sec_safe_delete_is_blocked_reparse_tag(
 }
 
 /// Checks whether `path_utf8` denotes a Windows drive root or UNC share root.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_safe_delete_is_drive_root_utf8(
     path_utf8: *const u8,
     path_len: u32,
@@ -1140,7 +1157,7 @@ pub extern "system" fn vn_sec_safe_delete_is_drive_root_utf8(
 }
 
 /// Formats elapsed seconds into a canonical owned UTF-8 uptime string (`ABI 2.2` counterpart of `vn_crash_reporter_format_duration`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_crash_reporter_format_duration_utf8(
     seconds: f64,
     out_utf8: *mut VnOwnedBytes,
@@ -1156,7 +1173,7 @@ pub extern "system" fn vn_crash_reporter_format_duration_utf8(
 }
 
 /// Returns non-zero in `out_forward` when `level` (`Warn`/`Error`) should be forwarded to crash logs.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_runtime_log_should_forward(level: u32, out_forward: *mut u8) -> i32 {
     ffi_guard(|| {
         if out_forward.is_null() {
@@ -1173,7 +1190,7 @@ pub extern "system" fn vn_runtime_log_should_forward(level: u32, out_forward: *m
 }
 
 /// Creates a streaming [`StreamingSha256`] handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_sha256_create(out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         if !is_valid_out_ptr(out_handle) {
@@ -1191,7 +1208,7 @@ pub extern "system" fn vn_sec_sha256_create(out_handle: *mut i64) -> i32 {
 }
 
 /// Feeds `data_len` bytes into an open [`StreamingSha256`] handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_sha256_update(
     handle: i64,
     data_ptr: *const u8,
@@ -1208,7 +1225,7 @@ pub extern "system" fn vn_sec_sha256_update(
 }
 
 /// Finalizes an open [`StreamingSha256`] handle into a 64-char lowercase hex [`VnOwnedBytes`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_sha256_finish_hex(handle: i64, out_utf8: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
         if !is_valid_out_ptr(out_utf8) {
@@ -1225,7 +1242,7 @@ pub extern "system" fn vn_sec_sha256_finish_hex(handle: i64, out_utf8: *mut VnOw
 }
 
 /// Destroys a [`StreamingSha256`] handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sec_sha256_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if SHA256_REGISTRY.remove(handle) {

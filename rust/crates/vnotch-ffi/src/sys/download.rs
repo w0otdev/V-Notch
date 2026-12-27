@@ -28,21 +28,50 @@ pub struct DownloadRequest {
 }
 
 impl DownloadRequest {
-    /// Creates a bounded HTTP(S) download.
-    ///
-    /// # Errors
-    /// Rejects credentials, non-HTTP URLs, zero budgets and excessive limits.
-    pub fn new(config: DownloadConfig) -> Result<Self, VnCoreError> {
-        let url = reqwest::Url::parse(&config.url)
-            .map_err(|_| VnCoreError::InvalidArg("invalid download URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
+    fn validate_common(url: &reqwest::Url, config: &DownloadConfig) -> Result<(), VnCoreError> {
+        if !url.username().is_empty()
             || url.password().is_some()
             || !(1..=16 * 1024 * 1024).contains(&config.max_bytes)
             || !(1..=60_000).contains(&config.timeout_ms)
         {
             return Err(VnCoreError::InvalidArg("invalid download limits or URL"));
         }
+        Ok(())
+    }
+
+    /// Creates a bounded HTTPS download.
+    ///
+    /// # Errors
+    /// Rejects non-HTTPS URLs, credentials, zero budgets and excessive limits.
+    pub fn new(config: DownloadConfig) -> Result<Self, VnCoreError> {
+        let url = reqwest::Url::parse(&config.url)
+            .map_err(|_| VnCoreError::InvalidArg("invalid download URL"))?;
+        if url.scheme() != "https" {
+            return Err(VnCoreError::InvalidArg("download URL must use https"));
+        }
+        Self::validate_common(&url, &config)?;
+        let (cancel, _) = watch::channel(false);
+        Ok(Self {
+            config,
+            cancel,
+            started: AtomicBool::new(false),
+        })
+    }
+
+    /// Creates a bounded loopback HTTP download for in-process test fixtures only.
+    ///
+    /// # Errors
+    /// Rejects non-loopback hosts, non-HTTP schemes, credentials, and invalid limits.
+    #[doc(hidden)]
+    pub fn new_http_loopback_for_test(config: DownloadConfig) -> Result<Self, VnCoreError> {
+        let url = reqwest::Url::parse(&config.url)
+            .map_err(|_| VnCoreError::InvalidArg("invalid download URL"))?;
+        if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
+            return Err(VnCoreError::InvalidArg(
+                "test loopback download requires http://127.0.0.1",
+            ));
+        }
+        Self::validate_common(&url, &config)?;
         let (cancel, _) = watch::channel(false);
         Ok(Self {
             config,

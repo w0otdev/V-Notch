@@ -1,91 +1,59 @@
 """Reuse successful CI jobs only for identical inputs, runner image and UTC day."""
 
 import argparse
-from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import urllib.request
 
 
 JOB_NAMES = {
     "native": "Build tested native artifact",
-    "sast": "CodeQL security analysis (csharp)",
     "desktop": "Desktop integration tests",
     "validation": "Windows validation",
-    **{f"windows-{i}": f"Windows tests (shard {i}/4)" for i in range(4)},
 }
 OUTPUTS = {
-    "native": ["rust/target/release/vnotch_rust.dll", "rust/target/release/vnotch-uninstall.exe",
-               "artifacts/native-hooks/vnotch_rust.dll"],
-    "sast": ["artifacts/codeql/*.sarif"],
-    "desktop": ["artifacts/desktop-test-results/**/*.trx"],
+    "native": [
+        "rust/target/release/V-Notch.exe",
+        "rust/target/release/vnotch-uninstall.exe",
+    ],
+    "desktop": ["artifacts/desktop-test-results/desktop-integration.json"],
     "validation": ["artifacts/package-audit.json"],
-    **{f"windows-{i}": ["TestResults/Coverage/**/*.cobertura.xml", "TestResults/Coverage/**/*.trx"]
-       for i in range(4)},
 }
-OUTPUTS["windows-1"] += [f"artifacts/architecture-scale/{kind}-{size}.json"
-                         for kind in ("scale", "ui") for size in (100, 1000)]
+NON_NATIVE_PATHS = {
+    "V-Notch-Setup.nsi",
+    "README.md",
+    "README_VI.md",
+    "CONTRIBUTING.md",
+    "GLOBAL_RELEASE_AUDIT.md",
+    "DEVOPS_PIPELINE_AUDIT.md",
+}
 
 
-def shard_for(class_name):
-    # Must match Invoke-TestShard.ps1: SHA256, little-endian UInt32, four shards.
-    return int.from_bytes(hashlib.sha256(class_name.encode()).digest()[:4], "little") % 4
-
-
-def test_owners(sources):
-    """Only isolate ordinary, self-contained test classes; ambiguous files are shared."""
-    references = Counter(word for source in sources.values()
-                         for word in set(re.findall(r"\b[A-Za-z_]\w*\b", source)))
-    owners = {}
-    for path, source in sources.items():
-        namespace = re.search(r"^namespace\s+([\w.]+)\s*;", source, re.M)
-        declarations = re.findall(
-            r"^(?:public|internal)\s+(?:(?:sealed|abstract|partial|static)\s+)*"
-            r"(class|struct|record|interface|enum)\s+(\w+)([^\r\n]*)", source, re.M)
-        if not namespace or len(declarations) != 1:
-            continue
-        kind, name, tail = declarations[0]
-        if kind != "class" or references[name] != 1 or "<" in tail:
-            continue
-        # Nested test classes have their own fully qualified names and shard assignment.
-        if len(re.findall(r"\b(?:class|record|struct|interface|enum)\s+\w+", source)) != 1:
-            continue
-        if ":" in tail and any(base.strip() not in ("IDisposable", "IAsyncLifetime")
-                               for base in tail.split(":", 1)[1].strip(" { ").split(",")):
-            continue
-        if not re.search(r"\[\s*(?:Fact|Theory)\b", source):
-            continue
-        jobs = {f"windows-{shard_for(namespace[1] + '.' + name)}"}
-        # A class can also participate in separately filtered test phases.
-        for category, job in (("DesktopIntegration", "desktop"), ("Performance", "windows-0"),
-                              ("ArchitectureScale", "windows-1")):
-            if category in source:
-                jobs.add(job)
-        owners[path] = jobs
-    return owners
-
-
-def relevant(kind, path, owners):
+def relevant(kind, path):
     # Pipeline, build metadata, fixtures and unknown files always invalidate results.
     if kind == "native":
-        if path.startswith(("rust/", "Tools/TranslationRuntime/", ".github/")):
+        if path.startswith((
+            "rust/",
+            "Tools/TranslationRuntime/",
+            "Locales/",
+            "Assets/",
+            "Security/",
+            "Tests/golden/",
+            ".github/",
+        )):
             return True
-        # Native validation consumes locales, golden fixtures and the embedded PS bridge,
-        # but not managed C#/XAML. Keep all other inputs, including project/lock files.
-        return not path.endswith((".cs", ".xaml"))
-    if kind == "desktop" or kind.startswith("windows-"):
-        return path not in owners or kind in owners[path]
+        if path in NON_NATIVE_PATHS or (path.startswith("Tests/") and path.endswith(".ps1")):
+            return False
+        return True
     return True
 
 
-def fingerprint(kind, entries, sources, environment):
-    owners = test_owners(sources)
-    inputs = sorted((path, identity) for path, identity in entries.items() if relevant(kind, path, owners))
+def fingerprint(kind, entries, environment):
+    inputs = sorted((path, identity) for path, identity in entries.items() if relevant(kind, path))
     data = json.dumps([kind, environment, inputs], sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(data).hexdigest()
 
@@ -98,9 +66,7 @@ def tracked_inputs(root):
         if item:
             identity, path = item.decode("utf-8").split("\t", 1)
             entries[path] = identity
-    sources = {path: (root / path).read_text(encoding="utf-8-sig") for path in entries
-               if path.startswith("Tests/") and path.endswith(".cs")}
-    return entries, sources
+    return entries
 
 
 def enabled(env):
@@ -133,7 +99,7 @@ def artifact_files(root, kind):
 
 
 def clear_outputs(root, kind):
-    # A rejected/partial cache must not contaminate newly collected coverage or evidence.
+    # A rejected/partial cache must not contaminate newly collected evidence.
     for pattern in OUTPUTS[kind]:
         for path in root.glob(pattern):
             if not path.resolve().is_relative_to(root.resolve()):
@@ -213,8 +179,8 @@ def main():
         context = {name: env.get(name, "") for name in
                    ("GITHUB_REPOSITORY", "GITHUB_REF", "RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion")}
         context["utc_day"] = datetime.now(timezone.utc).date().isoformat()
-        entries, sources = tracked_inputs(root)
-        output("key", "ci-success-v1-" + fingerprint(args.kind, entries, sources, context))
+        entries = tracked_inputs(root)
+        output("key", "ci-success-v2-" + fingerprint(args.kind, entries, context))
         return
     key = env["CI_REUSE_KEY"]
     proof_file = proof_path(root, args.kind)
