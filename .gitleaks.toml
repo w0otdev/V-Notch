@@ -45,6 +45,13 @@ regexTarget = "secret"
 regexes = ['^(?:AIza)SyTest_Key-0123456789$']
 
 [[allowlists]]
+description = "Synthetic inspector log hub scrubber test fixture"
+condition = "AND"
+paths = ['(^|/)rust/crates/vnotch-app/src/inspector\.rs$']
+regexTarget = "secret"
+regexes = ['^(?:sk-proj)-TestKey1234567890$']
+
+[[allowlists]]
 description = "Synthetic crash reporter scrubber test fixture"
 condition = "AND"
 paths = ['(^|/)rust/crates/vnotch-core/src/log/crash_reporter\.rs$']
