@@ -1854,6 +1854,9 @@ mod tests {
             w!(""),
         )?;
         let mut host = create_preview(hwnd, view, preferences, true)?;
+        assert!(!host.reduced_motion);
+        assert!(!host.refresh_motion());
+        assert!(!host.reduced_motion);
         let (top, extra) = if island { (8.0, 3.5) } else { (0.0, 0.0) };
         let left = (f64::from(crate::render::WIDTH)
             - crate::render::media_content_width(&frame, &host.view))
@@ -3974,6 +3977,10 @@ fn system_reduces_motion() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
+    // Keep unit tests and deterministic probes independent of headless Windows Server SPI defaults.
+    if cfg!(test) || std::env::var_os("VNOTCH_MAINVIEW_PROBE").is_some() {
+        return false;
+    }
     let mut enabled = 1_i32;
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the supplied address.
     let success = unsafe {
