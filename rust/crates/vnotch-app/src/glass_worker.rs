@@ -25,6 +25,14 @@ pub struct Request {
 }
 
 impl Request {
+    pub(crate) fn same_render_inputs(&self, other: &Self) -> bool {
+        self.plan == other.plan
+            && self.config == other.config
+            && self.input == other.input
+            && self.expansion.to_bits() == other.expansion.to_bits()
+            && self.invisible_mode == other.invisible_mode
+    }
+
     // Expansion modulates the light, but must not invalidate every in-flight
     // frame like applying a different material would.
     pub(super) fn lighting(&self) -> LiquidGlassConfig {
@@ -64,18 +72,31 @@ pub(crate) struct Pipeline {
     previous: Vec<u32>,
 }
 
+fn trim_oversized_vec<T>(buf: &mut Vec<T>, min_elements: usize) {
+    let target = buf.len().max(min_elements);
+    if buf.capacity() > target.saturating_mul(4) {
+        buf.shrink_to(target.saturating_mul(2));
+    }
+}
+
 impl Pipeline {
     fn record_processed(&mut self, request: &Request, source: &[u32], same_pixels: bool) {
         if !same_pixels {
             self.previous.clear();
             self.previous.extend_from_slice(source);
+            trim_oversized_vec(&mut self.previous, 65_536);
         }
         self.last = Some(request.clone());
     }
 
     pub(crate) fn process(&mut self, request: &Request, source: &[u32]) -> Result<Option<Plate>> {
         let same_pixels = self.previous == source;
-        if same_pixels && self.last.as_ref() == Some(request) {
+        if same_pixels
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|prev| prev.same_render_inputs(request))
+        {
             return Ok(None);
         }
         let config = &request.config;
@@ -292,6 +313,7 @@ impl MagnifierCapture {
             return false;
         };
         self.bytes.resize(byte_len, 0);
+        trim_oversized_vec(&mut self.bytes, 262_144);
         if self
             .source
             .as_ref()
@@ -353,6 +375,7 @@ impl Capture {
             "Liquid Glass GPU unavailable, using CPU: {error}"
         ));
         self.pipeline.gpu = None;
+        self.pipeline.last = None;
         let delay = self.retry_gpu_secs.clamp(5, 60);
         self.retry_gpu = Some(Instant::now() + Duration::from_secs(delay));
         self.retry_gpu_secs = next_gpu_retry_secs(delay);
@@ -373,9 +396,14 @@ impl Capture {
         if self.gpu_backed_off() {
             return None;
         }
+        let force = !self
+            .pipeline
+            .last
+            .as_ref()
+            .is_some_and(|prev| prev.same_render_inputs(request));
         match self
             .ensure_gpu()
-            .and_then(|gpu| gpu.render_desktop(request))
+            .and_then(|gpu| gpu.render_desktop(request, force))
         {
             Ok(Some(pixels)) => {
                 self.note_gpu_success();
@@ -399,9 +427,14 @@ impl Capture {
         if self.gpu_backed_off() {
             return None;
         }
+        let force = !self
+            .pipeline
+            .last
+            .as_ref()
+            .is_some_and(|prev| prev.same_render_inputs(request));
         match self
             .ensure_gpu()
-            .and_then(|gpu| gpu.render_windows(request))
+            .and_then(|gpu| gpu.render_windows(request, force))
         {
             Ok(WindowGpuOutcome::Ready(pixels)) => {
                 self.note_gpu_success();
@@ -461,7 +494,11 @@ impl Capture {
         self.publication != 0
             && self.captured_source == Some(request.plan.source)
             && self.pixels.len() == expected
-            && self.pipeline.last.as_ref() != Some(request)
+            && !self
+                .pipeline
+                .last
+                .as_ref()
+                .is_some_and(|prev| prev.same_render_inputs(request))
     }
 
     fn try_gpu_direct(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
@@ -490,6 +527,7 @@ impl Capture {
             return self.process(request);
         }
         self.pixels.resize(expected, 0);
+        trim_oversized_vec(&mut self.pixels, 65_536);
         let wait_ms = if self.publication == 0 { 16 } else { 2 };
         match backdrop_composite::composite_frame(
             request.plan.source,
@@ -849,5 +887,26 @@ mod tests {
         mag.record_miss();
         assert!(!mag.ready);
         assert!(mag.retry_at.is_some());
+    }
+
+    #[test]
+    fn same_render_inputs_ignores_interval_but_detects_material_and_expansion() -> Result<()> {
+        let base = request()?;
+        let mut same = base.clone();
+        same.interval_ms = 1000.0 / 144.0;
+        assert!(base.same_render_inputs(&same));
+
+        let mut expanded = base.clone();
+        expanded.expansion = 0.25;
+        assert!(!base.same_render_inputs(&expanded));
+
+        let mut opacity = base.clone();
+        opacity.config.opacity = 0.6;
+        assert!(!base.same_render_inputs(&opacity));
+
+        let mut invisible = base.clone();
+        invisible.invisible_mode = true;
+        assert!(!base.same_render_inputs(&invisible));
+        Ok(())
     }
 }

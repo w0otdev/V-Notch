@@ -431,6 +431,49 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn enhance_lut_and_row_filter_menu_match_scalar_bit_for_bit() {
+        let mut label = Label {
+            alpha: (0_u8..=255).collect(),
+            width: 16,
+            left: 0.0,
+            top: 0.0,
+            advance: 16.0,
+            baseline: 12.0,
+        };
+        let expected_enhance: Vec<u8> = label
+            .alpha
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s);
+                crate::render::byte(v + 0.2 * v * (1.0 - v / 255.0))
+            })
+            .collect();
+        label.enhance();
+        assert_eq!(label.alpha, expected_enhance);
+
+        let src: Vec<u8> = (0_u8..=255).collect();
+        let width = 16;
+        let expected_menu: Vec<u8> = src
+            .iter()
+            .enumerate()
+            .map(|(i, sample)| {
+                let center = f64::from(*sample);
+                let left = if i % width == 0 { 0 } else { src[i - 1] };
+                let right = if (i + 1) % width == 0 { 0 } else { src[i + 1] };
+                let above = i.checked_sub(width).map_or(0, |j| src[j]);
+                let below = src.get(i + width).copied().unwrap_or_default();
+                let x = f64::from(left) + f64::from(right);
+                let y = f64::from(above) + f64::from(below);
+                let coverage = 0.66 * center + 0.10 * x + 0.07 * y;
+                crate::render::byte(coverage + 0.37 * coverage * (1.0 - coverage / 255.0))
+            })
+            .collect();
+        label.alpha = src;
+        label.filter_menu();
+        assert_eq!(label.alpha, expected_menu);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -464,35 +507,46 @@ impl Label {
 
     fn enhance(&mut self) {
         // Animated grayscale text in WPF has higher midtone coverage.
+        static LUT: OnceLock<[u8; 256]> = OnceLock::new();
+        let lut = LUT.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let value = f64::from(u8::try_from(i).unwrap_or(255));
+                crate::render::byte(value + 0.2 * value * (1.0 - value / 255.0))
+            })
+        });
         for sample in &mut self.alpha {
-            let value = f64::from(*sample);
-            *sample = crate::render::byte(value + 0.2 * value * (1.0 - value / 255.0));
+            *sample = lut[usize::from(*sample)];
         }
     }
 
     fn filter_menu(&mut self) {
+        let width = self.width;
         let source = &self.alpha;
+        if width == 0 || source.is_empty() {
+            return;
+        }
+        let rows = source.len() / width;
         let mut mask = Vec::with_capacity(source.len());
-        for (i, sample) in source.iter().enumerate() {
-            let center = f64::from(*sample);
-            let left = if i % self.width == 0 {
-                0
-            } else {
-                source[i - 1]
-            };
-            let right = if (i + 1) % self.width == 0 {
-                0
-            } else {
-                source[i + 1]
-            };
-            let above = i.checked_sub(self.width).map_or(0, |j| source[j]);
-            let below = source.get(i + self.width).copied().unwrap_or_default();
-            let x = f64::from(left) + f64::from(right);
-            let y = f64::from(above) + f64::from(below);
-            let coverage = 0.66 * center + 0.10 * x + 0.07 * y;
-            mask.push(crate::render::byte(
-                coverage + 0.37 * coverage * (1.0 - coverage / 255.0),
-            ));
+        for r in 0..rows {
+            let row_start = r * width;
+            let row = &source[row_start..row_start + width];
+            let prev = r
+                .checked_sub(1)
+                .map(|pr| &source[pr * width..pr * width + width]);
+            let next = (r + 1 < rows).then(|| &source[(r + 1) * width..(r + 2) * width]);
+            for col in 0..width {
+                let center = f64::from(row[col]);
+                let left = if col == 0 { 0 } else { row[col - 1] };
+                let right = if col + 1 == width { 0 } else { row[col + 1] };
+                let above = prev.map_or(0, |p| p[col]);
+                let below = next.map_or(0, |n| n[col]);
+                let x = f64::from(left) + f64::from(right);
+                let y = f64::from(above) + f64::from(below);
+                let coverage = 0.66 * center + 0.10 * x + 0.07 * y;
+                mask.push(crate::render::byte(
+                    coverage + 0.37 * coverage * (1.0 - coverage / 255.0),
+                ));
+            }
         }
         self.alpha = mask;
     }
@@ -552,7 +606,9 @@ const LABELS_PER_BUCKET_CAP: usize = 384;
 const PROJECTED_CACHE_CAP: usize = 32;
 
 struct BoundedMap<K, V> {
-    entries: HashMap<K, V>,
+    entries: HashMap<K, usize>,
+    values: Vec<Option<V>>,
+    free: Vec<usize>,
     order: VecDeque<K>,
     limit: usize,
 }
@@ -564,9 +620,27 @@ where
     fn new(limit: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            values: Vec::new(),
+            free: Vec::new(),
             order: VecDeque::new(),
             limit,
         }
+    }
+
+    fn index_of<Q>(&self, key: &Q) -> Option<usize>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.entries.get(key).copied()
+    }
+
+    fn get_by_index(&self, idx: usize) -> Option<&V> {
+        self.values.get(idx).and_then(Option::as_ref)
+    }
+
+    fn get_by_index_mut(&mut self, idx: usize) -> Option<&mut V> {
+        self.values.get_mut(idx).and_then(Option::as_mut)
     }
 
     fn get<Q>(&self, key: &Q) -> Option<&V>
@@ -574,17 +648,10 @@ where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        self.entries.get(key)
+        self.index_of(key).and_then(|idx| self.get_by_index(idx))
     }
 
-    fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
-    {
-        self.entries.get_mut(key)
-    }
-
+    #[cfg(test)]
     fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -593,23 +660,43 @@ where
         self.entries.contains_key(key)
     }
 
-    fn insert(&mut self, key: K, value: V) {
-        if let Some(slot) = self.entries.get_mut(&key) {
-            *slot = value;
-            return;
+    fn insert_returning_index(&mut self, key: K, value: V) -> usize {
+        if let Some(&idx) = self.entries.get(&key) {
+            if let Some(slot) = self.values.get_mut(idx) {
+                *slot = Some(value);
+            }
+            return idx;
         }
         while self.entries.len() >= self.limit {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if let Some(old_idx) = self.entries.remove(&oldest) {
+                if let Some(slot) = self.values.get_mut(old_idx) {
+                    *slot = None;
+                }
+                self.free.push(old_idx);
+            }
         }
+        let idx = self.free.pop().unwrap_or_else(|| {
+            let next = self.values.len();
+            self.values.push(None);
+            next
+        });
+        self.values[idx] = Some(value);
         self.order.push_back(key.clone());
-        self.entries.insert(key, value);
+        self.entries.insert(key, idx);
+        idx
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let _ = self.insert_returning_index(key, value);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.values.clear();
+        self.free.clear();
         self.order.clear();
     }
 
@@ -766,6 +853,7 @@ pub struct Font {
     scratch: ShapingScratch,
     wrap_line_buf: String,
     wrap_candidate_buf: String,
+    trim_buf: String,
 }
 
 impl Font {
@@ -803,6 +891,7 @@ impl Font {
             scratch: ShapingScratch::default(),
             wrap_line_buf: String::new(),
             wrap_candidate_buf: String::new(),
+            trim_buf: String::new(),
         }
     }
 
@@ -894,7 +983,23 @@ impl Font {
             scratch: ShapingScratch::default(),
             wrap_line_buf: String::new(),
             wrap_candidate_buf: String::new(),
+            trim_buf: String::new(),
         })
+    }
+
+    pub(crate) fn trim_scratch(&mut self) {
+        if self.wrap_line_buf.capacity() > 1024 {
+            self.wrap_line_buf = String::new();
+        }
+        if self.wrap_candidate_buf.capacity() > 1024 {
+            self.wrap_candidate_buf = String::new();
+        }
+        if self.trim_buf.capacity() > 512 {
+            self.trim_buf = String::new();
+        }
+        if self.scratch.glyph_indices.capacity() > 512 {
+            self.scratch = ShapingScratch::default();
+        }
     }
 
     fn fallback_family(&self) -> Result<Rc<fallback::Family>> {
@@ -1170,13 +1275,21 @@ impl Font {
         self.positioned(text, size, if half_pixel { 0.5 } else { 0.0 })
     }
 
-    pub fn positioned(&mut self, text: &str, size: f32, offset: f32) -> Result<&Label> {
+    fn positioned_index(&mut self, text: &str, size: f32, offset: f32) -> Result<(usize, usize)> {
         let key = (size.to_bits(), offset.to_bits());
-        if !self
+        let bucket_idx = if let Some(idx) = self.cache.index_of(&key) {
+            idx
+        } else {
+            self.cache
+                .insert_returning_index(key, BoundedMap::new(LABELS_PER_BUCKET_CAP))
+        };
+        let label_idx = if let Some(idx) = self
             .cache
-            .get(&key)
-            .is_some_and(|labels| labels.contains_key(text))
+            .get_by_index(bucket_idx)
+            .and_then(|labels| labels.index_of(text))
         {
+            idx
+        } else {
             let mut label = self.rasterize(text, size * self.scale, offset)?;
             if self.mirrored_parent {
                 label.mirror_glyphs()?;
@@ -1190,18 +1303,107 @@ impl Font {
                 label.enhance();
             }
             // Viewbox scaling can generate many distinct fractional em sizes; evict oldest only.
-            if !self.cache.contains_key(&key) {
-                self.cache
-                    .insert(key, BoundedMap::new(LABELS_PER_BUCKET_CAP));
-            }
-            if let Some(labels) = self.cache.get_mut(&key) {
-                labels.insert(text.to_owned(), label);
+            self.cache
+                .get_by_index_mut(bucket_idx)
+                .ok_or("missing label bucket")?
+                .insert_returning_index(text.to_owned(), label)
+        };
+        Ok((bucket_idx, label_idx))
+    }
+
+    fn label_by_index(&self, (bucket_idx, label_idx): (usize, usize)) -> Result<&Label> {
+        self.cache
+            .get_by_index(bucket_idx)
+            .and_then(|labels| labels.get_by_index(label_idx))
+            .ok_or_else(|| "missing cached label".into())
+    }
+
+    pub fn positioned(&mut self, text: &str, size: f32, offset: f32) -> Result<&Label> {
+        let indices = self.positioned_index(text, size, offset)?;
+        self.label_by_index(indices)
+    }
+
+    fn trim_overflow_into(
+        &mut self,
+        (prefix, limit_px, size): (&str, f64, f32),
+        sample: &mut String,
+    ) -> Result<(usize, usize)> {
+        let mut cuts = [0usize; 97];
+        let mut count = 0;
+        for (idx, ch) in prefix.char_indices() {
+            count += 1;
+            cuts[count] = idx + ch.len_utf8();
+        }
+        let (mut lo, mut hi) = (0, count);
+        while hi > lo + 1 {
+            let mid = usize::midpoint(lo, hi);
+            sample.clear();
+            sample.push_str(&prefix[..cuts[mid]]);
+            sample.push('…');
+            let indices = self.positioned_index(sample, size, 0.0)?;
+            if self.label_by_index(indices)?.advance > limit_px {
+                hi = mid;
+            } else {
+                lo = mid;
             }
         }
-        self.cache
-            .get(&key)
-            .and_then(|labels| labels.get(text))
-            .ok_or_else(|| "missing cached label".into())
+        sample.clear();
+        sample.push_str(&prefix[..cuts[lo]]);
+        sample.push('…');
+        self.positioned_index(sample, size, 0.0)
+    }
+
+    pub(crate) fn trimmed_label(
+        &mut self,
+        value: &str,
+        limit_px: f64,
+        size: f32,
+    ) -> Result<Option<&Label>> {
+        let prefix = trimmed_prefix(value);
+        if prefix.is_empty() {
+            return Ok(None);
+        }
+        let full = self.positioned_index(prefix, size, 0.0)?;
+        if self.label_by_index(full)?.advance <= limit_px {
+            return self.label_by_index(full).map(Some);
+        }
+        self.trimmed_label_overflow(prefix, limit_px, size)
+    }
+
+    pub(crate) fn trimmed_label_overflow(
+        &mut self,
+        value: &str,
+        limit_px: f64,
+        size: f32,
+    ) -> Result<Option<&Label>> {
+        let prefix = trimmed_prefix(value);
+        if prefix.is_empty() {
+            return Ok(None);
+        }
+        let mut sample = std::mem::take(&mut self.trim_buf);
+        let indices = self.trim_overflow_into((prefix, limit_px, size), &mut sample);
+        self.trim_buf = sample;
+        self.label_by_index(indices?).map(Some)
+    }
+
+    pub(crate) fn trimmed_string(
+        &mut self,
+        value: &str,
+        limit_px: f64,
+        size: f32,
+    ) -> Result<String> {
+        let prefix = trimmed_prefix(value);
+        if prefix.is_empty() {
+            return Ok(String::new());
+        }
+        if self.label(prefix, size)?.advance <= limit_px {
+            return Ok(prefix.to_owned());
+        }
+        let mut sample = std::mem::take(&mut self.trim_buf);
+        let res = self.trim_overflow_into((prefix, limit_px, size), &mut sample);
+        let out = res.map(|_| sample.clone());
+        self.trim_buf = sample;
+        out
     }
 
     pub fn set_mirrored_parent(&mut self, mirrored: bool) {
@@ -1234,35 +1436,50 @@ impl Font {
         clippy::cast_possible_truncation,
         reason = "DirectWrite consumes f32 pixel scales and origins"
     )]
-    pub fn projected(
+    fn render_projected(
         &mut self,
         text: &str,
         size: f32,
         (offset, sx, sy): (f64, f64, f64),
     ) -> Result<Label> {
-        let size_bits = size.to_bits();
-        let quantized = (quantize_64(offset), quantize_64(sx), quantize_64(sy));
-        if let Some((_, cached)) = self
-            .projected_cache
-            .iter()
-            .find(|(key, _)| key.matches(size_bits, quantized, text))
-        {
-            return Ok(cached.clone());
-        }
         let family = self.fallback_family()?;
         let mut label = family.render(
             self,
             text,
             (size * self.scale, offset as f32, [sx as f32, sy as f32]),
         )?;
-        if matches!(self.filter, Filter::Menu) {
-            label.filter_menu();
-        } else if matches!(self.filter, Filter::Animated) {
-            label.enhance();
+        match self.filter {
+            Filter::Menu => label.filter_menu(),
+            Filter::Animated => label.enhance(),
+            Filter::Plain => {}
         }
         if self.mirrored_parent {
             label.mirror_glyphs()?;
         }
+        Ok(label)
+    }
+
+    pub(crate) fn projected_ref(
+        &mut self,
+        text: &str,
+        size: f32,
+        transform: (f64, f64, f64),
+    ) -> Result<&Label> {
+        let size_bits = size.to_bits();
+        let (offset, sx, sy) = transform;
+        let quantized = (quantize_64(offset), quantize_64(sx), quantize_64(sy));
+        if let Some(pos) = self
+            .projected_cache
+            .iter()
+            .position(|(key, _)| key.matches(size_bits, quantized, text))
+        {
+            return self
+                .projected_cache
+                .get(pos)
+                .map(|(_, label)| label)
+                .ok_or_else(|| "missing projected label".into());
+        }
+        let label = self.render_projected(text, size, transform)?;
         let key = ProjectedKey {
             size: size_bits,
             offset: quantized.0,
@@ -1270,8 +1487,20 @@ impl Font {
             sy: quantized.2,
             text: text.to_owned(),
         };
-        self.cache_projected(key, label.clone());
-        Ok(label)
+        self.cache_projected(key, label);
+        self.projected_cache
+            .back()
+            .map(|(_, label)| label)
+            .ok_or_else(|| "missing projected label".into())
+    }
+
+    pub fn projected(
+        &mut self,
+        text: &str,
+        size: f32,
+        transform: (f64, f64, f64),
+    ) -> Result<Label> {
+        self.projected_ref(text, size, transform).cloned()
     }
 
     fn rasterize(&mut self, text: &str, em: f32, origin: f32) -> Result<Label> {
@@ -1552,6 +1781,16 @@ fn flush_non_empty_line(arena: &mut FrameArena, line: &mut String) -> Result<()>
         line.clear();
     }
     Ok(())
+}
+
+fn trimmed_prefix(value: &str) -> &str {
+    if value.len() <= 96 {
+        return value;
+    }
+    value
+        .char_indices()
+        .nth(96)
+        .map_or(value, |(end, _)| &value[..end])
 }
 
 fn push_arena_line(arena: &mut FrameArena, line: &str) -> Result<()> {

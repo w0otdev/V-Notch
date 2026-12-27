@@ -153,7 +153,7 @@ pub(super) struct Session {
 
 impl Session {
     // MainWindow.WirelessBattery starts reading when the status bar appears.
-    // Keep the last readings for the first paint and stop polling on collapse.
+    // Keep the last readings for the first paint and release the idle worker on collapse.
     pub(super) fn sync(&mut self, hwnd: HWND, visible: bool) -> Result<()> {
         if visible == self.strip.is_some() {
             return Ok(());
@@ -165,10 +165,18 @@ impl Session {
             wireless: true,
             ..Menu::default()
         });
-        if let Some(worker) = &mut self.worker {
+        if !visible && self.popup.is_none() {
+            self.worker = None;
+        } else if let Some(worker) = &mut self.worker {
             worker.select(visible.then_some(true));
         }
         Ok(())
+    }
+
+    pub(super) fn trim_idle(&mut self) {
+        if self.popup.is_none() && self.strip.is_none() {
+            self.worker = None;
+        }
     }
 
     fn wireless_menu(&self, probe: bool) -> Menu {
@@ -602,9 +610,10 @@ impl Preview {
     pub(super) fn close_bluetooth(&mut self) {
         if let Some(mut popup) = self.bluetooth.popup.take() {
             popup.end_drag();
-            if popup.closing.is_none()
+            if self.bluetooth.strip.is_none() {
+                self.bluetooth.worker = None;
+            } else if popup.closing.is_none()
                 && !popup.menu.wireless
-                && self.bluetooth.strip.is_some()
                 && let Some(worker) = &mut self.bluetooth.worker
             {
                 worker.select(Some(true));
@@ -652,6 +661,11 @@ impl Preview {
             return Ok(());
         }
         let (handoff, outgoing) = self.begin_status_switch(0);
+        if !self.probe && self.bluetooth.worker.is_none() {
+            let mut worker = Worker::start(self.hwnd as isize)?;
+            worker.select(Some(true));
+            self.bluetooth.worker = Some(worker);
+        }
         let view = View::new(self.surface.renderer.dpi)?;
         let menu = self.bluetooth.wireless_menu(self.probe);
         let hwnd = panel::create(

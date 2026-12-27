@@ -136,6 +136,7 @@ impl EverythingIpcClient {
         let thread_class = class_utf16.clone();
         let handle = thread::Builder::new()
             .name(format!("vn-everything-ipc-{id}"))
+            .stack_size(512 * 1024)
             .spawn(move || receiver_thread_main(thread_state, &thread_class, &ready_tx))
             .map_err(|e| VnCoreError::Failure(format!("everything ipc spawn failed: {e}")))?;
 

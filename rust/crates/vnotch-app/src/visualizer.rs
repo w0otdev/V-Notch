@@ -122,6 +122,7 @@ impl Capture {
         // Windows is still activating the old endpoint on this thread.
         thread::Builder::new()
             .name("preview-spectrum".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let device = (!id.is_empty()).then_some(id.as_slice());
                 match loopback::start_loopback(device, None, loopback::LegacyCallbacks::default()) {

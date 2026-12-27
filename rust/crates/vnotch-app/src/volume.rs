@@ -464,6 +464,7 @@ impl Worker {
         let (latest, commands) = latest_channel();
         std::thread::Builder::new()
             .name("session-volume".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 Self::run(&commands, &output);
             })?;

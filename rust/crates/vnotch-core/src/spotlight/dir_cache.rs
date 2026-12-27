@@ -325,28 +325,12 @@ struct ScanAccum<'a, 'q, 's> {
     scratch: &'s mut Vec<&'a str>,
 }
 
-fn scan_single_cached_entry<'a>(
-    ctx: &ScanDirContext<'a>,
-    entry: &'a CachedDirectoryEntry,
-    accum: &mut ScanAccum<'a, '_, '_>,
+fn record_visible_cached_entry(
+    full_path: String,
+    name: &str,
+    (score, is_folder, kind): (f64, bool, SpotlightResultKind),
+    accum: &mut ScanAccum<'_, '_, '_>,
 ) {
-    if entry.name == "." || entry.name == ".." || should_skip_entry(entry, accum.explicit) {
-        return;
-    }
-    let is_folder = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    let kind = classify_local_entry_kind(is_folder, &entry.name);
-    let name_score = cached_file_name_score(entry, kind, accum);
-    if !accum.explicit && !is_folder && name_score <= 0.0 {
-        return;
-    }
-    let Some(full_path) = visible_entry_path(ctx, &entry.name, is_folder) else {
-        return;
-    };
-    let score = if accum.explicit && starts_with_icase(&full_path, ctx.query) {
-        score_explicit_cached_entry(ctx, entry, &full_path, kind)
-    } else {
-        name_score
-    };
     if score > 0.0 {
         if is_folder {
             accum.subdirs.push(full_path.clone());
@@ -355,7 +339,7 @@ fn scan_single_cached_entry<'a>(
             accum.matches,
             LocalMatchInfo {
                 full_path: &full_path,
-                name: &entry.name,
+                name,
                 score,
                 kind,
             },
@@ -365,9 +349,40 @@ fn scan_single_cached_entry<'a>(
     }
 }
 
-fn cached_file_name_score<'a>(
+fn scan_single_cached_entry<'a>(
+    ctx: &ScanDirContext<'a>,
     entry: &'a CachedDirectoryEntry,
-    kind: SpotlightResultKind,
+    accum: &mut ScanAccum<'a, '_, '_>,
+) {
+    if entry.name == "." || entry.name == ".." || should_skip_entry(entry, accum.explicit) {
+        return;
+    }
+    let is_folder = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let lexical_score = cached_file_lexical_score(entry, accum);
+    if !accum.explicit && !is_folder && lexical_score <= 0.0 {
+        return;
+    }
+    let kind = classify_local_entry_kind(is_folder, &entry.name);
+    let name_score = if lexical_score > 0.0 {
+        accum.prepared.map_or(0.0, |q| {
+            q.adjust_file_kind_score(lexical_score, (&entry.name, &entry.normalized, kind))
+        })
+    } else {
+        0.0
+    };
+    let Some(full_path) = visible_entry_path(ctx, &entry.name, is_folder) else {
+        return;
+    };
+    let score = if accum.explicit && starts_with_icase(&full_path, ctx.query) {
+        score_explicit_cached_entry(ctx, entry, &full_path, kind)
+    } else {
+        name_score
+    };
+    record_visible_cached_entry(full_path, &entry.name, (score, is_folder, kind), accum);
+}
+
+fn cached_file_lexical_score<'a>(
+    entry: &'a CachedDirectoryEntry,
     accum: &mut ScanAccum<'a, '_, '_>,
 ) -> f64 {
     if accum.explicit {
@@ -380,8 +395,8 @@ fn cached_file_name_score<'a>(
     if !phrase_matched && !query.is_multiword() {
         return 0.0;
     }
-    query.score_normalized_file_name_with_scratch(
-        (&entry.name, &entry.normalized, kind),
+    query.score_normalized_file_lexical_with_scratch(
+        &entry.normalized,
         phrase_matched,
         (accum.words, accum.scratch),
     )
@@ -472,11 +487,14 @@ pub fn classify_local_entry_kind(is_folder: bool, name: &str) -> SpotlightResult
 }
 
 fn join_dir_child(dir: &str, name: &str) -> String {
-    if dir.ends_with('\\') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}\\{name}")
+    let needs_sep = !dir.ends_with('\\');
+    let mut out = String::with_capacity(dir.len() + usize::from(needs_sep) + name.len());
+    out.push_str(dir);
+    if needs_sep {
+        out.push('\\');
     }
+    out.push_str(name);
+    out
 }
 
 #[cfg(test)]

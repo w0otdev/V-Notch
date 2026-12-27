@@ -448,7 +448,7 @@ fn os_random_seed() -> Result<i32, VnStatus> {
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_foundation_bezier_samples(
     req: *const VnBezierSamplesRequest,
     out_values: *mut f64,
@@ -474,7 +474,7 @@ pub unsafe extern "system" fn vn_foundation_bezier_samples(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_foundation_karaoke_progress(
     req: *const VnKaraokeProgressRequest,
     out_progress: *mut f64,
@@ -499,7 +499,7 @@ pub unsafe extern "system" fn vn_foundation_karaoke_progress(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_orb_write_frame(
     req: *const VnOrbFrameRequest,
     out_dots: *mut VnOrbDotPod,
@@ -552,7 +552,7 @@ unsafe fn write_orb_dots_out(src: &[OrbDot], out_dots: *mut VnOrbDotPod) -> Resu
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_orb_agent_transition_ease(
     progress: f64,
     out_eased: *mut f64,
@@ -567,7 +567,7 @@ pub unsafe extern "system" fn vn_orb_agent_transition_ease(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_orb_sequence_create(
     has_seed: u8,
     seed: i32,
@@ -592,7 +592,7 @@ pub unsafe extern "system" fn vn_orb_sequence_create(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_orb_sequence_clone(handle: i64, out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_aligned_out(out_handle)?;
@@ -612,7 +612,7 @@ pub unsafe extern "system" fn vn_orb_sequence_clone(handle: i64, out_handle: *mu
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_orb_sequence_next(handle: i64, out_state: *mut u32) -> i32 {
     ffi_guard(|| {
         ensure_aligned_out(out_state)?;
@@ -626,7 +626,7 @@ pub unsafe extern "system" fn vn_orb_sequence_next(handle: i64, out_state: *mut 
 }
 
 /// Destroys an orb sequence handle (`vn_orb_sequence_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_orb_sequence_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if ORB_SEQUENCES.remove(handle) {
@@ -654,7 +654,7 @@ const EMPTY_NF_PART: NumberFlowPart = NumberFlowPart {
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_number_flow_split_utf8(
     req: *const VnNumberFlowSplitRequest,
     out_parts: *mut VnNumberFlowPartPod,
@@ -733,7 +733,7 @@ unsafe fn write_number_flow_parts(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_number_flow_destination(
     req: *const VnNumberFlowDestRequest,
     out_target: *mut f64,
@@ -752,7 +752,7 @@ pub unsafe extern "system" fn vn_number_flow_destination(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_markdown_parse_ir_utf8(
     md: *const u8,
     md_len: u32,
@@ -774,7 +774,7 @@ pub unsafe extern "system" fn vn_markdown_parse_ir_utf8(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_markdown_stream_step_utf8(
     req: *const VnMarkdownStreamStepRequest,
     out_step: *mut VnMarkdownStreamStepOut,
@@ -803,7 +803,7 @@ pub unsafe extern "system" fn vn_markdown_stream_step_utf8(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_markdown_plain_preview_utf8(
     md: *const u8,
     md_len: u32,
@@ -853,7 +853,7 @@ fn write_markdown_word_spans(
 ///
 /// # Safety
 /// `md` must be readable for `md_len` UTF-8 bytes, and `io_out` must point to a valid aligned [`VnMarkdownWordSpansOutV2`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_markdown_scan_word_spans_utf8_v2(
     md: *const u8,
     md_len: u32,
@@ -875,7 +875,7 @@ pub unsafe extern "system" fn vn_markdown_scan_word_spans_utf8_v2(
 ///
 /// # Safety
 /// `md` must be readable for `md_len` UTF-8 bytes and `out_summary` must be writable.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_markdown_scan_span_boundaries_utf8_v2(
     md: *const u8,
     md_len: u32,
@@ -911,7 +911,7 @@ pub unsafe extern "system" fn vn_markdown_scan_span_boundaries_utf8_v2(
 ///
 /// # Safety
 /// `text` must be readable for `length` UTF-16 units when `length > 0`; `end` must be non-null and 4-byte aligned.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_markdown_reveal_prefix(
     text: *const u16,
     length: i32,
@@ -952,7 +952,7 @@ fn to_core_boundary_summary(s: VnMarkdownBoundarySummaryV2) -> MarkdownBoundaryS
 ///
 /// # Safety
 /// `req` and `out_res` must be non-null and naturally aligned; `r.md` must be non-null and readable for `r.len` UTF-16 units; `out_closer` must be writable for `cap` UTF-16 units.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_ai_markdown_close_stream_spans_v2(
     req: *const VnMarkdownCloseSpansRequest,
     out_closer: *mut u16,
@@ -1094,7 +1094,7 @@ unsafe fn run_visualizer_step_v2(
 ///
 /// # Safety
 /// `req`, `out_state`, and any non-null buffer pointers must be valid for the specified counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_visualizer_step_v2(
     req: *const VnVisualizerStepRequest,
     out_bar_rects_xywh: *mut f64,
@@ -1119,7 +1119,7 @@ pub unsafe extern "system" fn vn_visualizer_step_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_visualizer_morph_quads_v2(
     req: *const VnVisualizerMorphRequest,
     bar_rects_xywh: *const f64,

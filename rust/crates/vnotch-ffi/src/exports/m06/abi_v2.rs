@@ -43,7 +43,7 @@ pub(crate) static SMARTCROP_ENGINES: ImmortalRegistry<SmartCropEngine> = Immorta
 // ---------------------------------------------------------------------------
 
 /// Creates a [`SmartCropEngine`] owning 24-entry caches and a 5s idle-unloading ORT session.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -85,7 +85,7 @@ pub extern "system" fn vn_smartcrop_engine_create(
 }
 
 /// Destroys a [`SmartCropEngine`] handle and cancels its idle eviction timer.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_smartcrop_engine_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         let _ = SMARTCROP_ENGINES.remove(handle);
@@ -94,7 +94,7 @@ pub extern "system" fn vn_smartcrop_engine_destroy(handle: i64) -> i32 {
 }
 
 /// Unloads the cached ORT session inside a [`SmartCropEngine`] and optionally clears caches.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_smartcrop_engine_unload(handle: i64, clear_caches: u8) -> i32 {
     ffi_guard(|| {
         let Some(engine) = SMARTCROP_ENGINES.acquire(handle) else {
@@ -106,7 +106,7 @@ pub extern "system" fn vn_smartcrop_engine_unload(handle: i64, clear_caches: u8)
 }
 
 /// Analyzes dominant subject bounds using cached detections or cold `96px` saliency.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -152,7 +152,7 @@ pub extern "system" fn vn_smartcrop_engine_analyze_bgra32(
 }
 
 /// Computes the `SmartCrop` target square rectangle via cache, YOLO+NMS/policy, or frame/saliency.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -215,7 +215,7 @@ fn parse_parent_crop(r: &VnSmartCropAnalyzeReq) -> Option<ParentCropInfo> {
 // ---------------------------------------------------------------------------
 
 /// Extracts a Dynamic Island palette into aligned [`PaletteResult`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -254,7 +254,7 @@ pub extern "system" fn vn_dicolor_extract_palette_v2(
 }
 
 /// Applies WCAG contrast adjustment (`op 2 = EnsureContrast`, `op 3 = EnsureTextOnDarkBg`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -290,7 +290,7 @@ pub extern "system" fn vn_dicolor_ensure_contrast_v2(
 }
 
 /// Dispatches scalar/color operations (`op 4..=10`) through aligned ABI 2.2 PODs.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -350,7 +350,7 @@ const fn unpack_rgb(packed: u32) -> [u8; 3] {
 }
 
 /// Executes blur, darken, brighten, or subject compositing from [`VnBlurRequest`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and buffer pointers inside ffi_guard"
@@ -534,7 +534,7 @@ fn checked_image_bytes(w: i32, h: i32, stride: i32) -> Result<usize, VnCoreError
 }
 
 /// Detects white or dark artwork borders (`mode 0 = WhiteFrame`, `mode 1 = AnyFrame`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -578,7 +578,7 @@ pub extern "system" fn vn_artwork_frame_detect_v2(
 }
 
 /// Computes opaque icon crop bounds (`out_flags`: bit 0 = `has_opaque`, bit 1 = `should_crop`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -611,7 +611,7 @@ pub extern "system" fn vn_artwork_icon_crop_v2(
 }
 
 /// Computes deterministic 64-bit FNV-1a fingerprint of sampled BGRA bytes and dimensions.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -638,7 +638,7 @@ pub extern "system" fn vn_artwork_fingerprint_v2(
 }
 
 /// Evaluates SMTC thumbnail action + optional `24x24` placeholder profile detection.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -691,7 +691,7 @@ unsafe fn eval_thumbnail_profile(r: &VnThumbnailEvalRequest) -> Result<bool, VnS
 }
 
 /// Single-pass artwork fingerprint, Dynamic Island palette, and brightness dim extraction.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -719,7 +719,7 @@ pub extern "system" fn vn_imaging_analyze_artwork_v2(
 }
 
 /// Combined BGRA32 box-downscale + blur or dark-lyrics brightening in one native call.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validates aligned non-null request and output pointers inside ffi_guard"
@@ -781,7 +781,7 @@ fn run_downscale_blur_mode(
 }
 
 /// Advises Windows to trim the current process working set after large imaging allocations.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_memory_trim_working_set() -> i32 {
     ffi_guard(|| {
         trim_working_set();

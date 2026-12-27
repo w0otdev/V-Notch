@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// Gets brightness and its serializable target for the window's monitor.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "output pointer is validated before writing inside ffi_guard"
@@ -32,7 +32,7 @@ pub extern "system" fn vn_display_query_brightness(
 }
 
 /// Sets brightness (0..=100) using a bounded target JSON from the query.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "bounded UTF-8 input is validated inside ffi_guard"
@@ -55,7 +55,7 @@ pub extern "system" fn vn_display_set_brightness(
 
 /// Controls airplane (0), Night Light (1), or light theme (2); operation 0 queries.
 /// Airplane/theme: 1 sets off/dark, 2 sets on/light. Night Light: 1 toggles.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "output pointer is validated before writing inside ffi_guard"
@@ -80,7 +80,7 @@ pub extern "system" fn vn_display_control(kind: u32, operation: u32, out_enabled
 }
 
 /// Reads options (empty input) or applies a bounded sparse Night Light edit.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI output and bounded UTF-8 input validated inside ffi_guard"

@@ -104,7 +104,7 @@ fn finish_loopback_create(
 }
 
 /// Starts a polled WASAPI loopback session and outputs an opaque handle and stream format.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_loopback_create(
     session: i64,
     req: *const VnLoopbackCreateReq,
@@ -134,7 +134,7 @@ pub extern "system" fn vn_loopback_create(
 }
 
 /// Polls the latest 5-band visualizer levels lock-free from a running loopback handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_poll_spectrum(
     handle: i64,
     out_levels: *mut VnAudioLevelsPod,
@@ -157,7 +157,7 @@ pub extern "system" fn vn_audio_poll_spectrum(
 }
 
 /// Stops and destroys a loopback capture session created by `vn_loopback_create`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_loopback_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if stop_loopback(handle) {
@@ -173,7 +173,7 @@ pub extern "system" fn vn_loopback_destroy(handle: i64) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Creates an isolated procedural noise player session with optional preferences directory.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_noise_create(
     session: i64,
     prefs_dir_utf8: *const u8,
@@ -201,7 +201,7 @@ pub extern "system" fn vn_noise_create(
 }
 
 /// Executes a noise command (`0..=7`) and returns the resulting player snapshot.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_noise_handle_command(
     handle: i64,
     cmd: *const VnNoiseCommandPod,
@@ -242,7 +242,7 @@ pub extern "system" fn vn_noise_handle_command(
 }
 
 /// Destroys a noise session handle, flushing audio output and shutting down its worker thread.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_noise_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if destroy_noise_session(handle) {
@@ -258,7 +258,7 @@ pub extern "system" fn vn_noise_destroy(handle: i64) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Creates an isolated interaction/Spotlight SFX engine handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sfx_create(out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_handle)?;
@@ -269,7 +269,7 @@ pub extern "system" fn vn_sfx_create(out_handle: *mut i64) -> i32 {
 }
 
 /// Destroys an SFX engine handle and resets active playback voices.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sfx_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if destroy_sfx_engine(handle) {
@@ -281,7 +281,7 @@ pub extern "system" fn vn_sfx_destroy(handle: i64) -> i32 {
 }
 
 /// Evaluates cooldown/burst gating and plays an interaction cue on `handle`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sfx_interaction_play(
     handle: i64,
     req: *const VnSfxInteractionPlayReq,
@@ -306,13 +306,13 @@ pub extern "system" fn vn_sfx_interaction_play(
 }
 
 /// Stops active interaction playback on `handle`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sfx_interaction_stop(handle: i64) -> i32 {
     ffi_guard(|| sfx_interaction_stop(handle).map_err(to_status))
 }
 
 /// Loads and softens a Spotlight SFX audio file via `MediaFoundation`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sfx_spotlight_load_utf8(
     handle: i64,
     path_utf8: *const u8,
@@ -350,7 +350,7 @@ pub extern "system" fn vn_sfx_spotlight_load_utf8(
 }
 
 /// Plays the preloaded Spotlight SFX asset at `volume` (`0.0..=1.0`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sfx_spotlight_play(handle: i64, volume: f32) -> i32 {
     ffi_guard(|| {
         if !volume.is_finite() {
@@ -361,7 +361,7 @@ pub extern "system" fn vn_sfx_spotlight_play(handle: i64, volume: f32) -> i32 {
 }
 
 /// Stops Spotlight SFX playback on `handle`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_sfx_spotlight_stop(handle: i64) -> i32 {
     ffi_guard(|| sfx_spotlight_stop(handle).map_err(to_status))
 }
@@ -371,7 +371,7 @@ pub extern "system" fn vn_sfx_spotlight_stop(handle: i64) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Creates a `CoreAudio` endpoint notification source handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_volume_create(
     session: i64,
     out_handle: *mut i64,
@@ -398,7 +398,7 @@ pub extern "system" fn vn_volume_create(
 }
 
 /// Unregisters COM callbacks cleanly and destroys a `vn_volume_create` handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_volume_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if volume_source_destroy(handle) {
@@ -410,7 +410,7 @@ pub extern "system" fn vn_volume_destroy(handle: i64) -> i32 {
 }
 
 /// Gets master volume scalar (`0.0..=1.0`) and mute state for the default render endpoint.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_volume_get_state(
     handle: i64,
     out_scalar: *mut f32,
@@ -444,7 +444,7 @@ pub extern "system" fn vn_volume_get_state(
 }
 
 /// Sets master volume scalar and mute flag on the default render endpoint.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_volume_set_state(
     handle: i64,
     scalar: f32,
@@ -468,7 +468,7 @@ pub extern "system" fn vn_volume_set_state(
 }
 
 /// Creates a coarse audio mixer control handle bound to an optional shell event session.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_mixer_create(session: i64, out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_handle)?;
@@ -479,7 +479,7 @@ pub extern "system" fn vn_audio_mixer_create(session: i64, out_handle: *mut i64)
 }
 
 /// Destroys an audio mixer handle created by `vn_audio_mixer_create`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_mixer_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if audio_mixer_destroy(handle) {
@@ -491,7 +491,7 @@ pub extern "system" fn vn_audio_mixer_destroy(handle: i64) -> i32 {
 }
 
 /// Captures a resolved `AudioMixerSnapshot` serialized via `Postcard` into [`VnOwnedBytes`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_mixer_snapshot_postcard(
     mixer_handle: i64,
     out_bytes: *mut VnOwnedBytes,
@@ -522,7 +522,7 @@ pub extern "system" fn vn_audio_mixer_snapshot_postcard(
 }
 
 /// Enumerates active `CoreAudio` devices (`flow`: `0 = render`, `1 = capture`) via `Postcard`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_enumerate_devices_postcard(
     mixer_handle: i64,
     flow: i32,
@@ -569,7 +569,7 @@ fn encode_endpoint_id(ptr: *const u8, len: u32) -> Result<Vec<u16>, VnStatus> {
 }
 
 /// Switches all three default `CoreAudio` endpoint roles to `device_id_utf8`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_set_default_endpoint_utf8(
     mixer_handle: i64,
     device_id_utf8: *const u8,
@@ -608,7 +608,7 @@ pub extern "system" fn vn_audio_set_default_endpoint_utf8(
 }
 
 /// Executes an audio mixer command (`0..=6`) on `mixer_handle`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_mixer_command(
     mixer_handle: i64,
     cmd: *const VnAudioMixerCommandPod,
@@ -650,7 +650,7 @@ pub extern "system" fn vn_audio_mixer_command(
 // ---------------------------------------------------------------------------
 
 /// Computes deterministic 5-bar `no_audio_hash` and `floor_hash` seeds from UTF-8 `sid_utf8`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_visualizer_compute_hashes_v2(
     sid_utf8: *const u8,
     sid_len: u32,
@@ -672,7 +672,7 @@ pub extern "system" fn vn_visualizer_compute_hashes_v2(
 }
 
 /// Advances a critically damped scalar spring (`kFrequency = 24.0`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_visualizer_step_spring_v2(
     req: *const VnVisualizerSpringReq,
     out_state: *mut VnVisualizerSpringState,
@@ -740,7 +740,7 @@ fn step_bar_frame_v2(
 }
 
 /// Executes one visualizer bar physics, opacity, and smoothing frame step.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_visualizer_bar_frame_v2(
     req: *const VnVisualizerBarFrameReq,
     levels: *const f32,
@@ -792,7 +792,7 @@ fn synthesize_wave_vec(cue: i32, variant: i32) -> Result<Vec<u8>, VnStatus> {
 }
 
 /// Synthesizes a 44-byte-header RIFF/PCM WAV buffer into [`VnOwnedBytes`] (free with `vn_free_bytes`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_interaction_sounds_create_wave_v2(
     req: *const VnCreateWaveReq,
     out_bytes: *mut VnOwnedBytes,
@@ -812,7 +812,7 @@ pub extern "system" fn vn_interaction_sounds_create_wave_v2(
 }
 
 /// Classifies a UTF-8 WPF element name and tab-item flag into an `InteractionCue` discriminant.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_interaction_sounds_classify_action_v2(
     action_utf8: *const u8,
     action_len: u32,
@@ -855,13 +855,13 @@ fn gate_v2_from_core(gate: &InteractionGate) -> VnInteractionGateStateV2 {
 }
 
 /// Resets an ABI 2.2 naturally aligned `VnInteractionGateStateV2` struct.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_interaction_gate_reset_v2(state: *mut VnInteractionGateStateV2) -> i32 {
     ffi_guard(|| write_out(state, gate_v2_from_core(&InteractionGate::default())))
 }
 
 /// Evaluates interaction cooldown/burst rules and updates `state`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_interaction_gate_evaluate_v2(
     state: *mut VnInteractionGateStateV2,
     req: *const VnInteractionGateEvalReq,
@@ -899,7 +899,7 @@ pub extern "system" fn vn_interaction_gate_evaluate_v2(
 }
 
 /// Statelessly selects the Segoe Fluent volume icon codepoint for `(scalar, muted)`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_select_mixer_icon_glyph_v2(
     req: *const VnMixerIconGlyphReq,
     out_codepoint: *mut u32,
@@ -945,7 +945,7 @@ fn open_sessions_impl(
 }
 
 /// Opens a session enumeration snapshot on the default render endpoint (`vn_audio_sessions_open`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_sessions_open(
     out_snapshot: *mut i64,
     out_count: *mut i32,
@@ -955,7 +955,7 @@ pub extern "system" fn vn_audio_sessions_open(
 }
 
 /// Opens a session enumeration snapshot across all active render endpoints (`vn_audio_sessions_open_all`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_sessions_open_all(
     out_snapshot: *mut i64,
     out_count: *mut i32,
@@ -965,7 +965,7 @@ pub extern "system" fn vn_audio_sessions_open_all(
 }
 
 /// Closes a session snapshot handle (`vn_audio_sessions_close`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_sessions_close(snapshot: i64) -> i32 {
     ffi_guard(|| {
         if sessions_close(snapshot) {
@@ -977,7 +977,7 @@ pub extern "system" fn vn_audio_sessions_close(snapshot: i64) -> i32 {
 }
 
 /// Reads the `AudioSessionState` (`0/1/2`) of session `index` (`vn_audio_session_get_state`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_session_get_state(
     snapshot: i64,
     index: i32,
@@ -992,7 +992,7 @@ pub extern "system" fn vn_audio_session_get_state(
 }
 
 /// Reads `(process_id, is_system_sounds)` for session `index` (`vn_audio_session_get_info`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_session_get_info(
     snapshot: i64,
     index: i32,
@@ -1014,7 +1014,7 @@ pub extern "system" fn vn_audio_session_get_info(
 }
 
 /// Reads a session UTF-8 string (`kind = 0/1/2`) into `VnOwnedBytes` (`vn_audio_session_get_string_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_session_get_string_v2(
     snapshot: i64,
     index: i32,
@@ -1033,7 +1033,7 @@ pub extern "system" fn vn_audio_session_get_string_v2(
 }
 
 /// Reads the live audio peak meter (`0.0..=1.0`) for session `index` (`vn_audio_session_read_peak`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_session_read_peak(
     snapshot: i64,
     index: i32,
@@ -1050,7 +1050,7 @@ pub extern "system" fn vn_audio_session_read_peak(
 }
 
 /// Opens an independent `ISimpleAudioVolume` handle for session `index` (`vn_audio_session_open_volume`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_session_open_volume(
     snapshot: i64,
     index: i32,
@@ -1068,7 +1068,7 @@ pub extern "system" fn vn_audio_session_open_volume(
 }
 
 /// Reads the live `AudioSessionState` from an open session volume handle (`vn_audio_volume_get_state`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_volume_get_state(volume: i64, out_state: *mut i32) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_state)?;
@@ -1080,7 +1080,7 @@ pub extern "system" fn vn_audio_volume_get_state(volume: i64, out_state: *mut i3
 }
 
 /// Reads `(scalar, muted)` from an open session volume handle (`vn_audio_volume_get`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_volume_get(
     volume: i64,
     out_scalar: *mut f32,
@@ -1111,7 +1111,7 @@ pub extern "system" fn vn_audio_volume_get(
 }
 
 /// Sets scalar volume (`0.0..=1.0`) on an open session volume handle (`vn_audio_volume_set_volume`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_volume_set_volume(
     volume: i64,
     scalar: f32,
@@ -1134,7 +1134,7 @@ pub extern "system" fn vn_audio_volume_set_volume(
 }
 
 /// Sets mute state on an open session volume handle (`vn_audio_volume_set_mute`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_volume_set_mute(
     volume: i64,
     muted: u8,
@@ -1154,7 +1154,7 @@ pub extern "system" fn vn_audio_volume_set_mute(
 }
 
 /// Closes an open session volume handle (`vn_audio_volume_close`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_audio_volume_close(volume: i64) -> i32 {
     ffi_guard(|| {
         if audio_volume_close(volume) {

@@ -2678,8 +2678,7 @@ pub struct Player {
     loader: Option<Loader>,
     host: Arc<MediaEngineHost>,
     queue: Arc<EventQueue<MediaEvent>>,
-    sender: Option<Sender<Work>>,
-    worker: Option<JoinHandle<()>>,
+    transport: parking_lot::Mutex<Option<(Sender<Work>, JoinHandle<()>)>>,
 }
 
 // Revocation takes effect during preview. Enabling requires Save or restoring a saved value.
@@ -2735,20 +2734,12 @@ impl Player {
         let session = Session(create_media_event_session(hwnd)?);
         let queue = acquire_media_event_session(session.0).ok_or("Missing media event session")?;
         let host = Arc::new(MediaEngineHost::new(session.0, &[])?);
-        let (sender, receiver) = bounded::<Work>(4);
-        let transport = Arc::clone(&host);
-        // MediaEngineHost::transport waits for the system session to answer.
-        // Serialize those requests off the thread presenting the layered window.
-        let worker = thread::Builder::new()
-            .name("preview-transport".into())
-            .spawn(move || Self::transport_loop(&transport, receiver))?;
         let mut player = Self {
             session,
             loader: None,
             host,
             queue,
-            sender: Some(sender),
-            worker: Some(worker),
+            transport: parking_lot::Mutex::new(None),
         };
         if let Some(settings) = settings {
             player.configure(playback, settings, true);
@@ -2770,7 +2761,25 @@ impl Player {
     }
 
     fn enqueue(&self, command: Work) {
-        if let Some(sender) = &self.sender
+        let mut guard = self.transport.lock();
+        if guard.is_none() {
+            let (sender, receiver) = bounded::<Work>(4);
+            let transport = Arc::clone(&self.host);
+            // MediaEngineHost::transport waits for the system session to answer.
+            // Spawn lazily on first media control click off the UI thread.
+            match thread::Builder::new()
+                .name("preview-transport".into())
+                .stack_size(512 * 1024)
+                .spawn(move || Self::transport_loop(&transport, receiver))
+            {
+                Ok(worker) => *guard = Some((sender, worker)),
+                Err(error) => {
+                    report(format_args!("Cannot start media transport worker: {error}"));
+                    return;
+                }
+            }
+        }
+        if let Some((sender, _)) = guard.as_ref()
             && let Err(error) = sender.try_send(command)
         {
             report(format_args!("Media command not queued: {error}"));
@@ -2854,13 +2863,13 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.queue.set_target_hwnd(0);
         self.loader = None;
-        self.sender.take();
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            report(format_args!(
-                "Media transport thread terminated unexpectedly"
-            ));
+        if let Some((sender, worker)) = self.transport.lock().take() {
+            drop(sender);
+            if worker.join().is_err() {
+                report(format_args!(
+                    "Media transport thread terminated unexpectedly"
+                ));
+            }
         }
         self.host.stop();
     }

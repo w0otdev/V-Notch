@@ -292,7 +292,7 @@ struct PresetSelectPayload {
 }
 
 /// Creates a `SettingsStoreHandle` rooted at `settings_path_utf8` (`vn_settings_store_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates pointer nullness and UTF-8 length before dereferencing inside ffi_guard"
@@ -336,7 +336,7 @@ pub extern "system" fn vn_settings_store_create(
 }
 
 /// Destroys a `SettingsStoreHandle` (`vn_settings_store_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_settings_store_destroy(store: i64) -> i32 {
     ffi_guard(|| {
         if SETTINGS_STORES.remove(store) {
@@ -348,7 +348,7 @@ pub extern "system" fn vn_settings_store_destroy(store: i64) -> i32 {
 }
 
 /// Installs or clears a test secret-protector hook on `store` (`vn_settings_store_set_protect_hook`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `hook` alignment/nullness inside ffi_guard"
@@ -376,7 +376,7 @@ pub extern "system" fn vn_settings_store_set_protect_hook(
 }
 
 /// Executes a settings command (`op: 0..=12`) on `store` (`vn_settings_store_command`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req` and `out_resp_json` pointers inside ffi_guard"
@@ -609,7 +609,7 @@ fn dispatch_edit_extended(
 }
 
 /// Executes a preset session command (`op: 0..=6`) on `store` (`vn_settings_preset_session_command`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req` and `out_state_json` pointers inside ffi_guard"
@@ -745,7 +745,7 @@ fn handle_preset_ensure_disk_backup(
 }
 
 /// Migrates raw `settings.json` in-memory without spawning threads or touching disk (`vn_settings_migrate_json`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `raw_json_utf8` and `out_resp_json` inside ffi_guard"
@@ -787,7 +787,7 @@ fn run_stateless_migrate(raw: &str, out: *mut VnOwnedBytes) -> Result<(), VnStat
 }
 
 /// Executes stateless settings ops (`3=Export, 4=Import, 5=Normalize, 13=Migrate, 14=Notch appearance`) without a store handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req` and `out_resp_json` inside ffi_guard"
@@ -841,7 +841,7 @@ fn handle_normalize_op(payload: &str, out: *mut VnOwnedBytes) -> Result<(), VnSt
 }
 
 /// Creates a pure in-memory `SettingsEditSession` handle (`vn_settings_edit_session_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `initial_json_utf8` and `out_handle` inside ffi_guard"
@@ -869,7 +869,7 @@ pub extern "system" fn vn_settings_edit_session_create(
 }
 
 /// Destroys a pure in-memory `SettingsEditSession` handle (`vn_settings_edit_session_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_settings_edit_session_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if EDIT_SESSIONS.remove(handle) {
@@ -881,7 +881,7 @@ pub extern "system" fn vn_settings_edit_session_destroy(handle: i64) -> i32 {
 }
 
 /// Executes an edit session op (`6..=12, 14=Baseline, 15=Applied`) without threads or disk I/O.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req` and `out_resp_json` inside ffi_guard"
@@ -912,7 +912,7 @@ pub extern "system" fn vn_settings_edit_session_command(
 }
 
 /// Stateless UTF-8 batch search over a caller-owned arena (`vn_settings_search_eval`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, `io_out`, and embedded slices inside ffi_guard"
@@ -925,7 +925,7 @@ pub extern "system" fn vn_settings_search_eval(
 }
 
 /// Stateless UTF-8 settings search normalizer (`vn_settings_search_normalize_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `input_utf8` and `out_utf8` inside ffi_guard"
@@ -948,7 +948,7 @@ pub extern "system" fn vn_settings_search_normalize_utf8(
 }
 
 /// Stateless UTF-8 single-row scorer / matcher (`vn_settings_search_match_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, `out_score`, and embedded slices inside ffi_guard"
@@ -968,7 +968,7 @@ pub extern "system" fn vn_settings_search_match_utf8(
 }
 
 /// Computes the Windows named-mutex key for `settings_path_utf8` (`vn_settings_create_mutex_name_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `path_utf8` and `out_utf8` inside ffi_guard"
@@ -991,7 +991,7 @@ pub extern "system" fn vn_settings_create_mutex_name_utf8(
 }
 
 /// Appends a CSV token case-insensitively if absent (`vn_settings_migrator_append_csv_token_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, embedded slices, and `out_utf8` inside ffi_guard"
@@ -1015,7 +1015,7 @@ pub extern "system" fn vn_settings_migrator_append_csv_token_utf8(
 }
 
 /// Evaluates whether GPU preference or process priority change requires restart (`vn_settings_service_check_requires_restart_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, embedded priority strings, and `out_required` inside ffi_guard"
@@ -1051,7 +1051,7 @@ pub extern "system" fn vn_settings_service_check_requires_restart_utf8(
 }
 
 /// Checks whether a path or filename matches V-Notch's generated backup naming scheme (`vn_settings_is_generated_backup_name_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `path_utf8` and `out_is_backup` inside ffi_guard"
@@ -1123,7 +1123,7 @@ fn run_search_eval(
 }
 
 /// Performs coarse batch search over a UTF-8 arena (`vn_settings_store_search`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "C ABI validates `req`, `io_out`, and all array spans inside ffi_guard"
@@ -1244,7 +1244,7 @@ pub(crate) fn scalars_v2_equal(a: &VnLiquidGlassScalarsV2, b: &VnLiquidGlassScal
 }
 
 /// Naturally aligned ABI 2.2 Liquid Glass scalar equality (`vn_liquid_glass_config_equals_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI export validates nullness and alignment inside ffi_guard"

@@ -220,6 +220,17 @@ impl FrameClock {
         }
     }
 
+    fn emit_timer(&mut self, hwnd: HWND, msg: &mut MSG, now: Instant) {
+        self.input_serviced = false;
+        self.advance(now);
+        *msg = MSG {
+            hwnd,
+            message: WM_TIMER,
+            wParam: super::TIMER,
+            ..Default::default()
+        };
+    }
+
     pub fn next(&mut self, hwnd: HWND, msg: &mut MSG) -> Result<bool> {
         let Some(deadline) = self.due else {
             // SAFETY: No timed work while idle, so block on the UI thread's queue.
@@ -230,34 +241,35 @@ impl FrameClock {
             };
         };
         loop {
+            let now = Instant::now();
             // Under a sustained input stream, serve one queued message between
             // overdue frames. A slow frame must also yield to the next input.
-            if (!self.input_serviced || Instant::now()<deadline)
+            let should_peek = !self.input_serviced || now < deadline;
+            if should_peek
                 // SAFETY: Peek processes synchronous sends before waiting on this thread's queue.
                 && unsafe { PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) } != 0
             {
                 self.input_serviced = true;
                 return Ok(msg.message != WM_QUIT);
             }
-            if Instant::now() >= deadline || self.wait(deadline)? {
-                self.input_serviced = false;
-                self.advance(Instant::now());
-                *msg = MSG {
-                    hwnd,
-                    message: WM_TIMER,
-                    wParam: super::TIMER,
-                    ..Default::default()
-                };
+            // PeekMessageW may dispatch synchronous sent messages; refresh timestamp only if peeked.
+            let check = if should_peek { Instant::now() } else { now };
+            if check >= deadline {
+                self.emit_timer(hwnd, msg, check);
+                return Ok(true);
+            }
+            if self.wait(deadline, check)? {
+                self.emit_timer(hwnd, msg, Instant::now());
                 return Ok(true);
             }
         }
     }
 
-    fn wait(&self, deadline: Instant) -> Result<bool> {
+    fn wait(&self, deadline: Instant, now: Instant) -> Result<bool> {
         let raw = self.handle.as_raw_handle();
         let ticks = i64::try_from(
             deadline
-                .saturating_duration_since(Instant::now())
+                .saturating_duration_since(now)
                 .as_nanos()
                 .div_ceil(100),
         )?;

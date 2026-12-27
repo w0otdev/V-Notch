@@ -91,9 +91,14 @@ impl GpuLens {
     pub(super) fn render_desktop(
         &mut self,
         request: &super::worker::Request,
+        force: bool,
     ) -> Result<Option<Vec<u8>>> {
         let plan = &request.plan;
-        let frame = shader_frame(plan, &request.config, request.input);
+        let mut frame = shader_frame(plan, &request.config, request.input);
+        if !force {
+            frame.refract &= !2;
+        }
+        self.device.set_interval(request.interval_ms);
         let (w, h) = plan.output_size();
         self.uploaded_len = 0;
         match self.device.render_desktop(&frame) {
@@ -106,9 +111,14 @@ impl GpuLens {
     pub(super) fn render_windows(
         &mut self,
         request: &super::worker::Request,
+        force: bool,
     ) -> Result<WindowGpuOutcome> {
         let plan = &request.plan;
-        let frame = shader_frame(plan, &request.config, request.input);
+        let mut frame = shader_frame(plan, &request.config, request.input);
+        if !force {
+            frame.refract &= !2;
+        }
+        self.device.set_interval(request.interval_ms);
         let (w, h) = plan.output_size();
         self.uploaded_len = 0;
         match self.device.render_windows(&frame) {

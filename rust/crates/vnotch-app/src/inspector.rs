@@ -938,6 +938,7 @@ impl Worker {
         let (reply, output) = bounded(1);
         std::thread::Builder::new()
             .name("performance-inspector".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let monitor = Arc::new(PerfMonitorHost::new(false));
                 attach_monitor(&monitor);

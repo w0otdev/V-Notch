@@ -18,7 +18,7 @@ use super::pods::{
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 
 /// Checks whether `code_utf8` is a supported ISO currency (`vn_currency_supported_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_supported_v2(
     code_utf8: *const u8,
     code_len: u32,
@@ -32,7 +32,7 @@ pub extern "system" fn vn_currency_supported_v2(
 }
 
 /// Returns decimal precision for an ISO currency (`vn_currency_decimal_places_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_decimal_places_v2(
     cur_utf8: *const u8,
     cur_len: u32,
@@ -46,7 +46,7 @@ pub extern "system" fn vn_currency_decimal_places_v2(
 }
 
 /// Returns default ISO currency for a language tag (`vn_currency_for_language_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_for_language_v2(
     lang_utf8: *const u8,
     lang_len: u32,
@@ -59,7 +59,7 @@ pub extern "system" fn vn_currency_for_language_v2(
 }
 
 /// Checks conflicting currency symbols (`s0 = text`, `s1 = source`, `s2 = local_dollar`) (`vn_selected_price_has_conflicting_currency_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_selected_price_has_conflicting_currency_v2(
     req: *const VnUtf8QuadReq,
     out_conflicting: *mut u8,
@@ -115,7 +115,7 @@ fn write_parsed_price_out(
 }
 
 /// Parses selected price (`s0=text, s1=source, s2=local_dollar, s3=override`) (`vn_selected_price_try_parse_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_selected_price_try_parse_v2(
     req: *const VnUtf8QuadReq,
     out_parsed: *mut VnSelectedPriceParseOut,
@@ -152,7 +152,7 @@ const fn empty_price_out() -> VnSelectedPriceParseOut {
 }
 
 /// Validates cached exchange-rate window (`vn_currency_rate_validate_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_rate_validate_v2(
     req: *const VnCurrencyRateValidateReq,
     out_valid: *mut u8,

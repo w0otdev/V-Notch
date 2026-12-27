@@ -1,6 +1,10 @@
 //! Audio mixer snapshot structure keys, session deduplication/sorting, and bounded metadata cache.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -67,31 +71,59 @@ impl Default for AudioMixerSnapshot {
 }
 
 impl AudioMixerSnapshot {
+    fn collect_app_pids(
+        &self,
+        stack_pids: &mut [u32; 32],
+        heap_pids: &mut Vec<u32>,
+    ) -> Option<usize> {
+        let mut stack_len = 0usize;
+        let mut overflowed = false;
+        for s in &self.sessions {
+            if s.is_system_sounds {
+                continue;
+            }
+            if overflowed {
+                heap_pids.push(s.process_id);
+            } else if stack_len < stack_pids.len() {
+                stack_pids[stack_len] = s.process_id;
+                stack_len += 1;
+            } else {
+                heap_pids.reserve(self.sessions.len());
+                heap_pids.extend_from_slice(stack_pids);
+                heap_pids.push(s.process_id);
+                overflowed = true;
+            }
+        }
+        (!overflowed).then_some(stack_len)
+    }
+
     /// Computes the canonical structural key (`"{sorted_pids}|{out_id}|{in_id}|{out_cnt}|{in_cnt}"`).
     #[must_use]
     pub fn structure_key(&self) -> String {
-        let mut pids: Vec<u32> = self
-            .sessions
-            .iter()
-            .filter(|s| !s.is_system_sounds)
-            .map(|s| s.process_id)
-            .collect();
+        let mut stack_pids = [0u32; 32];
+        let mut heap_pids: Vec<u32> = Vec::new();
+        let pids: &mut [u32] = match self.collect_app_pids(&mut stack_pids, &mut heap_pids) {
+            Some(len) => &mut stack_pids[..len],
+            None => &mut heap_pids,
+        };
         pids.sort_unstable();
 
-        let mut apps = String::with_capacity(pids.len() * 6);
-        for (idx, pid) in pids.iter().enumerate() {
-            if idx > 0 {
-                apps.push(',');
-            }
-            apps.push_str(&pid.to_string());
-        }
         let output_id = Self::find_default_device(&self.output).map_or("", |d| d.id.as_str());
         let input_id = Self::find_default_device(&self.input).map_or("", |d| d.id.as_str());
-        format!(
-            "{apps}|{output_id}|{input_id}|{}|{}",
+        let mut out = String::with_capacity(pids.len() * 6 + output_id.len() + input_id.len() + 16);
+        for (idx, &pid) in pids.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{pid}");
+        }
+        let _ = write!(
+            out,
+            "|{output_id}|{input_id}|{}|{}",
             self.output.len(),
             self.input.len()
-        )
+        );
+        out
     }
 
     fn find_default_device(devices: &[AudioDeviceInfo]) -> Option<&AudioDeviceInfo> {
@@ -110,11 +142,69 @@ pub struct CachedSessionMetadata {
     pub exe_path: Option<String>,
 }
 
+trait MetadataKey {
+    fn pid(&self) -> u32;
+    fn raw(&self) -> &str;
+}
+
+impl PartialEq for dyn MetadataKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid() == other.pid() && self.raw() == other.raw()
+    }
+}
+
+impl Eq for dyn MetadataKey + '_ {}
+
+impl Hash for dyn MetadataKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.pid().hash(state);
+        self.raw().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedMetadataKey(u32, Arc<str>);
+
+impl Hash for OwnedMetadataKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.as_ref().hash(state);
+    }
+}
+
+impl MetadataKey for OwnedMetadataKey {
+    fn pid(&self) -> u32 {
+        self.0
+    }
+
+    fn raw(&self) -> &str {
+        &self.1
+    }
+}
+
+impl<'a> Borrow<dyn MetadataKey + 'a> for OwnedMetadataKey {
+    fn borrow(&self) -> &(dyn MetadataKey + 'a) {
+        self
+    }
+}
+
+struct LookupMetadataKey<'a>(u32, &'a str);
+
+impl MetadataKey for LookupMetadataKey<'_> {
+    fn pid(&self) -> u32 {
+        self.0
+    }
+
+    fn raw(&self) -> &str {
+        self.1
+    }
+}
+
 /// Bounded 128-entry FIFO session metadata cache keyed by `(pid, raw_identifier)`.
 #[derive(Debug, Default)]
 pub struct SessionMetadataCache {
-    order: VecDeque<(u32, String)>,
-    entries: HashMap<(u32, String), CachedSessionMetadata>,
+    order: VecDeque<OwnedMetadataKey>,
+    entries: HashMap<OwnedMetadataKey, CachedSessionMetadata>,
 }
 
 impl SessionMetadataCache {
@@ -144,7 +234,8 @@ impl SessionMetadataCache {
         raw_identifier: &str,
         started_at: u64,
     ) -> Option<&CachedSessionMetadata> {
-        let entry = self.entries.get(&(pid, raw_identifier.to_owned()))?;
+        let lookup = LookupMetadataKey(pid, raw_identifier);
+        let entry = self.entries.get(&lookup as &dyn MetadataKey)?;
         if started_at != 0 && entry.started_at != started_at {
             return None;
         }
@@ -153,8 +244,8 @@ impl SessionMetadataCache {
 
     /// Inserts or refreshes metadata, evicting the oldest entry if `128` entries are reached.
     pub fn insert(&mut self, pid: u32, raw_identifier: String, meta: CachedSessionMetadata) {
-        let key = (pid, raw_identifier);
-        if let Some(existing) = self.entries.get_mut(&key) {
+        let lookup = LookupMetadataKey(pid, &raw_identifier);
+        if let Some(existing) = self.entries.get_mut(&lookup as &dyn MetadataKey) {
             *existing = meta;
             return;
         }
@@ -165,6 +256,7 @@ impl SessionMetadataCache {
                 break;
             }
         }
+        let key = OwnedMetadataKey(pid, Arc::from(raw_identifier));
         self.order.push_back(key.clone());
         self.entries.insert(key, meta);
     }
@@ -179,7 +271,8 @@ impl SessionMetadataCache {
             self.order.clear();
             return;
         }
-        self.entries.retain(|(pid, _), _| active_pids.contains(pid));
+        self.entries
+            .retain(|OwnedMetadataKey(pid, _), _| active_pids.contains(pid));
         self.order.retain(|key| self.entries.contains_key(key));
     }
 }

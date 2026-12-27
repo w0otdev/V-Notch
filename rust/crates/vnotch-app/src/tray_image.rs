@@ -371,6 +371,7 @@ impl IconWorker {
         let wake_worker = Arc::clone(&wake);
         thread::Builder::new()
             .name("MainView.TrayIcons".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 while let Ok(first) = rx.recv() {
                     let mut resolved = first.run();

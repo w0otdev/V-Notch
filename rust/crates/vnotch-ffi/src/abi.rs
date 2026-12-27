@@ -387,7 +387,7 @@ const BACKEND_ID_RUST: u32 = 2;
 
 /// Queries the ABI version descriptor (`vn_abi_query`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry point validates pointer nullness and capacity before unaligned write inside ffi_guard"
@@ -419,7 +419,7 @@ pub extern "system" fn vn_abi_query(capacity: u32, info: *mut VnAbiInfo) -> i32 
 
 /// Queries ABI 2.2 runtime capabilities (`vn_abi_capabilities`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry point validates pointer nullness and alignment before write inside ffi_guard"
@@ -448,7 +448,7 @@ pub extern "system" fn vn_abi_capabilities(out_caps: *mut VnAbiCapabilities) -> 
 
 /// Frees a Rust-allocated byte buffer (`vn_free_bytes`).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Delegates validated `(ptr, len)` contract to `free_owned_bytes` inside ffi_guard"

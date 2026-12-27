@@ -947,6 +947,7 @@ impl Worker {
         let callbacks = tx.clone();
         std::thread::Builder::new()
             .name("preview-network".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let _watch = NetworkWatch::subscribe(callbacks, Arc::clone(&worker_stopped));
                 run((&rx, &worker_stopped), &output);
@@ -1036,6 +1037,7 @@ impl Lookup {
         let output = Arc::clone(&self.0);
         std::thread::Builder::new()
             .name("preview-network-lookup".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let value = match net::execute_network_action(code, arg) {
                     Ok(s) if !s.trim().is_empty() && s != "timeout" => Some(s),

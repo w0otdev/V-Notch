@@ -7,7 +7,7 @@ use crate::sys::download::{DownloadConfig, DownloadRequest};
 static DOWNLOADS: HandleRegistry<DownloadRequest> = HandleRegistry::new();
 
 /// Creates a single-use cancellable request from UTF-8 JSON.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI callers retain readable input; UTF-8 and output pointer validation occur inside ffi_guard"
@@ -25,7 +25,7 @@ pub extern "system" fn vn_download_create(json: *const u8, len: u32, out_handle:
 }
 
 /// Fetches a response into an owned buffer; the caller frees it with `vn_free_bytes`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_download_send(handle: i64, out_bytes: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
         write_out(out_bytes, VnOwnedBytes::empty())?;
@@ -36,7 +36,7 @@ pub extern "system" fn vn_download_send(handle: i64, out_bytes: *mut VnOwnedByte
 }
 
 /// Cancels a request, including a request that has not started yet.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_download_cancel(handle: i64) -> i32 {
     ffi_guard(|| {
         DOWNLOADS
@@ -48,7 +48,7 @@ pub extern "system" fn vn_download_cancel(handle: i64) -> i32 {
 }
 
 /// Releases the handle while outstanding operations retain their leases.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_download_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if DOWNLOADS.remove(handle) {

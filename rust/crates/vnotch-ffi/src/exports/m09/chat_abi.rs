@@ -19,7 +19,7 @@ static CHAT_REPOS: ImmortalRegistry<ChatRepoActor> = ImmortalRegistry::new();
 
 /// Opens an encrypted chat repository at `req.store_dir_utf8` and spawns its serial actor.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_create(
     session: i64,
     req: *const VnChatRepoCreateReq,
@@ -40,7 +40,7 @@ pub extern "system" fn vn_chat_repo_create(
 
 /// Flushes pending writes and shuts down a [`ChatRepoActor`] handle.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if CHAT_REPOS.remove(handle) {
@@ -53,7 +53,7 @@ pub extern "system" fn vn_chat_repo_destroy(handle: i64) -> i32 {
 
 /// Lists a page of conversation summaries serialized via `postcard`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_list(
     handle: i64,
     offset: i32,
@@ -71,7 +71,7 @@ pub extern "system" fn vn_chat_repo_list(
 
 /// Loads a message slice for a conversation serialized via `postcard`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_load(
     handle: i64,
     req: *const VnChatRepoLoadReq,
@@ -92,7 +92,7 @@ pub extern "system" fn vn_chat_repo_load(
 
 /// Loads provider-specific message parts as JSON, with an empty buffer for a missing chat.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_load_json(
     handle: i64,
     req: *const VnChatRepoLoadReq,
@@ -114,7 +114,7 @@ pub extern "system" fn vn_chat_repo_load_json(
 
 /// Returns the latest non-empty conversation summary JSON for `(provider, model)`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_latest(
     handle: i64,
     req: *const VnChatRepoLatestReq,
@@ -134,7 +134,7 @@ pub extern "system" fn vn_chat_repo_latest(
 
 /// Enqueues a [`vnotch_core::spotlight::SpotlightSavedChat`] JSON snapshot into the `64`-slot coalescing save queue.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_save(
     handle: i64,
     chat_json_utf8: *const u8,
@@ -152,7 +152,7 @@ pub extern "system" fn vn_chat_repo_save(
 
 /// Blocks the calling worker until the actor returns the result for this snapshot.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_save_sync(handle: i64, json_utf8: *const u8, len: u32) -> i32 {
     ffi_guard(|| {
         let actor = CHAT_REPOS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
@@ -164,7 +164,7 @@ pub extern "system" fn vn_chat_repo_save_sync(handle: i64, json_utf8: *const u8,
 
 /// Atomically deletes a conversation by `chat_id_utf8` (`N`-format GUID).
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_delete(
     handle: i64,
     chat_id_utf8: *const u8,
@@ -179,7 +179,7 @@ pub extern "system" fn vn_chat_repo_delete(
 
 /// Drains queued saves and atomically commits `catalog.enc`.
 #[cfg(feature = "ffi-exports")]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_chat_repo_flush(handle: i64) -> i32 {
     ffi_guard(|| {
         let actor = CHAT_REPOS.acquire(handle).ok_or(VnStatus::InvalidArg)?;

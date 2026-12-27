@@ -143,6 +143,7 @@ pub fn query(activate: Option<u128>) -> std::io::Result<Receiver<Snapshot>> {
     let (send, receive) = bounded(1);
     std::thread::Builder::new()
         .name("preview-power".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
             let failed = activate.is_some_and(|id| {
                 if let Err(error) = native::activate(id) {

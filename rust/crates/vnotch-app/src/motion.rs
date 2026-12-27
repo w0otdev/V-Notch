@@ -1700,6 +1700,7 @@ impl SoftSpring {
     }
 }
 
+#[inline]
 pub fn mix(from: f64, to: f64, progress: f64) -> f64 {
     if progress >= 1.0 {
         to

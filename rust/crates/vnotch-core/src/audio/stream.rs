@@ -185,19 +185,51 @@ impl VisualizerStream {
         }
     }
 
-    fn push_stereo_f32_packed(&mut self, buf: &[u8], frames: usize) {
-        let needed = frames.saturating_mul(8).min(buf.len());
-        for &frame in buf[..needed].as_chunks::<8>().0 {
+    #[inline]
+    fn push_stereo_f32_chunk(&mut self, chunk: &[[u8; 8]]) {
+        let mut local_rms_sum = self.rms_sum;
+        let dst_slice = &mut self.samples[self.position..self.position + chunk.len()];
+        for (dst, frame) in dst_slice.iter_mut().zip(chunk) {
             let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
             let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
             #[allow(
                 clippy::cast_possible_truncation,
-                reason = "Parity with C++ `static_cast<float>((l + r) / 2.0)`"
+                clippy::manual_midpoint,
+                reason = "f32 promoted to f64 cannot overflow; branchless parity with C++ `(l + r) / 2.0`"
             )]
-            let mono = f64::midpoint(f64::from(l), f64::from(r)) as f32;
-            self.push_mono_sample(mono);
+            let mono = ((f64::from(l) + f64::from(r)) * 0.5) as f32;
+            *dst = mono;
+            let mono_f64 = f64::from(mono);
+            local_rms_sum += mono_f64 * mono_f64;
         }
-        for _ in (needed / 8)..frames {
+        self.rms_sum = local_rms_sum;
+        self.position += chunk.len();
+        self.rms_count += i32::try_from(chunk.len()).unwrap_or(i32::MAX);
+    }
+
+    fn push_stereo_f32_packed(&mut self, buf: &[u8], frames: usize) {
+        let needed = frames.saturating_mul(8).min(buf.len());
+        let (chunks, _) = buf[..needed].as_chunks::<8>();
+        let mut idx = 0usize;
+        while idx < chunks.len() {
+            let until_fft = FFT_SIZE - self.position;
+            let until_rms = usize::try_from((self.rms_window - self.rms_count).max(1)).unwrap_or(1);
+            let step = (chunks.len() - idx).min(until_fft).min(until_rms);
+            self.push_stereo_f32_chunk(&chunks[idx..idx + step]);
+            idx += step;
+
+            if self.rms_count >= self.rms_window {
+                let mean_sq = self.rms_sum / f64::from(self.rms_count);
+                self.rms = normalize_amplitude_f32(mean_sq.sqrt());
+                self.rms_sum = 0.0;
+                self.rms_count = 0;
+            }
+            if self.position == FFT_SIZE {
+                self.position = 0;
+                self.run_fft_step();
+            }
+        }
+        for _ in chunks.len()..frames {
             self.push_mono_sample(0.0);
         }
     }

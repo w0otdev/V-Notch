@@ -73,7 +73,7 @@ impl SetupInstallHost for Host<'_> {
 }
 
 /// Runs the same Rust transaction used by production setup with injectable registration callbacks.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_install_with_callbacks(
     json: *const u8,
     len: u32,

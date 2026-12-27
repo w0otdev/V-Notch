@@ -106,30 +106,59 @@ fn is_unc_impl(path: &str, treat_file_localhost_as_unc: bool) -> bool {
 /// Returns `true` if two Windows paths refer to the same path or one is an ancestor of the other.
 #[must_use]
 pub fn paths_overlap(first: &str, second: &str) -> bool {
-    let a = normalize_win_path_key(first);
-    let b = normalize_win_path_key(second);
+    let a = norm_win_slice(first).as_bytes();
+    let b = norm_win_slice(second).as_bytes();
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    a.eq_ignore_ascii_case(&b) || is_ancestor_of(&a, &b) || is_ancestor_of(&b, &a)
+    win_bytes_eq(a, b) || is_win_ancestor(a, b) || is_win_ancestor(b, a)
 }
 
-fn normalize_win_path_key(raw: &str) -> String {
-    let replaced = raw.trim().replace('/', r"\");
-    let mut trimmed = replaced.as_str();
-    while trimmed.len() > 3 && trimmed.ends_with('\\') {
-        trimmed = &trimmed[..trimmed.len() - 1];
+#[inline]
+fn norm_win_slice(raw: &str) -> &str {
+    let mut s = raw.trim();
+    while s.len() > 3 && matches!(s.as_bytes().last(), Some(b'\\' | b'/')) {
+        s = &s[..s.len() - 1];
     }
-    trimmed.to_owned()
+    s
 }
 
-fn is_ancestor_of(parent: &str, child: &str) -> bool {
-    let pb = parent.as_bytes();
-    let cb = child.as_bytes();
-    if cb.len() <= pb.len() || !cb[..pb.len()].eq_ignore_ascii_case(pb) {
+#[inline]
+const fn win_byte_eq(a: u8, b: u8) -> bool {
+    let na = if a == b'/' {
+        b'\\'
+    } else {
+        a.to_ascii_lowercase()
+    };
+    let nb = if b == b'/' {
+        b'\\'
+    } else {
+        b.to_ascii_lowercase()
+    };
+    na == nb
+}
+
+#[inline]
+fn win_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| win_byte_eq(x, y))
+}
+
+#[inline]
+fn is_win_ancestor(parent: &[u8], child: &[u8]) -> bool {
+    if child.len() <= parent.len() || !win_bytes_eq(parent, &child[..parent.len()]) {
         return false;
     }
-    parent.ends_with('\\') || cb.get(pb.len()) == Some(&b'\\')
+    matches!(parent.last(), Some(b'\\' | b'/'))
+        || matches!(child.get(parent.len()), Some(b'\\' | b'/'))
+}
+
+fn normalize_win_path_key(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = norm_win_slice(raw);
+    if trimmed.contains('/') {
+        std::borrow::Cow::Owned(trimmed.replace('/', r"\"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
 }
 
 /// Checks whether a Windows path string is fully qualified (drive root or UNC).
@@ -171,13 +200,16 @@ fn windows_path_root(path: &str) -> Option<&str> {
 }
 
 fn is_redirected_app_data(path: &str, allowed_unc_roots: &[String]) -> bool {
-    let normalized_path = normalize_win_path_key(path);
+    let normalized_path = norm_win_slice(path).as_bytes();
     allowed_unc_roots.iter().any(|root| {
-        let r = normalize_win_path_key(root);
-        r.starts_with(r"\\")
-            && !r.starts_with(r"\\?\")
-            && !r.starts_with(r"\\.\")
-            && (normalized_path.eq_ignore_ascii_case(&r) || is_ancestor_of(&r, &normalized_path))
+        let r = norm_win_slice(root).as_bytes();
+        let starts_unc =
+            r.len() >= 2 && matches!(r[0], b'\\' | b'/') && matches!(r[1], b'\\' | b'/');
+        let is_device_prefix =
+            r.len() >= 4 && matches!(r[2], b'?' | b'.') && matches!(r[3], b'\\' | b'/');
+        starts_unc
+            && !is_device_prefix
+            && (win_bytes_eq(normalized_path, r) || is_win_ancestor(r, normalized_path))
     })
 }
 
@@ -191,16 +223,14 @@ pub fn is_drive_root(path: &str) -> bool {
     if path.contains('\0') {
         return false;
     }
-    let trimmed_raw = path.trim();
-    if trimmed_raw.is_empty() {
+    let trimmed = norm_win_slice(path);
+    if trimmed.is_empty() {
         return false;
     }
-    let normalized = normalize_win_path_key(trimmed_raw);
-    let trimmed = normalized.as_str();
     let Some(root) = windows_path_root(trimmed) else {
         return false;
     };
-    trimmed.eq_ignore_ascii_case(trim_ending_separators(root))
+    win_bytes_eq(trimmed.as_bytes(), trim_ending_separators(root).as_bytes())
 }
 
 /// Returns `true` if `path` or any non-root ancestor has a blocked reparse point (junction/symlink).
@@ -215,7 +245,7 @@ pub fn has_blocked_reparse_point(
         .to_str()
         .ok_or(VnCoreError::InvalidArg("path must be valid UTF-8"))?;
     let normalized = normalize_win_path_key(raw);
-    let trimmed = normalized.as_str();
+    let trimmed = normalized.as_ref();
     let trimmed_root = windows_path_root(trimmed).map_or("", trim_ending_separators);
     let mut current = Some(Path::new(trimmed));
     while let Some(node) = current {
@@ -285,7 +315,7 @@ pub fn validate_delete_path(
         ));
     }
     let normalized = normalize_win_path_key(raw);
-    let trimmed = normalized.as_str();
+    let trimmed = normalized.as_ref();
     let root = windows_path_root(trimmed)
         .ok_or_else(|| VnCoreError::Failure("refusing deletion without path root".to_owned()))?;
     if trimmed.eq_ignore_ascii_case(trim_ending_separators(root)) {

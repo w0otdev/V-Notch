@@ -43,10 +43,14 @@ pub struct GlassInteractionState {
 }
 
 #[inline]
-fn step_spring(value: &mut f64, velocity: &mut f64, target: f64, params: (f64, f64, f64)) {
-    let (stiffness, damping, dt) = params;
+fn step_spring_damped(
+    value: &mut f64,
+    velocity: &mut f64,
+    target: f64,
+    (stiffness, damp_factor, dt): (f64, f64, f64),
+) {
     *velocity += (target - *value) * stiffness * dt;
-    *velocity *= (-damping * dt).exp();
+    *velocity *= damp_factor;
     *value += *velocity * dt;
 }
 
@@ -60,20 +64,24 @@ impl GlassInteractionState {
     /// Returns `true` when all axes have settled at their targets.
     pub fn advance(&mut self, delta_time: f64) -> bool {
         let dt = delta_time.clamp(0.0, 1.0 / 20.0);
-        self.step_primary_springs(dt);
+        let damp18 = (-18.0 * dt).exp();
+        let damp15 = (-15.0 * dt).exp();
+        let damp14 = (-14.0 * dt).exp();
+
+        self.step_primary_springs(dt, damp18, damp15);
         let light_target_x = REST_LIGHT_X + (self.x - REST_LIGHT_X) * self.press;
         let light_target_y = REST_LIGHT_Y + (self.y - REST_LIGHT_Y) * self.press;
-        step_spring(
+        step_spring_damped(
             &mut self.light_x,
             &mut self.light_velocity_x,
             light_target_x,
-            (75.0, 14.0, dt),
+            (75.0, damp14, dt),
         );
-        step_spring(
+        step_spring_damped(
             &mut self.light_y,
             &mut self.light_velocity_y,
             light_target_y,
-            (75.0, 14.0, dt),
+            (75.0, damp14, dt),
         );
         let settled = self.all_axes_settled(light_target_x, light_target_y);
         if settled {
@@ -82,30 +90,31 @@ impl GlassInteractionState {
         settled
     }
 
-    fn step_primary_springs(&mut self, dt: f64) {
-        step_spring(
+    #[inline]
+    fn step_primary_springs(&mut self, dt: f64, damp18: f64, damp15: f64) {
+        step_spring_damped(
             &mut self.x,
             &mut self.velocity_x,
             self.target_x,
-            (150.0, 18.0, dt),
+            (150.0, damp18, dt),
         );
-        step_spring(
+        step_spring_damped(
             &mut self.y,
             &mut self.velocity_y,
             self.target_y,
-            (150.0, 18.0, dt),
+            (150.0, damp18, dt),
         );
-        step_spring(
+        step_spring_damped(
             &mut self.active,
             &mut self.active_velocity,
             self.active_target,
-            (95.0, 15.0, dt),
+            (95.0, damp15, dt),
         );
-        step_spring(
+        step_spring_damped(
             &mut self.press,
             &mut self.press_velocity,
             self.press_target,
-            (210.0, 18.0, dt),
+            (210.0, damp18, dt),
         );
     }
 

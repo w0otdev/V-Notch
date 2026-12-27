@@ -97,6 +97,23 @@ mod tests {
     use vnotch_core::settings::NotchSettings;
 
     #[test]
+    fn donate_qr_cache_evicts_cleanly_and_redecodes_identically() -> Result<()> {
+        let first = donate_qr(false)?;
+        assert!(qr_initialized());
+        let first_rtl = donate_qr(true)?;
+        assert_eq!(first.dimensions(), (432, 450));
+        assert_eq!(first_rtl.dimensions(), (432, 450));
+        trim_ephemeral_caches();
+        assert!(!qr_initialized());
+        assert!(DONATE_QR_RTL.lock().is_none());
+        let second = donate_qr(false)?;
+        assert!(qr_initialized());
+        assert_eq!(first.as_raw(), second.as_raw());
+        trim_ephemeral_caches();
+        Ok(())
+    }
+
+    #[test]
     fn search_model_row_exposes_the_same_actions_as_the_translation_page() -> Result<()> {
         let mut editor = Editor::new(
             &NotchSettings {
@@ -3028,8 +3045,12 @@ impl SettingsView {
                 opacity: 1.0,
             },
         };
-        if editor.section == Section::Donating && !editor.searching() && self.qr.is_none() {
-            self.qr = Some(SharedQr(donate_qr(self.rtl)?));
+        if editor.section == Section::Donating && !editor.searching() {
+            if self.qr.is_none() {
+                self.qr = Some(SharedQr(donate_qr(self.rtl)?));
+            }
+        } else if self.turn.is_none() {
+            self.qr = None;
         }
         let icons = settings_icons()?;
         let update_icons = update_icons()?;
@@ -3128,8 +3149,10 @@ fn shell_background(w: u32, h: u32, scale: f64) -> (RgbaImage, Vec<ShadowPixel>)
 }
 
 static SETTINGS_ICONS: std::sync::OnceLock<GrayImage> = std::sync::OnceLock::new();
-static DONATE_QR: std::sync::OnceLock<RgbaImage> = std::sync::OnceLock::new();
-static DONATE_QR_RTL: std::sync::OnceLock<RgbaImage> = std::sync::OnceLock::new();
+static DONATE_QR: parking_lot::Mutex<Option<std::sync::Arc<RgbaImage>>> =
+    parking_lot::Mutex::new(None);
+static DONATE_QR_RTL: parking_lot::Mutex<Option<std::sync::Arc<RgbaImage>>> =
+    parking_lot::Mutex::new(None);
 static UPDATE_ICONS: std::sync::OnceLock<icon::UpdateIcons> = std::sync::OnceLock::new();
 
 struct LazySettingsIcons;
@@ -3164,13 +3187,13 @@ impl std::ops::Deref for LazyUpdateIcons {
     }
 }
 
-struct SharedQr(&'static RgbaImage);
+struct SharedQr(std::sync::Arc<RgbaImage>);
 
 impl std::ops::Deref for SharedQr {
     type Target = RgbaImage;
 
     fn deref(&self) -> &Self::Target {
-        self.0
+        &self.0
     }
 }
 
@@ -3181,7 +3204,13 @@ pub(crate) fn atlas_initialized() -> bool {
 
 #[cfg(test)]
 pub(crate) fn qr_initialized() -> bool {
-    DONATE_QR.get().is_some()
+    DONATE_QR.lock().is_some()
+}
+
+/// Releases decoded Donate QR bitmaps (`~778 KiB` each) when the Settings window closes.
+pub(crate) fn trim_ephemeral_caches() {
+    *DONATE_QR.lock() = None;
+    *DONATE_QR_RTL.lock() = None;
 }
 
 fn update_icons() -> Result<&'static icon::UpdateIcons> {
@@ -3192,25 +3221,35 @@ fn update_icons() -> Result<&'static icon::UpdateIcons> {
     Ok(UPDATE_ICONS.get_or_init(|| parsed))
 }
 
-fn donate_qr(rtl: bool) -> Result<&'static RgbaImage> {
-    let base = if let Some(cached) = DONATE_QR.get() {
-        cached
-    } else {
-        // BitmapImage.DecodePixelWidth in SettingsWindow.xaml. Both the viewport and
-        // the lower-resolution page wave sample this same decoded source.
-        let decoded = image::load_from_memory(include_bytes!("../../../../Assets/QR.PNG"))?
-            .resize_exact(432, 450, image::imageops::FilterType::Triangle)
-            .into_rgba8();
-        DONATE_QR.get_or_init(|| decoded)
+fn donate_qr(rtl: bool) -> Result<std::sync::Arc<RgbaImage>> {
+    let base = {
+        let mut guard = DONATE_QR.lock();
+        if let Some(cached) = guard.as_ref() {
+            std::sync::Arc::clone(cached)
+        } else {
+            // BitmapImage.DecodePixelWidth in SettingsWindow.xaml. Both the viewport and
+            // the lower-resolution page wave sample this same decoded source.
+            let decoded = std::sync::Arc::new(
+                image::load_from_memory(include_bytes!("../../../../Assets/QR.PNG"))?
+                    .resize_exact(432, 450, image::imageops::FilterType::Triangle)
+                    .into_rgba8(),
+            );
+            *guard = Some(std::sync::Arc::clone(&decoded));
+            decoded
+        }
     };
     if !rtl {
         return Ok(base);
     }
-    Ok(DONATE_QR_RTL.get_or_init(|| {
-        let mut flipped = base.clone();
-        image::imageops::flip_horizontal_in_place(&mut flipped);
-        flipped
-    }))
+    let mut guard = DONATE_QR_RTL.lock();
+    if let Some(cached) = guard.as_ref() {
+        return Ok(std::sync::Arc::clone(cached));
+    }
+    let mut flipped = (*base).clone();
+    image::imageops::flip_horizontal_in_place(&mut flipped);
+    let flipped = std::sync::Arc::new(flipped);
+    *guard = Some(std::sync::Arc::clone(&flipped));
+    Ok(flipped)
 }
 
 fn settings_icons() -> Result<&'static GrayImage> {

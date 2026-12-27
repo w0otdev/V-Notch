@@ -269,6 +269,7 @@ impl Reader {
         let updates = queued.clone();
         std::thread::Builder::new()
             .name("MainView.ClipboardReader".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 while let Ok(notice) = updates.recv() {
                     if let Some(snapshot) =

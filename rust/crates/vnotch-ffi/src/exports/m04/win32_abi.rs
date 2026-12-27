@@ -72,13 +72,13 @@ fn write_out_lazy<T: Copy>(out: *mut T, f: impl FnOnce() -> T) -> Result<(), VnS
 // ---------------------------------------------------------------------------
 
 /// Queries the foreground window handle (`vn_win32_get_foreground_window`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_foreground_window(out_hwnd: *mut i64) -> i32 {
     ffi_guard(|| write_out_lazy(out_hwnd, get_foreground_window))
 }
 
 /// Activates and brings `hwnd` to foreground (`vn_win32_set_foreground_window`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_set_foreground_window(hwnd: i64) -> i32 {
     ffi_guard(|| {
         if set_foreground_window(hwnd) {
@@ -90,25 +90,25 @@ pub extern "system" fn vn_win32_set_foreground_window(hwnd: i64) -> i32 {
 }
 
 /// Queries a related window via `GetWindow` (`vn_win32_get_window`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_window(hwnd: i64, command: u32, out_hwnd: *mut i64) -> i32 {
     ffi_guard(|| write_out_lazy(out_hwnd, || get_window(hwnd, command)))
 }
 
 /// Finds the window containing screen point `(x, y)` (`vn_win32_window_from_point`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_window_from_point(x: i32, y: i32, out_hwnd: *mut i64) -> i32 {
     ffi_guard(|| write_out_lazy(out_hwnd, || window_from_point(x, y)))
 }
 
 /// Queries `GetWindowLongW` (`vn_win32_get_window_long`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_window_long(hwnd: i64, index: i32, out_value: *mut i32) -> i32 {
     ffi_guard(|| write_out_lazy(out_value, || get_window_long(hwnd, index)))
 }
 
 /// Calls `SetWindowLongW` (`vn_win32_set_window_long`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_set_window_long(
     hwnd: i64,
     index: i32,
@@ -122,7 +122,7 @@ pub extern "system" fn vn_win32_set_window_long(
 }
 
 /// Repositions a window via `SetWindowPos` (`vn_win32_set_window_pos_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_set_window_pos_v2(req: *const VnSetWindowPosRequest) -> i32 {
     ffi_guard(|| {
         let r = read_req(req)?;
@@ -143,7 +143,7 @@ pub extern "system" fn vn_win32_set_window_pos_v2(req: *const VnSetWindowPosRequ
 }
 
 /// Reads window bounding rectangle (`vn_win32_get_window_rect`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_window_rect(hwnd: i64, out_rect: *mut VnWin32Rect) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_rect)?;
@@ -161,7 +161,7 @@ pub extern "system" fn vn_win32_get_window_rect(hwnd: i64, out_rect: *mut VnWin3
 }
 
 /// Queries window owning thread and process IDs (`vn_win32_get_window_thread_process_id`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_window_thread_process_id(
     hwnd: i64,
     out_process_id: *mut u32,
@@ -186,13 +186,13 @@ pub extern "system" fn vn_win32_get_window_thread_process_id(
 }
 
 /// Queries `GetDpiForWindow` (`vn_win32_get_dpi_for_window`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_dpi_for_window(hwnd: i64, out_dpi: *mut u32) -> i32 {
     ffi_guard(|| write_out_lazy(out_dpi, || get_dpi_for_window(hwnd)))
 }
 
 /// Queries per-monitor DPI via `GetDpiForMonitor` (`vn_win32_get_dpi_for_monitor`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_dpi_for_monitor(
     monitor: i64,
     dpi_type: i32,
@@ -212,7 +212,7 @@ pub extern "system" fn vn_win32_get_dpi_for_monitor(
 }
 
 /// Queries current cursor coordinates (`vn_win32_get_cursor_pos`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_cursor_pos(out_point: *mut VnWin32Point) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_point)?;
@@ -222,19 +222,19 @@ pub extern "system" fn vn_win32_get_cursor_pos(out_point: *mut VnWin32Point) -> 
 }
 
 /// Queries `GetSystemMetrics` (`vn_win32_get_system_metrics`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_system_metrics(index: i32, out_value: *mut i32) -> i32 {
     ffi_guard(|| write_out_lazy(out_value, || get_system_metrics(index)))
 }
 
 /// Queries `GetAsyncKeyState` (`vn_win32_get_async_key_state`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_async_key_state(vk: i32, out_state: *mut i16) -> i32 {
     ffi_guard(|| write_out_lazy(out_state, || get_async_key_state(vk)))
 }
 
 /// Registers a global hotkey (`vn_win32_register_hotkey_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_register_hotkey_v2(
     req: *const VnRegisterHotKeyRequest,
     out_last_error: *mut i32,
@@ -253,7 +253,7 @@ pub extern "system" fn vn_win32_register_hotkey_v2(
 }
 
 /// Unregisters a global hotkey (`vn_win32_unregister_hotkey`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_unregister_hotkey(hwnd: i64, id: i32) -> i32 {
     ffi_guard(|| {
         if unregister_hotkey(hwnd, id) {
@@ -265,7 +265,7 @@ pub extern "system" fn vn_win32_unregister_hotkey(hwnd: i64, id: i32) -> i32 {
 }
 
 /// Sets `SetWindowDisplayAffinity` (`vn_win32_set_window_display_affinity`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_set_window_display_affinity(
     hwnd: i64,
     affinity: u32,
@@ -284,7 +284,7 @@ pub extern "system" fn vn_win32_set_window_display_affinity(
 }
 
 /// Calls `DwmSetWindowAttribute` for an `i32` attribute (`vn_win32_dwm_set_window_attribute_int`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_dwm_set_window_attribute_int(
     hwnd: i64,
     attribute: i32,
@@ -299,7 +299,7 @@ pub extern "system" fn vn_win32_dwm_set_window_attribute_int(
 }
 
 /// Calls `DwmFlush` (`vn_win32_dwm_flush`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_dwm_flush(out_hresult: *mut i32) -> i32 {
     ffi_guard(|| {
         let hr = dwm_flush();
@@ -309,7 +309,7 @@ pub extern "system" fn vn_win32_dwm_flush(out_hresult: *mut i32) -> i32 {
 }
 
 /// Destroys a Win32 `HICON` (`vn_win32_destroy_icon`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_destroy_icon(handle: i64) -> i32 {
     ffi_guard(|| {
         let h = isize::try_from(handle).map_err(|_| VnStatus::InvalidArg)?;
@@ -322,7 +322,7 @@ pub extern "system" fn vn_win32_destroy_icon(handle: i64) -> i32 {
 }
 
 /// Queries display refresh frequency in Hz for optional UTF-8 device name (`vn_win32_get_display_frequency_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_display_frequency_utf8(
     device_utf8: *const u8,
     device_len: u32,
@@ -348,7 +348,7 @@ pub extern "system" fn vn_win32_get_display_frequency_utf8(
 }
 
 /// Calls `ShowWindow` (`vn_win32_show_window`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_show_window(hwnd: i64, command: i32) -> i32 {
     ffi_guard(|| {
         if show_window(hwnd, command) {
@@ -360,7 +360,7 @@ pub extern "system" fn vn_win32_show_window(hwnd: i64, command: i32) -> i32 {
 }
 
 /// Calls `BringWindowToTop` (`vn_win32_bring_window_to_top`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_bring_window_to_top(hwnd: i64) -> i32 {
     ffi_guard(|| {
         if bring_window_to_top(hwnd) {
@@ -372,7 +372,7 @@ pub extern "system" fn vn_win32_bring_window_to_top(hwnd: i64) -> i32 {
 }
 
 /// Calls `AttachThreadInput` (`vn_win32_attach_thread_input`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_attach_thread_input(
     attach_id: u32,
     attach_to: u32,
@@ -388,7 +388,7 @@ pub extern "system" fn vn_win32_attach_thread_input(
 }
 
 /// Registers `hwnd` for clipboard format change notifications (`vn_win32_add_clipboard_format_listener`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_add_clipboard_format_listener(
     hwnd: i64,
     out_last_error: *mut i32,
@@ -406,7 +406,7 @@ pub extern "system" fn vn_win32_add_clipboard_format_listener(
 }
 
 /// Unregisters `hwnd` as a clipboard format listener (`vn_win32_remove_clipboard_format_listener`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_remove_clipboard_format_listener(hwnd: i64) -> i32 {
     ffi_guard(|| {
         if remove_clipboard_format_listener(hwnd) {
@@ -418,19 +418,19 @@ pub extern "system" fn vn_win32_remove_clipboard_format_listener(hwnd: i64) -> i
 }
 
 /// Queries `GetClipboardSequenceNumber` (`vn_win32_get_clipboard_sequence_number`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_clipboard_sequence_number(out_sequence: *mut u32) -> i32 {
     ffi_guard(|| write_out_lazy(out_sequence, get_clipboard_sequence_number))
 }
 
 /// Queries `GetClipboardOwner` (`vn_win32_get_clipboard_owner`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_clipboard_owner(out_hwnd: *mut i64) -> i32 {
     ffi_guard(|| write_out_lazy(out_hwnd, get_clipboard_owner))
 }
 
 /// Calls `timeBeginPeriod` (`vn_win32_time_begin_period`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_time_begin_period(period_ms: u32, out_result: *mut u32) -> i32 {
     ffi_guard(|| {
         let (res, ok) = time_begin_period(period_ms);
@@ -443,7 +443,7 @@ pub extern "system" fn vn_win32_time_begin_period(period_ms: u32, out_result: *m
 }
 
 /// Calls `timeEndPeriod` (`vn_win32_time_end_period`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_time_end_period(period_ms: u32) -> i32 {
     ffi_guard(|| {
         if time_end_period(period_ms) {
@@ -455,7 +455,7 @@ pub extern "system" fn vn_win32_time_end_period(period_ms: u32) -> i32 {
 }
 
 /// Resolves monitor handle from point (`vn_win32_monitor_from_point`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_monitor_from_point(
     x: i32,
     y: i32,
@@ -466,7 +466,7 @@ pub extern "system" fn vn_win32_monitor_from_point(
 }
 
 /// Queries `MONITORINFO` (`vn_win32_get_monitor_info`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_monitor_info(
     monitor: i64,
     out_info: *mut VnWin32MonitorInfo,
@@ -497,7 +497,7 @@ pub extern "system" fn vn_win32_get_monitor_info(
 }
 
 /// Enumerates top-level windows (`vn_win32_enum_top_level_windows`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_enum_top_level_windows(
     buffer: *mut i64,
     capacity: i32,
@@ -519,7 +519,7 @@ pub extern "system" fn vn_win32_enum_top_level_windows(
 }
 
 /// Reads window text as UTF-8 `VnOwnedBytes` (`vn_win32_get_window_text_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_window_text_utf8(
     hwnd: i64,
     out_utf8: *mut VnOwnedBytes,
@@ -544,7 +544,7 @@ pub extern "system" fn vn_win32_get_window_text_utf8(
 }
 
 /// Reads window class name as UTF-8 `VnOwnedBytes` (`vn_win32_get_class_name_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_class_name_utf8(hwnd: i64, out_utf8: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_utf8)?;
@@ -562,19 +562,19 @@ pub extern "system" fn vn_win32_get_class_name_utf8(hwnd: i64, out_utf8: *mut Vn
 // ---------------------------------------------------------------------------
 
 /// Queries `GetCurrentProcess` (`vn_win32_get_current_process`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_current_process(out_handle: *mut i64) -> i32 {
     ffi_guard(|| write_out_lazy(out_handle, get_current_process))
 }
 
 /// Queries `GetCurrentThreadId` (`vn_win32_get_current_thread_id`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_current_thread_id(out_thread_id: *mut u32) -> i32 {
     ffi_guard(|| write_out_lazy(out_thread_id, get_current_thread_id))
 }
 
 /// Queries `GetSystemTimes` (`vn_win32_get_system_times`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_system_times(
     idle: *mut VnWin32FileTime,
     kernel: *mut VnWin32FileTime,
@@ -592,7 +592,7 @@ pub extern "system" fn vn_win32_get_system_times(
 }
 
 /// Queries `GetThreadTimes` for current thread (`vn_win32_get_current_thread_times`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_current_thread_times(
     kernel: *mut VnWin32FileTime,
     user: *mut VnWin32FileTime,
@@ -607,7 +607,7 @@ pub extern "system" fn vn_win32_get_current_thread_times(
 }
 
 /// Queries `GetProcessTimes` (`vn_win32_get_process_times`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_process_times(
     process: i64,
     kernel: *mut VnWin32FileTime,
@@ -626,7 +626,7 @@ pub extern "system" fn vn_win32_get_process_times(
 }
 
 /// Queries `GetProcessMemoryInfo` (`vn_win32_get_process_memory_info`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_process_memory_info(
     process: i64,
     out_counters: *mut VnProcessMemoryCountersEx,
@@ -657,7 +657,7 @@ pub extern "system" fn vn_win32_get_process_memory_info(
 }
 
 /// Creates a high-resolution waitable timer (`vn_win32_create_high_resolution_timer`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_create_high_resolution_timer(out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_handle)?;
@@ -667,7 +667,7 @@ pub extern "system" fn vn_win32_create_high_resolution_timer(out_handle: *mut i6
 }
 
 /// Arms a waitable timer (`vn_win32_set_waitable_timer`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_set_waitable_timer(timer: i64, due_100ns: i64) -> i32 {
     ffi_guard(|| {
         if timer == 0 {
@@ -683,7 +683,7 @@ pub extern "system" fn vn_win32_set_waitable_timer(timer: i64, due_100ns: i64) -
 }
 
 /// Cancels a waitable timer (`vn_win32_cancel_waitable_timer`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_cancel_waitable_timer(timer: i64) -> i32 {
     ffi_guard(|| {
         if timer == 0 {
@@ -699,7 +699,7 @@ pub extern "system" fn vn_win32_cancel_waitable_timer(timer: i64) -> i32 {
 }
 
 /// Waits on two handles (`vn_win32_wait_for_any_of_two`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_wait_for_any_of_two(
     first: i64,
     second: i64,
@@ -722,7 +722,7 @@ pub extern "system" fn vn_win32_wait_for_any_of_two(
 }
 
 /// Acquires the desktop screen DC (`vn_win32_get_screen_dc`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_get_screen_dc(out_dc: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_dc)?;
@@ -732,7 +732,7 @@ pub extern "system" fn vn_win32_get_screen_dc(out_dc: *mut i64) -> i32 {
 }
 
 /// Releases a desktop screen DC (`vn_win32_release_screen_dc`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_release_screen_dc(dc: i64) -> i32 {
     ffi_guard(|| {
         if release_screen_dc(dc) {
@@ -744,7 +744,7 @@ pub extern "system" fn vn_win32_release_screen_dc(dc: i64) -> i32 {
 }
 
 /// Captures a screen rectangle into a destination DC (`vn_win32_capture_screen_rect_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_capture_screen_rect_v2(
     req: *const VnCaptureScreenRectRequest,
 ) -> i32 {
@@ -764,7 +764,7 @@ pub extern "system" fn vn_win32_capture_screen_rect_v2(
 }
 
 /// Clips `hwnd` to a rounded rectangle region (`vn_win32_set_rounded_window_region_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_set_rounded_window_region_v2(
     req: *const VnRoundedWindowRegionRequest,
 ) -> i32 {
@@ -783,7 +783,7 @@ pub extern "system" fn vn_win32_set_rounded_window_region_v2(
 }
 
 /// Creates a top-down 32bpp GDI DIB surface (`vn_gdi_create_dib_surface`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_gdi_create_dib_surface(
     screen_dc: i64,
     width: i32,
@@ -809,7 +809,7 @@ pub extern "system" fn vn_gdi_create_dib_surface(
 }
 
 /// Destroys a GDI DIB surface (`vn_gdi_destroy_dib_surface`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_gdi_destroy_dib_surface(surface: *mut VnDibSurface) -> i32 {
     ffi_guard(|| {
         let pod = read_mut(surface)?;
@@ -825,7 +825,7 @@ pub extern "system" fn vn_gdi_destroy_dib_surface(surface: *mut VnDibSurface) ->
 }
 
 /// Installs an out-of-context `WinEvent` hook slot (`vn_win32_win_event_hook_install_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_win_event_hook_install_v2(
     req: *const VnWinEventHookInstallRequest,
     out_slot: *mut i32,
@@ -841,13 +841,13 @@ pub extern "system" fn vn_win32_win_event_hook_install_v2(
 }
 
 /// Uninstalls a `WinEvent` hook slot (`vn_win32_win_event_hook_uninstall`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_win_event_hook_uninstall(slot_index: i32) -> i32 {
     ffi_guard(|| win_event_hook_uninstall(slot_index).map_err(to_status))
 }
 
 /// Creates a hard link from UTF-8 `(destination, existing)` paths (`vn_win32_create_hard_link_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_create_hard_link_utf8(
     req: *const VnTwoUtf8SlicesRequest,
     out_last_error: *mut i32,
@@ -872,7 +872,7 @@ pub extern "system" fn vn_win32_create_hard_link_utf8(
 }
 
 /// Compares process image path against UTF-8 `expected` (`vn_process_image_path_equals_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_process_image_path_equals_utf8(
     process_id: u32,
     expected_utf8: *const u8,
@@ -893,7 +893,7 @@ pub extern "system" fn vn_process_image_path_equals_utf8(
 }
 
 /// Creates a `FILE_FLAG_DELETE_ON_CLOSE` file handle from UTF-8 path (`vn_file_create_delete_on_close_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_file_create_delete_on_close_utf8(
     path_utf8: *const u8,
     path_len: u32,
@@ -917,7 +917,7 @@ pub extern "system" fn vn_file_create_delete_on_close_utf8(
 }
 
 /// Finds a top-level window by UTF-8 class name (`vn_win32_find_window_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_find_window_utf8(
     class_utf8: *const u8,
     class_len: u32,
@@ -933,7 +933,7 @@ pub extern "system" fn vn_win32_find_window_utf8(
 }
 
 /// Sends a message with timeout (`vn_win32_send_message_timeout_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_win32_send_message_timeout_v2(
     req: *const VnSendMessageTimeoutRequest,
     out_result: *mut i64,

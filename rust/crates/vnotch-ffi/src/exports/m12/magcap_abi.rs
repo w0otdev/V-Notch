@@ -196,7 +196,7 @@ pub(crate) fn backdrop_composite_frame_inner(
 }
 
 /// Creates an opaque `MagnifierSource` handle (`vn_magcap_create_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_create_v2(out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         if !valid_mut_ptr(out_handle) {
@@ -212,7 +212,7 @@ pub extern "system" fn vn_magcap_create_v2(out_handle: *mut i64) -> i32 {
 }
 
 /// Starts the magnifier capture STA pump thread (`vn_magcap_initialize_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_initialize_v2(
     handle: i64,
     exclude_hwnd: i64,
@@ -236,7 +236,7 @@ pub extern "system" fn vn_magcap_initialize_v2(
 }
 
 /// Stops the magnifier STA pump thread (`vn_magcap_stop_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_stop_v2(handle: i64, out_exited: *mut u8) -> i32 {
     ffi_guard(|| {
         if out_exited.is_null() {
@@ -251,7 +251,7 @@ pub extern "system" fn vn_magcap_stop_v2(handle: i64, out_exited: *mut u8) -> i3
 }
 
 /// Destroys a magnifier capture source handle (`vn_magcap_destroy_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_destroy_v2(handle: i64, out_released: *mut u8) -> i32 {
     ffi_guard(|| {
         if out_released.is_null() {
@@ -268,7 +268,7 @@ pub extern "system" fn vn_magcap_destroy_v2(handle: i64, out_released: *mut u8) 
 }
 
 /// Enables or pauses magnifier frame delivery (`vn_magcap_set_capture_enabled_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_set_capture_enabled_v2(handle: i64, enabled: u8) -> i32 {
     ffi_guard(|| {
         let src = SOURCES.acquire(handle).ok_or(VnStatus::InvalidArg)?;
@@ -278,7 +278,7 @@ pub extern "system" fn vn_magcap_set_capture_enabled_v2(handle: i64, enabled: u8
 }
 
 /// Reads `(ready, running)` state flags (`vn_magcap_get_state_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_get_state_v2(
     handle: i64,
     out_ready: *mut u8,
@@ -300,7 +300,7 @@ pub extern "system" fn vn_magcap_get_state_v2(
 }
 
 /// Adds a window handle to the magnifier exclusion list (`vn_magcap_add_exclude_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_add_exclude_v2(handle: i64, hwnd: i64) -> i32 {
     ffi_guard(|| {
         let src = SOURCES.acquire(handle).ok_or(VnStatus::InvalidArg)?;
@@ -311,7 +311,7 @@ pub extern "system" fn vn_magcap_add_exclude_v2(handle: i64, hwnd: i64) -> i32 {
 }
 
 /// Removes a window handle from the magnifier exclusion list (`vn_magcap_remove_exclude_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_remove_exclude_v2(handle: i64, hwnd: i64) -> i32 {
     ffi_guard(|| {
         let src = SOURCES.acquire(handle).ok_or(VnStatus::InvalidArg)?;
@@ -322,7 +322,7 @@ pub extern "system" fn vn_magcap_remove_exclude_v2(handle: i64, hwnd: i64) -> i3
 }
 
 /// Copies a captured BGRA region from magnifier into caller memory (`vn_magcap_capture_into_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_capture_into_v2(
     handle: i64,
     req: *const VnMagcapCaptureReq,
@@ -341,7 +341,7 @@ pub extern "system" fn vn_magcap_capture_into_v2(
 }
 
 /// Checks if the magnifier already holds a fresh usable frame for `rect` (`vn_magcap_has_usable_frame_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_has_usable_frame_v2(
     handle: i64,
     rect: *const VnMagcapRect,
@@ -354,7 +354,7 @@ pub extern "system" fn vn_magcap_has_usable_frame_v2(
 }
 
 /// Validates received magnifier frame dimensions/stride/buffer bounds (`vn_magcap_is_complete_frame_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_is_complete_frame_v2(
     req: *const VnMagcapCompleteFrameReq,
     out_complete: *mut u8,
@@ -379,7 +379,7 @@ pub extern "system" fn vn_magcap_is_complete_frame_v2(
 }
 
 /// Returns owned UTF-8 diagnostic status for `MagnifierSource` (`vn_magcap_debug_status_utf8_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_debug_status_utf8_v2(
     handle: i64,
     rect: *const VnMagcapRect,
@@ -406,7 +406,7 @@ pub extern "system" fn vn_magcap_debug_status_utf8_v2(
 }
 
 /// Installs a synthetic frame on `MagnifierSource` for unit testing (`vn_magcap_test_install_frame_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_magcap_test_install_frame_v2(
     handle: i64,
     req: *const VnMagcapInstallFrameReq,
@@ -423,7 +423,7 @@ pub extern "system" fn vn_magcap_test_install_frame_v2(
 }
 
 /// Composes occluded desktop + window strip into BGRA `u32` buffer (`vn_backdrop_composite_frame_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_backdrop_composite_frame_v2(
     req: *const VnBackdropCompositeReq,
     out_ok: *mut u8,
@@ -440,7 +440,7 @@ pub extern "system" fn vn_backdrop_composite_frame_v2(
 }
 
 /// Stops and joins the background `BackdropComposite` worker cleanly (`vn_backdrop_shutdown_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_backdrop_shutdown_v2() -> i32 {
     super::presenter_abi::backdrop_shutdown()
 }

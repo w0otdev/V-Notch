@@ -41,7 +41,7 @@ fn fields(value: &VnMediaIdentity) -> Result<[&[u16]; 4], VnStatus> {
     ])
 }
 /// Compares track identity without copying text or serializing JSON.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Aligned POD and slice validation occur inside ffi_guard"

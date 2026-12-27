@@ -1774,6 +1774,7 @@ impl History {
         let (history, inbox, policy) = build_channels(hwnd, enabled)?;
         thread::Builder::new()
             .name("MainView.Clipboard".into())
+            .stack_size(1024 * 1024)
             .spawn(move || serve(&root, &inbox, policy))?;
         Ok(history)
     }

@@ -345,6 +345,7 @@ fn spawn_capture_worker(
     let _ = &mut args.device_id_utf16;
     thread::Builder::new()
         .name("vnotch-loopback".to_owned())
+        .stack_size(512 * 1024)
         .spawn(move || {
             run_capture_loop(&agile_client, &agile_capture, &args, &resolved_id);
         })

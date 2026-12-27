@@ -185,7 +185,7 @@ fn changed(result: Result<(), VnCoreError>) -> Result<Value, VnCoreError> {
 }
 
 /// Executes a setup utility with a serialized response.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_utility(json: *const u8, len: u32, out: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
         write_out(out, VnOwnedBytes::empty())?;
@@ -207,7 +207,7 @@ pub extern "system" fn vn_setup_utility(json: *const u8, len: u32, out: *mut VnO
 pub type CopyDelayCallback = unsafe extern "system" fn(u32) -> i32;
 
 /// Copies using the production retry policy with an optional delay adapter.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_copy_retry(
     json: *const u8,
     len: u32,
@@ -244,7 +244,7 @@ pub extern "system" fn vn_setup_copy_retry(
 }
 
 /// Runs verified cleanup after the owner exits from a detached copy of the module.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_cleanup_detached(path: *const u16, len: u32, owner: u32) -> i32 {
     ffi_guard(|| {
         if path.is_null() || !path.is_aligned() || len == 0 || len > 32768 || owner == 0 {

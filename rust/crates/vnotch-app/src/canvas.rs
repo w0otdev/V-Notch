@@ -12,6 +12,7 @@ pub const WHITE: Color = [255; 3];
 
 // Callers choose floor, ceil or round per edge. Negative coordinates fall
 // outside the drawable surface and clip to its first pixel.
+#[inline]
 pub fn pixel_bound(value: f64) -> u32 {
     vnotch_core::platform::round_to_i32_ties_even(value.trunc())
         .max(0)
@@ -576,28 +577,160 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn swar_blend_rgb_q16_and_blit_rows_match_scalar_bit_for_bit() {
+        for ink in [[255, 255, 255], [0, 0, 0], [215, 117, 72], [38, 190, 240]] {
+            for w in [0_u32, 1, 255, 1024, 32_768, 65_535, 65_536, 70_000] {
+                for base in [[0, 0, 0, 0], [18, 32, 50, 255], [255, 128, 64, 200]] {
+                    let mut swar = base;
+                    blend_rgb_q16(&mut swar, ink, w);
+                    let mut scalar = base;
+                    let clamped = w.min(65_536);
+                    let inv = 65_536 - clamped;
+                    for c in 0..3 {
+                        scalar[c] = u8::try_from(
+                            (u32::from(scalar[c]) * inv + u32::from(ink[c]) * clamped + 32_768)
+                                >> 16,
+                        )
+                        .unwrap_or(255);
+                    }
+                    assert_eq!(swar, scalar, "ink={ink:?} w={w} base={base:?}");
+                }
+            }
+        }
+        let mask: Vec<u8> = (0_u8..=255).collect();
+        for opacity in [0.0, 0.35, 0.72, 1.0] {
+            let op_q24 = opacity_q24(opacity);
+            let mut fast = vec![[18_u8, 32, 50, 255]; mask.len()];
+            let mut reference = fast.clone();
+            blit_int_row(&mut fast, &mask, (0, op_q24, [215, 117, 72]));
+            for (dst, &cov) in reference.iter_mut().zip(&mask) {
+                if cov > 0 {
+                    let weight = u32::try_from((u64::from(cov) * op_q24 + 128) >> 8).unwrap_or(0);
+                    blend_rgb_q16(dst, [215, 117, 72], weight);
+                }
+            }
+            assert_eq!(fast, reference, "opacity={opacity}");
+        }
+    }
+
+    #[test]
+    fn group_swar_and_radial_glow_match_scalar_reference_bit_for_bit() -> Result<()> {
+        let mut font = Font::new(120)?;
+        let clip = Clip {
+            left: 0,
+            top: 0,
+            right: 96,
+            bottom: 96,
+        };
+        for opacity in [0.25, 0.5, 0.83] {
+            let mut fast = RgbaImage::from_fn(96, 96, |x, y| {
+                image::Rgba([
+                    u8::try_from((x * 3) % 256).unwrap_or(0),
+                    u8::try_from((y * 5) % 256).unwrap_or(0),
+                    42,
+                    255,
+                ])
+            });
+            let before = fast.clone();
+            let mut drawn = before.clone();
+            Canvas {
+                target: Target {
+                    clip,
+                    image: &mut drawn,
+                    origin: (0.0, 0.0),
+                    scale: 1.25,
+                    opacity: 1.0,
+                },
+                font: &mut font,
+            }
+            .fill([8.0, 8.0, 48.0, 40.0], 10.0, [215, 117, 72]);
+            Canvas {
+                target: Target {
+                    clip,
+                    image: &mut fast,
+                    origin: (0.0, 0.0),
+                    scale: 1.25,
+                    opacity,
+                },
+                font: &mut font,
+            }
+            .group([8.0, 8.0, 48.0, 40.0], |c| {
+                c.fill([8.0, 8.0, 48.0, 40.0], 10.0, [215, 117, 72]);
+            });
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Opacity in 0..=1 maps cleanly to 0..=256"
+            )]
+            let w = (opacity * 256.0).round() as u16;
+            for (x, y, px) in fast.enumerate_pixels() {
+                let old = before.get_pixel(x, y).0;
+                let cur = drawn.get_pixel(x, y).0;
+                let expected = std::array::from_fn(|c| {
+                    u8::try_from((u16::from(cur[c]) * w + u16::from(old[c]) * (256 - w) + 128) >> 8)
+                        .unwrap_or(0)
+                });
+                assert_eq!(px.0, expected, "group mismatch at ({x},{y}) op={opacity}");
+            }
+        }
+        let mut glow_fast = RgbaImage::from_pixel(96, 96, image::Rgba([14, 18, 24, 255]));
+        let mut glow_ref = glow_fast.clone();
+        Canvas {
+            target: Target {
+                clip,
+                image: &mut glow_fast,
+                origin: (2.5, 3.5),
+                scale: 1.25,
+                opacity: 0.77,
+            },
+            font: &mut font,
+        }
+        .radial_glow((36.0, 32.0), 22.0, [240, 120, 40]);
+        let (center_x, center_y, r) = ((36.0 + 2.5) * 1.25, (32.0 + 3.5) * 1.25, 22.0 * 1.25);
+        for row in 0..96_u32 {
+            let dy = f64::from(row) + 0.5 - center_y;
+            for col in 0..96_u32 {
+                let d = (f64::from(col) + 0.5 - center_x).hypot(dy) / r;
+                if d < 1.0 {
+                    let edge = 1.0 - d * d;
+                    let factor = (-2.6 * d * d).exp() * edge * edge * 0.77;
+                    blend_pixel_unchecked(
+                        &mut glow_ref.get_pixel_mut(col, row).0,
+                        [240, 120, 40],
+                        factor,
+                    );
+                }
+            }
+        }
+        assert_eq!(glow_fast, glow_ref);
+        let reused = take_group_scratch(64);
+        assert!(reused.capacity() >= 64);
+        let ptr = reused.as_ptr();
+        return_group_scratch(reused);
+        let reused_again = take_group_scratch(64);
+        assert_eq!(reused_again.as_ptr(), ptr);
+        return_group_scratch(reused_again);
+        Ok(())
+    }
 }
 
 const ICON_SUBPIXELS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+const GROUP_SCRATCH_CAP: usize = 256 * 1024;
 
-fn trimmed_prefix(value: &str) -> &str {
-    if value.len() <= 96 {
-        return value;
-    }
-    value
-        .char_indices()
-        .nth(96)
-        .map_or(value, |(end, _)| &value[..end])
+thread_local! {
+    static GROUP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn prefix_cuts(prefix: &str) -> ([usize; 97], usize) {
-    let mut cuts = [0usize; 97];
-    let mut count = 0;
-    for (idx, ch) in prefix.char_indices() {
-        count += 1;
-        cuts[count] = idx + ch.len_utf8();
-    }
-    (cuts, count)
+#[inline]
+fn blend_pixel_unchecked(pixel: &mut [u8; 4], ink: Color, factor: f64) {
+    let b0 = f64::from(pixel[0]);
+    let b1 = f64::from(pixel[1]);
+    let b2 = f64::from(pixel[2]);
+    pixel[0] = byte(b0 + (f64::from(ink[0]) - b0) * factor);
+    pixel[1] = byte(b1 + (f64::from(ink[1]) - b1) * factor);
+    pixel[2] = byte(b2 + (f64::from(ink[2]) - b2) * factor);
 }
 
 #[allow(
@@ -643,11 +776,15 @@ fn icon_unrotated(
     let stride = icons.width() as usize;
     let atlas_x = index as usize * 80;
     let raw = icons.as_raw();
+    let opacity = target.opacity;
+    let dst_stride = target.image.width() as usize;
+    let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
     for row in bounds.top..bounds.bottom {
         let (v_coords, v_count) = icon_axis_samples(row, cy, inv_unit);
         if v_count == 0 {
             continue;
         }
+        let line = &mut pixels[row as usize * dst_stride..][..dst_stride];
         for col in bounds.left..bounds.right {
             let (u_coords, u_count) = icon_axis_samples(col, cx, inv_unit);
             let sum = sum_icon_samples(
@@ -657,7 +794,11 @@ fn icon_unrotated(
                 &u_coords[..u_count],
             );
             if sum > 0 {
-                target.blend((col, row), ink, f64::from(sum) / (16.0 * 255.0));
+                blend_pixel_unchecked(
+                    &mut line[col as usize],
+                    ink,
+                    f64::from(sum) / (16.0 * 255.0) * opacity,
+                );
             }
         }
     }
@@ -721,8 +862,6 @@ impl Canvas<'_> {
         }
     }
 
-    // WPF animates each control's opacity after composing its background,
-    // border and content. Blend once against the original pixels in that area.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -734,36 +873,22 @@ impl Canvas<'_> {
             draw(self);
             return;
         }
-        let target = &self.target;
-        let [x, y, width, height] = rect;
-        let left = (target.origin.0 + x) * target.scale;
-        let top = (target.origin.1 + y) * target.scale;
-        let x0 = (left as u32).max(target.clip.left);
-        let x1 = (((left + width * target.scale).ceil()) as u32).min(target.clip.right);
-        let y0 = (top as u32).max(target.clip.top);
-        let y1 = (((top + height * target.scale).ceil()) as u32).min(target.clip.bottom);
-        if x0 >= x1 || y0 >= y1 || opacity <= 0.0 {
+        let Some([x0, y0, x1, y1]) = group_bounds(&self.target, rect, opacity) else {
             return;
-        }
-        let stride = target.image.width() as usize * 4;
-        let row = |i: u32| {
-            let start = i as usize * stride;
-            start + x0 as usize * 4..start + x1 as usize * 4
         };
-        let mut background = Vec::with_capacity(row(y0).len() * (y1 - y0) as usize);
+        let stride = self.target.image.width() as usize * 4;
+        let row_bytes = (x1 - x0) as usize * 4;
+        let mut background = take_group_scratch(row_bytes * (y1 - y0) as usize);
         for i in y0..y1 {
-            background.extend_from_slice(&target.image.as_raw()[row(i)]);
+            let start = i as usize * stride + x0 as usize * 4;
+            background.extend_from_slice(&self.target.image.as_raw()[start..start + row_bytes]);
         }
         self.target.opacity = 1.0;
         draw(self);
         self.target.opacity = opacity;
-        let weight = (opacity * 256.0).round() as u16;
-        for (i, base) in (y0..y1).zip(background.chunks_exact(row(y0).len())) {
-            for (channel, &old) in self.target.image.as_mut()[row(i)].iter_mut().zip(base) {
-                let value = u16::from(*channel) * weight + u16::from(old) * (256 - weight);
-                *channel = ((value + 128) >> 8) as u8;
-            }
-        }
+        let weight = u32::from((opacity * 256.0).round() as u16);
+        blend_group_rows(self.target.image, &background, [x0, y0, x1, y1], weight);
+        return_group_scratch(background);
     }
 
     pub fn menu_text(
@@ -776,12 +901,14 @@ impl Canvas<'_> {
             return Ok(());
         }
         let scale = self.target.scale;
-        if value.len() > 256 || self.font.label(value, style.0)?.advance > width * scale + 0.001 {
-            return self.left(value, (x, y, width), style);
+        if value.len() <= 256 {
+            let label = self.font.label(value, style.0)?;
+            if label.advance <= width * scale + 0.001 {
+                let center = x + label.advance * 0.5 / scale;
+                return self.target.draw_label(label, (center, y), style.1);
+            }
         }
-        let label = self.font.label(value, style.0)?;
-        let center = x + label.advance * 0.5 / scale;
-        self.target.draw_label(label, (center, y), style.1)
+        self.left(value, (x, y, width), style)
     }
 
     pub fn left(
@@ -790,41 +917,17 @@ impl Canvas<'_> {
         (x, y, width): (f64, f64, f64),
         style: (f32, Color),
     ) -> Result<()> {
-        let text = self.trimmed(value, width, style.0)?;
-        if text.is_empty() {
+        let scale = self.target.scale;
+        let Some(label) = self.font.trimmed_label(value, width * scale, style.0)? else {
             return Ok(());
-        }
-        let half = self.font.label(&text, style.0)?.advance / (2.0 * self.target.scale);
-        self.label(&text, (x + half, y), style)
+        };
+        let half = label.advance / (2.0 * scale);
+        self.target.draw_label(label, (x + half, y), style.1)
     }
 
     pub fn trimmed(&mut self, value: &str, width: f64, size: f32) -> Result<String> {
-        let prefix = trimmed_prefix(value);
-        if prefix.is_empty() {
-            return Ok(String::new());
-        }
-        let limit = width * self.target.scale;
-        if self.font.label(prefix, size)?.advance <= limit {
-            return Ok(prefix.to_owned());
-        }
-        let (cuts, count) = prefix_cuts(prefix);
-        let (mut lo, mut hi) = (0, count);
-        let mut sample = String::with_capacity(prefix.len() + '…'.len_utf8());
-        while hi > lo + 1 {
-            let mid = usize::midpoint(lo, hi);
-            sample.clear();
-            sample.push_str(&prefix[..cuts[mid]]);
-            sample.push('…');
-            if self.font.label(&sample, size)?.advance > limit {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        sample.clear();
-        sample.push_str(&prefix[..cuts[lo]]);
-        sample.push('…');
-        Ok(sample)
+        self.font
+            .trimmed_string(value, width * self.target.scale, size)
     }
 
     pub fn icon(
@@ -897,20 +1000,29 @@ impl Canvas<'_> {
             ..(bottom.ceil() as u32)
                 .min(target.clip.bottom)
                 .min(target.image.height());
+        let solid = colors.0 == colors.1 && colors.1 == colors.2;
+        let opacity = target.opacity;
+        let stride = target.image.width() as usize;
         for row in rows {
             let py = f64::from(row) + 0.5;
             let dy = (top + r - py).max(py - bottom + r);
-            let fraction = ((py - top) / (bottom - top)).clamp(0.0, 1.0);
-            let color = if fraction < 0.5 {
-                tint(colors.0, colors.1, fraction * 2.0)
+            let color = if solid {
+                colors.0
             } else {
-                tint(colors.1, colors.2, fraction * 2.0 - 1.0)
+                let fraction = ((py - top) / (bottom - top)).clamp(0.0, 1.0);
+                if fraction < 0.5 {
+                    tint(colors.0, colors.1, fraction * 2.0)
+                } else {
+                    tint(colors.1, colors.2, fraction * 2.0 - 1.0)
+                }
             };
             // The full straight edge has uniform coverage between the corner arcs.
             let inset = if dy <= 0.0 { 0.5 } else { r.max(0.5) };
             let start = ((left + inset).ceil() as u32).clamp(first, last);
             let end = ((right - inset) as u32).clamp(start, last);
             target.fill_span(row, start..end, (color, (r + 0.5 - dy).clamp(0.0, 1.0)));
+            let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
+            let line = &mut pixels[row as usize * stride..][..stride];
             for col in (first..start).chain(end..last) {
                 let px = f64::from(col) + 0.5;
                 let dx = (left + r - px).max(px - right + r);
@@ -919,7 +1031,10 @@ impl Canvas<'_> {
                 } else {
                     dx.max(dy)
                 };
-                target.blend((col, row), color, (r + 0.5 - distance).clamp(0.0, 1.0));
+                let cov = (r + 0.5 - distance).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_pixel_unchecked(&mut line[col as usize], color, cov * opacity);
+                }
             }
         }
     }
@@ -969,24 +1084,23 @@ impl Canvas<'_> {
         if points.len() < 3 || target.opacity <= 0.0 {
             return;
         }
-        let (device, [x0, y0, x1, y1]) = transform_points(target, points, 0.0);
-        if x0 >= x1 || y0 >= y1 {
+        let mut stack_pts = [[0.0; 2]; 32];
+        let mut heap_pts = Vec::new();
+        let (device, bounds) =
+            transform_points_buf(target, points, 0.0, (&mut stack_pts, &mut heap_pts));
+        if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return;
         }
-        let mut alpha = vec![0.0; (x1 - x0) as usize];
-        let mut crossings = Vec::with_capacity(points.len());
-        for row in y0..y1 {
-            alpha.fill(0.0);
-            for sub in [0.125, 0.375, 0.625, 0.875] {
-                polygon_crossings(&device, f64::from(row) + sub, &mut crossings);
-                cover_polygon_row(&mut alpha, (x0, x1), &crossings);
-            }
-            for (x, &cov) in (x0..x1).zip(&alpha) {
-                if cov > 0.0 {
-                    target.blend((x, row), color, cov.clamp(0.0, 1.0));
-                }
-            }
-        }
+        let span = (bounds[2] - bounds[0]) as usize;
+        let mut stack_alpha = [0.0_f64; 256];
+        let mut heap_alpha = Vec::new();
+        let alpha: &mut [f64] = if span <= stack_alpha.len() {
+            &mut stack_alpha[..span]
+        } else {
+            heap_alpha.resize(span, 0.0);
+            &mut heap_alpha
+        };
+        rasterize_polygon_rows(target, device, bounds, (alpha, color));
     }
 
     pub fn radial_glow(&mut self, (cx, cy): (f64, f64), radius: f64, color: Color) {
@@ -1008,15 +1122,15 @@ impl Canvas<'_> {
         let y1 = pixel_bound((py + r).ceil())
             .min(target.clip.bottom)
             .min(target.image.height());
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let opacity = target.opacity;
+        let stride = target.image.width() as usize;
+        let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
         for row in y0..y1 {
-            let dy = f64::from(row) + 0.5 - py;
-            for col in x0..x1 {
-                let d = (f64::from(col) + 0.5 - px).hypot(dy) / r;
-                if d < 1.0 {
-                    let edge = 1.0 - d * d;
-                    target.blend((col, row), color, (-2.6 * d * d).exp() * edge * edge);
-                }
-            }
+            let line = &mut pixels[row as usize * stride..][..stride];
+            paint_radial_glow_row(line, row, (px, py, r * r, x0, x1), (color, opacity));
         }
     }
 
@@ -1026,9 +1140,19 @@ impl Canvas<'_> {
             return;
         }
         let half = width * 0.5 * target.scale;
-        let (device, [x0, y0, x1, y1]) = transform_points(target, points, half + 1.0);
+        let mut stack_pts = [[0.0; 2]; 32];
+        let mut heap_pts = Vec::new();
+        let (device, [x0, y0, x1, y1]) =
+            transform_points_buf(target, points, half + 1.0, (&mut stack_pts, &mut heap_pts));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let opacity = target.opacity;
+        let stride = target.image.width() as usize;
+        let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
         for row in y0..y1 {
             let py = f64::from(row) + 0.5;
+            let line = &mut pixels[row as usize * stride..][..stride];
             for col in x0..x1 {
                 let px = f64::from(col) + 0.5;
                 let mut dist = f64::INFINITY;
@@ -1037,9 +1161,144 @@ impl Canvas<'_> {
                 }
                 let cov = (half + 0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    target.blend((col, row), color, cov);
+                    blend_pixel_unchecked(&mut line[col as usize], color, cov * opacity);
                 }
             }
+        }
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "All ranges intersect the current surface clip before indexing"
+)]
+fn group_bounds(
+    target: &Target<'_>,
+    [x, y, width, height]: Rect,
+    opacity: f64,
+) -> Option<[u32; 4]> {
+    let left = (target.origin.0 + x) * target.scale;
+    let top = (target.origin.1 + y) * target.scale;
+    let x0 = (left as u32).max(target.clip.left);
+    let x1 = (((left + width * target.scale).ceil()) as u32).min(target.clip.right);
+    let y0 = (top as u32).max(target.clip.top);
+    let y1 = (((top + height * target.scale).ceil()) as u32).min(target.clip.bottom);
+    (x0 < x1 && y0 < y1 && opacity > 0.0).then_some([x0, y0, x1, y1])
+}
+
+fn take_group_scratch(needed: usize) -> Vec<u8> {
+    let mut buf = GROUP_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    buf.clear();
+    buf.reserve(needed);
+    buf
+}
+
+fn return_group_scratch(mut buf: Vec<u8>) {
+    buf.clear();
+    if buf.capacity() <= GROUP_SCRATCH_CAP {
+        GROUP_SCRATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.capacity() < buf.capacity() {
+                *slot = buf;
+            }
+        });
+    }
+}
+
+fn blend_group_rows(
+    image: &mut RgbaImage,
+    background: &[u8],
+    [x0, y0, x1, y1]: [u32; 4],
+    weight: u32,
+) {
+    let stride = image.width() as usize * 4;
+    let row_bytes = (x1 - x0) as usize * 4;
+    let inv = 256 - weight;
+    for (i, base) in (y0..y1).zip(background.chunks_exact(row_bytes)) {
+        let start = i as usize * stride + x0 as usize * 4;
+        let dst_slice = &mut image.as_mut()[start..start + row_bytes];
+        for (dst, src) in dst_slice
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(base.as_chunks::<4>().0)
+        {
+            let cur = u32::from_le_bytes(*dst);
+            let old = u32::from_le_bytes(*src);
+            let rb = (((cur & 0x00FF_00FF) * weight + (old & 0x00FF_00FF) * inv + 0x0080_0080)
+                >> 8)
+                & 0x00FF_00FF;
+            let ga = (((cur >> 8) & 0x00FF_00FF) * weight
+                + ((old >> 8) & 0x00FF_00FF) * inv
+                + 0x0080_0080)
+                & 0xFF00_FF00;
+            *dst = (rb | ga).to_le_bytes();
+        }
+    }
+}
+
+fn rasterize_polygon_rows(
+    target: &mut Target<'_>,
+    device: &[[f64; 2]],
+    [x0, y0, x1, y1]: [u32; 4],
+    (alpha, color): (&mut [f64], Color),
+) {
+    let mut crossings = Vec::new();
+    let mut stack_cross = [(0.0_f64, 0_i32); 32];
+    let use_stack = device.len() <= stack_cross.len();
+    if !use_stack {
+        crossings.reserve(device.len());
+    }
+    let opacity = target.opacity;
+    let stride = target.image.width() as usize;
+    let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
+    for row in y0..y1 {
+        alpha.fill(0.0);
+        for sub in [0.125, 0.375, 0.625, 0.875] {
+            if use_stack {
+                let count = polygon_crossings_stack(device, f64::from(row) + sub, &mut stack_cross);
+                cover_polygon_row(alpha, (x0, x1), &stack_cross[..count]);
+            } else {
+                polygon_crossings(device, f64::from(row) + sub, &mut crossings);
+                cover_polygon_row(alpha, (x0, x1), &crossings);
+            }
+        }
+        let line =
+            &mut pixels[row as usize * stride + x0 as usize..row as usize * stride + x1 as usize];
+        for (pixel, &cov) in line.iter_mut().zip(alpha.iter()) {
+            if cov > 0.0 {
+                blend_pixel_unchecked(pixel, color, cov.clamp(0.0, 1.0) * opacity);
+            }
+        }
+    }
+}
+
+fn paint_radial_glow_row(
+    line: &mut [[u8; 4]],
+    row: u32,
+    (px, py, r2, x0, x1): (f64, f64, f64, u32, u32),
+    (color, opacity): (Color, f64),
+) {
+    let dy = f64::from(row) + 0.5 - py;
+    let dy2 = dy * dy;
+    if dy2 >= r2 {
+        return;
+    }
+    let chord = (r2 - dy2).sqrt();
+    let col_start = pixel_bound((px - chord - 0.5).floor()).max(x0);
+    let col_end = pixel_bound((px + chord + 0.5).ceil()).min(x1);
+    let inv_r2 = 1.0 / r2;
+    for col in col_start..col_end {
+        let dx = f64::from(col) + 0.5 - px;
+        let d2 = (dx * dx + dy2) * inv_r2;
+        if d2 < 1.0 {
+            let edge = 1.0 - d2;
+            blend_pixel_unchecked(
+                &mut line[col as usize],
+                color,
+                (-2.6 * d2).exp() * edge * edge * opacity,
+            );
         }
     }
 }
@@ -1091,6 +1350,27 @@ fn blend_glass_box_pixel(
     pixel[3] = byte(255.0 - f64::from(255 - pixel[3]) * keep);
 }
 
+fn paint_glass_box_interior(line: &mut [[u8; 4]], keep: f64, rim_ink: f64) {
+    let mut last_in: Option<[u8; 4]> = None;
+    let mut last_out = [0_u8; 4];
+    for pixel in line {
+        let cur = *pixel;
+        if last_in == Some(cur) {
+            *pixel = last_out;
+        } else {
+            let out = [
+                byte(f64::from(cur[0]) * keep + rim_ink),
+                byte(f64::from(cur[1]) * keep + rim_ink),
+                byte(f64::from(cur[2]) * keep + rim_ink),
+                byte(255.0 - f64::from(255 - cur[3]) * keep),
+            ];
+            last_in = Some(cur);
+            last_out = out;
+            *pixel = out;
+        }
+    }
+}
+
 fn paint_glass_box_row(
     target: &mut Target<'_>,
     row: u32,
@@ -1115,9 +1395,13 @@ fn paint_glass_box_row(
     let span_outer = (0.5 - span_sdf).clamp(0.0, 1.0);
     if span_outer > 0.0 {
         let span_inner = (0.5 - (span_sdf + scale)).clamp(0.0, 1.0);
-        for pixel in &mut line[start as usize..end as usize] {
-            blend_glass_box_pixel(pixel, (span_outer, span_inner), (shade, rim));
-        }
+        let dark = (span_outer * shade).clamp(0.0, 1.0);
+        let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
+        paint_glass_box_interior(
+            &mut line[start as usize..end as usize],
+            (1.0 - dark) * (1.0 - ring),
+            255.0 * ring,
+        );
     }
     for col in (first..start).chain(end..last) {
         let sdf = rounded_sdf((f64::from(col) + 0.5, py), edges, r);
@@ -1140,6 +1424,8 @@ fn paint_glass_row(
     let py = f64::from(row) + 0.5;
     let dy = (top + r - py).max(py - bottom + r);
     let t = ((py - top) / (bottom - top)).clamp(0.0, 1.0);
+    let surface = surface_light(base, t);
+    let rim_row = rim_light_alpha(t) * rim;
     let inset = if dy <= 0.0 {
         scale + 0.5
     } else {
@@ -1151,16 +1437,20 @@ fn paint_glass_row(
     let span_outer = (0.5 - span_sdf).clamp(0.0, 1.0);
     if span_outer > 0.0 {
         let span_inner = (0.5 - (span_sdf + scale)).clamp(0.0, 1.0);
-        let color = glass_pill_color(base, t, (span_outer, span_inner), rim);
+        let color = glass_pill_color_row(surface, rim_row, (span_outer, span_inner));
         target.fill_span(row, start..end, (color, span_outer));
     }
+    let opacity = target.opacity;
+    let stride = target.image.width() as usize;
+    let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
+    let line = &mut pixels[row as usize * stride..][..stride];
     for col in (first..start).chain(end..last) {
         let sdf = rounded_sdf((f64::from(col) + 0.5, py), edges, r);
         let outer = (0.5 - sdf).clamp(0.0, 1.0);
         if outer > 0.0 {
             let inner = (0.5 - (sdf + scale)).clamp(0.0, 1.0);
-            let color = glass_pill_color(base, t, (outer, inner), rim);
-            target.blend((col, row), color, outer);
+            let color = glass_pill_color_row(surface, rim_row, (outer, inner));
+            blend_pixel_unchecked(&mut line[col as usize], color, outer * opacity);
         }
     }
 }
@@ -1187,11 +1477,15 @@ fn paint_ring_row(
     if span_ring > 0.0 {
         target.fill_span(row, start..end, (color, span_ring));
     }
+    let opacity = target.opacity;
+    let stride = target.image.width() as usize;
+    let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
+    let line = &mut pixels[row as usize * stride..][..stride];
     for col in (first..start).chain(end..last) {
         let sdf = rounded_sdf((f64::from(col) + 0.5, py), edges, r);
         let ring = ((0.5 - sdf).clamp(0.0, 1.0) - (0.5 - (sdf + stroke)).clamp(0.0, 1.0)).max(0.0);
         if ring > 0.0 {
-            target.blend((col, row), color, ring);
+            blend_pixel_unchecked(&mut line[col as usize], color, ring * opacity);
         }
     }
 }
@@ -1220,37 +1514,43 @@ fn rim_light_alpha(t: f64) -> f64 {
     alpha / 255.0
 }
 
-fn glass_pill_color(base: Color, t: f64, (outer, inner): (f64, f64), rim: f64) -> Color {
-    let surface = surface_light(base, t);
+#[inline]
+fn glass_pill_color_row(surface: Color, rim_row: f64, (outer, inner): (f64, f64)) -> Color {
     let ring = (outer - inner).max(0.0);
-    if ring <= 0.0 || rim <= 0.0 {
+    if ring <= 0.0 || rim_row <= 0.0 {
         return surface;
     }
     let frac = (ring / outer).clamp(0.0, 1.0);
-    tint(surface, WHITE, rim_light_alpha(t) * rim * frac)
+    tint(surface, WHITE, rim_row * frac)
 }
 
-fn transform_points(
+fn transform_points_buf<'a>(
     target: &Target<'_>,
     points: &[[f64; 2]],
     pad: f64,
-) -> (Vec<[f64; 2]>, [u32; 4]) {
+    (stack, heap): (&'a mut [[f64; 2]; 32], &'a mut Vec<[f64; 2]>),
+) -> (&'a [[f64; 2]], [u32; 4]) {
     let scale = target.scale;
     let (ox, oy) = target.origin;
-    let mut device = Vec::with_capacity(points.len());
+    let out: &mut [[f64; 2]] = if points.len() <= stack.len() {
+        &mut stack[..points.len()]
+    } else {
+        heap.resize(points.len(), [0.0; 2]);
+        heap.as_mut_slice()
+    };
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (
         f64::INFINITY,
         f64::INFINITY,
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     );
-    for &[px, py] in points {
+    for (dst, &[px, py]) in out.iter_mut().zip(points) {
         let (dx, dy) = ((px + ox) * scale, (py + oy) * scale);
         min_x = min_x.min(dx);
         min_y = min_y.min(dy);
         max_x = max_x.max(dx);
         max_y = max_y.max(dy);
-        device.push([dx, dy]);
+        *dst = [dx, dy];
     }
     let x0 = pixel_bound((min_x - pad).floor()).max(target.clip.left);
     let x1 = pixel_bound((max_x + pad).ceil())
@@ -1260,7 +1560,24 @@ fn transform_points(
     let y1 = pixel_bound((max_y + pad).ceil())
         .min(target.clip.bottom)
         .min(target.image.height());
-    (device, [x0, y0, x1, y1])
+    (out, [x0, y0, x1, y1])
+}
+
+fn polygon_crossings_stack(points: &[[f64; 2]], y: f64, out: &mut [(f64, i32); 32]) -> usize {
+    let mut count = 0;
+    let Some(&[mut ax, mut ay]) = points.last() else {
+        return 0;
+    };
+    for &[bx, by] in points {
+        if (ay > y) != (by > y) {
+            let x = ax + (bx - ax) * (y - ay) / (by - ay);
+            out[count] = (x, if by > ay { 1 } else { -1 });
+            count += 1;
+        }
+        (ax, ay) = (bx, by);
+    }
+    out[..count].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    count
 }
 
 fn polygon_crossings(points: &[[f64; 2]], y: f64, crossings: &mut Vec<(f64, i32)>) {
@@ -1326,32 +1643,472 @@ fn edge_fade_factor(col: u32, clip: Clip, scale: f64, (left, right): (f64, f64))
     l * r
 }
 
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Weighted channel sum divided by 65536 fits strictly in 0..=255"
+)]
+fn blend_rgb_q16(pixel: &mut [u8; 4], ink: Color, weight: u32) {
+    let w = weight.min(65_536);
+    let inv = 65_536 - w;
+    let rb_px = u64::from(pixel[0]) | (u64::from(pixel[2]) << 32);
+    let rb_ink = u64::from(ink[0]) | (u64::from(ink[2]) << 32);
+    let rb = rb_px * u64::from(inv) + rb_ink * u64::from(w) + 0x0000_8000_0000_8000;
+    pixel[0] = (rb >> 16) as u8;
+    pixel[1] = ((u32::from(pixel[1]) * inv + u32::from(ink[1]) * w + 32_768) >> 16) as u8;
+    pixel[2] = (rb >> 48) as u8;
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Clamped opacity in 0..=1 maps to 0..=65793"
+)]
+fn opacity_q24(opacity: f64) -> u64 {
+    (opacity.clamp(0.0, 1.0) * (65_536.0 * 256.0 / 255.0)).round() as u64
+}
+
+#[inline]
+fn alpha_at(alpha: &[u8], (width, height): (usize, usize), (col, row): (i32, i32)) -> u32 {
+    if col < 0 || row < 0 {
+        return 0;
+    }
+    let (c, r) = (col.cast_unsigned() as usize, row.cast_unsigned() as usize);
+    if c < width && r < height {
+        u32::from(alpha[r * width + c])
+    } else {
+        0
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Fixed-point coordinates and weights stay within bounded image dimensions"
+)]
+fn draw_scaled_label_row(
+    line: &mut [[u8; 4]],
+    label: &super::text::Label,
+    (height, y_fixed, x_start, x_step): (usize, i64, i64, i64),
+    (op_q24, ink): (u64, Color),
+) {
+    let width = label.width;
+    let y0 = (y_fixed >> 16) as i32;
+    let wy = ((y_fixed & 0xFFFF) >> 8) as u32;
+    let keep_y = 256 - wy;
+    let mut x_fixed = x_start;
+    for pixel in line {
+        let x0 = (x_fixed >> 16) as i32;
+        let wx = ((x_fixed & 0xFFFF) >> 8) as u32;
+        x_fixed += x_step;
+        let keep_x = 256 - wx;
+        let top = alpha_at(&label.alpha, (width, height), (x0, y0)) * keep_x
+            + alpha_at(&label.alpha, (width, height), (x0 + 1, y0)) * wx;
+        let bot = alpha_at(&label.alpha, (width, height), (x0, y0 + 1)) * keep_x
+            + alpha_at(&label.alpha, (width, height), (x0 + 1, y0 + 1)) * wx;
+        let sample_q16 = top * keep_y + bot * wy;
+        if sample_q16 > 0 {
+            let weight = ((u64::from(sample_q16) * op_q24 + 8_388_608) >> 24) as u32;
+            if weight > 0 {
+                blend_rgb_q16(pixel, ink, weight);
+            }
+        }
+    }
+}
+
+fn clip_label_columns(
+    left: i32,
+    count: usize,
+    (clip_left, clip_right): (u32, u32),
+) -> Option<(usize, usize, usize)> {
+    let start_x = i64::from(clip_left).max(i64::from(left));
+    let end_x = i64::from(clip_right).min(i64::from(left) + i64::try_from(count).ok()?);
+    if start_x >= end_x {
+        return None;
+    }
+    let col_start = usize::try_from(start_x - i64::from(left)).ok()?;
+    let len = usize::try_from(end_x - start_x).ok()?;
+    let dst_x = usize::try_from(start_x).ok()?;
+    Some((col_start, len, dst_x))
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Clamped weight in 0..=1 maps to 0..=65536"
+)]
+fn blend_faded_pixel(
+    dst: &mut [u8; 4],
+    (x, clip, scale): (u32, Clip, f64),
+    (fade, ink, opacity): ((f64, f64), Color, f64),
+    sample_255: f64,
+) {
+    let edge = edge_fade_factor(x, clip, scale, fade);
+    if edge <= 0.0 {
+        return;
+    }
+    let w = ((edge * sample_255 / 255.0 * opacity).clamp(0.0, 1.0) * 65_536.0).round() as u32;
+    if w > 0 {
+        blend_rgb_q16(dst, ink, w);
+    }
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixed-point weight fits in 0..=65536"
+)]
+fn blit_int_row(line: &mut [[u8; 4]], mask: &[u8], (col_start, op_q24, ink): (usize, u64, Color)) {
+    let scale_q24 = op_q24 as u32;
+    let full_opaque = scale_q24 == 65_793;
+    let rb_ink = u64::from(ink[0]) | (u64::from(ink[2]) << 32);
+    let g_ink = u32::from(ink[1]);
+    for (dst, &cov) in line.iter_mut().zip(&mask[col_start..]) {
+        if cov == 0 {
+            continue;
+        }
+        if cov == 255 && full_opaque {
+            dst[0] = ink[0];
+            dst[1] = ink[1];
+            dst[2] = ink[2];
+            continue;
+        }
+        let w = ((u32::from(cov) * scale_q24 + 128) >> 8).min(65_536);
+        let inv = 65_536 - w;
+        let rb_px = u64::from(dst[0]) | (u64::from(dst[2]) << 32);
+        let rb = rb_px * u64::from(inv) + rb_ink * u64::from(w) + 0x0000_8000_0000_8000;
+        dst[0] = (rb >> 16) as u8;
+        dst[1] = ((u32::from(dst[1]) * inv + g_ink * w + 32_768) >> 16) as u8;
+        dst[2] = (rb >> 48) as u8;
+    }
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixed-point weight fits in 0..=65536"
+)]
+fn blit_subx_row(
+    line: &mut [[u8; 4]],
+    mask: &[u8],
+    (col_start, wx): (usize, u32),
+    (op_q24, ink): (u64, Color),
+) {
+    let keep_x = 256 - wx;
+    let mut prev = if col_start == 0 {
+        0
+    } else {
+        u32::from(mask[col_start - 1])
+    };
+    for (i, dst) in line.iter_mut().enumerate() {
+        let col = col_start + i;
+        let cur = if col < mask.len() {
+            u32::from(mask[col])
+        } else {
+            0
+        };
+        let sample_q8 = cur * keep_x + prev * wx;
+        prev = cur;
+        if sample_q8 > 64 {
+            let weight = ((u64::from(sample_q8) * op_q24 + 32_768) >> 16) as u32;
+            blend_rgb_q16(dst, ink, weight);
+        }
+    }
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixed-point weight fits in 0..=65536"
+)]
+fn blit_suby_row(
+    line: &mut [[u8; 4]],
+    (cur, prev): (Option<&[u8]>, Option<&[u8]>),
+    (col_start, wy): (usize, u32),
+    (op_q24, ink): (u64, Color),
+) {
+    let keep_y = 256 - wy;
+    match (cur, prev) {
+        (Some(c), Some(p)) => {
+            for (dst, (&a, &b)) in line
+                .iter_mut()
+                .zip(c[col_start..].iter().zip(&p[col_start..]))
+            {
+                let sample_q8 = u32::from(a) * keep_y + u32::from(b) * wy;
+                if sample_q8 > 64 {
+                    let weight = ((u64::from(sample_q8) * op_q24 + 32_768) >> 16) as u32;
+                    blend_rgb_q16(dst, ink, weight);
+                }
+            }
+        }
+        (Some(c), None) => {
+            for (dst, &a) in line.iter_mut().zip(&c[col_start..]) {
+                let sample_q8 = u32::from(a) * keep_y;
+                if sample_q8 > 64 {
+                    let weight = ((u64::from(sample_q8) * op_q24 + 32_768) >> 16) as u32;
+                    blend_rgb_q16(dst, ink, weight);
+                }
+            }
+        }
+        (None, Some(p)) => {
+            for (dst, &b) in line.iter_mut().zip(&p[col_start..]) {
+                let sample_q8 = u32::from(b) * wy;
+                if sample_q8 > 64 {
+                    let weight = ((u64::from(sample_q8) * op_q24 + 32_768) >> 16) as u32;
+                    blend_rgb_q16(dst, ink, weight);
+                }
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixed-point weight fits in 0..=65536"
+)]
+fn blit_subxy_row(
+    line: &mut [[u8; 4]],
+    (cur, prev): (Option<&[u8]>, Option<&[u8]>),
+    (col_start, wx, wy): (usize, u32, u32),
+    (op_q24, ink): (u64, Color),
+) {
+    let (keep_x, keep_y) = (256 - wx, 256 - wy);
+    let mut prev_c = col_start
+        .checked_sub(1)
+        .and_then(|idx| cur.and_then(|s| s.get(idx)))
+        .copied()
+        .map_or(0, u32::from);
+    let mut prev_p = col_start
+        .checked_sub(1)
+        .and_then(|idx| prev.and_then(|s| s.get(idx)))
+        .copied()
+        .map_or(0, u32::from);
+    let cur_tail = cur.map_or(&[][..], |s| s.get(col_start..).unwrap_or(&[]));
+    let prev_tail = prev.map_or(&[][..], |s| s.get(col_start..).unwrap_or(&[]));
+    for (i, dst) in line.iter_mut().enumerate() {
+        let c = cur_tail.get(i).copied().map_or(0, u32::from);
+        let p = prev_tail.get(i).copied().map_or(0, u32::from);
+        let cur_h = c * keep_x + prev_c * wx;
+        let prev_h = p * keep_x + prev_p * wx;
+        prev_c = c;
+        prev_p = p;
+        let sample_q16 = cur_h * keep_y + prev_h * wy;
+        if sample_q16 > 16_384 {
+            let weight = ((u64::from(sample_q16) * op_q24 + 8_388_608) >> 24) as u32;
+            blend_rgb_q16(dst, ink, weight);
+        }
+    }
+}
+
+fn blit_faded_row(
+    line: &mut [[u8; 4]],
+    (cur, prev): (Option<&[u8]>, Option<&[u8]>),
+    (col_start, dst_x, clip, scale): (usize, u32, Clip, f64),
+    (fx, fy, fade, ink, opacity): (f64, f64, (f64, f64), Color, f64),
+) {
+    let (keep_x, keep_y) = (1.0 - fx, 1.0 - fy);
+    let at = |row: Option<&[u8]>, idx: usize| -> f64 {
+        row.and_then(|s| s.get(idx)).copied().map_or(0.0, f64::from)
+    };
+    for (i, dst) in line.iter_mut().enumerate() {
+        let col = col_start + i;
+        let pcol = col.checked_sub(1);
+        let cur_h = at(cur, col) * keep_x + pcol.map_or(0.0, |idx| at(cur, idx)) * fx;
+        let prev_h = at(prev, col) * keep_x + pcol.map_or(0.0, |idx| at(prev, idx)) * fx;
+        let sample = cur_h * keep_y + prev_h * fy;
+        if sample > 0.25 {
+            let x = dst_x + u32::try_from(i).unwrap_or(0);
+            blend_faded_pixel(dst, (x, clip, scale), (fade, ink, opacity), sample);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LabelBlitStyle {
+    x_int: bool,
+    fx: f64,
+    fy: f64,
+    wx: u32,
+    wy: u32,
+    op_q24: u64,
+    fade: (f64, f64),
+    ink: Color,
+    opacity: f64,
+    has_fade: bool,
+}
+
+impl LabelBlitStyle {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Subpixel fractions in 0..=1 map cleanly to 0..=256"
+    )]
+    fn new(
+        (x_int, fx, fy): (bool, f64, f64),
+        (fade, ink, has_fade): ((f64, f64), Color, bool),
+        opacity: f64,
+    ) -> Self {
+        Self {
+            x_int,
+            fx,
+            fy,
+            wx: (fx * 256.0).round() as u32,
+            wy: (fy * 256.0).round() as u32,
+            op_q24: opacity_q24(opacity),
+            fade,
+            ink,
+            opacity,
+            has_fade,
+        }
+    }
+}
+
+#[inline]
+fn blit_y_int_dispatch(
+    line: &mut [[u8; 4]],
+    mask: &[u8],
+    geom: (usize, u32, Clip, f64),
+    style: LabelBlitStyle,
+) {
+    if style.has_fade {
+        let fx_eff = if style.x_int { 0.0 } else { style.fx };
+        blit_faded_row(
+            line,
+            (Some(mask), None),
+            geom,
+            (fx_eff, 0.0, style.fade, style.ink, style.opacity),
+        );
+    } else if style.x_int {
+        blit_int_row(line, mask, (geom.0, style.op_q24, style.ink));
+    } else {
+        blit_subx_row(line, mask, (geom.0, style.wx), (style.op_q24, style.ink));
+    }
+}
+
+#[inline]
+fn blit_suby_dispatch(
+    line: &mut [[u8; 4]],
+    pair: (Option<&[u8]>, Option<&[u8]>),
+    geom: (usize, u32, Clip, f64),
+    style: LabelBlitStyle,
+) {
+    if style.has_fade {
+        let fx_eff = if style.x_int { 0.0 } else { style.fx };
+        blit_faded_row(
+            line,
+            pair,
+            geom,
+            (fx_eff, style.fy, style.fade, style.ink, style.opacity),
+        );
+    } else if style.x_int {
+        blit_suby_row(line, pair, (geom.0, style.wy), (style.op_q24, style.ink));
+    } else {
+        blit_subxy_row(
+            line,
+            pair,
+            (geom.0, style.wx, style.wy),
+            (style.op_q24, style.ink),
+        );
+    }
+}
+
+fn fill_span_blended(line: &mut [[u8; 4]], color: Color, weight: f64) {
+    let flat = color.map(|v| byte(f64::from(v) * weight));
+    let [c0, c1, c2] = color.map(f64::from);
+    let mut last_in = [0_u8; 3];
+    let mut last_out = flat;
+    for pixel in line {
+        let cur = [pixel[0], pixel[1], pixel[2]];
+        let out = if cur == last_in {
+            last_out
+        } else {
+            let computed = [
+                byte(f64::from(cur[0]) + (c0 - f64::from(cur[0])) * weight),
+                byte(f64::from(cur[1]) + (c1 - f64::from(cur[1])) * weight),
+                byte(f64::from(cur[2]) + (c2 - f64::from(cur[2])) * weight),
+            ];
+            last_in = cur;
+            last_out = computed;
+            computed
+        };
+        pixel[0] = out[0];
+        pixel[1] = out[1];
+        pixel[2] = out[2];
+    }
+}
+
 impl Target<'_> {
-    fn fill_span(&mut self, row: u32, span: std::ops::Range<u32>, (color, coverage): (Color, f64)) {
-        if span.is_empty() {
+    pub(crate) fn fill_span(
+        &mut self,
+        row: u32,
+        span: std::ops::Range<u32>,
+        (color, coverage): (Color, f64),
+    ) {
+        let weight = coverage * self.opacity;
+        if span.is_empty() || weight <= 0.0 {
             return;
         }
         let offset = row as usize * self.image.width() as usize;
         let (pixels, _) = self.image.as_mut().as_chunks_mut::<4>();
         let line = &mut pixels[offset + span.start as usize..offset + span.end as usize];
-        let weight = coverage * self.opacity;
         if weight >= 1.0 {
             for pixel in line {
-                pixel[..3].copy_from_slice(&color);
+                pixel[0] = color[0];
+                pixel[1] = color[1];
+                pixel[2] = color[2];
             }
         } else {
-            let flat = color.map(|v| byte(f64::from(v) * weight));
-            for pixel in line {
-                if *pixel == [0; 4] {
-                    pixel[..3].copy_from_slice(&flat);
-                } else {
-                    for channel in 0..3 {
-                        let base = f64::from(pixel[channel]);
-                        pixel[channel] = byte(base + (f64::from(color[channel]) - base) * weight);
-                    }
-                }
-            }
+            fill_span_blended(line, color, weight);
         }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "Scaled glyph masks fit well within i64 16.16 fixed-point coordinates"
+    )]
+    pub fn draw_label_scaled(
+        &mut self,
+        label: &super::text::Label,
+        center: (f64, f64),
+        (zoom, ink): (f64, Color),
+    ) -> Result<()> {
+        if label.width == 0 || zoom <= 1e-4 || self.opacity <= 0.0 {
+            return Ok(());
+        }
+        if (zoom - 1.0).abs() <= 1e-4 {
+            return self.draw_label(label, center, ink);
+        }
+        let (height, pad) = (label.alpha.len() / label.width, (0.5 * zoom + 0.5).max(1.0));
+        let [cx, cy] = [self.origin.0 + center.0, self.origin.1 + center.1].map(|v| v * self.scale);
+        let x0 = pixel_bound((cx + label.left * zoom - pad).floor()).max(self.clip.left);
+        let x1 = pixel_bound((cx + (label.left + label.width as f64) * zoom + pad).ceil())
+            .min(self.clip.right.min(self.image.width()));
+        let y0 = pixel_bound((cy + label.top * zoom - pad).floor()).max(self.clip.top);
+        let y1 = pixel_bound((cy + (label.top + height as f64) * zoom + pad).ceil())
+            .min(self.clip.bottom.min(self.image.height()));
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(());
+        }
+        let step = (65_536.0 / zoom).round() as i64;
+        let x_start =
+            (((f64::from(x0) + 0.5 - cx) / zoom - label.left - 0.5) * 65_536.0).round() as i64;
+        let mut y_fixed =
+            (((f64::from(y0) + 0.5 - cy) / zoom - label.top - 0.5) * 65_536.0).round() as i64;
+        let op_q24 = opacity_q24(self.opacity);
+        let stride = self.image.width() as usize;
+        let (pixels, _) = self.image.as_mut().as_chunks_mut::<4>();
+        for row in y0..y1 {
+            let start = row as usize * stride;
+            let line = &mut pixels[start + x0 as usize..start + x1 as usize];
+            draw_scaled_label_row(line, label, (height, y_fixed, x_start, step), (op_q24, ink));
+            y_fixed += step;
+        }
+        Ok(())
     }
 
     pub fn draw_label(
@@ -1363,127 +2120,34 @@ impl Target<'_> {
         self.draw_label_faded(label, (center, (0.0, 0.0)), ink)
     }
 
-    fn blend_label_sample(
-        &mut self,
-        (x, y): (u32, u32),
-        sample: f64,
-        (fade, ink, has_fade): ((f64, f64), Color, bool),
-    ) {
-        let coverage = if has_fade {
-            let edge = edge_fade_factor(x, self.clip, self.scale, fade);
-            if edge <= 0.0 {
-                return;
-            }
-            edge * sample / 255.0
-        } else {
-            sample / 255.0
-        };
-        self.blend((x, y), ink, coverage);
-    }
-
-    fn draw_integer_label_row(
-        &mut self,
-        mask: &[u8],
-        (left, y): (i32, u32),
-        (fade, ink, has_fade): ((f64, f64), Color, bool),
-    ) -> Result<()> {
-        for (column, &coverage) in mask.iter().enumerate() {
-            if coverage > 0
-                && let Ok(x) = u32::try_from(left + i32::try_from(column)?)
-            {
-                self.blend_label_sample((x, y), f64::from(coverage), (fade, ink, has_fade));
-            }
-        }
-        Ok(())
-    }
-
-    fn draw_subpixel_x_row(
-        &mut self,
-        mask: &[u8],
-        (base_left, y, fx): (i32, u32, f64),
-        (fade, ink, has_fade): ((f64, f64), Color, bool),
-    ) -> Result<()> {
-        let keep = 1.0 - fx;
-        for column in 0..=mask.len() {
-            let a = mask.get(column).copied().map_or(0.0, f64::from);
-            let b = column
-                .checked_sub(1)
-                .and_then(|idx| mask.get(idx))
-                .copied()
-                .map_or(0.0, f64::from);
-            let sample = a * keep + b * fx;
-            if sample > 0.25
-                && let Ok(x) = u32::try_from(base_left + i32::try_from(column)?)
-            {
-                self.blend_label_sample((x, y), sample, (fade, ink, has_fade));
-            }
-        }
-        Ok(())
-    }
-
-    fn draw_subpixel_y_row(
-        &mut self,
-        (cur, prev): (Option<&[u8]>, Option<&[u8]>),
-        (left, y, width, fy): (i32, u32, usize, f64),
-        (fade, ink, has_fade): ((f64, f64), Color, bool),
-    ) -> Result<()> {
-        let keep = 1.0 - fy;
-        for column in 0..width {
-            let a = cur.map_or(0.0, |row| f64::from(row[column]));
-            let b = prev.map_or(0.0, |row| f64::from(row[column]));
-            let sample = a * keep + b * fy;
-            if sample > 0.25
-                && let Ok(x) = u32::try_from(left + i32::try_from(column)?)
-            {
-                self.blend_label_sample((x, y), sample, (fade, ink, has_fade));
-            }
-        }
-        Ok(())
-    }
-
-    fn draw_subpixel_xy_row(
-        &mut self,
-        (cur, prev): (Option<&[u8]>, Option<&[u8]>),
-        (base_left, y, width, (fx, fy)): (i32, u32, usize, (f64, f64)),
-        style: ((f64, f64), Color, bool),
-    ) -> Result<()> {
-        let (keep_x, keep_y) = (1.0 - fx, 1.0 - fy);
-        let at = |row: Option<&[u8]>, idx: usize| -> f64 {
-            row.and_then(|slice| slice.get(idx))
-                .copied()
-                .map_or(0.0, f64::from)
-        };
-        for column in 0..=width {
-            let prev_col = column.checked_sub(1);
-            let cur_h = at(cur, column) * keep_x + prev_col.map_or(0.0, |idx| at(cur, idx)) * fx;
-            let prev_h = at(prev, column) * keep_x + prev_col.map_or(0.0, |idx| at(prev, idx)) * fx;
-            let sample = cur_h * keep_y + prev_h * fy;
-            if sample > 0.25
-                && let Ok(x) = u32::try_from(base_left + i32::try_from(column)?)
-            {
-                self.blend_label_sample((x, y), sample, style);
-            }
-        }
-        Ok(())
-    }
-
     fn draw_label_rows_y_int(
         &mut self,
         label: &super::text::Label,
         (left, top, x_int, fx): (i32, i32, bool, f64),
-        style: ((f64, f64), Color, bool),
+        (fade, ink, has_fade): ((f64, f64), Color, bool),
     ) -> Result<()> {
+        let clip_r = self.clip.right.min(self.image.width());
+        let span = label.width + usize::from(!x_int);
+        let Some((col_start, len, dst_x)) =
+            clip_label_columns(left, span, (self.clip.left, clip_r))
+        else {
+            return Ok(());
+        };
+        let style = LabelBlitStyle::new((x_int, fx, 0.0), (fade, ink, has_fade), self.opacity);
+        let (clip, scale, x0) = (self.clip, self.scale, u32::try_from(dst_x)?);
+        let (clip_b, stride) = (
+            clip.bottom.min(self.image.height()),
+            self.image.width() as usize,
+        );
+        let (pixels, _) = self.image.as_mut().as_chunks_mut::<4>();
         for (row, mask) in label.alpha.chunks_exact(label.width).enumerate() {
             let Ok(y) = u32::try_from(top + i32::try_from(row)?) else {
                 continue;
             };
-            if y < self.clip.top || y >= self.clip.bottom {
-                continue;
-            }
-            if x_int {
-                self.draw_integer_label_row(mask, (left, y), style)?;
-            } else {
-                self.draw_subpixel_x_row(mask, (left, y, fx), style)?;
+            if y >= clip.top && y < clip_b {
+                let line =
+                    &mut pixels[y as usize * stride + dst_x..y as usize * stride + dst_x + len];
+                blit_y_int_dispatch(line, mask, (col_start, x0, clip, scale), style);
             }
         }
         Ok(())
@@ -1493,25 +2157,34 @@ impl Target<'_> {
         &mut self,
         label: &super::text::Label,
         (left, top, x_int, (fx, fy)): (i32, i32, bool, (f64, f64)),
-        style: ((f64, f64), Color, bool),
+        (fade, ink, has_fade): ((f64, f64), Color, bool),
     ) -> Result<()> {
-        let width = label.width;
-        let height = label.alpha.len() / width;
-        let row_slice = |idx: usize| -> Option<&[u8]> {
-            (idx < height).then(|| &label.alpha[idx * width..(idx + 1) * width])
+        let (width, height) = (label.width, label.alpha.len() / label.width);
+        let clip_r = self.clip.right.min(self.image.width());
+        let span = width + usize::from(!x_int);
+        let Some((col_start, len, dst_x)) =
+            clip_label_columns(left, span, (self.clip.left, clip_r))
+        else {
+            return Ok(());
         };
+        let style = LabelBlitStyle::new((x_int, fx, fy), (fade, ink, has_fade), self.opacity);
+        let (clip, scale, x0) = (self.clip, self.scale, u32::try_from(dst_x)?);
+        let (clip_b, stride) = (
+            clip.bottom.min(self.image.height()),
+            self.image.width() as usize,
+        );
+        let (pixels, _) = self.image.as_mut().as_chunks_mut::<4>();
+        let slice =
+            |idx: usize| (idx < height).then(|| &label.alpha[idx * width..(idx + 1) * width]);
         for row in 0..=height {
             let Ok(y) = u32::try_from(top + i32::try_from(row)?) else {
                 continue;
             };
-            if y < self.clip.top || y >= self.clip.bottom {
-                continue;
-            }
-            let pair = (row_slice(row), row.checked_sub(1).and_then(row_slice));
-            if x_int {
-                self.draw_subpixel_y_row(pair, (left, y, width, fy), style)?;
-            } else {
-                self.draw_subpixel_xy_row(pair, (left, y, width, (fx, fy)), style)?;
+            if y >= clip.top && y < clip_b {
+                let pair = (slice(row), row.checked_sub(1).and_then(slice));
+                let line =
+                    &mut pixels[y as usize * stride + dst_x..y as usize * stride + dst_x + len];
+                blit_suby_dispatch(line, pair, (col_start, x0, clip, scale), style);
             }
         }
         Ok(())
@@ -1523,7 +2196,7 @@ impl Target<'_> {
         (center, fade): ((f64, f64), (f64, f64)),
         ink: Color,
     ) -> Result<()> {
-        if label.width == 0 {
+        if label.width == 0 || self.opacity <= 0.0 {
             return Ok(());
         }
         let round = vnotch_core::platform::round_to_i32_ties_even;

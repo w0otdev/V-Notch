@@ -35,6 +35,8 @@ const CACHE_KIND_APP_LARGE: u32 = 2;
 const CACHE_KIND_EXT_SMALL: u32 = 3;
 const CACHE_KIND_EXT_LARGE: u32 = 4;
 const ICON_CROP_ALPHA_THRESHOLD: u8 = 8;
+const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const IDLE_MAX_ICON_EDGE: u32 = 64;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -58,6 +60,9 @@ enum CacheHit {
 struct SlotStore {
     index: IconSlotCache,
     images: Vec<Option<Arc<RgbaImage>>>,
+    stamps: Vec<u64>,
+    clock: u64,
+    total_bytes: usize,
 }
 
 impl SlotStore {
@@ -65,6 +70,80 @@ impl SlotStore {
         Self {
             index: IconSlotCache::new(),
             images: vec![None; MAX_ICON_CACHE_SLOTS],
+            stamps: vec![0; MAX_ICON_CACHE_SLOTS],
+            clock: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn clear_slot(&mut self, idx: usize) {
+        if let Some(prev) = self.images.get_mut(idx).and_then(Option::take) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.as_raw().len());
+        }
+        if let Some(stamp) = self.stamps.get_mut(idx) {
+            *stamp = 0;
+        }
+    }
+
+    fn set_slot(&mut self, idx: usize, image: Option<Arc<RgbaImage>>) {
+        self.clear_slot(idx);
+        let Some(img) = image else {
+            return;
+        };
+        let bytes = img.as_raw().len();
+        let stamp = self.next_stamp();
+        if let Some(cell) = self.images.get_mut(idx) {
+            *cell = Some(img);
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+        }
+        if let Some(cell) = self.stamps.get_mut(idx) {
+            *cell = stamp;
+        }
+        self.enforce_byte_budget(idx);
+    }
+
+    fn enforce_byte_budget(&mut self, keep_idx: usize) {
+        while self.total_bytes > MAX_CACHE_BYTES {
+            let victim = self
+                .images
+                .iter()
+                .enumerate()
+                .filter(|(i, img)| *i != keep_idx && img.is_some())
+                .min_by_key(|(i, _)| self.stamps[*i])
+                .map(|(i, _)| i);
+            let Some(victim) = victim else {
+                break;
+            };
+            self.clear_slot(victim);
+        }
+    }
+
+    fn trim_idle(&mut self, max_keep: usize) {
+        for idx in 0..self.images.len() {
+            if let Some(img) = &self.images[idx]
+                && (img.width() > IDLE_MAX_ICON_EDGE || img.height() > IDLE_MAX_ICON_EDGE)
+            {
+                self.clear_slot(idx);
+            }
+        }
+        let mut live: Vec<(u64, usize)> = self
+            .images
+            .iter()
+            .enumerate()
+            .filter_map(|(i, img)| img.is_some().then_some((self.stamps[i], i)))
+            .collect();
+        if live.len() <= max_keep {
+            return;
+        }
+        live.sort_unstable_by_key(|&(stamp, _)| stamp);
+        let evict_count = live.len() - max_keep;
+        for &(_, idx) in &live[..evict_count] {
+            self.clear_slot(idx);
         }
     }
 }
@@ -142,9 +221,13 @@ fn cache_lookup(kind: u32, key: &str) -> CacheHit {
         return CacheHit::Hit(None);
     }
     if let Ok(idx) = usize::try_from(slot)
-        && let Some(Some(image)) = store.images.get(idx)
+        && let Some(image) = store.images.get(idx).and_then(Option::as_ref).cloned()
     {
-        return CacheHit::Hit(Some(Arc::clone(image)));
+        let stamp = store.next_stamp();
+        if let Some(cell) = store.stamps.get_mut(idx) {
+            *cell = stamp;
+        }
+        return CacheHit::Hit(Some(image));
     }
     CacheHit::Miss
 }
@@ -155,20 +238,24 @@ fn cache_store(kind: u32, key: &str, value: Option<Arc<RgbaImage>>) -> Option<Ar
     let tick = now_ms();
     if let Some(image) = value {
         let slot = store.index.store_positive(kind, key, tick);
-        if let Ok(idx) = usize::try_from(slot)
-            && let Some(cell) = store.images.get_mut(idx)
-        {
-            *cell = Some(Arc::clone(&image));
+        if let Ok(idx) = usize::try_from(slot) {
+            store.set_slot(idx, Some(Arc::clone(&image)));
         }
         return Some(image);
     }
     let slot = store.index.store_negative(kind, key, tick);
-    if let Ok(idx) = usize::try_from(slot)
-        && let Some(cell) = store.images.get_mut(idx)
-    {
-        *cell = None;
+    if let Ok(idx) = usize::try_from(slot) {
+        store.set_slot(idx, None);
     }
     None
+}
+
+/// Drops oversized thumbnails (`>64 px`) and trims idle shell icon entries to at most `max_keep` hot icons.
+pub(crate) fn trim_idle(max_keep: usize) {
+    let mut guard = CACHE.lock();
+    if let Some(store) = guard.as_mut() {
+        store.trim_idle(max_keep);
+    }
 }
 
 fn cached_extract_arc(
@@ -593,5 +680,28 @@ mod tests {
         let ext_a = extract_file_or_ext_icon_arc("", ".txt", false).unwrap();
         let ext_b = extract_file_or_ext_icon_arc("", ".txt", false).unwrap();
         assert!(Arc::ptr_eq(&ext_a, &ext_b));
+    }
+
+    #[test]
+    fn slot_store_enforces_byte_budget_and_trims_oversized_idle_entries() {
+        let mut store = SlotStore::new();
+        // Insert 5 images of 512x512 (~1 MiB each): 4 MiB budget must evict oldest entries.
+        for idx in 0..5 {
+            store.set_slot(idx, Some(Arc::new(RgbaImage::new(512, 512))));
+        }
+        assert!(store.total_bytes <= MAX_CACHE_BYTES);
+        assert!(store.images[0].is_none());
+        assert!(store.images[4].is_some());
+
+        // Add small 32x32 icons and verify trim_idle drops >64px entries and bounds count.
+        for idx in 10..20 {
+            store.set_slot(idx, Some(Arc::new(RgbaImage::new(32, 32))));
+        }
+        store.trim_idle(4);
+        assert!(store.images[4].is_none());
+        let remaining = store.images.iter().filter(|slot| slot.is_some()).count();
+        assert_eq!(remaining, 4);
+        assert!(store.images[19].is_some());
+        assert!(store.images[10].is_none());
     }
 }

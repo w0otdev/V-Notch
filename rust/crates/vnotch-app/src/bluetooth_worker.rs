@@ -387,6 +387,7 @@ impl Worker {
         let output = Arc::clone(&events);
         std::thread::Builder::new()
             .name("preview-bluetooth".into())
+            .stack_size(512 * 1024)
             .spawn(move || run(&rx, &output))?;
         Ok(Self {
             tx,

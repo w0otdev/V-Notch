@@ -89,7 +89,7 @@ fn outcome_to_snapshot_pod(outcome: &TransitionDispatchOutcome) -> VnTransitionS
 // ---------------------------------------------------------------------------
 
 /// Creates an M04 [`ShellEvent`] queue session with coalesced `PostMessageW` target `target_hwnd`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_events_create(target_hwnd: isize, out_session: *mut i64) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_session)?;
@@ -100,7 +100,7 @@ pub extern "system" fn vn_shell_events_create(target_hwnd: isize, out_session: *
 }
 
 /// Polls up to `max_events` queued [`ShellEvent`] items serialized as a JSON array into `out_json_utf8`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_events_poll(
     session: i64,
     max_events: u32,
@@ -128,7 +128,7 @@ pub extern "system" fn vn_shell_events_poll(
 }
 
 /// Destroys a [`ShellEvent`] session handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_events_destroy(session: i64) -> i32 {
     ffi_guard(|| {
         let _ = destroy_shell_event_session(session);
@@ -141,7 +141,7 @@ pub extern "system" fn vn_shell_events_destroy(session: i64) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Installs a dedicated OS-thread Spotlight keyboard hook (`WH_KEYBOARD_LL`) publishing events to `session`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_input_hook_create_keyboard(
     session: i64,
     capture_spotlight: u8,
@@ -178,7 +178,7 @@ pub extern "system" fn vn_input_hook_create_keyboard(
 }
 
 /// Updates Spotlight keyboard hook flags (`bit0=enabled, bit1=fallback, bit2=open`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_input_hook_set_spotlight_config(hook_handle: i64, flags: u32) -> i32 {
     ffi_guard(|| {
         set_keyboard_spotlight_config(hook_handle, flags).map_err(to_status)?;
@@ -187,7 +187,7 @@ pub extern "system" fn vn_input_hook_set_spotlight_config(hook_handle: i64, flag
 }
 
 /// Installs a dedicated OS-thread raw mouse `WM_INPUT` hook publishing left-clicks to `session`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_input_hook_create_raw_mouse(
     session: i64,
     out_handle: *mut i64,
@@ -217,7 +217,7 @@ pub extern "system" fn vn_input_hook_create_raw_mouse(
 }
 
 /// Installs a dedicated OS-thread `EVENT_SYSTEM_FOREGROUND` hook (`hide_flags: bit0=exclusive, bit1=windowed`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_input_hook_create_foreground(
     session: i64,
     notch_hwnd: i64,
@@ -241,7 +241,7 @@ pub extern "system" fn vn_input_hook_create_foreground(
 }
 
 /// Updates the excluded WPF window HWND for an active raw-mouse hook handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_input_hook_set_raw_mouse_excluded_hwnd(
     hook_handle: i64,
     excluded_hwnd: isize,
@@ -253,7 +253,7 @@ pub extern "system" fn vn_input_hook_set_raw_mouse_excluded_hwnd(
 }
 
 /// Destroys an active input or foreground hook handle and joins its OS thread.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_input_hook_destroy(hook_handle: i64) -> i32 {
     ffi_guard(|| {
         let _ = destroy_input_hook(hook_handle);
@@ -266,7 +266,7 @@ pub extern "system" fn vn_input_hook_destroy(hook_handle: i64) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Creates an async Win32 registry key watcher for UTF-8 subkey path.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_registry_watch_create_utf8(
     req: *const VnRegistryWatchCreateRequest,
     out_handle: *mut i64,
@@ -300,7 +300,7 @@ pub extern "system" fn vn_registry_watch_create_utf8(
 }
 
 /// Atomically reads and clears the registry-changed flag on `handle`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_registry_watch_consume(handle: i64, out_changed: *mut u8) -> i32 {
     ffi_guard(|| {
         if out_changed.is_null() {
@@ -315,7 +315,7 @@ pub extern "system" fn vn_registry_watch_consume(handle: i64, out_changed: *mut 
 }
 
 /// Closes a registry watch handle and joins its worker thread.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_registry_watch_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         let _ = destroy_registry_watch(handle);
@@ -328,7 +328,7 @@ pub extern "system" fn vn_registry_watch_destroy(handle: i64) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Acquires or opens a named Win32 single-instance mutex (`null` selects current-user SID mutex).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_single_instance_acquire(
     req: *const VnSingleInstanceAcquireReq,
     out_handle: *mut i64,
@@ -363,7 +363,7 @@ pub extern "system" fn vn_single_instance_acquire(
 }
 
 /// Waits up to `timeout_ms` on an existing single-instance handle to claim ownership.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_single_instance_wait(
     handle: i64,
     timeout_ms: u32,
@@ -383,7 +383,7 @@ pub extern "system" fn vn_single_instance_wait(
 }
 
 /// Releases and destroys a single-instance handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_single_instance_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         let _ = SINGLE_INSTANCES.remove(handle);
@@ -396,7 +396,7 @@ pub extern "system" fn vn_single_instance_destroy(handle: i64) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Creates a stateful [`ShellCoordinator`] bound to `session`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_coordinator_create(session: i64, out_coord: *mut i64) -> i32 {
     ffi_guard(|| {
         if out_coord.is_null() || !out_coord.is_aligned() {
@@ -415,7 +415,7 @@ pub extern "system" fn vn_shell_coordinator_create(session: i64, out_coord: *mut
 }
 
 /// Destroys a [`ShellCoordinator`] handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_coordinator_destroy(coord: i64) -> i32 {
     ffi_guard(|| {
         if let Some(lease) = SHELL_COORDS.acquire(coord) {
@@ -503,7 +503,7 @@ fn dispatch_coordinator_op(
 }
 
 /// Executes a transition or invisible-mode coordinator command (`op = 0..=9`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_coordinator_dispatch(
     coord: i64,
     req: *const VnShellDispatchRequest,
@@ -533,7 +533,7 @@ pub extern "system" fn vn_shell_coordinator_dispatch(
 }
 
 /// Reads the current immutable snapshot of `coord`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_coordinator_snapshot(
     coord: i64,
     out_snapshot: *mut VnTransitionSnapshotPod,
@@ -611,7 +611,7 @@ fn dispatch_compact_pill_op(
 }
 
 /// Executes a compact pill arbitration command (`0=TryAcquire, 1=Release, 2=ForceClear, 3=CanRestoreMedia, 4=CanAcquire`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_compact_pill_command(
     coord: i64,
     req: *const VnCompactPillRequest,
@@ -633,7 +633,7 @@ pub extern "system" fn vn_shell_compact_pill_command(
 }
 
 /// Updates hover bounds, margin, responsiveness, or resets hover hysteresis (`flags: bit0=responsive, bit1=reset, bit2=update_bounds`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_hover_configure(
     coord: i64,
     req: *const VnHoverConfigureRequest,
@@ -664,7 +664,7 @@ pub extern "system" fn vn_shell_hover_configure(
 }
 
 /// Advances hover hysteresis state for `(px, py)` at `now_ms`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_step_hover(
     coord: i64,
     req: *const VnHoverStepRequest,
@@ -696,7 +696,7 @@ pub extern "system" fn vn_shell_step_hover(
 }
 
 /// Advances idle auto-hide timer state.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_step_idle_hide(
     coord: i64,
     req: *const VnIdleHideStepRequest,
@@ -753,7 +753,7 @@ fn build_fullscreen_eval_params(
 }
 
 /// Evaluates foreground fullscreen auto-hide state with throttle & cooldown.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_shell_eval_fullscreen(
     coord: i64,
     req: *const VnFullscreenEvalRequest,

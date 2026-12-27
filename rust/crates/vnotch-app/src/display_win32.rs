@@ -261,6 +261,12 @@ impl Session {
         self.popup.as_ref().is_some_and(Popup::moving)
     }
 
+    pub(super) fn trim_idle(&mut self) {
+        if self.popup.is_none() {
+            self.worker = None;
+        }
+    }
+
     fn build_menu(&mut self, hwnd: HWND, probe: bool) -> Result<Menu> {
         if probe {
             return Ok(Menu::sample("Manual"));

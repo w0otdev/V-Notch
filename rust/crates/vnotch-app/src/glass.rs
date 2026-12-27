@@ -499,6 +499,7 @@ struct GpuBackdrop {
     submitted: Plan,
     fitted: Plan,
     lighting: LiquidGlassConfig,
+    align_columns: Vec<(u32, u32, u32)>,
 }
 
 /// Premultiplied backdrop and material, without controls or the exterior shadow.
@@ -518,7 +519,12 @@ fn pixel_bounds((width, height): (f64, f64)) -> (u32, u32) {
 
 // WPF centers the logical lens at fractional coordinates, then translates
 // the D3D surface back by the shader's whole-pixel animation bleed.
-fn aligned_image(source: &image::RgbaImage, extent: (f64, f64), bleed: u32) -> image::RgbaImage {
+fn aligned_image(
+    source: &image::RgbaImage,
+    extent: (f64, f64),
+    bleed: u32,
+    material: Option<&material::RowMaterial<'_>>,
+) -> image::RgbaImage {
     let (width, height) = pixel_bounds(extent);
     let mut pixels = image::RgbaImage::new(width, height);
     let offset = (f64::from(width) - extent.0) * 0.5;
@@ -526,79 +532,228 @@ fn aligned_image(source: &image::RgbaImage, extent: (f64, f64), bleed: u32) -> i
         scale: 1.0,
         offset: -f64::from(bleed),
     };
-    sample_presented(source, &mut pixels, [axis; 2], offset);
+    let mut columns = Vec::new();
+    sample_presented(
+        (source, &mut pixels),
+        ([axis; 2], offset),
+        &mut columns,
+        material,
+    );
     pixels
 }
 
-fn sample_presented(
-    source: &image::RgbaImage,
-    pixels: &mut image::RgbaImage,
-    [horizontal, vertical]: [Span; 2],
-    left: f64,
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Bilinear weights in 0..=1 map cleanly to 0..=256"
+)]
+fn fill_sample_columns(
+    columns: &mut Vec<(u32, u32, u32)>,
+    horizontal: Span,
+    (width, last_x, left): (u32, u32, f64),
 ) {
-    let stride = source.width() as usize;
-    let width = pixels.width() as usize;
-    let src = source.as_raw().as_chunks::<4>().0;
-    let last_x = source.width() - 1;
-    let last_y = source.height() - 1;
-    let (start, _, fraction) = horizontal.sample(0.5 - left, last_x);
-    // Frames within the bleed band typically need just a translation.
-    let translate = (horizontal.scale - 1.0).abs() < f64::EPSILON
-        && (vertical.scale - 1.0).abs() < f64::EPSILON
-        && vertical.offset.fract() == 0.0
-        && horizontal.offset + left <= 0.0
-        && start + width <= stride;
-    let columns: Vec<_> = if translate {
-        Vec::new()
+    columns.clear();
+    columns.reserve(width as usize);
+    for x in 0..width {
+        let (lo, hi, fx) = horizontal.sample(f64::from(x) + 0.5 - left, last_x);
+        columns.push((lo as u32, hi as u32, (fx * 256.0).round() as u32));
+    }
+}
+
+fn dispatch_presented_rows(
+    dst: &mut [[u8; 4]],
+    width: usize,
+    height: u32,
+    paint_row: impl Fn(u32, &mut [[u8; 4]]) + Sync,
+) {
+    use rayon::prelude::*;
+    if height >= 64 {
+        dst.par_chunks_mut(16 * width)
+            .enumerate()
+            .for_each(|(stripe, chunk)| {
+                let y0 = u32::try_from(stripe * 16).unwrap_or(0);
+                for (dy, row) in chunk.chunks_exact_mut(width).enumerate() {
+                    paint_row(y0 + u32::try_from(dy).unwrap_or(0), row);
+                }
+            });
     } else {
-        (0..pixels.width())
-            .map(|x| horizontal.sample(f64::from(x) + 0.5 - left, last_x))
-            .collect()
-    };
-    let dst = pixels.as_flat_samples_mut().samples.as_chunks_mut::<4>().0;
-    for (y, row) in (0_u32..).zip(dst.chunks_exact_mut(width)) {
-        let (top, bottom, fy) = vertical.sample(f64::from(y) + 0.5, last_y);
-        let a = &src[top * stride..][..stride];
-        if translate {
-            translate_row(&a[start..], row, fraction);
-        } else {
-            let b = &src[bottom * stride..][..stride];
-            interpolate_row([a, b], row, &columns, fy);
+        for (y, row) in (0_u32..).zip(dst.chunks_exact_mut(width)) {
+            paint_row(y, row);
         }
     }
 }
 
-fn translate_row(source: &[[u8; 4]], row: &mut [[u8; 4]], fraction: f64) {
-    if fraction == 0.0 {
-        row.copy_from_slice(&source[..row.len()]);
-        return;
-    }
-    for (x, out) in row.iter_mut().enumerate() {
-        let next = (x + 1).min(source.len() - 1);
-        *out = std::array::from_fn(|c| {
-            crate::render::byte(crate::motion::mix(
-                f64::from(source[x][c]),
-                f64::from(source[next][c]),
-                fraction,
-            ))
-        });
+enum PresentedMode<'a> {
+    Translate { start: usize, frac_q8: u32 },
+    VerticalOnly { start: usize },
+    General { columns: &'a [(u32, u32, u32)] },
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Bilinear weights in 0..=1 map cleanly to 0..=256"
+)]
+fn sample_presented_row(
+    (src, stride, last_y): (&[[u8; 4]], usize, u32),
+    (y, row): (u32, &mut [[u8; 4]]),
+    vertical: Span,
+    mode: &PresentedMode<'_>,
+) {
+    let (top, bottom, fy) = vertical.sample(f64::from(y) + 0.5, last_y);
+    let a = &src[top * stride..][..stride];
+    match *mode {
+        PresentedMode::Translate { start, frac_q8 } => translate_row(&a[start..], row, frac_q8),
+        PresentedMode::VerticalOnly { start } => {
+            let b = &src[bottom * stride..][..stride];
+            interpolate_vertical_row(&a[start..], &b[start..], row, (fy * 256.0).round() as u32);
+        }
+        PresentedMode::General { columns } => {
+            let b = &src[bottom * stride..][..stride];
+            interpolate_row([a, b], row, columns, (fy * 256.0).round() as u32);
+        }
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Bilinear weights in 0..=1 map cleanly to 0..=256"
+)]
+fn sample_presented(
+    (source, pixels): (&image::RgbaImage, &mut image::RgbaImage),
+    ([horizontal, vertical], left): ([Span; 2], f64),
+    columns: &mut Vec<(u32, u32, u32)>,
+    material: Option<&material::RowMaterial<'_>>,
+) {
+    let (stride, width, height) = (
+        source.width() as usize,
+        pixels.width() as usize,
+        pixels.height(),
+    );
+    let (last_x, last_y) = (source.width() - 1, source.height() - 1);
+    let (start, _, fraction) = horizontal.sample(0.5 - left, last_x);
+    let horiz_unit = (horizontal.scale - 1.0).abs() < f64::EPSILON
+        && horizontal.offset + left <= 0.0
+        && start + width <= stride;
+    let frac_q8 = (fraction * 256.0).round() as u32;
+    let mode = if horiz_unit
+        && (vertical.scale - 1.0).abs() < f64::EPSILON
+        && vertical.offset.fract() == 0.0
+    {
+        PresentedMode::Translate { start, frac_q8 }
+    } else if horiz_unit && frac_q8 == 0 {
+        PresentedMode::VerticalOnly { start }
+    } else {
+        fill_sample_columns(columns, horizontal, (pixels.width(), last_x, left));
+        PresentedMode::General {
+            columns: columns.as_slice(),
+        }
+    };
+    let src = source.as_raw().as_chunks::<4>().0;
+    let dst = pixels.as_flat_samples_mut().samples.as_chunks_mut::<4>().0;
+    dispatch_presented_rows(dst, width, height, |y, row| {
+        sample_presented_row((src, stride, last_y), (y, row), vertical, &mode);
+        if let Some(mat) = material {
+            mat.apply_row(y, row);
+        }
+    });
+}
+
+fn interpolate_vertical_row(a: &[[u8; 4]], b: &[[u8; 4]], row: &mut [[u8; 4]], wy: u32) {
+    if wy == 0 {
+        row.copy_from_slice(&a[..row.len()]);
+        return;
+    }
+    if wy == 256 {
+        row.copy_from_slice(&b[..row.len()]);
+        return;
+    }
+    let ky = 256 - wy;
+    for ((out, &pa), &pb) in row.iter_mut().zip(a).zip(b) {
+        let p0 = u32::from_le_bytes(pa);
+        let p1 = u32::from_le_bytes(pb);
+        let rb =
+            (((p0 & 0x00FF_00FF) * ky + (p1 & 0x00FF_00FF) * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
+        let ga = (((p0 >> 8) & 0x00FF_00FF) * ky + ((p1 >> 8) & 0x00FF_00FF) * wy + 0x0080_0080)
+            & 0xFF00_FF00;
+        *out = (rb | ga).to_le_bytes();
+    }
+}
+
+fn translate_row(source: &[[u8; 4]], row: &mut [[u8; 4]], frac_q8: u32) {
+    if frac_q8 == 0 {
+        row.copy_from_slice(&source[..row.len()]);
+        return;
+    }
+    let inv = 256 - frac_q8;
+    let last = source.len() - 1;
+    for (x, out) in row.iter_mut().enumerate() {
+        let p0 = u32::from_le_bytes(source[x]);
+        let p1 = u32::from_le_bytes(source[(x + 1).min(last)]);
+        let rb = (((p0 & 0x00FF_00FF) * inv + (p1 & 0x00FF_00FF) * frac_q8 + 0x0080_0080) >> 8)
+            & 0x00FF_00FF;
+        let ga =
+            (((p0 >> 8) & 0x00FF_00FF) * inv + ((p1 >> 8) & 0x00FF_00FF) * frac_q8 + 0x0080_0080)
+                & 0xFF00_FF00;
+        *out = (rb | ga).to_le_bytes();
+    }
+}
+
+fn interpolate_row_wy0(a: &[[u8; 4]], row: &mut [[u8; 4]], columns: &[(u32, u32, u32)]) {
+    for (out, &(lo, hi, wx)) in row.iter_mut().zip(columns) {
+        let p0 = u32::from_le_bytes(a[lo as usize]);
+        if wx == 0 || lo == hi {
+            *out = p0.to_le_bytes();
+            continue;
+        }
+        let p1 = u32::from_le_bytes(a[hi as usize]);
+        let kx = 256 - wx;
+        let rb =
+            (((p0 & 0x00FF_00FF) * kx + (p1 & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+        let ga = (((p0 >> 8) & 0x00FF_00FF) * kx + ((p1 >> 8) & 0x00FF_00FF) * wx + 0x0080_0080)
+            & 0xFF00_FF00;
+        *out = (rb | ga).to_le_bytes();
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Weighted channel sum divided by 65536 fits strictly in 0..=255"
+)]
 fn interpolate_row(
     [a, b]: [&[[u8; 4]]; 2],
     row: &mut [[u8; 4]],
-    columns: &[(usize, usize, f64)],
-    fy: f64,
+    columns: &[(u32, u32, u32)],
+    wy: u32,
 ) {
-    use crate::motion::mix;
-    use crate::render::byte;
-    for (out, &(lo, hi, fx)) in row.iter_mut().zip(columns) {
-        *out = std::array::from_fn(|c| {
-            let upper = mix(f64::from(a[lo][c]), f64::from(a[hi][c]), fx);
-            let lower = mix(f64::from(b[lo][c]), f64::from(b[hi][c]), fx);
-            byte(mix(upper, lower, fy))
-        });
+    if wy == 0 {
+        interpolate_row_wy0(a, row, columns);
+        return;
+    }
+    let ky = 256 - wy;
+    for (out, &(lo, hi, wx)) in row.iter_mut().zip(columns) {
+        let kx = 256 - wx;
+        let w00 = u64::from(kx * ky);
+        let w10 = u64::from(wx * ky);
+        let w01 = u64::from(kx * wy);
+        let w11 = u64::from(wx * wy);
+        let (a0, a1) = (a[lo as usize], a[hi as usize]);
+        let (b0, b1) = (b[lo as usize], b[hi as usize]);
+        let rb = (u64::from(a0[0]) | (u64::from(a0[2]) << 32)) * w00
+            + (u64::from(a1[0]) | (u64::from(a1[2]) << 32)) * w10
+            + (u64::from(b0[0]) | (u64::from(b0[2]) << 32)) * w01
+            + (u64::from(b1[0]) | (u64::from(b1[2]) << 32)) * w11
+            + 0x0000_8000_0000_8000;
+        let ga = (u64::from(a0[1]) | (u64::from(a0[3]) << 32)) * w00
+            + (u64::from(a1[1]) | (u64::from(a1[3]) << 32)) * w10
+            + (u64::from(b0[1]) | (u64::from(b0[3]) << 32)) * w01
+            + (u64::from(b1[1]) | (u64::from(b1[3]) << 32)) * w11
+            + 0x0000_8000_0000_8000;
+        out[0] = (rb >> 16) as u8;
+        out[1] = (ga >> 16) as u8;
+        out[2] = (rb >> 48) as u8;
+        out[3] = (ga >> 48) as u8;
     }
 }
 
@@ -655,7 +810,14 @@ fn restore_unclipped_gpu_rgba(rgba: &mut [u8], width: usize) {
     }
     let pixels = rgba.as_chunks_mut::<4>().0;
     let height = pixels.len() / width;
-    let mut valid_rows = vec![false; height];
+    let mut stack_valid = [false; 512];
+    let mut heap_valid = Vec::new();
+    let valid_rows: &mut [bool] = if height <= stack_valid.len() {
+        &mut stack_valid[..height]
+    } else {
+        heap_valid.resize(height, false);
+        &mut heap_valid
+    };
     for (row_idx, row) in pixels.chunks_exact_mut(width).enumerate() {
         valid_rows[row_idx] = restore_gpu_row(row);
     }
@@ -670,8 +832,8 @@ fn restore_unclipped_gpu_rgba(rgba: &mut [u8], width: usize) {
             .filter(|&other| valid_rows[other])
             .min_by_key(|&other| other.abs_diff(row_idx));
         if let Some(src_idx) = source_row {
-            let src = pixels[src_idx * width..(src_idx + 1) * width].to_vec();
-            pixels[row_idx * width..(row_idx + 1) * width].copy_from_slice(&src);
+            let src_start = src_idx * width;
+            pixels.copy_within(src_start..src_start + width, row_idx * width);
         } else {
             for px in &mut pixels[row_idx * width..(row_idx + 1) * width] {
                 *px = unpremultiply_pixel(*px);
@@ -688,22 +850,31 @@ impl Plate {
         gpu: bool,
     ) -> Result<Self> {
         let w = source.width();
-        let (mut pixels, backdrop) = if !gpu
+        let (pixels, backdrop) = if !gpu
             && source.dimensions() == pixel_bounds(plan.extent)
             && (f64::from(w) - plan.extent.0).abs() < f64::EPSILON
         {
-            (source, None)
+            let mut pixels = source;
+            material::apply(&mut pixels, plan, config, gpu);
+            (pixels, None)
         } else {
-            let pixels = aligned_image(&source, plan.extent, u32::try_from(plan.bleed)?);
+            let (pw, _) = pixel_bounds(plan.extent);
+            let row_mat = material::RowMaterial::new(pw, plan, config, gpu);
+            let pixels = aligned_image(
+                &source,
+                plan.extent,
+                u32::try_from(plan.bleed)?,
+                Some(&row_mat),
+            );
             let backdrop = gpu.then_some(GpuBackdrop {
                 source,
                 submitted: *plan,
                 fitted: *plan,
                 lighting: config.clone(),
+                align_columns: Vec::new(),
             });
             (pixels, backdrop)
         };
-        material::apply(&mut pixels, plan, config, gpu);
         Ok(Self {
             pixels,
             gpu: backdrop,
@@ -754,6 +925,24 @@ impl Plate {
         Self::from_rgba(plan, config, source, gpu)
     }
 
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test(
+        plan: &Plan,
+        config: &LiquidGlassConfig,
+        gpu: bool,
+    ) -> Result<Self> {
+        let (ow, oh) = plan.output_size();
+        let src = image::RgbaImage::from_fn(u32::try_from(ow)?, u32::try_from(oh)?, |x, y| {
+            image::Rgba([
+                x.to_le_bytes()[0],
+                y.to_le_bytes()[0],
+                x.wrapping_add(y).to_le_bytes()[0],
+                255,
+            ])
+        });
+        Self::from_rgba(plan, config, src, gpu)
+    }
+
     pub fn align(&mut self, live: &worker::Request) {
         let Some(gpu) = &mut self.gpu else { return };
         let config = live.lighting();
@@ -763,12 +952,25 @@ impl Plate {
         let extent = live.plan.extent;
         let (width, height) = pixel_bounds(extent);
         if self.pixels.dimensions() != (width, height) {
-            self.pixels = image::RgbaImage::new(width, height);
+            let needed = (width as usize) * (height as usize) * 4;
+            let mut raw =
+                std::mem::replace(&mut self.pixels, image::RgbaImage::new(0, 0)).into_raw();
+            raw.resize(needed, 0);
+            if raw.capacity() > needed.max(131_072) * 4 {
+                raw.shrink_to(needed.max(131_072) * 2);
+            }
+            self.pixels = image::RgbaImage::from_raw(width, height, raw)
+                .unwrap_or_else(|| image::RgbaImage::new(width, height));
         }
         let left = (f64::from(width) - extent.0) * 0.5;
         let spans = gpu.submitted.presented_spans(&live.plan);
-        sample_presented(&gpu.source, &mut self.pixels, spans, left);
-        material::apply(&mut self.pixels, &live.plan, &config, true);
+        let row_mat = material::RowMaterial::new(width, &live.plan, &config, true);
+        sample_presented(
+            (&gpu.source, &mut self.pixels),
+            (spans, left),
+            &mut gpu.align_columns,
+            Some(&row_mat),
+        );
         self.power = config.power_factor;
         self.shadow = config.shadow_opacity.clamp(0.0, 1.0);
         self.spread = f64::from(config.shadow_spread.clamp(0, 60));
@@ -798,27 +1000,145 @@ impl Plate {
         let left = i64::from(round_to_i32_ties_even(center_x * scale)) - i64::from(width / 2);
         let y = i64::from(round_to_i32_ties_even(top * scale));
         if self.pixels.dimensions() == (width, height) {
-            image::imageops::replace(target, &self.pixels, left, y);
+            blit_plate_exact(target, &self.pixels, (left, y));
         } else {
             // During a spring transition the UI can advance while the lens is still rendering.
-            let resized = image::imageops::resize(
-                &self.pixels,
-                width,
-                height,
-                image::imageops::FilterType::Triangle,
-            );
-            image::imageops::replace(target, &resized, left, y);
+            blit_plate_scaled(target, &self.pixels, (left, y), (width, height));
         }
     }
 }
 
+fn blit_plate_exact(
+    target: &mut image::RgbaImage,
+    src: &image::RgbaImage,
+    (left, top): (i64, i64),
+) {
+    let (tw, th) = (i64::from(target.width()), i64::from(target.height()));
+    let (sw, sh) = (i64::from(src.width()), i64::from(src.height()));
+    let (dx0, dy0) = (left.max(0), top.max(0));
+    let (dx1, dy1) = ((left + sw).min(tw), (top + sh).min(th));
+    if dx0 >= dx1 || dy0 >= dy1 {
+        return;
+    }
+    let sx0 = usize::try_from(dx0 - left).unwrap_or(0);
+    let sy0 = usize::try_from(dy0 - top).unwrap_or(0);
+    let out_col = usize::try_from(dx0).unwrap_or(0);
+    let out_row = usize::try_from(dy0).unwrap_or(0);
+    let cols = usize::try_from(dx1 - dx0).unwrap_or(0);
+    let rows = usize::try_from(dy1 - dy0).unwrap_or(0);
+    let (t_stride, s_stride) = (target.width() as usize, src.width() as usize);
+    let dst_px = target.as_mut().as_chunks_mut::<4>().0;
+    let src_px = src.as_raw().as_chunks::<4>().0;
+    for r in 0..rows {
+        let d_off = (out_row + r) * t_stride + out_col;
+        let s_off = (sy0 + r) * s_stride + sx0;
+        dst_px[d_off..d_off + cols].copy_from_slice(&src_px[s_off..s_off + cols]);
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Bilinear coordinates and weights stay within bounded image dimensions"
+)]
+fn fill_plate_scale_columns(out: &mut [(u32, u32, u32)], ox0: u32, col_step: f64, last_x: u32) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let p = ((f64::from(ox0 + i as u32) + 0.5) * col_step - 0.5).clamp(0.0, f64::from(last_x));
+        let lo = p.floor() as u32;
+        let hi = (lo + 1).min(last_x);
+        *slot = (lo, hi, ((p - p.floor()) * 256.0).round() as u32);
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Clipped destination coordinates and bilinear weights stay within bounded dimensions"
+)]
+fn blit_plate_scaled_rows(
+    (target, src): (&mut image::RgbaImage, &image::RgbaImage),
+    columns: &[(u32, u32, u32)],
+    (dx0, dy0, rows, oy0): (usize, usize, usize, u32),
+    (row_step, last_y): (f64, u32),
+) {
+    let (t_stride, s_stride) = (target.width() as usize, src.width() as usize);
+    let dst_px = target.as_mut().as_chunks_mut::<4>().0;
+    let src_px = src.as_raw().as_chunks::<4>().0;
+    for r in 0..rows {
+        let p = ((f64::from(oy0 + r as u32) + 0.5) * row_step - 0.5).clamp(0.0, f64::from(last_y));
+        let y0 = p.floor() as usize;
+        let y1 = (y0 + 1).min(last_y as usize);
+        let wy = ((p - p.floor()) * 256.0).round() as u32;
+        let d_off = (dy0 + r) * t_stride + dx0;
+        interpolate_row(
+            [
+                &src_px[y0 * s_stride..][..s_stride],
+                &src_px[y1 * s_stride..][..s_stride],
+            ],
+            &mut dst_px[d_off..d_off + columns.len()],
+            columns,
+            wy,
+        );
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Clipped destination coordinates and bilinear weights stay within bounded dimensions"
+)]
+fn blit_plate_scaled(
+    target: &mut image::RgbaImage,
+    src: &image::RgbaImage,
+    (left, top): (i64, i64),
+    (width, height): (u32, u32),
+) {
+    if src.width() == 0 || src.height() == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let (dx0, dy0) = (left.max(0), top.max(0));
+    let dx1 = (left + i64::from(width)).min(i64::from(target.width()));
+    let dy1 = (top + i64::from(height)).min(i64::from(target.height()));
+    if dx0 >= dx1 || dy0 >= dy1 {
+        return;
+    }
+    let (col_step, row_step) = (
+        f64::from(src.width()) / f64::from(width),
+        f64::from(src.height()) / f64::from(height),
+    );
+    let cols = usize::try_from(dx1 - dx0).unwrap_or(0);
+    let mut stack_cols = [(0_u32, 0_u32, 0_u32); 1024];
+    let mut heap_cols = Vec::new();
+    let columns = if cols <= stack_cols.len() {
+        &mut stack_cols[..cols]
+    } else {
+        heap_cols.resize(cols, (0, 0, 0));
+        heap_cols.as_mut_slice()
+    };
+    fill_plate_scale_columns(columns, (dx0 - left) as u32, col_step, src.width() - 1);
+    let dst_rect = (
+        usize::try_from(dx0).unwrap_or(0),
+        usize::try_from(dy0).unwrap_or(0),
+        usize::try_from(dy1 - dy0).unwrap_or(0),
+        (dy0 - top) as u32,
+    );
+    blit_plate_scaled_rows(
+        (target, src),
+        columns,
+        dst_rect,
+        (row_step, src.height() - 1),
+    );
+}
+
 // The WPF software rasterizer rounds the coordinate to 1/16 px and
 // resolves coverage on an eight-sample grid. Leading edges exclude ties.
+#[inline]
 pub fn edge_coverage(depth_px: f64, leading: bool) -> f64 {
     let phase = if leading { 0.25 } else { 0.75 };
     ((depth_px * 8.0 + 4.0 + phase).floor() * 0.125).clamp(0.0, 1.0)
 }
 
+#[inline]
 pub fn inside(frame: &Frame, island_t: f64, power: f64, (x, y): (f64, f64)) -> f64 {
     use vnotch_core::glass::{RoundedRectQuery, rounded_rect_edge_superellipse};
     let bx = frame.width * 0.5;
@@ -928,7 +1248,7 @@ mod tests {
             image::Rgba([x.to_le_bytes()[0], y.to_le_bytes()[0], 0, 255])
         });
         let mut pixels = image::RgbaImage::new(120, 80);
-        sample_presented(&source, &mut pixels, [x, y], 0.0);
+        sample_presented((&source, &mut pixels), ([x, y], 0.0), &mut Vec::new(), None);
         assert_eq!(pixels.get_pixel(0, 0).0, [10, 0, 0, 255]);
         assert_eq!(pixels.get_pixel(119, 79).0, [89, 39, 0, 255]);
         Ok(())
@@ -982,7 +1302,7 @@ mod tests {
         pixels[first..first + 4].copy_from_slice(&[40, 50, 60, 255]);
         let image = image::RgbaImage::from_raw(u32::try_from(w)?, u32::try_from(h)?, pixels)
             .ok_or("invalid test image")?;
-        let visible = aligned_image(&image, lens.extent, u32::try_from(lens.bleed)?);
+        let visible = aligned_image(&image, lens.extent, u32::try_from(lens.bleed)?, None);
         assert_eq!(visible.dimensions(), (346, 51));
         assert_eq!(visible.get_pixel(1, 0).0, [20, 25, 30, 128]);
         Ok(())
@@ -1050,7 +1370,7 @@ mod tests {
         let source = image::RgbaImage::from_fn(3, 1, |x, _| {
             image::Rgba([x.to_le_bytes()[0] * 100, 20, 30, 255])
         });
-        let plate = aligned_image(&source, (3.0, 1.5), 0);
+        let plate = aligned_image(&source, (3.0, 1.5), 0, None);
         assert_eq!(plate.dimensions(), (4, 2));
         for row in plate.rows() {
             assert_eq!(row.map(|p| p[0]).collect::<Vec<_>>(), [0, 50, 150, 200]);
@@ -1303,5 +1623,86 @@ mod tests {
         renderer.draw(&frame, &SYSTEMTIME::default(), &view)?;
         assert_no_edge_trench(&renderer.surface, 120, backdrop);
         Ok(())
+    }
+
+    #[test]
+    fn swar_translate_and_interpolate_rows_match_scalar_bit_for_bit() {
+        let row_a: Vec<[u8; 4]> = (0_u32..64)
+            .map(|i| {
+                [
+                    u8::try_from((i * 7 + 3) % 256).unwrap_or(0),
+                    u8::try_from((i * 13 + 17) % 256).unwrap_or(0),
+                    u8::try_from((i * 29 + 5) % 256).unwrap_or(0),
+                    u8::try_from((i * 3 + 64) % 256).unwrap_or(0),
+                ]
+            })
+            .collect();
+        let row_b: Vec<[u8; 4]> = (0_u32..64)
+            .map(|i| {
+                [
+                    u8::try_from((i * 19 + 9) % 256).unwrap_or(0),
+                    u8::try_from((i * 5 + 211) % 256).unwrap_or(0),
+                    u8::try_from((i * 11 + 77) % 256).unwrap_or(0),
+                    u8::try_from((i * 17 + 128) % 256).unwrap_or(0),
+                ]
+            })
+            .collect();
+        for frac_q8 in [0_u32, 1, 64, 128, 193, 255] {
+            let mut fast = vec![[0_u8; 4]; 64];
+            translate_row(&row_a, &mut fast, frac_q8);
+            let inv = 256 - frac_q8;
+            let last = row_a.len() - 1;
+            let expected: Vec<[u8; 4]> = (0..64)
+                .map(|x| {
+                    let (p0, p1) = (row_a[x], row_a[(x + 1).min(last)]);
+                    std::array::from_fn(|c| {
+                        u8::try_from(
+                            (u32::from(p0[c]) * inv + u32::from(p1[c]) * frac_q8 + 128) >> 8,
+                        )
+                        .unwrap_or(0)
+                    })
+                })
+                .collect();
+            assert_eq!(fast, expected, "translate frac_q8={frac_q8}");
+        }
+        let cols: Vec<(u32, u32, u32)> = (0_u32..64)
+            .map(|i| (i, (i + 1).min(63), (i * 37) % 257))
+            .collect();
+        for wy in [0_u32, 1, 63, 128, 255, 256] {
+            let mut fast = vec![[0_u8; 4]; 64];
+            interpolate_row([&row_a, &row_b], &mut fast, &cols, wy);
+            let keep_y = 256 - wy;
+            let expected: Vec<[u8; 4]> = cols
+                .iter()
+                .map(|&(lo, hi, wx)| {
+                    let keep_x = 256 - wx;
+                    let (a0, a1, b0, b1) = (
+                        row_a[lo as usize],
+                        row_a[hi as usize],
+                        row_b[lo as usize],
+                        row_b[hi as usize],
+                    );
+                    std::array::from_fn(|c| {
+                        let top = u32::from(a0[c]) * keep_x + u32::from(a1[c]) * wx;
+                        let bot = u32::from(b0[c]) * keep_x + u32::from(b1[c]) * wx;
+                        u8::try_from((top * keep_y + bot * wy + 32_768) >> 16).unwrap_or(0)
+                    })
+                })
+                .collect();
+            assert_eq!(fast, expected, "interpolate wy={wy}");
+
+            let mut vert = vec![[0_u8; 4]; 64];
+            interpolate_vertical_row(&row_a, &row_b, &mut vert, wy);
+            let expected_vert: Vec<[u8; 4]> = (0..64)
+                .map(|x| {
+                    let (p0, p1) = (row_a[x], row_b[x]);
+                    std::array::from_fn(|c| {
+                        u8::try_from((u32::from(p0[c]) * keep_y + u32::from(p1[c]) * wy + 128) >> 8)
+                            .unwrap_or(0)
+                    })
+                })
+                .collect();
+            assert_eq!(vert, expected_vert, "interpolate_vertical wy={wy}");
+        }
     }
 }

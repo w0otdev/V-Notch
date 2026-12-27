@@ -240,21 +240,24 @@ impl Worker {
         let (wake, receiver) = bounded(1);
         let mailbox = Arc::new(Mailbox::default());
         let worker = Arc::clone(&mailbox);
-        let handle = sessions::audio_mixer_create(None)?;
-        let result = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("MainView.AudioMixer".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
+                let handle = match sessions::audio_mixer_create(None) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        report(format_args!("cannot start mixer: {error}"));
+                        return;
+                    }
+                };
                 worker.run(handle, &receiver);
                 sessions::invalidate_session_cache();
                 endpoints::capture_volume_invalidate();
                 if !sessions::audio_mixer_destroy(handle) {
                     report(format_args!("cannot release mixer"));
                 }
-            });
-        if let Err(error) = result {
-            let _ = sessions::audio_mixer_destroy(handle);
-            return Err(error.into());
-        }
+            })?;
         // Dropping the last sender disconnects recv_timeout, even during polling.
         Ok(Self { wake, mailbox })
     }

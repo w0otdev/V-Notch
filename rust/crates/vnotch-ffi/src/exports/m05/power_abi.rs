@@ -19,7 +19,7 @@ use crate::sys::m05::{BtNotifyCommandInput, PowerBtMonitorHost, wireless_battery
 static POWER_BT_HOSTS: HandleRegistry<PowerBtMonitorHost> = HandleRegistry::new();
 
 /// Creates a `PowerBtMonitorHandle` (`vn_power_bt_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and natural alignment before writing inside ffi_guard"
@@ -37,7 +37,7 @@ pub extern "system" fn vn_power_bt_create(session: i64, out_handle: *mut i64) ->
 }
 
 /// Destroys a `PowerBtMonitorHandle` (`vn_power_bt_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_power_bt_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if POWER_BT_HOSTS.remove(handle) {
@@ -49,7 +49,7 @@ pub extern "system" fn vn_power_bt_destroy(handle: i64) -> i32 {
 }
 
 /// Queries system or Bluetooth battery snapshot (`vn_power_bt_query_battery`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates all POD and byte pointers before dereferencing inside ffi_guard"
@@ -82,7 +82,7 @@ pub extern "system" fn vn_power_bt_query_battery(
 }
 
 /// Refreshes Bluetooth `PnP` battery devices synchronously with 3s driver-hang cap (`vn_power_bt_refresh_devices`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_power_bt_refresh_devices(handle: i64, force_refresh: u8) -> i32 {
     ffi_guard(|| {
         let host = POWER_BT_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
@@ -93,7 +93,7 @@ pub extern "system" fn vn_power_bt_refresh_devices(handle: i64, force_refresh: u
 }
 
 /// Serializes cached Bluetooth battery devices as UTF-8 JSON (`vn_power_bt_snapshot_devices`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_json` nullness and alignment before writing inside ffi_guard"
@@ -114,7 +114,7 @@ pub extern "system" fn vn_power_bt_snapshot_devices(
 }
 
 /// Reads the wireless battery list used by Control Center.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "write_owned_json checks pointer nullness and alignment"
@@ -135,7 +135,7 @@ pub extern "system" fn vn_power_wireless_snapshot_devices(
 }
 
 /// Applies a Bluetooth notification banner state-machine command (`vn_power_bt_notification_command`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request pointer alignment and output byte pointer inside ffi_guard"
@@ -166,7 +166,7 @@ pub extern "system" fn vn_power_bt_notification_command(
 }
 
 /// Detects Bluetooth device icon category from a UTF-8 device name (`vn_power_bt_detect_device_type`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 slice and aligned output pointer inside ffi_guard"
@@ -189,7 +189,7 @@ pub extern "system" fn vn_power_bt_detect_device_type(
 }
 
 /// Extracts the friendly device name substring from a WinRT AEP device ID (`vn_power_bt_extract_name_from_id`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 input slice and output VnOwnedBytes alignment inside ffi_guard"
@@ -210,7 +210,7 @@ pub extern "system" fn vn_power_bt_extract_name_from_id(
 }
 
 /// Controls the native WinRT AEP Bluetooth watcher or synthetic test state (`vn_power_bt_watcher_command`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned request and output pointers inside ffi_guard"
@@ -238,7 +238,7 @@ pub extern "system" fn vn_power_bt_watcher_command(
 }
 
 /// Computes Bluetooth watcher exponential restart backoff in milliseconds (`vn_power_bt_compute_restart_delay_ms`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned output pointer inside ffi_guard"
@@ -258,7 +258,7 @@ pub extern "system" fn vn_power_bt_compute_restart_delay_ms(
 }
 
 /// Applies Win32 `SYSTEM_POWER_STATUS` fields onto a `VnBatterySnapshotPod` (`vn_power_apply_system_power_status_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned input/output PODs inside ffi_guard"
@@ -290,7 +290,7 @@ pub extern "system" fn vn_power_apply_system_power_status_v2(
 }
 
 /// Applies NT `SYSTEM_BATTERY_STATE` fields onto a `VnBatterySnapshotPod` (`vn_power_apply_nt_battery_state_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned input/output PODs inside ffi_guard"
@@ -338,7 +338,7 @@ fn snapshot_from_pod(p: VnBatterySnapshotPod) -> BatterySnapshot {
 }
 
 /// Queries (0), disables (1) or enables (2) the Bluetooth radios.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Output is checked before writing inside ffi_guard"
@@ -360,7 +360,7 @@ pub extern "system" fn vn_bluetooth_radio(operation: u32, out_json: *mut VnOwned
 }
 
 /// Applies native source selection to caller-supplied readings; null means reuse system snapshot.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Validated pointer helpers are used inside ffi_guard"

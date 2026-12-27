@@ -25,7 +25,7 @@ use crate::sys::m05::{
 static AI_USAGE_HOSTS: HandleRegistry<AiUsageMonitorHost> = HandleRegistry::new();
 
 /// Creates an `AiUsageMonitorHandle` (`vn_ai_usage_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment before writing inside ffi_guard"
@@ -44,7 +44,7 @@ pub extern "system" fn vn_ai_usage_create(session: i64, out_handle: *mut i64) ->
 }
 
 /// Destroys an `AiUsageMonitorHandle` (`vn_ai_usage_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_ai_usage_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if AI_USAGE_HOSTS.remove(handle) {
@@ -56,7 +56,7 @@ pub extern "system" fn vn_ai_usage_destroy(handle: i64) -> i32 {
 }
 
 /// Applies JSON settings to an `AiUsageMonitorHandle` (`vn_ai_usage_apply_settings`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 JSON buffer pointer and length inside ffi_guard"
@@ -81,7 +81,7 @@ pub extern "system" fn vn_ai_usage_apply_settings(
 }
 
 /// Refreshes enabled AI usage monitors (`vn_ai_usage_refresh`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_ai_usage_refresh(handle: i64, force_codex: u8) -> i32 {
     ffi_guard(|| {
         let host = AI_USAGE_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
@@ -92,7 +92,7 @@ pub extern "system" fn vn_ai_usage_refresh(handle: i64, force_codex: u8) -> i32 
 }
 
 /// Serializes combined AI usage snapshot + triggered quota alerts as UTF-8 JSON (`vn_ai_usage_snapshot`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_json` nullness and alignment before writing inside ffi_guard"
@@ -110,7 +110,7 @@ pub extern "system" fn vn_ai_usage_snapshot(handle: i64, out_json: *mut VnOwnedB
 }
 
 /// Executes a Claude bridge lifecycle operation (`0=inspect, 1=install, 2=remove, 3=sample`) (`vn_ai_usage_claude_bridge_op`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_json` nullness and alignment before writing inside ffi_guard"
@@ -132,7 +132,7 @@ pub extern "system" fn vn_ai_usage_claude_bridge_op(
 }
 
 /// Dispatches an AI quota alert preview message (`vn_ai_usage_preview_send`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 provider slice pointer and length inside ffi_guard"
@@ -167,7 +167,7 @@ pub extern "system" fn vn_ai_usage_preview_send(
 }
 
 /// Computes visual state for one AI quota window (`vn_ai_usage_compute_window_visual_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned input/output POD pointers inside ffi_guard"
@@ -206,7 +206,7 @@ pub extern "system" fn vn_ai_usage_compute_window_visual_v2(
 }
 
 /// Computes provider card summary layout state (`vn_ai_usage_compute_card_summary_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned input/output POD pointers inside ffi_guard"
@@ -238,7 +238,7 @@ pub extern "system" fn vn_ai_usage_compute_card_summary_v2(
 }
 
 /// Resolves Claude setup state action kind and prompt mode (`vn_ai_usage_resolve_claude_setup_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates output byte and aligned i32 pointers inside ffi_guard"
@@ -263,7 +263,7 @@ pub extern "system" fn vn_ai_usage_resolve_claude_setup_v2(
 }
 
 /// Resolves short and long quota window indices for compact widgets (`vn_ai_usage_resolve_account_windows_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned entry slice and output i32 pointers inside ffi_guard"
@@ -307,7 +307,7 @@ pub extern "system" fn vn_ai_usage_resolve_account_windows_v2(
 }
 
 /// Registers the AI quota preview target window handle (`vn_ai_usage_preview_register`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned `out_message` pointer inside ffi_guard"
@@ -324,7 +324,7 @@ pub extern "system" fn vn_ai_usage_preview_register(window: isize, out_message: 
 }
 
 /// Unregisters the AI quota preview target window handle (`vn_ai_usage_preview_unregister`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_ai_usage_preview_unregister(window: isize) -> i32 {
     ffi_guard(|| {
         unregister_ai_preview_hwnd(window);
@@ -333,7 +333,7 @@ pub extern "system" fn vn_ai_usage_preview_unregister(window: isize) -> i32 {
 }
 
 /// Checks whether a valid Codex CLI executable can be resolved (`vn_ai_usage_has_codex`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 path slice and output byte pointer inside ffi_guard"
@@ -353,7 +353,7 @@ pub extern "system" fn vn_ai_usage_has_codex(
 }
 
 /// Formats the PowerShell status-line bridge command for `script_utf8` (`vn_claude_bridge_build_command_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 slice and aligned VnOwnedBytes output inside ffi_guard"
@@ -373,7 +373,7 @@ pub extern "system" fn vn_claude_bridge_build_command_v2(
 }
 
 /// Runs a Claude bridge operation (`0=Inspect, 1=Install, 2=Remove`) on explicit `(data_dir, settings_path)` (`vn_claude_bridge_custom_op_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned request and VnOwnedBytes output inside ffi_guard"
@@ -414,7 +414,7 @@ pub extern "system" fn vn_claude_bridge_custom_op_v2(
 }
 
 /// Performs a reparse-guarded AI usage file operation (`0=CheckPath, 1=Read, 2=WriteAtomic`) (`vn_ai_usage_file_op_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates aligned request and optional VnOwnedBytes output inside ffi_guard"

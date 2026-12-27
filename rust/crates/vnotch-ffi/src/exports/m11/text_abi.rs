@@ -39,7 +39,7 @@ struct LanguageAnalysisDto<'a> {
 }
 
 /// Checks if text element contains emoji (`vn_translation_structured_contains_emoji_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_structured_contains_emoji_v2(
     elem_utf8: *const u8,
     elem_len: u32,
@@ -53,7 +53,7 @@ pub extern "system" fn vn_translation_structured_contains_emoji_v2(
 }
 
 /// Finds emoji shortcode UTF-8 byte slices as JSON array (`vn_translation_structured_find_shortcodes_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_structured_find_shortcodes_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -72,7 +72,7 @@ pub extern "system" fn vn_translation_structured_find_shortcodes_v2(
 }
 
 /// Checks if text contains prose letters outside shortcodes (`vn_translation_structured_has_letter_outside_shortcodes_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_structured_has_letter_outside_shortcodes_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -86,7 +86,7 @@ pub extern "system" fn vn_translation_structured_has_letter_outside_shortcodes_v
 }
 
 /// Formats translated text (`vn_translation_format_text_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_format_text_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -99,7 +99,7 @@ pub extern "system" fn vn_translation_format_text_v2(
 }
 
 /// Normalizes Facebook CDN social emoji links (`vn_translation_structured_normalize_social_icons_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_structured_normalize_social_icons_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -113,7 +113,7 @@ pub extern "system" fn vn_translation_structured_normalize_social_icons_v2(
 }
 
 /// Detects primary language code via glossary/script/whatlang (`vn_translation_lang_detect_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_lang_detect_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -127,7 +127,7 @@ pub extern "system" fn vn_translation_lang_detect_v2(
 }
 
 /// Detects uniform high-confidence passthrough language (`vn_translation_lang_detect_for_passthrough_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_lang_detect_for_passthrough_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -141,7 +141,7 @@ pub extern "system" fn vn_translation_lang_detect_for_passthrough_v2(
 }
 
 /// Analyzes language, statistical confidence, and passthrough suitability as JSON (`vn_translation_lang_analyze_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_lang_analyze_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -162,7 +162,7 @@ pub extern "system" fn vn_translation_lang_analyze_v2(
 }
 
 /// Sanitizes user translation input (`vn_translation_input_sanitize_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_input_sanitize_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -175,7 +175,7 @@ pub extern "system" fn vn_translation_input_sanitize_v2(
 }
 
 /// Detects non-translatable keyboard mash strings (`vn_translation_input_is_keyboard_mash_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_input_is_keyboard_mash_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -189,7 +189,7 @@ pub extern "system" fn vn_translation_input_is_keyboard_mash_v2(
 }
 
 /// Classifies structured text (`0 = HasMarkdown, 1 = IsOnlyIcons, 2 = HasTranslatableProse`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_structured_classify_v2(
     text_utf8: *const u8,
     text_len: u32,
@@ -210,7 +210,7 @@ pub extern "system" fn vn_translation_structured_classify_v2(
 }
 
 /// Evaluates paired structured strings (`0 = IsSocialIcon(url, label), 1 = VerifySignature(src, dst)`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_structured_eval_pair_v2(
     req: *const VnUtf8PairReq,
     mode: u32,
@@ -232,7 +232,7 @@ pub extern "system" fn vn_translation_structured_eval_pair_v2(
 }
 
 /// Executes a `TranslationModelStore` filesystem operation (`0=IsInstalled, 1=VerifyAll, 2=ImportFolder, 3=Remove, 4=VerifySingle`) (`vn_translation_model_store_fs_op_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_model_store_fs_op_v2(
     op: u32,
     req_json_utf8: *const u8,

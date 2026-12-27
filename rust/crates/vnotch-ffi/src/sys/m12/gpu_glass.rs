@@ -669,6 +669,10 @@ struct WindowBackdropGpu {
     after_pixel_upload: i64,
     retry_at_ms: u64,
     ineligible_since_ms: u64,
+    enum_state: Option<LayerEnumState>,
+    snap_scratch: Vec<LayerSnapshot>,
+    regions_scratch: Vec<TextureRegion>,
+    hits_scratch: Vec<RECT>,
 }
 
 fn create_occlusion_query(device: &ID3D11Device) -> windows::core::Result<ID3D11Query> {
@@ -713,6 +717,10 @@ impl WindowBackdropGpu {
             after_pixel_upload: 0,
             retry_at_ms: 0,
             ineligible_since_ms: 0,
+            enum_state: None,
+            snap_scratch: Vec::with_capacity(4),
+            regions_scratch: Vec::with_capacity(4),
+            hits_scratch: Vec::with_capacity(4),
         })
     }
 
@@ -2733,53 +2741,55 @@ impl GpuGlass {
     }
 
     fn capture_windows_into_target(&mut self, frame: &GpuFrame) -> WindowCaptureOutcome {
-        if self.window_backdrop.is_none() {
+        let mut wb = if let Some(wb) = self.window_backdrop.take() {
+            wb
+        } else {
             let wake = self.window_frame_wake.0.0 as isize;
-            self.window_backdrop =
-                WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake).ok();
-        }
+            let Ok(wb) = WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake) else {
+                return WindowCaptureOutcome::Pending;
+            };
+            wb
+        };
         let area = RECT {
             left: frame.x,
             top: frame.y,
             right: frame.x + frame.width,
             bottom: frame.y + frame.height,
         };
-        let (eligible, snap) = enumerate_window_snapshot(area);
-        let Some(wb) = self.window_backdrop.as_mut() else {
-            return WindowCaptureOutcome::Pending;
-        };
+        let eligible =
+            enumerate_window_snapshot_into(area, &mut wb.enum_state, &mut wb.snap_scratch);
         let now = now_ms();
-        let Some((ready, mut changed)) = (now >= wb.retry_at_ms)
-            .then(|| update_wb_validation(wb, eligible, (area, &snap), now))
+        let snap = core::mem::take(&mut wb.snap_scratch);
+        let outcome = if let Some((ready, mut changed)) = (now >= wb.retry_at_ms)
+            .then(|| update_wb_validation(&mut wb, eligible, (area, &snap), now))
             .flatten()
-        else {
-            return WindowCaptureOutcome::Pending;
-        };
-        if ready
-            && self
-                .submit_window_composition(frame, area, (&snap, &mut changed))
-                .is_none()
+            && (!ready
+                || self
+                    .submit_window_composition(&mut wb, (frame, area), (&snap, &mut changed))
+                    .is_some())
         {
-            return WindowCaptureOutcome::Pending;
-        }
-        window_capture_outcome(self.window_backdrop.as_ref(), changed)
+            window_capture_outcome(Some(&wb), changed)
+        } else {
+            WindowCaptureOutcome::Pending
+        };
+        wb.snap_scratch = snap;
+        self.window_backdrop = Some(wb);
+        outcome
     }
 
     fn submit_window_composition(
         &mut self,
-        frame: &GpuFrame,
-        area: RECT,
+        wb: &mut WindowBackdropGpu,
+        (frame, area): (&GpuFrame, RECT),
         (snap, changed): (&[LayerSnapshot], &mut bool),
     ) -> Option<()> {
-        let mut wb = self.window_backdrop.take()?;
         let _ = wb.cache.bind_device(&self.device);
-        let Some((regions, hits, fresh)) = acquire_snapshot_regions(&mut wb, area, snap) else {
-            self.window_backdrop = Some(wb);
-            return None;
-        };
-        if (fresh || !wb.valid || wb.front_area != area || wb.front_layers != snap)
-            && !self.draw_window_layers(
-                &mut wb,
+        let fresh = acquire_snapshot_regions_into(wb, area, snap)?;
+        if fresh || !wb.valid || wb.front_area != area || wb.front_layers != snap {
+            let regions = core::mem::take(&mut wb.regions_scratch);
+            let hits = core::mem::take(&mut wb.hits_scratch);
+            let ok = self.draw_window_layers(
+                wb,
                 (frame, area),
                 (
                     WbLayerBatch {
@@ -2789,12 +2799,16 @@ impl GpuGlass {
                     },
                     &mut WbStatus { fresh, changed },
                 ),
-            )
-        {
-            self.window_backdrop = Some(wb);
-            return None;
+            );
+            wb.regions_scratch = regions;
+            wb.hits_scratch = hits;
+            wb.regions_scratch.clear();
+            if !ok {
+                return None;
+            }
+        } else {
+            wb.regions_scratch.clear();
         }
-        self.window_backdrop = Some(wb);
         Some(())
     }
 
@@ -2815,7 +2829,8 @@ impl GpuGlass {
             }
         }
         self.rasterize_wb_layers(wb, area, (batch.regions, batch.hits));
-        wb.pending_layers = batch.snap.to_vec();
+        wb.pending_layers.clear();
+        wb.pending_layers.extend_from_slice(batch.snap);
         wb.pending_area = area;
         wb.pending = true;
         wb.pending_current = true;
@@ -2969,15 +2984,25 @@ fn compute_pyramid_active_dims(fw: u32, fh: u32, levels: usize) -> ([u32; 6], [u
     (active_w, active_h)
 }
 
-fn enumerate_window_snapshot(area: RECT) -> (bool, Vec<LayerSnapshot>) {
+fn enumerate_window_snapshot_into(
+    area: RECT,
+    slot: &mut Option<LayerEnumState>,
+    snap: &mut Vec<LayerSnapshot>,
+) -> bool {
     let sys_area = windows_sys::Win32::Foundation::RECT {
         left: area.left,
         top: area.top,
         right: area.right,
         bottom: area.bottom,
     };
-    let mut states = LayerEnumState::new(sys_area, true);
-    collect_layers(&mut states);
+    let states = match slot {
+        Some(existing) => {
+            existing.reset(sys_area);
+            existing
+        }
+        None => slot.insert(LayerEnumState::new(sys_area, true)),
+    };
+    collect_layers(states);
     let eligible = states.is_fully_covered() && states.layers.len() <= 4;
     let to_rect = |r: windows_sys::Win32::Foundation::RECT| RECT {
         left: r.left,
@@ -2985,20 +3010,17 @@ fn enumerate_window_snapshot(area: RECT) -> (bool, Vec<LayerSnapshot>) {
         right: r.right,
         bottom: r.bottom,
     };
-    let snap = states
-        .layers
-        .iter()
-        .map(|l| {
-            (
-                l.hwnd,
-                l.pid,
-                l.thread,
-                to_rect(l.window),
-                to_rect(l.visible),
-            )
-        })
-        .collect();
-    (eligible, snap)
+    snap.clear();
+    snap.extend(states.layers.iter().map(|l| {
+        (
+            l.hwnd,
+            l.pid,
+            l.thread,
+            to_rect(l.window),
+            to_rect(l.visible),
+        )
+    }));
+    eligible
 }
 
 fn update_wb_validation(
@@ -3039,13 +3061,13 @@ fn update_wb_validation(
     Some((ready, changed))
 }
 
-fn acquire_snapshot_regions(
+fn acquire_snapshot_regions_into(
     wb: &mut WindowBackdropGpu,
     area: RECT,
     snap: &[LayerSnapshot],
-) -> Option<(Vec<TextureRegion>, Vec<RECT>, bool)> {
-    let mut regions = Vec::with_capacity(snap.len());
-    let mut hits = Vec::with_capacity(snap.len());
+) -> Option<bool> {
+    wb.regions_scratch.clear();
+    wb.hits_scratch.clear();
     let mut fresh = false;
     for &(hwnd, _, _, win_rc, vis_rc) in snap {
         let mut hit = RECT::default();
@@ -3057,15 +3079,16 @@ fn acquire_snapshot_regions(
             wb.cache
                 .acquire_texture(hwnd, (hit, vis_rc, win_rc), wb.after_pixel_upload)
         else {
+            wb.regions_scratch.clear();
             wb.valid = false;
             wb.retry_at_ms = now_ms() + if wb.cache.has_window(hwnd) { 0 } else { 1000 };
             return None;
         };
         fresh |= reg.fresh;
-        regions.push(reg);
-        hits.push(hit);
+        wb.regions_scratch.push(reg);
+        wb.hits_scratch.push(hit);
     }
-    Some((regions, hits, fresh))
+    Some(fresh)
 }
 
 fn finish_wb_validation(

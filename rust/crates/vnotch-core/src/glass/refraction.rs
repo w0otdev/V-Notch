@@ -249,13 +249,89 @@ pub fn rounded_rect_edge_superellipse(q: RoundedRectQuery, power_factor: f64) ->
 }
 
 #[inline]
-fn glass_hash(ix: i32, iy: i32) -> f64 {
-    let raw = ix
-        .wrapping_mul(374_761_393)
-        .wrapping_add(iy.wrapping_mul(668_265_263));
+fn glass_hash_premul(ix: i32, iy_mul: i32) -> f64 {
+    let raw = ix.wrapping_mul(374_761_393).wrapping_add(iy_mul);
     let mut h = raw.cast_unsigned();
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
     f64::from((h ^ (h >> 16)) & 0x00FF_FFFF) * (1.0 / 16_777_216.0)
+}
+
+#[inline]
+fn glass_hash(ix: i32, iy: i32) -> f64 {
+    glass_hash_premul(ix, iy.wrapping_mul(668_265_263))
+}
+
+/// Row-hoisted, cell-cached 2D value noise evaluator bit-exact with [`value_noise`].
+struct RowNoiseSampler {
+    valid_y: bool,
+    fy: f64,
+    iy_mul: i32,
+    iy1_mul: i32,
+    cached_ix: i32,
+    h00: f64,
+    h10: f64,
+    h01: f64,
+    h11: f64,
+}
+
+impl RowNoiseSampler {
+    #[inline]
+    fn new(py: f64) -> Self {
+        if !py.is_finite() {
+            return Self {
+                valid_y: false,
+                fy: 0.0,
+                iy_mul: 0,
+                iy1_mul: 0,
+                cached_ix: i32::MIN,
+                h00: 0.0,
+                h10: 0.0,
+                h01: 0.0,
+                h11: 0.0,
+            };
+        }
+        let cy = py.clamp(-1e8, 1e8);
+        let iy = floor_i32(cy);
+        let fy = smoother01(cy - f64::from(iy));
+        Self {
+            valid_y: true,
+            fy,
+            iy_mul: iy.wrapping_mul(668_265_263),
+            iy1_mul: iy.wrapping_add(1).wrapping_mul(668_265_263),
+            cached_ix: i32::MIN,
+            h00: 0.0,
+            h10: 0.0,
+            h01: 0.0,
+            h11: 0.0,
+        }
+    }
+
+    #[inline]
+    fn sample(&mut self, px: f64) -> f64 {
+        if !self.valid_y || !px.is_finite() {
+            return 0.5;
+        }
+        let cx = px.clamp(-1e8, 1e8);
+        let ix = floor_i32(cx);
+        if ix != self.cached_ix {
+            if self.cached_ix != i32::MIN && ix == self.cached_ix.wrapping_add(1) {
+                self.h00 = self.h10;
+                self.h01 = self.h11;
+                self.h10 = glass_hash_premul(ix + 1, self.iy_mul);
+                self.h11 = glass_hash_premul(ix + 1, self.iy1_mul);
+            } else {
+                self.h00 = glass_hash_premul(ix, self.iy_mul);
+                self.h10 = glass_hash_premul(ix + 1, self.iy_mul);
+                self.h01 = glass_hash_premul(ix, self.iy1_mul);
+                self.h11 = glass_hash_premul(ix + 1, self.iy1_mul);
+            }
+            self.cached_ix = ix;
+        }
+        let fx = smoother01(cx - f64::from(ix));
+        let top = self.h00 + (self.h10 - self.h00) * fx;
+        let bottom = self.h01 + (self.h11 - self.h01) * fx;
+        top + (bottom - top) * self.fy
+    }
 }
 
 #[inline]
@@ -316,27 +392,27 @@ fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
 }
 
 #[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "fast-path checks 0.0 <= coord < max_bound before truncating to i32"
+)]
 fn quantize_axis_coord(coord: f64, max_bound: i32) -> (i32, i32) {
-    let safe = if coord.is_finite() {
-        coord.clamp(-1.0, f64::from(max_bound.max(0)) + 1.0)
-    } else {
-        0.0
-    };
-    let idx = floor_i32(safe);
-    let frac = safe - f64::from(idx);
-    if idx < 0 {
-        (0, 0)
-    } else if idx >= max_bound {
-        if max_bound > 0 {
-            (max_bound - 1, 256)
-        } else {
-            (0, 0)
-        }
-    } else {
-        (
+    let max_f = f64::from(max_bound);
+    if coord >= 0.0 && coord < max_f {
+        let idx = coord as i32;
+        let frac = coord - f64::from(idx);
+        return (
             idx,
             round_ties_even_nonneg((frac * 256.0).clamp(0.0, 256.0)).clamp(0, 256),
-        )
+        );
+    }
+    if !coord.is_finite() || coord < 0.0 {
+        return (0, 0);
+    }
+    if max_bound > 0 {
+        (max_bound - 1, 256)
+    } else {
+        (0, 0)
     }
 }
 
@@ -375,6 +451,7 @@ pub fn bilerp_channel(src: &[u8], idx_aux: (usize, i32), stride: usize, chan: us
     ((top << 8) + (bot - top) * wy) >> 16
 }
 
+#[inline]
 fn bilerp_channel_checked(
     src: &[u8],
     idx_aux: (usize, i32),
@@ -384,16 +461,51 @@ fn bilerp_channel_checked(
     let (idx, aux) = idx_aux;
     let step_x = if (aux & 1) != 0 { 4 } else { 0 };
     let step_y = if (aux & 2) != 0 { stride } else { 0 };
-    let max_off = idx
-        .checked_add(chan)
-        .and_then(|b| b.checked_add(step_x))
-        .and_then(|o| o.checked_add(step_y))
+    let bas = idx.checked_add(chan).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let off10 = bas.checked_add(step_x).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let off01 = bas.checked_add(step_y).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let max_off = off10
+        .checked_add(step_y)
         .filter(|&off| off < src.len())
         .ok_or(VnCoreError::InvalidArg(
             "refract source index out of bounds",
         ))?;
-    let _ = max_off;
-    Ok(bilerp_channel(src, idx_aux, stride, chan))
+    let win = &src[..=max_off];
+    let p00 = i32::from(win[bas]);
+    let p10 = i32::from(win[off10]);
+    let p01 = i32::from(win[off01]);
+    let p11 = i32::from(win[max_off]);
+    let wx = (aux >> 2) & 0x1FF;
+    let wy = (aux >> 12) & 0x1FF;
+    let top = (p00 << 8) + (p10 - p00) * wx;
+    let bot = (p01 << 8) + (p11 - p01) * wx;
+    Ok(((top << 8) + (bot - top) * wy) >> 16)
+}
+
+#[inline]
+fn apply_f_pow(v: f64, f_pow: f64) -> f64 {
+    if (f_pow - 1.0).abs() == 0.0 {
+        v
+    } else if (f_pow - 2.0).abs() == 0.0 {
+        v * v
+    } else if (f_pow - 3.0).abs() == 0.0 {
+        v * v * v
+    } else if (f_pow - 4.0).abs() == 0.0 {
+        let v2 = v * v;
+        v2 * v2
+    } else if (f_pow - 0.5).abs() == 0.0 {
+        v.sqrt()
+    } else if (f_pow - 1.5).abs() == 0.0 {
+        v * v.sqrt()
+    } else {
+        v.powf(f_pow)
+    }
 }
 
 /// Builds the 1D optical refraction curve LUT (`out_lut.len() >= 2`).
@@ -421,19 +533,20 @@ pub fn build_refraction_lut(
     )]
     let inv_lut_max = 1.0 / ((out_lut.len() - 1) as f64);
     let base_val = (params.refraction_c * std::f64::consts::E).max(0.0001);
+    let ln_base = base_val.ln();
 
     for (i, slot) in out_lut.iter_mut().enumerate() {
         #[allow(clippy::cast_precision_loss, reason = "index fits in f64 mantissa")]
         let dist_norm = (i as f64) * inv_lut_max;
         let exponent =
             (-params.refraction_d * dist_norm - params.refraction_a).clamp(-700.0, 700.0);
-        let p_val = base_val.powf(exponent);
+        let p_val = (exponent * ln_base).exp();
         let f_val = if p_val.is_finite() {
             1.0 - params.refraction_b * p_val
         } else {
             0.0001
         };
-        let out_val = f_val.max(0.0001).powf(f_pow);
+        let out_val = apply_f_pow(f_val.max(0.0001), f_pow);
         *slot = if out_val.is_finite() { out_val } else { 1.0 };
     }
     Ok(())
@@ -481,11 +594,46 @@ fn validate_map_params(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CornerShape {
+    Circle,
+    Squircle,
+    General { n: f64, inv_n: f64 },
+}
+
+impl CornerShape {
+    #[inline]
+    fn from_power_factor(power_factor: f64) -> Self {
+        let n = normalize_power_factor(power_factor);
+        if (n - 2.0).abs() < 0.01 {
+            Self::Circle
+        } else if (n - 3.0).abs() < 0.01 {
+            Self::Squircle
+        } else {
+            Self::General { n, inv_n: 1.0 / n }
+        }
+    }
+
+    #[inline]
+    fn corner_inside(self, r: f64, qx: f64, qy: f64) -> f64 {
+        match self {
+            Self::Circle => r - (qx * qx + qy * qy).sqrt().max(1e-12),
+            Self::Squircle => r - (qx * qx * qx + qy * qy * qy).max(1e-4).cbrt(),
+            Self::General { n, inv_n } => {
+                let (clamped_x, clamped_y) = (qx.max(1e-4), qy.max(1e-4));
+                r - (clamped_x.powf(n) + clamped_y.powf(n)).powf(inv_n)
+            }
+        }
+    }
+}
+
 struct RowBuildCtx {
     out_w: i32,
     src_w: i32,
     max_x: i32,
     max_y: i32,
+    x_delta_i64: i64,
+    y_delta_i64: i64,
     margin: f64,
     shift_x: f64,
     shift_y: f64,
@@ -505,7 +653,7 @@ struct RowBuildCtx {
     inv_half_x: f64,
     inv_half_y: f64,
     lut_scale: f64,
-    power_factor: f64,
+    corner_shape: CornerShape,
     anchor_top_center_distortion: bool,
 }
 
@@ -536,6 +684,8 @@ impl RowBuildCtx {
             src_w: p.src_w,
             max_x: p.src_w - 1,
             max_y: p.src_h - 1,
+            x_delta_i64: i64::from(p.margin) - i64::from(p.capture_shift_x),
+            y_delta_i64: i64::from(p.margin) - i64::from(p.capture_shift_y),
             margin: f64::from(p.margin),
             shift_x: f64::from(p.capture_shift_x),
             shift_y: f64::from(p.capture_shift_y),
@@ -555,11 +705,12 @@ impl RowBuildCtx {
             inv_half_x: 1.0 / half_x.max(0.5),
             inv_half_y: 1.0 / half_y.max(0.5),
             lut_scale,
-            power_factor: normalize_power_factor(ext.power_factor),
+            corner_shape: CornerShape::from_power_factor(ext.power_factor),
             anchor_top_center_distortion: ext.anchor_top_center_distortion,
         }
     }
 
+    #[inline]
     fn pack(&self, sx: f64, sy: f64) -> (i32, i32) {
         pack_sample_coord(SampleCoordInput {
             sx,
@@ -570,35 +721,180 @@ impl RowBuildCtx {
         })
     }
 
+    #[inline]
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "clamped base coordinates fit in i32"
+        clippy::cast_possible_wrap,
+        reason = "clamped coordinates fit in i32 and src_px <= i32::MAX / 4"
     )]
-    fn build_cell(&self, lut: &[f64], pos_xy: (i32, f64, f64), cell: &mut [i32; 6]) {
-        let (x, ly, row_base_y) = pos_xy;
-        let lx = f64::from(x) - self.cx;
-        let base_x = f64::from(x) + self.margin - self.shift_x;
-        let edge = rounded_rect_edge_superellipse(
-            RoundedRectQuery {
-                px: lx,
-                py: ly + self.lift,
-                bx: self.half_x,
-                by: self.half_y + self.lift,
-                top_radius: self.top_r,
-                bottom_radius: self.bottom_r,
-            },
-            self.power_factor,
-        );
-        if ly < -self.half_y || edge.inside <= 0.0 || edge.inside >= self.rim {
-            let ix = base_x.clamp(0.0, f64::from(self.max_x)) as i32;
-            let iy = row_base_y.clamp(0.0, f64::from(self.max_y)) as i32;
-            let off = (iy * self.src_w + ix) * 4;
-            *cell = [off, 0, off, 0, off, 0];
+    fn fill_passthrough_span(&self, cells: &mut [[i32; 6]], x_start: usize, row_off_bytes: i32) {
+        if cells.is_empty() {
             return;
         }
-        self.build_rim_cell(lut, (edge.inside, (lx, ly), (base_x, row_base_y)), cell);
+        let max_x_i64 = i64::from(self.max_x);
+        let first_raw = (x_start as i64) + self.x_delta_i64;
+        let last_raw = first_raw + (cells.len() as i64) - 1;
+        if first_raw >= 0 && last_raw <= max_x_i64 {
+            let mut off = row_off_bytes + (first_raw as i32) * 4;
+            for cell in cells {
+                *cell = [off, 0, off, 0, off, 0];
+                off += 4;
+            }
+            return;
+        }
+        for (idx, cell) in cells.iter_mut().enumerate() {
+            let ix = (first_raw + (idx as i64)).clamp(0, max_x_i64) as i32;
+            let off = row_off_bytes + ix * 4;
+            *cell = [off, 0, off, 0, off, 0];
+        }
     }
 
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "span bounds clamped to [outer_l, outer_r] <= out_w"
+    )]
+    fn compute_inner_span(
+        &self,
+        r: f64,
+        qy: f64,
+        (outer_l, outer_r): (usize, usize),
+    ) -> (usize, usize) {
+        if r - qy < self.rim {
+            return (outer_r, outer_r);
+        }
+        let flat_limit = if qy <= 0.0 {
+            self.half_x - self.rim
+        } else {
+            self.half_x - r
+        };
+        if flat_limit <= 0.0 {
+            return (outer_r, outer_r);
+        }
+        // Shrink slightly inward so boundary pixels still take exact SDF check.
+        let il = ((self.cx - flat_limit).ceil() as i64 + 1).clamp(outer_l as i64, outer_r as i64)
+            as usize;
+        let ir =
+            ((self.cx + flat_limit).floor() as i64 - 1).clamp(il as i64, outer_r as i64) as usize;
+        (il, ir)
+    }
+
+    #[inline]
+    fn make_row_noise(&self, ly: f64) -> Option<(RowNoiseSampler, RowNoiseSampler)> {
+        if self.distort <= 0.0 {
+            return None;
+        }
+        let noise_y = if self.anchor_top_center_distortion {
+            ly + self.half_y
+        } else {
+            ly
+        };
+        let py = noise_y * 0.055;
+        Some((RowNoiseSampler::new(py), RowNoiseSampler::new(py + 43.1)))
+    }
+
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "span bounds clamped to [0, out_w]"
+    )]
+    fn compute_outer_span(&self, out_w: usize) -> (usize, usize) {
+        let outer_l = ((self.cx - self.half_x).floor() as i64).clamp(0, out_w as i64) as usize;
+        let outer_r = ((self.cx + self.half_x).ceil() as i64 + 1)
+            .clamp(outer_l as i64, out_w as i64) as usize;
+        (outer_l, outer_r)
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "pixel x and clamped ix fit in i32"
+    )]
+    fn eval_rim_span(
+        &self,
+        rim_lut: RimLut<'_>,
+        (r, qy, ly, row_base_y, row_off_bytes): (f64, f64, f64, f64, i32),
+        dst: &mut RimSpanDst<'_>,
+    ) {
+        let bx_minus_r = self.half_x - r;
+        let max_x_i64 = i64::from(self.max_x);
+        let base_x_delta = self.margin - self.shift_x;
+        for (rel, cell) in dst.span.iter_mut().enumerate() {
+            let x = (dst.start + rel) as i32;
+            let lx = f64::from(x) - self.cx;
+            let qx = lx.abs() - bx_minus_r;
+            let inside = if qx > 0.0 && qy > 0.0 {
+                self.corner_shape.corner_inside(r, qx, qy)
+            } else if qx > qy {
+                r - qx
+            } else {
+                r - qy
+            };
+            if inside <= 0.0 || inside >= self.rim {
+                let ix = (i64::from(x) + self.x_delta_i64).clamp(0, max_x_i64) as i32;
+                let off = row_off_bytes + ix * 4;
+                *cell = [off, 0, off, 0, off, 0];
+            } else {
+                let base_x = f64::from(x) + base_x_delta;
+                self.build_rim_cell(
+                    rim_lut,
+                    (inside, (lx, ly), (base_x, row_base_y)),
+                    (dst.noise, cell),
+                );
+            }
+        }
+    }
+
+    fn eval_row_spans(
+        &self,
+        rim_lut: RimLut<'_>,
+        meta: (f64, f64, f64, f64, i32),
+        cells: &mut [[i32; 6]],
+    ) {
+        let (r, qy, ly, _, row_off_bytes) = meta;
+        let (outer_l, outer_r) = self.compute_outer_span(cells.len());
+        let (inner_l, inner_r) = self.compute_inner_span(r, qy, (outer_l, outer_r));
+        let mut noise = self.make_row_noise(ly);
+        self.fill_passthrough_span(&mut cells[..outer_l], 0, row_off_bytes);
+        if inner_l < inner_r {
+            let mut left = RimSpanDst::new(&mut cells[outer_l..inner_l], outer_l, &mut noise);
+            self.eval_rim_span(rim_lut, meta, &mut left);
+            self.fill_passthrough_span(&mut cells[inner_l..inner_r], inner_l, row_off_bytes);
+            let mut right = RimSpanDst::new(&mut cells[inner_r..outer_r], inner_r, &mut noise);
+            self.eval_rim_span(rim_lut, meta, &mut right);
+        } else {
+            let mut full = RimSpanDst::new(&mut cells[outer_l..outer_r], outer_l, &mut noise);
+            self.eval_rim_span(rim_lut, meta, &mut full);
+        }
+        self.fill_passthrough_span(&mut cells[outer_r..], outer_r, row_off_bytes);
+    }
+
+    #[allow(clippy::cast_possible_truncation, reason = "clamped iy fits in i32")]
+    fn build_row(&self, rim_lut: RimLut<'_>, y: i32, dst_row: &mut [i32]) {
+        let cells = dst_row.as_chunks_mut::<6>().0;
+        let iy = (i64::from(y) + self.y_delta_i64).clamp(0, i64::from(self.max_y)) as i32;
+        let row_off_bytes = iy * self.src_w * 4;
+        let ly = f64::from(y) - self.cy;
+        let py_lifted = ly + self.lift;
+        let r = if py_lifted < 0.0 {
+            self.top_r
+        } else {
+            self.bottom_r
+        };
+        let qy = py_lifted.abs() - (self.half_y + self.lift - r);
+        if ly < -self.half_y || qy >= r {
+            self.fill_passthrough_span(cells, 0, row_off_bytes);
+            return;
+        }
+        let row_base_y = f64::from(y) + self.margin - self.shift_y;
+        self.eval_row_spans(rim_lut, (r, qy, ly, row_base_y, row_off_bytes), cells);
+    }
+
+    #[inline]
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -606,61 +902,41 @@ impl RowBuildCtx {
     )]
     fn build_rim_cell(
         &self,
-        lut: &[f64],
+        rim_lut: RimLut<'_>,
         geom: (f64, (f64, f64), (f64, f64)),
-        cell: &mut [i32; 6],
+        (noise, cell): (
+            &mut Option<(RowNoiseSampler, RowNoiseSampler)>,
+            &mut [i32; 6],
+        ),
     ) {
         let (inside, local, base) = geom;
-        let one_minus_dist = (1.0 - inside * self.inv_rim).max(0.0);
-        let grazing = one_minus_dist * one_minus_dist;
         let depth = inside * self.inv_rim;
+        let one_minus_dist = (1.0 - depth).max(0.0);
+        let grazing = one_minus_dist * one_minus_dist;
         let pos = depth * depth * self.lut_scale;
-        let idx = (pos as usize).min(lut.len() - 2);
-        let a = if lut[idx].is_finite() { lut[idx] } else { 1.0 };
-        let b = if lut[idx + 1].is_finite() {
-            lut[idx + 1]
-        } else {
-            a
-        };
+        let (a, b, idx) = rim_lut.sample_pair(pos);
         #[allow(clippy::cast_precision_loss, reason = "idx < lut.len() fits in f64")]
         let ray = lerp_f64(a, b, pos - (idx as f64)) - grazing * self.dome_pull;
         let factor = ray.clamp(0.05, 1.25);
         let axis = (-local.0 * self.inv_half_x, -local.1 * self.inv_half_y);
         let travel = (1.0 - factor) * self.lever * one_minus_dist;
-        let sample = self.displaced_coords(base, local, (axis, travel, grazing));
+        let (mut sx, mut sy) = (base.0 + axis.0 * travel, base.1 + axis.1 * travel);
+        if let Some((noise_x, noise_y)) = noise.as_mut() {
+            let px = local.0 * 0.055;
+            let ds = self.distort * 5.0 * grazing;
+            sx += (noise_x.sample(px) * 2.0 - 1.0) * ds;
+            sy += (noise_y.sample(px + 19.7) * 2.0 - 1.0) * ds;
+        }
         let slope = if (ray - factor).abs() == 0.0 {
             (b - a) * self.lut_scale * (2.0 * depth) + 2.0 * one_minus_dist * self.dome_pull
         } else {
             0.0
         };
         let radial_step = 1.0 - self.lever * self.inv_rim * (1.0 - factor + one_minus_dist * slope);
-        self.write_rim_cell(cell, (sample, axis), (grazing, radial_step));
+        self.write_rim_cell(cell, ((sx, sy), axis), (grazing, radial_step));
     }
 
-    fn displaced_coords(
-        &self,
-        base: (f64, f64),
-        local: (f64, f64),
-        motion: ((f64, f64), f64, f64),
-    ) -> (f64, f64) {
-        let (axis, travel, grazing) = motion;
-        let mut sx = base.0 + axis.0 * travel;
-        let mut sy = base.1 + axis.1 * travel;
-        if self.distort > 0.0 {
-            let noise_y = if self.anchor_top_center_distortion {
-                local.1 + self.half_y
-            } else {
-                local.1
-            };
-            let nx = value_noise(local.0 * 0.055, noise_y * 0.055) * 2.0 - 1.0;
-            let ny = value_noise(local.0 * 0.055 + 19.7, noise_y * 0.055 + 43.1) * 2.0 - 1.0;
-            let ds = self.distort * 5.0 * grazing;
-            sx += nx * ds;
-            sy += ny * ds;
-        }
-        (sx, sy)
-    }
-
+    #[inline]
     #[allow(
         clippy::cast_possible_truncation,
         reason = "dispersion weight is in [0, 256]"
@@ -725,17 +1001,17 @@ pub fn build_refraction_rows_with_ext(
     let y0 = y_range.0.clamp(0, params.out_h);
     let y1 = y_range.1.clamp(y0, params.out_h);
     let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
+    let lut_all_finite = lut.iter().all(|v| v.is_finite());
     let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
+    let rim_lut = RimLut {
+        lut,
+        all_finite: lut_all_finite,
+    };
 
     for y in y0..y1 {
-        let ly = f64::from(y) - ctx.cy;
-        let row_base_y = f64::from(y) + ctx.margin - ctx.shift_y;
         let row_offset = usize::try_from(y).unwrap_or(0) * row_ints;
         let dst_row = &mut out_map[row_offset..row_offset + row_ints];
-        for (x_usize, cell) in dst_row.as_chunks_mut::<6>().0.iter_mut().enumerate() {
-            let x = i32::try_from(x_usize).unwrap_or(0);
-            ctx.build_cell(lut, (x, ly, row_base_y), cell);
-        }
+        ctx.build_row(rim_lut, y, dst_row);
     }
     Ok(())
 }
@@ -766,6 +1042,10 @@ pub fn build_refraction_rows_parallel_with_ext(
     #[cfg(not(miri))]
     if params.out_h >= MAP_PAR_THRESHOLD_ROWS {
         let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
+        let rim_lut = RimLut {
+            lut,
+            all_finite: lut.iter().all(|v| v.is_finite()),
+        };
         let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
         let total_ints = usize::try_from(params.out_h).unwrap_or(0) * row_ints;
         out_map[..total_ints]
@@ -775,15 +1055,7 @@ pub fn build_refraction_rows_parallel_with_ext(
                 let y_base = stripe_idx * MAP_PAR_STRIPE_ROWS;
                 for (dy, dst_row) in stripe.chunks_exact_mut(row_ints).enumerate() {
                     let y = i32::try_from(y_base + dy).unwrap_or(0);
-                    let ly = f64::from(y) - ctx.cy;
-                    let row_base_y = f64::from(y) + ctx.margin - ctx.shift_y;
-                    for (x_u, cell) in dst_row.as_chunks_mut::<6>().0.iter_mut().enumerate() {
-                        ctx.build_cell(
-                            lut,
-                            (i32::try_from(x_u).unwrap_or(0), ly, row_base_y),
-                            cell,
-                        );
-                    }
+                    ctx.build_row(rim_lut, y, dst_row);
                 }
             });
         return Ok(());
@@ -792,19 +1064,168 @@ pub fn build_refraction_rows_parallel_with_ext(
     build_refraction_rows_with_ext((params, ext), lut, (0, params.out_h), out_map)
 }
 
+type RowNoisePair = (RowNoiseSampler, RowNoiseSampler);
+
+struct RimSpanDst<'a> {
+    span: &'a mut [[i32; 6]],
+    start: usize,
+    noise: &'a mut Option<RowNoisePair>,
+}
+
+impl<'a> RimSpanDst<'a> {
+    #[inline]
+    const fn new(
+        span: &'a mut [[i32; 6]],
+        start: usize,
+        noise: &'a mut Option<RowNoisePair>,
+    ) -> Self {
+        Self { span, start, noise }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RimLut<'a> {
+    lut: &'a [f64],
+    all_finite: bool,
+}
+
+impl RimLut<'_> {
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "pos >= 0.0 and LUT index bounded"
+    )]
+    fn sample_pair(self, pos: f64) -> (f64, f64, usize) {
+        let idx = (pos as usize).min(self.lut.len() - 2);
+        if self.all_finite {
+            (self.lut[idx], self.lut[idx + 1], idx)
+        } else {
+            let la = if self.lut[idx].is_finite() {
+                self.lut[idx]
+            } else {
+                1.0
+            };
+            let lb = if self.lut[idx + 1].is_finite() {
+                self.lut[idx + 1]
+            } else {
+                la
+            };
+            (la, lb, idx)
+        }
+    }
+}
+
+#[inline]
+fn bilerp_bgr_fast3(
+    src: &[u8],
+    b_u: usize,
+    stride: usize,
+    (wx, wy): (i32, i32),
+) -> Result<[i32; 3], VnCoreError> {
+    let r1 = b_u.checked_add(stride).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let r1_end = r1.checked_add(7).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let row1 = src.get(r1..r1_end).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let row0 = &src[b_u..b_u + 7];
+    let (ix, iy) = (256 - wx, 256 - wy);
+    Ok([
+        ((i32::from(row0[0]) * ix + i32::from(row0[4]) * wx) * iy
+            + (i32::from(row1[0]) * ix + i32::from(row1[4]) * wx) * wy)
+            >> 16,
+        ((i32::from(row0[1]) * ix + i32::from(row0[5]) * wx) * iy
+            + (i32::from(row1[1]) * ix + i32::from(row1[5]) * wx) * wy)
+            >> 16,
+        ((i32::from(row0[2]) * ix + i32::from(row0[6]) * wx) * iy
+            + (i32::from(row1[2]) * ix + i32::from(row1[6]) * wx) * wy)
+            >> 16,
+    ])
+}
+
+#[inline]
+fn bilerp_bgr_general(
+    src: &[u8],
+    b_u: usize,
+    (aux, stride): (i32, usize),
+    (wx, wy): (i32, i32),
+) -> Result<[i32; 3], VnCoreError> {
+    let step_x = if (aux & 1) != 0 { 4 } else { 0 };
+    let step_y = if (aux & 2) != 0 { stride } else { 0 };
+    let off10 = b_u.checked_add(step_x).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let off01 = b_u.checked_add(step_y).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let off11 = off10.checked_add(step_y).ok_or(VnCoreError::InvalidArg(
+        "refract source index out of bounds",
+    ))?;
+    let max_end =
+        off11
+            .checked_add(3)
+            .filter(|&end| end <= src.len())
+            .ok_or(VnCoreError::InvalidArg(
+                "refract source index out of bounds",
+            ))?;
+    let win = &src[..max_end];
+    let (p00, p10) = (&win[b_u..b_u + 3], &win[off10..off10 + 3]);
+    let (p01, p11) = (&win[off01..off01 + 3], &win[off11..off11 + 3]);
+    let (ix, iy) = (256 - wx, 256 - wy);
+    Ok([
+        ((i32::from(p00[0]) * ix + i32::from(p10[0]) * wx) * iy
+            + (i32::from(p01[0]) * ix + i32::from(p11[0]) * wx) * wy)
+            >> 16,
+        ((i32::from(p00[1]) * ix + i32::from(p10[1]) * wx) * iy
+            + (i32::from(p01[1]) * ix + i32::from(p11[1]) * wx) * wy)
+            >> 16,
+        ((i32::from(p00[2]) * ix + i32::from(p10[2]) * wx) * iy
+            + (i32::from(p01[2]) * ix + i32::from(p11[2]) * wx) * wy)
+            >> 16,
+    ])
+}
+
+#[inline]
+fn bilerp_bgr_checked(
+    src: &[u8],
+    b_u: usize,
+    aux: i32,
+    stride: usize,
+) -> Result<[i32; 3], VnCoreError> {
+    if aux == 0 {
+        let px = src
+            .get(b_u..b_u.saturating_add(3))
+            .ok_or(VnCoreError::InvalidArg(
+                "refract source index out of bounds",
+            ))?;
+        return Ok([i32::from(px[0]), i32::from(px[1]), i32::from(px[2])]);
+    }
+    let weights = ((aux >> 2) & 0x1FF, (aux >> 12) & 0x1FF);
+    if (aux & 3) == 3 {
+        bilerp_bgr_fast3(src, b_u, stride, weights)
+    } else {
+        bilerp_bgr_general(src, b_u, (aux, stride), weights)
+    }
+}
+
 #[inline]
 fn read_footprint(src: &[u8], m: &[i32; 6], stride: usize) -> Result<[i32; 3], VnCoreError> {
     let idx0 = usize::try_from(m[0]).map_err(|_| VnCoreError::InvalidArg("negative map index"))?;
     let idx1 = usize::try_from(m[2]).map_err(|_| VnCoreError::InvalidArg("negative map index"))?;
+    let outer = bilerp_bgr_checked(src, idx0, m[1], stride)?;
+    let inner = bilerp_bgr_checked(src, idx1, m[3], stride)?;
     let chroma = m[5];
-    let weights = [128 + chroma / 2, 128, 128 - 58 * chroma / 256];
-    let mut colors = [0i32; 3];
-    for ch in 0..3 {
-        let outer = bilerp_channel_checked(src, (idx0, m[1]), stride, ch)?;
-        let inner = bilerp_channel_checked(src, (idx1, m[3]), stride, ch)?;
-        colors[ch] = (outer * (256 - weights[ch]) + inner * weights[ch] + 128) >> 8;
-    }
-    Ok(colors)
+    let w0 = 128 + chroma / 2;
+    let w2 = 128 - 58 * chroma / 256;
+    Ok([
+        (outer[0] * (256 - w0) + inner[0] * w0 + 128) >> 8,
+        (outer[1] * 128 + inner[1] * 128 + 128) >> 8,
+        (outer[2] * (256 - w2) + inner[2] * w2 + 128) >> 8,
+    ])
 }
 
 #[inline]
@@ -822,29 +1243,7 @@ fn sample_mono_pixel(
             ))?;
         return Ok([i32::from(px[0]), i32::from(px[1]), i32::from(px[2])]);
     }
-    let step_x = if (aux_b & 1) != 0 { 4 } else { 0 };
-    let step_y = if (aux_b & 2) != 0 { stride } else { 0 };
-    let max_end = b_u
-        .checked_add(step_x)
-        .and_then(|o| o.checked_add(step_y))
-        .and_then(|o| o.checked_add(3))
-        .filter(|&end| end <= src.len())
-        .ok_or(VnCoreError::InvalidArg(
-            "refract source index out of bounds",
-        ))?;
-    let _ = max_end;
-    let wx = (aux_b >> 2) & 0x1FF;
-    let wy = (aux_b >> 12) & 0x1FF;
-    let inv_w = (256 - wx, 256 - wy);
-    let mut out = [0i32; 3];
-    for ch in 0..3 {
-        let p00 = i32::from(src[b_u + ch]);
-        let p10 = i32::from(src[b_u + step_x + ch]);
-        let p01 = i32::from(src[b_u + step_y + ch]);
-        let p11 = i32::from(src[b_u + step_x + step_y + ch]);
-        out[ch] = ((p00 * inv_w.0 + p10 * wx) * inv_w.1 + (p01 * inv_w.0 + p11 * wx) * wy) >> 16;
-    }
-    Ok(out)
+    bilerp_bgr_checked(src, b_u, aux_b, stride)
 }
 
 /// Samples and bounds-checks one BGR pixel (mono, footprint, or per-channel chromatic aberration).
@@ -1076,8 +1475,9 @@ pub fn compute_squircle_lut(
     for i in 1..seg_usize {
         #[allow(clippy::cast_precision_loss, reason = "i < segments fits in f64")]
         let angle = std::f64::consts::FRAC_PI_2 * (i as f64) / seg_f64;
-        out_pow_cos[i] = angle.cos().powf(exp_val);
-        out_pow_sin[i] = angle.sin().powf(exp_val);
+        let (sin_a, cos_a) = angle.sin_cos();
+        out_pow_cos[i] = cos_a.powf(exp_val);
+        out_pow_sin[i] = sin_a.powf(exp_val);
     }
     Ok(())
 }

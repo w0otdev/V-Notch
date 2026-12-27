@@ -43,7 +43,7 @@ impl UninstallStepHost for Host {
     }
 }
 /// Executes the native fatal/best-effort step policy with supplied OS callbacks.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_uninstall_with_callbacks(
     directory: *const u8,
     len: u32,

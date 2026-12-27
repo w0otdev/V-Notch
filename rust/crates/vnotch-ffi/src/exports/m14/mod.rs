@@ -58,7 +58,7 @@ use crate::sys::setup_shell::{remove_shortcuts, stop_running_vnotch_instances};
 const MAX_DRAIN_EVENTS: usize = 512;
 
 /// Creates the root `AppSession` handle (`vn_session_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_session_create(
     init: *const VnSessionInitPod,
     init_json_utf8: *const u8,
@@ -79,7 +79,7 @@ pub extern "system" fn vn_session_create(
 }
 
 /// Signals shutdown and tears down `AppSession` (`vn_session_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_session_destroy(session: i64) -> i32 {
     ffi_guard(|| {
         let _ = AppSession::destroy(session);
@@ -88,7 +88,7 @@ pub extern "system" fn vn_session_destroy(session: i64) -> i32 {
 }
 
 /// Drains queued [`AppSessionEvent`] items as UTF-8 JSON into `out_buf` (`vn_events_drain`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_events_drain(
     session: i64,
     out_buf: *mut u8,
@@ -123,7 +123,7 @@ pub extern "system" fn vn_events_drain(
 }
 
 /// Parses CLI arguments and executable path (`vn_app_parse_cli`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_parse_cli(
     req: *const VnCliParseRequest,
     out_decision: *mut VnCliDecision,
@@ -174,7 +174,7 @@ fn parse_cli_args_json(argv_json: &str) -> Result<Vec<String>, VnStatus> {
 }
 
 /// Migrates legacy `%LOCALAPPDATA%\VNotch` into `%LOCALAPPDATA%\V-Notch` (`vn_app_migrate_legacy_data`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_migrate_legacy_data(
     local_appdata_override_utf8: *const u8,
     override_len: u32,
@@ -191,7 +191,7 @@ pub extern "system" fn vn_app_migrate_legacy_data(
 }
 
 /// Probes HKCU/HKLM registry keys and returns the default install directory (`vn_setup_select_install_dir`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_select_install_dir(out_dir_utf8: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
         ensure_out_ptr(out_dir_utf8)?;
@@ -205,7 +205,7 @@ pub extern "system" fn vn_setup_select_install_dir(out_dir_utf8: *mut VnOwnedByt
 }
 
 /// Validates and normalizes a setup/cleanup directory (`vn_setup_validate_install_dir`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_validate_install_dir(
     dir_utf8: *const u8,
     dir_len: u32,
@@ -231,7 +231,7 @@ pub extern "system" fn vn_setup_validate_install_dir(
 }
 
 /// Checks whether `dir_utf8` requires elevation and whether current process is elevated (`vn_setup_requires_admin`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_requires_admin(
     dir_utf8: *const u8,
     dir_len: u32,
@@ -264,7 +264,7 @@ pub extern "system" fn vn_setup_requires_admin(
 }
 
 /// Validates a UTF-8 `(rel_path, sha256)` manifest entry (`vn_setup_validate_manifest_entry_utf8`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_validate_manifest_entry_utf8(
     entry: *const VnManifestEntryRef,
     out_valid: *mut u8,
@@ -286,7 +286,7 @@ pub extern "system" fn vn_setup_validate_manifest_entry_utf8(
 }
 
 /// Plans installation directory cleanup without spawning subprocesses (`vn_setup_plan_cleanup`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_plan_cleanup(
     install_dir_utf8: *const u8,
     dir_len: u32,
@@ -314,7 +314,7 @@ pub extern "system" fn vn_setup_plan_cleanup(
 }
 
 /// Starts an async setup installation job on `session` (`vn_setup_execute_install`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_execute_install(
     session: i64,
     options_json_utf8: *const u8,
@@ -339,7 +339,7 @@ pub extern "system" fn vn_setup_execute_install(
 }
 
 /// Requests cooperative cancellation of a live install job (`vn_setup_cancel_install`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_cancel_install(session: i64, job_id: u64) -> i32 {
     ffi_guard(|| {
         let Some(lease) = AppSession::acquire(session) else {
@@ -351,7 +351,7 @@ pub extern "system" fn vn_setup_cancel_install(session: i64, job_id: u64) -> i32
 }
 
 /// Runs the 7-step uninstall cleanup pipeline (excluding self-delete spawn) (`vn_setup_execute_uninstall_steps`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_execute_uninstall_steps(
     install_dir_utf8: *const u8,
     dir_len: u32,
@@ -389,7 +389,7 @@ struct WizardModelContext {
 }
 
 /// Builds a setup wizard/dialog view model JSON (`vn_setup_build_dialog_model`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_build_dialog_model(
     session: i64,
     req: *const VnDialogModelRequest,
@@ -430,7 +430,7 @@ pub extern "system" fn vn_setup_build_dialog_model(
 }
 
 /// Reads and validates `installed-files.json` from `dir_utf8` as UTF-8 JSON (`vn_setup_read_manifest`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_read_manifest(
     dir_utf8: *const u8,
     dir_len: u32,
@@ -452,7 +452,7 @@ pub extern "system" fn vn_setup_read_manifest(
 }
 
 /// Runs one native install-cleanup action (`0 = RuntimeLogs`, `1 = TempArtifacts`, `2 = InstalledAppFiles`) (`vn_setup_cleanup_action`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_cleanup_action(op: u32, dir_utf8: *const u8, dir_len: u32) -> i32 {
     ffi_guard(|| {
         // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
@@ -488,7 +488,7 @@ pub extern "system" fn vn_setup_cleanup_action(op: u32, dir_utf8: *const u8, dir
 }
 
 /// Acquires, releases, or queries an active cleanup path protection lease (`vn_app_file_cleanup_lease_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_lease_v2(
     op: u32,
     path_utf8: *const u8,
@@ -504,7 +504,7 @@ pub extern "system" fn vn_app_file_cleanup_lease_v2(
 }
 
 /// Checks whether `(rel_path_utf8=root, sha256_utf8=path)` is a reparse-free path inside `root` (`vn_app_file_cleanup_is_safe_path_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_is_safe_path_v2(
     pair: *const VnManifestEntryRef,
     out_safe: *mut u8,
@@ -521,7 +521,7 @@ pub extern "system" fn vn_app_file_cleanup_is_safe_path_v2(
 }
 
 /// Executes a bounded policy cleanup sweep in native Rust (`vn_app_file_cleanup_sweep_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_sweep_v2(
     req_json_utf8: *const u8,
     req_len: u32,

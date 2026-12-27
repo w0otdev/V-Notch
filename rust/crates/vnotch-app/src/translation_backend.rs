@@ -128,6 +128,14 @@ mod tests {
         let mut session = Session::default();
         assert!(session.release_idle());
         let worker = Backend::new(std::env::temp_dir())?;
+        assert!(!worker.is_worker_started());
+        worker.release_idle();
+        assert!(worker.take_idle_released());
+        assert!(!worker.is_worker_started());
+        let id = worker.submit(&NotchSettings::default(), Input::text("🌍"))?;
+        assert!(worker.is_worker_started());
+        let result = worker.events.recv_timeout(Duration::from_secs(3))?;
+        assert_eq!(result.0, id);
         worker.release_idle();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !worker.take_idle_released() {
@@ -236,12 +244,15 @@ pub(super) struct Work {
 }
 
 pub struct Backend {
+    profile: PathBuf,
     queue: Sender<Option<Work>>,
     pending: Receiver<Option<Work>>,
     current: Arc<AtomicU64>,
     unload_requested: Arc<std::sync::atomic::AtomicBool>,
     idle_requested: Arc<std::sync::atomic::AtomicBool>,
     idle_released: Arc<std::sync::atomic::AtomicBool>,
+    worker_started: std::sync::atomic::AtomicBool,
+    worker_lock: parking_lot::Mutex<()>,
     tx: Sender<(u64, Update)>,
     pub events: Receiver<(u64, Update)>,
 }
@@ -299,31 +310,54 @@ impl Backend {
         });
     }
 
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Preserves Backend::new Result signature while deferring worker thread spawn"
+    )]
     pub fn new(profile: PathBuf) -> Result<Self> {
         let (queue, pending) = bounded::<Option<Work>>(1);
-        let rx = pending.clone();
         let (tx, events) = bounded(16);
-        let unload_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let idle_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let idle_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flags = DispatchFlags {
-            reset: unload_requested.clone(),
-            idle: idle_requested.clone(),
-            released: idle_released.clone(),
-        };
-        std::thread::Builder::new()
-            .name("translation-dispatch".into())
-            .spawn(move || Self::run_dispatch(&rx, &profile, &flags))?;
         Ok(Self {
+            profile,
             queue,
             pending,
             current: Arc::new(AtomicU64::new(0)),
-            unload_requested,
-            idle_requested,
-            idle_released,
+            unload_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            idle_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            idle_released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            worker_started: std::sync::atomic::AtomicBool::new(false),
+            worker_lock: parking_lot::Mutex::new(()),
             tx,
             events,
         })
+    }
+
+    #[cfg(test)]
+    fn is_worker_started(&self) -> bool {
+        self.worker_started.load(Ordering::Acquire)
+    }
+
+    fn ensure_worker(&self) -> Result<()> {
+        if self.worker_started.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.worker_lock.lock();
+        if self.worker_started.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let rx = self.pending.clone();
+        let profile = self.profile.clone();
+        let flags = DispatchFlags {
+            reset: self.unload_requested.clone(),
+            idle: self.idle_requested.clone(),
+            released: self.idle_released.clone(),
+        };
+        std::thread::Builder::new()
+            .name("translation-dispatch".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || Self::run_dispatch(&rx, &profile, &flags))?;
+        self.worker_started.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn cancel(&self) {
@@ -334,11 +368,19 @@ impl Backend {
 
     pub fn unload(&self) {
         self.cancel();
+        if !self.worker_started.load(Ordering::Acquire) {
+            self.idle_released.store(true, Ordering::Release);
+            return;
+        }
         self.unload_requested.store(true, Ordering::Release);
         let _ = self.queue.try_send(None);
     }
 
     pub fn release_idle(&self) {
+        if !self.worker_started.load(Ordering::Acquire) {
+            self.idle_released.store(true, Ordering::Release);
+            return;
+        }
         self.idle_requested.store(true, Ordering::Release);
         let _ = self.queue.try_send(None);
     }
@@ -365,6 +407,7 @@ impl Backend {
         input: Input,
         preparation: Option<bool>,
     ) -> Result<u64> {
+        self.ensure_worker()?;
         self.cancel();
         let id = self.current.load(Ordering::Acquire);
         let timeout = Duration::from_secs(u64::from(

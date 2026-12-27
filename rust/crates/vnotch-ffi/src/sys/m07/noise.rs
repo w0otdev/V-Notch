@@ -186,6 +186,7 @@ fn ensure_worker_started(session: &NoiseSession) {
     };
     if let Ok(handle) = thread::Builder::new()
         .name("vnotch-noise".to_owned())
+        .stack_size(512 * 1024)
         .spawn(move || run_noise_worker(&ctx))
     {
         *guard = Some(handle);

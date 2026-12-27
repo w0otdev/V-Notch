@@ -250,6 +250,8 @@ trait MdUnit: Copy + PartialEq {
     fn is_block_lead(self) -> bool;
     fn is_word_char(self) -> bool;
     fn is_url_terminator(self) -> bool;
+    fn find_nl(slice: &[Self]) -> Option<usize>;
+    fn find_tick_or_nl(slice: &[Self]) -> Option<usize>;
 }
 
 impl MdUnit for u8 {
@@ -292,6 +294,16 @@ impl MdUnit for u8 {
     fn is_url_terminator(self) -> bool {
         (ASCII_FLAGS[self as usize] & FLAG_URL_TERM) != 0
     }
+
+    #[inline]
+    fn find_nl(slice: &[Self]) -> Option<usize> {
+        memchr::memchr(b'\n', slice)
+    }
+
+    #[inline]
+    fn find_tick_or_nl(slice: &[Self]) -> Option<usize> {
+        memchr::memchr2(b'`', b'\n', slice)
+    }
 }
 
 impl MdUnit for u16 {
@@ -333,6 +345,16 @@ impl MdUnit for u16 {
     #[inline]
     fn is_url_terminator(self) -> bool {
         is_url_terminator_u16(self)
+    }
+
+    #[inline]
+    fn find_nl(slice: &[Self]) -> Option<usize> {
+        slice.iter().position(|&c| c == U16_NL)
+    }
+
+    #[inline]
+    fn find_tick_or_nl(slice: &[Self]) -> Option<usize> {
+        slice.iter().position(|&c| c == U16_TICK || c == U16_NL)
     }
 }
 
@@ -580,10 +602,7 @@ fn scan_span_boundaries_slice<T: MdUnit>(text: &[T]) -> MarkdownBoundarySummary 
 
 #[inline]
 fn find_line_bounds<T: MdUnit>(text: &[T], start: usize) -> (usize, usize) {
-    let mut end = start;
-    while end < text.len() && !text[end].is_nl() {
-        end += 1;
-    }
+    let end = T::find_nl(&text[start..]).map_or(text.len(), |rel| start + rel);
     let next_pos = if end < text.len() { end + 1 } else { end };
     let content_end = if end > start && text[end - 1].to_u16() == U16_CR {
         end - 1
@@ -837,12 +856,10 @@ fn scan_inlines_until_nl<T: MdUnit>(
     let mut i = scan_start;
     while i < text.len() {
         if tracker.open_code_ticks > 0 {
-            while i < text.len() && text[i].to_u16() != U16_TICK && !text[i].is_nl() {
-                i += 1;
-            }
-            if i >= text.len() {
-                return i;
-            }
+            let Some(rel) = T::find_tick_or_nl(&text[i..]) else {
+                return text.len();
+            };
+            i += rel;
             if text[i].is_nl() {
                 return i + 1;
             }
@@ -1295,21 +1312,14 @@ fn encode_varint_u64(mut n: u64, dst: &mut [u8; 10]) -> usize {
 }
 
 fn scan_pulldown_options(bytes: &[u8]) -> Options {
-    let mut mask = 0u8;
-    for &b in bytes {
-        mask |= u8::from(b == b'|') | (u8::from(b == b'~') << 1) | (u8::from(b == b'[') << 2);
-        if mask == 0b111 {
-            break;
-        }
-    }
     let mut opts = Options::empty();
-    if (mask & 1) != 0 {
+    if memchr::memchr(b'|', bytes).is_some() {
         opts |= Options::ENABLE_TABLES;
     }
-    if (mask & 2) != 0 {
+    if memchr::memchr(b'~', bytes).is_some() {
         opts |= Options::ENABLE_STRIKETHROUGH;
     }
-    if (mask & 4) != 0 {
+    if memchr::memchr(b'[', bytes).is_some() {
         opts |= Options::ENABLE_TASKLISTS;
     }
     opts
@@ -1598,21 +1608,30 @@ pub fn markdown_plain_preview(markdown: &str) -> String {
     }
     let balanced = markdown_close_stream_spans_cow(markdown);
     let parser = Parser::new_ext(&balanced, scan_pulldown_options(balanced.as_bytes()));
-    let mut raw = String::with_capacity(balanced.len());
+    let mut out = String::with_capacity(balanced.len());
+    let mut pending_space = false;
     for event in parser {
         match event {
-            Event::Text(t) | Event::Code(t) => raw.push_str(&t),
-            Event::SoftBreak | Event::HardBreak | Event::End(_) => raw.push(' '),
+            Event::Text(t) | Event::Code(t) => {
+                for ch in t.chars() {
+                    if ch.is_whitespace() {
+                        if !out.is_empty() {
+                            pending_space = true;
+                        }
+                    } else {
+                        if pending_space {
+                            out.push(' ');
+                            pending_space = false;
+                        }
+                        out.push(ch);
+                    }
+                }
+            }
+            Event::SoftBreak | Event::HardBreak | Event::End(_) if !out.is_empty() => {
+                pending_space = true;
+            }
             _ => {}
         }
-    }
-
-    let mut out = String::with_capacity(raw.len());
-    for word in raw.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
     }
     out
 }

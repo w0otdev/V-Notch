@@ -5,6 +5,16 @@ use crate::error::VnCoreError;
 const MAX_STACK_LUM: usize = 256;
 const MAX_SAMPLE_DIM: i32 = 4096;
 const SAMPLE_GRID: usize = 8;
+const NORM_8: [f64; SAMPLE_GRID] = [
+    0.0 * 2.0 / 7.0 - 1.0,
+    1.0 * 2.0 / 7.0 - 1.0,
+    2.0 * 2.0 / 7.0 - 1.0,
+    3.0 * 2.0 / 7.0 - 1.0,
+    4.0 * 2.0 / 7.0 - 1.0,
+    5.0 * 2.0 / 7.0 - 1.0,
+    6.0 * 2.0 / 7.0 - 1.0,
+    7.0 * 2.0 / 7.0 - 1.0,
+];
 
 /// Extracted backdrop optical metrics (`VnGlassBackdropOpticsOut`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,11 +152,80 @@ fn accumulate_highlight_direction(
     (wx, wy, total_w)
 }
 
+#[inline]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
+    reason = "channel average is finite and in [0.0, 255.0]"
+)]
+fn round_ties_even_byte(value: f64) -> u8 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    if value >= 255.0 {
+        return 255;
+    }
+    let trunc = value as i32;
+    let frac = value - f64::from(trunc);
+    let rounded = if frac > 0.5 || (frac.to_bits() == 0.5_f64.to_bits() && (trunc & 1) != 0) {
+        trunc + 1
+    } else {
+        trunc
+    };
+    rounded.clamp(0, 255) as u8
+}
+
+#[inline]
+fn finalize_optics(
+    sums: [f64; 4],
+    count_f: f64,
+    (min_l, max_l): (f64, f64),
+    (wx, wy, total_w): (f64, f64, f64),
+) -> BackdropOptics {
+    let contrast = ((max_l - min_l) / 255.0).clamp(0.0, 1.0);
+    let dir_strength = (contrast * 2.2).clamp(0.0, 1.0);
+    let (light_x, light_y) = if total_w > 1e-6 {
+        (wx / total_w * dir_strength, wy / total_w * dir_strength)
+    } else {
+        (0.0, 0.0)
+    };
+
+    BackdropOptics {
+        red: round_ties_even_byte(sums[0] / count_f),
+        green: round_ties_even_byte(sums[1] / count_f),
+        blue: round_ties_even_byte(sums[2] / count_f),
+        light_x: light_x.clamp(-1.0, 1.0),
+        light_y: light_y.clamp(-1.0, 1.0),
+        contrast,
+        outside_rgb: 0,
+    }
+}
+
+#[inline]
+fn accumulate_highlight_direction_8x8(
+    luminance: &[f64; SAMPLE_GRID * SAMPLE_GRID],
+    mean_l: f64,
+) -> (f64, f64, f64) {
+    let (mut wx, mut wy, mut total_w) = (0.0, 0.0, 0.0);
+    for (y, &ny) in NORM_8.iter().enumerate() {
+        let row = &luminance[y * SAMPLE_GRID..(y + 1) * SAMPLE_GRID];
+        for (&lum, &nx) in row.iter().zip(&NORM_8) {
+            let highlight = (lum - mean_l).max(0.0);
+            let weight = highlight * highlight;
+            if weight <= 1e-6 {
+                continue;
+            }
+            wx += nx * weight;
+            wy += ny * weight;
+            total_w += weight;
+        }
+    }
+    (wx, wy, total_w)
+}
+
+#[allow(
     clippy::cast_precision_loss,
-    reason = "clamped channel averages fit in u8; count <= 4096 fits exactly in f64"
+    reason = "count <= 4096 fits exactly in f64"
 )]
 fn compute_optics_from_samples(
     samples: &[i32],
@@ -156,36 +235,63 @@ fn compute_optics_from_samples(
 ) -> BackdropOptics {
     let count_f = samples.len() as f64;
     let (sums, min_l, max_l) = accumulate_rgb_luminance(samples, luminance);
-    let (wx, wy, total_w) =
-        accumulate_highlight_direction(luminance, columns, rows, sums[3] / count_f);
-    let contrast = ((max_l - min_l) / 255.0).clamp(0.0, 1.0);
-    let dir_strength = (contrast * 2.2).clamp(0.0, 1.0);
-    let light_x = if total_w > 1e-6 {
-        wx / total_w * dir_strength
+    let mean_l = sums[3] / count_f;
+    let dir = if columns == 8 && rows == 8 {
+        if let Ok(lum_arr) = <&[f64; 64]>::try_from(&luminance[..64]) {
+            accumulate_highlight_direction_8x8(lum_arr, mean_l)
+        } else {
+            accumulate_highlight_direction(luminance, columns, rows, mean_l)
+        }
     } else {
-        0.0
+        accumulate_highlight_direction(luminance, columns, rows, mean_l)
     };
-    let light_y = if total_w > 1e-6 {
-        wy / total_w * dir_strength
-    } else {
-        0.0
-    };
-
-    BackdropOptics {
-        red: ((sums[0] / count_f).round_ties_even() as i32).clamp(0, 255) as u8,
-        green: ((sums[1] / count_f).round_ties_even() as i32).clamp(0, 255) as u8,
-        blue: ((sums[2] / count_f).round_ties_even() as i32).clamp(0, 255) as u8,
-        light_x: light_x.clamp(-1.0, 1.0),
-        light_y: light_y.clamp(-1.0, 1.0),
-        contrast,
-        outside_rgb: 0,
-    }
+    finalize_optics(sums, count_f, (min_l, max_l), dir)
 }
 
 #[inline]
 fn read_packed_rgb(dib_bits: &[u8], offset: usize) -> i32 {
     let p = &dib_bits[offset..offset + 4];
     (i32::from(p[2]) << 16) | (i32::from(p[1]) << 8) | i32::from(p[0])
+}
+
+fn sample_grid_8x8(
+    dib_bits: &[u8],
+    rect: BackdropSampleRect,
+    (max_x, max_y, stride): (i64, i64, usize),
+) -> ([f64; SAMPLE_GRID * SAMPLE_GRID], [f64; 4], (f64, f64)) {
+    let div_i64 = i64::try_from(SAMPLE_GRID - 1).unwrap_or(7);
+    let mut x_byte_offs = [0usize; SAMPLE_GRID];
+    let origin_x = i64::from(rect.sample_x);
+    let width_span = i64::from(rect.sample_w) - 1;
+    for (gx, slot) in x_byte_offs.iter_mut().enumerate() {
+        let raw_x = origin_x + width_span * i64::try_from(gx).unwrap_or(0) / div_i64;
+        *slot = usize::try_from(raw_x.clamp(0, max_x)).unwrap_or(0) * 4;
+    }
+
+    let mut luminance = [0.0f64; SAMPLE_GRID * SAMPLE_GRID];
+    let mut sums = [0.0f64; 4];
+    let (mut min_l, mut max_l) = (255.0f64, 0.0f64);
+    let origin_y = i64::from(rect.sample_y);
+    let height_span = i64::from(rect.sample_h) - 1;
+
+    for gy in 0..SAMPLE_GRID {
+        let raw_y = origin_y + height_span * i64::try_from(gy).unwrap_or(0) / div_i64;
+        let row_off = usize::try_from(raw_y.clamp(0, max_y)).unwrap_or(0) * stride;
+        let lum_row = &mut luminance[gy * SAMPLE_GRID..(gy + 1) * SAMPLE_GRID];
+        for (&x_off, lum_slot) in x_byte_offs.iter().zip(lum_row.iter_mut()) {
+            let px = &dib_bits[row_off + x_off..row_off + x_off + 3];
+            let (blue, green, red) = (f64::from(px[0]), f64::from(px[1]), f64::from(px[2]));
+            let lum = 0.299 * red + 0.587 * green + 0.114 * blue;
+            *lum_slot = lum;
+            sums[0] += red;
+            sums[1] += green;
+            sums[2] += blue;
+            sums[3] += lum;
+            min_l = min_l.min(lum);
+            max_l = max_l.max(lum);
+        }
+    }
+    (luminance, sums, (min_l, max_l))
 }
 
 /// Samples an 8x8 optical grid plus an outside reference pixel from BGRA8 `dib_bits`.
@@ -197,28 +303,18 @@ pub fn sample_backdrop_optics(
     rect: BackdropSampleRect,
 ) -> Result<BackdropOptics, VnCoreError> {
     let (max_x, max_y, stride) = validate_sample_rect(dib_bits.len(), rect)?;
-    let mut samples = [0i32; SAMPLE_GRID * SAMPLE_GRID];
-    let div_i64 = i64::try_from(SAMPLE_GRID - 1).unwrap_or(7);
+    let (luminance, sums, lum_range) = sample_grid_8x8(dib_bits, rect, (max_x, max_y, stride));
+    let dir = accumulate_highlight_direction_8x8(&luminance, sums[3] * (1.0 / 64.0));
+    let mut out = finalize_optics(sums, 64.0, lum_range, dir);
 
-    for gy in 0..SAMPLE_GRID {
-        let raw_y = i64::from(rect.sample_y)
-            + (i64::from(rect.sample_h) - 1) * i64::try_from(gy).unwrap_or(0) / div_i64;
-        let row_off = usize::try_from(raw_y.clamp(0, max_y)).unwrap_or(0) * stride;
-        for gx in 0..SAMPLE_GRID {
-            let raw_x = i64::from(rect.sample_x)
-                + (i64::from(rect.sample_w) - 1) * i64::try_from(gx).unwrap_or(0) / div_i64;
-            let col = usize::try_from(raw_x.clamp(0, max_x)).unwrap_or(0);
-            samples[gy * SAMPLE_GRID + gx] = read_packed_rgb(dib_bits, row_off + col * 4);
-        }
-    }
-
-    let mut out = analyze_backdrop_samples(&samples, 8, 8);
-    let outside_x = (i64::from(rect.sample_x) + i64::from(rect.sample_w) / 2).clamp(0, max_x);
-    let below_y = i64::from(rect.sample_y) + i64::from(rect.sample_h) + 16;
+    let sx0 = i64::from(rect.sample_x);
+    let sy0 = i64::from(rect.sample_y);
+    let outside_x = (sx0 + i64::from(rect.sample_w) / 2).clamp(0, max_x);
+    let below_y = sy0 + i64::from(rect.sample_h) + 16;
     let outside_y = if below_y >= 0 && below_y < i64::from(rect.src_h) {
         below_y
     } else {
-        (i64::from(rect.sample_y) - 16).clamp(0, max_y)
+        (sy0 - 16).clamp(0, max_y)
     };
     let out_off = usize::try_from(outside_y).unwrap_or(0) * stride
         + usize::try_from(outside_x).unwrap_or(0) * 4;

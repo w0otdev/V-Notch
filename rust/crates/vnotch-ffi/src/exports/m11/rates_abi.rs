@@ -17,7 +17,7 @@ pub struct RateStore {
 static STORES: HandleRegistry<RateStore> = HandleRegistry::new();
 
 /// Creates an isolated rate cache and retry state.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_store_create(
     path: *const u8,
     len: u32,
@@ -40,7 +40,7 @@ pub extern "system" fn vn_currency_store_create(
 }
 
 /// Plans a fetch or resolves a completed attempt using Rust-owned policy and cache.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_store_resolve(
     handle: i64,
     json: *const u8,
@@ -92,7 +92,7 @@ impl RateStore {
 }
 
 /// Releases a cache and retry state.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_store_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if STORES.remove(handle) {

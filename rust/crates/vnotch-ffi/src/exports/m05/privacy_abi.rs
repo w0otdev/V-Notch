@@ -13,7 +13,7 @@ use crate::sys::m05::PrivacyMonitorHost;
 static PRIVACY_HOSTS: HandleRegistry<PrivacyMonitorHost> = HandleRegistry::new();
 
 /// Creates a `PrivacyMonitorHandle` (`vn_privacy_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and natural alignment before writing inside ffi_guard"
@@ -36,7 +36,7 @@ pub extern "system" fn vn_privacy_create(
 }
 
 /// Destroys a `PrivacyMonitorHandle` (`vn_privacy_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_privacy_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if PRIVACY_HOSTS.remove(handle) {
@@ -48,7 +48,7 @@ pub extern "system" fn vn_privacy_destroy(handle: i64) -> i32 {
 }
 
 /// Enables or disables privacy capability/recorder monitoring (`vn_privacy_set_enabled`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_privacy_set_enabled(handle: i64, enabled: u8) -> i32 {
     ffi_guard(|| {
         let host = PRIVACY_HOSTS.acquire(handle).ok_or(VnStatus::InvalidArg)?;
@@ -58,7 +58,7 @@ pub extern "system" fn vn_privacy_set_enabled(handle: i64, enabled: u8) -> i32 {
 }
 
 /// Captures a privacy & screen-recorder state snapshot as UTF-8 JSON (`vn_privacy_snapshot_state`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_json` nullness and alignment before writing inside ffi_guard"
@@ -76,7 +76,7 @@ pub extern "system" fn vn_privacy_snapshot_state(handle: i64, out_json: *mut VnO
 }
 
 /// Evaluates whether a `NetworkFeature` is permitted under privacy settings (`vn_netprivacy_allows_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request pointer and output byte pointer inside ffi_guard"

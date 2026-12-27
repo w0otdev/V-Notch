@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -48,34 +47,53 @@ use vnotch_rust::sys::uninstall_ui::{
 const IDYES: i32 = 6;
 const DELETE_ATTEMPTS: usize = 5;
 const DELETE_RETRY_DELAY_MS: u64 = 250;
-const FILTERED_LOCALES_JSON: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/uninstall_locales.json"));
+
+include!(concat!(env!("OUT_DIR"), "/uninstall_locales.rs"));
 
 struct LocCatalog {
-    active: BTreeMap<String, String>,
-    fallback: BTreeMap<String, String>,
+    active: &'static [(u16, u16); UNINSTALLER_KEYS.len()],
+    fallback: &'static [(u16, u16); UNINSTALLER_KEYS.len()],
 }
 
 impl LocCatalog {
+    fn lookup_lang(code: &str) -> Option<&'static [(u16, u16); UNINSTALLER_KEYS.len()]> {
+        UNINSTALL_LOCALES
+            .iter()
+            .find(|(lang, _)| *lang == code)
+            .map(|(_, entries)| entries)
+    }
+
     fn load(lang: &str) -> Self {
-        let all: BTreeMap<String, BTreeMap<String, String>> =
-            serde_json::from_str(FILTERED_LOCALES_JSON).unwrap_or_default();
-        let fallback = all.get("en").cloned().unwrap_or_default();
+        static EMPTY: [(u16, u16); UNINSTALLER_KEYS.len()] = [(0, 0); UNINSTALLER_KEYS.len()];
+        let fallback = Self::lookup_lang("en").unwrap_or(&EMPTY);
         let lower = lang.to_ascii_lowercase();
         let base = lower.split('-').next().unwrap_or("en");
-        let active = all
-            .get(&lower)
-            .or_else(|| all.get(base))
-            .cloned()
-            .unwrap_or_else(|| fallback.clone());
+        let active = Self::lookup_lang(&lower)
+            .or_else(|| Self::lookup_lang(base))
+            .unwrap_or(fallback);
         Self { active, fallback }
     }
 
+    fn slice(span: (u16, u16)) -> Option<&'static str> {
+        let (off, len) = span;
+        if len == 0 {
+            return None;
+        }
+        let start = usize::from(off);
+        let end = start.checked_add(usize::from(len))?;
+        UNINSTALL_LOCALE_BLOB.get(start..end)
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> &'a str {
+        let Some(idx) = UNINSTALLER_KEYS.iter().position(|&k| k == key) else {
+            return key;
+        };
         self.active
-            .get(key)
-            .or_else(|| self.fallback.get(key))
-            .map_or(key, String::as_str)
+            .get(idx)
+            .copied()
+            .and_then(Self::slice)
+            .or_else(|| self.fallback.get(idx).copied().and_then(Self::slice))
+            .unwrap_or(key)
     }
 
     fn format(&self, key: &str, arg0: &str) -> String {
@@ -483,14 +501,19 @@ mod tests {
 
     #[test]
     fn filtered_locales_contain_all_17_languages_with_only_uninstaller_keys() {
-        let all: BTreeMap<String, BTreeMap<String, String>> =
-            serde_json::from_str(FILTERED_LOCALES_JSON).unwrap();
-        assert_eq!(all.len(), 17);
-        let en = all.get("en").unwrap();
-        assert!(en.contains_key("uninstall.confirmMessage"));
-        assert!(en.contains_key("setup.uninstall.adminRequired"));
-        assert!(en.contains_key("aiUsage.remove"));
-        assert!(!en.contains_key("settings.title"));
+        assert_eq!(UNINSTALL_LOCALES.len(), 17);
+        let en = LocCatalog::load("en");
+        assert_ne!(
+            en.get("uninstall.confirmMessage"),
+            "uninstall.confirmMessage"
+        );
+        assert_ne!(
+            en.get("setup.uninstall.adminRequired"),
+            "setup.uninstall.adminRequired"
+        );
+        assert_ne!(en.get("aiUsage.remove"), "aiUsage.remove");
+        assert_eq!(en.get("settings.title"), "settings.title");
+        assert!(!UNINSTALLER_KEYS.contains(&"settings.title"));
     }
 
     #[test]

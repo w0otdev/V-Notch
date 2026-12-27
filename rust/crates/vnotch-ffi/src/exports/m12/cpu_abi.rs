@@ -528,7 +528,7 @@ pub(crate) fn gaussian_box_radii_inner(
 }
 
 /// Full-frame `rayon` + AVX2 box blur (`vn_glass_box_blur_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_box_blur_v2(
     req: *const VnGlassBoxBlurReq,
     src: *const u8,
@@ -566,7 +566,7 @@ pub extern "system" fn vn_glass_box_blur_v2(
 }
 
 /// Runs the capture blur passes using the caller's reusable BGRA buffers.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_blur_frame_v3(
     req: *const VnGlassBlurFrameReq,
     src: *const u8,
@@ -650,7 +650,7 @@ fn blur_capture_pass(
 }
 
 /// Full-frame `rayon` refraction map builder (`vn_glass_build_refraction_map_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_build_refraction_map_v2(
     params: *const VnGlassMapParamsV2,
     lut: *const f64,
@@ -664,7 +664,7 @@ pub extern "system" fn vn_glass_build_refraction_map_v2(
 }
 
 /// Full-frame `rayon` refraction map builder with extended optics (`vn_glass_build_refraction_map_v4`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_build_refraction_map_v4(
     req: *const VnGlassMapRequestV4,
     lut: *const f64,
@@ -686,7 +686,7 @@ pub extern "system" fn vn_glass_build_refraction_map_v4(
 }
 
 /// Full-frame `rayon` + AVX2 refraction pixel gather (`vn_glass_refract_render_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_refract_render_v2(
     req: *const VnGlassRefractRenderReq,
     src: *const u8,
@@ -708,7 +708,7 @@ pub extern "system" fn vn_glass_refract_render_v2(
 }
 
 /// Computes Gaussian box-blur radii (`vn_glass_gaussian_box_radii_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_gaussian_box_radii_v2(
     req: *const VnGlassGaussianRadiiReq,
     out_radii: *mut i32,
@@ -718,7 +718,7 @@ pub extern "system" fn vn_glass_gaussian_box_radii_v2(
 }
 
 /// Computes squircle cosine/sine LUTs (`vn_glass_compute_squircle_lut_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_compute_squircle_lut_v2(
     power: f64,
     segments: i32,
@@ -729,7 +729,7 @@ pub extern "system" fn vn_glass_compute_squircle_lut_v2(
 }
 
 /// Computes polynomial refraction LUT (`vn_glass_build_refraction_lut_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_build_refraction_lut_v2(
     req: *const VnGlassRefractionLutReq,
     out_lut: *mut f64,
@@ -749,7 +749,7 @@ pub extern "system" fn vn_glass_build_refraction_lut_v2(
 }
 
 /// Computes 64-bit FNV-1a sampled frame fingerprint (`vn_glass_frame_fingerprint_compute_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_frame_fingerprint_compute_v2(
     pixels: *const u8,
     width: i32,
@@ -766,7 +766,7 @@ pub extern "system" fn vn_glass_frame_fingerprint_compute_v2(
 }
 
 /// Computes 128-bit AVX2-accelerated frame hash (`vn_glass_frame_hash_128_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_frame_hash_128_v2(
     data: *const u8,
     length: i32,
@@ -782,7 +782,7 @@ pub extern "system" fn vn_glass_frame_hash_128_v2(
 }
 
 /// Checks whether a frame cadence interval has elapsed (`vn_glass_should_submit_frame_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_should_submit_frame_v2(
     req: *const VnGlassSubmitFrameReq,
     out_should_submit: *mut u8,
@@ -804,7 +804,7 @@ pub extern "system" fn vn_glass_should_submit_frame_v2(
 }
 
 /// Samples dominant backdrop optics from BGRA DIB memory (`vn_glass_sample_backdrop_optics_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_sample_backdrop_optics_v2(
     dib_bits: *const u8,
     req: *const VnBackdropSampleOpticsReq,
@@ -831,7 +831,7 @@ pub extern "system" fn vn_glass_sample_backdrop_optics_v2(
 }
 
 /// Analyzes pre-sampled backdrop RGB grid (`vn_glass_analyze_backdrop_samples_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_analyze_backdrop_samples_v2(
     rgb_samples: *const i32,
     req: *const VnBackdropAnalyzeSamplesReq,
@@ -858,7 +858,7 @@ pub extern "system" fn vn_glass_analyze_backdrop_samples_v2(
 }
 
 /// Computes CPU rim highlight opacities (`vn_glass_binder_compute_cpu_rim_opacities_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_binder_compute_cpu_rim_opacities_v2(
     req: *const VnCpuRimOpacitiesReq,
     out_opacities: *mut VnCpuRimOpacitiesV2,
@@ -882,13 +882,13 @@ pub extern "system" fn vn_glass_binder_compute_cpu_rim_opacities_v2(
 }
 
 /// Reads Windows DWM transparency registry toggle (`vn_glass_binder_read_system_transparency_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_binder_read_system_transparency_v2(out_enabled: *mut u8) -> i32 {
     ffi_guard(|| write_mut(out_enabled, u8::from(read_system_transparency())))
 }
 
 /// Steps animated dynamic Fresnel highlight state (`vn_glass_binder_step_dynamic_fresnel_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_binder_step_dynamic_fresnel_v2(
     req: *const VnDynamicFresnelStepReq,
     out_step: *mut VnDynamicFresnelStepV2,
@@ -913,7 +913,7 @@ pub extern "system" fn vn_glass_binder_step_dynamic_fresnel_v2(
 }
 
 /// Queries active monitor refresh rate (`vn_glass_display_cadence_get_refresh_rate_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_display_cadence_get_refresh_rate_v2(
     hwnd: isize,
     out_has_value: *mut u8,
@@ -933,7 +933,7 @@ pub extern "system" fn vn_glass_display_cadence_get_refresh_rate_v2(
 }
 
 /// Computes target capture cadence interval in milliseconds (`vn_glass_compute_capture_interval_ms_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_compute_capture_interval_ms_v2(
     configured_fps: i32,
     display_refresh_hz: i32,
@@ -947,7 +947,7 @@ pub extern "system" fn vn_glass_compute_capture_interval_ms_v2(
 }
 
 /// Advances spring-damper pointer/light interaction state (`vn_liquid_glass_interaction_advance_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_liquid_glass_interaction_advance_v2(
     state: *mut VnGlassInteractionStateV2,
     delta_time: f64,
@@ -965,7 +965,7 @@ pub extern "system" fn vn_liquid_glass_interaction_advance_v2(
 }
 
 /// Hashes BGRA8 frame via AVX2 and checks against last committed digest (`vn_glass_frame_history_step_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_frame_history_step_v2(
     state: *mut VnGlassFrameHistoryState,
     req: *const VnGlassFrameCheckReq,
@@ -1016,7 +1016,7 @@ fn step_frame_history(
 }
 
 /// Promotes the most recent checked frame digest to committed (`vn_glass_frame_history_commit_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_frame_history_commit_v2(
     state: *mut VnGlassFrameHistoryState,
 ) -> i32 {
@@ -1036,7 +1036,7 @@ pub extern "system" fn vn_glass_frame_history_commit_v2(
 }
 
 /// Clears checked and committed frame history state (`vn_glass_frame_history_clear_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_frame_history_clear_v2(
     state: *mut VnGlassFrameHistoryState,
 ) -> i32 {
@@ -1049,7 +1049,7 @@ pub extern "system" fn vn_glass_frame_history_clear_v2(
 }
 
 /// Clamps capture origin within virtual desktop bounds (`vn_glass_clamp_capture_origin_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_clamp_capture_origin_v2(
     req: *const VnGlassClampOriginReq,
     out_origin: *mut i32,
@@ -1067,7 +1067,7 @@ pub extern "system" fn vn_glass_clamp_capture_origin_v2(
 }
 
 /// Computes optical rim width (`vn_glass_compute_rim_width_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_compute_rim_width_v2(
     normalized_radius: f64,
     output_scale: f64,
@@ -1083,7 +1083,7 @@ pub extern "system" fn vn_glass_compute_rim_width_v2(
 }
 
 /// Computes refraction travel amplitude (`vn_glass_refraction_amplitude_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_refraction_amplitude_v2(
     req: *const VnGlassRefractionAmpReq,
     out_amp: *mut f64,
@@ -1098,13 +1098,13 @@ pub extern "system" fn vn_glass_refraction_amplitude_v2(
 }
 
 /// Computes super-linear edge bend gain (`vn_glass_edge_bend_gain_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_edge_bend_gain_v2(edge_bend: f64, out_gain: *mut f64) -> i32 {
     ffi_guard(|| write_mut(out_gain, edge_bend_gain(edge_bend)))
 }
 
 /// Computes capture sampling margin in pixels (`vn_glass_compute_sampling_margin_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_compute_sampling_margin_v2(
     req: *const VnGlassSamplingMarginReq,
     out_margin: *mut i32,
@@ -1124,7 +1124,7 @@ pub extern "system" fn vn_glass_compute_sampling_margin_v2(
 }
 
 /// Fills a caller-owned `PBGRA32` tile buffer with deterministic triangular micro-grain (`vn_glass_generate_grain_pbgra32_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_glass_generate_grain_pbgra32_v2(
     out_pixels: *mut u32,
     pixel_count: u32,

@@ -222,6 +222,7 @@ fn read_monitor(
     let task = read(
         std::thread::Builder::new()
             .name("preview-monitor-query".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 // The receiver is dropped when the timeout expires.
                 let _ = tx.send(query());
@@ -274,6 +275,7 @@ impl Worker {
         let output = Arc::clone(&events);
         std::thread::Builder::new()
             .name("preview-brightness".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 brightness_loop(hwnd, &rx, &output);
             })?;
@@ -281,6 +283,7 @@ impl Worker {
         let output = Arc::clone(&events);
         std::thread::Builder::new()
             .name("preview-appearance".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 run(&rx, |id, command| {
                     if let Some(data) = change(command) {

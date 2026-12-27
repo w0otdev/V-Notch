@@ -638,10 +638,25 @@ fn rasterize_mask(icon: SolidIcon, px_size: u32) -> Arc<[u8]> {
 
 type MaskCache = Mutex<HashMap<(SolidIcon, u32), Arc<[u8]>>>;
 
+static MASK_CACHE: OnceLock<MaskCache> = OnceLock::new();
+static MORPH_CACHE: OnceLock<MorphCache> = OnceLock::new();
+
+pub(super) fn trim_caches() {
+    if let Some(cache) = MASK_CACHE.get() {
+        let mut map = cache.lock();
+        map.clear();
+        map.shrink_to_fit();
+    }
+    if let Some(cache) = MORPH_CACHE.get() {
+        let mut map = cache.lock();
+        map.clear();
+        map.shrink_to_fit();
+    }
+}
+
 pub(super) fn mask_for(icon: SolidIcon, px_size: u32) -> Arc<[u8]> {
-    static CACHE: OnceLock<MaskCache> = OnceLock::new();
     let clamped = px_size.clamp(1, 256);
-    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)));
+    let mutex = MASK_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)));
     if let Some(hit) = mutex.lock().get(&(icon, clamped)).cloned() {
         return hit;
     }
@@ -794,8 +809,7 @@ fn sample_morph_shape(icon: MorphIcon) -> Arc<MorphShape> {
 type MorphCache = Mutex<HashMap<MorphIcon, Arc<MorphShape>>>;
 
 fn morph_shape(icon: MorphIcon) -> Arc<MorphShape> {
-    static CACHE: OnceLock<MorphCache> = OnceLock::new();
-    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(8)));
+    let mutex = MORPH_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(8)));
     if let Some(hit) = mutex.lock().get(&icon).cloned() {
         return hit;
     }
@@ -1199,6 +1213,16 @@ mod tests {
         );
         draw_shortcut_arrow(&mut surface, (2.0, 30.0));
         draw_media_pin_badge(&mut surface, (28.0, 28.0), 1.0);
+        let mask_before = mask_for(SolidIcon::Settings, 24);
+        assert!(!MASK_CACHE.get().unwrap().lock().is_empty());
+        assert!(!MORPH_CACHE.get().unwrap().lock().is_empty());
+        trim_caches();
+        assert!(MASK_CACHE.get().unwrap().lock().is_empty());
+        assert!(MORPH_CACHE.get().unwrap().lock().is_empty());
+        assert_eq!(
+            mask_for(SolidIcon::Settings, 24).as_ref(),
+            mask_before.as_ref()
+        );
         let lit = image.pixels().filter(|px| px[0] > 200).count();
         let edges = image
             .pixels()

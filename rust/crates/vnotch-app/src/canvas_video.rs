@@ -138,13 +138,20 @@ pub(crate) fn crossfade_frames(from: &RgbaImage, to: &RgbaImage, t: f64) -> Rgba
     }
     let mix = 0.5 * (1.0 - (std::f64::consts::PI * t.clamp(0.0, 1.0)).cos());
     let mut blended = from.clone();
-    for (dst, src) in blended.pixels_mut().zip(to.pixels()) {
-        for c in 0..3 {
-            let a = f64::from(dst.0[c]);
-            let b = f64::from(src.0[c]);
-            dst.0[c] = crate::render::byte(a + (b - a) * mix);
-        }
-        dst.0[3] = 255;
+    for (dst, src) in blended
+        .as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(to.as_raw().as_chunks::<4>().0)
+    {
+        let a0 = f64::from(dst[0]);
+        let a1 = f64::from(dst[1]);
+        let a2 = f64::from(dst[2]);
+        dst[0] = crate::render::byte(a0 + (f64::from(src[0]) - a0) * mix);
+        dst[1] = crate::render::byte(a1 + (f64::from(src[1]) - a1) * mix);
+        dst[2] = crate::render::byte(a2 + (f64::from(src[2]) - a2) * mix);
+        dst[3] = 255;
     }
     blended
 }
@@ -469,16 +476,19 @@ fn copy_frame(bytes: &[u8], width: u32, height: u32, stride: i32) -> Result<Rgba
     // Keep only rows reachable by UniformToFill for the 240 by 190 DIP viewport.
     let rows = height.min(width.saturating_add(2));
     let mut image = RgbaImage::new(width, rows);
-    for (row, target) in image.rows_mut().enumerate() {
-        let y = ((height - rows) / 2) as usize + row;
+    let dst_stride = width as usize;
+    let dst_px = image.as_mut().as_chunks_mut::<4>().0;
+    let y_off = ((height - rows) / 2) as usize;
+    for (row, target) in dst_px.chunks_exact_mut(dst_stride).enumerate() {
+        let y = y_off + row;
         let src = if stride < 0 {
             height as usize - 1 - y
         } else {
             y
         };
         let raw = &bytes[src * pitch..src * pitch + line];
-        for (dst, &[b, g, r, _]) in target.zip(raw.as_chunks::<4>().0) {
-            dst.0 = [r, g, b, 255];
+        for (dst, &[b, g, r, _]) in target.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *dst = [r, g, b, 255];
         }
     }
     Ok(image)

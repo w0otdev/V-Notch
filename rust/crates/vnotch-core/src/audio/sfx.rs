@@ -229,6 +229,32 @@ const fn cue_params(cue: i32) -> (f64, f64) {
     }
 }
 
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "IEEE-754 2^52 round-to-nearest-even matches f64::round_ties_even() as i16"
+)]
+fn round_ties_even_i16(v: f64) -> i16 {
+    const MAGIC: f64 = 4_503_599_627_370_496.0;
+    let a = v.abs();
+    if a < MAGIC {
+        let rounded = ((a + MAGIC) - MAGIC).copysign(v);
+        rounded as i16
+    } else {
+        v.round_ties_even() as i16
+    }
+}
+
+#[inline]
+fn attack_env(dt: f64, attack_dur: f64) -> f64 {
+    if dt < attack_dur {
+        0.5 * (1.0 - (PI * (dt / attack_dur)).cos())
+    } else {
+        1.0
+    }
+}
+
+#[inline]
 fn sample_kernel(kernel: &[i16], pos: f64) -> f64 {
     let len = kernel.len();
     #[allow(clippy::cast_precision_loss, reason = "kernel len <= 4416 is exact")]
@@ -244,10 +270,22 @@ fn sample_kernel(kernel: &[i16], pos: f64) -> f64 {
     let idx = pos as usize;
     #[allow(clippy::cast_precision_loss, reason = "idx < 4416 is exact")]
     let frac = pos - (idx as f64);
-    let y0 = f64::from(kernel[idx.saturating_sub(1)]);
-    let y1 = f64::from(kernel[idx]);
-    let y2 = f64::from(kernel[idx + 1]);
-    let y3 = f64::from(kernel[(idx + 2).min(len - 1)]);
+    let (y0, y1, y2, y3) = if idx >= 1 && idx + 2 < len {
+        let w = &kernel[idx - 1..idx + 3];
+        (
+            f64::from(w[0]),
+            f64::from(w[1]),
+            f64::from(w[2]),
+            f64::from(w[3]),
+        )
+    } else {
+        (
+            f64::from(kernel[idx.saturating_sub(1)]),
+            f64::from(kernel[idx]),
+            f64::from(kernel[idx + 1]),
+            f64::from(kernel[(idx + 2).min(len - 1)]),
+        )
+    };
     let c0 = y1;
     let c1 = 0.5 * (y2 - y0);
     let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
@@ -263,7 +301,7 @@ struct SynthTiming {
 }
 
 fn synth_cue_float(cue: i32, timing: SynthTiming, float_buf: &mut [f64; WAVE_FLOAT_SCRATCH_LEN]) {
-    float_buf.fill(0.0);
+    float_buf[..timing.samples].fill(0.0);
     match cue {
         0 => synth_click(timing.v_pitch, float_buf),
         1 | 2 => synth_glass_tap(cue == 1, timing.samples, timing.v_pitch, float_buf),
@@ -297,7 +335,7 @@ fn synth_click(v_pitch: f64, float_buf: &mut [f64; WAVE_FLOAT_SCRATCH_LEN]) {
         #[allow(clippy::cast_precision_loss, reason = "rel < 1000")]
         let d_samples = rel as f64;
         let dt = d_samples / rate;
-        let att = 0.5 * (1.0 - (PI * (dt / 0.0022).min(1.0)).cos());
+        let att = attack_env(dt, 0.0022);
         let pos = d_samples * 0.48 * v_pitch;
         let fade = if i > end - 110 {
             #[allow(clippy::cast_precision_loss, reason = "end - 1 - i < 110")]
@@ -324,7 +362,7 @@ fn synth_select(samples: usize, v_pitch: f64, float_buf: &mut [f64; WAVE_FLOAT_S
         #[allow(clippy::cast_precision_loss, reason = "rel < 4410")]
         let d_samples = rel as f64;
         let dt = d_samples / rate;
-        let att = 0.5 * (1.0 - (PI * (dt / 0.0024).min(1.0)).cos());
+        let att = attack_env(dt, 0.0024);
         let env = att * (-dt * 260.0).exp();
         let wood = 5000.0
             * (0.84 * (2.0 * PI * 215.0 * v_pitch * dt).sin()
@@ -348,7 +386,7 @@ fn synth_slider(samples: usize, v_pitch: f64, float_buf: &mut [f64; WAVE_FLOAT_S
         #[allow(clippy::cast_precision_loss, reason = "rel < 4410")]
         let d_samples = rel as f64;
         let dt = d_samples / rate;
-        let att = 0.5 * (1.0 - (PI * (dt / 0.0020).min(1.0)).cos());
+        let att = attack_env(dt, 0.0020);
         let env = att * (-dt * 320.0).exp();
         let detent = 5200.0 * (2.0 * PI * 195.0 * v_pitch * dt).sin() * env;
         let tick = 0.25 * att * sample_kernel(&SPL_RELEASE_KERNEL, d_samples * 0.58 * v_pitch);
@@ -403,7 +441,7 @@ fn synth_transport(timing: SynthTiming, float_buf: &mut [f64; WAVE_FLOAT_SCRATCH
         #[allow(clippy::cast_precision_loss, reason = "rel < 4410")]
         let d_samples = rel as f64;
         let dt = d_samples / rate;
-        let att = 0.5 * (1.0 - (PI * (dt / 0.0024).min(1.0)).cos());
+        let att = attack_env(dt, 0.0024);
         let sub_env = att * (-dt * 200.0).exp();
         let sub = 5600.0 * (2.0 * PI * 145.0 * timing.v_pitch * dt).sin() * sub_env;
         let chug =
@@ -476,7 +514,12 @@ fn synth_navigate(timing: SynthTiming, float_buf: &mut [f64; WAVE_FLOAT_SCRATCH_
         let d_samples = rel as f64;
         let dt = d_samples / rate;
         let f_glide = (155.0 + 90.0 * (dt / 0.022).min(1.0)) * timing.v_pitch;
-        let swoosh_env = (PI * (dt / 0.025).min(1.0)).sin() * (-dt * 135.0).exp();
+        let swoosh_sin = if dt < 0.025 {
+            (PI * (dt / 0.025)).sin()
+        } else {
+            PI.sin()
+        };
+        let swoosh_env = swoosh_sin * (-dt * 135.0).exp();
         let mut tap = 0.30 * sample_kernel(&SPL_RELEASE_KERNEL, d_samples * 0.50 * timing.v_pitch);
         if i >= s2 {
             #[allow(clippy::cast_precision_loss, reason = "i < 4410")]
@@ -506,7 +549,7 @@ fn synth_confirm(timing: SynthTiming, float_buf: &mut [f64; WAVE_FLOAT_SCRATCH_L
             #[allow(clippy::cast_precision_loss, reason = "rel < 4410")]
             let d_samples = rel as f64;
             let dt = d_samples / rate;
-            let att = 0.5 * (1.0 - (PI * (dt / 0.0024).min(1.0)).cos());
+            let att = attack_env(dt, 0.0024);
             let env = att * (-dt * 215.0).exp();
             let chime = amp
                 * (0.90 * (2.0 * PI * freq * timing.v_pitch * dt).sin()
@@ -540,7 +583,7 @@ fn synth_delete(timing: SynthTiming, float_buf: &mut [f64; WAVE_FLOAT_SCRATCH_LE
         #[allow(clippy::cast_precision_loss, reason = "rel < 4410")]
         let d_samples = rel as f64;
         let dt = d_samples / rate;
-        let att = 0.5 * (1.0 - (PI * (dt / 0.0024).min(1.0)).cos());
+        let att = attack_env(dt, 0.0024);
         let env = att * (-dt * 195.0).exp();
         let phase =
             2.0 * PI * timing.v_pitch * (118.0 * dt + (77.0 / 140.0) * (1.0 - (-dt * 140.0).exp()));
@@ -574,21 +617,11 @@ fn write_wave_header(out_buf: &mut [u8], samples: usize) {
     out_buf[40..44].copy_from_slice(&data_bytes.to_le_bytes());
 }
 
-fn normalize_loudness(wave: &mut [u8]) {
+fn normalize_loudness_with_stats(wave: &mut [u8], energy: f64, peak: i32) {
     const TARGET_RMS: f64 = 5547.34;
     const MAX_PEAK: f64 = 27866.0;
     let count = (wave.len().saturating_sub(WAVE_HEADER_BYTES)) / 2;
-    if count == 0 {
-        return;
-    }
-    let mut energy = 0.0_f64;
-    let mut peak = 0_i32;
-    for chunk in wave[WAVE_HEADER_BYTES..].as_chunks::<2>().0 {
-        let s = i32::from(i16::from_le_bytes(*chunk));
-        energy += f64::from(s) * f64::from(s);
-        peak = peak.max(s.abs());
-    }
-    if peak == 0 {
+    if count == 0 || peak == 0 {
         return;
     }
     #[allow(clippy::cast_precision_loss, reason = "count <= 4410")]
@@ -596,12 +629,7 @@ fn normalize_loudness(wave: &mut [u8]) {
     let gain = (TARGET_RMS / (energy / eff_count).sqrt()).min(MAX_PEAK / f64::from(peak));
     for chunk in wave[WAVE_HEADER_BYTES..].as_chunks_mut::<2>().0 {
         let val = f64::from(i16::from_le_bytes(*chunk));
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "Peak normalized <= 27866 fits in i16"
-        )]
-        let scaled = (val * gain).round_ties_even() as i16;
-        *chunk = scaled.to_le_bytes();
+        *chunk = round_ties_even_i16(val * gain).to_le_bytes();
     }
 }
 
@@ -643,7 +671,7 @@ pub fn create_wave(
     };
     synth_cue_float(cue, timing, float_scratch);
     write_wave_header(out_buf, samples);
-    filter_and_encode_pcm(
+    let (energy, peak) = filter_and_encode_pcm(
         FilterSpec {
             cue,
             samples,
@@ -652,7 +680,7 @@ pub fn create_wave(
         float_scratch,
         out_buf,
     );
-    normalize_loudness(&mut out_buf[..byte_len]);
+    normalize_loudness_with_stats(&mut out_buf[..byte_len], energy, peak);
     Ok(byte_len)
 }
 
@@ -670,6 +698,7 @@ struct FourPoleFilter {
 }
 
 impl FourPoleFilter {
+    #[inline]
     fn step(&mut self, src: f64, i: usize) -> i16 {
         let w = if i < 64 {
             #[allow(clippy::cast_precision_loss, reason = "i < 64")]
@@ -687,12 +716,23 @@ impl FourPoleFilter {
         self.lp[1] += self.coef * (self.lp[0] - self.lp[1]);
         self.lp[2] += self.coef * (self.lp[1] - self.lp[2]);
         self.lp[3] += self.coef * (self.lp[2] - self.lp[3]);
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "Filtered amplitude fits in i16"
-        )]
-        let s = self.lp[3].round_ties_even() as i16;
-        s
+        round_ties_even_i16(self.lp[3])
+    }
+}
+
+#[inline]
+fn encode_filtered_sample(
+    i: usize,
+    src: f64,
+    (samples, raw_cue): (usize, bool),
+    filter: &mut FourPoleFilter,
+) -> i16 {
+    if i == 0 || i == samples - 1 || i >= filter.click_end {
+        0
+    } else if raw_cue {
+        round_ties_even_i16(src)
+    } else {
+        filter.step(src, i)
     }
 }
 
@@ -700,7 +740,7 @@ fn filter_and_encode_pcm(
     spec: FilterSpec,
     float_buf: &[f64; WAVE_FLOAT_SCRATCH_LEN],
     out_buf: &mut [u8],
-) {
+) -> (f64, i32) {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -718,23 +758,20 @@ fn filter_and_encode_pcm(
     };
     let raw_cue = spec.cue == 1 || spec.cue == 2 || spec.cue == 6;
     let (pcm_slots, _) = out_buf[WAVE_HEADER_BYTES..].as_chunks_mut::<2>();
+    let (mut energy, mut peak) = (0.0_f64, 0_i32);
     for (i, (&src, dst)) in float_buf
         .iter()
         .zip(pcm_slots)
         .enumerate()
         .take(spec.samples)
     {
-        let sample = if i == 0 || i == spec.samples - 1 || i >= click_end {
-            0
-        } else if raw_cue {
-            #[allow(clippy::cast_possible_truncation, reason = "Kernel values fit in i16")]
-            let s = src.round_ties_even() as i16;
-            s
-        } else {
-            filter.step(src, i)
-        };
+        let sample = encode_filtered_sample(i, src, (spec.samples, raw_cue), &mut filter);
+        let s32 = i32::from(sample);
+        energy += f64::from(s32) * f64::from(s32);
+        peak = peak.max(s32.abs());
         *dst = sample.to_le_bytes();
     }
+    (energy, peak)
 }
 
 #[inline]
@@ -839,6 +876,17 @@ fn classify_confirm_transport_menu_u16(name: &[u16]) -> InteractionCue {
 /// Classifies a UTF-8 WPF element name and tab-item flag into an [`InteractionCue`].
 #[must_use]
 pub fn classify_action_name(name: &str, is_tab_item: bool) -> InteractionCue {
+    if name.len() <= 128 {
+        let mut stack = [0u16; 128];
+        let mut len = 0usize;
+        for unit in name.encode_utf16() {
+            if len < stack.len() {
+                stack[len] = unit;
+                len += 1;
+            }
+        }
+        return classify_action_name_u16(&stack[..len], is_tab_item);
+    }
     let units: Vec<u16> = name.encode_utf16().collect();
     classify_action_name_u16(&units, is_tab_item)
 }

@@ -705,6 +705,7 @@ impl UpdateCheck {
         // Only the owning dialog starts network access after rechecking its draft.
         thread::Builder::new()
             .name("settings-updates".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let ready = profile_path().and_then(|root| {
                     let cache = root.join("update-cache.json");
@@ -1115,6 +1116,7 @@ pub fn load_announcements() -> Result<Announcements> {
     let (sender, receiver) = bounded(1);
     thread::Builder::new()
         .name("settings-announcements".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
             let result = fetch_unseen_announcements(&FetchAnnouncementsRequest {
                 cache_path,
@@ -1236,6 +1238,7 @@ impl Preferences {
         let (sender, receiver) = unbounded::<Write>();
         let thread = thread::Builder::new()
             .name("preview-settings".into())
+            .stack_size(512 * 1024)
             .spawn(move || Self::write_loop(store, receiver, &profile, logging))?;
         Ok((
             Self {

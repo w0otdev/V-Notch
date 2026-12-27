@@ -179,6 +179,61 @@ codegen-units = 1
 panic = "unwind" # MANDATORY: vnotch-ffi uses std::panic::catch_unwind at every extern "C" boundary
 strip = "symbols"
 
+# Optimize cold third-party dependencies and the one-shot uninstaller for size,
+# use opt-level = "s" on vnotch-ffi (keeps vectorization/AVX2 intrinsics intact
+# while curbing Win32/COM/HTTP host code bloat), and keep vnotch-app, vnotch-core,
+# and hot search/concurrency/codec dependencies at opt-level = 3 for full FPS/DSP.
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.vnotch-ffi]
+opt-level = "s"
+
+[profile.release.package.vnotch-uninstall]
+opt-level = "z"
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.rayon]
+opt-level = 3
+
+[profile.release.package.rayon-core]
+opt-level = 3
+
+[profile.release.package.parking_lot]
+opt-level = 3
+
+[profile.release.package.parking_lot_core]
+opt-level = 3
+
+[profile.release.package.crossbeam-channel]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
 [profile.bench]
 opt-level = 3
 lto = "thin"
@@ -187,8 +242,10 @@ codegen-units = 1
 [profile.dev-fast]
 inherits = "dev"
 incremental = true
-opt-level = 1
+opt-level = 2
 debug = 0
+debug-assertions = false
+overflow-checks = false
 lto = false
 codegen-units = 256
 

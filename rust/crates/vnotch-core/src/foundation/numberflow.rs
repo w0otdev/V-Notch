@@ -91,15 +91,56 @@ const fn is_number_separator(ch: char) -> bool {
     matches!(ch, '.' | ',' | '\u{066b}' | '\u{066c}')
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct NumberSpan {
     byte_start: usize,
     byte_end: usize,
     utf16_start: usize,
 }
 
-fn find_number_spans(text: &str, out: &mut Vec<NumberSpan>) {
-    out.clear();
+const INLINE_SPANS: usize = 16;
+
+struct SpanBuf {
+    inline: [NumberSpan; INLINE_SPANS],
+    inline_len: usize,
+    heap: Vec<NumberSpan>,
+}
+
+impl SpanBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [NumberSpan::default(); INLINE_SPANS],
+            inline_len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, span: NumberSpan) {
+        if self.heap.is_empty() && self.inline_len < INLINE_SPANS {
+            self.inline[self.inline_len] = span;
+            self.inline_len += 1;
+        } else {
+            if self.heap.is_empty() {
+                self.heap.reserve(INLINE_SPANS * 2);
+                self.heap.extend_from_slice(&self.inline);
+            }
+            self.heap.push(span);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[NumberSpan] {
+        if self.heap.is_empty() {
+            &self.inline[..self.inline_len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
+fn find_number_spans(text: &str, out: &mut SpanBuf) {
     let mut iter = text.char_indices().peekable();
     let mut utf16_pos = 0usize;
 
@@ -199,30 +240,22 @@ fn decimal_byte_index(value: &str, decimal_sep: char) -> Option<usize> {
 }
 
 fn compare_numeric_strings(value: &str, previous: &str, decimal_sep: char) -> i8 {
-    if let (Some(a), Some(b)) = (
-        canonical_digits(value, decimal_sep),
-        canonical_digits(previous, decimal_sep),
-    ) {
-        return cmp_canonical_decimals(&a, &b);
+    if let Some(ord) = compare_canonical_streaming(value, previous, decimal_sep) {
+        return ord_to_trend(ord);
     }
-    let left: String = value
-        .chars()
-        .filter(|&c| decimal_digit_value(c) >= 0)
-        .skip_while(|&c| c == '0')
-        .collect();
-    let right: String = previous
-        .chars()
-        .filter(|&c| decimal_digit_value(c) >= 0)
-        .skip_while(|&c| c == '0')
-        .collect();
-    match left.len().cmp(&right.len()).then_with(|| left.cmp(&right)) {
+    ord_to_trend(compare_fallback_digits_streaming(value, previous))
+}
+
+#[inline]
+const fn ord_to_trend(ord: Ordering) -> i8 {
+    match ord {
         Ordering::Less => -1,
         Ordering::Equal => 0,
         Ordering::Greater => 1,
     }
 }
 
-fn canonical_digits(s: &str, decimal_sep: char) -> Option<(String, String)> {
+fn split_canonical_parts(s: &str, decimal_sep: char) -> Option<(&str, &str, usize)> {
     let (int_part, frac_part) = match decimal_byte_index(s, decimal_sep) {
         Some(pos) => {
             let sep_len = s[pos..].chars().next()?.len_utf8();
@@ -230,47 +263,86 @@ fn canonical_digits(s: &str, decimal_sep: char) -> Option<(String, String)> {
         }
         None => (s, ""),
     };
-    let int_digits = collect_canonical_int(int_part)?;
-    let mut frac_digits = String::with_capacity(frac_part.len());
-    for ch in frac_part.chars() {
-        let d = decimal_digit_value(ch);
-        let c = char::from(b'0' + u8::try_from(d).ok()?);
-        frac_digits.push(c);
-    }
-    while frac_digits.ends_with('0') {
-        frac_digits.pop();
-    }
-    Some((int_digits, frac_digits))
-}
-
-fn collect_canonical_int(int_part: &str) -> Option<String> {
-    let mut int_digits = String::with_capacity(int_part.len());
+    let mut sig_int_len = 0usize;
+    let mut seen_nonzero = false;
     for ch in int_part.chars() {
         let d = decimal_digit_value(ch);
         if d >= 0 {
-            let c = char::from(b'0' + u8::try_from(d).ok()?);
-            if !(int_digits.is_empty() && c == '0') {
-                int_digits.push(c);
+            if d != 0 || seen_nonzero {
+                seen_nonzero = true;
+                sig_int_len += 1;
             }
         } else if !is_number_separator(ch) {
             return None;
         }
     }
-    Some(int_digits)
+    let mut trimmed_frac_end = 0usize;
+    for (idx, ch) in frac_part.char_indices() {
+        let d = decimal_digit_value(ch);
+        if d < 0 {
+            return None;
+        }
+        if d != 0 {
+            trimmed_frac_end = idx + ch.len_utf8();
+        }
+    }
+    Some((int_part, &frac_part[..trimmed_frac_end], sig_int_len))
 }
 
-fn cmp_canonical_decimals(a: &(String, String), b: &(String, String)) -> i8 {
-    match a
-        .0
-        .len()
-        .cmp(&b.0.len())
-        .then_with(|| a.0.cmp(&b.0))
-        .then_with(|| a.1.cmp(&b.1))
-    {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
+fn compare_canonical_streaming(value: &str, previous: &str, decimal_sep: char) -> Option<Ordering> {
+    let (int_a, frac_a, len_a) = split_canonical_parts(value, decimal_sep)?;
+    let (int_b, frac_b, len_b) = split_canonical_parts(previous, decimal_sep)?;
+    let len_ord = len_a.cmp(&len_b);
+    if len_ord != Ordering::Equal {
+        return Some(len_ord);
     }
+    let mut iter_a = int_a
+        .chars()
+        .filter_map(|c| {
+            let d = decimal_digit_value(c);
+            (d >= 0).then_some(d)
+        })
+        .skip_while(|&d| d == 0);
+    let mut iter_b = int_b
+        .chars()
+        .filter_map(|c| {
+            let d = decimal_digit_value(c);
+            (d >= 0).then_some(d)
+        })
+        .skip_while(|&d| d == 0);
+    for (da, db) in iter_a.by_ref().zip(iter_b.by_ref()) {
+        let ord = da.cmp(&db);
+        if ord != Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    let frac_iter_a = frac_a.chars().map(decimal_digit_value);
+    let frac_iter_b = frac_b.chars().map(decimal_digit_value);
+    Some(frac_iter_a.cmp(frac_iter_b))
+}
+
+fn compare_fallback_digits_streaming(value: &str, previous: &str) -> Ordering {
+    let count_a = value
+        .chars()
+        .filter(|&c| decimal_digit_value(c) >= 0)
+        .skip_while(|&c| c == '0')
+        .count();
+    let count_b = previous
+        .chars()
+        .filter(|&c| decimal_digit_value(c) >= 0)
+        .skip_while(|&c| c == '0')
+        .count();
+    count_a.cmp(&count_b).then_with(|| {
+        let a = value
+            .chars()
+            .filter(|&c| decimal_digit_value(c) >= 0)
+            .skip_while(|&c| c == '0');
+        let b = previous
+            .chars()
+            .filter(|&c| decimal_digit_value(c) >= 0)
+            .skip_while(|&c| c == '0');
+        a.cmp(b)
+    })
 }
 
 fn emit_static_run(
@@ -379,6 +451,15 @@ pub fn number_flow_split(
     number_flow_split_into(text, previous, decimal_sep, |part| out.push(part));
 }
 
+#[inline]
+fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
 /// Tokenizes `text` against `previous` into a caller sink without forcing heap `Vec` output.
 pub fn number_flow_split_into(
     text: &str,
@@ -389,9 +470,10 @@ pub fn number_flow_split_into(
     if text.is_empty() {
         return;
     }
-    let (mut old_spans, mut cur_spans) = (Vec::new(), Vec::new());
-    find_number_spans(previous, &mut old_spans);
-    find_number_spans(text, &mut cur_spans);
+    let (mut old_spans_buf, mut cur_spans_buf) = (SpanBuf::new(), SpanBuf::new());
+    find_number_spans(previous, &mut old_spans_buf);
+    find_number_spans(text, &mut cur_spans_buf);
+    let (old_spans, cur_spans) = (old_spans_buf.as_slice(), cur_spans_buf.as_slice());
     let clock_info = detect_clock_trend(text, previous);
     let (mut byte_end, mut utf16_end) = (0usize, 0usize);
     for (group_idx, &span) in cur_spans.iter().enumerate() {
@@ -411,7 +493,7 @@ pub fn number_flow_split_into(
             &mut emit,
         );
         byte_end = span.byte_end;
-        utf16_end = span.utf16_start + text[span.byte_start..span.byte_end].encode_utf16().count();
+        utf16_end = span.utf16_start + utf16_len(&text[span.byte_start..span.byte_end]);
     }
     if byte_end < text.len() {
         let tail_group = u16::try_from(cur_spans.len()).unwrap_or(u16::MAX);

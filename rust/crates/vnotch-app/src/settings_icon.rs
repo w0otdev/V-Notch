@@ -154,8 +154,11 @@ impl HeaderIcon {
     pub(super) fn finish(&mut self) {
         self.elapsed = DURATION;
         self.current.clear();
+        self.current.shrink_to_fit();
         self.from.clear();
+        self.from.shrink_to_fit();
         self.to.clear();
+        self.to.shrink_to_fit();
     }
 
     pub(super) fn advance(&mut self, seconds: f64) -> Result<()> {

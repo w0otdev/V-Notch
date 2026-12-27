@@ -325,61 +325,88 @@ impl TextScanHints {
     const fn has(&self, mask: u8) -> bool {
         (self.flags & mask) != 0
     }
+}
 
-    #[inline]
-    fn set(&mut self, mask: u8, cond: bool) {
-        if cond {
-            self.flags |= mask;
+const PCLS_NON_WS: u8 = HINT_NON_WS;
+const PCLS_DOT: u8 = HINT_DOT;
+const PCLS_COLON: u8 = HINT_COLON;
+const PCLS_AT: u8 = HINT_AT;
+const PCLS_DIGIT: u8 = 1 << 5;
+const PCLS_HEX_ALPHA: u8 = 1 << 6;
+const PCLS_NON_ASCII: u8 = 1 << 7;
+const PCLS_DIRECT_HINTS: u8 = PCLS_NON_WS | PCLS_DOT | PCLS_COLON | PCLS_AT;
+
+const PRESCAN_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut byte = 0u8;
+    loop {
+        let mut c = 0u8;
+        if byte >= 0x80 {
+            c = PCLS_NON_ASCII | PCLS_NON_WS;
+        } else {
+            if !matches!(byte, b' ' | b'\t'..=b'\r') {
+                c |= PCLS_NON_WS;
+            }
+            if byte == b'.' {
+                c |= PCLS_DOT;
+            } else if byte == b':' {
+                c |= PCLS_COLON;
+            } else if byte == b'@' {
+                c |= PCLS_AT;
+            } else if byte.is_ascii_digit() {
+                c |= PCLS_DIGIT;
+            } else if matches!(byte, b'a'..=b'f' | b'A'..=b'F') {
+                c |= PCLS_HEX_ALPHA;
+            }
         }
+        t[byte as usize] = c;
+        if byte == u8::MAX {
+            break;
+        }
+        byte += 1;
+    }
+    t
+};
+
+#[inline]
+fn bump_hex_run(cur_hex: &mut usize, flags: &mut u8) {
+    *cur_hex += 1;
+    if *cur_hex >= 32 {
+        *flags |= HINT_HEX_32;
     }
 }
 
 fn prescan_text_hints(text: &str) -> TextScanHints {
     let bytes = text.as_bytes();
-    let mut hints = TextScanHints {
-        flags: HINT_ASCII,
-        ..TextScanHints::default()
-    };
+    let (mut flags, mut total_digits, mut max_digit_run) = (HINT_ASCII, 0usize, 0usize);
     let (mut cur_digits, mut cur_hex) = (0usize, 0usize);
     for (idx, &b) in bytes.iter().enumerate() {
-        if b >= 0x80 {
-            hints.flags = (hints.flags & !HINT_ASCII) | HINT_NON_WS;
+        let cls = PRESCAN_CLASS[usize::from(b)];
+        flags |= cls & PCLS_DIRECT_HINTS;
+        if (cls & PCLS_NON_ASCII) != 0 {
+            flags &= !HINT_ASCII;
             (cur_digits, cur_hex) = (0, 0);
-            continue;
-        }
-        hints.set(HINT_NON_WS, !matches!(b, b' ' | b'\t'..=b'\r'));
-        hints.set(HINT_DOT, b == b'.');
-        hints.set(HINT_AT, b == b'@');
-        if b == b':' {
-            hints.flags |= HINT_COLON;
-            hints.set(HINT_SCHEME_SEP, bytes.get(idx + 1..idx + 3) == Some(b"//"));
-        }
-        update_digit_hex_runs(b, &mut hints, &mut cur_digits, &mut cur_hex);
-    }
-    hints
-}
-
-#[inline]
-fn update_digit_hex_runs(
-    b: u8,
-    hints: &mut TextScanHints,
-    cur_digits: &mut usize,
-    cur_hex: &mut usize,
-) {
-    if b.is_ascii_digit() {
-        hints.total_digits += 1;
-        *cur_digits += 1;
-        hints.max_digit_run = hints.max_digit_run.max(*cur_digits);
-        *cur_hex += 1;
-        hints.set(HINT_HEX_32, *cur_hex >= 32);
-    } else {
-        *cur_digits = 0;
-        if matches!(b, b'a'..=b'f' | b'A'..=b'F') {
-            *cur_hex += 1;
-            hints.set(HINT_HEX_32, *cur_hex >= 32);
+        } else if (cls & PCLS_DIGIT) != 0 {
+            total_digits += 1;
+            cur_digits += 1;
+            max_digit_run = max_digit_run.max(cur_digits);
+            bump_hex_run(&mut cur_hex, &mut flags);
         } else {
-            *cur_hex = 0;
+            cur_digits = 0;
+            if (cls & PCLS_HEX_ALPHA) != 0 {
+                bump_hex_run(&mut cur_hex, &mut flags);
+            } else {
+                cur_hex = 0;
+                if (cls & PCLS_COLON) != 0 && bytes.get(idx + 1..idx + 3) == Some(b"//") {
+                    flags |= HINT_SCHEME_SEP;
+                }
+            }
         }
+    }
+    TextScanHints {
+        flags,
+        total_digits,
+        max_digit_run,
     }
 }
 
@@ -554,28 +581,110 @@ fn has_jwt_fast(text: &str) -> bool {
     false
 }
 
-fn scan_credentials_single_pass(text: &str, hints: &TextScanHints) -> Option<SensitivityResult> {
-    const CRED_FORMAT: SensitivityResult = SensitivityResult {
-        reason: SensitivityReason::CredentialFormat,
-        confidence: SensitivityConfidence::High,
-    };
-    if (hints.has(HINT_AT) && hints.has(HINT_COLON) && matches_email_credential_whole(text))
-        || (hints.has(HINT_DOT) && has_jwt_fast(text))
-    {
-        return Some(CRED_FORMAT);
+const SCLS_WORD: u8 = 1 << 0;
+const SCLS_TOKEN_START: u8 = 1 << 1;
+const SCLS_LABEL_START: u8 = 1 << 2;
+const SCLS_ALPHA: u8 = 1 << 3;
+const SCLS_DASH: u8 = 1 << 4;
+const SCLS_W: u8 = 1 << 5;
+
+const ASCII_SCAN_CLASS: [u8; 128] = {
+    let mut t = [0u8; 128];
+    let mut b = 0u8;
+    while b < 128 {
+        let lo = b.to_ascii_lowercase();
+        let mut c = 0u8;
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            c |= SCLS_WORD;
+        }
+        if b.is_ascii_alphabetic() {
+            c |= SCLS_ALPHA;
+        }
+        if matches!(lo, b's' | b'g' | b'a' | b'x' | b'r' | b'b' | b'm' | b'n') {
+            c |= SCLS_TOKEN_START;
+        }
+        if matches!(
+            lo,
+            b's' | b'p' | b'a' | b'c' | b'r' | b'v' | b'i' | b't' | b'o' | b'2' | b'm'
+        ) {
+            c |= SCLS_LABEL_START;
+        }
+        if b == b'-' {
+            c |= SCLS_DASH;
+        }
+        if lo == b'w' {
+            c |= SCLS_W;
+        }
+        t[b as usize] = c;
+        b += 1;
     }
+    t
+};
+
+const CRED_FORMAT_RESULT: SensitivityResult = SensitivityResult {
+    reason: SensitivityReason::CredentialFormat,
+    confidence: SensitivityConfidence::High,
+};
+
+const CRED_LABEL_RESULT: SensitivityResult = SensitivityResult {
+    reason: SensitivityReason::CredentialLabel,
+    confidence: SensitivityConfidence::High,
+};
+
+fn scan_credentials_ascii(text: &str, hints: &TextScanHints) -> Option<SensitivityResult> {
+    let has_colon = hints.has(HINT_COLON);
+    let word_start_mask = SCLS_TOKEN_START
+        | SCLS_LABEL_START
+        | if hints.has(HINT_SCHEME_SEP) {
+            SCLS_ALPHA
+        } else {
+            0
+        };
+    let (mut found_label, mut prev_is_word, mut prev_is_underscore) = (false, false, false);
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        let cls = ASCII_SCAN_CLASS[usize::from(b & 0x7F)];
+        let cur_is_word = (cls & SCLS_WORD) != 0;
+        let may_trigger = if cur_is_word {
+            if !prev_is_word {
+                (cls & word_start_mask) != 0 || (has_colon && (cls & SCLS_W) != 0)
+            } else if prev_is_underscore {
+                (!found_label && (cls & SCLS_LABEL_START) != 0)
+                    || (has_colon && (cls & SCLS_W) != 0)
+            } else {
+                has_colon && (cls & SCLS_W) != 0
+            }
+        } else {
+            (cls & SCLS_DASH) != 0
+        };
+        if may_trigger {
+            let flags = u8::from(cur_is_word) | (u8::from(prev_is_word) << 1);
+            if step_ascii_credential(text, (i, flags), hints, &mut found_label) {
+                return Some(CRED_FORMAT_RESULT);
+            }
+        }
+        prev_is_word = cur_is_word;
+        prev_is_underscore = b == b'_';
+    }
+    found_label.then_some(CRED_LABEL_RESULT)
+}
+
+fn scan_credentials_unicode(text: &str, hints: &TextScanHints) -> Option<SensitivityResult> {
     let bytes = text.as_bytes();
+    let has_colon = hints.has(HINT_COLON);
     let (mut found_label, mut i, mut prev_is_word) = (false, 0usize, false);
     while i < bytes.len() {
         let b = bytes[i];
         let (cur_is_word, step) = if b < 0x80 {
-            let cur_is_word = b.is_ascii_alphanumeric() || b == b'_';
+            let cls = ASCII_SCAN_CLASS[usize::from(b)];
+            let cur_is_word = (cls & SCLS_WORD) != 0;
             let trigger = (cur_is_word && (!prev_is_word || (i > 0 && bytes[i - 1] == b'_')))
-                || b == b'-'
-                || (hints.has(HINT_COLON) && matches!(b, b'W' | b'w'));
-            let flags = u8::from(cur_is_word) | (u8::from(prev_is_word) << 1);
-            if trigger && step_ascii_credential(text, (i, flags), hints, &mut found_label) {
-                return Some(CRED_FORMAT);
+                || (cls & SCLS_DASH) != 0
+                || (has_colon && (cls & SCLS_W) != 0);
+            if trigger {
+                let flags = u8::from(cur_is_word) | (u8::from(prev_is_word) << 1);
+                if step_ascii_credential(text, (i, flags), hints, &mut found_label) {
+                    return Some(CRED_FORMAT_RESULT);
+                }
             }
             (cur_is_word, 1)
         } else {
@@ -584,10 +693,20 @@ fn scan_credentials_single_pass(text: &str, hints: &TextScanHints) -> Option<Sen
         prev_is_word = cur_is_word;
         i += step;
     }
-    found_label.then_some(SensitivityResult {
-        reason: SensitivityReason::CredentialLabel,
-        confidence: SensitivityConfidence::High,
-    })
+    found_label.then_some(CRED_LABEL_RESULT)
+}
+
+fn scan_credentials_single_pass(text: &str, hints: &TextScanHints) -> Option<SensitivityResult> {
+    if (hints.has(HINT_AT) && hints.has(HINT_COLON) && matches_email_credential_whole(text))
+        || (hints.has(HINT_DOT) && has_jwt_fast(text))
+    {
+        return Some(CRED_FORMAT_RESULT);
+    }
+    if hints.has(HINT_ASCII) {
+        scan_credentials_ascii(text, hints)
+    } else {
+        scan_credentials_unicode(text, hints)
+    }
 }
 
 #[inline]
@@ -654,14 +773,6 @@ fn ascii_credential_format_at(text: &str, state: &AsciiScanState, hints: &TextSc
     }
     if !state.is_word_start() {
         return false;
-    }
-    if hints.has(HINT_DOT)
-        && i + 10 <= bytes.len()
-        && b.eq_ignore_ascii_case(&b'e')
-        && bytes[i + 1..i + 3].eq_ignore_ascii_case(b"yj")
-        && try_jwt_at(text, i) == Some(usize::MAX)
-    {
-        return true;
     }
     maybe_token_starter(bytes, i, hints.has(HINT_SCHEME_SEP))
         && matches_token_format_at(text, i, char::from(b))

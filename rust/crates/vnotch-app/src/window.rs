@@ -3113,84 +3113,70 @@ fn now_windows_filetime() -> i64 {
 }
 
 struct CleanupWorker {
-    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    cancel: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::AbortHandle,
 }
 
 impl CleanupWorker {
     fn start() -> Option<Self> {
-        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let signal = std::sync::Arc::clone(&stop);
-        let handle = std::thread::Builder::new()
-            .name("file-cleanup".into())
-            .spawn(move || run_cleanup_loop(&signal))
+        let rt = vnotch_rust::sys::runtime::shared_tokio_runtime()
             .inspect_err(|error| {
-                crate::media::report(format_args!("File cleanup worker: {error}"));
+                crate::media::report(format_args!("File cleanup runtime: {error}"));
             })
             .ok()?;
-        Some(Self {
-            stop,
-            handle: Some(handle),
-        })
+        let (cancel, mut stop) = tokio::sync::watch::channel(false);
+        let task = rt
+            .spawn(async move {
+                let mut delay = Duration::from_secs(30);
+                let interval = Duration::from_hours(6);
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        changed = stop.changed() => {
+                            if changed.is_err() || *stop.borrow() {
+                                return;
+                            }
+                        }
+                    }
+                    if *stop.borrow() {
+                        return;
+                    }
+                    let _ = tokio::task::spawn_blocking(run_cleanup_once).await;
+                    delay = interval;
+                }
+            })
+            .abort_handle();
+        Some(Self { cancel, task })
     }
 }
 
 impl Drop for CleanupWorker {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.stop;
-        *lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        cvar.notify_all();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        let _ = self.cancel.send(true);
+        self.task.abort();
     }
 }
 
-fn wait_cleanup_stop(stop: &(std::sync::Mutex<bool>, std::sync::Condvar), delay: Duration) -> bool {
-    let (lock, cvar) = stop;
-    let guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *guard {
-        return true;
-    }
-    let (guard, _) = cvar
-        .wait_timeout_while(guard, delay, |stopped| !*stopped)
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard
-}
-
-fn run_cleanup_loop(stop: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
-    if wait_cleanup_stop(stop, Duration::from_secs(30)) {
-        return;
-    }
-    let interval = Duration::from_hours(6);
-    loop {
-        let folders = vnotch_rust::sys::setup_fs::query_known_setup_folders();
-        let policies = build_cleanup_policies(
-            std::path::Path::new(&folders.roaming_app_data),
-            std::path::Path::new(&folders.local_app_data),
-            std::path::Path::new(&folders.temp_dir),
+fn run_cleanup_once() {
+    let folders = vnotch_rust::sys::setup_fs::query_known_setup_folders();
+    let policies = build_cleanup_policies(
+        std::path::Path::new(&folders.roaming_app_data),
+        std::path::Path::new(&folders.local_app_data),
+        std::path::Path::new(&folders.temp_dir),
+    );
+    let req = vnotch_core::setup::cleanup::CleanupSweepRequest {
+        policies,
+        now_file_time: now_windows_filetime(),
+        entry_limit: 10_000,
+        time_limit_ms: 5_000,
+    };
+    let (files, bytes) = vnotch_rust::sys::app_file_cleanup::execute_cleanup_sweep(&req);
+    if files > 0 {
+        inspector::log_service(
+            vnotch_core::perf::PerfHealthLevel::Nominal,
+            "FILE-CLEANUP",
+            &format!("Removed {files} temporary files ({bytes} bytes)."),
         );
-        let req = vnotch_core::setup::cleanup::CleanupSweepRequest {
-            policies,
-            now_file_time: now_windows_filetime(),
-            entry_limit: 10_000,
-            time_limit_ms: 5_000,
-        };
-        let (files, bytes) = vnotch_rust::sys::app_file_cleanup::execute_cleanup_sweep(&req);
-        if files > 0 {
-            inspector::log_service(
-                vnotch_core::perf::PerfHealthLevel::Nominal,
-                "FILE-CLEANUP",
-                &format!("Removed {files} temporary files ({bytes} bytes)."),
-            );
-        }
-        if wait_cleanup_stop(stop, interval) {
-            return;
-        }
     }
 }
 
@@ -5078,7 +5064,22 @@ impl Preview {
         }
         if !self.probe && !self.compact_trimmed {
             self.compact_trimmed = true;
-            self.surface.renderer.tray = None;
+            if let Some(tray) = &mut self.surface.renderer.tray {
+                tray.trim_cache();
+            }
+            if self.view.notification.is_none() {
+                self.surface.renderer.notice = None;
+                self.surface.renderer.quota = None;
+                notification_win32::trim_logo_cache();
+            }
+            if self.view.device.is_none() {
+                self.surface.renderer.device_panel = None;
+                self.surface.renderer.charge_panel = None;
+            }
+            self.clipboard.trim_idle();
+            self.display.trim_idle();
+            self.bluetooth.trim_idle();
+            crate::shell_icon_cache::trim_idle(24);
             vnotch_rust::sys::memory::trim_working_set_debounced();
         }
     }
@@ -5829,6 +5830,7 @@ impl Preview {
             }
             if dialog.close_finished() {
                 self.panels.settings_window = None;
+                crate::settings_view::trim_ephemeral_caches();
                 vnotch_rust::sys::memory::trim_working_set_debounced();
                 self.view.play_return_bounce(now);
                 closed = true;

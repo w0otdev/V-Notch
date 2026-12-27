@@ -1,4 +1,4 @@
-//! Bounded `4096`-slot event queue for Spotlight search results, AI SSE streaming, and encrypted chat persistence notifications.
+//! Bounded `512`-slot event queue for Spotlight search results, AI SSE streaming, and encrypted chat persistence notifications.
 
 use std::sync::Arc;
 
@@ -9,8 +9,8 @@ use vnotch_core::spotlight::{AiUsageSnapshot, SpotlightSearchItem};
 use crate::events::{EventQueue, WM_VNOTCH_WAKE};
 use crate::handles::HandleRegistry;
 
-/// Capacity of each M09 Spotlight event queue (`adr/m09-spotlight.md`).
-pub const SPOTLIGHT_EVENT_QUEUE_CAP: usize = 4096;
+/// Capacity of each M09 Spotlight event queue (sized for UI wake bursts without multi-MiB ring overhead).
+pub const SPOTLIGHT_EVENT_QUEUE_CAP: usize = 512;
 
 /// Event emitted to the WPF UI host via the coalesced [`EventQueue`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -21,7 +21,7 @@ fn acquire_engine(handle: i64) -> Result<std::sync::Arc<TranslationEngine>, VnSt
 }
 
 /// Creates a `TranslationEngine` actor and returns its generational handle (`vn_translation_engine_create`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_engine_create(
     _session: i64,
     cfg_json_utf8: *const u8,
@@ -38,7 +38,7 @@ pub extern "system" fn vn_translation_engine_create(
 }
 
 /// Destroys a `TranslationEngine` handle (`vn_translation_engine_destroy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_engine_destroy(engine: i64) -> i32 {
     ffi_guard(|| {
         if TRANSLATION_ENGINES.remove(engine) {
@@ -50,7 +50,7 @@ pub extern "system" fn vn_translation_engine_destroy(engine: i64) -> i32 {
 }
 
 /// Updates translation engine runtime configuration (`vn_translation_configure`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_configure(
     engine: i64,
     options_json_utf8: *const u8,
@@ -64,7 +64,7 @@ pub extern "system" fn vn_translation_configure(
 }
 
 /// Enqueues asynchronous model preparation (`vn_translation_prepare`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_prepare(
     engine: i64,
     model_id_utf8: *const u8,
@@ -81,7 +81,7 @@ pub extern "system" fn vn_translation_prepare(
 }
 
 /// Checks LRU cache synchronously and queues async inference on miss (`vn_translation_translate`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_translate(
     engine: i64,
     req_json_utf8: *const u8,
@@ -108,7 +108,7 @@ pub extern "system" fn vn_translation_translate(
 }
 
 /// Enqueues summarization inference (`vn_translation_summarize`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_summarize(
     engine: i64,
     req_json_utf8: *const u8,
@@ -125,7 +125,7 @@ pub extern "system" fn vn_translation_summarize(
 }
 
 /// Cancels an active job (`0` cancels all jobs) (`vn_translation_cancel`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_cancel(engine: i64, job_id: u64) -> i32 {
     ffi_guard(|| {
         let handle = acquire_engine(engine)?;
@@ -135,7 +135,7 @@ pub extern "system" fn vn_translation_cancel(engine: i64, job_id: u64) -> i32 {
 }
 
 /// Releases idle loaded ML weights (`vn_translation_release_idle`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_release_idle(engine: i64, out_released: *mut u8) -> i32 {
     ffi_guard(|| {
         ensure_out_u8(out_released)?;
@@ -146,7 +146,7 @@ pub extern "system" fn vn_translation_release_idle(engine: i64, out_released: *m
 }
 
 /// Enqueues Frankfurter-backed currency conversion (`vn_translation_convert_currency`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_convert_currency(
     engine: i64,
     req_json_utf8: *const u8,
@@ -163,7 +163,7 @@ pub extern "system" fn vn_translation_convert_currency(
 }
 
 /// Enqueues catalog GGUF model download and verification (`vn_translation_model_download`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_model_download(
     engine: i64,
     model_id_utf8: *const u8,
@@ -180,7 +180,7 @@ pub extern "system" fn vn_translation_model_download(
 }
 
 /// Imports and verifies a user-selected GGUF model (`vn_translation_model_import_custom`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_model_import_custom(
     engine: i64,
     req: *const VnCustomModelImportRequest,
@@ -203,7 +203,7 @@ pub extern "system" fn vn_translation_model_import_custom(
 }
 
 /// Drains queued `TranslationEvent` items as a JSON array (`vn_translation_events_drain`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_events_drain(
     engine: i64,
     max_events: u32,
@@ -219,7 +219,7 @@ pub extern "system" fn vn_translation_events_drain(
 }
 
 /// Checks LRU cache without launching inference or loading model weights (`vn_translation_cache_lookup`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_cache_lookup(
     engine: i64,
     req_json_utf8: *const u8,
@@ -239,7 +239,7 @@ pub extern "system" fn vn_translation_cache_lookup(
 }
 
 /// Enqueues async verification/download of pinned Vulkan runtime DLLs (`vn_translation_ensure_vulkan_runtime_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_ensure_vulkan_runtime_v2(
     engine: i64,
     out_job_id: *mut u64,

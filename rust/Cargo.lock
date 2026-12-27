@@ -2417,6 +2417,7 @@ dependencies = [
  "image",
  "parking_lot",
  "postcard",
+ "rayon",
  "reqwest",
  "serde",
  "serde_json",

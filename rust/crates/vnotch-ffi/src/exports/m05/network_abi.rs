@@ -11,7 +11,7 @@ use crate::sys::m05::{execute_network_action, query_network_status};
 pub const VN_NETWORK_QUERY_FULL_JSON: u32 = 1;
 
 /// Queries header network icon state and either primary title UTF-8 (`flags == 0`) or full JSON (`flags & 1 != 0`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `out_header` and `out_payload` nullness and alignment before writing inside ffi_guard"
@@ -44,7 +44,7 @@ pub extern "system" fn vn_network_query_status(
 }
 
 /// Executes an allowlisted network configuration or diagnostic action (`vn_network_execute_action`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates `arg_utf8` length and `out_result_utf8` alignment inside ffi_guard"

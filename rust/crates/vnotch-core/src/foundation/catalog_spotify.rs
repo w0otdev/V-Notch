@@ -26,6 +26,8 @@ pub(super) fn select_spotify_generic_stream(
             best_score: i32::MIN,
             expected_title: &expected_title,
             expected_artist: &expected_artist,
+            title_finder: memchr::memmem::Finder::new(expected_title.as_bytes()),
+            artist_finder: memchr::memmem::Finder::new(expected_artist.as_bytes()),
             target_ms: query.target_ms,
         },
         api_code: 0,

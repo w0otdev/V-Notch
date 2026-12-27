@@ -1566,7 +1566,7 @@ pub struct Chat {
 impl Chat {
     pub fn new(hwnd: isize, wake: u32, profile: PathBuf, s: &NotchSettings) -> Self {
         Self {
-            queue: Arc::new(EventQueue::new(4096, hwnd, wake)),
+            queue: Arc::new(EventQueue::new(512, hwnd, wake)),
             event_buf: Vec::new(),
             client: None,
             balance_request: None,
@@ -1668,9 +1668,16 @@ impl Chat {
     pub fn release_transcript_cache(&mut self) {
         self.buttons.clear();
         self.buttons.shrink_to_fit();
+        self.event_buf.clear();
+        self.event_buf.shrink_to_fit();
         self.transcript = None;
         self.page = None;
         super::chat_view::clear_label_cache();
+    }
+
+    pub fn shrink_scratch(&mut self) {
+        self.event_buf.clear();
+        self.event_buf.shrink_to_fit();
     }
 
     fn clear_meta(&mut self) {
@@ -1926,6 +1933,7 @@ impl Chat {
         let revision = self.revision;
         std::thread::Builder::new()
             .name("Spotlight chat restore".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let load = || -> Result<Option<SpotlightSavedChat>> {
                     let json = store.latest_json(&provider, &model)?;
@@ -2027,6 +2035,7 @@ impl Chat {
         let revision = self.revision;
         if let Err(error) = std::thread::Builder::new()
             .name("Spotlight chat flush".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let _ = queue.push((revision, HistoryReply::Flushed(store.flush().is_ok())));
             })
@@ -2075,6 +2084,7 @@ impl Chat {
         let revision = self.revision;
         std::thread::Builder::new()
             .name("Spotlight history page".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let res = load_history_page(&store, start).map_err(|_| ());
                 let _ = queue.push((revision, HistoryReply::Page(res)));
@@ -2103,6 +2113,7 @@ impl Chat {
         let target_id = id.to_owned();
         std::thread::Builder::new()
             .name("Spotlight history delete".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let work = || -> Result<(usize, ChatPage)> {
                     store.flush()?;

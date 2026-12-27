@@ -17,6 +17,23 @@ struct CameraBuffers {
     columns: Vec<Column>,
 }
 
+impl CameraBuffers {
+    fn release(&mut self) {
+        if self.blur_scratch.capacity() > 0 {
+            self.blur_scratch.clear();
+            self.blur_scratch.shrink_to_fit();
+        }
+        if self.blur_out.capacity() > 0 {
+            self.blur_out.clear();
+            self.blur_out.shrink_to_fit();
+        }
+        if self.columns.capacity() > 0 {
+            self.columns.clear();
+            self.columns.shrink_to_fit();
+        }
+    }
+}
+
 static CAMERA_ICONS: std::sync::OnceLock<GrayImage> = std::sync::OnceLock::new();
 
 fn camera_icons() -> Result<&'static GrayImage> {
@@ -126,6 +143,7 @@ fn paint_surface(
         pose.zoom *= 1.0 + (1.0 - press_scale) * 0.6;
         return paint_image(&mut canvas.target, buffers, image, (height, pose));
     }
+    buffers.release();
     if glass {
         canvas.glass_box(
             [0.0, 0.0, 488.0, height],
@@ -614,6 +632,8 @@ mod tests {
         assert_eq!(caps(&buffers), first);
         assert_eq!(image.get_pixel(0, 0).0, [0; 4]);
         assert_eq!(&image.get_pixel(244, 138).0[..3], &[225, 19, 5]);
+        buffers.release();
+        assert_eq!(caps(&buffers), (0, 0, 0));
         Ok(())
     }
 }

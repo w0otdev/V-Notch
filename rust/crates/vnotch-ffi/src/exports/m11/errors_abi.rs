@@ -8,7 +8,7 @@ struct Request {
     detail: Option<String>,
 }
 /// Converts an engine failure to a typed, localized descriptor.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_translation_describe_error(
     json: *const u8,
     len: u32,

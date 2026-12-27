@@ -101,9 +101,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=VNOTCH_PRODUCT_VERSION");
 
     let filtered = collect_filtered_locales(&locales_dir);
-    let locales_out = out_dir.join("uninstall_locales.json");
-    let serialized = serde_json::to_vec(&filtered).unwrap_or_else(|_| b"{}".to_vec());
-    fs::write(&locales_out, serialized)?;
+    let locales_out = out_dir.join("uninstall_locales.rs");
+    fs::write(&locales_out, generate_locales_rs(&filtered))?;
 
     let meta = resolve_version_meta("V-Notch Uninstaller", "uninstall", "uninstall.exe");
     let version_bytes = build_version_info(&meta)?;
@@ -146,6 +145,67 @@ fn filter_locale_map(map: &Map<String, Value>) -> BTreeMap<String, String> {
             out.insert(key.to_owned(), val.clone());
         }
     }
+    out
+}
+
+type LocaleSpanRow = [(u16, u16); 16];
+
+fn pack_locale_blob(
+    catalog: &BTreeMap<String, BTreeMap<String, String>>,
+) -> (String, Vec<(&str, LocaleSpanRow)>) {
+    let mut blob = String::with_capacity(14_336);
+    let mut offsets: BTreeMap<String, (u16, u16)> = BTreeMap::new();
+    let mut table: Vec<(&str, LocaleSpanRow)> = Vec::with_capacity(catalog.len());
+    for (lang, entries) in catalog {
+        let mut row = [(0_u16, 0_u16); 16];
+        for (slot, &key) in row.iter_mut().zip(UNINSTALLER_KEYS.iter()) {
+            let Some(val) = entries.get(key) else {
+                continue;
+            };
+            let Ok(len) = u16::try_from(val.len()) else {
+                continue;
+            };
+            if let Some(&existing) = offsets.get(val) {
+                *slot = existing;
+            } else if let Ok(off) = u16::try_from(blob.len()) {
+                blob.push_str(val);
+                offsets.insert(val.clone(), (off, len));
+                *slot = (off, len);
+            }
+        }
+        table.push((lang.as_str(), row));
+    }
+    (blob, table)
+}
+
+fn generate_locales_rs(catalog: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+    use std::fmt::Write as _;
+
+    let (blob, table) = pack_locale_blob(catalog);
+    let mut out = String::with_capacity(blob.len() + 4096);
+    let _ = writeln!(
+        out,
+        "const UNINSTALLER_KEYS: [&str; {}] = [",
+        UNINSTALLER_KEYS.len()
+    );
+    for key in UNINSTALLER_KEYS {
+        let _ = writeln!(out, "    {key:?},");
+    }
+    out.push_str("];\n\n");
+    let _ = writeln!(out, "const UNINSTALL_LOCALE_BLOB: &str = {blob:?};\n");
+    let _ = writeln!(
+        out,
+        "const UNINSTALL_LOCALES: &[(&str, [(u16, u16); {}])] = &[",
+        UNINSTALLER_KEYS.len()
+    );
+    for (lang, row) in table {
+        let _ = write!(out, "    ({lang:?}, [");
+        for (off, len) in row {
+            let _ = write!(out, "({off}, {len}), ");
+        }
+        out.push_str("]),\n");
+    }
+    out.push_str("];\n");
     out
 }
 

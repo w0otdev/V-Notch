@@ -134,10 +134,16 @@ foreach ($modelRel in @(
     Copy-FileStrict -SourcePath (Join-Path $Root $modelRel) -DestinationPath (Join-Path $OutputDirectory $modelRel)
 }
 
-# 6. Optional runtime assets (fonts, translation metadata/licenses, click SFX).
-$fontSrc = Join-Path $Root 'Fonts/SF-Pro-Rounded-Heavy.otf'
-if (Test-Path -LiteralPath $fontSrc -PathType Leaf) {
-    Copy-FileStrict -SourcePath $fontSrc -DestinationPath (Join-Path $OutputDirectory 'Fonts/SF-Pro-Rounded-Heavy.otf')
+# 6. Optional runtime assets (translation metadata/licenses, click SFX).
+# Note: Fonts/SF-Pro-Rounded-Heavy.otf is embedded into V-Notch.exe via include_bytes! (text.rs);
+# remove any stale copy from previous staging runs.
+$staleFont = Join-Path $OutputDirectory 'Fonts/SF-Pro-Rounded-Heavy.otf'
+if (Test-Path -LiteralPath $staleFont -PathType Leaf) {
+    Remove-Item -LiteralPath $staleFont -Force
+    $staleFontDir = Split-Path -Parent $staleFont
+    if ((Test-Path -LiteralPath $staleFontDir -PathType Container) -and @(Get-ChildItem -LiteralPath $staleFontDir -Force).Count -eq 0) {
+        Remove-Item -LiteralPath $staleFontDir -Force
+    }
 }
 
 $translationAssetsSrc = Join-Path $Root 'Assets/Translation'

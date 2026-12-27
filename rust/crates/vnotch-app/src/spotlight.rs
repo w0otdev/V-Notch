@@ -655,6 +655,9 @@ impl Spotlight {
         self.model.search.generation = generation;
         self.surface = None;
         chat_view::clear_label_cache();
+        solid_icons::trim_caches();
+        self.ai.shrink_scratch();
+        crate::shell_icon_cache::trim_idle(24);
         vnotch_rust::sys::memory::trim_working_set_debounced();
         self.schedule_ai_transcript_release();
         self.events.push_back(Event::Closed);

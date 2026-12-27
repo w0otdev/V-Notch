@@ -72,6 +72,36 @@ fn validate_delta_layout(
     })
 }
 
+fn copy_changed_rows_contiguous(
+    source: &[u8],
+    destination: &mut [u8],
+    row_bytes: usize,
+    height: usize,
+) -> ChangedRowsSpan {
+    let total = height * row_bytes;
+    let src_rows = source[..total].chunks_exact(row_bytes);
+    let dst_rows = destination[..total].chunks_exact(row_bytes);
+    let Some(top) = src_rows
+        .clone()
+        .zip(dst_rows.clone())
+        .position(|(s, d)| s != d)
+    else {
+        return ChangedRowsSpan::default();
+    };
+    let bottom = src_rows
+        .zip(dst_rows)
+        .skip(top + 1)
+        .rposition(|(s, d)| s != d)
+        .map_or(top + 1, |rel| top + 2 + rel);
+    let start = top * row_bytes;
+    let end = bottom * row_bytes;
+    destination[start..end].copy_from_slice(&source[start..end]);
+    ChangedRowsSpan {
+        top: i32::try_from(top).unwrap_or(i32::MAX),
+        bottom: i32::try_from(bottom).unwrap_or(i32::MAX),
+    }
+}
+
 /// Finds the minimal dirty row span `[top, bottom)` between `source` and `destination`,
 /// copies only that span into `destination`, and returns `(top, bottom)`.
 ///
@@ -86,6 +116,15 @@ pub fn copy_changed_rows(
     if layout.row_bytes == 0 || layout.height == 0 {
         return Ok(ChangedRowsSpan::default());
     }
+    if layout.src_stride == layout.row_bytes && layout.dst_stride == layout.row_bytes {
+        return Ok(copy_changed_rows_contiguous(
+            source,
+            destination,
+            layout.row_bytes,
+            layout.height,
+        ));
+    }
+
     let rows_differ = |y: usize| -> bool {
         let s_off = y * layout.src_stride;
         let d_off = y * layout.dst_stride;
@@ -100,17 +139,11 @@ pub fn copy_changed_rows(
         .find(|&y| rows_differ(y))
         .map_or(top + 1, |y| y + 1);
 
-    if layout.src_stride == layout.dst_stride && layout.src_stride == layout.row_bytes {
-        let start = top * layout.row_bytes;
-        let end = bottom * layout.row_bytes;
-        destination[start..end].copy_from_slice(&source[start..end]);
-    } else {
-        for y in top..bottom {
-            let s_off = y * layout.src_stride;
-            let d_off = y * layout.dst_stride;
-            destination[d_off..d_off + layout.row_bytes]
-                .copy_from_slice(&source[s_off..s_off + layout.row_bytes]);
-        }
+    for y in top..bottom {
+        let s_off = y * layout.src_stride;
+        let d_off = y * layout.dst_stride;
+        destination[d_off..d_off + layout.row_bytes]
+            .copy_from_slice(&source[s_off..s_off + layout.row_bytes]);
     }
 
     Ok(ChangedRowsSpan {

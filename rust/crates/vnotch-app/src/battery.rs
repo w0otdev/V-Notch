@@ -229,6 +229,7 @@ impl Worker {
         let device = source.to_owned();
         std::thread::Builder::new()
             .name("preview-battery".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let host = PowerBtMonitorHost::default();
                 let mut last = None;

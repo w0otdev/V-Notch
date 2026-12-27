@@ -163,6 +163,7 @@ impl Worker {
         let (send, results) = bounded(1);
         std::thread::Builder::new()
             .name("MainView system monitor".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let mut state = SystemMonitorState::default();
                 let mut installed = 0;

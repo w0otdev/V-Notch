@@ -9,7 +9,7 @@ use vnotch_core::security::launcher::{UrlPrefixClass, validate_url};
 use vnotch_core::spotlight::SpotlightResultKind;
 
 /// Returns valid/reveal/elevate/copy/confirmation capability bits for an item.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_capabilities(
     target: *const u8,
     len: u32,
@@ -25,7 +25,7 @@ pub extern "system" fn vn_launcher_capabilities(
 }
 
 /// Elevates a validated file-backed item; cancellation is reported separately.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_elevate(
     target: *const u8,
     len: u32,
@@ -45,7 +45,7 @@ pub extern "system" fn vn_launcher_elevate(
 }
 
 /// Opens an allowlisted URL, respecting external-link consent except for local settings.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_open_url(
     target: *const u8,
     len: u32,
@@ -65,7 +65,7 @@ pub extern "system" fn vn_launcher_open_url(
 }
 
 /// Returns the native allowlisted catalog for localized UI presentation.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_catalog(out: *mut crate::abi::VnOwnedBytes) -> i32 {
     use crate::abi::VnOwnedBytes;
     ffi_guard(|| {

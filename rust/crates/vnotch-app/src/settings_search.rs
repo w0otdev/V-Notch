@@ -477,6 +477,7 @@ impl Index {
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::Builder::new()
             .name("settings-search".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let locale = LocaleService::new(&[]);
                 locale.set_language(&language);

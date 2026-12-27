@@ -144,6 +144,46 @@ struct AgentMove {
 }
 
 static AGENT_MOVES: LazyLock<[AgentMove; 14]> = LazyLock::new(build_agent_moves);
+static REF_RADIUS_SCALE: LazyLock<f64> = LazyLock::new(|| (REFERENCE_SIZE / 300.0).powf(0.6));
+static COMPOSING_ANGLE_SC: LazyLock<[(f64, f64); 20]> = LazyLock::new(|| {
+    let mut arr = [(0.0f64, 0.0f64); 20];
+    for (k, slot) in arr.iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "Dot index 0..20 fits in f64")]
+        let angle = (k as f64) / 20.0 * std::f64::consts::TAU;
+        *slot = angle.sin_cos();
+    }
+    arr
+});
+static COMPOSING_LANE_SC: LazyLock<[(f64, f64); 10]> = LazyLock::new(|| {
+    let mut arr = [(0.0f64, 0.0f64); 10];
+    for (lane, slot) in arr.iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "Lane index 0..10 fits in f64")]
+        let angle = (lane as f64) * 0.22;
+        *slot = angle.sin_cos();
+    }
+    arr
+});
+static COMPOSING_CORE_UNIT: LazyLock<[Vec3; 8]> = LazyLock::new(|| {
+    let mut pts = [Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    }; 8];
+    let golden = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
+    for (i, slot) in pts.iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "Index 0..8 fits in f64")]
+        let fi = i as f64;
+        let y = 1.0 - 2.0 * (fi + 0.5) / 8.0;
+        let radial = (1.0 - y * y).sqrt();
+        let (sin_a, cos_a) = (fi * golden).sin_cos();
+        *slot = Vec3 {
+            x: radial * cos_a,
+            y,
+            z: radial * sin_a,
+        };
+    }
+    pts
+});
 
 fn build_solve_points() -> [Vec3; 152] {
     let mut points = [Vec3 {
@@ -241,12 +281,15 @@ struct Projection {
 }
 
 impl Projection {
+    #[inline]
     fn new(yaw: f64, center: f64, tilt: f64, scale: f64) -> Self {
+        let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        let (sin_tilt, cos_tilt) = tilt.sin_cos();
         Self {
-            sin_yaw: yaw.sin(),
-            cos_yaw: yaw.cos(),
-            sin_tilt: tilt.sin(),
-            cos_tilt: tilt.cos(),
+            sin_yaw,
+            cos_yaw,
+            sin_tilt,
+            cos_tilt,
             center,
             scale,
         }
@@ -394,38 +437,66 @@ fn write_composing(dots: &mut [OrbDot], size: f64, t: f64) -> Result<usize, VnCo
     let scale = (size / 300.0).powf(0.6);
     let projection = Projection::new(0.0, size / 2.0, 0.3, 1.0);
     write_composing_core(&projection, radius, scale, &mut dots[..8]);
+    let (tilt_sin, tilt_cos) = 0.55f64.sin_cos();
+    let angle_sc = &*COMPOSING_ANGLE_SC;
+    let lane_sc = &*COMPOSING_LANE_SC;
+    let mut wave3_sc = [(0.0f64, 0.0f64); 20];
+    let mut fifth_harm = [0.0f64; 20];
+    for k in 0..20usize {
+        #[allow(clippy::cast_precision_loss, reason = "Dot index 0..20 fits in f64")]
+        let angle = (k as f64) / 20.0 * std::f64::consts::TAU;
+        wave3_sc[k] = (angle * 3.0 - t * 1.7).sin_cos();
+        fifth_harm[k] = 0.07 * (angle * 5.0 + t * 1.1).sin();
+    }
+    let waves = ComposingWaves {
+        angle_sc,
+        wave3_sc: &wave3_sc,
+        fifth_harm: &fifth_harm,
+    };
     let mut count = 8usize;
-    let (tilt_cos, tilt_sin) = (0.55f64.cos(), 0.55f64.sin());
-    for lane in 0..10usize {
-        write_composing_lane(
-            &projection,
+    for (lane, &lane_trig) in lane_sc.iter().enumerate() {
+        let lane_cfg = ComposingLaneCfg {
             lane,
-            (radius, scale, t, tilt_cos, tilt_sin),
-            &mut dots[count..count + 20],
-        );
+            radius,
+            scale,
+            tilt_cos,
+            tilt_sin,
+            lane_trig,
+        };
+        write_composing_lane(&projection, lane_cfg, waves, &mut dots[count..count + 20]);
         count += 20;
     }
     Ok(count)
 }
 
+#[derive(Clone, Copy)]
+struct ComposingLaneCfg {
+    lane: usize,
+    radius: f64,
+    scale: f64,
+    tilt_cos: f64,
+    tilt_sin: f64,
+    lane_trig: (f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct ComposingWaves<'a> {
+    angle_sc: &'a [(f64, f64); 20],
+    wave3_sc: &'a [(f64, f64); 20],
+    fifth_harm: &'a [f64; 20],
+}
+
 fn write_composing_core(projection: &Projection, radius: f64, scale: f64, dst: &mut [OrbDot]) {
-    for (i, slot) in dst.iter_mut().enumerate() {
-        #[allow(clippy::cast_precision_loss, reason = "Index 0..8 fits in f64")]
-        let fi = i as f64;
-        let y = 1.0 - 2.0 * (fi + 0.5) / 8.0;
-        let radial = (1.0 - y * y).sqrt();
-        let angle = fi * std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
-        let (px, py, pz) = projection.project(
-            radial * angle.cos() * radius,
-            y * radius,
-            radial * angle.sin() * radius,
-        );
-        let depth = f64::midpoint(pz / radius, 1.0);
+    let inv_radius = 1.0 / radius;
+    let dot_r = (0.8 * scale).max(0.3);
+    for (pt, slot) in COMPOSING_CORE_UNIT.iter().zip(dst.iter_mut()) {
+        let (px, py, pz) = projection.project(pt.x * radius, pt.y * radius, pt.z * radius);
+        let depth = f64::midpoint(pz * inv_radius, 1.0);
         *slot = OrbDot {
             x: px,
             y: py,
             z: pz,
-            radius: (0.8 * scale).max(0.3),
+            radius: dot_r,
             ink: 0.78,
             alpha: 0.1 + 0.22 * depth,
         };
@@ -434,35 +505,37 @@ fn write_composing_core(projection: &Projection, radius: f64, scale: f64, dst: &
 
 fn write_composing_lane(
     projection: &Projection,
-    lane: usize,
-    params: (f64, f64, f64, f64, f64),
+    cfg: ComposingLaneCfg,
+    waves: ComposingWaves<'_>,
     dst: &mut [OrbDot],
 ) {
-    let (radius, scale, t, tilt_cos, tilt_sin) = params;
+    let (sin_lane, cos_lane) = cfg.lane_trig;
     #[allow(clippy::cast_precision_loss, reason = "Lane index 0..10 fits in f64")]
-    let fl = lane as f64;
+    let fl = cfg.lane as f64;
     let lane_offset = (fl - 4.5) * 0.075;
     let edge = (fl - 4.5).abs() / 4.5;
+    let radius_mult = 1.073 * (1.0 - 0.25 * edge) * cfg.scale;
+    let ink_base = 0.52 + 0.18 * edge;
+    let inv_radius = 1.0 / cfg.radius;
     for (k, slot) in dst.iter_mut().enumerate() {
-        #[allow(clippy::cast_precision_loss, reason = "Dot index 0..20 fits in f64")]
-        let angle = (k as f64) / 20.0 * std::f64::consts::TAU;
-        let wobble =
-            0.16 * (angle * 3.0 - t * 1.7 + fl * 0.22).sin() + 0.07 * (angle * 5.0 + t * 1.1).sin();
+        let (sin_a, cos_a) = waves.angle_sc[k];
+        let (sin_w3, cos_w3) = waves.wave3_sc[k];
+        let wobble = 0.16 * (sin_w3 * cos_lane + cos_w3 * sin_lane) + waves.fifth_harm[k];
         let offset = lane_offset + wobble;
         let (x, y, z) = (
-            angle.cos(),
-            tilt_cos * angle.sin() - tilt_sin * offset,
-            tilt_sin * angle.sin() + tilt_cos * offset,
+            cos_a,
+            cfg.tilt_cos * sin_a - cfg.tilt_sin * offset,
+            cfg.tilt_sin * sin_a + cfg.tilt_cos * offset,
         );
-        let factor = radius / (x * x + y * y + z * z).sqrt();
+        let factor = cfg.radius / (x * x + y * y + z * z).sqrt();
         let (px, py, pz) = projection.project(x * factor, y * factor, z * factor);
-        let depth = f64::midpoint(pz / radius, 1.0);
+        let depth = f64::midpoint(pz * inv_radius, 1.0);
         *slot = OrbDot {
             x: px,
             y: py,
             z: pz,
-            radius: ((1.1 + 1.7 * depth) * 1.073 * (1.0 - 0.25 * edge) * scale).max(0.3),
-            ink: 0.52 - 0.44 * depth + 0.18 * edge,
+            radius: ((1.1 + 1.7 * depth) * radius_mult).max(0.3),
+            ink: ink_base - 0.44 * depth,
             alpha: 0.4 + 0.6 * depth,
         };
     }
@@ -559,7 +632,7 @@ fn write_agent_frame(
 fn write_agent_searching(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreError> {
     let dot_radius = mix_preset(1.75, 1.15);
     let (rings, longitudes) = lattice_counts(0.105, 0.42, 17.0, 44.0);
-    let radius_scale = (REFERENCE_SIZE / 300.0).powf(0.6);
+    let radius_scale = *REF_RADIUS_SCALE;
     let proj = Projection::new(
         t * 0.5,
         REFERENCE_SIZE / 2.0,
@@ -599,16 +672,15 @@ fn fill_searching_ring(
 ) -> usize {
     #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
     let lon_count_f = dst.len() as f64;
+    let phase_shift = timing.0 * 0.5 - timing.1;
     for (j, slot) in dst.iter_mut().enumerate() {
         #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
         let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
-        let (px, py, pz) = render
-            .0
-            .project(lat.1 * lon.cos(), lat.0, lat.1 * lon.sin());
+        let (sin_lon, cos_lon) = lon.sin_cos();
+        let (px, py, pz) = render.0.project(lat.1 * cos_lon, lat.0, lat.1 * sin_lon);
         let depth = f64::midpoint(pz, 1.0);
-        let delta = (lon + timing.0 * 0.5 - timing.1)
-            .sin()
-            .atan2((lon + timing.0 * 0.5 - timing.1).cos());
+        let (sin_d, cos_d) = (lon + phase_shift).sin_cos();
+        let delta = sin_d.atan2(cos_d);
         let boost = (-delta * delta / 0.18).exp() * pz.max(0.0);
         *slot = OrbDot {
             x: px,
@@ -633,7 +705,7 @@ fn lattice_counts(lo: f64, hi: f64, base_rings: f64, base_lons: f64) -> (usize, 
 fn write_agent_listening(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreError> {
     let dot_radius = mix_preset(1.6, 1.0);
     let (rings, longitudes) = lattice_counts(0.105, 0.341, 15.0, 40.0);
-    let (radius, radius_scale) = (REFERENCE_SIZE * 0.437, (REFERENCE_SIZE / 300.0).powf(0.6));
+    let (radius, radius_scale) = (REFERENCE_SIZE * 0.437, *REF_RADIUS_SCALE);
     let proj = Projection::new(t * 0.18, REFERENCE_SIZE / 2.0, 0.38, 1.0);
     let mut count = 0usize;
     #[allow(
@@ -669,33 +741,75 @@ fn fill_listening_ring(
 ) -> usize {
     #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
     let lon_count_f = dst.len() as f64;
+    let ring_r = geom.1 * geom.2;
+    let ring_y = geom.0 * geom.2;
+    let inv_radius = 1.0 / render.1;
+    let radius_mult = render.2 * (1.0 + 0.4 * crest) * render.3;
+    let ink_base = 0.66 - 0.1 * crest;
     for (j, slot) in dst.iter_mut().enumerate() {
         #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
         let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
-        let (px, py, pz) = render.0.project(
-            geom.1 * lon.cos() * geom.2,
-            geom.0 * geom.2,
-            geom.1 * lon.sin() * geom.2,
-        );
-        let depth = f64::midpoint(pz / render.1, 1.0);
+        let (sin_lon, cos_lon) = lon.sin_cos();
+        let (px, py, pz) = render.0.project(ring_r * cos_lon, ring_y, ring_r * sin_lon);
+        let depth = f64::midpoint(pz * inv_radius, 1.0);
         *slot = OrbDot {
             x: px,
             y: py,
             z: pz,
-            radius: ((0.6 + 1.7 * depth) * render.2 * (1.0 + 0.4 * crest) * render.3).max(0.3),
-            ink: 0.66 - 0.56 * depth - 0.1 * crest,
+            radius: ((0.6 + 1.7 * depth) * radius_mult).max(0.3),
+            ink: ink_base - 0.56 * depth,
             alpha: 1.0,
         };
     }
     dst.len()
 }
 
-fn write_agent_solving(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreError> {
+#[derive(Clone, Copy)]
+struct PreparedAgentMove {
+    axis: u8,
+    is_active: bool,
+    low: f64,
+    high: f64,
+    sin_a: f64,
+    cos_a: f64,
+}
+
+fn prepare_agent_moves(t: f64) -> ([PreparedAgentMove; 14], usize) {
     let moves = &*AGENT_MOVES;
     let (amounts, active) = compute_agent_solve_amounts(moves.len(), t);
+    let mut prepared = [PreparedAgentMove {
+        axis: 0,
+        is_active: false,
+        low: 0.0,
+        high: 0.0,
+        sin_a: 0.0,
+        cos_a: 1.0,
+    }; 14];
+    let mut prep_len = 0usize;
+    for (i, mv) in moves.iter().enumerate() {
+        if amounts[i] > 0.0 {
+            let (sin_a, cos_a) = (mv.angle * amounts[i]).sin_cos();
+            prepared[prep_len] = PreparedAgentMove {
+                axis: mv.axis,
+                is_active: active == Some(i),
+                low: mv.low,
+                high: mv.high,
+                sin_a,
+                cos_a,
+            };
+            prep_len += 1;
+        }
+    }
+    (prepared, prep_len)
+}
+
+fn write_agent_solving(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreError> {
+    let (prepared, prep_len) = prepare_agent_moves(t);
+    let active_moves = &prepared[..prep_len];
+
     let dot_radius = mix_preset(1.9, 1.05);
     let (rings, longitudes) = lattice_counts(0.088, 0.35, 15.0, 40.0);
-    let radius_scale = (REFERENCE_SIZE / 300.0).powf(0.6);
+    let radius_scale = *REF_RADIUS_SCALE;
     let proj = Projection::new(
         t * 0.55,
         REFERENCE_SIZE / 2.0,
@@ -720,7 +834,7 @@ fn write_agent_solving(dots: &mut [OrbDot], t: f64) -> Result<usize, VnCoreError
             &mut dots[count..count + lon_count],
             (sin_lat, cos_lat),
             (&proj, dot_radius, radius_scale),
-            (&amounts, active),
+            active_moves,
         );
     }
     Ok(count)
@@ -730,20 +844,16 @@ fn fill_solving_ring(
     dst: &mut [OrbDot],
     lat: (f64, f64),
     render: (&Projection, f64, f64),
-    solve: (&[f64; 14], Option<usize>),
+    prepared_moves: &[PreparedAgentMove],
 ) -> usize {
-    let moves = &*AGENT_MOVES;
     #[allow(clippy::cast_precision_loss, reason = "Longitude count fits in f64")]
     let lon_count_f = dst.len() as f64;
     for (j, slot) in dst.iter_mut().enumerate() {
         #[allow(clippy::cast_precision_loss, reason = "j fits in f64")]
         let lon = (j as f64) / lon_count_f * std::f64::consts::TAU;
-        let (sx, sy, sz, in_act) = apply_agent_moves(
-            (lat.1 * lon.cos(), lat.0, lat.1 * lon.sin()),
-            moves,
-            solve.0,
-            solve.1,
-        );
+        let (sin_lon, cos_lon) = lon.sin_cos();
+        let (sx, sy, sz, in_act) =
+            apply_prepared_moves((lat.1 * cos_lon, lat.0, lat.1 * sin_lon), prepared_moves);
         let (px, py, pz) = render.0.project(sx, sy, sz);
         let depth = f64::midpoint(pz, 1.0);
         *slot = OrbDot {
@@ -793,18 +903,13 @@ fn compute_agent_solve_amounts(move_count: usize, t: f64) -> ([f64; 14], Option<
 }
 
 #[inline]
-fn apply_agent_moves(
+fn apply_prepared_moves(
     pos: (f64, f64, f64),
-    moves: &[AgentMove; 14],
-    amounts: &[f64; 14],
-    active: Option<usize>,
+    moves: &[PreparedAgentMove],
 ) -> (f64, f64, f64, bool) {
     let (mut x, mut y, mut z) = pos;
     let mut in_active = false;
-    for (i, mv) in moves.iter().enumerate() {
-        if amounts[i] <= 0.0 {
-            continue;
-        }
+    for mv in moves {
         let coord = match mv.axis {
             0 => x,
             1 => y,
@@ -813,12 +918,11 @@ fn apply_agent_moves(
         if coord < mv.low || coord >= mv.high {
             continue;
         }
-        in_active |= active == Some(i);
-        let (sin_a, cos_a) = (mv.angle * amounts[i]).sin_cos();
+        in_active |= mv.is_active;
         match mv.axis {
-            0 => (y, z) = (y * cos_a - z * sin_a, y * sin_a + z * cos_a),
-            1 => (x, z) = (x * cos_a + z * sin_a, -x * sin_a + z * cos_a),
-            _ => (x, y) = (x * cos_a - y * sin_a, x * sin_a + y * cos_a),
+            0 => (y, z) = (y * mv.cos_a - z * mv.sin_a, y * mv.sin_a + z * mv.cos_a),
+            1 => (x, z) = (x * mv.cos_a + z * mv.sin_a, -x * mv.sin_a + z * mv.cos_a),
+            _ => (x, y) = (x * mv.cos_a - y * mv.sin_a, x * mv.sin_a + y * mv.cos_a),
         }
     }
     (x, y, z, in_active)

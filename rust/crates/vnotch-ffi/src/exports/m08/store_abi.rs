@@ -108,7 +108,7 @@ pub(super) fn write_owned(out: *mut VnOwnedBytes, bytes: Vec<u8>) -> Result<(), 
 }
 
 /// Opens a persistent clipboard store handle (`vn_clipboard_store_open`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness, alignment, and UTF-8 inside ffi_guard"
@@ -136,7 +136,7 @@ pub extern "system" fn vn_clipboard_store_open(
 }
 
 /// Closes and drains a clipboard store handle (`vn_clipboard_store_close`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_clipboard_store_close(store_handle: i64) -> i32 {
     ffi_guard(|| {
         if !STORE_HANDLES.remove(store_handle) {
@@ -147,7 +147,7 @@ pub extern "system" fn vn_clipboard_store_close(store_handle: i64) -> i32 {
 }
 
 /// Updates runtime clipboard policy knobs (`vn_clipboard_store_set_policy`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer and alignment inside ffi_guard"
@@ -176,7 +176,7 @@ pub struct AbiCaptureRequest {
 }
 
 /// Captures a clipboard item and returns postcard-encoded `ClipboardImportResult` (`vn_clipboard_store_capture`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointers, lengths, and output alignment inside ffi_guard"
@@ -209,7 +209,7 @@ pub extern "system" fn vn_clipboard_store_capture(
 }
 
 /// Searches the clipboard store with generation preemption (`vn_clipboard_store_search`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointers, alignment, and UTF-8 inside ffi_guard"
@@ -246,7 +246,7 @@ pub extern "system" fn vn_clipboard_store_search(
 }
 
 /// Hydrates full content or preview pixels for an entry (`vn_clipboard_store_get_content`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointers and alignment inside ffi_guard"
@@ -274,7 +274,7 @@ pub extern "system" fn vn_clipboard_store_get_content(
 }
 
 /// Unlocks or configures the personal clipboard vault (`vn_clipboard_store_unlock`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointers, alignment, and UTF-8 PIN inside ffi_guard"
@@ -311,7 +311,7 @@ pub extern "system" fn vn_clipboard_store_unlock(
 }
 
 /// Locks or resets the personal clipboard vault (`vn_clipboard_store_lock`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_clipboard_store_lock(store_handle: i64, reset_vault: u8) -> i32 {
     ffi_guard(|| {
         let host = STORE_HANDLES
@@ -322,7 +322,7 @@ pub extern "system" fn vn_clipboard_store_lock(store_handle: i64, reset_vault: u
 }
 
 /// Materializes, releases, or retains export staging paths (`vn_clipboard_store_export`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointers, alignment, and postcard buffers inside ffi_guard"
@@ -354,7 +354,7 @@ pub extern "system" fn vn_clipboard_store_export(
 }
 
 /// Deletes entries or clears unpinned public history (`vn_clipboard_store_delete`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UUID slice pointer and count inside ffi_guard"
@@ -375,7 +375,7 @@ pub extern "system" fn vn_clipboard_store_delete(
 }
 
 /// Runs expired entry pruning and stale >1h export lease cleanup (`vn_clipboard_store_prune`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_clipboard_store_prune(
     store_handle: i64,
     now_utc_ticks: i64,
@@ -392,7 +392,7 @@ pub extern "system" fn vn_clipboard_store_prune(
 }
 
 /// Updates pin/archive/personal/label/category/policy state (`vn_clipboard_store_update`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointers, alignment, and postcard buffers inside ffi_guard"
@@ -422,7 +422,7 @@ pub extern "system" fn vn_clipboard_store_update(
 }
 
 /// Resolves drop/paste formats with SSRF, device-path, and size validation (`vn_clipboard_store_drop_resolve`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates all UTF-8 slices, raw buffers, and output alignment inside ffi_guard"
@@ -472,7 +472,7 @@ fn resolve_drop_from_pod(
 }
 
 /// Evaluates stateless clipboard selection operations (`vn_clipboard_selection_eval`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request/response pointers and index buffers inside ffi_guard"
@@ -595,7 +595,7 @@ fn eval_selection_index_op(pod: &VnClipboardSelectionReq) -> Result<i32, VnStatu
 }
 
 /// Evaluates stateless tray reconcile/age-bucket/card presentation (`vn_clipboard_tray_eval`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request/response pointers and slice bounds inside ffi_guard"
@@ -701,7 +701,7 @@ fn copy_trunc_utf8<const N: usize>(src: &str, dst: &mut [u8; N], out_len: &mut u
 }
 
 /// Evaluates stateless category drag-reorder math (`vn_clipboard_category_reorder_eval`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request/response pointers inside ffi_guard"
@@ -771,7 +771,7 @@ fn eval_ghost_pod(pod: &VnClipboardCategoryReorderReq, resp: &mut VnClipboardCat
 }
 
 /// Evaluates stateless category/card scroll animation physics (`vn_clipboard_scroll_eval`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request/response pointers inside ffi_guard"
@@ -824,7 +824,7 @@ fn eval_scroll_pod(pod: &VnClipboardScrollReq) -> Result<VnClipboardScrollResp, 
 }
 
 /// Parses CSS color strings (`#hex`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)`) into packed ARGB.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 pointer, byte length, and aligned output pointers inside ffi_guard"
@@ -891,7 +891,7 @@ fn eval_drop_category_pod(pod: &VnClipboardDropEvalReq) -> Result<bool, VnStatus
 }
 
 /// Evaluates drag-drop target category & local-path validity (`vn_clipboard_eval_drop_category_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request pointer, UTF-8/postcard buffers, and output pointer inside ffi_guard"
@@ -909,7 +909,7 @@ pub extern "system" fn vn_clipboard_eval_drop_category_v2(
 }
 
 /// Matches UTF-8 source app/executable to a tray icon kind (`vn_tray_icons_match_source_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request pointer, UTF-8 slices, and output pointers inside ffi_guard"
@@ -934,7 +934,7 @@ pub extern "system" fn vn_tray_icons_match_source_v2(
 }
 
 /// Matches a UTF-8 file extension to a tray icon kind (`vn_tray_icons_match_extension_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates UTF-8 extension slice and output pointers inside ffi_guard"
@@ -958,7 +958,7 @@ pub extern "system" fn vn_tray_icons_match_extension_v2(
 }
 
 /// Maps a `ClipboardKind` discriminator to its tray app icon kind (`vn_tray_icons_for_clipboard_kind_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates output pointer nullness and alignment inside ffi_guard"
@@ -971,7 +971,7 @@ pub extern "system" fn vn_tray_icons_for_clipboard_kind_v2(
 }
 
 /// Computes color sector endpoints (`vn_tray_icons_compute_color_sector_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates request and output pointers inside ffi_guard"

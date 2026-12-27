@@ -1095,7 +1095,7 @@ fn from_core_particle(p: DustParticle) -> VnDustParticleV2 {
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_dust_init_v2(
     io_req: *mut VnDustInitRequest,
     particles: *mut VnDustParticleV2,
@@ -1203,7 +1203,7 @@ fn step_dust_v2_slice(req: &mut VnDustStepRequest, dst: &mut [VnDustParticleV2])
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_dust_step_frame_v2(
     io_req: *mut VnDustStepRequest,
     particles: *mut VnDustParticleV2,
@@ -1268,7 +1268,7 @@ fn validate_dust_raster_surface(
 ///
 /// # Safety
 /// `req`, `req.pixel_buffer`, and `particles` must point to valid aligned memory for the call duration.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_dust_rasterize_pbgra32_v2(
     req: *const VnDustRasterizeRequest,
     particles: *const VnDustParticleV2,
@@ -1303,7 +1303,7 @@ pub unsafe extern "system" fn vn_dust_rasterize_pbgra32_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_progress_spring_step_v2(
     io_state: *mut VnProgressSpringStateV2,
     target_ratio: f64,
@@ -1341,7 +1341,7 @@ pub unsafe extern "system" fn vn_progress_spring_step_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_animation_compute_category_pill_motion_v2(
     req: *const VnCategoryPillMotionRequest,
     out_motion: *mut VnCategoryPillMotionOutV2,
@@ -1383,7 +1383,7 @@ pub unsafe extern "system" fn vn_animation_compute_category_pill_motion_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_damped_spring_build_segments_v2(
     req: *const VnDampedSpringRequest,
     out_coefficients: *mut f64,
@@ -1404,7 +1404,7 @@ pub unsafe extern "system" fn vn_damped_spring_build_segments_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_animation_compute_volume_hud_state_v2(
     req: *const VnVolumeHudStateRequest,
     out_layout: *mut VnVolumeHudLayoutOutV2,
@@ -1448,7 +1448,7 @@ pub unsafe extern "system" fn vn_animation_compute_volume_hud_state_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_animation_compute_volume_hud_palette_v2(
     req: *const VnVolumeHudPaletteRequest,
     out_argb: *mut u32,
@@ -1483,7 +1483,7 @@ pub unsafe extern "system" fn vn_animation_compute_volume_hud_palette_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_animation_compute_volume_hud_transition_v2(
     req: *const VnVolumeHudTransitionRequest,
     out_params: *mut VnVolumeHudTransitionOutV2,
@@ -1525,7 +1525,7 @@ pub unsafe extern "system" fn vn_animation_compute_volume_hud_transition_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_animation_compute_settings_switch_motion_v2(
     req: *const VnSettingsSwitchRequest,
     out_motion: *mut VnSettingsSwitchMotionOutV2,
@@ -1568,7 +1568,7 @@ pub unsafe extern "system" fn vn_animation_compute_settings_switch_motion_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_animation_compute_spotlight_quick_actions_motion_v2(
     req: *const VnSpotlightQuickActionsRequest,
     out_motion: *mut VnQuickActionsSlideMotionOutV2,
@@ -1605,7 +1605,7 @@ pub unsafe extern "system" fn vn_animation_compute_spotlight_quick_actions_motio
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_morph_settings_icon_sample_contour_v2(
     req: *const VnMorphSampleContourRequest,
     out_sampled_xy: *mut f64,
@@ -1656,7 +1656,7 @@ pub unsafe extern "system" fn vn_morph_settings_icon_sample_contour_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_morph_settings_icon_compute_points_v2(
     req: *const VnMorphComputePointsRequest,
     out_xy: *mut f64,
@@ -1721,7 +1721,7 @@ fn validate_morph_compute_request(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_clipboard_motion_stagger_v2(
     req: *const VnClipboardStaggerRequest,
     out_sorted_positions: *mut i32,
@@ -1755,7 +1755,7 @@ pub unsafe extern "system" fn vn_clipboard_motion_stagger_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_clipboard_motion_reflow_v2(
     req: *const VnClipboardReflowRequest,
     out_reflow: *mut VnClipboardReflowOut,
@@ -1795,7 +1795,7 @@ pub unsafe extern "system" fn vn_clipboard_motion_reflow_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_word_clock_format_v2(
     req: *const VnWordClockFormatRequest,
     out_utf8: *mut u8,
@@ -1826,7 +1826,7 @@ pub unsafe extern "system" fn vn_word_clock_format_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_progress_format_time_utf8(
     time_ticks: i64,
     out_utf8: *mut u8,
@@ -1840,7 +1840,7 @@ pub unsafe extern "system" fn vn_progress_format_time_utf8(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_analog_clock_compute_ticks_v2(
     req: *const VnAnalogClockTicksRequest,
     out_segments: *mut VnClockTickSegmentV2,
@@ -1883,7 +1883,7 @@ pub unsafe extern "system" fn vn_analog_clock_compute_ticks_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_elastic_slider_eval_mouse_v2(
     req: *const VnElasticSliderEvalRequest,
     out_eval: *mut VnElasticSliderEvalOut,
@@ -1921,7 +1921,7 @@ pub unsafe extern "system" fn vn_elastic_slider_eval_mouse_v2(
 ///
 /// # Safety
 /// All non-null pointer arguments must be valid for reads/writes of the documented element counts.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_highlighted_text_fill_mask_utf8(
     req: *const VnHighlightMaskRequest,
     out_mask: *mut u8,
@@ -2044,7 +2044,7 @@ fn step_nav_pill_common(
 }
 
 /// Computes volume fill width in DIPs (`vn_animation_compute_volume_fill_width_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -2058,7 +2058,7 @@ pub extern "system" fn vn_animation_compute_volume_fill_width_v2(
 }
 
 /// Computes Volume HUD overscroll spring transform (`vn_animation_compute_volume_overscroll_spring_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -2083,7 +2083,7 @@ pub extern "system" fn vn_animation_compute_volume_overscroll_spring_v2(
 }
 
 /// Advances fluid menu highlight spring (`vn_animation_step_menu_highlight_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_animation_step_menu_highlight_v2(
     io_state: *mut VnNavPillSpringStateV2,
     req: *const VnMenuNavPillStepRequest,
@@ -2094,7 +2094,7 @@ pub extern "system" fn vn_animation_step_menu_highlight_v2(
 }
 
 /// Advances settings navigation pill spring (`vn_animation_step_nav_pill_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_animation_step_nav_pill_v2(
     io_state: *mut VnNavPillSpringStateV2,
     req: *const VnMenuNavPillStepRequest,
@@ -2105,7 +2105,7 @@ pub extern "system" fn vn_animation_step_nav_pill_v2(
 }
 
 /// Advances popup menu surface spring (`vn_animation_step_menu_surface_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -2176,7 +2176,7 @@ fn nav_hover_to_pod(core: NavHoverSpringState) -> VnNavHoverSpringStateV2 {
 }
 
 /// Advances settings navigation hover spring (`vn_animation_step_nav_hover_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -2208,7 +2208,7 @@ pub extern "system" fn vn_animation_step_nav_hover_v2(
 }
 
 /// Advances smooth inertial scroll (`vn_ui_smooth_scroll_step_v2`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "FFI entry validates pointer nullness and alignment inside ffi_guard"
@@ -2268,7 +2268,7 @@ const fn zero_blur_step() -> ProgressiveBlurStep {
 ///
 /// # Safety
 /// `out_steps` must be writable and 8-byte aligned for `out_cap` elements when `out_cap > 0`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_ui_compute_progressive_blur_cascade_v2(
     req: *const VnProgressiveBlurCascadeRequest,
     out_steps: *mut VnProgressiveBlurStepV2,
@@ -2310,7 +2310,7 @@ pub unsafe extern "system" fn vn_ui_compute_progressive_blur_cascade_v2(
 ///
 /// # Safety
 /// `out_radius` must be non-null, 8-byte aligned, and writable.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_analog_clock_calculate_face_radius(
     width: f64,
     height: f64,
@@ -2329,7 +2329,7 @@ pub unsafe extern "system" fn vn_analog_clock_calculate_face_radius(
 ///
 /// # Safety
 /// `req` and `out_angles` must be non-null and naturally aligned.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_analog_clock_compute_hand_angles_v2(
     req: *const VnClockHandAnglesRequest,
     out_angles: *mut VnClockHandAnglesOut,
@@ -2353,7 +2353,7 @@ pub unsafe extern "system" fn vn_analog_clock_compute_hand_angles_v2(
 ///
 /// # Safety
 /// `out_r`, `out_g`, and `out_b` must be non-null and writable.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_animation_compute_update_pulse_rgb(
     elapsed_ms: f64,
     out_r: *mut u8,
@@ -2379,7 +2379,7 @@ pub unsafe extern "system" fn vn_animation_compute_update_pulse_rgb(
 ///
 /// # Safety
 /// `req` and `out_scale` must be non-null and naturally aligned.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_animation_compute_elastic_slider_overscroll_v2(
     req: *const VnElasticSliderOverscrollRequest,
     out_scale: *mut VnElasticSliderOverscrollOut,
@@ -2400,7 +2400,7 @@ pub unsafe extern "system" fn vn_animation_compute_elastic_slider_overscroll_v2(
 ///
 /// # Safety
 /// `req` and `out_metrics` must be non-null and naturally aligned.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_elastic_slider_compute_metrics_v2(
     req: *const VnElasticSliderMetricsRequest,
     out_metrics: *mut VnElasticSliderMetricsOut,
@@ -2425,7 +2425,7 @@ pub unsafe extern "system" fn vn_elastic_slider_compute_metrics_v2(
 ///
 /// # Safety
 /// `req` and `out_layout` must be non-null and naturally aligned.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_elastic_slider_compute_indicator_layout_v2(
     req: *const VnElasticSliderLayoutRequest,
     out_layout: *mut VnElasticSliderLayoutOut,
@@ -2455,7 +2455,7 @@ pub unsafe extern "system" fn vn_elastic_slider_compute_indicator_layout_v2(
 ///
 /// # Safety
 /// `req` and `out_progress` must be non-null and naturally aligned.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_progress_interpolate_ticks_v2(
     req: *const VnProgressInterpolateRequest,
     out_progress: *mut VnProgressInterpolateOut,
@@ -2485,7 +2485,7 @@ pub unsafe extern "system" fn vn_progress_interpolate_ticks_v2(
 ///
 /// # Safety
 /// `out_delay_ms` must be non-null, 4-byte aligned, and writable.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn vn_clipboard_motion_card_delay(
     item_index: i32,
     animated_count: i32,

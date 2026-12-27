@@ -1112,6 +1112,7 @@ impl Layer {
         let worker_ready = Arc::clone(&ready);
         match std::thread::Builder::new()
             .name("Notch desktop overlap".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let obscured = desktop_edge_probe_notch_rect_obscured(handle, rect);
                 worker_ready.store(true, Ordering::Release);

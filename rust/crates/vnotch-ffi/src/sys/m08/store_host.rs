@@ -976,6 +976,7 @@ fn spawn_writer_worker(
     let (done_tx, done_rx) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("vnotch-m08-writer".to_owned())
+        .stack_size(512 * 1024)
         .spawn(move || {
             while let Ok(job) = rx.recv() {
                 let mut guard = store.write();

@@ -500,6 +500,7 @@ impl TranslationEngine {
         let io_shared = Arc::clone(shared);
         let io_thread = thread::Builder::new()
             .name("vnotch-m11-io".to_owned())
+            .stack_size(512 * 1024)
             .spawn(move || run_io_worker(&io_shared, &io_rx))
             .map_err(|e| VnCoreError::Failure(format!("spawn io worker failed: {e}")))?;
         Ok(((ml_tx, io_tx), (ml_thread, io_thread)))

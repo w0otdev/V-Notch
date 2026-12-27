@@ -2215,6 +2215,10 @@ impl Session {
         self.icons.as_ref()
     }
 
+    pub(super) fn trim_idle(&mut self) {
+        self.icons = None;
+    }
+
     pub(super) fn updated(&mut self, hwnd: HWND) -> bool {
         if self.listener.is_none() {
             return false;

@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 static STORES: HandleRegistry<Mutex<Registry>> = HandleRegistry::new();
 
 /// Loads registered model manifests.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_custom_registry_create(path: *const u8, len: u32, out: *mut i64) -> i32 {
     ffi_guard(|| {
         write_out(out, 0)?;
@@ -21,7 +21,7 @@ pub extern "system" fn vn_custom_registry_create(path: *const u8, len: u32, out:
     })
 }
 /// Lists, commits, forgets or rolls back a registry entry.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_custom_registry_command(
     handle: i64,
     json: *const u8,
@@ -40,7 +40,7 @@ pub extern "system" fn vn_custom_registry_command(
     })
 }
 /// Releases the registry handle.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_custom_registry_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if STORES.remove(handle) {

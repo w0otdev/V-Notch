@@ -10,7 +10,7 @@ struct Request {
     order: Vec<String>,
 }
 /// Normalizes persisted metadata for the presentation shell.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Pointer helpers validate buffers inside ffi_guard"
@@ -37,7 +37,7 @@ pub extern "system" fn vn_clipboard_categories(
 }
 
 /// Classifies a label without allocating a JSON request or response.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Pointer helpers validate buffers inside ffi_guard"

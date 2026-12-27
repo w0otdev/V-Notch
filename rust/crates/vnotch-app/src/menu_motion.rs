@@ -412,6 +412,67 @@ mod tests {
         assert_eq!(canvas.target.origin, (10.0, 20.0));
         Ok(())
     }
+
+    #[test]
+    fn span_optimized_glass_pill_and_curved_rim_match_scalar_bit_for_bit() -> crate::Result<()> {
+        let rect = [12.0, 10.0, 110.0, 34.0];
+        let mut font = crate::text::Font::new(120)?;
+        for opacity in [0.65, 1.0] {
+            let mut fast = image::RgbaImage::from_fn(200, 80, |x, y| {
+                Rgba([
+                    u8::try_from((x * 3) % 256).unwrap_or(0),
+                    u8::try_from((y * 5) % 256).unwrap_or(0),
+                    24,
+                    255,
+                ])
+            });
+            let mut reference = fast.clone();
+            let mut fast_canvas = test_canvas(&mut fast, &mut font, (4.0, 3.0), 1.25);
+            fast_canvas.target.opacity = opacity;
+            draw_glass_pill(&mut fast_canvas, rect, 12.0, ([28, 34, 42], 0.85));
+            draw_curved_rim(&mut fast_canvas, rect, (12.0, 1.2), (WHITE, 0.7));
+
+            let mut ref_canvas = test_canvas(&mut reference, &mut font, (4.0, 3.0), 1.25);
+            ref_canvas.target.opacity = opacity;
+            let bounds = physical_bounds(rect, ref_canvas.target.origin, 1.25);
+            let ([x0, y0, x1, y1], _) = clipped_span(&ref_canvas, bounds);
+            let rad = 1.25 * 12.0;
+            let span_y = (bounds[3] - bounds[1]).max(1.0);
+            for row in y0..y1 {
+                let py = f64::from(row) + 0.5;
+                let frac = ((py - bounds[1]) / span_y).clamp(0.0, 1.0);
+                let surface = glass_surface_color([28, 34, 42], frac);
+                let rim_a = glass_rim_alpha(frac) * 0.85;
+                for col in x0..x1 {
+                    let dist = rounded_sdf((f64::from(col) + 0.5, py), bounds, rad);
+                    let outer = (0.5 - dist).clamp(0.0, 1.0);
+                    if outer > 0.0 {
+                        ref_canvas.target.blend((col, row), surface, outer);
+                        let ring = (outer - (0.5 - (dist + 1.25)).clamp(0.0, 1.0)).max(0.0);
+                        if ring > 0.0 && rim_a > 0.0 {
+                            ref_canvas.target.blend((col, row), WHITE, ring * rim_a);
+                        }
+                    }
+                }
+            }
+            for row in y0..y1 {
+                let py = f64::from(row) + 0.5;
+                for col in x0..x1 {
+                    let dist = rounded_sdf((f64::from(col) + 0.5, py), bounds, rad);
+                    let outer = (0.5 - dist).clamp(0.0, 1.0);
+                    if outer > 0.0 {
+                        let inner = (0.5 - (dist + 1.2 * 1.25)).clamp(0.0, 1.0);
+                        let ring = (outer - inner).max(0.0);
+                        if ring > 0.0 {
+                            ref_canvas.target.blend((col, row), WHITE, ring * 0.7);
+                        }
+                    }
+                }
+            }
+            assert_eq!(fast, reference, "mismatch at opacity={opacity}");
+        }
+        Ok(())
+    }
 }
 
 pub fn in_menu_surface((x, y): (f64, f64), (width, height): (f64, f64)) -> bool {
@@ -862,6 +923,44 @@ fn rounded_sdf((px, py): (f64, f64), bounds: [f64; 4], rad: f64) -> f64 {
     }
 }
 
+fn draw_curved_rim_row(
+    canvas: &mut Canvas<'_>,
+    row: u32,
+    (bounds, [x0, x1], rad, stroke): ([f64; 4], [u32; 2], f64, f64),
+    (color, alpha): (Color, f64),
+) {
+    let [left, top, right, bottom] = bounds;
+    let py = f64::from(row) + 0.5;
+    let dy = (top + rad - py).max(py - bottom + rad);
+    let inset = if dy <= 0.0 {
+        stroke + 0.5
+    } else {
+        rad.max(stroke + 0.5)
+    };
+    let start = pixel_bound((left + inset).ceil()).clamp(x0, x1);
+    let end = pixel_bound((right - inset).floor()).clamp(start, x1);
+    let span_dist = dy - rad;
+    let span_outer = (0.5 - span_dist).clamp(0.0, 1.0);
+    if span_outer > 0.0 {
+        let span_ring = (span_outer - (0.5 - (span_dist + stroke)).clamp(0.0, 1.0)).max(0.0);
+        if span_ring > 0.0 {
+            canvas
+                .target
+                .fill_span(row, start..end, (color, span_ring * alpha));
+        }
+    }
+    for col in (x0..start).chain(end..x1) {
+        let dist = rounded_sdf((f64::from(col) + 0.5, py), bounds, rad);
+        let outer = (0.5 - dist).clamp(0.0, 1.0);
+        if outer > 0.0 {
+            let ring = (outer - (0.5 - (dist + stroke)).clamp(0.0, 1.0)).max(0.0);
+            if ring > 0.0 {
+                canvas.target.blend((col, row), color, ring * alpha);
+            }
+        }
+    }
+}
+
 pub fn draw_curved_rim(
     canvas: &mut Canvas<'_>,
     rect: Rect,
@@ -880,19 +979,7 @@ pub fn draw_curved_rim(
     let rad = scale * radius.min(rect[2] * 0.5).min(rect[3] * 0.5);
     let stroke = stroke_dip * scale;
     for row in y0..y1 {
-        let py = f64::from(row) + 0.5;
-        for col in x0..x1 {
-            let dist = rounded_sdf((f64::from(col) + 0.5, py), bounds, rad);
-            let outer = (0.5 - dist).clamp(0.0, 1.0);
-            if outer <= 0.0 {
-                continue;
-            }
-            let inner = (0.5 - (dist + stroke)).clamp(0.0, 1.0);
-            let ring = (outer - inner).max(0.0);
-            if ring > 0.0 {
-                canvas.target.blend((col, row), color, ring * alpha);
-            }
-        }
+        draw_curved_rim_row(canvas, row, (bounds, [x0, x1], rad, stroke), (color, alpha));
     }
 }
 
@@ -919,6 +1006,67 @@ fn glass_surface_color(fill: Color, fraction: f64) -> Color {
     }
 }
 
+fn paint_glass_pill_edges(
+    canvas: &mut Canvas<'_>,
+    (row, py, bounds, rad): (u32, f64, [f64; 4], f64),
+    [x0, start, end, x1]: [u32; 4],
+    (surface, rim_alpha): (Color, f64),
+) {
+    let scale = canvas.target.scale;
+    for col in (x0..start).chain(end..x1) {
+        let dist = rounded_sdf((f64::from(col) + 0.5, py), bounds, rad);
+        let outer = (0.5 - dist).clamp(0.0, 1.0);
+        if outer > 0.0 {
+            canvas.target.blend((col, row), surface, outer);
+            let ring = (outer - (0.5 - (dist + scale)).clamp(0.0, 1.0)).max(0.0);
+            if ring > 0.0 && rim_alpha > 0.0 {
+                canvas.target.blend((col, row), WHITE, ring * rim_alpha);
+            }
+        }
+    }
+}
+
+fn draw_glass_pill_row(
+    canvas: &mut Canvas<'_>,
+    row: u32,
+    (bounds, [x0, x1], rad, span_y): ([f64; 4], [u32; 2], f64, f64),
+    (fill, rim_opacity): (Color, f64),
+) {
+    let [left, top, right, bottom] = bounds;
+    let scale = canvas.target.scale;
+    let py = f64::from(row) + 0.5;
+    let dy = (top + rad - py).max(py - bottom + rad);
+    let fraction = ((py - top) / span_y).clamp(0.0, 1.0);
+    let surface = glass_surface_color(fill, fraction);
+    let rim_alpha = glass_rim_alpha(fraction) * rim_opacity;
+    let inset = if dy <= 0.0 {
+        scale + 0.5
+    } else {
+        rad.max(scale + 0.5)
+    };
+    let start = pixel_bound((left + inset).ceil()).clamp(x0, x1);
+    let end = pixel_bound((right - inset).floor()).clamp(start, x1);
+    let span_dist = dy - rad;
+    let span_outer = (0.5 - span_dist).clamp(0.0, 1.0);
+    if span_outer > 0.0 {
+        canvas
+            .target
+            .fill_span(row, start..end, (surface, span_outer));
+        let span_ring = (span_outer - (0.5 - (span_dist + scale)).clamp(0.0, 1.0)).max(0.0);
+        if span_ring > 0.0 && rim_alpha > 0.0 {
+            canvas
+                .target
+                .fill_span(row, start..end, (WHITE, span_ring * rim_alpha));
+        }
+    }
+    paint_glass_pill_edges(
+        canvas,
+        (row, py, bounds, rad),
+        [x0, start, end, x1],
+        (surface, rim_alpha),
+    );
+}
+
 pub fn draw_glass_pill(
     canvas: &mut Canvas<'_>,
     rect: Rect,
@@ -934,22 +1082,12 @@ pub fn draw_glass_pill(
     let rad = scale * radius.min(rect[2] * 0.5).min(rect[3] * 0.5);
     let span_y = (bounds[3] - bounds[1]).max(1.0);
     for row in y0..y1 {
-        let py = f64::from(row) + 0.5;
-        let fraction = ((py - bounds[1]) / span_y).clamp(0.0, 1.0);
-        let surface = glass_surface_color(fill, fraction);
-        let rim_alpha = glass_rim_alpha(fraction) * rim_opacity;
-        for col in x0..x1 {
-            let dist = rounded_sdf((f64::from(col) + 0.5, py), bounds, rad);
-            let outer = (0.5 - dist).clamp(0.0, 1.0);
-            if outer <= 0.0 {
-                continue;
-            }
-            canvas.target.blend((col, row), surface, outer);
-            let ring = (outer - (0.5 - (dist + scale)).clamp(0.0, 1.0)).max(0.0);
-            if ring > 0.0 && rim_alpha > 0.0 {
-                canvas.target.blend((col, row), WHITE, ring * rim_alpha);
-            }
-        }
+        draw_glass_pill_row(
+            canvas,
+            row,
+            (bounds, [x0, x1], rad, span_y),
+            (fill, rim_opacity),
+        );
     }
 }
 
@@ -1115,6 +1253,32 @@ fn pad_content(source: &RgbaImage, (width, height): (u32, u32)) -> RgbaImage {
     slot.unwrap_or_else(|| RgbaImage::new(1, 1))
 }
 
+fn blit_rounded_row(
+    dst_row: &mut [[u8; 4]],
+    src_row: &[[u8; 4]],
+    (row, ox, x0, x1): (u32, u32, u32, u32),
+    (inner, rad): ([f64; 4], f64),
+) {
+    let py = f64::from(row) + 0.5;
+    let dy = (inner[1] + rad - py).max(py - inner[3] + rad);
+    if dy - rad > -0.5 {
+        return;
+    }
+    let inset = if dy <= 0.0 { 0.5 } else { rad.max(0.5) };
+    let start = pixel_bound((inner[0] + inset).ceil()).clamp(x0, x1);
+    let end = pixel_bound((inner[2] - inset).floor()).clamp(start, x1);
+    if start < end {
+        let len = (end - start) as usize;
+        let s0 = (start - ox) as usize;
+        dst_row[start as usize..end as usize].copy_from_slice(&src_row[s0..s0 + len]);
+    }
+    for col in (x0..start).chain(end..x1) {
+        if rounded_sdf((f64::from(col) + 0.5, py), inner, rad) <= -0.5 {
+            dst_row[col as usize] = src_row[(col - ox) as usize];
+        }
+    }
+}
+
 fn blit_rounded_content(
     dst: &mut RgbaImage,
     content: &RgbaImage,
@@ -1130,27 +1294,28 @@ fn blit_rounded_content(
     let rad = (11.0 * scale)
         .min((inner[2] - inner[0]) * 0.5)
         .min((inner[3] - inner[1]) * 0.5);
-    let ox = pixel_bound((LEFT * scale).round());
-    let oy = pixel_bound((TOP * scale).round());
+    let (ox, oy) = (
+        pixel_bound((LEFT * scale).round()),
+        pixel_bound((TOP * scale).round()),
+    );
     let x0 = pixel_bound(inner[0].floor()).max(ox);
-    let x1 = pixel_bound(inner[2].ceil()).min(dst.width());
+    let x1 = pixel_bound(inner[2].ceil())
+        .min(dst.width())
+        .min(ox.saturating_add(content.width()));
     let y0 = pixel_bound(inner[1].floor()).max(oy);
-    let y1 = pixel_bound(inner[3].ceil()).min(dst.height());
+    let y1 = pixel_bound(inner[3].ceil())
+        .min(dst.height())
+        .min(oy.saturating_add(content.height()));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (dst_stride, src_stride) = (dst.width() as usize, content.width() as usize);
+    let (dst_px, _) = dst.as_mut().as_chunks_mut::<4>();
+    let (src_px, _) = content.as_raw().as_chunks::<4>();
     for row in y0..y1 {
-        let src_y = row - oy;
-        if src_y >= content.height() {
-            break;
-        }
-        let py = f64::from(row) + 0.5;
-        for col in x0..x1 {
-            let src_x = col - ox;
-            if src_x >= content.width() {
-                break;
-            }
-            if rounded_sdf((f64::from(col) + 0.5, py), inner, rad) <= -0.5 {
-                *dst.get_pixel_mut(col, row) = *content.get_pixel(src_x, src_y);
-            }
-        }
+        let dst_row = &mut dst_px[row as usize * dst_stride..][..dst_stride];
+        let src_row = &src_px[(row - oy) as usize * src_stride..][..src_stride];
+        blit_rounded_row(dst_row, src_row, (row, ox, x0, x1), (inner, rad));
     }
 }
 

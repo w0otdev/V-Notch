@@ -30,7 +30,7 @@ use super::setup_fs::{
 use super::setup_reg::{configure_startup, register_uninstall};
 use super::setup_shell::{create_shortcuts, stop_running_vnotch_instances};
 
-const EVENT_QUEUE_CAPACITY: usize = 4096;
+const EVENT_QUEUE_CAPACITY: usize = 256;
 const PREWARM_DELAY_MS: u64 = 1200;
 
 /// Optional JSON configuration passed to `vn_session_create`.

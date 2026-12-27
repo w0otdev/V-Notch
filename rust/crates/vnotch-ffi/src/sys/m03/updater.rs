@@ -9,8 +9,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-hooks"))]
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -21,8 +21,9 @@ use reqwest::header::{
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until};
 use vnotch_core::VnCoreError;
 use vnotch_core::seam::FileReplacer;
@@ -320,11 +321,11 @@ struct HttpTransport {
     timeout_secs: u64,
 }
 
-/// Stateful host for `UpdaterHandle`, encapsulating `tokio` runtime, `reqwest 0.13`, and [`ChangelogMergeState`].
+/// Stateful host for `UpdaterHandle`, sharing the process Tokio runtime, lazy `reqwest 0.13` clients, and [`ChangelogMergeState`].
 pub struct UpdaterHost {
-    runtime: Option<Runtime>,
+    runtime: &'static Runtime,
     probe_client: Client,
-    download_client: Client,
+    download_client: OnceLock<Client>,
     #[cfg(any(test, feature = "test-hooks"))]
     http_hook: Arc<HookSlot<HttpTestHook>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -338,6 +339,7 @@ pub struct UpdaterHost {
     events: Arc<EventQueue<UpdaterEvent>>,
     next_job_id: AtomicU64,
     cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    tasks: Mutex<Vec<AbortHandle>>,
     held_installers: Arc<Mutex<HashMap<u64, HeldInstaller>>>,
 }
 
@@ -347,8 +349,8 @@ impl Drop for UpdaterHost {
         for tx in senders {
             let _ = tx.send(true);
         }
-        if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(Duration::from_millis(500));
+        for handle in self.tasks.lock().drain(..) {
+            handle.abort();
         }
         #[cfg(any(test, feature = "test-hooks"))]
         self.http_hook.swap_and_drain(None);
@@ -369,24 +371,18 @@ impl UpdaterHost {
         })
     }
 
-    /// Creates a new [`UpdaterHost`] with a 2-thread `tokio` runtime, `reqwest 0.13` clients, and [`UpdateCheckCache`].
+    /// Creates a new [`UpdaterHost`] backed by the shared `tokio` runtime, lazy `reqwest 0.13` download client, and [`UpdateCheckCache`].
     ///
     /// # Errors
     /// Returns `VnCoreError::Failure` if runtime or TLS client initialization fails.
     pub fn with_config(cfg: UpdaterHostConfig) -> Result<Self, VnCoreError> {
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("vnotch-updater-tokio")
-            .enable_all()
-            .build()
-            .map_err(|e| VnCoreError::Failure(format!("tokio runtime init failed: {e}")))?;
+        let runtime = crate::sys::runtime::shared_tokio_runtime()?;
         let probe_client = build_http_client(CHECK_TIMEOUT_SECS)?;
-        let download_client = build_http_client(600)?;
         let cache_state = load_feed_cache_state(cfg.cache_path.as_deref());
         Ok(Self {
-            runtime: Some(runtime),
+            runtime,
             probe_client,
-            download_client,
+            download_client: OnceLock::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             http_hook: Arc::new(HookSlot::empty()),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -400,6 +396,7 @@ impl UpdaterHost {
             events: Arc::new(EventQueue::new(128, cfg.target_hwnd, WM_VNOTCH_WAKE)),
             next_job_id: AtomicU64::new(1),
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Mutex::new(Vec::new()),
             held_installers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -492,12 +489,26 @@ impl UpdaterHost {
     }
 
     fn download_transport(&self) -> HttpTransport {
+        let client = self
+            .download_client
+            .get_or_init(|| build_http_client(600).unwrap_or_else(|_| self.probe_client.clone()))
+            .clone();
         HttpTransport {
-            client: self.download_client.clone(),
+            client,
             #[cfg(any(test, feature = "test-hooks"))]
             hook: Arc::clone(&self.http_hook),
             timeout_secs: 600,
         }
+    }
+
+    fn spawn_tracked<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let handle = self.runtime.spawn(future).abort_handle();
+        let mut tasks = self.tasks.lock();
+        tasks.retain(|existing| !existing.is_finished());
+        tasks.push(handle);
     }
 
     /// Starts an asynchronous release probe job, returning its `job_id`.
@@ -526,11 +537,9 @@ impl UpdaterHost {
             cancels: Arc::clone(&self.cancels),
             feed_cache: Arc::clone(&self.feed_cache),
         };
-        if let Some(rt) = self.runtime.as_ref() {
-            rt.spawn(async move {
-                run_and_publish_check(ctx, req, rx).await;
-            });
-        }
+        self.spawn_tracked(async move {
+            run_and_publish_check(ctx, req, rx).await;
+        });
         job_id
     }
 
@@ -551,22 +560,20 @@ impl UpdaterHost {
         let events = Arc::clone(&self.events);
         let cancels = Arc::clone(&self.cancels);
         let current_version = self.current_version.clone();
-        if let Some(rt) = self.runtime.as_ref() {
-            rt.spawn(async move {
-                let ev = run_changelog_page_task(
-                    job_id,
-                    &transport,
-                    (page, &page_url, &current_version),
-                    rx,
-                )
-                .await;
-                if page == 1 {
-                    record_changelog_page_cache(&pages, page, &ev);
-                }
-                events.push_when_available(ev).await;
-                cancels.lock().remove(&job_id);
-            });
-        }
+        self.spawn_tracked(async move {
+            let ev = run_changelog_page_task(
+                job_id,
+                &transport,
+                (page, &page_url, &current_version),
+                rx,
+            )
+            .await;
+            if page == 1 {
+                record_changelog_page_cache(&pages, page, &ev);
+            }
+            events.push_when_available(ev).await;
+            cancels.lock().remove(&job_id);
+        });
         job_id
     }
 
@@ -581,19 +588,17 @@ impl UpdaterHost {
         let events = Arc::clone(&self.events);
         let cancels = Arc::clone(&self.cancels);
         let current_version = self.current_version.clone();
-        if let Some(rt) = self.runtime.as_ref() {
-            rt.spawn(async move {
-                let ctx = AllReleasesCtx {
-                    job_id,
-                    transport: &transport,
-                    pages: &pages,
-                    cancel: rx,
-                };
-                let ev = run_all_releases_task(&ctx, &current_version, include_prereleases).await;
-                events.push_when_available(ev).await;
-                cancels.lock().remove(&job_id);
-            });
-        }
+        self.spawn_tracked(async move {
+            let ctx = AllReleasesCtx {
+                job_id,
+                transport: &transport,
+                pages: &pages,
+                cancel: rx,
+            };
+            let ev = run_all_releases_task(&ctx, &current_version, include_prereleases).await;
+            events.push_when_available(ev).await;
+            cancels.lock().remove(&job_id);
+        });
         job_id
     }
 
@@ -609,23 +614,21 @@ impl UpdaterHost {
         let held = Arc::clone(&self.held_installers);
         #[cfg(any(test, feature = "test-hooks"))]
         let signature_hook = Arc::clone(&self.signature_hook);
-        if let Some(rt) = self.runtime.as_ref() {
-            rt.spawn(async move {
-                let ctx = DownloadTaskCtx {
-                    job_id,
-                    probe: &probe,
-                    dl: &dl,
-                    events: &events,
-                    held: &held,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    signature_hook: &signature_hook,
-                    cancel_rx: rx,
-                };
-                let ev = run_download_task(ctx, req).await;
-                events.push_when_available(ev).await;
-                cancels.lock().remove(&job_id);
-            });
-        }
+        self.spawn_tracked(async move {
+            let ctx = DownloadTaskCtx {
+                job_id,
+                probe: &probe,
+                dl: &dl,
+                events: &events,
+                held: &held,
+                #[cfg(any(test, feature = "test-hooks"))]
+                signature_hook: &signature_hook,
+                cancel_rx: rx,
+            };
+            let ev = run_download_task(ctx, req).await;
+            events.push_when_available(ev).await;
+            cancels.lock().remove(&job_id);
+        });
         job_id
     }
 
@@ -641,31 +644,27 @@ impl UpdaterHost {
         let held = Arc::clone(&self.held_installers);
         #[cfg(any(test, feature = "test-hooks"))]
         let signature_hook = Arc::clone(&self.signature_hook);
-        if let Some(rt) = self.runtime.as_ref() {
-            rt.spawn(async move {
-                let ctx = DownloadTaskCtx {
-                    job_id,
-                    probe: &probe,
-                    dl: &dl,
-                    events: &events,
-                    held: &held,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    signature_hook: &signature_hook,
-                    cancel_rx: rx,
-                };
-                let ev = run_download_raw_task(ctx, req).await;
-                events.push_when_available(ev).await;
-                cancels.lock().remove(&job_id);
-            });
-        }
+        self.spawn_tracked(async move {
+            let ctx = DownloadTaskCtx {
+                job_id,
+                probe: &probe,
+                dl: &dl,
+                events: &events,
+                held: &held,
+                #[cfg(any(test, feature = "test-hooks"))]
+                signature_hook: &signature_hook,
+                cancel_rx: rx,
+            };
+            let ev = run_download_raw_task(ctx, req).await;
+            events.push_when_available(ev).await;
+            cancels.lock().remove(&job_id);
+        });
         job_id
     }
 
     fn publish_cached_event(&self, event: UpdaterEvent) {
-        if let Some(runtime) = &self.runtime {
-            let events = Arc::clone(&self.events);
-            runtime.spawn(async move { events.push_when_available(event).await });
-        }
+        let events = Arc::clone(&self.events);
+        self.spawn_tracked(async move { events.push_when_available(event).await });
     }
 
     /// Executes an HTTPS GET probe with trusted redirect & credential-stripping parity.
@@ -677,14 +676,10 @@ impl UpdaterHost {
         &self,
         req: HttpsProbeRequest,
     ) -> Result<HttpsProbeResponse, VnCoreError> {
-        let Some(rt) = self.runtime.as_ref() else {
-            return Err(VnCoreError::Failure(
-                "updater runtime unavailable".to_owned(),
-            ));
-        };
         let transport = self.probe_transport();
         let (_tx, cancel) = watch::channel(false);
-        rt.block_on(execute_https_probe(&transport, req, &cancel))
+        self.runtime
+            .block_on(execute_https_probe(&transport, req, &cancel))
     }
 
     /// Releases the exclusive `FILE_SHARE_READ` lock on a verified installer handle.
@@ -2842,7 +2837,10 @@ mod tests {
         use std::future::Future;
         use std::task::{Context, Waker};
 
-        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let events = EventQueue::new(1, 0, WM_VNOTCH_WAKE);
             events
@@ -2882,6 +2880,7 @@ mod tests {
         let Ok(host) = UpdaterHost::new(0) else {
             return;
         };
+        assert!(host.download_client.get().is_none());
         let (tx, rx) = watch::channel(false);
         host.cancels.lock().insert(777, tx);
         drop(host);
@@ -2896,25 +2895,25 @@ mod tests {
         };
         let (tx, rx) = watch::channel(true);
         let _keep = tx;
-        let ev = host.runtime.as_ref().map(|rt| {
-            let req = UpdateCheckRequest {
-                current_version: "2.4.0".to_owned(),
-                include_prereleases: false,
-                cached_etag: None,
-                feed_url: None,
-                force_refresh: false,
-                use_feed_cache: false,
-            };
-            rt.block_on(run_check_task(55, &host.probe_client, &req, rx))
-        });
+        let req = UpdateCheckRequest {
+            current_version: "2.4.0".to_owned(),
+            include_prereleases: false,
+            cached_etag: None,
+            feed_url: None,
+            force_refresh: false,
+            use_feed_cache: false,
+        };
+        let ev = host
+            .runtime
+            .block_on(run_check_task(55, &host.probe_client, &req, rx));
         assert!(matches!(
             ev,
-            Some(UpdaterEvent::CheckCompleted {
+            UpdaterEvent::CheckCompleted {
                 job_id: 55,
                 cancelled: true,
                 error_code: Some("CANCELLED"),
                 ..
-            })
+            }
         ));
     }
 
@@ -3058,7 +3057,7 @@ mod tests {
             )))),
             timeout_secs: 5,
         };
-        let rt = host.runtime.as_ref().unwrap();
+        let rt = host.runtime;
         let probe = ManifestProbeCtx {
             transport: &transport,
             current_version: "2.4.0",
@@ -3087,7 +3086,7 @@ mod tests {
             hook: Arc::new(HookSlot::empty()),
             timeout_secs: 5,
         };
-        let rt = host.runtime.as_ref().unwrap();
+        let rt = host.runtime;
         let probe = ManifestProbeCtx {
             transport: &transport,
             current_version: "2.4.0",

@@ -659,13 +659,14 @@ fn push_split_spaces<'a>(text: &'a str, out: &mut Vec<&'a str>) -> usize {
     let base = out.len();
     let bytes = text.as_bytes();
     let mut start = 0usize;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b' ' {
-            if idx > start && (out.len() - base) < MAX_WORDS {
-                out.push(&text[start..idx]);
+    for idx in memchr::memchr_iter(b' ', bytes) {
+        if idx > start {
+            if (out.len() - base) >= MAX_WORDS {
+                return out.len();
             }
-            start = idx + 1;
+            out.push(&text[start..idx]);
         }
+        start = idx + 1;
     }
     if bytes.len() > start && (out.len() - base) < MAX_WORDS {
         out.push(&text[start..]);

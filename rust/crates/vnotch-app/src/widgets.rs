@@ -484,6 +484,8 @@ mod tests {
             from_x: 0.0,
             to_x: 0.0,
             width: 14.0,
+            x0_frac: 0.0,
+            width_frac: 0.0,
         };
         let start = render_test_slot(&mut font, &rolling, 0.0)?;
         assert_eq!(band_peak(&start, 55, 82), 0);
@@ -542,6 +544,98 @@ mod tests {
         assert!((neg_temp.slots[1].to_val - 14.0).abs() < 1e-9);
         neg_temp.sync("-5°", '.', (700.0, false));
         assert!((neg_temp.slots[1].to_val - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn number_flow_first_tick_after_static_render_keeps_slot_positions() -> Result<()> {
+        let mut font = Font::display(96, Weight::Bold)?;
+        let mut image = image::RgbaImage::new(240, 100);
+        let clip = crate::clock::Clip {
+            left: 0,
+            top: 0,
+            right: 240,
+            bottom: 100,
+        };
+        let mut canvas = Canvas {
+            target: Target {
+                clip,
+                image: &mut image,
+                origin: (0.0, 0.0),
+                scale: 1.0,
+                opacity: 1.0,
+            },
+            font: &mut font,
+        };
+        let mut flow = NumberFlow::default();
+        flow.sync("16:21", '.', (0.0, false));
+        flow.draw(&mut canvas, (120.0, 50.0, 32.0, WHITE), (100.0, 0))?;
+        assert!(!flow.clusters_ready && flow.to_width > 0.0);
+
+        flow.sync("16:22", '.', (1000.0, false));
+        flow.draw(&mut canvas, (120.0, 50.0, 32.0, WHITE), (1050.0, 0))?;
+        assert_eq!(flow.slots.len(), 5);
+        assert!(flow.slots[1].to_x > 1.0);
+        for slot in &flow.slots {
+            assert!((slot.from_x - slot.to_x).abs() < 1e-6);
+        }
+
+        let prev_to_x: Vec<f64> = flow.slots.iter().map(|s| s.to_x).collect();
+        flow.sync("16:23", '.', (2000.0, false));
+        flow.draw(&mut canvas, (120.0, 50.0, 32.0, WHITE), (2050.0, 0))?;
+        for (slot, prev) in flow.slots.iter().zip(prev_to_x) {
+            assert!((slot.from_x - prev).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vietnamese_word_clock_lines_fit_without_ellipsis() -> Result<()> {
+        use vnotch_core::foundation::controls::{WordClockInput, word_clock_format_time};
+        let locale = LocaleService::new(&[]);
+        locale.set_language("vi");
+        let dec = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 27,
+            ..Default::default()
+        };
+        assert_eq!(format_month_label(&dec, &locale)?, "Thg 12");
+        let bound = 79.0;
+        for dpi in [96_u32, 144] {
+            let mut font = Font::display(dpi, Weight::Bold)?;
+            let mut image = image::RgbaImage::new(200, 120);
+            let clip = crate::clock::Clip {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 120,
+            };
+            let mut canvas = Canvas {
+                target: Target {
+                    clip,
+                    image: &mut image,
+                    origin: (0.0, 0.0),
+                    scale: f64::from(dpi) / 96.0,
+                    opacity: 1.0,
+                },
+                font: &mut font,
+            };
+            for (hour24, minute) in [(19, 26), (12, 59)] {
+                let text = word_clock_format_time(&WordClockInput {
+                    lang: "vi",
+                    hour24,
+                    minute,
+                    prefix: "Bây giờ là",
+                    oclock: "đúng",
+                });
+                let lines: Vec<&str> = text.lines().collect();
+                let (_, base_em) = fit_clock_lines(&mut canvas, &lines, (17.0, 23.0, bound))?;
+                for line in lines {
+                    assert_eq!(canvas.trimmed(line, bound, base_em)?, line);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -680,6 +774,8 @@ struct FlowSlot {
     from_x: f64,
     to_x: f64,
     width: f64,
+    x0_frac: f64,
+    width_frac: f64,
 }
 
 fn slot_motion(
@@ -737,6 +833,8 @@ fn make_flow_slot(
         from_x,
         to_x: 0.0,
         width: old.map_or(0.0, |prev| prev.width),
+        x0_frac: 0.0,
+        width_frac: 0.0,
     }
 }
 
@@ -839,6 +937,8 @@ pub struct NumberFlow {
     from_width: f64,
     to_width: f64,
     last_size: f32,
+    clusters_ready: bool,
+    snap_positions: bool,
 }
 
 impl NumberFlow {
@@ -869,6 +969,7 @@ impl NumberFlow {
         }
         let first = self.text.is_empty();
         let snap = first || reduced || now < self.start;
+        let had_positions = self.clusters_ready;
         let cur_t = self.eased(now);
         let prev_width = mix(self.from_width, self.to_width, cur_t);
         let mut parts = Vec::new();
@@ -883,13 +984,42 @@ impl NumberFlow {
             next_slots.push(make_flow_slot(part, span, old, (cur_t, snap)));
         }
         self.slots = next_slots;
-        self.text.clear();
-        self.text.push_str(next);
+        self.text.replace_range(.., next);
         self.start = now;
         self.duration = if snap { 0.0 } else { NUMBER_FLOW_MS };
         self.from_width = if snap { 0.0 } else { prev_width };
         self.last_size = 0.0;
+        self.clusters_ready = false;
+        self.snap_positions = snap || !had_positions;
         true
+    }
+
+    fn measure_static(&mut self, canvas: &mut Canvas<'_>, size: f32) -> Result<f64> {
+        if (self.last_size - size).abs() < 0.01 && self.to_width > 0.0 {
+            return Ok(self.to_width);
+        }
+        let w = canvas.font.label(&self.text, size)?.advance / canvas.target.scale;
+        self.to_width = w;
+        if self.clusters_ready {
+            self.apply_slot_fractions(w, true);
+        }
+        if self.from_width <= 0.0 {
+            self.from_width = w;
+        }
+        self.last_size = size;
+        Ok(w)
+    }
+
+    fn apply_slot_fractions(&mut self, full_width: f64, snap_from: bool) {
+        for slot in &mut self.slots {
+            let x0 = slot.x0_frac * full_width;
+            slot.to_x = x0;
+            slot.width = (slot.width_frac * full_width).max(0.0);
+            if snap_from || slot.from_alpha <= 0.0 {
+                slot.from_x = x0;
+            }
+        }
+        self.to_width = full_width;
     }
 
     fn measure_fallback_slots(
@@ -910,37 +1040,47 @@ impl NumberFlow {
             }
             cursor += adv;
         }
-        self.to_width = if full_width > 0.0 { full_width } else { cursor };
+        let total = if full_width > 0.0 { full_width } else { cursor };
+        if total > 1e-6 {
+            for slot in &mut self.slots {
+                slot.x0_frac = slot.to_x / total;
+                slot.width_frac = slot.width / total;
+            }
+            self.clusters_ready = true;
+        }
+        self.to_width = total;
         Ok(())
     }
 
     fn measure(&mut self, canvas: &mut Canvas<'_>, size: f32) -> Result<()> {
-        if (self.last_size - size).abs() < 0.01 && self.to_width > 0.0 {
+        if self.clusters_ready && (self.last_size - size).abs() < 0.01 && self.to_width > 0.0 {
             return Ok(());
         }
         let scale = canvas.target.scale;
         let full_width = canvas.font.label(&self.text, size)?.advance / scale;
-        let clusters = canvas.font.clusters(&self.text, size)?;
-        let raw_total = clusters.last().map_or(0.0, |&(_, w)| w);
-        let snap_from = self.from_width <= 0.0;
-        if raw_total > 1e-6 && full_width > 0.0 {
-            let ratio = full_width / raw_total;
-            for slot in &mut self.slots {
-                let x0 = cluster_x_at(&clusters, slot.utf16_start) * ratio;
-                let x1 = cluster_x_at(&clusters, slot.utf16_end) * ratio;
-                slot.to_x = x0;
-                slot.width = (x1 - x0).max(0.0);
-                if snap_from || slot.from_alpha <= 0.0 {
-                    slot.from_x = x0;
-                }
-            }
-            self.to_width = full_width;
+        let snap_from = self.from_width <= 0.0 || self.snap_positions;
+        if self.clusters_ready && full_width > 0.0 {
+            self.apply_slot_fractions(full_width, snap_from);
         } else {
-            self.measure_fallback_slots(canvas, (size, full_width, snap_from))?;
+            let clusters = canvas.font.clusters(&self.text, size)?;
+            let raw_total = clusters.last().map_or(0.0, |&(_, w)| w);
+            if raw_total > 1e-6 && full_width > 0.0 {
+                for slot in &mut self.slots {
+                    let x0 = cluster_x_at(&clusters, slot.utf16_start) / raw_total;
+                    let x1 = cluster_x_at(&clusters, slot.utf16_end) / raw_total;
+                    slot.x0_frac = x0;
+                    slot.width_frac = (x1 - x0).max(0.0);
+                }
+                self.clusters_ready = true;
+                self.apply_slot_fractions(full_width, snap_from);
+            } else {
+                self.measure_fallback_slots(canvas, (size, full_width, snap_from))?;
+            }
         }
         if snap_from {
             self.from_width = self.to_width;
         }
+        self.snap_positions = false;
         self.last_size = size;
         Ok(())
     }
@@ -954,9 +1094,8 @@ impl NumberFlow {
         if self.text.is_empty() {
             return Ok(0.0);
         }
-        self.measure(canvas, size)?;
         if !self.animating(now) {
-            let w = self.to_width;
+            let w = self.measure_static(canvas, size)?;
             match align {
                 1 => canvas.left(&self.text, (x, y, w + 1.0), (size, color))?,
                 2 => canvas.left(&self.text, (x - w, y, w + 1.0), (size, color))?,
@@ -964,6 +1103,7 @@ impl NumberFlow {
             }
             return Ok(w);
         }
+        self.measure(canvas, size)?;
         let t = self.eased(now);
         let width = mix(self.from_width, self.to_width, t);
         let left = match align {
@@ -1640,25 +1780,15 @@ impl Widgets {
         content: &Content<'_>,
         zoom: f64,
     ) -> Result<(f64, f64)> {
-        let culture = calendar_culture(&content.locale.current_culture());
-        let mut month = date_label(content.time, &culture, "MMM")?;
-        // Windows NLS joins the Vietnamese abbreviation to the digits.
-        // CalendarPresenter uses the spaced form from .NET's ICU formatter.
-        if content.locale.current_language() == "vi"
-            && let Some(pos) = month.find(|ch: char| ch.is_ascii_digit())
-            && pos > 0
-            && !month[..pos].ends_with(' ')
-        {
-            month.insert(pos, ' ');
-        }
+        let month = format_month_label(content.time, content.locale)?;
         let width = self.font.label(&month, 15.0)?.advance / self.scale;
         // CalendarMonthColumn is Auto with a 40 DIP minimum and -1,0,5,0 margins.
         // The dial sits 1 DIP inside the 40 DIP column boundary at minimum width.
         let extra = (width + 4.0 - 41.0).clamp(0.0, 151.85 - 92.0 - 41.0);
         let visible = width.min(55.85);
         let fit = (55.85 / width.max(1.0)).min(1.0);
-        let label = self.font.label(&month, (15.0 * zoom * fit) as f32)?;
-        target.draw_label(label, (visible * 0.5 * zoom, 0.0), WHITE)?;
+        let label = self.font.label(&month, (15.0 * fit) as f32)?;
+        target.draw_label_scaled(label, (visible * 0.5 * zoom, 0.0), (zoom, WHITE))?;
         Ok((extra, visible))
     }
 
@@ -1773,13 +1903,38 @@ impl Content<'_> {
         }
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "DirectWrite accepts f32 em sizes, here at most 50 DIPs"
+    )]
     fn draw_clock_line(
         canvas: &mut Canvas<'_>,
         (line, flow): (&str, &mut NumberFlow),
-        (x, y, em, max_w): (f64, f64, f32, Option<f64>),
+        (x, y, base_em, scale, max_w): (f64, f64, f32, f64, Option<f64>),
         (now, reduced): (f64, bool),
     ) -> Result<()> {
         flow.sync(line, '.', (now, reduced));
+        if scale <= 1e-4 {
+            return Ok(());
+        }
+        if (scale - 1.0).abs() > 1e-4 && !flow.animating(now) {
+            let font_scale = canvas.font.scale();
+            let (text, cx) = if let Some(limit) = max_w {
+                let text = canvas.trimmed(line, limit / scale, base_em)?;
+                if text.is_empty() {
+                    return Ok(());
+                }
+                let adv = canvas.font.label(&text, base_em)?.advance / font_scale;
+                (text, x + adv * 0.5 * scale)
+            } else {
+                (line.to_owned(), x)
+            };
+            let label = canvas.font.label(&text, base_em)?;
+            return canvas
+                .target
+                .draw_label_scaled(label, (cx, y), (scale, WHITE));
+        }
+        let em = (f64::from(base_em) * scale) as f32;
         if let Some(limit) = max_w {
             if flow.animating(now) {
                 flow.draw(canvas, (x, y, em, WHITE), (now, 1))?;
@@ -1801,14 +1956,14 @@ impl Content<'_> {
                 self.frame.timer.extra.unfold.clock_scale,
             ),
             ClockSlot::Media(s, shift) => {
+                let word = self.view.visible_widget() == "wordclock";
                 let shift = shift.clamp(0.0, 24.0);
-                let bound = (92.0 - shift).max(68.0);
-                (
-                    self.view.visible_widget() == "wordclock",
-                    ((88.0 + shift * 0.5) * s, 0.0),
-                    bound,
-                    s,
-                )
+                let (bound, center_x) = if word {
+                    ((94.0 - shift).max(70.0), (89.0 + shift * 0.5) * s)
+                } else {
+                    ((92.0 - shift).max(68.0), (88.0 + shift * 0.5) * s)
+                };
+                (word, (center_x, 0.0), bound, s)
             }
         }
     }
@@ -1828,12 +1983,9 @@ impl Content<'_> {
         let (size, line_height) = Self::clock_metrics(word, slot);
         let lines: Vec<&str> = text.lines().collect();
         flows.resize_with(lines.len(), NumberFlow::default);
-        let mut width = 0.0_f64;
-        for line in &lines {
-            width = width.max(canvas.font.label(line, size)?.advance / canvas.target.scale);
-        }
         let height = f64::from(u32::try_from(lines.len()).unwrap_or(1)) * line_height;
-        let zoom = scale * (bound / width.max(height)).min(1.0);
+        let (fit, base_em) = fit_clock_lines(canvas, &lines, (size, line_height, bound))?;
+        let zoom = scale * fit;
         let mut y = center.1 - (height - line_height) * zoom / 2.0;
         let left_bound = (word && !matches!(slot, ClockSlot::Timer)).then_some(bound * scale);
         let x = if left_bound.is_some() {
@@ -1842,7 +1994,7 @@ impl Content<'_> {
             center.0
         };
         for (line, flow) in lines.iter().zip(flows.iter_mut()) {
-            let geom = (x, y, size * zoom as f32, left_bound);
+            let geom = (x, y, base_em, scale, left_bound);
             Self::draw_clock_line(canvas, (line, flow), geom, timing)?;
             y += line_height * zoom;
         }
@@ -2235,15 +2387,70 @@ pub(crate) fn date_label(time: &SYSTEMTIME, locale: &[u16], pattern: &str) -> Re
     Ok(String::from_utf16_lossy(&buf[..usize::try_from(n - 1)?]))
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "DirectWrite accepts f32 em sizes, here at most 50 DIPs"
+)]
+fn fit_clock_lines(
+    canvas: &mut Canvas<'_>,
+    lines: &[&str],
+    (size, line_height, bound): (f32, f64, f64),
+) -> Result<(f64, f32)> {
+    let font_scale = canvas.font.scale();
+    let max_adv = |canvas: &mut Canvas<'_>, em: f32| -> Result<f64> {
+        let mut width = 0.0_f64;
+        for line in lines {
+            width = width.max(canvas.font.label(line, em)?.advance / font_scale);
+        }
+        Ok(width)
+    };
+    let width = max_adv(canvas, size)?;
+    let height = f64::from(u32::try_from(lines.len()).unwrap_or(1)) * line_height;
+    let mut fit = (bound / width.max(height)).min(1.0);
+    let mut base_em = (f64::from(size) * fit) as f32;
+    for _ in 0..3 {
+        let actual = max_adv(canvas, base_em)?;
+        if actual <= bound || actual <= 1e-6 {
+            break;
+        }
+        fit *= ((bound - 0.5).max(1.0) / actual).min(0.99);
+        base_em = (f64::from(size) * fit) as f32;
+    }
+    Ok((fit, base_em))
+}
+
+fn format_month_label(time: &SYSTEMTIME, locale: &LocaleService) -> Result<String> {
+    let culture = calendar_culture(&locale.current_culture());
+    let mut month = date_label(time, &culture, "MMM")?;
+    // Windows NLS joins the Vietnamese abbreviation to the digits.
+    // CalendarPresenter uses the spaced form from .NET's ICU formatter.
+    if locale.current_language() == "vi"
+        && let Some(pos) = month.find(|ch: char| ch.is_ascii_digit())
+        && pos > 0
+        && !month[..pos].ends_with(' ')
+    {
+        month.insert(pos, ' ');
+    }
+    Ok(month)
+}
+
 impl Content<'_> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "DirectWrite uses f32 em sizes; calendar month is at most 15 DIPs"
+    )]
     fn calendar_month(&self, canvas: &mut Canvas<'_>, month: &str, now: f64) -> Result<()> {
         let cal = &self.view.calendar;
         cal.sync_month(month, now, cal.reduced);
         let (shown, month_y, month_alpha, month_scale) = cal.month_pose(now);
         if month_alpha > 0.001 {
+            let adv = canvas.font.label(&shown, 15.0)?.advance / canvas.font.scale();
+            let fit = (42.0 / adv.max(1.0)).min(1.0);
+            let cx = (adv * fit * 0.5).max(16.5);
+            let em = (15.0 * fit * f64::from(month_scale)) as f32;
             let saved = canvas.target.opacity;
             canvas.target.opacity = saved * month_alpha;
-            canvas.label(&shown, (16.5, month_y), (15.0 * month_scale, WHITE))?;
+            canvas.label(&shown, (cx, month_y), (em, WHITE))?;
             canvas.target.opacity = saved;
         }
         Ok(())
@@ -2283,7 +2490,7 @@ impl Content<'_> {
         let now = cal.last_now.get();
         let language = calendar_culture(&self.locale.current_culture());
         let center = offset_day(self.time, cal.offset)?;
-        let month = date_label(&center, &language, "MMM")?;
+        let month = format_month_label(&center, self.locale)?;
         self.calendar_month(canvas, &month, now)?;
         // CalendarStripClip keeps the moving day cells out of the month column.
         let left = 86.0 - 1.5 * CALENDAR_CELL_WIDTH;

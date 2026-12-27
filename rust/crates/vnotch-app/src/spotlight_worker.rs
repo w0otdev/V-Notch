@@ -59,6 +59,7 @@ impl Worker {
         let queue = replies.clone();
         std::thread::Builder::new()
             .name("Spotlight icons".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 while let Ok((generation, path)) = requests.recv() {
                     if epoch.load(Ordering::Acquire) != generation {
@@ -73,6 +74,7 @@ impl Worker {
         let out = replies.clone();
         std::thread::Builder::new()
             .name("Spotlight search".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 if run(&profile, &rx, &epoch, &out).is_err() {
                     let _ = out.push(Reply::Unavailable);

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use serde::{Deserialize, Serialize};
 
@@ -428,6 +429,13 @@ pub fn prepare_rank_keys(
     }
 }
 
+#[derive(Clone, Copy)]
+struct LexicalSearch<'a> {
+    q_ctx: &'a QueryContext<'a>,
+    finder: &'a memchr::memmem::Finder<'a>,
+    query_has_space: bool,
+}
+
 /// Scores normalized keys against normalized `query`.
 #[must_use]
 pub fn score_prepared_keys(keys: &PreparedRankKeys, norm_query: &str) -> f64 {
@@ -439,42 +447,86 @@ pub fn score_prepared_keys(keys: &PreparedRankKeys, norm_query: &str) -> f64 {
         words,
         allow_fuzzy: true,
     };
+    let finder = memchr::memmem::Finder::new(norm_query.as_bytes());
+    let search = LexicalSearch {
+        q_ctx: &q_ctx,
+        finder: &finder,
+        query_has_space: norm_query.contains(' '),
+    };
     let mut scratch = Vec::with_capacity(32);
-    score_prepared_slices_ctx(
+    score_prepared_slices_ctx_pruned(
         (keys.title.as_str(), keys.subtitle.as_str()),
         (keys.stem.as_str(), keys.filename.as_str()),
-        &q_ctx,
+        (search, 0.0),
         &mut scratch,
     )
 }
 
-fn score_prepared_slices_ctx<'a>(
+fn score_prepared_slices_ctx_pruned<'a>(
     primary: (&'a str, &'a str),
-    secondary: (&'a str, &'a str),
-    q_ctx: &QueryContext<'_>,
+    (stem, filename): (&'a str, &'a str),
+    (search, min_lexical): (LexicalSearch<'_>, f64),
     scratch: &mut Vec<&'a str>,
 ) -> f64 {
-    let (title, subtitle) = primary;
-    let (stem, filename) = secondary;
-    let mut score = calculate_lexical_score_ctx(title, subtitle, q_ctx, scratch);
+    let mut score = calculate_lexical_score_ctx_pruned(primary, search, min_lexical, scratch);
     if score >= 1000.0 {
         return score;
     }
     if !filename.is_empty() {
-        score = score.max(calculate_lexical_score_ctx(filename, "", q_ctx, scratch));
+        score = score.max(calculate_lexical_score_ctx_pruned(
+            (filename, ""),
+            search,
+            min_lexical.max(score),
+            scratch,
+        ));
+        if score >= 1000.0 {
+            return score;
+        }
     }
-    if !stem.is_empty() && stem != title {
-        score = score.max(calculate_lexical_score_ctx(stem, "", q_ctx, scratch));
+    if !stem.is_empty() && stem != primary.0 {
+        score = score.max(calculate_lexical_score_ctx_pruned(
+            (stem, ""),
+            search,
+            min_lexical.max(score),
+            scratch,
+        ));
     }
     score
 }
 
 const SYNONYM_PROBE: &str = "hotkey audio microphone theme framerate passcode clipboard startup translate update width lyrics";
 
+#[inline]
+const fn ascii_initial_bit(b: u8) -> u64 {
+    if b >= b'a' && b <= b'z' {
+        1u64 << (b - b'a')
+    } else if b >= b'0' && b <= b'9' {
+        1u64 << (26 + (b - b'0'))
+    } else {
+        0
+    }
+}
+
+fn compute_acronym_mask(word: &str) -> u64 {
+    if !word.is_ascii() {
+        return 0;
+    }
+    let mut mask = 0u64;
+    for &b in word.as_bytes() {
+        let bit = ascii_initial_bit(b);
+        if bit == 0 {
+            return 0;
+        }
+        mask |= bit;
+    }
+    mask
+}
+
 #[derive(Debug, Clone)]
 struct PreparedWordFilter {
     finder: memchr::memmem::Finder<'static>,
     char_len: usize,
+    acronym_mask: u64,
 }
 
 fn has_semantic_synonym(word: &str, scratch: &mut Vec<&str>) -> bool {
@@ -495,6 +547,24 @@ fn has_semantic_synonym(word: &str, scratch: &mut Vec<&str>) -> bool {
     score_with_query_words(SYNONYM_PROBE, &ctx, scratch) > 0
 }
 
+fn make_word_filter(word: &str) -> PreparedWordFilter {
+    let char_len = if word.is_ascii() {
+        word.len()
+    } else {
+        word.chars().count()
+    };
+    let acronym_mask = if (2..=5).contains(&char_len) {
+        compute_acronym_mask(word)
+    } else {
+        0
+    };
+    PreparedWordFilter {
+        finder: memchr::memmem::Finder::new(word.as_bytes()).into_owned(),
+        char_len,
+        acronym_mask,
+    }
+}
+
 fn build_word_filters(norm_query: &str) -> Vec<PreparedWordFilter> {
     let mut seen: Vec<&str> = Vec::new();
     let mut filters = Vec::new();
@@ -505,15 +575,7 @@ fn build_word_filters(norm_query: &str) -> Vec<PreparedWordFilter> {
         }
         seen.push(word);
         if !has_semantic_synonym(word, &mut scratch) {
-            let char_len = if word.is_ascii() {
-                word.len()
-            } else {
-                word.chars().count()
-            };
-            filters.push(PreparedWordFilter {
-                finder: memchr::memmem::Finder::new(word.as_bytes()).into_owned(),
-                char_len,
-            });
+            filters.push(make_word_filter(word));
         }
         if seen.len() >= 512 {
             break;
@@ -521,10 +583,9 @@ fn build_word_filters(norm_query: &str) -> Vec<PreparedWordFilter> {
     }
     // Check non-acronym-eligible and longer needles first for fastest rejection.
     filters.sort_by(|a, b| {
-        let a_acro = (2..=5).contains(&a.char_len);
-        let b_acro = (2..=5).contains(&b.char_len);
-        a_acro
-            .cmp(&b_acro)
+        (2..=5)
+            .contains(&a.char_len)
+            .cmp(&(2..=5).contains(&b.char_len))
             .then_with(|| b.finder.needle().len().cmp(&a.finder.needle().len()))
     });
     filters
@@ -609,7 +670,7 @@ impl PreparedSpotlightQuery {
             return true;
         }
         let bytes = normalized.as_bytes();
-        let mut space_count: Option<usize> = None;
+        let mut word_stats: Option<(usize, u64)> = None;
         for filter in &self.word_filters {
             if filter.finder.find(bytes).is_some() {
                 continue;
@@ -617,9 +678,14 @@ impl PreparedSpotlightQuery {
             if !(2..=5).contains(&filter.char_len) {
                 return false;
             }
-            let spaces = *space_count
-                .get_or_insert_with(|| memchr::memchr_iter(b' ', bytes).take(4).count());
-            if spaces + 1 < filter.char_len {
+            let (word_count, initial_mask) =
+                *word_stats.get_or_insert_with(|| compute_word_stats(bytes));
+            if word_count < filter.char_len {
+                return false;
+            }
+            if filter.acronym_mask != 0
+                && (initial_mask & filter.acronym_mask) != filter.acronym_mask
+            {
                 return false;
             }
         }
@@ -667,7 +733,12 @@ impl PreparedSpotlightQuery {
                 words: &[],
                 allow_fuzzy: false,
             };
-            return calculate_lexical_score_ctx(normalized, "", &ctx, scratch);
+            let search = LexicalSearch {
+                q_ctx: &ctx,
+                finder: &self.phrase_finder,
+                query_has_space: self.multiword,
+            };
+            return calculate_lexical_score_ctx_pruned((normalized, ""), search, 0.0, scratch);
         }
         if !self.multiword || words.is_empty() || !self.passes_word_filters(normalized) {
             return 0.0;
@@ -684,9 +755,9 @@ impl PreparedSpotlightQuery {
         }
     }
 
-    pub(crate) fn score_normalized_file_name_with_scratch<'a>(
+    pub(crate) fn score_normalized_file_lexical_with_scratch<'a>(
         &self,
-        (name, normalized, kind): (&str, &'a str, SpotlightResultKind),
+        normalized: &'a str,
         phrase_matched: bool,
         (words, scratch): (&[PreparedQueryWord<'_>], &mut Vec<&'a str>),
     ) -> f64 {
@@ -698,11 +769,32 @@ impl PreparedSpotlightQuery {
         {
             return 0.0;
         }
-        let score = self.score_lexical_file_name(normalized, phrase_matched, (words, scratch));
+        self.score_lexical_file_name(normalized, phrase_matched, (words, scratch))
+    }
+
+    pub(crate) fn adjust_file_kind_score(
+        &self,
+        score: f64,
+        info: (&str, &str, SpotlightResultKind),
+    ) -> f64 {
+        apply_file_kind_score_adjustment(score, info, self.norm_query.as_str())
+    }
+
+    pub(crate) fn score_normalized_file_name_with_scratch<'a>(
+        &self,
+        (name, normalized, kind): (&str, &'a str, SpotlightResultKind),
+        phrase_matched: bool,
+        (words, scratch): (&[PreparedQueryWord<'_>], &mut Vec<&'a str>),
+    ) -> f64 {
+        let score = self.score_normalized_file_lexical_with_scratch(
+            normalized,
+            phrase_matched,
+            (words, scratch),
+        );
         if score <= 0.0 {
             return 0.0;
         }
-        apply_file_kind_score_adjustment(score, (name, normalized, kind), query)
+        apply_file_kind_score_adjustment(score, (name, normalized, kind), self.norm_query.as_str())
     }
 }
 
@@ -780,13 +872,70 @@ pub fn executable_bonus(raw_title: &str, target: &str) -> i32 {
     }
 }
 
+fn compute_word_stats(bytes: &[u8]) -> (usize, u64) {
+    let (mut count, mut mask) = (0usize, 0u64);
+    if let Some(&b0) = bytes.first()
+        && b0 != b' '
+    {
+        count = 1;
+        mask |= ascii_initial_bit(b0);
+    }
+    for sp in memchr::memchr_iter(b' ', bytes) {
+        if let Some(&bn) = bytes.get(sp + 1)
+            && bn != b' '
+        {
+            count += 1;
+            mask |= ascii_initial_bit(bn);
+        }
+    }
+    (count, mask)
+}
+
+#[cfg(test)]
 fn calculate_lexical_score_ctx<'a>(
     title: &'a str,
     subtitle: &'a str,
     q_ctx: &QueryContext<'_>,
     scratch: &mut Vec<&'a str>,
 ) -> f64 {
-    let norm_query = q_ctx.norm_query;
+    let finder = memchr::memmem::Finder::new(q_ctx.norm_query.as_bytes());
+    let search = LexicalSearch {
+        q_ctx,
+        finder: &finder,
+        query_has_space: q_ctx.norm_query.contains(' '),
+    };
+    calculate_lexical_score_ctx_pruned((title, subtitle), search, 0.0, scratch)
+}
+
+#[inline]
+fn score_subtitle_lexical_pruned<'a>(
+    subtitle: &'a str,
+    search: LexicalSearch<'_>,
+    min_lexical: f64,
+    scratch: &mut Vec<&'a str>,
+) -> f64 {
+    if subtitle.is_empty() || min_lexical > 350.0 {
+        return 0.0;
+    }
+    if search.finder.find(subtitle.as_bytes()).is_some() {
+        return 350.0;
+    }
+    if min_lexical <= 250.0
+        && !search.q_ctx.words.is_empty()
+        && score_with_query_words(subtitle, search.q_ctx, scratch) > 0
+    {
+        return 250.0;
+    }
+    0.0
+}
+
+fn calculate_lexical_score_ctx_pruned<'a>(
+    (title, subtitle): (&'a str, &'a str),
+    search: LexicalSearch<'_>,
+    min_lexical: f64,
+    scratch: &mut Vec<&'a str>,
+) -> f64 {
+    let norm_query = search.q_ctx.norm_query;
     if title.is_empty() {
         return 0.0;
     }
@@ -798,26 +947,25 @@ fn calculate_lexical_score_ctx<'a>(
         let penalty = i32::try_from(diff.min(100)).unwrap_or(100);
         return 900.0 - f64::from(penalty);
     }
-    let word_score = match_word_boundaries(title, norm_query);
-    if word_score > 0.0 {
-        return word_score;
+    if min_lexical > 850.0 {
+        return 0.0;
     }
-    if title.contains(norm_query) {
+    if !search.query_has_space {
+        let word_score = match_word_boundaries(title, norm_query);
+        if word_score > 0.0 {
+            return word_score;
+        }
+    }
+    if min_lexical <= 700.0 && search.finder.find(title.as_bytes()).is_some() {
         return 700.0;
     }
-    if !q_ctx.words.is_empty() && score_with_query_words(title, q_ctx, scratch) > 0 {
+    if min_lexical <= 500.0
+        && !search.q_ctx.words.is_empty()
+        && score_with_query_words(title, search.q_ctx, scratch) > 0
+    {
         return 500.0;
     }
-    if !subtitle.is_empty() && subtitle.contains(norm_query) {
-        return 350.0;
-    }
-    if !subtitle.is_empty()
-        && !q_ctx.words.is_empty()
-        && score_with_query_words(subtitle, q_ctx, scratch) > 0
-    {
-        return 250.0;
-    }
-    0.0
+    score_subtitle_lexical_pruned(subtitle, search, min_lexical, scratch)
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -829,8 +977,23 @@ fn utf16_len(s: &str) -> usize {
 }
 
 fn match_word_boundaries(title: &str, query: &str) -> f64 {
+    let bytes = title.as_bytes();
     let mut prefix_match = false;
-    for word in title.split(' ').filter(|w| !w.is_empty()) {
+    let mut start = 0usize;
+    for sp in memchr::memchr_iter(b' ', bytes) {
+        if sp > start {
+            let word = &title[start..sp];
+            if word == query {
+                return 850.0;
+            }
+            if !prefix_match && word.starts_with(query) {
+                prefix_match = true;
+            }
+        }
+        start = sp + 1;
+    }
+    if start < bytes.len() {
+        let word = &title[start..];
         if word == query {
             return 850.0;
         }
@@ -1097,6 +1260,22 @@ impl AppSearchIndex {
         self.score_arena_rows_top_k(cap, &q_ctx, &cmp)
     }
 
+    #[inline]
+    fn score_arena_row<'a>(
+        &'a self,
+        row: &AppIndexRow,
+        (search, min_lexical): (LexicalSearch<'_>, f64),
+        scratch: &mut Vec<&'a str>,
+    ) -> f64 {
+        let (title, subtitle, stem, filename) = row.fields(&self.arena);
+        score_prepared_slices_ctx_pruned(
+            (title, subtitle),
+            (stem, filename),
+            (search, min_lexical),
+            scratch,
+        )
+    }
+
     fn score_arena_rows_top_k<F>(
         &self,
         cap: usize,
@@ -1106,38 +1285,50 @@ impl AppSearchIndex {
     where
         F: Fn(&str, &str) -> Ordering,
     {
+        let finder = memchr::memmem::Finder::new(q_ctx.norm_query.as_bytes());
+        let search = LexicalSearch {
+            q_ctx,
+            finder: &finder,
+            query_has_space: q_ctx.norm_query.contains(' '),
+        };
         let mut scratch = Vec::with_capacity(32);
         let mut heap: BinaryHeap<HeapMatch<'_, F>> = BinaryHeap::with_capacity(cap + 1);
         for (idx, row) in self.rows.iter().enumerate() {
-            let (title, subtitle, stem, filename) = row.fields(&self.arena);
-            let lexical =
-                score_prepared_slices_ctx((title, subtitle), (stem, filename), q_ctx, &mut scratch);
-            if lexical <= 0.0 {
-                continue;
+            let bonus_f = f64::from(row.bonus);
+            let worst = (heap.len() == cap)
+                .then(|| heap.peek().map(|w| w.score))
+                .flatten();
+            let min_lex = worst.map_or(0.0, |w| (w - bonus_f).max(0.0));
+            let lex = self.score_arena_row(row, (search, min_lex), &mut scratch);
+            let score = lex + bonus_f;
+            if lex > 0.0 && worst.is_none_or(|w| score >= w) {
+                let raw_title = row.raw_title(&self.arena);
+                push_top_k(
+                    &mut heap,
+                    cap,
+                    HeapMatch {
+                        score,
+                        raw_title,
+                        index: idx,
+                        cmp,
+                    },
+                );
             }
-            let candidate_score = lexical + f64::from(row.bonus);
-            if heap.len() == cap && heap.peek().is_some_and(|w| candidate_score < w.score) {
-                continue;
-            }
-            push_top_k(
-                &mut heap,
-                cap,
-                HeapMatch {
-                    score: candidate_score,
-                    raw_title: row.raw_title(&self.arena),
-                    index: idx,
-                    cmp,
-                },
-            );
         }
-        heap.into_sorted_vec()
-            .into_iter()
-            .map(|m| AppRankMatch {
-                score: m.score,
-                index: m.index,
-            })
-            .collect()
+        heap_to_app_matches(heap)
     }
+}
+
+fn heap_to_app_matches<F: Fn(&str, &str) -> Ordering>(
+    heap: BinaryHeap<HeapMatch<'_, F>>,
+) -> Vec<AppRankMatch> {
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|m| AppRankMatch {
+            score: m.score,
+            index: m.index,
+        })
+        .collect()
 }
 
 fn push_top_k<T: Ord>(heap: &mut BinaryHeap<T>, cap: usize, candidate: T) {
@@ -1225,6 +1416,34 @@ where
         .collect()
 }
 
+#[derive(Default)]
+struct FastTargetHasher(u64);
+
+impl Hasher for FastTargetHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(c)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
 #[derive(Eq)]
 struct IcaseTargetKey<'a>(Cow<'a, str>);
 
@@ -1240,13 +1459,16 @@ impl PartialEq for IcaseTargetKey<'_> {
 }
 
 impl std::hash::Hash for IcaseTargetKey<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
         let s = self.0.as_ref();
         if s.is_ascii() {
+            let mut h = s.len() as u64;
             for &b in s.as_bytes() {
-                state.write_u8(b.to_ascii_lowercase());
+                h = (h.rotate_left(5) ^ u64::from(b.to_ascii_lowercase()))
+                    .wrapping_mul(0x517c_c1b7_2722_0a95);
             }
-            state.write_u8(0xFF);
+            state.write_u64(h);
         } else {
             s.hash(state);
         }
@@ -1255,10 +1477,13 @@ impl std::hash::Hash for IcaseTargetKey<'_> {
 
 fn dedup_best_by_target(
     batches: &[Vec<SpotlightSearchItem>],
-) -> HashMap<IcaseTargetKey<'_>, &SpotlightSearchItem> {
+) -> HashMap<IcaseTargetKey<'_>, &SpotlightSearchItem, BuildHasherDefault<FastTargetHasher>> {
     let total_hint: usize = batches.iter().map(Vec::len).sum();
-    let mut best_by_target: HashMap<IcaseTargetKey<'_>, &SpotlightSearchItem> =
-        HashMap::with_capacity(total_hint);
+    let mut best_by_target: HashMap<
+        IcaseTargetKey<'_>,
+        &SpotlightSearchItem,
+        BuildHasherDefault<FastTargetHasher>,
+    > = HashMap::with_capacity_and_hasher(total_hint, BuildHasherDefault::default());
     for group in batches {
         for item in group {
             let key = target_icase_key(&item.target);

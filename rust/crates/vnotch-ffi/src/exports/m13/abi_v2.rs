@@ -45,7 +45,7 @@ fn map_hresult_to_status(hr: i32) -> VnStatus {
 /// Enumerates video color cameras as UTF-8 JSON `[{"id":"...","name":"..."}]`.
 ///
 /// Caller must free non-empty `out_json` via `vn_free_bytes`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_enumerate_devices(out_json: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
         write_out(out_json, VnOwnedBytes::empty())?;
@@ -59,7 +59,7 @@ pub extern "system" fn vn_webcam_enumerate_devices(out_json: *mut VnOwnedBytes) 
 ///
 /// When `session > 0`, forwards `WebcamFrameReady`/`WebcamFailed` to that M04 `ShellEvents` queue.
 /// When `session == 0`, binds a local queue drained by [`vn_webcam_capture_poll_events`].
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_capture_create(session: i64, out_handle: *mut i64) -> i32 {
     ffi_guard(|| {
         write_out(out_handle, 0)?;
@@ -79,7 +79,7 @@ pub extern "system" fn vn_webcam_capture_create(session: i64, out_handle: *mut i
 /// Polls up to `max_events` queued webcam events as UTF-8 JSON for `session == 0` capture handles.
 ///
 /// Caller must free non-empty `out_json_utf8` via `vn_free_bytes`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_capture_poll_events(
     handle: i64,
     max_events: u32,
@@ -100,7 +100,7 @@ pub extern "system" fn vn_webcam_capture_poll_events(
 }
 
 /// Destroys a webcam capture engine handle and detaches active capture resources.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_capture_destroy(handle: i64) -> i32 {
     ffi_guard(|| {
         if capture_destroy(handle) {
@@ -112,7 +112,7 @@ pub extern "system" fn vn_webcam_capture_destroy(handle: i64) -> i32 {
 }
 
 /// Starts asynchronous capture for the specified `VnWebcamStartRequest`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_capture_start(
     handle: i64,
     req: *const VnWebcamStartRequest,
@@ -136,7 +136,7 @@ pub extern "system" fn vn_webcam_capture_start(
 }
 
 /// Stops capture immediately (`stop_mode = 0`) or gracefully (`stop_mode = 1`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_capture_stop(
     handle: i64,
     stop_mode: u32,
@@ -154,7 +154,7 @@ pub extern "system" fn vn_webcam_capture_stop(
 }
 
 /// Advances and returns the capture session's monotonic generation token.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_capture_next_generation(
     handle: i64,
     out_generation: *mut u64,
@@ -168,7 +168,7 @@ pub extern "system" fn vn_webcam_capture_next_generation(
 }
 
 /// Reads the current capture lifecycle state into `out_state`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_capture_get_state(
     handle: i64,
     out_state: *mut VnWebcamStatePod,
@@ -193,7 +193,7 @@ pub extern "system" fn vn_webcam_capture_get_state(
 }
 
 /// Polls GPU readiness or acquires the front CPU frame (`presenter_handle` or `cpu_dst`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_acquire_frame(
     capture_handle: i64,
     req: *const VnWebcamAcquireRequest,
@@ -230,7 +230,7 @@ pub extern "system" fn vn_webcam_acquire_frame(
 }
 
 /// ABI 2.2 standalone GPU `SurfaceCopy` creation returning `VnStatus` + diagnostic `HRESULT`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_gpu_create_v2(
     req: *const VnWebcamGpuCreateRequest,
     out_handle: *mut i64,
@@ -252,7 +252,7 @@ pub extern "system" fn vn_webcam_gpu_create_v2(
 }
 
 /// ABI 2.2 standalone GPU frame submission returning `VnStatus` + diagnostic `HRESULT`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_gpu_submit_v2(
     handle: i64,
     surface_unknown: isize,
@@ -274,7 +274,7 @@ pub extern "system" fn vn_webcam_gpu_submit_v2(
 }
 
 /// ABI 2.2 standalone GPU frame present returning `VnStatus` + diagnostic `HRESULT`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_gpu_present_v2(
     handle: i64,
     destination_surface9: isize,
@@ -295,7 +295,7 @@ pub extern "system" fn vn_webcam_gpu_present_v2(
 }
 
 /// ABI 2.2 standalone GPU `SurfaceCopy` destruction returning `VnStatus`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_webcam_gpu_destroy_v2(handle: i64) -> i32 {
     ffi_guard(|| {
         if gpu_destroy(handle) {

@@ -620,6 +620,15 @@ mod tests {
             std::time::Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 10 });
         assert!(best < budget, "{best:?}");
         assert_eq!(second, first);
+        panel.trim_cache();
+        assert!(panel.card_cache.is_empty());
+        assert!(panel.wrap_cache.is_empty());
+        assert!(panel.drop_border.is_none());
+        assert!(panel.dust_pixels.is_empty());
+        assert!(panel.hits.is_empty());
+        second.fill(0);
+        panel.draw(perf_draw_target(&mut second), &view, &frame)?;
+        assert_eq!(second, first);
         Ok(())
     }
 
@@ -1289,6 +1298,18 @@ impl TrayView {
     pub fn invalidate_theme(&mut self) {
         self.card_cache.clear();
         self.drop_border = None;
+    }
+
+    pub fn trim_cache(&mut self) {
+        self.card_cache.clear();
+        self.card_cache.shrink_to_fit();
+        self.wrap_cache.clear();
+        self.wrap_cache.shrink_to_fit();
+        self.drop_border = None;
+        self.dust_pixels.clear();
+        self.dust_pixels.shrink_to_fit();
+        self.hits.clear();
+        self.hits.shrink_to_fit();
     }
 
     pub fn text_byte_at(&mut self, text: &str, (em, rel_x): (f32, f64), scale: f64) -> usize {

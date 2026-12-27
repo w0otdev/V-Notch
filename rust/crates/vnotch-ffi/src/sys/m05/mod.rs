@@ -115,7 +115,8 @@ pub enum M05Event {
     },
 }
 
-const M05_SESSION_QUEUE_CAP: usize = 4096;
+const M05_LOCAL_QUEUE_CAP: usize = 64;
+const M05_SESSION_QUEUE_CAP: usize = 256;
 
 static SESSION_EVENT_QUEUES: Mutex<Option<HashMap<i64, Weak<EventQueue<M05Event>>>>> =
     Mutex::new(None);
@@ -128,7 +129,7 @@ static SESSION_WAKE_HWNDS: Mutex<Option<HashMap<i64, isize>>> = Mutex::new(None)
 #[must_use]
 pub fn acquire_m05_session_queue(session: i64) -> Arc<EventQueue<M05Event>> {
     if session <= 0 {
-        return Arc::new(EventQueue::new(M05_SESSION_QUEUE_CAP, 0, WM_VNOTCH_WAKE));
+        return Arc::new(EventQueue::new(M05_LOCAL_QUEUE_CAP, 0, WM_VNOTCH_WAKE));
     }
     let mut guard = SESSION_EVENT_QUEUES.lock();
     let map = guard.get_or_insert_with(HashMap::new);
@@ -425,3 +426,34 @@ impl ActorCancel {
 }
 
 pub mod bluetooth_menu;
+
+#[cfg(test)]
+mod queue_budget_tests {
+    use super::*;
+
+    fn assert_queue_cap(session: i64, expected: usize) {
+        let queue = acquire_m05_session_queue(session);
+        for i in 0..expected {
+            assert!(
+                queue
+                    .push(M05Event::BtNotificationDismiss {
+                        generation: i as u64
+                    })
+                    .is_ok()
+            );
+        }
+        assert!(
+            queue
+                .push(M05Event::BtNotificationDismiss { generation: 999 })
+                .is_err()
+        );
+        let mut drained = Vec::new();
+        assert_eq!(queue.drain_into(&mut drained, usize::MAX), expected);
+    }
+
+    #[test]
+    fn local_and_session_queues_enforce_compact_bounds() {
+        assert_queue_cap(0, M05_LOCAL_QUEUE_CAP);
+        assert_queue_cap(0x7051_0001, M05_SESSION_QUEUE_CAP);
+    }
+}

@@ -121,39 +121,61 @@ impl AiUsageSnapshot {
         }
     }
 
+    fn apply_claude_counts(&mut self, counts: [Option<i64>; 4]) -> bool {
+        let input = counts[0].filter(|&n| n >= 0).unwrap_or(self.input);
+        let output = counts[1].filter(|&n| n >= 0).unwrap_or(self.output);
+        let cache_read = counts[2].filter(|&n| n >= 0).unwrap_or(self.cache_read);
+        let cache_created = counts[3].filter(|&n| n >= 0).unwrap_or(self.cache_created);
+        let tokens = Some(input + output + cache_read + cache_created);
+        let changed = self.input != input
+            || self.output != output
+            || self.cache_read != cache_read
+            || self.cache_created != cache_created
+            || self.tokens != tokens;
+        self.input = input;
+        self.output = output;
+        self.cache_read = cache_read;
+        self.cache_created = cache_created;
+        self.tokens = tokens;
+        changed
+    }
+
     /// Updates usage counters from a parsed SSE JSON payload, returning `true` if changed.
     pub fn update_from_json(&mut self, root: &Value, provider: AiProvider) -> bool {
-        let before = self.clone();
         match provider {
             AiProvider::Gemini => {
                 if let Some(gemini) = root.get("usageMetadata")
                     && let Some(t) = json_non_neg_i64(gemini, "totalTokenCount")
+                    && self.tokens != Some(t)
                 {
                     self.tokens = Some(t);
+                    return true;
                 }
+                false
             }
-            AiProvider::Claude => {
-                let target = root.get("message").unwrap_or(root);
-                if let Some(claude) = target.get("usage") {
-                    self.input = json_non_neg_i64(claude, "input_tokens").unwrap_or(self.input);
-                    self.output = json_non_neg_i64(claude, "output_tokens").unwrap_or(self.output);
-                    self.cache_read = json_non_neg_i64(claude, "cache_read_input_tokens")
-                        .unwrap_or(self.cache_read);
-                    self.cache_created = json_non_neg_i64(claude, "cache_creation_input_tokens")
-                        .unwrap_or(self.cache_created);
-                    self.tokens =
-                        Some(self.input + self.output + self.cache_read + self.cache_created);
-                }
-            }
+            AiProvider::Claude => root
+                .get("message")
+                .unwrap_or(root)
+                .get("usage")
+                .is_some_and(|claude| {
+                    self.apply_claude_counts([
+                        json_non_neg_i64(claude, "input_tokens"),
+                        json_non_neg_i64(claude, "output_tokens"),
+                        json_non_neg_i64(claude, "cache_read_input_tokens"),
+                        json_non_neg_i64(claude, "cache_creation_input_tokens"),
+                    ])
+                }),
             AiProvider::OpenAi | AiProvider::DeepSeek => {
                 if let Some(usage) = root.get("usage")
                     && let Some(t) = json_non_neg_i64(usage, "total_tokens")
+                    && self.tokens != Some(t)
                 {
                     self.tokens = Some(t);
+                    return true;
                 }
+                false
             }
         }
-        *self != before
     }
 }
 
@@ -643,7 +665,7 @@ impl SseStreamDecoder {
     ) -> Result<(), VnCoreError> {
         let mut offset = 0usize;
         while offset < chunk.len() && !self.completed {
-            if let Some(rel_nl) = chunk[offset..].iter().position(|&b| b == b'\n') {
+            if let Some(rel_nl) = memchr::memchr(b'\n', &chunk[offset..]) {
                 let seg = &chunk[offset..offset + rel_nl];
                 self.check_line_budget(seg.len())?;
                 self.consume_line(seg, out)?;
@@ -664,8 +686,11 @@ impl SseStreamDecoder {
     /// Returns `VnCoreError::Failure` on malformed trailing JSON or embedded API error object.
     pub fn finish(&mut self, out: &mut Vec<SseDecodedEvent>) -> Result<(), VnCoreError> {
         if !self.partial_line.is_empty() && !self.completed {
-            let line = std::mem::take(&mut self.partial_line);
-            self.dispatch_line_bytes(&line, out)?;
+            let mut line = std::mem::take(&mut self.partial_line);
+            let res = self.dispatch_line_bytes(&line, out);
+            line.clear();
+            self.partial_line = line;
+            res?;
         }
         if !self.completed && !self.event_data.is_empty() {
             self.flush_event_payload(out)?;
@@ -691,8 +716,11 @@ impl SseStreamDecoder {
             self.dispatch_line_bytes(segment, out)
         } else {
             self.partial_line.extend_from_slice(segment);
-            let line = std::mem::take(&mut self.partial_line);
-            self.dispatch_line_bytes(&line, out)
+            let mut line = std::mem::take(&mut self.partial_line);
+            let res = self.dispatch_line_bytes(&line, out);
+            line.clear();
+            self.partial_line = line;
+            res
         }
     }
 
@@ -726,15 +754,119 @@ impl SseStreamDecoder {
         if self.event_data.is_empty() {
             return Ok(());
         }
-        let payload = std::mem::take(&mut self.event_data);
+        let mut payload = std::mem::take(&mut self.event_data);
+        let res = self.process_event_payload(&payload, out);
+        payload.clear();
+        self.event_data = payload;
+        res
+    }
+
+    fn try_process_openai_chunk(
+        &mut self,
+        payload: &str,
+        out: &mut Vec<SseDecodedEvent>,
+    ) -> Result<bool, VnCoreError> {
+        let Ok(chunk) = serde_json::from_str::<OpenAiSseChunk>(payload) else {
+            return Ok(false);
+        };
+        if chunk.error.is_some() {
+            return Ok(false);
+        }
+        if let Some(total) = chunk.usage.and_then(|u| u.total_tokens)
+            && total >= 0
+            && self.usage.tokens != Some(total)
+        {
+            self.usage.tokens = Some(total);
+            out.push(SseDecodedEvent::Usage(self.usage.clone()));
+        }
+        if let Some(content) = chunk
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.delta)
+            .and_then(|d| d.content)
+        {
+            self.emit_delta_str(content, out)?;
+        }
+        Ok(true)
+    }
+
+    fn try_process_claude_chunk(
+        &mut self,
+        payload: &str,
+        out: &mut Vec<SseDecodedEvent>,
+    ) -> Result<bool, VnCoreError> {
+        let Ok(chunk) = serde_json::from_str::<ClaudeSseChunk>(payload) else {
+            return Ok(false);
+        };
+        if chunk.error.is_some() {
+            return Ok(false);
+        }
+        if let Some(u) = chunk.message.and_then(|m| m.usage).or(chunk.usage)
+            && self
+                .usage
+                .apply_claude_counts([u.input, u.output, u.cache_read, u.cache_created])
+        {
+            out.push(SseDecodedEvent::Usage(self.usage.clone()));
+        }
+        if let Some(d) = chunk.delta
+            && d.kind.as_deref() == Some("text_delta")
+            && let Some(text) = d.text
+        {
+            self.emit_delta_str(text, out)?;
+        }
+        if chunk.kind.as_deref() == Some("message_stop") {
+            self.completed = true;
+            out.push(SseDecodedEvent::Completed);
+        }
+        Ok(true)
+    }
+
+    fn process_event_payload(
+        &mut self,
+        payload: &str,
+        out: &mut Vec<SseDecodedEvent>,
+    ) -> Result<(), VnCoreError> {
         if payload == "[DONE]" {
             self.completed = true;
             out.push(SseDecodedEvent::Completed);
             return Ok(());
         }
-        let root: Value = serde_json::from_str(&payload)
+        let handled = match self.provider {
+            AiProvider::OpenAi | AiProvider::DeepSeek => {
+                self.try_process_openai_chunk(payload, out)?
+            }
+            AiProvider::Claude => self.try_process_claude_chunk(payload, out)?,
+            AiProvider::Gemini => false,
+        };
+        if handled {
+            return Ok(());
+        }
+        let root: Value = serde_json::from_str(payload)
             .map_err(|_| VnCoreError::Failure("spotlight.ai.emptyError".to_owned()))?;
         self.process_json_payload(&root, out)
+    }
+
+    fn emit_delta_str(
+        &mut self,
+        delta: String,
+        out: &mut Vec<SseDecodedEvent>,
+    ) -> Result<(), VnCoreError> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let delta_chars = if delta.is_ascii() {
+            delta.len()
+        } else {
+            delta.chars().count()
+        };
+        self.emitted_chars += delta_chars;
+        if self.emitted_chars > MAX_EMITTED_DELTA_CHARS {
+            return Err(VnCoreError::LimitExceeded("spotlight.ai.tooLong"));
+        }
+        self.received_delta = true;
+        out.push(SseDecodedEvent::Delta(delta));
+        Ok(())
     }
 
     fn process_json_payload(
@@ -785,17 +917,76 @@ impl SseStreamDecoder {
         out: &mut Vec<SseDecodedEvent>,
     ) -> Result<(), VnCoreError> {
         let delta = read_sse_delta(root, self.provider);
-        if delta.is_empty() {
-            return Ok(());
-        }
-        self.emitted_chars += delta.chars().count();
-        if self.emitted_chars > MAX_EMITTED_DELTA_CHARS {
-            return Err(VnCoreError::LimitExceeded("spotlight.ai.tooLong"));
-        }
-        self.received_delta = true;
-        out.push(SseDecodedEvent::Delta(delta));
-        Ok(())
+        self.emit_delta_str(delta, out)
     }
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseChunk {
+    #[serde(default)]
+    choices: Vec<OpenAiSseChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiSseUsage>,
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseChoice {
+    #[serde(default)]
+    delta: Option<OpenAiSseDelta>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseUsage {
+    #[serde(default)]
+    total_tokens: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeSseChunk {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    delta: Option<ClaudeSseDelta>,
+    #[serde(default)]
+    usage: Option<ClaudeSseUsage>,
+    #[serde(default)]
+    message: Option<ClaudeSseMessage>,
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeSseDelta {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeSseMessage {
+    #[serde(default)]
+    usage: Option<ClaudeSseUsage>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeSseUsage {
+    #[serde(default, rename = "input_tokens")]
+    input: Option<i64>,
+    #[serde(default, rename = "output_tokens")]
+    output: Option<i64>,
+    #[serde(default, rename = "cache_read_input_tokens")]
+    cache_read: Option<i64>,
+    #[serde(default, rename = "cache_creation_input_tokens")]
+    cache_created: Option<i64>,
 }
 
 fn push_gemini_parts(root: &Value, out: &mut Vec<SseDecodedEvent>) {

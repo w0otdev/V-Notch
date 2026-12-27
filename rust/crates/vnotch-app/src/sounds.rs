@@ -110,6 +110,7 @@ fn enqueue(data: &NotchSettings, cue: Option<InteractionCue>) {
             let (tx, rx) = bounded(8);
             match std::thread::Builder::new()
                 .name("ui-sounds".into())
+                .stack_size(512 * 1024)
                 .spawn(move || {
                     if let Err(error) = run(&rx) {
                         report(format_args!("Interaction sounds: {error}"));
