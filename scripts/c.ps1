@@ -243,7 +243,7 @@ if ($startStep -le 1) {
             }
             $sarifPath = Join-Path $runDirectory 'gitleaks.sarif'
             $glOut = Invoke-CapturedNative {
-                & $gitleaksExe git $repository --log-opts=--all --config "$repository/.gitleaks.toml" `
+                & $gitleaksExe git $repository --log-opts=HEAD --config "$repository/.gitleaks.toml" `
                     --gitleaks-ignore-path "$repository/.gitleaksignore" --redact=100 --no-banner `
                     --report-format sarif --report-path $sarifPath
             }

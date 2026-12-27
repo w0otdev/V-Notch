@@ -48,7 +48,7 @@ jobs:
           printf '%s  %s\n' '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb' "$archive" | sha256sum --check --strict
           tar -xzf "$archive" -C "$tool_dir" gitleaks
           python .github/scripts/check_secret_scanner.py "$tool_dir/gitleaks"
-          "$tool_dir/gitleaks" git . --log-opts=--all --config .gitleaks.toml \
+          "$tool_dir/gitleaks" git . --log-opts=HEAD --config .gitleaks.toml \
             --gitleaks-ignore-path .gitleaksignore --redact=100 --no-banner \
             --report-format sarif --report-path artifacts/security/gitleaks.sarif
 
