@@ -7288,17 +7288,22 @@ fn paint_progress_sample(
     }
 }
 
+fn progress_fill_coverage(x_rel: f64, length: f64, scale: f64) -> f64 {
+    if length <= 0.0 {
+        return 0.0;
+    }
+    let half = 0.5 / scale;
+    let overlap = (x_rel + half).min(length) - (x_rel - half).max(0.0);
+    (overlap * scale).clamp(0.0, 1.0)
+}
+
 fn paint_glass_progress_sample(
     pixel: &mut Rgba<u8>,
     (x_rel, length, scale): (f64, f64, f64),
     alpha: f64,
     palette: MediaPalette,
 ) {
-    let fill_cov = if length <= 0.0 {
-        0.0
-    } else {
-        (0.5 + (length - x_rel) * scale).clamp(0.0, 1.0)
-    };
+    let fill_cov = progress_fill_coverage(x_rel, length, scale);
     if fill_cov <= 0.0 {
         glass_progress(pixel, alpha, None, palette);
         return;
@@ -7327,11 +7332,7 @@ fn paint_progress_pixel(
     alpha: f64,
     palette: MediaPalette,
 ) {
-    let fill_cov = if length <= 0.0 {
-        0.0
-    } else {
-        (0.5 + (length - x_rel) * scale).clamp(0.0, 1.0)
-    };
+    let fill_cov = progress_fill_coverage(x_rel, length, scale);
     let grad = (x_rel / length.max(1.0)).clamp(0.0, 1.0);
     for i in 0..3 {
         let fill = crate::motion::mix(
@@ -7414,6 +7415,15 @@ mod text_strip_tests {
         pose.indeterminate_alpha = Some(0.55);
         paint_progress_sample(&mut glass, (10.0, 0.0, 1.0), (1.0, true), &pose);
         assert!(glass.0[0] > 100 && glass.0[3] > 100);
+    }
+
+    #[test]
+    fn progress_fill_coverage_is_continuous_on_left_cap_near_zero() {
+        assert_eq!(progress_fill_coverage(-0.25, 0.0, 1.0), 0.0);
+        let tiny = progress_fill_coverage(-0.25, 0.001, 1.0);
+        assert!(tiny > 0.0 && tiny < 0.01);
+        assert!((progress_fill_coverage(5.0, 10.0, 1.0) - 1.0).abs() < 1e-9);
+        assert!((progress_fill_coverage(10.0, 10.0, 1.0) - 0.5).abs() < 1e-9);
     }
 
     fn checker_cover(light: [u8; 4], dark: [u8; 4]) -> RgbaImage {

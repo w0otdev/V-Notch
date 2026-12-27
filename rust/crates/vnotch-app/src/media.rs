@@ -951,6 +951,103 @@ mod tests {
         assert!(reopen_fade.0 > 1.0 && reopen_fade.1 > 1.0);
         Ok(())
     }
+
+    #[test]
+    fn seek_release_guards_stale_ticks_and_snapshots_and_keeps_click_time() {
+        let mut player = Playback::default();
+        let mut song = MediaSnapshot {
+            session_key: "s1".into(),
+            track: "Track".into(),
+            duration_ticks: 100 * TICKS_PER_SECOND,
+            position_ticks: 10 * TICKS_PER_SECOND,
+            is_seek_enabled: true,
+            is_playing: true,
+            ..Default::default()
+        };
+        player.update(song.clone());
+        assert!(player.press_at((211.5, 85.735), 100.0, false));
+        assert_eq!(
+            player.release_at((211.5, 85.735), 130.0, false),
+            Some((TransportAction::Seek, 50 * TICKS_PER_SECOND))
+        );
+        assert_eq!(player.pending_seek_notify, Some(50 * TICKS_PER_SECOND));
+        assert_eq!(player.times().0, "0:50");
+        player.set_now(150.0);
+        player.apply_progress_tick(10 * TICKS_PER_SECOND);
+        assert_eq!(player.position, 50 * TICKS_PER_SECOND);
+        player.set_now(200.0);
+        player.apply_progress_tick(51 * TICKS_PER_SECOND);
+        assert!((player.seek_spring.state.target_ratio - 0.51).abs() < 1e-6);
+        song.position_ticks = 10 * TICKS_PER_SECOND;
+        player.update_animated(song.clone(), 220.0, false);
+        assert_eq!(player.position, 51 * TICKS_PER_SECOND);
+        assert!(!player.seek_tween.animating(240.0));
+        song.position_ticks = 51 * TICKS_PER_SECOND;
+        player.update_animated(song, 300.0, false);
+        assert!(player.seek_guard.is_none());
+    }
+
+    #[test]
+    fn next_rewind_guards_stale_ticks_and_preserves_tween_on_track_change() {
+        let mut player = Playback::default();
+        let mut song = MediaSnapshot {
+            session_key: "s1".into(),
+            track: "First".into(),
+            duration_ticks: 100 * TICKS_PER_SECOND,
+            position_ticks: 60 * TICKS_PER_SECOND,
+            is_seek_enabled: true,
+            is_playing: true,
+            ..Default::default()
+        };
+        player.update_animated(song.clone(), 0.0, false);
+        assert!(
+            player
+                .command(TransportAction::Next, 100.0, 250.0)
+                .is_some()
+        );
+        let expected_at_220 = player.active_fraction(220.0);
+        player.set_now(140.0);
+        player.apply_progress_tick(60 * TICKS_PER_SECOND);
+        assert_eq!(player.position, 0);
+        song.track = "Second".into();
+        song.position_ticks = 0;
+        player.update_animated(song, 180.0, false);
+        assert!((player.active_fraction(220.0) - expected_at_220).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pending_timeline_track_switch_rewinds_without_live_shimmer() {
+        let mut player = Playback::default();
+        let mut song = MediaSnapshot {
+            session_key: "s1".into(),
+            track: "First".into(),
+            duration_ticks: 100 * TICKS_PER_SECOND,
+            position_ticks: 70 * TICKS_PER_SECOND,
+            is_seek_enabled: true,
+            is_playing: true,
+            ..Default::default()
+        };
+        player.update_animated(song.clone(), 0.0, false);
+        song.track = "Next".into();
+        song.duration_ticks = 0;
+        song.position_ticks = 0;
+        song.is_indeterminate = true;
+        song.is_timeline_pending = true;
+        player.update_animated(song, 100.0, false);
+        let mut frame = crate::motion::Frame {
+            page: vnotch_core::platform::NotchView::Media,
+            content_alpha: 1.0,
+            ..Default::default()
+        };
+        player.sample(&mut frame, 160.0, false);
+        assert!(frame.transport.indeterminate_alpha.is_none());
+        assert!(
+            frame
+                .transport
+                .seek_fraction
+                .is_some_and(|f| f > 0.05 && f < 0.7)
+        );
+    }
 }
 
 pub const TRACK_LEFT: f64 = 122.0;
@@ -965,6 +1062,8 @@ const PREV_REWIND_THRESHOLD_TICKS: i64 = 3 * TICKS_PER_SECOND;
 const EXTERNAL_SEEK_THRESHOLD_TICKS: u64 = 2 * TICKS_PER_SECOND.unsigned_abs();
 const PREV_CONSECUTIVE_WINDOW_MS: f64 = 3000.0;
 const PREV_REWIND_GUARD_MS: f64 = 5000.0;
+const TRACK_SWITCH_GUARD_MS: f64 = 2000.0;
+const USER_SEEK_GUARD_MS: f64 = 1500.0;
 type Command = (TransportAction, i64);
 
 enum Work {
@@ -1690,6 +1789,7 @@ pub struct Playback {
     last_now: f64,
     last_prev_rewind: Option<f64>,
     rewind_guard_until: Option<f64>,
+    seek_guard: Option<(f64, i64)>,
     pending_seek_notify: Option<i64>,
 }
 
@@ -1803,15 +1903,19 @@ impl Playback {
         changed
     }
 
+    fn is_live_indeterminate(&self) -> bool {
+        self.snapshot.is_indeterminate && !self.snapshot.is_timeline_pending
+    }
+
     fn indeterminate_animating(&self) -> bool {
-        self.snapshot.is_indeterminate
+        self.is_live_indeterminate()
             && self.snapshot.is_playing
             && !(self.reduced || self.lyrics.reduced)
             && self.text.mode == MarqueeMode::Active
     }
 
     fn indeterminate_pulse(&self, now: f64) -> Option<f64> {
-        self.snapshot.is_indeterminate.then(|| {
+        self.is_live_indeterminate().then(|| {
             if self.indeterminate_animating() {
                 let phase = (now.max(0.0) / 1000.0).rem_euclid(2.0);
                 let pulse = if phase <= 1.0 { phase } else { 2.0 - phase };
@@ -2140,9 +2244,28 @@ impl Playback {
         self.snap_seek(0.0);
         self.last_prev_rewind = None;
         self.rewind_guard_until = None;
+        self.seek_guard = None;
         self.pending_seek_notify = None;
         self.pending_play = None;
         self.seeking = false;
+    }
+
+    fn is_guarded_stale_seek(&mut self, position_ticks: i64, confirm_on_match: bool) -> bool {
+        let Some((until, target)) = self.seek_guard else {
+            return false;
+        };
+        if self.last_now >= until {
+            self.seek_guard = None;
+            return false;
+        }
+        if position_ticks.abs_diff(target) < EXTERNAL_SEEK_THRESHOLD_TICKS {
+            // Only clear on a real SMTC snapshot so queued pre-seek events cannot slip in after a local tick.
+            if confirm_on_match {
+                self.seek_guard = None;
+            }
+            return false;
+        }
+        true
     }
 
     fn is_stale_backward_snapshot(&self, snapshot: &MediaSnapshot, track_changed: bool) -> bool {
@@ -2164,6 +2287,7 @@ impl Playback {
         }
         if self.held != Some(TransportAction::Seek)
             && !self.is_stale_backward_snapshot(&snapshot, track_changed)
+            && (track_changed || !self.is_guarded_stale_seek(snapshot.position_ticks, true))
         {
             self.apply_progress_tick(snapshot.position_ticks);
         }
@@ -2219,13 +2343,18 @@ impl Playback {
         let was_active = self.active();
         let old_position = self.seek_origin.map_or(self.position, |(_, pos)| pos);
         let old_fraction = self.active_fraction(now);
+        let prev_seek_tween = self.seek_tween;
         let prev_play = (self.play_morph, self.pending_play);
         let track_changed = self.snapshot.session_key != snapshot.session_key
             || self.snapshot.track != snapshot.track;
         self.apply_snapshot(snapshot);
         let flags = (was_active, track_changed);
         self.update_animated_text((now, reduced), flags);
-        self.update_animated_progress((old_position, old_fraction), (now, reduced), flags);
+        self.update_animated_progress(
+            (old_position, old_fraction, prev_seek_tween),
+            (now, reduced),
+            flags,
+        );
         self.reconcile_play_morph(prev_play, flags, (now, reduced));
     }
 
@@ -2249,25 +2378,31 @@ impl Playback {
 
     fn update_animated_progress(
         &mut self,
-        (old_position, old_fraction): (i64, f64),
+        (old_position, old_fraction, prev_seek_tween): (i64, f64, ValueTween),
         (now, reduced): (f64, bool),
         (was_active, track_changed): (bool, bool),
     ) {
         if !was_active
             || reduced
-            || self.snapshot.is_indeterminate
+            || self.is_live_indeterminate()
             || (self.seek_flags & SEEK_FLAG_COLLAPSED != 0)
         {
             return;
         }
         let target = self.fraction();
         let delta = (old_fraction - target).abs();
-        if track_changed && delta > 0.005 {
-            self.seek_spring.snap(target);
-            self.seek_tween = ValueTween::snap(old_fraction, Curve::ExpOut6);
-            self.seek_tween.set(target, now, rewind_duration_ms(delta));
-        } else if !track_changed
-            && self.held != Some(TransportAction::Seek)
+        if track_changed {
+            if prev_seek_tween.animating(now) && (prev_seek_tween.target() - target).abs() <= 0.005
+            {
+                // Preserve an already-running Next rewind instead of restarting ExpOut6 mid-flight.
+                self.seek_spring.snap(target);
+                self.seek_tween = prev_seek_tween;
+            } else if delta > 0.005 {
+                self.seek_spring.snap(target);
+                self.seek_tween = ValueTween::snap(old_fraction, Curve::ExpOut6);
+                self.seek_tween.set(target, now, rewind_duration_ms(delta));
+            }
+        } else if self.held != Some(TransportAction::Seek)
             && self.snapshot.duration_ticks > 0
             && self.position.abs_diff(old_position) >= EXTERNAL_SEEK_THRESHOLD_TICKS
             && delta > f64::EPSILON
@@ -2324,6 +2459,7 @@ impl Playback {
         let target = self.fraction();
         self.seek_tween = ValueTween::snap(target, Curve::ExpOut6);
         self.seek_spring.target(old, target, (now, reduced));
+        self.seek_guard = Some((now + USER_SEEK_GUARD_MS, clamped));
         self.pending_seek_notify = Some(clamped);
         self.revision = self.revision.wrapping_add(1);
     }
@@ -2354,7 +2490,13 @@ impl Playback {
             }
             self.rewind_guard_until = None;
         }
+        if self.is_guarded_stale_seek(position_ticks, false) {
+            return;
+        }
         self.position = position_ticks;
+        if self.seek_spring.active && !self.is_seeking() && !self.snapshot.is_indeterminate {
+            self.seek_spring.state.target_ratio = self.fraction();
+        }
     }
 
     pub fn key(&self) -> (u64, i64, f64, Option<TransportAction>) {
@@ -2376,7 +2518,7 @@ impl Playback {
         if self.snapshot.duration_ticks <= 0 {
             return (progress_format_time(0), progress_format_time(0));
         }
-        let ticks = if !self.is_seeking() && self.seek_animating(self.last_now) {
+        let ticks = if !self.is_seeking() && self.seek_tween.animating(self.last_now) {
             let frac = self.active_fraction(self.last_now);
             let total_secs = self.snapshot.duration_ticks / TICKS_PER_SECOND;
             let secs = u32::try_from(total_secs.max(0)).unwrap_or(u32::MAX);
@@ -2424,6 +2566,7 @@ impl Playback {
         }
         self.held = Some(action);
         if action == TransportAction::Seek {
+            self.seek_guard = None;
             self.seek_origin = Some((point.0, self.position));
             self.set_seek_dragging(false);
             self.position = self.seek_ticks_for_x(point.0);
@@ -2496,6 +2639,7 @@ impl Playback {
     pub fn cancel_press(&mut self, now: f64) {
         self.held = None;
         self.set_seek_dragging(false);
+        self.seek_guard = None;
         if let Some((_, position)) = self.seek_origin.take() {
             self.position = position;
             self.snap_seek(self.fraction());
@@ -2511,7 +2655,12 @@ impl Playback {
         self.set_seek_dragging(false);
         let action = self.held.take()?;
         if action == TransportAction::Seek {
-            return self.can_seek().then_some((action, self.position));
+            if !self.can_seek() {
+                return None;
+            }
+            self.pending_seek_notify = Some(self.position);
+            self.seek_guard = Some((now + USER_SEEK_GUARD_MS, self.position));
+            return Some((action, self.position));
         }
         if hit(point) != Some(action) {
             return None;
@@ -2561,6 +2710,26 @@ impl Playback {
         }
     }
 
+    fn rewind_for_next(&mut self, now: f64) {
+        self.last_prev_rewind = None;
+        self.seek_guard = None;
+        let from = self.active_fraction(now);
+        if self.snapshot.is_indeterminate || from <= 0.005 {
+            self.rewind_guard_until = None;
+            return;
+        }
+        self.position = 0;
+        self.rewind_guard_until = Some(now + TRACK_SWITCH_GUARD_MS);
+        self.seek_spring.snap(0.0);
+        self.seek_tween = ValueTween::snap(from, Curve::ExpOut6);
+        let duration = if self.reduced {
+            0.0
+        } else {
+            rewind_duration_ms(from)
+        };
+        self.seek_tween.set(0.0, now, duration);
+    }
+
     pub fn command(&mut self, action: TransportAction, now: f64, delay: f64) -> Option<Command> {
         self.last_now = now;
         if self.last_action.is_some_and(|last| now - last < delay) {
@@ -2570,24 +2739,11 @@ impl Playback {
         self.button_feedback(action, now, self.reduced);
         match action {
             TransportAction::Previous => {
-                self.prepare_previous_track(now, self.reduced);
-            }
-            TransportAction::Next => {
-                self.last_prev_rewind = None;
-                self.rewind_guard_until = None;
-                let from = self.active_fraction(now);
-                if !self.snapshot.is_indeterminate && from > 0.005 {
-                    self.position = 0;
-                    self.seek_spring.snap(0.0);
-                    self.seek_tween = ValueTween::snap(from, Curve::ExpOut6);
-                    let duration = if self.reduced {
-                        0.0
-                    } else {
-                        rewind_duration_ms(from)
-                    };
-                    self.seek_tween.set(0.0, now, duration);
+                if !self.prepare_previous_track(now, self.reduced) {
+                    self.rewind_guard_until = Some(now + TRACK_SWITCH_GUARD_MS);
                 }
             }
+            TransportAction::Next => self.rewind_for_next(now),
             TransportAction::TogglePlayPause | TransportAction::Seek => {}
         }
         Some((action, 0))
@@ -2807,6 +2963,14 @@ impl Player {
         playback.sync_video(presentation, self.queue.target_hwnd());
     }
 
+    fn sync_host_progress(&self, playback: &mut Playback) -> ProgressState {
+        let frame = self.host.progress_tick(0);
+        if frame.duration_ticks == playback.snapshot.duration_ticks {
+            playback.apply_progress_tick(frame.position_ticks);
+        }
+        frame.state
+    }
+
     pub fn refresh(
         &mut self,
         playback: &mut Playback,
@@ -2817,9 +2981,14 @@ impl Player {
         playback.last_now = now;
         let mut events = Vec::new();
         self.queue.drain_into(&mut events, 64);
-        if !events.is_empty() && playback.active() && playback.held != Some(TransportAction::Seek) {
-            let frame = self.host.progress_tick(0);
-            playback.apply_progress_tick(frame.position_ticks);
+        if !events.is_empty()
+            && !events
+                .iter()
+                .any(|e| matches!(e, MediaEvent::SnapshotChanged { .. }))
+            && playback.active()
+            && playback.held != Some(TransportAction::Seek)
+        {
+            let _ = self.sync_host_progress(playback);
         }
         for event in events {
             if let MediaEvent::SnapshotChanged { snapshot } = event {
@@ -2849,10 +3018,12 @@ impl Player {
         if let Some(target) = playback.pending_seek_notify.take() {
             self.host.seek_notify(target, current_utc_dotnet_ticks());
         }
-        if playback.active() && playback.held != Some(TransportAction::Seek) {
-            let frame = self.host.progress_tick(0);
-            playback.seeking = matches!(frame.state, ProgressState::Seeking);
-            playback.apply_progress_tick(frame.position_ticks);
+        if playback.active()
+            && playback.held != Some(TransportAction::Seek)
+            && !self.queue.is_wake_pending()
+        {
+            let state = self.sync_host_progress(playback);
+            playback.seeking = matches!(state, ProgressState::Seeking);
         } else {
             playback.seeking = false;
         }
