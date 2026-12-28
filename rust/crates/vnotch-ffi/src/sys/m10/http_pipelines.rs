@@ -23,7 +23,7 @@ use vnotch_core::media::platform::{
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::policy::{
     MediaPublishInputs, SessionGapEvalInput, YouTubeAdEvalInputs, eval_likely_youtube_ad,
-    eval_transient_session_gap, evaluate_should_publish,
+    eval_transient_session_gap, evaluate_should_publish, get_awaiting_metadata_poll_interval_ticks,
 };
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::progress::{
@@ -154,6 +154,8 @@ struct ReconcileState {
     ad_transition_started_utc: i64,
     gap_started_utc: i64,
     last_track_change_utc: i64,
+    timeline_pending_poll_utc: i64,
+    edge_seek_poll_utc: i64,
     last_stable_track: String,
     last_stable_source: String,
     last_stable_session_key: String,
@@ -184,6 +186,8 @@ impl ReconcileState {
     fn clear_transient_timers(&mut self) {
         self.gap_started_utc = 0;
         self.ad_transition_started_utc = 0;
+        self.timeline_pending_poll_utc = 0;
+        self.edge_seek_poll_utc = 0;
         self.clear_pending_switch();
     }
 }
@@ -456,6 +460,11 @@ impl MediaEngineHost {
         let now_ticks = current_utc_dotnet_ticks();
         if to_end {
             let is_browser = self.snapshot.read().is_browser_session;
+            if is_browser {
+                // Re-poll after the 0.2s end-edge lead finishes so autoplay track transitions settle.
+                self.reconcile.lock().edge_seek_poll_utc =
+                    now_ticks.saturating_add(450 * (TICKS_PER_SECOND / 1000));
+            }
             self.dirty.mark(
                 super::smtc::DIRTY_MEDIA_PROPS
                     | super::smtc::DIRTY_PLAYBACK
@@ -558,6 +567,18 @@ impl MediaEngineHost {
             tokio::select! {
                 () = self.dirty.notified() => {}
                 () = sleep_until_opt(deadline) => {
+                    let now_ticks = current_utc_dotnet_ticks();
+                    {
+                        let mut rec = self.reconcile.lock();
+                        if rec.edge_seek_poll_utc > 0 && rec.edge_seek_poll_utc <= now_ticks {
+                            rec.edge_seek_poll_utc = 0;
+                        }
+                        if rec.timeline_pending_poll_utc > 0
+                            && rec.timeline_pending_poll_utc <= now_ticks
+                        {
+                            rec.timeline_pending_poll_utc = 0;
+                        }
+                    }
                     if let Ok(sessions) = adapter.collect_sessions(false).await {
                         self.reconcile_sessions(&sessions);
                     }
@@ -804,6 +825,8 @@ impl MediaEngineHost {
         (plat, clean_title, track_changed): (MediaPlatform, &str, bool),
         now_ticks: i64,
     ) -> (bool, bool) {
+        const TIMELINE_PENDING_WINDOW_TICKS: i64 = 6 * TICKS_PER_SECOND;
+        const NON_LIVE_PENDING_MAX_TICKS: i64 = 15 * TICKS_PER_SECOND;
         let mut rec = self.reconcile.lock();
         if rec.startup_sync_until_utc == 0 {
             rec.startup_sync_until_utc = now_ticks.saturating_add(5 * TICKS_PER_SECOND);
@@ -811,17 +834,40 @@ impl MediaEngineHost {
         if track_changed || rec.last_track_change_utc == 0 {
             rec.last_track_change_utc = now_ticks;
         }
+        if track_changed {
+            rec.edge_seek_poll_utc = 0;
+        }
         if !can_platform_be_live(plat) {
             rec.classifier.reset();
             let missing_dur = !MediaTimelinePolicy::has_finite_duration(winner.duration_ticks);
+            rec.timeline_pending_poll_utc = if missing_dur {
+                next_timeline_pending_poll_utc(
+                    now_ticks,
+                    rec.last_track_change_utc,
+                    NON_LIVE_PENDING_MAX_TICKS,
+                )
+            } else {
+                0
+            };
             return (missing_dur, missing_dur);
         }
         if !MediaTimelinePolicy::has_finite_duration(winner.duration_ticks) {
             rec.classifier.reset();
             let pending = winner.duration_ticks <= 0
-                && now_ticks.saturating_sub(rec.last_track_change_utc) < 6 * TICKS_PER_SECOND;
+                && now_ticks.saturating_sub(rec.last_track_change_utc)
+                    < TIMELINE_PENDING_WINDOW_TICKS;
+            rec.timeline_pending_poll_utc = if pending {
+                next_timeline_pending_poll_utc(
+                    now_ticks,
+                    rec.last_track_change_utc,
+                    TIMELINE_PENDING_WINDOW_TICKS,
+                )
+            } else {
+                0
+            };
             return (true, pending);
         }
+        rec.timeline_pending_poll_utc = 0;
         let identity = format!("{}|{}", winner.session_key, clean_title);
         let dur_sec = ticks_to_secs(winner.duration_ticks);
         let seek_start_sec = ticks_to_secs(winner.seek_start_ticks);
@@ -922,6 +968,21 @@ impl MediaEngineHost {
 }
 
 #[cfg(all(windows, not(miri)))]
+fn next_timeline_pending_poll_utc(
+    now_ticks: i64,
+    track_change_utc: i64,
+    max_window_ticks: i64,
+) -> i64 {
+    let deadline = track_change_utc.saturating_add(max_window_ticks);
+    if now_ticks >= deadline {
+        return 0;
+    }
+    let elapsed = now_ticks.saturating_sub(track_change_utc).max(0);
+    let interval = get_awaiting_metadata_poll_interval_ticks(elapsed);
+    now_ticks.saturating_add(interval).min(deadline)
+}
+
+#[cfg(all(windows, not(miri)))]
 fn compute_reconcile_delay(rec: &ReconcileState, now_utc: i64) -> Option<std::time::Duration> {
     const MIN_EXPIRED_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
     let mut earliest_utc: Option<i64> = None;
@@ -943,6 +1004,12 @@ fn compute_reconcile_delay(rec: &ReconcileState, now_utc: i64) -> Option<std::ti
             rec.pending_started_utc
                 .saturating_add(rec.pending_hold_ticks),
         );
+    }
+    if rec.timeline_pending_poll_utc > 0 {
+        consider(rec.timeline_pending_poll_utc);
+    }
+    if rec.edge_seek_poll_utc > 0 {
+        consider(rec.edge_seek_poll_utc);
     }
     let due_utc = earliest_utc?;
     if due_utc <= now_utc {
@@ -1554,6 +1621,52 @@ mod tests {
         let adv_score = score_with_state(&rec, &s_adv_1, next_adv[0], (false, t1));
         let stall_score = score_with_state(&rec, &s_stall_1, next_adv[1], (false, t1));
         assert!(adv_score > stall_score);
+    }
+
+    #[test]
+    fn timeline_pending_schedules_reconcile_and_clears_once_duration_or_live_settles() {
+        let host = MediaEngineHost::new(0, b"").expect("host");
+        let t0 = 638_700_000_000_000_000_i64;
+        let mut pending = mk_raw("chrome.exe|0", 0, 0, 0);
+        pending.source_app_id = "chrome.exe".into();
+        pending.title = "New Video".into();
+        pending.is_playing = false;
+
+        assert_eq!(
+            host.classify_and_init_sync(&pending, (MediaPlatform::YouTube, &pending.title, true), t0),
+            (true, true)
+        );
+        assert_eq!(
+            compute_reconcile_delay(&host.reconcile.lock(), t0),
+            Some(std::time::Duration::from_millis(375))
+        );
+
+        let t_live = t0 + 6 * TICKS_PER_SECOND;
+        assert_eq!(
+            host.classify_and_init_sync(
+                &pending,
+                (MediaPlatform::YouTube, &pending.title, false),
+                t_live,
+            ),
+            (true, false)
+        );
+        assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t_live), None);
+
+        let mut ready = mk_raw("chrome.exe|0", 1, 180, 0);
+        ready.source_app_id = "chrome.exe".into();
+        ready.title = "New Video".into();
+        assert_eq!(
+            host.classify_and_init_sync(
+                &ready,
+                (MediaPlatform::YouTube, &ready.title, false),
+                t0 + TICKS_PER_SECOND,
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            compute_reconcile_delay(&host.reconcile.lock(), t0 + TICKS_PER_SECOND),
+            None
+        );
     }
 
     #[test]

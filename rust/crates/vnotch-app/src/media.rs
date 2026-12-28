@@ -829,13 +829,8 @@ mod tests {
         );
         let mut frame = crate::motion::Frame::default();
         player.sample(&mut frame, 180.0, false);
-        assert!(
-            frame
-                .transport
-                .seek_fraction
-                .is_some_and(|f| f > 0.01 && f < 0.6)
-        );
-        assert_ne!(player.times().0, "0:00");
+        assert!(frame.transport.seek_fraction.is_none());
+        assert_eq!(player.position, 60 * TICKS_PER_SECOND);
         song.track = "Second".into();
         song.position_ticks = 0;
         player.position = 50 * TICKS_PER_SECOND;
@@ -988,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn next_rewind_guards_stale_ticks_and_preserves_tween_on_track_change() {
+    fn next_without_track_change_keeps_live_progress_and_non_seekable_prev_does_not_reset() {
         let mut player = Playback::default();
         let mut song = MediaSnapshot {
             session_key: "s1".into(),
@@ -1005,14 +1000,20 @@ mod tests {
                 .command(TransportAction::Next, 100.0, 250.0)
                 .is_some()
         );
-        let expected_at_220 = player.active_fraction(220.0);
+        assert_eq!(player.position, 60 * TICKS_PER_SECOND);
         player.set_now(140.0);
-        player.apply_progress_tick(60 * TICKS_PER_SECOND);
-        assert_eq!(player.position, 0);
+        player.apply_progress_tick(62 * TICKS_PER_SECOND);
+        assert_eq!(player.position, 62 * TICKS_PER_SECOND);
         song.track = "Second".into();
         song.position_ticks = 0;
-        player.update_animated(song, 180.0, false);
-        assert!((player.active_fraction(220.0) - expected_at_220).abs() < 1e-9);
+        player.update_animated(song.clone(), 180.0, false);
+        assert!(player.active_fraction(220.0) > 0.05 && player.active_fraction(220.0) < 0.62);
+
+        song.is_seek_enabled = false;
+        song.position_ticks = 40 * TICKS_PER_SECOND;
+        player.update(song);
+        assert!(!player.prepare_previous_track(1000.0, false));
+        assert_eq!(player.position, 40 * TICKS_PER_SECOND);
     }
 
     #[test]
@@ -1062,7 +1063,6 @@ const PREV_REWIND_THRESHOLD_TICKS: i64 = 3 * TICKS_PER_SECOND;
 const EXTERNAL_SEEK_THRESHOLD_TICKS: u64 = 2 * TICKS_PER_SECOND.unsigned_abs();
 const PREV_CONSECUTIVE_WINDOW_MS: f64 = 3000.0;
 const PREV_REWIND_GUARD_MS: f64 = 5000.0;
-const TRACK_SWITCH_GUARD_MS: f64 = 2000.0;
 const USER_SEEK_GUARD_MS: f64 = 1500.0;
 type Command = (TransportAction, i64);
 
@@ -2343,18 +2343,13 @@ impl Playback {
         let was_active = self.active();
         let old_position = self.seek_origin.map_or(self.position, |(_, pos)| pos);
         let old_fraction = self.active_fraction(now);
-        let prev_seek_tween = self.seek_tween;
         let prev_play = (self.play_morph, self.pending_play);
         let track_changed = self.snapshot.session_key != snapshot.session_key
             || self.snapshot.track != snapshot.track;
         self.apply_snapshot(snapshot);
         let flags = (was_active, track_changed);
         self.update_animated_text((now, reduced), flags);
-        self.update_animated_progress(
-            (old_position, old_fraction, prev_seek_tween),
-            (now, reduced),
-            flags,
-        );
+        self.update_animated_progress((old_position, old_fraction), (now, reduced), flags);
         self.reconcile_play_morph(prev_play, flags, (now, reduced));
     }
 
@@ -2378,7 +2373,7 @@ impl Playback {
 
     fn update_animated_progress(
         &mut self,
-        (old_position, old_fraction, prev_seek_tween): (i64, f64, ValueTween),
+        (old_position, old_fraction): (i64, f64),
         (now, reduced): (f64, bool),
         (was_active, track_changed): (bool, bool),
     ) {
@@ -2392,12 +2387,7 @@ impl Playback {
         let target = self.fraction();
         let delta = (old_fraction - target).abs();
         if track_changed {
-            if prev_seek_tween.animating(now) && (prev_seek_tween.target() - target).abs() <= 0.005
-            {
-                // Preserve an already-running Next rewind instead of restarting ExpOut6 mid-flight.
-                self.seek_spring.snap(target);
-                self.seek_tween = prev_seek_tween;
-            } else if delta > 0.005 {
+            if delta > 0.005 {
                 self.seek_spring.snap(target);
                 self.seek_tween = ValueTween::snap(old_fraction, Curve::ExpOut6);
                 self.seek_tween.set(target, now, rewind_duration_ms(delta));
@@ -2468,10 +2458,8 @@ impl Playback {
         let consecutive = self
             .last_prev_rewind
             .is_some_and(|last| now - last < PREV_CONSECUTIVE_WINDOW_MS);
-        let should_rewind = !consecutive
-            && !self.snapshot.is_indeterminate
-            && self.snapshot.duration_ticks > 0
-            && self.position > PREV_REWIND_THRESHOLD_TICKS;
+        let should_rewind =
+            !consecutive && self.can_seek() && self.position > PREV_REWIND_THRESHOLD_TICKS;
         if should_rewind {
             self.last_prev_rewind = Some(now);
             self.rewind_guard_until = Some(now + PREV_REWIND_GUARD_MS);
@@ -2710,26 +2698,6 @@ impl Playback {
         }
     }
 
-    fn rewind_for_next(&mut self, now: f64) {
-        self.last_prev_rewind = None;
-        self.seek_guard = None;
-        let from = self.active_fraction(now);
-        if self.snapshot.is_indeterminate || from <= 0.005 {
-            self.rewind_guard_until = None;
-            return;
-        }
-        self.position = 0;
-        self.rewind_guard_until = Some(now + TRACK_SWITCH_GUARD_MS);
-        self.seek_spring.snap(0.0);
-        self.seek_tween = ValueTween::snap(from, Curve::ExpOut6);
-        let duration = if self.reduced {
-            0.0
-        } else {
-            rewind_duration_ms(from)
-        };
-        self.seek_tween.set(0.0, now, duration);
-    }
-
     pub fn command(&mut self, action: TransportAction, now: f64, delay: f64) -> Option<Command> {
         self.last_now = now;
         if self.last_action.is_some_and(|last| now - last < delay) {
@@ -2739,11 +2707,14 @@ impl Playback {
         self.button_feedback(action, now, self.reduced);
         match action {
             TransportAction::Previous => {
-                if !self.prepare_previous_track(now, self.reduced) {
-                    self.rewind_guard_until = Some(now + TRACK_SWITCH_GUARD_MS);
-                }
+                let _ = self.prepare_previous_track(now, self.reduced);
             }
-            TransportAction::Next => self.rewind_for_next(now),
+            TransportAction::Next => {
+                // Only animate progress back to zero after the session actually switches tracks.
+                self.last_prev_rewind = None;
+                self.rewind_guard_until = None;
+                self.seek_guard = None;
+            }
             TransportAction::TogglePlayPause | TransportAction::Seek => {}
         }
         Some((action, 0))

@@ -154,6 +154,16 @@ const VK_MEDIA_PREV_TRACK: u8 = 0xB1;
 const VK_MEDIA_PLAY_PAUSE: u8 = 0xB3;
 /// `.NET` ticks per second (`10_000_000`).
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
+/// Lead before timeline end (`0.2s`) so HTML5 players play through and emit `ended`.
+const END_EDGE_LEAD_TICKS: i64 = 2_000_000;
+
+fn compute_end_edge_seek_target(start_ticks: i64, end_ticks: i64) -> Option<i64> {
+    (end_ticks > start_ticks).then(|| (end_ticks - END_EDGE_LEAD_TICKS).max(start_ticks))
+}
+
+fn should_try_skip(control_enabled: Option<bool>) -> bool {
+    control_enabled.unwrap_or(true)
+}
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RewindTracker {
@@ -312,8 +322,9 @@ mod winrt_impl {
         DIRTY_CURRENT, DIRTY_MEDIA_PROPS, DIRTY_PLAYBACK, DIRTY_SESSIONS, DIRTY_TIMELINE,
         FILETIME_TO_DOTNET_TICKS, RewindTracker, SessionCandidate, SessionHint, SmtcDirtyFlags,
         SmtcRawSession, TransportAction, TransportOutcome, VK_MEDIA_NEXT_TRACK,
-        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, compute_seek_target, current_utc_dotnet_ticks,
-        extrapolate_live_position, select_session_candidate, stable_session_key,
+        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, compute_end_edge_seek_target,
+        compute_seek_target, current_utc_dotnet_ticks, extrapolate_live_position,
+        select_session_candidate, should_try_skip, stable_session_key,
     };
     use crate::sys::m04::win32_misc::send_extended_key_tap;
     use std::collections::HashMap;
@@ -532,7 +543,10 @@ mod winrt_impl {
         async fn dispatch_next(&mut self, target: Option<&SmtcSession>) -> TransportOutcome {
             self.rewind.reset();
             if let Some(sess) = target {
-                if let Ok(op) = sess.TrySkipNextAsync()
+                let (can_next, _) = read_skip_controls(sess);
+                // Some browser sessions accept TrySkipNextAsync even when IsNextEnabled is false.
+                if should_try_skip(can_next)
+                    && let Ok(op) = sess.TrySkipNextAsync()
                     && op.await.is_ok_and(|ok| ok)
                 {
                     return TransportOutcome::Handled(true);
@@ -554,20 +568,23 @@ mod winrt_impl {
                     .SourceAppUserModelId()
                     .map_or_default(|s| s.to_string_lossy());
                 let live_tl = read_live_timeline(sess);
+                let (_, _, is_seek_enabled) = read_playback_info(sess);
                 let now = std::time::Instant::now();
-                if self.rewind.should_rewind(&aumid, live_tl, now) {
+                if is_seek_enabled
+                    && self.rewind.should_rewind(&aumid, live_tl, now)
+                    && (try_change_position(sess, live_tl.2.max(0)).await
+                        || try_seek_timeline_edge(sess, false).await.is_some())
+                {
                     self.rewind.record(&aumid, now);
-                    if try_change_position(sess, live_tl.2.max(0)).await
-                        || try_seek_timeline_edge(sess, false).await.is_some()
-                    {
-                        return TransportOutcome::SeekedToTimelineEdge {
-                            position_ticks: 0,
-                            to_end: false,
-                        };
-                    }
+                    return TransportOutcome::SeekedToTimelineEdge {
+                        position_ticks: 0,
+                        to_end: false,
+                    };
                 }
                 self.rewind.reset();
-                if let Ok(op) = sess.TrySkipPreviousAsync()
+                let (_, can_prev) = read_skip_controls(sess);
+                if should_try_skip(can_prev)
+                    && let Ok(op) = sess.TrySkipPreviousAsync()
                     && op.await.is_ok_and(|ok| ok)
                 {
                     return TransportOutcome::Handled(true);
@@ -814,24 +831,27 @@ mod winrt_impl {
         op.await.unwrap_or(false)
     }
 
+    fn read_skip_controls(session: &SmtcSession) -> (Option<bool>, Option<bool>) {
+        let controls = session
+            .GetPlaybackInfo()
+            .ok()
+            .and_then(|p| p.Controls().ok());
+        let can_next = controls.as_ref().and_then(|c| c.IsNextEnabled().ok());
+        let can_prev = controls.as_ref().and_then(|c| c.IsPreviousEnabled().ok());
+        (can_next, can_prev)
+    }
+
     async fn try_seek_timeline_edge(session: &SmtcSession, to_end: bool) -> Option<i64> {
         let (has_tl, _, start, end) = read_raw_timeline(session);
-        if !has_tl {
+        let (is_playing, _, is_seek_enabled) = read_playback_info(session);
+        if !has_tl || !is_seek_enabled {
             return None;
         }
         if to_end {
-            if end <= 0 {
-                return None;
-            }
-            let (is_playing, _, _) = read_playback_info(session);
-            // Paused HTML5 media stays frozen on the final frame unless playback resumes
-            // briefly so the `ended` event fires and triggers autoplay next.
-            let target = if is_playing {
-                end
-            } else {
-                (end - 2_000_000).max(start)
-            };
-            if !try_change_position(session, target).await {
+            let target = compute_end_edge_seek_target(start, end)?;
+            if !try_change_position(session, target).await
+                && (target == end || !try_change_position(session, end).await)
+            {
                 return None;
             }
             if !is_playing {
@@ -931,6 +951,20 @@ mod tests {
 
         tracker.reset();
         assert!(tracker.should_rewind("msedge.exe", tl, t1));
+    }
+
+    #[test]
+    fn end_edge_seek_target_and_skip_control_gate_handle_boundaries() {
+        assert_eq!(compute_end_edge_seek_target(0, 0), None);
+        assert_eq!(compute_end_edge_seek_target(500, 500), None);
+        assert_eq!(
+            compute_end_edge_seek_target(0, 10 * 10_000_000),
+            Some(98_000_000)
+        );
+        assert_eq!(compute_end_edge_seek_target(1_000, 1_500), Some(1_000));
+        assert!(should_try_skip(Some(true)));
+        assert!(should_try_skip(None));
+        assert!(!should_try_skip(Some(false)));
     }
 
     #[test]
