@@ -7465,6 +7465,7 @@ impl Preview {
             let charge = self.view.battery.update(value, now);
             battery |= self.refresh_motion();
             if let Some(charge) = charge
+                && self.view.settings.show_system_notifications
                 && !self.visibility.hidden()
                 && !self
                     .startup
@@ -7570,7 +7571,8 @@ impl Preview {
         {
             worker.refresh();
         }
-        if self.visibility.hidden()
+        if !self.view.settings.show_system_notifications
+            || self.visibility.hidden()
             || self
                 .startup
                 .as_ref()
