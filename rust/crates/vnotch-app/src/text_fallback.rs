@@ -40,8 +40,14 @@ static SECONDARY_FALLBACK_RULES: OnceLock<Vec<FallbackRule>> = OnceLock::new();
 fn secondary_fallback_rules() -> &'static [FallbackRule] {
     SECONDARY_FALLBACK_RULES.get_or_init(|| {
         // WPF's Global User Interface tries Yu Gothic UI before JhengHei UI
-        // for shared Han characters. System fallback handles missing packs.
+        // for shared Han characters; IconFont falls back to system Segoe
+        // Fluent / MDL2 icon fonts for PUA glyphs outside embedded segmdl2.ttf.
         const SPECS: &[(u32, u32, &[&str])] = &[
+            (
+                0xe000,
+                0xf8ff,
+                &["Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol"],
+            ),
             (0x3000, 0x9fff, &["Yu Gothic UI", "Microsoft JhengHei UI"]),
             (0xac00, 0xd7af, &["Malgun Gothic"]),
             (0x0900, 0x097f, &["Nirmala UI"]),
@@ -115,6 +121,27 @@ mod tests {
         assert!(family.is_fallback_loaded());
         assert!(SECONDARY_FALLBACK_RULES.get().is_some());
         assert!(!clusters.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn icons_font_falls_back_to_system_segoe_for_spotlight_ai_glyphs() -> Result<()> {
+        let mut icons = Font::icons(96)?;
+        let glyphs = ["\u{e72b}", "\u{e8c8}", "\u{e81c}", "\u{e70f}", "\u{e72c}"];
+        let mut masks = Vec::with_capacity(glyphs.len());
+        for glyph in glyphs {
+            let label = icons.label(glyph, 14.0)?;
+            assert!(
+                label.alpha.iter().any(|&a| a > 0),
+                "empty mask for {glyph:?}"
+            );
+            let mask = (label.width, label.alpha.clone());
+            assert!(
+                !masks.contains(&mask),
+                "glyph {glyph:?} collapsed to duplicate/notdef mask"
+            );
+            masks.push(mask);
+        }
         Ok(())
     }
 }
@@ -200,9 +227,12 @@ impl Family {
 
     fn build_fallback(factory: &IDWriteFactory2) -> WinResult<IDWriteFontFallback> {
         let rules = secondary_fallback_rules();
-        // SAFETY: All family pointers reference `'static` NUL-terminated UTF-16
-        // buffers initialized inside `SECONDARY_FALLBACK_RULES`.
+        // SAFETY: `sys_collection` is a valid system font collection output slot,
+        // and all family pointers reference `'static` NUL-terminated UTF-16 buffers
+        // initialized inside `SECONDARY_FALLBACK_RULES`.
         unsafe {
+            let mut sys_collection: Option<IDWriteFontCollection> = None;
+            IDWriteFactory::GetSystemFontCollection(factory, &raw mut sys_collection, false)?;
             let builder = factory.CreateFontFallbackBuilder()?;
             let mut family_ptrs = [std::ptr::null::<u16>(); 4];
             for rule in rules {
@@ -216,7 +246,7 @@ impl Family {
                         last: rule.last,
                     }],
                     &family_ptrs[..count],
-                    None,
+                    sys_collection.as_ref(),
                     PCWSTR::null(),
                     PCWSTR::null(),
                     1.0,

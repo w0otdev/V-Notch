@@ -11,17 +11,18 @@ use std::sync::OnceLock;
 use vnotch_core::foundation::arena::{FrameArena, SliceSpan, StrSpan, TypedArena};
 
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_ISOLATED, DWRITE_FONT_FACE_TYPE_CFF, DWRITE_FONT_FACE_TYPE_TRUETYPE,
-    DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_KERNING, DWRITE_FONT_METRICS,
-    DWRITE_FONT_SIMULATIONS_NONE, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-    DWRITE_GRID_FIT_MODE_DISABLED, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_SCRIPT_ANALYSIS,
+    DWRITE_FACTORY_TYPE_ISOLATED, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FACE_TYPE_CFF,
+    DWRITE_FONT_FACE_TYPE_TRUETYPE, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_KERNING,
+    DWRITE_FONT_METRICS, DWRITE_FONT_SIMULATIONS_NONE, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_GLYPH_METRICS,
+    DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_DISABLED,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_SCRIPT_ANALYSIS,
     DWRITE_SHAPING_GLYPH_PROPERTIES, DWRITE_SHAPING_TEXT_PROPERTIES,
     DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TYPOGRAPHIC_FEATURES,
-    DWriteCreateFactory, IDWriteFactory2, IDWriteFactory5, IDWriteFontFace,
-    IDWriteGlyphRunAnalysis, IDWriteTextAnalyzer,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFactory5, IDWriteFontCollection,
+    IDWriteFontFace, IDWriteGlyphRunAnalysis, IDWriteTextAnalyzer,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, w};
 
 use super::Result;
 
@@ -952,16 +953,64 @@ impl Font {
         }
     }
 
+    fn system_icons_face() -> Option<Rc<SharedFace>> {
+        // SAFETY: DirectWrite queries the immutable system font collection and
+        // constructs an agile `IDWriteFontFace` backed by the OS font file.
+        unsafe {
+            let factory5: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .or_else(|_| DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED))
+                .ok()?;
+            let factory: IDWriteFactory2 = factory5.cast().ok()?;
+            let mut sys: Option<IDWriteFontCollection> = None;
+            IDWriteFactory::GetSystemFontCollection(&factory, &raw mut sys, false).ok()?;
+            let sys = sys?;
+            for family_name in [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")] {
+                let mut index = 0;
+                let mut exists = BOOL(0);
+                if sys
+                    .FindFamilyName(family_name, &raw mut index, &raw mut exists)
+                    .is_ok()
+                    && exists.as_bool()
+                    && let Ok(family) = sys.GetFontFamily(index)
+                    && let Ok(font) = family.GetFirstMatchingFont(
+                        DWRITE_FONT_WEIGHT_REGULAR,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                    )
+                    && let Ok(face) = font.CreateFontFace()
+                {
+                    let mut metrics = DWRITE_FONT_METRICS::default();
+                    face.GetMetrics(&raw mut metrics);
+                    let analyzer = factory.CreateTextAnalyzer().ok()?;
+                    return Some(Rc::new(SharedFace {
+                        factory,
+                        face,
+                        analyzer,
+                        metrics,
+                        fallback: OnceLock::new(),
+                    }));
+                }
+            }
+            None
+        }
+    }
+
     fn shared_face(kind: FaceKind) -> Result<Rc<SharedFace>> {
         FACES.with(|pool| {
-            let (slot, bytes) = match kind {
-                FaceKind::Text => (&pool.text, ROUNDED_HEAVY),
-                FaceKind::Icons => (&pool.icons, ICONS),
+            let slot = match kind {
+                FaceKind::Text => &pool.text,
+                FaceKind::Icons => &pool.icons,
             };
             if let Some(existing) = slot.borrow().as_ref() {
                 return Ok(Rc::clone(existing));
             }
-            let created = Self::embedded_face(bytes)?;
+            let created = match kind {
+                FaceKind::Text => Self::embedded_face(ROUNDED_HEAVY)?,
+                FaceKind::Icons => match Self::system_icons_face() {
+                    Some(face) => face,
+                    None => Self::embedded_face(ICONS)?,
+                },
+            };
             *slot.borrow_mut() = Some(Rc::clone(&created));
             Ok(created)
         })
