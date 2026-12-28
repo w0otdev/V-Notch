@@ -2687,13 +2687,24 @@ impl Panel<'_> {
     fn search(&mut self, x: f64, y: f64, available: f64) -> Result<()> {
         let center = y + 14.0;
         let glow = self.tray.search_pose();
-        let rim = tint([44; 3], self.accent, glow);
-        let fill = tint([19; 3], [30, 31, 36], glow * 0.65);
         let field = [x, y, available, 28.0];
-        self.canvas.group(field, |canvas| {
-            canvas.fill(field, 14.0, rim);
-            canvas.fill([x + 1.0, y + 1.0, available - 2.0, 26.0], 13.0, fill);
-        });
+        if self.liquid_glass {
+            self.canvas
+                .glass_box(field, 14.0, (0.24 - 0.06 * glow, 0.16 + 0.08 * glow));
+            if glow > 0.01 {
+                let saved = self.canvas.target.opacity;
+                self.canvas.target.opacity = saved * glow;
+                self.canvas.rounded_ring(field, 14.0, (1.0, self.accent));
+                self.canvas.target.opacity = saved;
+            }
+        } else {
+            let rim = tint([44; 3], self.accent, glow);
+            let fill = tint([19; 3], [30, 31, 36], glow * 0.65);
+            self.canvas.group(field, |canvas| {
+                canvas.fill(field, 14.0, rim);
+                canvas.fill([x + 1.0, y + 1.0, available - 2.0, 26.0], 13.0, fill);
+            });
+        }
         self.hits.push(([x, y, available, 28.0], Hit::Search));
         self.symbol(
             16,
@@ -3257,6 +3268,21 @@ impl Panel<'_> {
     }
 
     fn chip_surface(&mut self, pill: Rect, fill: Color, hover: f64) {
+        if self.liquid_glass {
+            self.canvas
+                .glass_box(pill, 13.0, (0.18, 0.14 + 0.12 * hover));
+            if hover > 0.001 {
+                let saved = self.canvas.target.opacity;
+                self.canvas.target.opacity = saved * hover * (24.0 / 255.0);
+                self.canvas.fill(
+                    [pill[0] + 1.0, pill[1] + 1.0, pill[2] - 2.0, pill[3] - 2.0],
+                    12.0,
+                    WHITE,
+                );
+                self.canvas.target.opacity = saved;
+            }
+            return;
+        }
         if hover > 0.001 {
             let rim = tint(fill, WHITE, 24.0 / 255.0 * hover);
             self.canvas.fill(pill, 13.0, rim);

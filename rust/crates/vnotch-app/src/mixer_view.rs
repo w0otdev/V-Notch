@@ -127,10 +127,15 @@ impl Panel<'_> {
     fn loading(&mut self, fade: f64) -> Result<()> {
         let y = self.mixer.height(self.now) / 2.0 + 1.0 - 6.0 * fade;
         self.canvas.target.opacity *= 1.0 - fade;
-        self.canvas
-            .fill([342.0, y - 18.0, 36.0, 36.0], 18.0, [24; 3]);
-        self.canvas
-            .fill([343.0, y - 17.0, 34.0, 34.0], 17.0, [18; 3]);
+        if self.mixer.is_liquid_glass() {
+            self.canvas
+                .glass_box([342.0, y - 18.0, 36.0, 36.0], 18.0, (0.20, 0.15));
+        } else {
+            self.canvas
+                .fill([342.0, y - 18.0, 36.0, 36.0], 18.0, [24; 3]);
+            self.canvas
+                .fill([343.0, y - 17.0, 34.0, 34.0], 17.0, [18; 3]);
+        }
         self.canvas
             .icon((self.icons, 3), (360.0, y), (1.2, 0.0, MUTED));
         if self.mixer.reduced {
@@ -395,11 +400,25 @@ impl Panel<'_> {
         let h = 28.0 * press_scale;
         let left = 588.0 - w * 0.5;
         let top = y - h * 0.5;
-        let border = blend_rgb([38; 3], [64; 3], hover);
-        let fill = blend_rgb([0; 3], [31; 3], hover);
-        self.canvas.fill([left, top, w, h], 6.0, border);
-        self.canvas
-            .fill([left + 1.0, top + 1.0, w - 2.0, h - 2.0], 5.0, fill);
+        if self.mixer.is_liquid_glass() {
+            // Match WPF AudioComboBg (#33000000), AudioComboBorder (#26FFFFFF), AudioComboHover (#1FFFFFFF).
+            let shade = (1.0 - hover) * (51.0 / 255.0);
+            let rim = (38.0 + 26.0 * hover) / 255.0;
+            self.canvas.glass_box([left, top, w, h], 6.0, (shade, rim));
+            if hover > 0.001 {
+                let saved = self.canvas.target.opacity;
+                self.canvas.target.opacity = saved * hover * (31.0 / 255.0);
+                self.canvas
+                    .fill([left + 1.0, top + 1.0, w - 2.0, h - 2.0], 5.0, WHITE);
+                self.canvas.target.opacity = saved;
+            }
+        } else {
+            let border = blend_rgb([38; 3], [64; 3], hover);
+            let fill = blend_rgb([0; 3], [31; 3], hover);
+            self.canvas.fill([left, top, w, h], 6.0, border);
+            self.canvas
+                .fill([left + 1.0, top + 1.0, w - 2.0, h - 2.0], 5.0, fill);
+        }
         let (icon, fallback) = match row {
             Row::Output => (0, &self.labels.speakers),
             Row::Input => (1, &self.labels.microphone),
@@ -426,17 +445,27 @@ impl Panel<'_> {
     fn menu(&mut self, menu: Menu) -> Result<()> {
         let top = menu.top(self.now);
         self.canvas.target.opacity *= menu.fade(self.now);
-        self.canvas
-            .fill([488.0, top, 200.0, menu.height], 9.0, [60; 3]);
-        self.canvas
-            .fill([489.0, top + 1.0, 198.0, menu.height - 2.0], 8.0, [28; 3]);
+        let glass = self.mixer.is_liquid_glass();
+        if glass {
+            self.canvas
+                .glass_box([488.0, top, 200.0, menu.height], 9.0, (0.82, 0.16));
+        } else {
+            self.canvas
+                .fill([488.0, top, 200.0, menu.height], 9.0, [60; 3]);
+            self.canvas
+                .fill([489.0, top + 1.0, 198.0, menu.height - 2.0], 8.0, [28; 3]);
+        }
         self.clip_y(top + 5.0, top + menu.height - 5.0);
         if let Some(hy) = self.mixer.menu_highlight_y(self.now) {
-            self.canvas.fill(
-                [493.0, hy - MENU_ITEM / 2.0, 190.0, MENU_ITEM],
-                5.0,
-                [54; 3],
-            );
+            let rect = [493.0, hy - MENU_ITEM / 2.0, 190.0, MENU_ITEM];
+            if glass {
+                let saved = self.canvas.target.opacity;
+                self.canvas.target.opacity = saved * (31.0 / 255.0);
+                self.canvas.fill(rect, 5.0, WHITE);
+                self.canvas.target.opacity = saved;
+            } else {
+                self.canvas.fill(rect, 5.0, [54; 3]);
+            }
         }
         for (index, device) in self.mixer.devices(menu.row).iter().enumerate() {
             let y = top + 5.0 + (f64::from(u32::try_from(index)?) + 0.5) * MENU_ITEM - menu.offset;
@@ -444,8 +473,15 @@ impl Panel<'_> {
                 continue;
             }
             if device.is_default {
-                self.canvas
-                    .fill([493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM], 5.0, [54; 3]);
+                let rect = [493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM];
+                if glass {
+                    let saved = self.canvas.target.opacity;
+                    self.canvas.target.opacity = saved * (31.0 / 255.0);
+                    self.canvas.fill(rect, 5.0, WHITE);
+                    self.canvas.target.opacity = saved;
+                } else {
+                    self.canvas.fill(rect, 5.0, [54; 3]);
+                }
                 self.canvas.label("✓", (506.0, y), (12.0, WHITE))?;
             }
             self.canvas
@@ -628,5 +664,34 @@ mod tests {
         let c = shimmer_alpha(0.9, 1173.0);
         assert!(a > b && c > b);
         assert!((shimmer_alpha(0.3, 0.0) - shimmer_alpha(0.3, 1600.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn liquid_glass_device_boxes_blend_backdrop_instead_of_filling_opaque_black() -> Result<()> {
+        let locale = vnotch_core::i18n::LocaleService::new(&[]);
+        let mut view = MixerView::new(96, &locale)?;
+        let mut mixer = Mixer::default();
+        let mut settings = vnotch_core::settings::NotchSettings::default();
+        settings.notch_style = "LiquidGlass".into();
+        mixer.configure(&settings);
+        mixer.update(crate::compare::sample_mixer(), -1000.0);
+        let mut image = image::RgbaImage::from_pixel(720, 380, image::Rgba([180, 140, 120, 255]));
+        let target = Target {
+            clip: super::super::clock::Clip {
+                left: 0,
+                top: 0,
+                right: 720,
+                bottom: 380,
+            },
+            image: &mut image,
+            origin: (0.0, 0.0),
+            scale: 1.0,
+            opacity: 1.0,
+        };
+        view.draw(target, &mixer, 500.0)?;
+        // Inside the first app's "No redirect" box (right of text, away from border/glyphs).
+        let px = image.get_pixel(640, 207).0;
+        assert!(px[0] > 100 && px[1] > 80 && px[2] > 60);
+        Ok(())
     }
 }

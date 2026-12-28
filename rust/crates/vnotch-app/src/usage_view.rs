@@ -1454,7 +1454,7 @@ fn draw_pane_empty(
     canvas: &mut Canvas<'_>,
     buttons: &mut ButtonList<'_>,
     assets: &PaneAssets<'_>,
-    (item, frame, state, action): (&PaneDraw<'_>, &Frame, AiUsageState, Action),
+    (item, frame, state, action, glass): (&PaneDraw<'_>, &Frame, AiUsageState, Action, bool),
 ) -> Result<()> {
     let ease = |delay, duration| tween(frame.usage_time, item.strength, delay, duration);
     let (message, caption) = empty_pane_copy(assets, item, state, action);
@@ -1476,6 +1476,7 @@ fn draw_pane_empty(
             frame.usage.scale[slot],
             cta_pulse,
             if busy { frame.usage.busy_dim } else { 1.0 },
+            glass,
         ),
     )?;
     buttons.push(
@@ -1557,7 +1558,8 @@ fn draw_pane(
     if let Some(account) = ready_account(item, shown, data) {
         return draw_pane_quotas(canvas, assets.locale, (account, flows), (item, frame, data));
     }
-    draw_pane_empty(canvas, buttons, assets, (item, frame, state, action))
+    let glass = data.notch_style.eq_ignore_ascii_case("liquidglass");
+    draw_pane_empty(canvas, buttons, assets, (item, frame, state, action, glass))
 }
 
 fn offscreen_target(
@@ -1707,13 +1709,21 @@ impl UsageView {
         };
         self.busy_slot = frame.usage.busy_slot;
         if !data.ai_usage_show_codex && !data.ai_usage_show_claude {
+            let glass = data.notch_style.eq_ignore_ascii_case("liquidglass");
             canvas.target.origin = (origin.0 + 24.0, origin.1 + 28.0);
             let (width, button_y) = Self::body(
                 &mut canvas,
                 (&locale.get("aiUsage.chooseProviders"), &self.settings),
                 (0.0, 1.0, frame.usage_alpha, strength),
                 ease,
-                (432.0, frame.usage.hover[0], frame.usage.scale[0], 1.0, 1.0),
+                (
+                    432.0,
+                    frame.usage.hover[0],
+                    frame.usage.scale[0],
+                    1.0,
+                    1.0,
+                    glass,
+                ),
             )?;
             buttons.push([24.0, 28.0 + button_y, width, 30.0], Action::Settings, 0);
             return Ok(());
@@ -1876,7 +1886,14 @@ impl UsageView {
                 pose.meter(bar_slot, pct)
             };
             let fill_color = blend_rgb(bar_color(data, &account.provider), WHITE, flash);
-            canvas.fill([0.0, bar, width, height], height * 0.5, [46; 3]);
+            if data.notch_style.eq_ignore_ascii_case("liquidglass") {
+                let saved = canvas.target.opacity;
+                canvas.target.opacity = saved * (36.0 / 255.0);
+                canvas.fill([0.0, bar, width, height], height * 0.5, WHITE);
+                canvas.target.opacity = saved;
+            } else {
+                canvas.fill([0.0, bar, width, height], height * 0.5, [46; 3]);
+            }
             let meter_delay = view_delay(section, strength) + view_delay(65.0, strength);
             let fill = width * shown.unwrap_or_default() / 100.0
                 * tween_at(usage_time, strength, meter_delay, 520.0);
@@ -1947,12 +1964,22 @@ impl UsageView {
             let busy = pose.busy(slot, action);
             let dim = if busy { pose.busy_dim } else { 1.0 };
             if hover > 0.01 {
-                canvas.target.opacity = saved_all * hover * dim;
-                canvas.fill(
-                    [(width - 28.0) * scale, 0.0, 28.0 * scale, 28.0 * scale],
-                    8.0 * scale,
-                    [30; 3],
-                );
+                let glass = data.notch_style.eq_ignore_ascii_case("liquidglass");
+                if glass {
+                    canvas.target.opacity = saved_all * hover * dim * (30.0 / 255.0);
+                    canvas.fill(
+                        [(width - 28.0) * scale, 0.0, 28.0 * scale, 28.0 * scale],
+                        8.0 * scale,
+                        WHITE,
+                    );
+                } else {
+                    canvas.target.opacity = saved_all * hover * dim;
+                    canvas.fill(
+                        [(width - 28.0) * scale, 0.0, 28.0 * scale, 28.0 * scale],
+                        8.0 * scale,
+                        [30; 3],
+                    );
+                }
             }
             canvas.target.opacity = saved_all * dim;
             let icon_scale = scale * (1.0 + 0.08 * hover) * press;
@@ -1975,7 +2002,7 @@ impl UsageView {
         (disabled, settings): (&str, &str),
         (delay, scale, alpha, strength): (f64, f64, f64, f64),
         ease: impl Fn(f64, f64) -> f64,
-        (pane_width, hover, press, cta_pulse, dim): (f64, f64, f64, f64, f64),
+        (pane_width, hover, press, cta_pulse, dim, glass): (f64, f64, f64, f64, f64, bool),
     ) -> Result<(f64, f64)> {
         let section = |i: f64| 70.0 + delay + 55.0 * i;
         let row_y =
@@ -1997,8 +2024,18 @@ impl UsageView {
             let h = 30.0 * press;
             let bx = (width - w) * 0.5;
             let by = button_y + (30.0 - h) * 0.5;
-            let bg = blend_rgb([30; 3], [46; 3], hover);
-            canvas.fill([bx, by, w, h], 8.0 * press, bg);
+            if glass {
+                canvas.glass_box([bx, by, w, h], 8.0 * press, (0.20, 0.16 + 0.10 * hover));
+                if hover > 0.001 {
+                    let saved = canvas.target.opacity;
+                    canvas.target.opacity = saved * hover * (30.0 / 255.0);
+                    canvas.fill([bx + 1.0, by + 1.0, w - 2.0, h - 2.0], (8.0 * press - 1.0).max(0.0), WHITE);
+                    canvas.target.opacity = saved;
+                }
+            } else {
+                let bg = blend_rgb([30; 3], [46; 3], hover);
+                canvas.fill([bx, by, w, h], 8.0 * press, bg);
+            }
             let saved = canvas.target.opacity;
             canvas.target.opacity = saved * cta_pulse;
             canvas.left(
@@ -2346,7 +2383,14 @@ fn compact_non_ready(
         (size, WHITE),
     )?;
     let top = y + if data.ai_usage_compact { 8.0 } else { 10.0 };
-    canvas.fill([10.0, top, 130.0, h], h / 2.0, [46; 3]);
+    if data.notch_style.eq_ignore_ascii_case("liquidglass") {
+        let saved = canvas.target.opacity;
+        canvas.target.opacity = saved * (36.0 / 255.0);
+        canvas.fill([10.0, top, 130.0, h], h / 2.0, WHITE);
+        canvas.target.opacity = saved;
+    } else {
+        canvas.fill([10.0, top, 130.0, h], h / 2.0, [46; 3]);
+    }
     let msg = compact_status_key(state, bridge).map_or_else(
         || locale.get(&format!("aiUsage.state.{state:?}")),
         |key| locale.get(key),
@@ -2439,11 +2483,18 @@ fn compact_values(
 
 fn draw_compact_bar(
     canvas: &mut Canvas<'_>,
-    (top, height, bar_scale): (f64, f64, f64),
+    (top, height, bar_scale, glass): (f64, f64, f64, bool),
     (value, base_ink): (Option<f64>, [u8; 3]),
     (pose, slot): (Option<&UsagePose>, usize),
 ) {
-    canvas.fill([10.0, top, 130.0, height], height / 2.0, [46; 3]);
+    if glass {
+        let saved = canvas.target.opacity;
+        canvas.target.opacity = saved * (36.0 / 255.0);
+        canvas.fill([10.0, top, 130.0, height], height / 2.0, WHITE);
+        canvas.target.opacity = saved;
+    } else {
+        canvas.fill([10.0, top, 130.0, height], height / 2.0, [46; 3]);
+    }
     let (shown, flash) = pose.map_or((value, 0.0), |p| p.meter(COMPACT_BARS + slot, value));
     let ink = blend_rgb(base_ink, WHITE, flash);
     if let Some(shown) = shown {
@@ -2525,7 +2576,13 @@ fn compact_quotas(
         let flow = compact_flow_ctx(flows.as_deref_mut(), slot, pose);
         draw_allowance_flow(canvas, (locale, data), (value, size), (140.0, center, flow))?;
         let top = center + if data.ai_usage_compact { 8.0 } else { 10.0 };
-        draw_compact_bar(canvas, (top, h, bar_scale), (value, base_ink), (pose, slot));
+        let glass = data.notch_style.eq_ignore_ascii_case("liquidglass");
+        draw_compact_bar(
+            canvas,
+            (top, h, bar_scale, glass),
+            (value, base_ink),
+            (pose, slot),
+        );
         if !expanded {
             return compact_summary(
                 canvas,
