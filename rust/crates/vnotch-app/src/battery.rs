@@ -91,6 +91,90 @@ mod tests {
     }
 
     #[test]
+    fn charge_glyph_pose_matches_in_notch_bolt_plug_and_unknown_marks() {
+        let charging = Charge::new(&BatterySnapshot {
+            has_battery: true,
+            percentage: 92,
+            is_charging: true,
+            is_plugged_in: true,
+            ..Default::default()
+        });
+        assert_eq!(charging.accent(), [48, 209, 88]);
+        assert_eq!(
+            charging.glyph_pose(),
+            Pose {
+                fill: 0.92,
+                bolt: 1.0,
+                mark: Mark::Empty,
+                ..Default::default()
+            }
+        );
+
+        let full = Charge::new(&BatterySnapshot {
+            has_battery: true,
+            percentage: 100,
+            is_charging: true,
+            is_plugged_in: true,
+            ..Default::default()
+        });
+        assert_eq!(full.accent(), [48, 209, 88]);
+        assert_eq!(
+            full.glyph_pose(),
+            Pose {
+                fill: 1.0,
+                bolt: 0.0,
+                mark: Mark::Plug,
+                ..Default::default()
+            }
+        );
+
+        let ac = Charge::new(&BatterySnapshot {
+            has_battery: true,
+            percentage: 80,
+            is_plugged_in: true,
+            ..Default::default()
+        });
+        assert_eq!(ac.accent(), [48, 209, 88]);
+        assert_eq!(
+            ac.glyph_pose(),
+            Pose {
+                fill: 0.8,
+                bolt: 0.0,
+                mark: Mark::Plug,
+                ..Default::default()
+            }
+        );
+
+        let battery = Charge::new(&BatterySnapshot {
+            has_battery: true,
+            percentage: 64,
+            ..Default::default()
+        });
+        assert_eq!(battery.accent(), [255, 149, 0]);
+        assert_eq!(
+            battery.glyph_pose(),
+            Pose {
+                fill: 0.64,
+                bolt: 0.0,
+                mark: Mark::Empty,
+                ..Default::default()
+            }
+        );
+
+        let unknown = Charge::new(&BatterySnapshot::default());
+        assert_eq!(unknown.accent(), [255, 149, 0]);
+        assert_eq!(
+            unknown.glyph_pose(),
+            Pose {
+                fill: 0.0,
+                bolt: 0.0,
+                mark: Mark::Unknown,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
     fn system_source_delivers_a_snapshot_off_the_ui_thread() -> crate::Result<()> {
         let worker = Worker::start("", 0)?;
         assert!(worker.events.wait_non_empty(Duration::from_secs(3)));
@@ -355,6 +439,31 @@ impl Charge {
             watts,
             plugged,
             fill: reading.fill_ratio(),
+        }
+    }
+
+    pub const fn accent(&self) -> [u8; 3] {
+        if self.plugged {
+            [48, 209, 88]
+        } else {
+            [255, 149, 0]
+        }
+    }
+
+    pub fn glyph_pose(&self) -> Pose {
+        let charging = self.key == "battery.charging";
+        let mark = if self.plugged && !charging {
+            Mark::Plug
+        } else if !self.plugged && self.percent == "—" {
+            Mark::Unknown
+        } else {
+            Mark::Empty
+        };
+        Pose {
+            fill: self.fill,
+            bolt: f64::from(charging),
+            mark,
+            ..Default::default()
         }
     }
 }

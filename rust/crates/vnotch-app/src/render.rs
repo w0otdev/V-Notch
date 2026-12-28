@@ -3262,41 +3262,52 @@ impl Renderer {
         }
     }
 
-    fn draw_device(&mut self, frame: &Frame, top: f64, view: &MainView) -> super::Result<()> {
-        if let Some(pose) = frame.device.filter(|pose| pose.alpha > 0.0)
-            && let Some(device) = &view.device
-        {
-            let left = (f64::from(WIDTH) - frame.width) / 2.0;
-            let clip = self.clip(left, top, (frame.width, frame.height));
-            let inset = device.content.inset(self.island);
-            let origin = (
-                f64::from(WIDTH) / 2.0,
-                top + frame.height / 2.0 - inset * pose.sy,
-            );
-            let width = frame.width / pose.sx;
-            let target = Target {
-                image: &mut self.surface,
-                origin,
-                clip,
-                opacity: pose.alpha,
-                scale: self.scale,
-            };
-            match (
-                &device.content,
-                &mut self.device_panel,
-                &mut self.charge_panel,
-            ) {
-                (crate::device_notice::Content::Bluetooth(connection), Some(panel), _) => {
-                    panel.draw(target, (width, pose), connection)?;
-                }
-                (crate::device_notice::Content::Charging(_), _, Some(panel)) => {
-                    panel.draw(target, width, pose)?;
-                }
-                _ => return Err("Missing compact notification panel".into()),
-            }
-        }
+    fn draw_charge_battery(
+        &mut self,
+        badge: crate::charging_view::BatteryPlacement,
+        (min_x, max_x): (f64, f64),
+        opacity: f64,
+    ) -> super::Result<()> {
+        self.tile(
+            Tile::icon(12)
+                .transform(badge.scale, 0.0)
+                .clipped_x(min_x, max_x),
+            badge.center,
+            opacity * FULL_BRIGHT_ICON,
+        );
+        self.battery_glyph(badge.pose, badge.center, (opacity, badge.scale))
+    }
 
-        Ok(())
+    fn draw_device(&mut self, frame: &Frame, top: f64, view: &MainView) -> super::Result<()> {
+        let (Some(pose), Some(device)) = (frame.device.filter(|p| p.alpha > 0.0), &view.device)
+        else {
+            return Ok(());
+        };
+        let left = (f64::from(WIDTH) - frame.width) / 2.0;
+        let clip = self.clip(left, top, (frame.width, frame.height));
+        let y = top + frame.height / 2.0 - device.content.inset(self.island) * pose.sy;
+        let width = frame.width / pose.sx;
+        let target = Target {
+            image: &mut self.surface,
+            origin: (f64::from(WIDTH) / 2.0, y),
+            clip,
+            opacity: pose.alpha,
+            scale: self.scale,
+        };
+        match (
+            &device.content,
+            &mut self.device_panel,
+            &mut self.charge_panel,
+        ) {
+            (crate::device_notice::Content::Bluetooth(conn), Some(panel), _) => {
+                panel.draw(target, (width, pose), conn)
+            }
+            (crate::device_notice::Content::Charging(_), _, Some(panel)) => {
+                let badge = panel.draw(target, width, pose)?;
+                self.draw_charge_battery(badge, (left, left + frame.width), pose.alpha)
+            }
+            _ => Err("Missing compact notification panel".into()),
+        }
     }
 
     fn clear_previous_shell(&mut self) {
