@@ -153,7 +153,7 @@ struct ReconcileState {
     pending_hold_ticks: i64,
     ad_transition_started_utc: i64,
     gap_started_utc: i64,
-    last_track_change_utc: i64,
+    missing_duration_since_utc: Option<i64>,
     timeline_pending_poll_utc: i64,
     edge_seek_poll_utc: i64,
     last_stable_track: String,
@@ -686,6 +686,7 @@ impl MediaEngineHost {
         rec.clear_transient_timers();
         rec.current_session_key.clear();
         rec.last_stable_track.clear();
+        rec.missing_duration_since_utc = None;
         drop(rec);
         self.mutate_progress(ProgressEngine::reset);
         let mut snap = self.snapshot.write();
@@ -825,32 +826,21 @@ impl MediaEngineHost {
     fn classify_missing_duration(
         rec: &mut ReconcileState,
         plat: MediaPlatform,
-        duration_ticks: i64,
         now_ticks: i64,
     ) -> (bool, bool) {
         const TIMELINE_PENDING_WINDOW_TICKS: i64 = 6 * TICKS_PER_SECOND;
         const NON_LIVE_PENDING_MAX_TICKS: i64 = 15 * TICKS_PER_SECOND;
         rec.classifier.reset();
-        if !can_platform_be_live(plat) {
-            rec.timeline_pending_poll_utc = next_timeline_pending_poll_utc(
-                now_ticks,
-                rec.last_track_change_utc,
-                NON_LIVE_PENDING_MAX_TICKS,
-            );
-            return (true, true);
-        }
-        let pending = duration_ticks <= 0
-            && now_ticks.saturating_sub(rec.last_track_change_utc) < TIMELINE_PENDING_WINDOW_TICKS;
-        rec.timeline_pending_poll_utc = if pending {
-            next_timeline_pending_poll_utc(
-                now_ticks,
-                rec.last_track_change_utc,
-                TIMELINE_PENDING_WINDOW_TICKS,
-            )
+        // SMTC can drop the duration before it publishes the next video's title.
+        let since = *rec.missing_duration_since_utc.get_or_insert(now_ticks);
+        let can_be_live = can_platform_be_live(plat);
+        let window = if can_be_live {
+            TIMELINE_PENDING_WINDOW_TICKS
         } else {
-            0
+            NON_LIVE_PENDING_MAX_TICKS
         };
-        (true, pending)
+        rec.timeline_pending_poll_utc = next_timeline_pending_poll_utc(now_ticks, since, window);
+        (true, !can_be_live || rec.timeline_pending_poll_utc > 0)
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -864,20 +854,14 @@ impl MediaEngineHost {
         if rec.startup_sync_until_utc == 0 {
             rec.startup_sync_until_utc = now_ticks.saturating_add(5 * TICKS_PER_SECOND);
         }
-        if track_changed || rec.last_track_change_utc == 0 {
-            rec.last_track_change_utc = now_ticks;
-        }
         if track_changed {
+            rec.missing_duration_since_utc = None;
             rec.edge_seek_poll_utc = 0;
         }
         if !MediaTimelinePolicy::has_finite_duration(winner.duration_ticks) {
-            return Self::classify_missing_duration(
-                &mut rec,
-                plat,
-                winner.duration_ticks,
-                now_ticks,
-            );
+            return Self::classify_missing_duration(&mut rec, plat, now_ticks);
         }
+        rec.missing_duration_since_utc = None;
         rec.timeline_pending_poll_utc = 0;
         if !can_platform_be_live(plat) {
             rec.classifier.reset();
@@ -987,14 +971,14 @@ impl MediaEngineHost {
 #[cfg(all(windows, not(miri)))]
 fn next_timeline_pending_poll_utc(
     now_ticks: i64,
-    track_change_utc: i64,
+    missing_since_utc: i64,
     max_window_ticks: i64,
 ) -> i64 {
-    let deadline = track_change_utc.saturating_add(max_window_ticks);
+    let deadline = missing_since_utc.saturating_add(max_window_ticks);
     if now_ticks >= deadline {
         return 0;
     }
-    let elapsed = now_ticks.saturating_sub(track_change_utc).max(0);
+    let elapsed = now_ticks.saturating_sub(missing_since_utc).max(0);
     let interval = get_awaiting_metadata_poll_interval_ticks(elapsed);
     now_ticks.saturating_add(interval).min(deadline)
 }
@@ -1641,6 +1625,31 @@ mod tests {
     }
 
     #[test]
+    fn missing_duration_before_new_title_gets_its_own_pending_window() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let start = 638_700_000_000_000_000_i64;
+        let switch = start + 90 * TICKS_PER_SECOND;
+        let mut video = mk_raw("chrome.exe|1", 0, 180, 0);
+        video.source_app_id = "chrome.exe".into();
+        host.apply_winner_snapshot(&video, &[], start);
+        for duration in [0, i64::MAX] {
+            video.duration_ticks = duration;
+            host.apply_winner_snapshot(&video, &[], switch);
+            assert!(host.snapshot.read().is_timeline_pending);
+            assert!(compute_reconcile_delay(&host.reconcile.lock(), switch).is_some());
+        }
+
+        video.title = "Next video".into();
+        host.apply_winner_snapshot(&video, &[], switch + TICKS_PER_SECOND);
+        assert!(host.snapshot.read().is_timeline_pending);
+        video.duration_ticks = 240 * TICKS_PER_SECOND;
+        host.apply_winner_snapshot(&video, &[], switch + 2 * TICKS_PER_SECOND);
+        assert!(!host.snapshot.read().is_timeline_pending);
+        assert!(!host.snapshot.read().is_indeterminate);
+        Ok(())
+    }
+
+    #[test]
     fn timeline_pending_schedules_reconcile_and_clears_once_duration_or_live_settles()
     -> Result<(), VnCoreError> {
         let host = MediaEngineHost::new(0, b"")?;
@@ -1661,14 +1670,22 @@ mod tests {
             ((true, true), Some(std::time::Duration::from_millis(375)))
         );
         assert_eq!(
+            check(&pending, false, t0 + 5 * TICKS_PER_SECOND).0,
+            (true, true)
+        );
+        assert_eq!(
             check(&pending, false, t0 + 6 * TICKS_PER_SECOND),
             ((true, false), None)
         );
         let mut ready = mk_raw("chrome.exe|0", 1, 180, 0);
         (ready.source_app_id, ready.title) = ("chrome.exe".into(), "New Video".into());
         assert_eq!(
-            check(&ready, false, t0 + TICKS_PER_SECOND),
+            check(&ready, false, t0 + 7 * TICKS_PER_SECOND),
             ((false, false), None)
+        );
+        assert_eq!(
+            check(&pending, false, t0 + 8 * TICKS_PER_SECOND).0,
+            (true, true)
         );
         Ok(())
     }

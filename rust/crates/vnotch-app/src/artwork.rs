@@ -129,7 +129,8 @@ mod tests {
     fn reused_cover_ends_pending_blur_and_reduced_motion_finishes_a_switch() {
         let mut art = Artwork::default();
         let cover = RgbaImage::new(4, 4);
-        art.receive(0, Some(cover.clone()), 0.0);
+        art.receive(0, Some(cover.clone()), -1000.0);
+        art.advance(0.0);
         art.start_pending_out_blur(100.0, false);
         art.receive(0, Some(cover), 200.0);
         assert_eq!(art.out_blur_radius(200.0, false), 0.0);
@@ -155,7 +156,7 @@ mod tests {
         let first = RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255]));
         let second = RgbaImage::from_pixel(8, 8, Rgba([0, 255, 0, 255]));
         cover.receive(0, Some(first), 100.0);
-        assert!(!cover.animating());
+        assert!(cover.animating());
         cover.receive(0, Some(second.clone()), 200.0);
         let (outgoing, incoming) = transition(220.0);
         assert_eq!(incoming, (0.0, 1.05));
@@ -198,9 +199,8 @@ mod tests {
             0.0,
         );
         art.accept((stale.generation, None, None), 10.0);
-        assert_eq!(art.elapsed(0.0), 820.0);
-        assert_eq!(art.advance(0.0), 820.0);
-        assert!(!art.animating());
+        assert_eq!(transition(art.advance(0.0)).1, (0.0, 1.05));
+        assert!(art.animating());
         let next = RgbaImage::from_pixel(96, 96, Rgba([40, 140, 215, 255]));
         let next_bg = Backdrop::prepare(&next)?;
         art.accept((current.generation, Some(next), Some(next_bg)), 20.0);
@@ -488,10 +488,11 @@ mod tests {
         let first = song("first");
         let second = song("second");
         let req = art
-            .changed_at(&MediaSnapshot::default(), &first, (0.0, false))
+            .changed_at(&MediaSnapshot::default(), &first, (-1000.0, false))
             .unwrap();
         let cover = RgbaImage::from_pixel(4, 4, Rgba([20, 100, 200, 255]));
-        art.receive(req.generation, Some(cover.clone()), 10.0);
+        art.receive(req.generation, Some(cover.clone()), -1000.0);
+        art.advance(0.0);
         assert!(art.changed_at(&first, &second, (100.0, false)).is_some());
         assert!(art.animating());
         let exp_mid = art.out_blur_radius(250.0, false);
@@ -541,18 +542,28 @@ mod tests {
     }
 
     #[test]
-    fn normal_switch_has_zero_out_blur_and_first_reveal_skips_crossfade() {
+    fn late_thumbnail_animates_from_delivery_and_duplicate_does_not_restart_it() {
         let mut art = Artwork::default();
+        let mut track = song("video");
+        track.has_thumbnail = false;
+        art.changed_at(&MediaSnapshot::default(), &track, (0.0, false));
+        let mut ready = track.clone();
+        ready.has_thumbnail = true;
+        let request = art.changed_at(&track, &ready, (1000.0, false)).unwrap();
         let cover_a = RgbaImage::from_pixel(4, 4, Rgba([20, 100, 200, 255]));
         let cover_b = RgbaImage::from_pixel(4, 4, Rgba([200, 60, 20, 255]));
-        art.receive(0, Some(cover_a), 100.0);
-        assert_eq!(art.elapsed(100.0), 820.0);
-        assert_eq!(transition(art.elapsed(100.0)).1, (1.0, 1.0));
+        art.receive(request.generation, Some(cover_a.clone()), 2000.0);
+        assert!(art.animating());
+        assert_eq!(transition(art.advance(2000.0)).1, (0.0, 1.05));
+        let (alpha, scale) = transition(art.advance(2100.0)).1;
+        assert!(alpha > 0.0 && alpha < 1.0 && scale > 1.0);
+        art.receive(request.generation, Some(cover_a), 2200.0);
+        assert_eq!(transition(art.advance(2600.0)).1, (1.0, 1.0));
         assert!(!art.animating());
-        art.receive(0, Some(cover_b), 200.0);
+        art.receive(request.generation, Some(cover_b), 2700.0);
         assert!(art.previous.is_some());
-        assert_eq!(art.out_blur_radius(300.0, false), 0.0);
-        assert_eq!(art.out_blur_radius(300.0, true), 0.0);
+        assert_eq!(art.out_blur_radius(2800.0, false), 0.0);
+        assert_eq!(art.out_blur_radius(2800.0, true), 0.0);
     }
 
     #[test]
@@ -875,6 +886,7 @@ const ART_FLAG_FADING_IN: u8 = 2;
 const ART_FLAG_BLUR_DISABLED: u8 = 4;
 const ART_FLAG_PENDING_BLUR_MOVING: u8 = 8;
 const ART_FLAG_DEFER: u8 = 16;
+const COVER_OVERLAP_DELAY_MS: f64 = 220.0;
 
 #[derive(Default)]
 pub struct Artwork {
@@ -1274,7 +1286,10 @@ impl Artwork {
         self.set_flag(ART_FLAG_PENDING_BLUR_MOVING, false);
         self.exit_cover = None;
         self.outgoing = self.background.take().filter(|_| background.is_some());
-        self.set_flag(ART_FLAG_FADING_IN, false);
+        self.set_flag(
+            ART_FLAG_FADING_IN,
+            image.is_some() && self.current.is_none(),
+        );
         self.background = background;
         self.revision = self.revision.wrapping_add(1);
         self.previous = image.as_ref().and_then(|_| self.current.take());
@@ -1405,10 +1420,15 @@ impl Artwork {
     }
 
     pub fn elapsed(&self, now: f64) -> f64 {
+        let elapsed = (now - self.started).max(0.0);
+        if self.flag(ART_FLAG_FADING_IN) {
+            // With no outgoing cover, begin the entrance as soon as pixels arrive.
+            return (elapsed + COVER_OVERLAP_DELAY_MS).min(820.0);
+        }
         if self.previous.is_none() {
             return 820.0;
         }
-        (now - self.started).clamp(0.0, 820.0)
+        elapsed.min(820.0)
     }
 
     pub fn advance(&mut self, now: f64) -> f64 {
@@ -1426,26 +1446,21 @@ impl Artwork {
             self.set_flag(ART_FLAG_PENDING_BLUR_MOVING, false);
         }
         let elapsed = self.elapsed(now);
-        // The backdrop settles at 500 ms, but ThumbnailImageNext still has
-        // 320 ms of its delayed entrance left, even for a paused first track.
+        // Keep drawing a paused track until the incoming cover settles.
         if elapsed >= 820.0 {
             self.set_flag(ART_FLAG_FADING_IN, false);
             self.previous = None;
             self.outgoing = None;
             self.out_blur_start = (0.0, 0.0);
         }
-        if self.previous.is_some() || self.flag(ART_FLAG_FADING_IN) {
-            elapsed
-        } else {
-            820.0
-        }
+        elapsed
     }
 }
 
 // MainWindow.Media.cs fades out over 560ms and starts the 600ms incoming
 // quintic scale and cubic fade after a 220ms delay.
 pub fn transition(elapsed: f64) -> ((f64, f64), (f64, f64)) {
-    let incoming = 1.0 - progress(elapsed - 220.0, 600.0);
+    let incoming = 1.0 - progress(elapsed - COVER_OVERLAP_DELAY_MS, 600.0);
     let outgoing = progress(elapsed, 560.0);
     let angle = std::f64::consts::PI * progress(elapsed, 820.0);
     (
