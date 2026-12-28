@@ -2345,6 +2345,21 @@ impl MainView {
         self.needs_high_fps_timer() || self.timer_page_steady_countdown()
     }
 
+    pub fn blocks_idle_hide(&self) -> bool {
+        self.running()
+            || self.tab_fallback.is_some()
+            || self.island_morph.is_some()
+            || self.shell_bounce.is_some()
+            || self.compact_resize.is_some()
+            || self.completion_restore.is_some()
+            || self.flying_morph.is_some()
+            || self.compact_restore.is_some()
+            || (self.target() == NotchView::Compact
+                && self.notification.is_none()
+                && self.device.is_none()
+                && self.music.animating())
+    }
+
     pub fn needs_high_fps_timer(&self) -> bool {
         self.running()
             || self.tab_fallback.is_some()

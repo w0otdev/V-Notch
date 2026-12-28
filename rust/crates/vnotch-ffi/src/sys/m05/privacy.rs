@@ -1613,10 +1613,14 @@ fn scan_capability_usages(
     consumers: &PrivacyConsumersHost,
 ) -> Vec<CapabilityUsage> {
     let is_mic = cap_name.eq_ignore_ascii_case("microphone");
+    let is_screen = cap_name.eq_ignore_ascii_case("graphicsCaptureProgrammatic")
+        || cap_name.eq_ignore_ascii_case("graphicsCaptureWithoutBorder");
     let raw_entries = scan_consent_store(cap_name);
     let mut parsed = Vec::with_capacity(raw_entries.len());
     for entry in raw_entries {
-        if is_mic && is_ignored_mic_consumer(&entry.app_name) {
+        if (is_mic && is_ignored_mic_consumer(&entry.app_name))
+            || (is_screen && is_self_consumer(&entry.app_name))
+        {
             continue;
         }
         if !has_min_active_duration(entry.last_used_start_file_time, utc_now_ticks, 0) {
@@ -1630,6 +1634,31 @@ fn scan_capability_usages(
         });
     }
     parsed
+}
+
+fn is_self_consumer(raw_consumer: &str) -> bool {
+    is_self_consumer_with_exe(raw_consumer, cached_current_exe_path())
+}
+
+/// Returns `true` when `raw_consumer` identifies this running V-Notch executable.
+#[must_use]
+pub fn is_self_consumer_with_exe(raw_consumer: &str, current_exe: Option<&str>) -> bool {
+    let Some(decoded) = decode_non_packaged_path(raw_consumer) else {
+        return false;
+    };
+    current_exe.is_some_and(|exe| exe.eq_ignore_ascii_case(&decoded))
+}
+
+fn cached_current_exe_path() -> Option<&'static str> {
+    static CURRENT_EXE: OnceLock<Option<String>> = OnceLock::new();
+    CURRENT_EXE
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|path| normalize_win_executable_path(&path.to_string_lossy()))
+                .filter(|path| !path.is_empty())
+        })
+        .as_deref()
 }
 
 fn is_ignored_mic_consumer(raw_consumer: &str) -> bool {
@@ -1792,4 +1821,30 @@ pub fn utc_now_dotnet_ticks() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_nanos() / 100).unwrap_or(0));
     WIN_TICKS_AT_UNIX_EPOCH + 504_911_232_000_000_000 + unix_100ns
+}
+
+#[cfg(test)]
+mod self_capture_tests {
+    use super::is_self_consumer_with_exe;
+
+    #[test]
+    fn self_consumer_excludes_current_vnotch_executable_only() {
+        let exe = Some(r"C:\Program Files\V-Notch\V-Notch.exe");
+        assert!(is_self_consumer_with_exe(
+            "C:#Program Files#V-Notch#V-Notch.exe",
+            exe
+        ));
+        assert!(is_self_consumer_with_exe(
+            "c:#program files#v-notch#v-notch.exe",
+            exe
+        ));
+        assert!(!is_self_consumer_with_exe(
+            "C:#Program Files#obs-studio#bin#64bit#obs64.exe",
+            exe
+        ));
+        assert!(!is_self_consumer_with_exe(
+            "Microsoft.ScreenSketch_8wekyb3d8bbwe",
+            exe
+        ));
+    }
 }

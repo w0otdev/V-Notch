@@ -118,6 +118,27 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn compact_swipe_down_opens_file_tray_directly_without_media() -> crate::Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, WM_LBUTTONDOWN};
+        let mut host = gesture_test_host("GesturesIdleSwipeDown")?;
+        let hwnd = host.hwnd;
+        host.view.playback.snapshot.is_playing = false;
+        host.view.playback.snapshot.track.clear();
+        host.view.settings.enable_hover_expand = false;
+        assert!(!can_track(&host.view));
+        assert!(can_track_compact_swipe_down(&host.view));
+        host.pointer_input(&pointer_msg(&host, WM_LBUTTONDOWN, 15.0), 100.0, 0)?;
+        assert!(host.gestures.tracking());
+        host.pointer_input(&pointer_msg(&host, WM_MOUSEMOVE, 55.0), 140.0, 0)?;
+        host.pointer_input(&pointer_msg(&host, WM_LBUTTONUP, 55.0), 150.0, 0)?;
+        assert_eq!(host.view.target(), NotchView::Secondary);
+        drop(host);
+        // SAFETY: This hidden test window belongs to the calling thread.
+        unsafe { DestroyWindow(hwnd) };
+        Ok(())
+    }
+
     fn exercise_widget(host: &mut Preview) -> crate::Result<()> {
         use vnotch_core::platform::round_to_i32_ties_even;
         use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
@@ -362,10 +383,11 @@ enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrackMode {
     Compact,
+    CompactSwipeDown,
     ExpandedSwipeDown,
 }
 
-fn can_track(view: &MainView) -> bool {
+fn can_track_compact_swipe_down(view: &MainView) -> bool {
     view.settings.enable_gesture_controls
         && !view.settings.allow_notch_dragging
         && !view.running()
@@ -373,6 +395,10 @@ fn can_track(view: &MainView) -> bool {
         && !view.completing()
         && view.notification.is_none()
         && view.device.is_none()
+}
+
+fn can_track(view: &MainView) -> bool {
+    can_track_compact_swipe_down(view)
         && (view.playback.snapshot.is_playing || !view.playback.snapshot.track.is_empty())
 }
 
@@ -517,7 +543,7 @@ impl Gestures {
                 return None;
             }
             (
-                TrackMode::ExpandedSwipeDown,
+                TrackMode::CompactSwipeDown | TrackMode::ExpandedSwipeDown,
                 GestureKind::None | GestureKind::SwipeLeft | GestureKind::SwipeRight,
             ) => return None,
             (TrackMode::Compact, GestureKind::SwipeLeft) => Action::Next,
@@ -553,7 +579,10 @@ impl Gestures {
             end_y: point.1,
             elapsed_tap_ms: self.last_tap.map_or(f64::MAX, |time| now - time),
         });
-        if tracking.mode == TrackMode::ExpandedSwipeDown {
+        if matches!(
+            tracking.mode,
+            TrackMode::CompactSwipeDown | TrackMode::ExpandedSwipeDown
+        ) {
             self.last_tap = None;
             return end.is_tap.then_some(Action::Click);
         }
@@ -853,6 +882,8 @@ impl Preview {
         }
         let mode = if can_track(&self.view) || self.can_capture_second_tap(now) {
             TrackMode::Compact
+        } else if can_track_compact_swipe_down(&self.view) {
+            TrackMode::CompactSwipeDown
         } else if can_track_expanded_swipe_down(&self.view) && !self.hits_timer_control(msg, now) {
             TrackMode::ExpandedSwipeDown
         } else {
@@ -985,8 +1016,10 @@ impl Preview {
     }
 
     fn perform_click(&mut self, now: f64) {
-        if !self.inspector_locked() && can_track(&self.view) {
-            self.gestures.tap_opened_at = self.gestures.last_tap;
+        if !self.inspector_locked() && can_track_compact_swipe_down(&self.view) {
+            self.gestures.tap_opened_at = can_track(&self.view)
+                .then_some(self.gestures.last_tap)
+                .flatten();
             self.view.timer.cancel();
             self.view.toggle(now);
             self.promote_for_interaction(super::desktop_layer::millis_i64(now));
@@ -1005,7 +1038,8 @@ impl Preview {
             Action::Click => return self.perform_click(now),
             Action::Secondary => {
                 if !self.inspector_locked()
-                    && (can_track(&self.view) || can_track_expanded_swipe_down(&self.view))
+                    && (can_track_compact_swipe_down(&self.view)
+                        || can_track_expanded_swipe_down(&self.view))
                 {
                     self.gestures.feedback(action, now);
                     self.view.timer.cancel();

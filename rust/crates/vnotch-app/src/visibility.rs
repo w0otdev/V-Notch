@@ -247,6 +247,27 @@ mod tests {
         state.begin_hide(800.0, false);
         assert!(!state.animating(800.0) && !state.visible_on_screen());
     }
+
+    #[test]
+    fn blinking_privacy_indicator_and_shimmer_do_not_block_idle_auto_hide() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.enable_live_shimmer(true);
+        view.privacy.update(
+            &vnotch_rust::sys::m05::PrivacyStateSnapshot {
+                is_enabled: true,
+                screen_recording_active: true,
+                screen_apps: vec!["OBS Studio".into()],
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert!(view.needs_timer());
+        assert!(view_allows_idle_hide(&view));
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,6 +492,16 @@ pub(super) fn at_reveal_edge(rect: RECT, top: i32, margin: i32, point: POINT) ->
     })
 }
 
+fn view_allows_idle_hide(view: &MainView) -> bool {
+    view.target() == NotchView::Compact
+        && view.notification.is_none()
+        && view.device.is_none()
+        && !view.completing()
+        && !view.blocks_idle_hide()
+        && !view.timer.state().is_running
+        && !view.playback.snapshot.is_playing
+}
+
 impl Preview {
     fn idle_candidate(&self, now: f64) -> bool {
         if !self.view.settings.enable_idle_auto_hide
@@ -478,12 +509,7 @@ impl Preview {
             || self.panels.system_menu.is_some()
             || self.notch_drag.is_some()
             || self.panels.settings_window.is_some()
-            || self.view.target() != NotchView::Compact
-            || self.view.notification.is_some()
-            || self.view.device.is_some()
-            || self.view.needs_timer()
-            || self.view.timer.state().is_running
-            || self.view.playback.snapshot.is_playing
+            || !view_allows_idle_hide(&self.view)
         {
             return false;
         }

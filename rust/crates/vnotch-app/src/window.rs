@@ -190,6 +190,25 @@ fn calendar_wheel_hit((x, y): (f64, f64), island: bool) -> bool {
     (78.0..223.0).contains(&x) && (33.0 + top..143.0 + top).contains(&y)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WheelScrollOwner {
+    None,
+    Mixer,
+    Tray,
+}
+
+fn allow_wheel_page_flip(view: &MainView, point: (f64, f64), owner: WheelScrollOwner) -> bool {
+    let top = if view.island { 8.0 } else { 0.0 };
+    let y = point.1 - top;
+    match owner {
+        WheelScrollOwner::None => true,
+        WheelScrollOwner::Mixer => view.mixer.menu.is_none() && y < 44.0,
+        WheelScrollOwner::Tray => {
+            matches!(view.tray.overlay, crate::tray::Overlay::None) && y < 70.0
+        }
+    }
+}
+
 fn route_wheel_input(
     view: &mut MainView,
     (point, delta): ((f64, f64), i16),
@@ -1465,6 +1484,30 @@ mod tests {
             route_wheel_input(&mut view, ((150.0, 80.0), -120), (2400.0, false), true);
         assert_eq!(under_lyrics, (Some(true), true));
         assert_ne!(view.target(), NotchView::Media);
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_page_flip_works_on_mixer_header_and_tray_search_bar_but_scrolls_content() -> Result<()>
+    {
+        let notch = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        let island = MainView::new(Layout {
+            island: true,
+            widget: true,
+        })?;
+        for (view, y, owner, expected) in [
+            (&notch, 20.0, WheelScrollOwner::Mixer, true),
+            (&notch, 60.0, WheelScrollOwner::Mixer, false),
+            (&notch, 56.0, WheelScrollOwner::Tray, true),
+            (&notch, 110.0, WheelScrollOwner::Tray, false),
+            (&island, 74.0, WheelScrollOwner::Tray, true),
+            (&island, 82.0, WheelScrollOwner::Tray, false),
+        ] {
+            assert_eq!(allow_wheel_page_flip(view, (0.0, y), owner), expected);
+        }
         Ok(())
     }
 
@@ -5604,7 +5647,7 @@ impl Preview {
     fn suppress_hover(&self) -> bool {
         self.inspector_locked()
             || self.gestures.dragging_widget()
-            || self.panels.settings_window.is_some()
+            || self.settings_navigating()
             || self.system_menu_open()
             || self.notch_drag.is_some()
             || self.gestures.tracking()
@@ -6871,7 +6914,14 @@ impl Preview {
             f64::from(msg.pt.x - self.monitor_center.x) / self.surface.scale,
             f64::from(msg.pt.y - self.monitor_center.y) / self.surface.scale,
         );
-        let allow_page_flip = self.workers.mixer.is_none() && !self.clipboard.active;
+        let owner = if self.clipboard.active {
+            WheelScrollOwner::Tray
+        } else if self.workers.mixer.is_some() {
+            WheelScrollOwner::Mixer
+        } else {
+            WheelScrollOwner::None
+        };
+        let allow_page_flip = allow_wheel_page_flip(&self.view, point, owner);
         let (result, flipped) = route_wheel_input(
             &mut self.view,
             (point, wheel_delta(msg.wParam)),
