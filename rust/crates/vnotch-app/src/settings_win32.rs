@@ -4603,6 +4603,9 @@ impl Dialog {
         store: &crate::settings::Preferences,
     ) -> Result<Effect> {
         self.pointer.history_focus = false;
+        if let Some(key) = self.surface.renderer.setting_badge_at(&self.editor, point) {
+            self.dismiss_setting_badge(store, key);
+        }
         let prompt = matches!(
             self.surface.renderer.hit(point),
             Some((
@@ -5307,13 +5310,11 @@ impl Dialog {
         self.editor.input.search = false;
         self.editor.reset_query_cursor();
         self.editor.input.entry = None;
-        if let Some(action) = next.and_then(|r| self.surface.renderer.focus_hit(r)) {
-            if let Some(idx) = self
-                .surface
-                .renderer
-                .tray_badge_for_action(&self.editor, action)
-            {
-                self.dismiss_tray_badge(store, idx);
+        if let Some(rect) = next
+            && let Some(action) = self.surface.renderer.focus_hit(rect)
+        {
+            if let Some(key) = self.surface.renderer.setting_badge_for_action(rect, action) {
+                self.dismiss_setting_badge(store, key);
             }
             if matches!(
                 action,
@@ -5381,18 +5382,21 @@ impl Dialog {
         })
     }
 
-    fn dismiss_tray_badge(&mut self, store: &crate::settings::Preferences, index: usize) -> bool {
-        let bit = 1u8 << index;
-        if (self.editor.notices.tray_badges_unseen & bit) == 0 {
+    fn dismiss_setting_badge(
+        &mut self,
+        store: &crate::settings::Preferences,
+        key: &'static str,
+    ) -> bool {
+        if !self.editor.notices.unseen_settings.contains(key) {
             return false;
         }
-        self.editor.notices.tray_badges_unseen &= !bit;
         if !self.probe
-            && let Err(error) = store.dismiss_tray_badge(index)
+            && let Err(error) = store.dismiss_setting(key)
         {
-            crate::media::report(format_args!("Dismissing tray badge: {error}"));
+            crate::media::report(format_args!("Dismissing setting badge: {error}"));
+            return false;
         }
-        true
+        self.editor.notices.unseen_settings.remove(key)
     }
 
     fn reanchor_usage_scroll(&mut self, action: Action, before_y: f64) -> Result<()> {
@@ -6716,11 +6720,9 @@ impl Preview {
         self.updates.populate(&mut dialog.editor);
         dialog.editor.startup = self.startup_preferences;
         dialog.editor.notices.discord_visible = !self.probe && !self.preferences.discord_seen();
-        dialog.editor.notices.tray_badges_unseen = if self.probe {
-            0
-        } else {
-            self.preferences.tray_badges_unseen()
-        };
+        if !self.probe {
+            dialog.editor.notices.unseen_settings = self.preferences.unseen_settings();
+        }
         dialog.editor.notices.hotkeys.invisible_registered =
             !self.probe && self.invisible_shortcut.matches(0x5650, (0x49 << 16) | 7);
         dialog.editor.notices.hotkeys.spotlight_conflict = !self.probe
@@ -6844,9 +6846,9 @@ impl Preview {
                 self.panels.tooltip.hover(tip, now);
             }
             if let Some(p) = mapped
-                && let Some(idx) = dialog.surface.renderer.tray_badge_at(&dialog.editor, p)
+                && let Some(key) = dialog.surface.renderer.setting_badge_at(&dialog.editor, p)
             {
-                badge_changed = dialog.dismiss_tray_badge(&self.preferences, idx);
+                badge_changed = dialog.dismiss_setting_badge(&self.preferences, key);
             }
         } else if msg.message == super::WM_MOUSELEAVE {
             dialog.update_cursor(None);

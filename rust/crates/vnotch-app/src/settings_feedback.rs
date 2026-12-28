@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn translation_progress_shimmer_ready_card_and_tray_badge_motion() {
+    fn translation_progress_shimmer_ready_card_and_setting_badge_motion() {
         use crate::settings_editor::ModelStage;
         use crate::translation_models::Operation;
         let mut editor = Editor::new(&NotchSettings::default(), Section::Translation);
@@ -521,17 +521,17 @@ mod tests {
         fb.advance(0.120);
         let (rop, rdy) = fb.translation_ready_pose(true);
         assert!(rop > 0.0 && rop < 1.0 && rdy > 0.0);
-        editor.notices.tray_badges_unseen = 0b0_0001;
+        editor.notices.unseen_settings.insert("translation.enable");
         fb.sync(&editor, false);
         fb.advance(0.150);
         assert!(
-            fb.tray_badge_pose(0)
+            fb.badge_pose("translation.enable")
                 .is_some_and(|(a, s)| a > 0.5 && s > 0.86)
         );
-        editor.notices.tray_badges_unseen = 0;
+        editor.notices.unseen_settings.clear();
         fb.sync(&editor, false);
         fb.advance(0.200);
-        assert!(fb.tray_badge_pose(0).is_none());
+        assert!(fb.badge_pose("translation.enable").is_none());
     }
 
     #[test]
@@ -1514,7 +1514,7 @@ impl LocaleTransition {
 }
 
 #[derive(Clone, Copy, Default)]
-enum TrayBadgeAnim {
+enum BadgeAnim {
     #[default]
     Hidden,
     Entering(f64),
@@ -1526,7 +1526,7 @@ enum TrayBadgeAnim {
     },
 }
 
-impl TrayBadgeAnim {
+impl BadgeAnim {
     fn pose(self) -> Option<(f64, f64)> {
         match self {
             Self::Hidden => None,
@@ -1614,7 +1614,8 @@ pub(super) struct Feedback {
     translation_cards: TranslationCards,
     accent: AccentTween,
     locale_turn: LocaleTransition,
-    tray_badges: [TrayBadgeAnim; 5],
+    badges: std::collections::BTreeMap<&'static str, BadgeAnim>,
+    badge_titles: Vec<(Rect, &'static str)>,
     usage: Option<UsageAppearance>,
     flash_remaining: f64,
     controls: Vec<Control>,
@@ -1634,6 +1635,7 @@ impl Feedback {
         if reduced {
             self.star.set_active(false);
         }
+        self.badge_titles.clear();
         self.controls.retain_mut(|c| std::mem::take(&mut c.visible));
     }
 
@@ -1748,12 +1750,14 @@ impl Feedback {
         } else {
             self.translation_cards.set(TranslationCards::PULSING, false);
         }
-        let unseen = editor.notices.tray_badges_unseen;
-        let on_tray = editor.section == Section::FileTray && !editor.searching();
-        self.tray_badges[0].sync(((unseen & 1) != 0, reduced));
-        for (idx, badge) in self.tray_badges.iter_mut().enumerate().skip(1) {
-            badge.sync((on_tray && (unseen & (1 << idx)) != 0, reduced));
+        let unseen = &editor.notices.unseen_settings;
+        for &key in unseen {
+            self.badges.entry(key).or_default();
         }
+        self.badges.retain(|key, badge| {
+            badge.sync((unseen.contains(*key), reduced));
+            !matches!(badge, BadgeAnim::Hidden)
+        });
     }
 
     pub(super) fn sync(&mut self, editor: &Editor, reduced: bool) {
@@ -1928,8 +1932,32 @@ impl Feedback {
         (t, 6.0 * (1.0 - t))
     }
 
-    pub(super) fn tray_badge_pose(&self, index: usize) -> Option<(f64, f64)> {
-        self.tray_badges.get(index).and_then(|b| b.pose())
+    pub(super) fn badge_pose(&self, key: &str) -> Option<(f64, f64)> {
+        self.badges.get(key).and_then(|badge| badge.pose())
+    }
+
+    pub(super) fn track_badge(&mut self, key: &str, rect: Rect) {
+        if let Some((&key, _)) = self.badges.get_key_value(key) {
+            self.badge_titles.push((rect, key));
+        }
+    }
+
+    pub(super) fn badge_for_control(&self, rect: Rect) -> Option<&'static str> {
+        self.controls
+            .iter()
+            .filter(|control| control.visible && contains(rect, control.center))
+            .find_map(|control| {
+                self.badges
+                    .get_key_value(control.key.as_str())
+                    .map(|(&key, _)| key)
+            })
+    }
+
+    pub(super) fn badge_at(&self, point: (f64, f64)) -> Option<&'static str> {
+        self.badge_titles
+            .iter()
+            .rev()
+            .find_map(|&(rect, key)| contains(rect, point).then_some(key))
     }
 
     pub(super) fn begin_locale_transition(&mut self, language: String) {
@@ -1976,7 +2004,7 @@ impl Feedback {
         }
         self.translation_cards.advance(seconds);
         self.accent.elapsed = (self.accent.elapsed + seconds).min(0.180);
-        for badge in &mut self.tray_badges {
+        for badge in self.badges.values_mut() {
             badge.advance(seconds);
         }
     }
@@ -2435,7 +2463,7 @@ impl SettingsView {
             || fb.translation_cards.moving()
             || fb.accent.moving()
             || fb.locale_turn.moving()
-            || fb.tray_badges.iter().any(|b| b.moving())
+            || fb.badges.values().any(|b| b.moving())
             || fb.controls.iter().any(|c| c.visible && c.moving())
     }
 

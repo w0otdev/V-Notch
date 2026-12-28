@@ -339,11 +339,11 @@ impl Navigation {
         &self,
         canvas: &mut Canvas<'_>,
         (icons, locale): (&GrayImage, &LocaleService),
-        (accent, searching, entrance, tray_badge): (
+        (accent, searching, entrance, feedback): (
             Color,
             bool,
             Option<&super::entrance::Entrance>,
-            Option<(f64, f64)>,
+            &super::feedback::Feedback,
         ),
     ) -> Result<()> {
         if !searching {
@@ -360,8 +360,8 @@ impl Navigation {
             } else {
                 self.ink[section as usize].current()
             };
-            let show_badge =
-                section == Section::FileTray && tray_badge.is_some_and(|(alpha, _)| alpha > 0.0);
+            let badge = feedback.badge_pose(key);
+            let show_badge = badge.is_some_and(|(alpha, _)| alpha > 0.0);
             let max_w = if show_badge { 86.0 } else { NAV_LABEL_MAX_W };
             canvas.target.opacity =
                 fade * f64::from(opacity) / 255.0 * if searching { 0.35 } else { 1.0 };
@@ -371,7 +371,7 @@ impl Navigation {
                 (1.0, 0.0, [r, g, b]),
             );
             draw_nav_label(canvas, &locale.get(key), (65.0, center, max_w), [r, g, b])?;
-            if show_badge && let Some((alpha, scale)) = tray_badge {
+            if show_badge && let Some((alpha, scale)) = badge {
                 draw_new_badge(canvas, locale, (197.0, center), (fade * alpha, scale))?;
             }
         }
@@ -404,7 +404,7 @@ fn draw_nav_label(
     canvas.menu_text(text, (x, y, max_w), (em, color))
 }
 
-fn draw_new_badge(
+pub(super) fn draw_new_badge(
     canvas: &mut Canvas<'_>,
     locale: &LocaleService,
     (right, center_y): (f64, f64),

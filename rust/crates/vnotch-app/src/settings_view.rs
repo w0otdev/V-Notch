@@ -63,6 +63,7 @@ mod notice;
 mod page_turn;
 #[path = "settings_pages.rs"]
 mod pages;
+pub(crate) use pages::search::new_setting_keys;
 #[path = "settings_navigation.rs"]
 mod sidebar;
 use super::Result;
@@ -2288,50 +2289,29 @@ impl SettingsView {
         }
     }
 
-    pub fn tray_badge_at(&self, editor: &Editor, point: (f64, f64)) -> Option<usize> {
-        let unseen = editor.notices.tray_badges_unseen;
-        if unseen == 0 {
+    pub fn setting_badge_at(&self, editor: &Editor, point: (f64, f64)) -> Option<&'static str> {
+        if editor.notices.unseen_settings.is_empty() {
             return None;
         }
-        if !editor.searching()
-            && (unseen & 1) != 0
-            && contains(sidebar::slot(Section::FileTray), point)
+        if let Some((rect, action)) = self.hit(point)
+            && let Some(key) = self.setting_badge_for_action(rect, action)
+            && editor.notices.unseen_settings.contains(key)
         {
-            return Some(0);
+            return Some(key);
         }
-        if editor.section != Section::FileTray || editor.searching() {
+        if self.dropdowns.active.is_some()
+            || !(self.content_top(editor)..=CONTENT_END).contains(&point.1)
+        {
             return None;
         }
-        let (_, action) = self.hit(point)?;
-        self.tray_badge_for_action(editor, action)
+        self.feedback.badge_at(point)
     }
 
-    pub fn tray_badge_for_action(&self, editor: &Editor, action: Action) -> Option<usize> {
-        let unseen = editor.notices.tray_badges_unseen;
-        let idx = match action {
-            Action::Page(Section::FileTray) => Some(0),
-            Action::Slider(crate::settings_editor::Slider::Delay) => Some(4),
-            Action::Toggle(_) if editor.section == Section::FileTray => {
-                self.tray_toggle_badge_index(action)
-            }
-            _ => None,
-        }?;
-        ((unseen & (1u8 << idx)) != 0).then_some(idx)
-    }
-
-    fn tray_toggle_badge_index(&self, action: Action) -> Option<usize> {
-        let mut ordinal = 0usize;
-        for &(_, candidate) in &self.hits {
-            if matches!(candidate, Action::Toggle(_)) {
-                if let (Action::Toggle(a), Action::Toggle(b)) = (candidate, action)
-                    && std::ptr::fn_addr_eq(a, b)
-                {
-                    return (ordinal < 3).then_some(ordinal + 1);
-                }
-                ordinal += 1;
-            }
+    pub fn setting_badge_for_action(&self, rect: Rect, action: Action) -> Option<&'static str> {
+        if matches!(action, Action::Toggle(_) | Action::Slider(_)) {
+            return self.feedback.badge_for_control(rect);
         }
-        None
+        pages::search::badge_for_action(action)
     }
 }
 
@@ -3056,7 +3036,6 @@ impl SettingsView {
             data[range.clone()].copy_from_slice(&self.background.as_raw()[range]);
         }
         let (accent, _) = self.current_accent(editor);
-        let badge = self.feedback.tray_badge_pose(0);
         let mut canvas = Canvas {
             font: &mut self.font,
             target: Target {
@@ -3071,7 +3050,12 @@ impl SettingsView {
         self.navigation.draw(
             &mut canvas,
             (icons, &self.locale),
-            (accent, editor.searching(), self.entrance.as_ref(), badge),
+            (
+                accent,
+                editor.searching(),
+                self.entrance.as_ref(),
+                &self.feedback,
+            ),
         )
     }
 
@@ -3717,9 +3701,43 @@ impl Ui<'_> {
             {
                 return Ok(());
             }
-            ui.canvas
-                .left(&ui.locale.get(key), (x, y, width), (size, color))
+            let label = ui.locale.get(key);
+            let width = ui.badged_width(key, &label, (x, y, width), size)?;
+            ui.canvas.left(&label, (x, y, width), (size, color))
         })
+    }
+
+    fn badged_width(
+        &mut self,
+        key: &str,
+        label: &str,
+        (x, y, width): (f64, f64, f64),
+        size: f32,
+    ) -> Result<f64> {
+        let Some((opacity, scale)) = self.feedback.badge_pose(key) else {
+            return Ok(width);
+        };
+        if SECTIONS.iter().any(|&(_, nav)| key == nav) {
+            return Ok(width);
+        }
+        let target = &self.canvas.target;
+        let badge = self
+            .canvas
+            .font
+            .label(&self.locale.get("common.new"), 9.0)?
+            .advance
+            / target.scale
+            + 10.0;
+        let available = (width - badge - 8.0).max(0.0);
+        let text = self.canvas.font.label(label, size)?.advance / target.scale;
+        let right = x + text.min(available) + 8.0 + badge;
+        self.feedback.track_badge(
+            key,
+            [x + target.origin.0, y + target.origin.1 - 15.0, width, 30.0],
+        );
+        let alpha = target.opacity * opacity;
+        sidebar::draw_new_badge(&mut self.canvas, self.locale, (right, y), (alpha, scale))?;
+        Ok(available)
     }
 
     fn wrapped(

@@ -189,6 +189,17 @@ const CONTROL_FLAGS: [Row; 5] = [
 
 type Row = (&'static str, Flag);
 
+const IDLE_FLAGS: [Row; 3] = [
+    ("settings.idleWidget.showSeconds", flag!(idle_show_seconds)),
+    ("settings.idleWidget.showDate", flag!(idle_show_date)),
+    ("settings.idleWidget.hoverOnly", flag!(idle_hover_only)),
+];
+
+const TRAY_SLIDERS: [(&str, Slider); 2] = [
+    ("settings.trayCaptureDelay", Slider::Delay),
+    ("settings.trayRetentionDays", Slider::RetentionDays),
+];
+
 #[expect(
     clippy::too_many_lines,
     reason = "The settings table maps localization keys to typed properties"
@@ -391,28 +402,6 @@ impl Ui<'_> {
         for &joint_y in joints {
             self.tree_elbow(x, joint_y, x + 16.0, (top_y, 8.0));
         }
-    }
-
-    fn draw_new_pill(&mut self, (right, center_y): (f64, f64), badge_idx: usize) -> Result<()> {
-        let Some((alpha, scale)) = self.feedback.tray_badge_pose(badge_idx) else {
-            return Ok(());
-        };
-        if alpha <= 0.001 {
-            return Ok(());
-        }
-        let text = self.locale.get("common.new");
-        let tw = self.canvas.font.label(&text, 9.0)?.advance / self.canvas.target.scale;
-        let w = (tw + 10.0) * scale;
-        let h = 15.0 * scale;
-        let x = right - w;
-        let y = center_y - h * 0.5;
-        let saved = self.canvas.target.opacity;
-        self.canvas.target.opacity = saved * alpha;
-        self.canvas.fill([x, y, w, h], 4.0 * scale, [157, 218, 184]);
-        self.canvas
-            .label(&text, (x + w * 0.5, center_y), (9.0, [21, 48, 34]))?;
-        self.canvas.target.opacity = saved;
-        Ok(())
     }
 
     fn draw_scaled_layer(
@@ -3313,26 +3302,11 @@ impl Ui<'_> {
                     (iy, 560.0, 88.0),
                     appearance.show_time,
                     |inner| {
-                        inner.flag(
-                            "settings.idleWidget.showSeconds",
-                            254.0,
-                            iy + 22.0,
-                            flag!(idle_show_seconds),
-                        )?;
-                        inner.flag(
-                            "settings.idleWidget.showDate",
-                            254.0,
-                            iy + 66.0,
-                            flag!(idle_show_date),
-                        )
+                        inner.flag(IDLE_FLAGS[0].0, 254.0, iy + 22.0, IDLE_FLAGS[0].1)?;
+                        inner.flag(IDLE_FLAGS[1].0, 254.0, iy + 66.0, IDLE_FLAGS[1].1)
                     },
                 )?;
-                ui.flag(
-                    "settings.idleWidget.hoverOnly",
-                    254.0,
-                    iy + 22.0,
-                    flag!(idle_hover_only),
-                )?;
+                ui.flag(IDLE_FLAGS[2].0, 254.0, iy + 22.0, IDLE_FLAGS[2].1)?;
                 ui.slider(Slider::IdleOpacity, "settings.opacity", 254.0, iy + 54.0)?;
                 Ok(())
             },
@@ -4354,34 +4328,28 @@ impl Ui<'_> {
         )?;
         let first_y = start + 91.0 + lines;
         let mut y = first_y;
-        let mut joints = [0.0; 7];
-        for (idx, &(key, field)) in rows(Section::FileTray).iter().enumerate() {
-            joints[idx] = y;
+        let mut joints = Vec::with_capacity(rows(Section::FileTray).len() + TRAY_SLIDERS.len());
+        for &(key, field) in rows(Section::FileTray) {
+            joints.push(y);
             self.flag(key, 282.0, y, field)?;
-            if idx < 3 {
-                self.draw_new_pill((742.0, y), idx + 1)?;
-            }
             y += 48.0;
         }
-        let top = y - 18.0;
         let d = &self.editor.data;
         let any_capture =
             d.clipboard_capture_text || d.clipboard_capture_images || d.clipboard_capture_files;
-        let height = self.maybe_disabled("tray.delay", any_capture, (0.4, 0.240), |ui| {
-            let h = ui.slider(Slider::Delay, "settings.trayCaptureDelay", 282.0, top)?;
-            ui.draw_new_pill((733.2, top + 11.0), 4)?;
-            Ok(h)
-        })?;
-        let retention_top = top + height + 18.0;
-        let retention_height = self.slider(
-            Slider::RetentionDays,
-            "settings.trayRetentionDays",
-            282.0,
-            retention_top,
-        )?;
-        joints[5] = top + 10.0;
-        joints[6] = retention_top + 10.0;
+        y -= 18.0;
+        for (key, slider) in TRAY_SLIDERS {
+            joints.push(y + 10.0);
+            let height = if slider == Slider::Delay {
+                self.maybe_disabled("tray.delay", any_capture, (0.4, 0.240), |ui| {
+                    ui.slider(slider, key, 282.0, y)
+                })?
+            } else {
+                self.slider(slider, key, 282.0, y)?
+            };
+            y += height + 18.0;
+        }
         self.tree_trunk(262.0, first_y - 22.0, &joints);
-        Ok(retention_top - start + retention_height + 69.0)
+        Ok(y - start + 51.0)
     }
 }

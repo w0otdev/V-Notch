@@ -19,6 +19,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_settings_follow_the_control_catalog_and_exclude_unrelated_strings() {
+        let added = [
+            "settings.width",
+            "settings.trayEncryptFiles",
+            "settings.width.hint",
+            "common.new",
+        ];
+        let items = badge_items(&added);
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .any(|item| item.section == Section::Appearance && item.key == "settings.width")
+        );
+        assert!(items.iter().any(
+            |item| item.section == Section::FileTray && item.key == "settings.trayEncryptFiles"
+        ));
+        assert!(badge_items(&[]).is_empty());
+    }
+
+    #[test]
     fn shared_search_spans_preserve_the_core_normalized_text() {
         use vnotch_core::settings::search::{normalize, normalize_row};
         let mut arena = String::from("unrelated text");
@@ -340,6 +361,79 @@ struct Item {
     control: Control,
 }
 
+// Grouped controls share a search result but keep their own dismissal keys.
+fn badge_items(added: &[&str]) -> Vec<Item> {
+    let mut items = Vec::new();
+    for (section, _) in SECTIONS {
+        let mut fields = controls(section);
+        match section {
+            Section::FileTray => {
+                fields.extend(
+                    rows(section)
+                        .iter()
+                        .map(|&(key, flag)| (key, Control::Toggle(flag))),
+                );
+                fields
+                    .extend(super::TRAY_SLIDERS.map(|(key, slider)| (key, Control::Range(slider))));
+            }
+            Section::Appearance => {
+                fields.extend(super::IDLE_FLAGS.map(|(key, flag)| (key, Control::Toggle(flag))));
+            }
+            _ => {}
+        }
+        for (key, control) in fields {
+            if added.contains(&key) && !matches!(control, Control::Command(_)) {
+                items.push(Item {
+                    section,
+                    key,
+                    control,
+                });
+            }
+        }
+    }
+    items
+}
+
+fn new_items() -> &'static [Item] {
+    static ITEMS: std::sync::OnceLock<Vec<Item>> = std::sync::OnceLock::new();
+    ITEMS.get_or_init(|| badge_items(vnotch_core::i18n::defaults::ADDED_KEYS))
+}
+
+pub(crate) fn new_setting_keys() -> Vec<&'static str> {
+    let mut keys = Vec::new();
+    for item in new_items() {
+        let nav = SECTIONS[item.section as usize].1;
+        if !keys.contains(&nav) {
+            keys.push(nav);
+        }
+        keys.push(item.key);
+    }
+    keys
+}
+
+pub(in crate::settings_view) fn badge_for_action(action: Action) -> Option<&'static str> {
+    if let Action::Page(section) = action {
+        return Some(SECTIONS[section as usize].1);
+    }
+    new_items().iter().find_map(|item| {
+        let matches = match (item.control, action) {
+            (Control::UsageChoices(flag, _), Action::Choose(field, _)) => {
+                std::ptr::fn_addr_eq(flag.write, field)
+            }
+            (Control::Select(a), Action::Dropdown(b)) => a == b,
+            (Control::Input(a), Action::Focus(b)) => a == b,
+            (Control::Color(a), Action::Swatch(b, _)) => a == b,
+            (Control::Canvas, Action::Canvas)
+            | (Control::UltimateGpu, Action::UltimateGpu)
+            | (Control::Tabs, Action::Tab(_))
+            | (Control::Skin, Action::Dropdown(Choice::Skin))
+            | (Control::Presets, Action::Preset(_)) => true,
+            _ => false,
+        };
+        matches.then_some(item.key)
+    })
+}
+
 impl Item {
     fn visible(self, data: &NotchSettings) -> bool {
         if self.section == Section::Skins && !matches!(self.control, Control::Skin) {
@@ -644,10 +738,10 @@ impl Index {
                 for &(key, _) in rows(Section::FileTray) {
                     append_translations(&mut title, locale, key);
                 }
-                append_translations(&mut title, locale, "settings.trayCaptureDelay");
-                append_translations(&mut description, locale, "settings.trayCaptureDelay.hint");
-                append_translations(&mut title, locale, "settings.trayRetentionDays");
-                append_translations(&mut description, locale, "settings.trayRetentionDays.hint");
+                for (key, _) in super::TRAY_SLIDERS {
+                    append_translations(&mut title, locale, key);
+                    append_translations(&mut description, locale, &format!("{key}.hint"));
+                }
             }
             Control::Tabs => {
                 for key in [
@@ -1252,8 +1346,10 @@ impl Ui<'_> {
         let width = self.control_right - 254.0;
         let label = |ui: &mut Self| {
             ui.component(y + 12.0, 22.0, |ui| {
+                let title = ui.locale.get(key);
+                let width = ui.badged_width(key, &title, (254.0, y + 25.0, width), 14.0)?;
                 ui.canvas
-                    .menu_text(&ui.locale.get(key), (254.0, y + 25.0, width), (14.0, TEXT))
+                    .menu_text(&title, (254.0, y + 25.0, width), (14.0, TEXT))
             })
         };
         match row.item.control {

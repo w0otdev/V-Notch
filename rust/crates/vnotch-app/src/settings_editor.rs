@@ -2930,7 +2930,7 @@ impl TextUndo {
 pub struct Notices {
     pub restart_visible: bool,
     pub discord_visible: bool,
-    pub tray_badges_unseen: u8,
+    pub unseen_settings: std::collections::HashSet<&'static str>,
     pub hotkeys: HotkeyNotices,
     pub announcements: Vec<PinnedAnnouncement>,
     pub announcement_index: usize,

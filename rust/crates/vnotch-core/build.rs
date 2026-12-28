@@ -61,9 +61,75 @@ fn main() -> Result<(), Box<dyn Error>> {
     let en_blob = pack_string_blob(&en_values)?;
     let records = write_compressed_locales(&parsed, &pool.index, &out_dir)?;
 
-    let generated = generate_rust_table(&key_blob, &en_blob, &records);
+    let mut generated = generate_rust_table(&key_blob, &en_blob, &records);
+    let (baseline, added) = release_delta(en).unwrap_or_else(|error| {
+        println!("cargo:warning=Settings badges disabled: {error}");
+        Default::default()
+    });
+    writeln!(
+        generated,
+        "/// Stable release used for new settings.\npub const SETTINGS_BASELINE: &str = {baseline:?};"
+    )?;
+    writeln!(
+        generated,
+        "/// Locale keys introduced since the stable release.\npub const ADDED_KEYS: &[&str] = &{added:?};"
+    )?;
     fs::write(out_dir.join("embedded_locales.rs"), generated)?;
     Ok(())
+}
+
+fn git(args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let result = std::process::Command::new("git").args(args).output()?;
+    if !result.status.success() {
+        return Err(format!("git {} failed", args[0]).into());
+    }
+    Ok(String::from_utf8(result.stdout)?)
+}
+
+fn release_delta(en: &ParsedLocale) -> Result<(String, Vec<&str>), Box<dyn Error>> {
+    for path in git(&[
+        "rev-parse",
+        "--git-path",
+        "HEAD",
+        "--git-path",
+        "logs/HEAD",
+        "--git-path",
+        "refs/tags",
+        "--git-path",
+        "packed-refs",
+    ])?
+    .lines()
+    {
+        if Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    // A tagged release must still display the features it introduces.
+    let tags = git(&[
+        "tag",
+        "--merged",
+        "HEAD^",
+        "--sort=-version:refname",
+        "--list",
+        "v[0-9]*",
+    ])?;
+    let tag = tags
+        .lines()
+        .find(|tag| {
+            let mut numbers = tag[1..].split('.');
+            (2..=4).contains(&numbers.clone().count())
+                && numbers.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .ok_or("no previous stable release tag")?;
+    let json = git(&["show", &format!("refs/tags/{tag}:Locales/en.json")])?;
+    let previous = parse_locale_file("en", json.as_bytes())?;
+    let added = en
+        .entries
+        .keys()
+        .filter(|key| !previous.entries.contains_key(*key))
+        .map(String::as_str)
+        .collect();
+    Ok((tag.to_owned(), added))
 }
 
 fn load_all_locales(locales_dir: &Path) -> Result<Vec<ParsedLocale>, Box<dyn Error>> {
