@@ -393,13 +393,7 @@ impl Panel<'_> {
         glow.fill_circle_glow((0.0, 0.0), (thumb, thumb + 7.5), WHITE);
     }
 
-    fn device(&mut self, row: Row, y: f64) -> Result<()> {
-        let choices = self.mixer.devices(row);
-        let (hover, press_scale, chevron_angle) = self.mixer.device_feedback(row, self.now);
-        let w = 200.0 * press_scale;
-        let h = 28.0 * press_scale;
-        let left = 588.0 - w * 0.5;
-        let top = y - h * 0.5;
+    fn paint_device_box(&mut self, [left, top, w, h]: [f64; 4], hover: f64) {
         if self.mixer.is_liquid_glass() {
             // Match WPF AudioComboBg (#33000000), AudioComboBorder (#26FFFFFF), AudioComboHover (#1FFFFFFF).
             let shade = (1.0 - hover) * (51.0 / 255.0);
@@ -419,6 +413,14 @@ impl Panel<'_> {
             self.canvas
                 .fill([left + 1.0, top + 1.0, w - 2.0, h - 2.0], 5.0, fill);
         }
+    }
+
+    fn device(&mut self, row: Row, y: f64) -> Result<()> {
+        let choices = self.mixer.devices(row);
+        let (hover, press_scale, chevron_angle) = self.mixer.device_feedback(row, self.now);
+        let w = 200.0 * press_scale;
+        let h = 28.0 * press_scale;
+        self.paint_device_box([588.0 - w * 0.5, y - h * 0.5, w, h], hover);
         let (icon, fallback) = match row {
             Row::Output => (0, &self.labels.speakers),
             Row::Input => (1, &self.labels.microphone),
@@ -442,6 +444,18 @@ impl Panel<'_> {
         self.canvas.left(text, (516.0, y, width), (12.0, color))
     }
 
+    fn paint_menu_row_fill(&mut self, center_y: f64, glass: bool) {
+        let rect = [493.0, center_y - MENU_ITEM / 2.0, 190.0, MENU_ITEM];
+        if glass {
+            let saved = self.canvas.target.opacity;
+            self.canvas.target.opacity = saved * (31.0 / 255.0);
+            self.canvas.fill(rect, 5.0, WHITE);
+            self.canvas.target.opacity = saved;
+        } else {
+            self.canvas.fill(rect, 5.0, [54; 3]);
+        }
+    }
+
     fn menu(&mut self, menu: Menu) -> Result<()> {
         let top = menu.top(self.now);
         self.canvas.target.opacity *= menu.fade(self.now);
@@ -457,15 +471,7 @@ impl Panel<'_> {
         }
         self.clip_y(top + 5.0, top + menu.height - 5.0);
         if let Some(hy) = self.mixer.menu_highlight_y(self.now) {
-            let rect = [493.0, hy - MENU_ITEM / 2.0, 190.0, MENU_ITEM];
-            if glass {
-                let saved = self.canvas.target.opacity;
-                self.canvas.target.opacity = saved * (31.0 / 255.0);
-                self.canvas.fill(rect, 5.0, WHITE);
-                self.canvas.target.opacity = saved;
-            } else {
-                self.canvas.fill(rect, 5.0, [54; 3]);
-            }
+            self.paint_menu_row_fill(hy, glass);
         }
         for (index, device) in self.mixer.devices(menu.row).iter().enumerate() {
             let y = top + 5.0 + (f64::from(u32::try_from(index)?) + 0.5) * MENU_ITEM - menu.offset;
@@ -473,15 +479,7 @@ impl Panel<'_> {
                 continue;
             }
             if device.is_default {
-                let rect = [493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM];
-                if glass {
-                    let saved = self.canvas.target.opacity;
-                    self.canvas.target.opacity = saved * (31.0 / 255.0);
-                    self.canvas.fill(rect, 5.0, WHITE);
-                    self.canvas.target.opacity = saved;
-                } else {
-                    self.canvas.fill(rect, 5.0, [54; 3]);
-                }
+                self.paint_menu_row_fill(y, glass);
                 self.canvas.label("✓", (506.0, y), (12.0, WHITE))?;
             }
             self.canvas

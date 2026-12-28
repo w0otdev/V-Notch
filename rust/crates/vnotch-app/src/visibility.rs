@@ -275,15 +275,13 @@ mod tests {
             widget: true,
         })?;
         view.enable_live_shimmer(true);
-        view.privacy.update(
-            &vnotch_rust::sys::m05::PrivacyStateSnapshot {
-                is_enabled: true,
-                screen_recording_active: true,
-                screen_apps: vec!["OBS Studio".into()],
-                ..Default::default()
-            },
-            0.0,
-        );
+        let state = vnotch_rust::sys::m05::PrivacyStateSnapshot {
+            is_enabled: true,
+            screen_recording_active: true,
+            screen_apps: vec!["OBS Studio".into()],
+            ..Default::default()
+        };
+        view.privacy.set(crate::privacy::color(&state, false), 0.0);
         assert!(view.needs_timer());
         assert!(view_allows_idle_hide(&view));
         Ok(())

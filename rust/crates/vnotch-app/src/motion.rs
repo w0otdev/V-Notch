@@ -1925,10 +1925,6 @@ impl ValueTween {
     pub fn animating(self, now: f64) -> bool {
         self.duration > 0.0 && now < self.start + self.duration
     }
-
-    pub fn target(self) -> f64 {
-        self.to
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

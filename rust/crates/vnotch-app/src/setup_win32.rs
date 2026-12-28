@@ -445,6 +445,15 @@ impl SetupWindow<'_> {
         }
     }
 
+    fn timer_tick_needed(&mut self) -> bool {
+        let drained = self.drain();
+        drained
+            || self.wizard.moving()
+            || self.scroll_target.is_some()
+            || self.view.status_animating(&self.wizard)
+            || self.wizard.caret_blink_period().is_some()
+    }
+
     fn event(&mut self, msg: &MSG) -> Result<Option<Action>> {
         if self.ime_event(msg) {
             return Ok(None);
@@ -468,13 +477,7 @@ impl SetupWindow<'_> {
             WM_LBUTTONUP | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_KEYDOWN
             | WM_KEYUP | WM_CHAR => return self.input_event(msg),
             WM_TIMER => {
-                let drained = self.drain();
-                if !drained
-                    && !self.wizard.moving()
-                    && self.scroll_target.is_none()
-                    && !self.view.status_animating(&self.wizard)
-                    && self.wizard.caret_blink_period().is_none()
-                {
+                if !self.timer_tick_needed() {
                     return Ok(None);
                 }
             }
