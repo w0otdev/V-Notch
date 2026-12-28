@@ -668,9 +668,18 @@ pub fn is_screenshot_file_name(name: &str) -> bool {
 /// Returns `true` if `source_app` is a known Windows screenshot capture host.
 #[must_use]
 pub fn is_screenshot_source_app(source_app: &str) -> bool {
-    source_app.eq_ignore_ascii_case("svchost")
-        || source_app.eq_ignore_ascii_case("SnippingTool")
-        || source_app.eq_ignore_ascii_case("ScreenClippingHost")
+    let s = source_app.trim();
+    s.eq_ignore_ascii_case("svchost")
+        || s.eq_ignore_ascii_case("SnippingTool")
+        || s.eq_ignore_ascii_case("ScreenClippingHost")
+        || s.eq_ignore_ascii_case("ScreenSketch")
+}
+
+/// Returns `true` if `name` is an internal Windows clipboard or capture service host binary.
+#[must_use]
+pub fn is_system_clipboard_host_name(name: &str) -> bool {
+    let s = name.trim();
+    s.eq_ignore_ascii_case("svchost") || s.eq_ignore_ascii_case("ScreenClippingHost")
 }
 
 /// Returns ordered group names matching `ClipboardClassifier.Classify`.

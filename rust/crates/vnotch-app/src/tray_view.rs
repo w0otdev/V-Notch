@@ -14,7 +14,8 @@ use image::{GrayImage, RgbaImage};
 use std::collections::HashMap;
 use vnotch_core::clipboard::model::SizeUnit;
 use vnotch_core::clipboard::tray_ui::{
-    match_tray_icon_extension, match_tray_icon_source, tray_icon_for_clipboard_kind,
+    EntrySourceLabel, match_tray_icon_extension, resolve_entry_source_icon,
+    resolve_entry_source_label, tray_icon_for_clipboard_kind,
 };
 use vnotch_core::clipboard::{ClipboardEntry, ClipboardKind, ClipboardSearchCard, EntryId};
 use vnotch_core::glass::gaussian_box_radii;
@@ -4179,7 +4180,7 @@ impl Panel<'_> {
     }
 
     fn paint_source_icon(&mut self, entry: &ClipboardEntry, (x, y): (f64, f64)) {
-        if let Some(icon) = match_tray_icon_source(&entry.source_app, &entry.source_executable) {
+        if let Some(icon) = resolve_entry_source_icon(entry) {
             self.app_icon(icon, (x, y), 20.0);
         } else if let Some((bitmap, fade)) = self.tray.source_icon(entry) {
             crate::shell_icon_cache::draw_icon_rgba(
@@ -4197,12 +4198,11 @@ impl Panel<'_> {
     fn footer(&mut self, card: &ClipboardSearchCard, x: f64, y: f64) -> Result<()> {
         let entry = &card.entry;
         self.paint_source_icon(entry, (x + 14.0, y + 127.0));
-        let source = if entry.is_personal {
-            &self.assets.labels["clipboard.category.personal"]
-        } else if entry.source_app.is_empty() {
-            &self.assets.labels["clipboard.source"]
-        } else {
-            &entry.source_app
+        let source = match resolve_entry_source_label(entry) {
+            EntrySourceLabel::Personal => &self.assets.labels["clipboard.category.personal"],
+            EntrySourceLabel::Screenshot => &self.assets.labels["clipboard.screenshot"],
+            EntrySourceLabel::Clipboard => &self.assets.labels["clipboard.source"],
+            EntrySourceLabel::App(app) => app,
         };
         let size = format_size(
             entry.byte_size,

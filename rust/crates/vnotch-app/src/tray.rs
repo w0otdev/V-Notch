@@ -18,8 +18,8 @@ use vnotch_core::clipboard::store::SearchPageRequest;
 use vnotch_core::clipboard::tray_ui::{
     CategoryGapInput, CategoryGhostInput, ScrollStepInput, category_drop_speed,
     category_overscroll, compute_category_gap_x, compute_category_preview_shift,
-    eval_category_ghost, match_tray_icon_extension, match_tray_icon_source, resolve_category_move,
-    step_cards_frame, step_category_frame,
+    eval_category_ghost, match_tray_icon_extension, resolve_category_move,
+    resolve_entry_source_icon, step_cards_frame, step_category_frame,
 };
 use vnotch_core::clipboard::vault::PASSCODE_LENGTH;
 use vnotch_core::clipboard::{
@@ -683,6 +683,31 @@ mod tests {
         assert!(tray.step(260.0, 920.0));
         assert!(!tray.animating());
         assert!((tray.source_icon(&tray.data.page.cards[1].entry).unwrap().1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn icon_hydration_skips_svchost_and_screenshots() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut tray = Tray::default();
+        let mut shot = ClipboardSearchCard::default();
+        shot.entry.id = EntryId([1; 16]);
+        shot.entry.kind = ClipboardKind::Image;
+        shot.entry.source_app = "svchost".into();
+        shot.entry.source_executable = r"C:\Windows\System32\svchost.exe".into();
+        let mut text = ClipboardSearchCard::default();
+        text.entry.id = EntryId([2; 16]);
+        text.entry.kind = ClipboardKind::Text;
+        text.entry.source_app = "svchost".into();
+        text.entry.source_executable = r"C:\Windows\System32\svchost.exe".into();
+        let mut custom = ClipboardSearchCard::default();
+        custom.entry.id = EntryId([3; 16]);
+        custom.entry.source_app = "CustomApp".into();
+        custom.entry.source_executable = r"C:\Apps\custom.exe".into();
+        tray.data.page.cards.extend([shot, text, custom]);
+        tray.sync_icons(&tx);
+        let req = rx.try_recv().unwrap();
+        assert!(matches!(&req, IconRequest::App { path, .. } if path == r"C:\Apps\custom.exe"));
+        assert!(rx.try_recv().is_err());
     }
 
     fn test_image_card(id: u8) -> ClipboardSearchCard {
@@ -4540,7 +4565,7 @@ impl Tray {
                 continue;
             }
             let exe = entry.source_executable.trim();
-            if !exe.is_empty() && match_tray_icon_source(&entry.source_app, exe).is_none() {
+            if !exe.is_empty() && resolve_entry_source_icon(entry).is_none() {
                 apps.push(exe.to_owned());
             }
             if entry.kind == ClipboardKind::File
@@ -4594,7 +4619,8 @@ impl Tray {
     }
 
     pub fn source_icon(&self, entry: &ClipboardEntry) -> Option<(&RgbaImage, f64)> {
-        if entry.is_personal && !self.data.unlocked {
+        if (entry.is_personal && !self.data.unlocked) || resolve_entry_source_icon(entry).is_some()
+        {
             return None;
         }
         let key = entry.source_executable.trim().to_ascii_lowercase();
@@ -4605,7 +4631,8 @@ impl Tray {
     }
 
     pub fn source_icon_rev(&self, entry: &ClipboardEntry) -> u64 {
-        if entry.is_personal && !self.data.unlocked {
+        if (entry.is_personal && !self.data.unlocked) || resolve_entry_source_icon(entry).is_some()
+        {
             return 0;
         }
         let key = entry.source_executable.trim().to_ascii_lowercase();

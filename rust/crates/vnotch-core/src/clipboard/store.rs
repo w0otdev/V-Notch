@@ -44,6 +44,7 @@ use super::preview::{create_attachment_preview_png, hash_encoded_image_sha256};
 use super::record_log::{RecordLog, RecordReadStatus};
 use super::sensitive::{DETECTOR_VERSION, analyze, create_layout_mask, is_sensitive_file_name};
 use super::ssrf::{is_cloud_placeholder_tag, is_local_import_path};
+use super::tray_ui::{extract_executable_stem, is_system_clipboard_host};
 use super::vault::{ClipboardVault, PreparedUnlock, UnlockSnapshot, atomic_write_bytes};
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
@@ -1424,14 +1425,7 @@ impl ClipboardStore {
                 entry.preview = hex;
             }
         }
-        if !q.capture.source_app.is_empty() {
-            entry.source_app.clone_from(&q.capture.source_app);
-        }
-        if !q.capture.source_executable.is_empty() {
-            entry
-                .source_executable
-                .clone_from(&q.capture.source_executable);
-        }
+        merge_duplicate_source(&mut entry, q);
         entry.sensitivity_version = DETECTOR_VERSION;
         self.save_updated_entry(&entry)?;
         Ok(duplicate_import_result(entry, counts))
@@ -2726,6 +2720,52 @@ fn is_capture_sensitive(capture: &ClipboardCapture, files: &[ClipboardFile]) -> 
             })
 }
 
+fn is_screenshot_capture(capture: &ClipboardCapture) -> bool {
+    is_screenshot_source_app(&capture.source_app)
+        || is_screenshot_source_app(extract_executable_stem(capture.source_executable.trim()))
+}
+
+fn sanitize_capture_source(capture: &ClipboardCapture) -> (String, String) {
+    if is_system_clipboard_host(&capture.source_app, &capture.source_executable) {
+        (String::new(), String::new())
+    } else {
+        (
+            capture.source_app.clone(),
+            capture.source_executable.clone(),
+        )
+    }
+}
+
+fn merge_duplicate_source(entry: &mut ClipboardEntry, q: &DedupQuery<'_>) {
+    let incoming_shot_file = q.paths.len() == 1
+        && Path::new(q.paths[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_screenshot_file_name);
+    if !entry.is_sensitive
+        && entry.kind == ClipboardKind::Image
+        && entry.title == "Image"
+        && (is_screenshot_capture(q.capture) || incoming_shot_file)
+    {
+        "Screenshot".clone_into(&mut entry.title);
+    }
+    if is_system_clipboard_host(&q.capture.source_app, &q.capture.source_executable) {
+        if is_system_clipboard_host(&entry.source_app, &entry.source_executable) {
+            entry.source_app.clear();
+            entry.source_executable.clear();
+        }
+        return;
+    }
+    if !q.capture.source_app.is_empty() {
+        entry.source_app.clone_from(&q.capture.source_app);
+    }
+    if !q.capture.source_executable.is_empty() {
+        entry
+            .source_executable
+            .clone_from(&q.capture.source_executable);
+    }
+}
+
 fn build_entry_metadata(
     pending: &PendingEntry<'_>,
     files: &[ClipboardFile],
@@ -2733,9 +2773,10 @@ fn build_entry_metadata(
 ) -> ClipboardEntry {
     let capture = pending.capture;
     let is_sensitive = is_capture_sensitive(capture, files);
-    let resolved_title = resolve_import_title(files, pending.kind, &capture.text);
+    let resolved_title = resolve_import_title(files, pending.kind, capture);
     let (title, preview, masked_preview) =
         resolve_entry_display(&resolved_title, pending.kind, capture, is_sensitive);
+    let (source_app, source_executable) = sanitize_capture_source(capture);
     ClipboardEntry {
         id: pending.id,
         kind: pending.kind,
@@ -2745,8 +2786,8 @@ fn build_entry_metadata(
         file_count: i32::try_from(files.len()).unwrap_or(i32::MAX),
         primary_extension: primary_file_ext(files),
         fingerprint: pending.fingerprint.to_owned(),
-        source_app: capture.source_app.clone(),
-        source_executable: capture.source_executable.clone(),
+        source_app,
+        source_executable,
         groups: collect_entry_group_names(&capture.text, &resolved_title, !files.is_empty()),
         copied_utc: UtcTicks(pending.now_ticks),
         byte_size,
@@ -2772,17 +2813,24 @@ fn primary_file_ext(files: &[ClipboardFile]) -> String {
 fn resolve_import_title<'a>(
     files: &'a [ClipboardFile],
     kind: ClipboardKind,
-    text: &'a str,
+    capture: &'a ClipboardCapture,
 ) -> std::borrow::Cow<'a, str> {
     if files.is_empty() {
         return if kind == ClipboardKind::Image {
-            std::borrow::Cow::Borrowed("Image")
+            let label = if is_screenshot_capture(capture) {
+                "Screenshot"
+            } else {
+                "Image"
+            };
+            std::borrow::Cow::Borrowed(label)
         } else {
-            std::borrow::Cow::Borrowed(text.trim())
+            std::borrow::Cow::Borrowed(capture.text.trim())
         };
     }
     if files.len() == 1 {
-        return if is_screenshot_file_name(&files[0].name) {
+        let is_shot = is_screenshot_file_name(&files[0].name)
+            || (kind == ClipboardKind::Image && is_screenshot_capture(capture));
+        return if is_shot {
             std::borrow::Cow::Borrowed("Screenshot")
         } else {
             std::borrow::Cow::Borrowed(files[0].name.as_str())
@@ -3809,6 +3857,56 @@ mod tests {
         };
         let second = store.import(&next_cap, true).unwrap().entry.unwrap();
         assert_eq!(second.id, first.id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn svchost_capture(image_png: Option<Vec<u8>>, file_paths: Vec<String>) -> ClipboardCapture {
+        ClipboardCapture {
+            image_png,
+            file_paths,
+            source_app: "svchost".into(),
+            source_executable: r"C:\Windows\System32\svchost.exe".into(),
+            ..ClipboardCapture::default()
+        }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn svchost_screenshot_sanitizes_source_deduplicates_and_searches() {
+        let root = temp_store_root("svchost_shot");
+        let (mut store, clock) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let png = sample_2x1_png();
+        let first = store
+            .import(&svchost_capture(Some(png.clone()), Vec::new()), true)
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(first.title, "Screenshot");
+        assert!(first.source_app.is_empty() && first.source_executable.is_empty());
+        let shot_path = root.join("{11111111-2222-3333-4444-555555555555}.png");
+        fs::write(&shot_path, &png).unwrap();
+        clock.0.fetch_add(TICKS_PER_SECOND, Ordering::SeqCst);
+        let paths = vec![shot_path.to_string_lossy().into_owned()];
+        let dup = store
+            .import(&svchost_capture(None, paths), true)
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(dup.id, first.id);
+        assert_eq!(dup.source_app, "");
+        let mut count = |q: &str| {
+            let req = SearchPageRequest {
+                category: "All".into(),
+                query: q.into(),
+                now_ticks: clock.utc_ticks(),
+                ..SearchPageRequest::default()
+            };
+            store.search_page(&req).cards.len()
+        };
+        assert_eq!(
+            (count("screenshot"), count("host"), count("svchost")),
+            (1, 0, 0)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
