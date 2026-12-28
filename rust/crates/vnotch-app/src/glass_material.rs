@@ -5,7 +5,7 @@ use image::RgbaImage;
 use std::sync::OnceLock;
 use vnotch_core::glass::{
     CpuRimOpacities, GlassMapParams, RoundedRectQuery, compute_cpu_rim_opacities,
-    generate_micro_grain_pbgra32, rounded_rect_edge_superellipse,
+    generate_micro_grain_pbgra32, rounded_rect_inside_superellipse,
 };
 use vnotch_core::settings::LiquidGlassConfig;
 
@@ -115,6 +115,40 @@ fn grain_tile() -> &'static [u32] {
     })
 }
 
+struct Diagonal {
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    denom: f64,
+}
+
+impl Diagonal {
+    fn new((width, height): (f64, f64), (sx, sy): (f64, f64)) -> Self {
+        let dx = width * (1.0 - 2.0 * sx);
+        let dy = height * (1.0 - 2.0 * sy);
+        Self {
+            ox: sx * width,
+            oy: sy * height,
+            dx,
+            dy,
+            denom: dx * dx + dy * dy,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, (x, y): (f64, f64)) -> f64 {
+        ((x - self.ox) * self.dx + (y - self.oy) * self.dy) / self.denom
+    }
+}
+
+#[inline]
+fn stroke_rim(pixel: &mut [u8; 4], stops: &[Stop], opacity: f64, position: impl FnOnce() -> f64) {
+    if opacity > 0.0 {
+        blend(pixel, brush(gradient(stops, position()), opacity));
+    }
+}
+
 struct Rim {
     levels: CpuRimOpacities,
     outer: f64,
@@ -122,64 +156,102 @@ struct Rim {
     width: f64,
     height: f64,
     scale: f64,
+    depth_diag: Diagonal,
+    inner_diag: Diagonal,
+    outer_diag: Diagonal,
 }
 
 impl Rim {
-    fn diagonal(&self, (x, y): (f64, f64), sx: f64, sy: f64) -> f64 {
-        let dx = self.width * (1.0 - 2.0 * sx);
-        let dy = self.height * (1.0 - 2.0 * sy);
-        ((x - sx * self.width) * dx + (y - sy * self.height) * dy) / (dx * dx + dy * dy)
+    fn apply_cpu_under(
+        &self,
+        pixel: &mut [u8; 4],
+        point: (f64, f64),
+        (depth, cov_115): (f64, f64),
+    ) {
+        let (u, v) = (point.0 / self.width, point.1 / self.height);
+        let radial = |cx: f64, cy: f64, rx: f64, ry: f64| ((u - cx) / rx).hypot((v - cy) / ry);
+        let coverage = |thickness: f64| (0.5 + thickness * self.scale - depth).clamp(0.0, 1.0);
+        let levels = &self.levels;
+        stroke_rim(pixel, DEPTH, levels.depth_rim * coverage(1.2), || {
+            self.depth_diag.eval(point)
+        });
+        stroke_rim(pixel, COOL, levels.cool_rim * coverage(1.8), || {
+            radial(0.14, 0.72, 0.68, 0.82)
+        });
+        stroke_rim(pixel, WARM, levels.warm_rim * coverage(1.65), || {
+            radial(0.9, 0.2, 0.58, 0.76)
+        });
+        let bloom = levels.fresnel_bloom * coverage(3.2);
+        let fresnel_op = levels.fresnel * cov_115;
+        if bloom > 0.0 || fresnel_op > 0.0 {
+            let fresnel = radial(0.5, 0.5, 0.82, 0.88);
+            stroke_rim(pixel, FRESNEL, bloom, || fresnel);
+            stroke_rim(pixel, FRESNEL, fresnel_op, || fresnel);
+        }
+        let inner = levels.inner_fresnel * (coverage(1.95) - cov_115);
+        stroke_rim(pixel, INNER, inner, || self.inner_diag.eval(point));
     }
 
     fn apply(&self, pixel: &mut [u8; 4], point: (f64, f64), depth: f64) {
-        let (x, y) = point;
-        let diagonal = |sx, sy| self.diagonal(point, sx, sy);
-        let (u, v) = (x / self.width, y / self.height);
-        let radial = |cx: f64, cy: f64, rx: f64, ry: f64| ((u - cx) / rx).hypot((v - cy) / ry);
         let coverage = |thickness: f64| (0.5 + thickness * self.scale - depth).clamp(0.0, 1.0);
-        let mut stroke = |stops: &[Stop], position: f64, opacity: f64| {
-            if opacity > 0.0 {
-                blend(pixel, brush(gradient(stops, position), opacity));
-            }
-        };
-        let levels = &self.levels;
-        if !self.gpu {
-            stroke(DEPTH, diagonal(0.0, 0.0), levels.depth_rim * coverage(1.2));
-            let cool = radial(0.14, 0.72, 0.68, 0.82);
-            let warm = radial(0.9, 0.2, 0.58, 0.76);
-            stroke(COOL, cool, levels.cool_rim * coverage(1.8));
-            stroke(WARM, warm, levels.warm_rim * coverage(1.65));
-            let fresnel = radial(0.5, 0.5, 0.82, 0.88);
-            stroke(FRESNEL, fresnel, levels.fresnel_bloom * coverage(3.2));
-            stroke(FRESNEL, fresnel, levels.fresnel * coverage(1.15));
-            let inner = levels.inner_fresnel * (coverage(1.95) - coverage(1.15));
-            stroke(INNER, diagonal(0.14, 0.08), inner);
+        if self.gpu {
+            stroke_rim(pixel, RIM, self.outer * coverage(0.75), || {
+                self.outer_diag.eval(point)
+            });
+            return;
         }
-        stroke(RIM, diagonal(0.04, 0.0), self.outer * coverage(0.75));
-        if !self.gpu && levels.specular > 0.0 {
-            let spot = radial(0.18, 0.02, 0.38, 0.62);
-            stroke(SPECULAR, spot, levels.specular * coverage(1.15));
+        let cov_115 = coverage(1.15);
+        self.apply_cpu_under(pixel, point, (depth, cov_115));
+        stroke_rim(pixel, RIM, self.outer * coverage(0.75), || {
+            self.outer_diag.eval(point)
+        });
+        if self.levels.specular > 0.0 {
+            stroke_rim(pixel, SPECULAR, self.levels.specular * cov_115, || {
+                let (u, v) = (point.0 / self.width, point.1 / self.height);
+                ((u - 0.18) / 0.38).hypot((v - 0.02) / 0.62)
+            });
         }
+    }
+}
+
+#[inline]
+fn apply_grain_values(pixel: &mut [u8; 4], alpha: f64, ink: f64) {
+    let keep = 1.0 - alpha;
+    for channel in &mut pixel[..3] {
+        *channel = byte(f64::from(*channel) * keep + ink);
+    }
+    if pixel[3] != 255 {
+        pixel[3] = byte(mix(f64::from(pixel[3]), 255.0, alpha));
     }
 }
 
 fn apply_grain(pixel: &mut [u8; 4], samples: (u32, u32), shift: f64, noise: f64) {
     // Filter in premultiplied space, including across the horizontal tile boundary.
-    let [a, gray, _, _] = samples.0.to_be_bytes();
-    let [adjacent_a, adjacent_gray, _, _] = samples.1.to_be_bytes();
-    let alpha = mix(f64::from(a), f64::from(adjacent_a), shift) * noise / 255.0;
-    let ink = mix(f64::from(gray), f64::from(adjacent_gray), shift) * noise;
-    for channel in &mut pixel[..3] {
-        *channel = byte(f64::from(*channel) * (1.0 - alpha) + ink);
-    }
-    pixel[3] = byte(mix(f64::from(pixel[3]), 255.0, alpha));
+    let (alpha, ink) = if shift == 0.0 {
+        if (samples.0 >> 16) == 0 {
+            return;
+        }
+        let [a, gray, _, _] = samples.0.to_be_bytes();
+        (f64::from(a) * noise / 255.0, f64::from(gray) * noise)
+    } else {
+        if ((samples.0 | samples.1) >> 16) == 0 {
+            return;
+        }
+        let [a, gray, _, _] = samples.0.to_be_bytes();
+        let [adjacent_a, adjacent_gray, _, _] = samples.1.to_be_bytes();
+        (
+            mix(f64::from(a), f64::from(adjacent_a), shift) * noise / 255.0,
+            mix(f64::from(gray), f64::from(adjacent_gray), shift) * noise,
+        )
+    };
+    apply_grain_values(pixel, alpha, ink);
 }
 
 fn depth_at(plan: &super::Plan, power: f64, radius: f64, (x, y): (f64, f64)) -> f64 {
     let (width, height) = plan.extent;
     let map = &plan.map;
     let scale = map.out_scale;
-    rounded_rect_edge_superellipse(
+    rounded_rect_inside_superellipse(
         RoundedRectQuery {
             px: x - width / 2.0,
             py: y - height / 2.0,
@@ -190,7 +262,6 @@ fn depth_at(plan: &super::Plan, power: f64, radius: f64, (x, y): (f64, f64)) -> 
         },
         power,
     )
-    .inside
 }
 
 impl Rim {
@@ -212,6 +283,9 @@ impl Rim {
             width,
             height,
             scale: map.out_scale,
+            depth_diag: Diagonal::new((width, height), (0.0, 0.0)),
+            inner_diag: Diagonal::new((width, height), (0.14, 0.08)),
+            outer_diag: Diagonal::new((width, height), (0.04, 0.0)),
         }
     }
 }
@@ -276,6 +350,9 @@ fn blend_swar_pixel(px: [u8; 4], base_rb: u32, base_ga: u32, keep: u32) -> [u8; 
 }
 
 fn apply_interior_span(line: &mut [[u8; 4]], base: [u8; 4], clip_lut: Option<&[u8; 256]>) {
+    if clip_lut.is_none() && base == [0, 0, 0, 0] {
+        return;
+    }
     let keep = u32::from(255 - base[3]);
     let base_rb = u32::from(base[0]) | (u32::from(base[2]) << 16);
     let base_ga = u32::from(base[1]) | (u32::from(base[3]) << 16);
@@ -293,6 +370,85 @@ fn apply_interior_span(line: &mut [[u8; 4]], base: [u8; 4], clip_lut: Option<&[u
         for px in line {
             *px = blend_swar_pixel(*px, base_rb, base_ga, keep);
         }
+    }
+}
+
+fn build_row_grain_table(tile_row: &[u32], shift: f64, noise: f64) -> [(f64, f64, bool); 256] {
+    std::array::from_fn(|col| {
+        let cur = tile_row[col];
+        if shift == 0.0 {
+            if (cur >> 16) == 0 {
+                return (0.0, 0.0, false);
+            }
+            let [a, gray, _, _] = cur.to_be_bytes();
+            let alpha = f64::from(a) * noise / 255.0;
+            let ink = f64::from(gray) * noise;
+            return (alpha, ink, alpha != 0.0 || ink != 0.0);
+        }
+        let prev = tile_row[(col + 255) & 255];
+        if ((cur | prev) >> 16) == 0 {
+            return (0.0, 0.0, false);
+        }
+        let [a, gray, _, _] = cur.to_be_bytes();
+        let [adjacent_a, adjacent_gray, _, _] = prev.to_be_bytes();
+        let alpha = mix(f64::from(a), f64::from(adjacent_a), shift) * noise / 255.0;
+        let ink = mix(f64::from(gray), f64::from(adjacent_gray), shift) * noise;
+        (alpha, ink, alpha != 0.0 || ink != 0.0)
+    })
+}
+
+fn apply_interior_grain_short(
+    line: &mut [[u8; 4]],
+    (row_slice, start_col): (&[u32], usize),
+    (shift, noise, base): (f64, f64, [u8; 4]),
+    clip_lut: Option<&[u8; 256]>,
+) {
+    let keep = u32::from(255 - base[3]);
+    let base_rb = u32::from(base[0]) | (u32::from(base[2]) << 16);
+    let base_ga = u32::from(base[1]) | (u32::from(base[3]) << 16);
+    let mut col = start_col & 255;
+    for px in line {
+        clip_backdrop_lut(px, clip_lut);
+        let cur = row_slice[col];
+        if shift == 0.0 {
+            if (cur >> 16) != 0 {
+                apply_grain(px, (cur, 0), 0.0, noise);
+            }
+        } else {
+            let prev = row_slice[(col + 255) & 255];
+            if ((cur | prev) >> 16) != 0 {
+                apply_grain(px, (cur, prev), shift, noise);
+            }
+        }
+        *px = blend_swar_pixel(*px, base_rb, base_ga, keep);
+        col = (col + 1) & 255;
+    }
+}
+
+fn apply_interior_grain_span(
+    line: &mut [[u8; 4]],
+    (tile, tile_row, start_col): (&[u32], usize, usize),
+    (shift, noise, base): (f64, f64, [u8; 4]),
+    clip_lut: Option<&[u8; 256]>,
+) {
+    let row_slice = &tile[tile_row..tile_row + 256];
+    if line.len() < 64 {
+        apply_interior_grain_short(line, (row_slice, start_col), (shift, noise, base), clip_lut);
+        return;
+    }
+    let keep = u32::from(255 - base[3]);
+    let base_rb = u32::from(base[0]) | (u32::from(base[2]) << 16);
+    let base_ga = u32::from(base[1]) | (u32::from(base[3]) << 16);
+    let table = build_row_grain_table(row_slice, shift, noise);
+    let mut col = start_col & 255;
+    for px in line {
+        clip_backdrop_lut(px, clip_lut);
+        let (alpha, ink, active) = table[col];
+        if active {
+            apply_grain_values(px, alpha, ink);
+        }
+        *px = blend_swar_pixel(*px, base_rb, base_ga, keep);
+        col = (col + 1) & 255;
     }
 }
 
@@ -391,7 +547,7 @@ impl<'a> RowMaterial<'a> {
         } else {
             self.band
         };
-        let (in_l, in_r) = if self.grain.is_some() || near_edge {
+        let (in_l, in_r) = if near_edge {
             (stride, stride)
         } else {
             let l = crate::canvas::pixel_bound((self.left + x_limit).ceil()).min(self.pw) as usize;
@@ -407,7 +563,16 @@ impl<'a> RowMaterial<'a> {
                 (base, near_edge, x_limit),
             );
         }
-        apply_interior_span(&mut line[in_l..in_r], base, self.clip_lut.as_ref());
+        if let Some(tile) = self.grain {
+            apply_interior_grain_span(
+                &mut line[in_l..in_r],
+                (tile, tile_row, in_l),
+                (self.left, self.noise, base),
+                self.clip_lut.as_ref(),
+            );
+        } else {
+            apply_interior_span(&mut line[in_l..in_r], base, self.clip_lut.as_ref());
+        }
     }
 }
 
@@ -417,13 +582,11 @@ pub(super) fn apply(
     config: &LiquidGlassConfig,
     gpu: bool,
 ) {
-    let pw = pixels.width();
+    let (pw, ph) = pixels.dimensions();
     let pass = RowMaterial::new(pw, plan, config, gpu);
     let stride = pw as usize;
     let (raw, _) = pixels.as_mut().as_chunks_mut::<4>();
-    for (row, line) in (0_u32..).zip(raw.chunks_exact_mut(stride)) {
-        pass.apply_row(row, line);
-    }
+    super::dispatch_presented_rows(raw, stride, ph, |row, line| pass.apply_row(row, line));
 }
 
 #[cfg(test)]
@@ -460,6 +623,171 @@ mod tests {
                     blend(px, base);
                 }
                 assert_eq!(swar_row, scalar_row, "opacity={opacity} base={base:?}");
+            }
+        }
+    }
+
+    fn scalar_apply_grain(pixel: &mut [u8; 4], samples: (u32, u32), shift: f64, noise: f64) {
+        let [a, gray, _, _] = samples.0.to_be_bytes();
+        let [adjacent_a, adjacent_gray, _, _] = samples.1.to_be_bytes();
+        let alpha = mix(f64::from(a), f64::from(adjacent_a), shift) * noise / 255.0;
+        let ink = mix(f64::from(gray), f64::from(adjacent_gray), shift) * noise;
+        for channel in &mut pixel[..3] {
+            *channel = byte(f64::from(*channel) * (1.0 - alpha) + ink);
+        }
+        pixel[3] = byte(mix(f64::from(pixel[3]), 255.0, alpha));
+    }
+
+    fn make_grain_row(len: usize) -> Vec<[u8; 4]> {
+        (0..len)
+            .map(|i| {
+                let n = u32::try_from(i).unwrap_or(0);
+                let a = match i % 4 {
+                    0 => 255,
+                    1 => 0,
+                    _ => u8::try_from((n * 31 + 17) % 255).unwrap_or(0),
+                };
+                [
+                    a.min(u8::try_from((n * 11 + 7) % 256).unwrap_or(0)),
+                    a.min(u8::try_from((n * 17 + 23) % 256).unwrap_or(0)),
+                    a.min(u8::try_from((n * 29 + 3) % 256).unwrap_or(0)),
+                    a,
+                ]
+            })
+            .collect()
+    }
+
+    fn assert_grain_span_matches(len: usize, start_col: usize, params: (f64, f64, f64)) {
+        let (opacity, shift, noise) = params;
+        let tile = grain_tile();
+        let base = brush(gradient(TINT, 0.35), 0.55);
+        let lut = build_clip_lut(opacity);
+        let mut fast = make_grain_row(len);
+        let mut expected = fast.clone();
+        let tile_row = 19 * 256;
+        apply_interior_grain_span(
+            &mut fast,
+            (tile, tile_row, start_col),
+            (shift, noise, base),
+            lut.as_ref(),
+        );
+        for (idx, px) in expected.iter_mut().enumerate() {
+            let col = u32::try_from(start_col + idx).unwrap_or(0);
+            clip_backdrop_lut(px, lut.as_ref());
+            scalar_apply_grain(px, grain_samples(tile, tile_row, col), shift, noise);
+            blend(px, base);
+        }
+        assert_eq!(
+            fast, expected,
+            "len={len} start={start_col} opacity={opacity} shift={shift} noise={noise}"
+        );
+    }
+
+    #[test]
+    fn interior_grain_span_matches_edge_col_scalar_bit_for_bit() {
+        for len in [17_usize, 63, 64, 320, 600] {
+            for shift in [0.0_f64, 0.25, 0.5, 1.25] {
+                for (opacity, noise) in [(1.0, 0.08), (0.72, 0.22), (0.0, 0.45), (0.85, 0.0)] {
+                    assert_grain_span_matches(len, 13, (opacity, shift, noise));
+                }
+            }
+        }
+    }
+
+    fn scalar_diag(rim: &Rim, (x, y): (f64, f64), (sx, sy): (f64, f64)) -> f64 {
+        let dx = rim.width * (1.0 - 2.0 * sx);
+        let dy = rim.height * (1.0 - 2.0 * sy);
+        ((x - sx * rim.width) * dx + (y - sy * rim.height) * dy) / (dx * dx + dy * dy)
+    }
+
+    fn scalar_stroke(pixel: &mut [u8; 4], stops: &[Stop], pos: f64, opacity: f64) {
+        if opacity > 0.0 {
+            blend(pixel, brush(gradient(stops, pos), opacity));
+        }
+    }
+
+    fn scalar_rim_apply(rim: &Rim, pixel: &mut [u8; 4], point: (f64, f64), depth: f64) {
+        let (u, v) = (point.0 / rim.width, point.1 / rim.height);
+        let rad = |cx: f64, cy: f64, rx: f64, ry: f64| ((u - cx) / rx).hypot((v - cy) / ry);
+        let cov = |t: f64| (0.5 + t * rim.scale - depth).clamp(0.0, 1.0);
+        let lv = &rim.levels;
+        if !rim.gpu {
+            let d0 = scalar_diag(rim, point, (0.0, 0.0));
+            scalar_stroke(pixel, DEPTH, d0, lv.depth_rim * cov(1.2));
+            scalar_stroke(
+                pixel,
+                COOL,
+                rad(0.14, 0.72, 0.68, 0.82),
+                lv.cool_rim * cov(1.8),
+            );
+            scalar_stroke(
+                pixel,
+                WARM,
+                rad(0.9, 0.2, 0.58, 0.76),
+                lv.warm_rim * cov(1.65),
+            );
+            let fr = rad(0.5, 0.5, 0.82, 0.88);
+            scalar_stroke(pixel, FRESNEL, fr, lv.fresnel_bloom * cov(3.2));
+            scalar_stroke(pixel, FRESNEL, fr, lv.fresnel * cov(1.15));
+            let inner = lv.inner_fresnel * (cov(1.95) - cov(1.15));
+            scalar_stroke(pixel, INNER, scalar_diag(rim, point, (0.14, 0.08)), inner);
+        }
+        let d_rim = scalar_diag(rim, point, (0.04, 0.0));
+        scalar_stroke(pixel, RIM, d_rim, rim.outer * cov(0.75));
+        if !rim.gpu && lv.specular > 0.0 {
+            let spot = rad(0.18, 0.02, 0.38, 0.62);
+            scalar_stroke(pixel, SPECULAR, spot, lv.specular * cov(1.15));
+        }
+    }
+
+    fn test_glass_map(out_scale: f64) -> GlassMapParams {
+        GlassMapParams {
+            out_w: 420,
+            out_h: 140,
+            src_w: 420,
+            src_h: 140,
+            margin: 0,
+            notch_w: 420,
+            notch_h: 140,
+            notch_off_x: 0,
+            notch_off_y: 0,
+            capture_shift_x: 0,
+            capture_shift_y: 0,
+            out_scale,
+            top_corner_radius: 12.0,
+            bottom_corner_radius: 22.0,
+            edge_bend: 0.0,
+            chromatic_aberration: 0.0,
+            distortion: 0.0,
+            f_power: 1.0,
+            refraction_a: 0.0,
+            refraction_b: 0.0,
+            refraction_c: 0.0,
+            refraction_d: 1.0,
+            refraction: 0.0,
+            z_radius: 0.25,
+            bevel_mode: 0,
+        }
+    }
+
+    #[test]
+    fn rim_precomputed_diagonals_match_scalar_bit_for_bit() {
+        let config = LiquidGlassConfig::default();
+        for gpu in [false, true] {
+            for scale in [1.0_f64, 1.25, 1.5] {
+                let map = test_glass_map(scale);
+                let rim = Rim::new(&map, (420.0, 140.0), &config, gpu);
+                for (i, depth) in [-0.25_f64, 0.2, 1.1, 2.3, 3.8].into_iter().enumerate() {
+                    let pt = (
+                        3.5 + f64::from(u32::try_from(i).unwrap_or(0)) * 83.25,
+                        11.75,
+                    );
+                    let mut fast = [40, 90, 150, 210];
+                    let mut expected = fast;
+                    rim.apply(&mut fast, pt, depth);
+                    scalar_rim_apply(&rim, &mut expected, pt, depth);
+                    assert_eq!(fast, expected, "gpu={gpu} scale={scale} depth={depth}");
+                }
             }
         }
     }

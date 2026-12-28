@@ -863,13 +863,13 @@ impl Spotlight {
         let (Some(surface), Some(worker)) = (&mut self.surface, &self.glass.worker) else {
             return Ok(());
         };
+        if let Some((plate, _)) = worker.receive() {
+            surface.renderer.set_glass(Some(plate));
+        }
         if worker.update(Some(req.clone())) {
             surface.renderer.set_glass(None);
         } else {
             surface.renderer.align_glass(&req);
-        }
-        if let Some((plate, _)) = worker.receive() {
-            surface.renderer.set_glass(Some(plate));
         }
         Ok(())
     }

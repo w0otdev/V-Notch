@@ -58,7 +58,7 @@ pub(crate) fn shader_frame(plan: &Plan, config: &LiquidGlassConfig, input: LensI
     }
 }
 
-fn source_as_le_bytes(source: &[u32]) -> &[u8] {
+pub(super) fn source_as_le_bytes(source: &[u32]) -> &[u8] {
     const { assert!(cfg!(target_endian = "little")) };
     let byte_len = source.len().saturating_mul(std::mem::size_of::<u32>());
     // SAFETY: `source` is a valid slice of `u32` on little-endian Windows, `u8` has
@@ -100,6 +100,7 @@ impl GpuLens {
         }
         self.device.set_interval(request.interval_ms);
         let (w, h) = plan.output_size();
+        self.device.set_output_crop(Some((w, h)));
         self.uploaded_len = 0;
         match self.device.render_desktop(&frame) {
             0 => self.read_frame(w, h).map(Some),
@@ -120,6 +121,7 @@ impl GpuLens {
         }
         self.device.set_interval(request.interval_ms);
         let (w, h) = plan.output_size();
+        self.device.set_output_crop(Some((w, h)));
         self.uploaded_len = 0;
         match self.device.render_windows(&frame) {
             0 => self.read_frame(w, h).map(WindowGpuOutcome::Ready),
@@ -141,6 +143,7 @@ impl GpuLens {
         }
         let mut frame = shader_frame(plan, &request.config, request.input);
         let (w, h) = plan.output_size();
+        self.device.set_output_crop(Some((w, h)));
         if same_pixels && self.uploaded_len == source.len() {
             // The light can move while the desktop stays still. D3D verifies
             // the uploaded texture still matches the last submitted frame.

@@ -16,7 +16,11 @@ use vnotch_core::glass::{
     frame_hash_128, generate_micro_grain_pbgra32, refract_gather, sample_backdrop_optics,
     step_dynamic_fresnel,
 };
-use vnotch_rust::simd::glass::{box_blur_vertical_fast, frame_hash_128_fast, refract_gather_fast};
+use vnotch_rust::simd::glass::{
+    box_blur_horizontal_fast, box_blur_vertical_fast, copy_changed_rows_fast,
+    frame_fingerprint_fnv1a_fast, frame_hash_128_fast, generate_micro_grain_pbgra32_fast,
+    refract_gather_fast,
+};
 
 const W: i32 = 512;
 const H: i32 = 128;
@@ -71,6 +75,9 @@ fn bench_hashing(group: &mut BenchmarkGroup<'_, WallTime>) {
         b.iter(|| black_box(frame_hash_128(black_box(&bgra))));
     });
     group.bench_function("m12_frame_fingerprint_512x128", |b| {
+        b.iter(|| black_box(frame_fingerprint_fnv1a_fast(black_box(&bgra), W, H)));
+    });
+    group.bench_function("m12_core_frame_fingerprint_512x128", |b| {
         b.iter(|| black_box(frame_fingerprint_fnv1a(black_box(&bgra), W, H)));
     });
 }
@@ -94,9 +101,12 @@ fn bench_box_blur(group: &mut BenchmarkGroup<'_, WallTime>) {
     };
 
     group.bench_function("m12_box_blur_horiz_512x128_r12", |b| {
+        b.iter(|| black_box(box_blur_horizontal_fast(black_box(&src), &mut tmp, h_reg)));
+    });
+    group.bench_function("m12_core_box_blur_horiz_512x128_r12", |b| {
         b.iter(|| black_box(box_blur_horizontal(black_box(&src), &mut tmp, h_reg)));
     });
-    let _ = box_blur_horizontal(&src, &mut tmp, h_reg);
+    let _ = box_blur_horizontal_fast(&src, &mut tmp, h_reg);
     group.bench_function("m12_box_blur_vert_512x128_r12", |b| {
         b.iter(|| black_box(box_blur_vertical_fast(black_box(&tmp), &mut dst, v_reg)));
     });
@@ -134,26 +144,17 @@ fn bench_refraction(group: &mut BenchmarkGroup<'_, WallTime>) {
     bench_refract_gather(group, &params, &map);
 }
 
-fn bench_refract_gather(
+fn bench_refract_gather_cases(
     group: &mut BenchmarkGroup<'_, WallTime>,
-    params: &GlassMapParams,
+    src: &[u8],
     map: &[i32],
+    cfg: RefractGatherConfig,
 ) {
-    let src_bytes = usize::try_from((params.src_w * params.src_h) * 4).unwrap_or(0);
-    let src = vec![0x7Au8; src_bytes];
     let mut dst = vec![0u8; BGRA_BYTES];
-    let cfg = RefractGatherConfig {
-        src_stride: params.src_w * 4,
-        start_pixel: 0,
-        end_pixel: i32::try_from(PIXELS).unwrap_or(0),
-        adjust_color: true,
-        sat_factor: 1.15,
-        bright_add: 4.0,
-    };
     group.bench_function("m12_refract_gather_512x128", |b| {
         b.iter(|| {
             black_box(refract_gather_fast(
-                black_box(&src),
+                black_box(src),
                 &mut dst,
                 black_box(map),
                 cfg,
@@ -163,13 +164,45 @@ fn bench_refract_gather(
     group.bench_function("m12_core_refract_gather_512x128", |b| {
         b.iter(|| {
             black_box(refract_gather(
-                black_box(&src),
+                black_box(src),
                 &mut dst,
                 black_box(map),
                 cfg,
             ))
         });
     });
+    let raw_cfg = RefractGatherConfig {
+        adjust_color: false,
+        ..cfg
+    };
+    group.bench_function("m12_refract_gather_raw_512x128", |b| {
+        b.iter(|| {
+            black_box(refract_gather_fast(
+                black_box(src),
+                &mut dst,
+                black_box(map),
+                raw_cfg,
+            ))
+        });
+    });
+}
+
+fn bench_refract_gather(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    params: &GlassMapParams,
+    map: &[i32],
+) {
+    let src_bytes = usize::try_from((params.src_w * params.src_h) * 4).unwrap_or(0);
+    let src = vec![0x7Au8; src_bytes];
+    let cfg = RefractGatherConfig {
+        src_stride: params.src_w * 4,
+        start_pixel: 0,
+        end_pixel: i32::try_from(PIXELS).unwrap_or(0),
+        adjust_color: true,
+        sat_factor: 1.15,
+        bright_add: 4.0,
+    };
+    bench_refract_gather_cases(group, &src, map, cfg);
 }
 
 fn bench_optics_and_interaction(group: &mut BenchmarkGroup<'_, WallTime>) {
@@ -221,10 +254,33 @@ fn bench_binder_step(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
 }
 
+fn bench_upload_delta_half_dirty(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    src: &[u8],
+    req: UploadDeltaRequest,
+    half_start: usize,
+) {
+    let mut dirty_fast = src.to_vec();
+    group.bench_function("m12_upload_delta_512x128_half_dirty", |b| {
+        b.iter(|| {
+            dirty_fast[half_start..].fill(0xAA);
+            black_box(copy_changed_rows_fast(black_box(src), &mut dirty_fast, req))
+        });
+    });
+    let mut dirty_core = src.to_vec();
+    group.bench_function("m12_core_upload_delta_512x128_half_dirty", |b| {
+        b.iter(|| {
+            dirty_core[half_start..].fill(0xAA);
+            black_box(copy_changed_rows(black_box(src), &mut dirty_core, req))
+        });
+    });
+}
+
 fn bench_upload_delta(group: &mut BenchmarkGroup<'_, WallTime>) {
     let row_bytes = W * 4;
     let src = seed_bgra(11);
-    let mut same_dst = src.clone();
+    let mut same_fast = src.clone();
+    let mut same_core = src.clone();
     let req = UploadDeltaRequest {
         source_stride: row_bytes,
         destination_stride: row_bytes,
@@ -232,22 +288,24 @@ fn bench_upload_delta(group: &mut BenchmarkGroup<'_, WallTime>) {
         height: H,
     };
     group.bench_function("m12_upload_delta_512x128_unchanged", |b| {
-        b.iter(|| black_box(copy_changed_rows(black_box(&src), &mut same_dst, req)));
+        b.iter(|| black_box(copy_changed_rows_fast(black_box(&src), &mut same_fast, req)));
     });
-
-    let mut dirty_dst = src.clone();
+    group.bench_function("m12_core_upload_delta_512x128_unchanged", |b| {
+        b.iter(|| black_box(copy_changed_rows(black_box(&src), &mut same_core, req)));
+    });
     let half_start = usize::try_from(H / 2 * row_bytes).unwrap_or(0);
-    group.bench_function("m12_upload_delta_512x128_half_dirty", |b| {
-        b.iter(|| {
-            dirty_dst[half_start..].fill(0xAA);
-            black_box(copy_changed_rows(black_box(&src), &mut dirty_dst, req))
-        });
-    });
+    bench_upload_delta_half_dirty(group, &src, req, half_start);
 }
 
 fn bench_grain(group: &mut BenchmarkGroup<'_, WallTime>) {
     let mut tile = vec![0u32; 256 * 256];
     group.bench_function("m12_generate_micro_grain_256x256", |b| {
+        b.iter(|| {
+            generate_micro_grain_pbgra32_fast(&mut tile, black_box(1337));
+            black_box(tile[1024])
+        });
+    });
+    group.bench_function("m12_core_generate_micro_grain_256x256", |b| {
         b.iter(|| {
             generate_micro_grain_pbgra32(&mut tile, black_box(1337));
             black_box(tile[1024])

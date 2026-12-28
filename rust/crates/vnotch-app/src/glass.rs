@@ -3,13 +3,16 @@ use crate::Result;
 use crate::motion::Frame;
 use vnotch_core::glass::{
     GlassMapOpticsExt, GlassMapParams, HorizontalBlurRegion, RefractGatherConfig,
-    RefractionLutParams, SamplingMarginParams, VerticalBlurRegion, box_blur_horizontal_parallel,
-    build_refraction_lut, build_refraction_rows_parallel_with_ext, clamp_capture_origin,
-    compute_rim_width, compute_sampling_margin, gaussian_box_radii,
+    RefractionLutParams, SamplingMarginParams, VerticalBlurRegion, build_refraction_lut,
+    build_refraction_rows_parallel_with_ext, clamp_capture_origin, compute_rim_width,
+    compute_sampling_margin, gaussian_box_radii,
 };
 use vnotch_core::platform::round_to_i32_ties_even;
 use vnotch_core::settings::LiquidGlassConfig;
-use vnotch_rust::simd::glass::{box_blur_vertical_parallel_fast, refract_gather_parallel_fast};
+use vnotch_rust::simd::glass::{
+    box_blur_horizontal_parallel_fast, box_blur_vertical_parallel_fast,
+    refract_gather_parallel_fast, swizzle_bgra_rgba_in_place_fast, swizzle_bgra_to_rgba_fast,
+};
 
 type Rect = (i32, i32, i32, i32);
 
@@ -366,40 +369,48 @@ impl CpuLens {
         Ok(())
     }
 
-    fn blur(&mut self, map: &GlassMapParams, amount: f64) -> Result<()> {
+    fn blur_one_pass(
+        &mut self,
+        (w, h, radius): (i32, i32, i32),
+        source: Option<&[u8]>,
+    ) -> Result<()> {
+        let len = source.map_or(self.pixels.len(), <[u8]>::len);
+        self.scratch.resize(len, 0);
+        let input: &[u8] = source.unwrap_or(&self.pixels);
+        let h_reg = HorizontalBlurRegion {
+            w,
+            radius,
+            y0: 0,
+            y1: h,
+        };
+        box_blur_horizontal_parallel_fast(input, &mut self.scratch, h_reg)?;
+        self.pixels.resize(len, 0);
+        let v_reg = VerticalBlurRegion {
+            w,
+            h,
+            radius,
+            x0: 0,
+            x1: w,
+        };
+        box_blur_vertical_parallel_fast(&self.scratch, &mut self.pixels, v_reg)?;
+        Ok(())
+    }
+
+    fn blur_from(&mut self, map: &GlassMapParams, amount: f64, source: &[u8]) -> Result<bool> {
         let (w, h) = (map.src_w, map.src_h);
         let sigma = blur_sigma(amount, map.out_scale);
         let mut radii = [0; 3];
         gaussian_box_radii(sigma, 3, &mut radii)?;
+        let mut blurred = false;
         for radius in radii {
             let radius = radius.clamp(0, (w.min(h) / 2).max(0));
             if radius == 0 {
                 continue;
             }
-            self.scratch.resize(self.pixels.len(), 0);
-            box_blur_horizontal_parallel(
-                &self.pixels,
-                &mut self.scratch,
-                HorizontalBlurRegion {
-                    w,
-                    radius,
-                    y0: 0,
-                    y1: h,
-                },
-            )?;
-            box_blur_vertical_parallel_fast(
-                &self.scratch,
-                &mut self.pixels,
-                VerticalBlurRegion {
-                    w,
-                    h,
-                    radius,
-                    x0: 0,
-                    x1: w,
-                },
-            )?;
+            self.blur_one_pass((w, h, radius), (!blurred).then_some(source))?;
+            blurred = true;
         }
-        Ok(())
+        Ok(blurred)
     }
 
     #[allow(
@@ -417,15 +428,13 @@ impl CpuLens {
         }
         let map = plan.visible_map();
         self.prepare_map(map, config.power_factor)?;
-        self.pixels.resize(source.len() * 4, 0);
-        for (pixel, word) in self.pixels.as_chunks_mut::<4>().0.iter_mut().zip(source) {
-            *pixel = word.to_le_bytes();
-        }
-        self.blur(&map, config.blur_amount)?;
+        let source_bytes = gpu::source_as_le_bytes(source);
+        let blurred = self.blur_from(&map, config.blur_amount, source_bytes)?;
+        let gather_src = if blurred { &self.pixels } else { source_bytes };
         let count = map.out_w * map.out_h;
         self.output.resize(usize::try_from(count)? * 4, 0);
         refract_gather_parallel_fast(
-            &self.pixels,
+            gather_src,
             &mut self.output,
             &self.map,
             RefractGatherConfig {
@@ -560,7 +569,7 @@ fn fill_sample_columns(
     }
 }
 
-fn dispatch_presented_rows(
+pub(super) fn dispatch_presented_rows(
     dst: &mut [[u8; 4]],
     width: usize,
     height: u32,
@@ -568,14 +577,16 @@ fn dispatch_presented_rows(
 ) {
     use rayon::prelude::*;
     if height >= 64 {
-        dst.par_chunks_mut(16 * width)
-            .enumerate()
-            .for_each(|(stripe, chunk)| {
-                let y0 = u32::try_from(stripe * 16).unwrap_or(0);
-                for (dy, row) in chunk.chunks_exact_mut(width).enumerate() {
-                    paint_row(y0 + u32::try_from(dy).unwrap_or(0), row);
-                }
-            });
+        vnotch_rust::sys::runtime::with_glass_pool(|| {
+            dst.par_chunks_mut(16 * width)
+                .enumerate()
+                .for_each(|(stripe, chunk)| {
+                    let y0 = u32::try_from(stripe * 16).unwrap_or(0);
+                    for (dy, row) in chunk.chunks_exact_mut(width).enumerate() {
+                        paint_row(y0 + u32::try_from(dy).unwrap_or(0), row);
+                    }
+                });
+        });
     } else {
         for (y, row) in (0_u32..).zip(dst.chunks_exact_mut(width)) {
             paint_row(y, row);
@@ -717,10 +728,43 @@ fn interpolate_row_wy0(a: &[[u8; 4]], row: &mut [[u8; 4]], columns: &[(u32, u32,
     }
 }
 
+#[inline]
+fn lerp_vertical_px(p0: [u8; 4], p1: [u8; 4], (ky, wy): (u32, u32)) -> [u8; 4] {
+    let u0 = u32::from_le_bytes(p0);
+    let u1 = u32::from_le_bytes(p1);
+    let rb = (((u0 & 0x00FF_00FF) * ky + (u1 & 0x00FF_00FF) * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
+    let ga = (((u0 >> 8) & 0x00FF_00FF) * ky + ((u1 >> 8) & 0x00FF_00FF) * wy + 0x0080_0080)
+        & 0xFF00_FF00;
+    (rb | ga).to_le_bytes()
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     reason = "Weighted channel sum divided by 65536 fits strictly in 0..=255"
 )]
+#[inline]
+fn bilerp_rgba_px([a0, a1, b0, b1]: [[u8; 4]; 4], (wx, wy): (u32, u32)) -> [u8; 4] {
+    let (kx, ky) = (256 - wx, 256 - wy);
+    let (w00, w10) = (u64::from(kx * ky), u64::from(wx * ky));
+    let (w01, w11) = (u64::from(kx * wy), u64::from(wx * wy));
+    let rb = (u64::from(a0[0]) | (u64::from(a0[2]) << 32)) * w00
+        + (u64::from(a1[0]) | (u64::from(a1[2]) << 32)) * w10
+        + (u64::from(b0[0]) | (u64::from(b0[2]) << 32)) * w01
+        + (u64::from(b1[0]) | (u64::from(b1[2]) << 32)) * w11
+        + 0x0000_8000_0000_8000;
+    let ga = (u64::from(a0[1]) | (u64::from(a0[3]) << 32)) * w00
+        + (u64::from(a1[1]) | (u64::from(a1[3]) << 32)) * w10
+        + (u64::from(b0[1]) | (u64::from(b0[3]) << 32)) * w01
+        + (u64::from(b1[1]) | (u64::from(b1[3]) << 32)) * w11
+        + 0x0000_8000_0000_8000;
+    [
+        (rb >> 16) as u8,
+        (ga >> 16) as u8,
+        (rb >> 48) as u8,
+        (ga >> 48) as u8,
+    ]
+}
+
 fn interpolate_row(
     [a, b]: [&[[u8; 4]]; 2],
     row: &mut [[u8; 4]],
@@ -731,29 +775,25 @@ fn interpolate_row(
         interpolate_row_wy0(a, row, columns);
         return;
     }
+    if wy == 256 {
+        interpolate_row_wy0(b, row, columns);
+        return;
+    }
     let ky = 256 - wy;
     for (out, &(lo, hi, wx)) in row.iter_mut().zip(columns) {
-        let kx = 256 - wx;
-        let w00 = u64::from(kx * ky);
-        let w10 = u64::from(wx * ky);
-        let w01 = u64::from(kx * wy);
-        let w11 = u64::from(wx * wy);
-        let (a0, a1) = (a[lo as usize], a[hi as usize]);
-        let (b0, b1) = (b[lo as usize], b[hi as usize]);
-        let rb = (u64::from(a0[0]) | (u64::from(a0[2]) << 32)) * w00
-            + (u64::from(a1[0]) | (u64::from(a1[2]) << 32)) * w10
-            + (u64::from(b0[0]) | (u64::from(b0[2]) << 32)) * w01
-            + (u64::from(b1[0]) | (u64::from(b1[2]) << 32)) * w11
-            + 0x0000_8000_0000_8000;
-        let ga = (u64::from(a0[1]) | (u64::from(a0[3]) << 32)) * w00
-            + (u64::from(a1[1]) | (u64::from(a1[3]) << 32)) * w10
-            + (u64::from(b0[1]) | (u64::from(b0[3]) << 32)) * w01
-            + (u64::from(b1[1]) | (u64::from(b1[3]) << 32)) * w11
-            + 0x0000_8000_0000_8000;
-        out[0] = (rb >> 16) as u8;
-        out[1] = (ga >> 16) as u8;
-        out[2] = (rb >> 48) as u8;
-        out[3] = (ga >> 48) as u8;
+        *out = if wx == 0 || lo == hi {
+            lerp_vertical_px(a[lo as usize], b[lo as usize], (ky, wy))
+        } else {
+            bilerp_rgba_px(
+                [
+                    a[lo as usize],
+                    a[hi as usize],
+                    b[lo as usize],
+                    b[hi as usize],
+                ],
+                (wx, wy),
+            )
+        };
     }
 }
 
@@ -771,6 +811,17 @@ fn unpremultiply_pixel(px: [u8; 4]) -> [u8; 4] {
     [scale(px[0]), scale(px[1]), scale(px[2]), 255]
 }
 
+fn restore_gpu_span(span: &mut [[u8; 4]], mut carry: [u8; 4]) {
+    for px in span {
+        if px[3] >= GPU_UNPREMUL_MIN_ALPHA {
+            *px = unpremultiply_pixel(*px);
+            carry = *px;
+        } else {
+            *px = carry;
+        }
+    }
+}
+
 fn restore_gpu_row(row: &mut [[u8; 4]]) -> bool {
     if row.iter().all(|px| px[3] == 255) {
         return true;
@@ -782,24 +833,64 @@ fn restore_gpu_row(row: &mut [[u8; 4]]) -> bool {
         .iter()
         .rposition(|px| px[3] >= GPU_UNPREMUL_MIN_ALPHA)
         .unwrap_or(first);
-    for px in &mut row[first..=last] {
-        if px[3] >= GPU_UNPREMUL_MIN_ALPHA {
-            *px = unpremultiply_pixel(*px);
-        }
-    }
-    let left_edge = row[first];
-    row[..first].fill(left_edge);
-    let mut carry = left_edge;
-    for px in &mut row[first..=last] {
-        if px[3] == 255 {
-            carry = *px;
-        } else {
-            *px = carry;
-        }
+    let left_edge = unpremultiply_pixel(row[first]);
+    row[..=first].fill(left_edge);
+    let inner = &mut row[first + 1..=last];
+    if let (Some(ol), Some(or)) = (
+        inner.iter().position(|px| px[3] == 255),
+        inner.iter().rposition(|px| px[3] == 255),
+    ) && ol <= or
+        && inner[ol..=or].iter().all(|px| px[3] == 255)
+    {
+        restore_gpu_span(&mut inner[..ol], left_edge);
+        let right_carry = inner[or];
+        restore_gpu_span(&mut inner[or + 1..], right_carry);
+    } else {
+        restore_gpu_span(inner, left_edge);
     }
     let right_edge = row[last];
     row[last + 1..].fill(right_edge);
     true
+}
+
+fn nearest_valid_row(row_idx: usize, prev: usize, next: usize) -> Option<usize> {
+    match (prev != usize::MAX, next != usize::MAX) {
+        (true, true) => Some(if row_idx - prev <= next - row_idx {
+            prev
+        } else {
+            next
+        }),
+        (true, false) => Some(prev),
+        (false, true) => Some(next),
+        (false, false) => None,
+    }
+}
+
+fn fill_invalid_gpu_rows(pixels: &mut [[u8; 4]], valid_rows: &[bool], width: usize) {
+    let height = valid_rows.len();
+    let mut prev_valid = vec![usize::MAX; height];
+    let mut last_seen = usize::MAX;
+    for (idx, &valid) in valid_rows.iter().enumerate() {
+        if valid {
+            last_seen = idx;
+        }
+        prev_valid[idx] = last_seen;
+    }
+    let mut next_seen = usize::MAX;
+    for row_idx in (0..height).rev() {
+        if valid_rows[row_idx] {
+            next_seen = row_idx;
+            continue;
+        }
+        if let Some(src) = nearest_valid_row(row_idx, prev_valid[row_idx], next_seen) {
+            let src_start = src * width;
+            pixels.copy_within(src_start..src_start + width, row_idx * width);
+        } else {
+            for px in &mut pixels[row_idx * width..(row_idx + 1) * width] {
+                *px = unpremultiply_pixel(*px);
+            }
+        }
+    }
 }
 
 // `refractPs.cso` premultiplies its superellipse alpha when `bleed == 0`.
@@ -821,24 +912,8 @@ fn restore_unclipped_gpu_rgba(rgba: &mut [u8], width: usize) {
     for (row_idx, row) in pixels.chunks_exact_mut(width).enumerate() {
         valid_rows[row_idx] = restore_gpu_row(row);
     }
-    if valid_rows.iter().all(|&valid| valid) {
-        return;
-    }
-    for row_idx in 0..height {
-        if valid_rows[row_idx] {
-            continue;
-        }
-        let source_row = (0..height)
-            .filter(|&other| valid_rows[other])
-            .min_by_key(|&other| other.abs_diff(row_idx));
-        if let Some(src_idx) = source_row {
-            let src_start = src_idx * width;
-            pixels.copy_within(src_start..src_start + width, row_idx * width);
-        } else {
-            for px in &mut pixels[row_idx * width..(row_idx + 1) * width] {
-                *px = unpremultiply_pixel(*px);
-            }
-        }
+    if !valid_rows.iter().all(|&valid| valid) {
+        fill_invalid_gpu_rows(pixels, valid_rows, width);
     }
 }
 
@@ -892,14 +967,7 @@ impl Plate {
             return Err("invalid glass output buffer".into());
         }
         let mut rgba = vec![0; expected];
-        for (src, dst) in bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(rgba.as_chunks_mut::<4>().0)
-        {
-            *dst = [src[2], src[1], src[0], src[3]];
-        }
+        swizzle_bgra_to_rgba_fast(bgra, &mut rgba);
         let source = image::RgbaImage::from_raw(w, h, rgba).ok_or("invalid glass bitmap")?;
         Self::from_rgba(plan, config, source, false)
     }
@@ -915,9 +983,7 @@ impl Plate {
         if bgra.len() != usize::try_from(u64::from(w) * u64::from(h) * 4)? {
             return Err("invalid glass output buffer".into());
         }
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
+        swizzle_bgra_rgba_in_place_fast(&mut bgra);
         if gpu && plan.bleed == 0 {
             restore_unclipped_gpu_rgba(&mut bgra, usize::try_from(w)?);
         }
@@ -1140,11 +1206,11 @@ pub fn edge_coverage(depth_px: f64, leading: bool) -> f64 {
 
 #[inline]
 pub fn inside(frame: &Frame, island_t: f64, power: f64, (x, y): (f64, f64)) -> f64 {
-    use vnotch_core::glass::{RoundedRectQuery, rounded_rect_edge_superellipse};
+    use vnotch_core::glass::{RoundedRectQuery, rounded_rect_inside_superellipse};
     let bx = frame.width * 0.5;
     let by = frame.height * 0.5;
     let radius = frame.radius.min(bx.min(by));
-    rounded_rect_edge_superellipse(
+    rounded_rect_inside_superellipse(
         RoundedRectQuery {
             px: x,
             py: y - by,
@@ -1155,7 +1221,6 @@ pub fn inside(frame: &Frame, island_t: f64, power: f64, (x, y): (f64, f64)) -> f
         },
         power,
     )
-    .inside
 }
 
 #[cfg(test)]
@@ -1704,5 +1769,69 @@ mod tests {
                 .collect();
             assert_eq!(vert, expected_vert, "interpolate_vertical wy={wy}");
         }
+    }
+
+    #[test]
+    fn restore_unclipped_gpu_rgba_matches_two_pass_reference() {
+        let (w, h) = (24usize, 8usize);
+        let mut raw = vec![0u8; w * h * 4];
+        for y in 1..h - 1 {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let a = if x < 2 || x >= w - 2 {
+                    12u8
+                } else if x == 2 || x == w - 3 {
+                    96u8
+                } else if y == 3 && x == 10 {
+                    16u8
+                } else {
+                    255u8
+                };
+                raw[idx] = u8::try_from((x * 9 + y * 5) % usize::from(a.max(1))).unwrap_or(0);
+                raw[idx + 1] = u8::try_from((x * 7 + y * 11) % usize::from(a.max(1))).unwrap_or(0);
+                raw[idx + 2] = u8::try_from((x * 13 + y * 3) % usize::from(a.max(1))).unwrap_or(0);
+                raw[idx + 3] = a;
+            }
+        }
+        let mut expected = raw.clone();
+        let exp_px = expected.as_chunks_mut::<4>().0;
+        let mut valid = vec![false; h];
+        for (ry, row) in exp_px.chunks_exact_mut(w).enumerate() {
+            if let Some(first) = row.iter().position(|p| p[3] >= GPU_UNPREMUL_MIN_ALPHA) {
+                let last = row
+                    .iter()
+                    .rposition(|p| p[3] >= GPU_UNPREMUL_MIN_ALPHA)
+                    .unwrap();
+                for p in &mut row[first..=last] {
+                    if p[3] >= GPU_UNPREMUL_MIN_ALPHA {
+                        *p = unpremultiply_pixel(*p);
+                    }
+                }
+                let le = row[first];
+                row[..first].fill(le);
+                let mut carry = le;
+                for p in &mut row[first..=last] {
+                    if p[3] == 255 {
+                        carry = *p;
+                    } else {
+                        *p = carry;
+                    }
+                }
+                let re = row[last];
+                row[last + 1..].fill(re);
+                valid[ry] = true;
+            }
+        }
+        for ry in 0..h {
+            if !valid[ry] {
+                let src = (0..h)
+                    .filter(|&o| valid[o])
+                    .min_by_key(|&o| o.abs_diff(ry))
+                    .unwrap();
+                exp_px.copy_within(src * w..(src + 1) * w, ry * w);
+            }
+        }
+        restore_unclipped_gpu_rgba(&mut raw, w);
+        assert_eq!(raw, expected);
     }
 }

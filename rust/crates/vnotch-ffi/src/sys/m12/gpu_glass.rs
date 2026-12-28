@@ -40,8 +40,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
@@ -290,6 +290,8 @@ pub struct GlassDevice {
     pub sampler: ID3D11SamplerState,
     /// Solid no-cull rasterizer state.
     pub rasterizer: ID3D11RasterizerState,
+    /// Solid no-cull rasterizer state with hardware scissor rect enabled.
+    pub scissor_rasterizer: ID3D11RasterizerState,
     /// Reentrant lock serializing immediate-context command chains across pipelines.
     pub commands: ReentrantMutex<()>,
 }
@@ -336,7 +338,7 @@ impl GlassDevice {
         context: ID3D11DeviceContext,
     ) -> windows::core::Result<Self> {
         let vertex = make_vs(&device, FULLSCREEN_VS)?;
-        let (sampler, rasterizer) = make_pipeline_states(&device)?;
+        let (sampler, rasterizer, scissor_rasterizer) = make_pipeline_states(&device)?;
         Ok(Self {
             crop: make_ps(&device, CROP_PS)?,
             down: make_ps(&device, DOWN_PS)?,
@@ -349,6 +351,7 @@ impl GlassDevice {
             vertex,
             sampler,
             rasterizer,
+            scissor_rasterizer,
             device,
             context,
             commands: ReentrantMutex::new(()),
@@ -399,7 +402,11 @@ fn make_ps(device: &ID3D11Device, bytes: &[u8]) -> windows::core::Result<ID3D11P
 
 fn make_pipeline_states(
     device: &ID3D11Device,
-) -> windows::core::Result<(ID3D11SamplerState, ID3D11RasterizerState)> {
+) -> windows::core::Result<(
+    ID3D11SamplerState,
+    ID3D11RasterizerState,
+    ID3D11RasterizerState,
+)> {
     let samp_desc = D3D11_SAMPLER_DESC {
         Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
         AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -414,15 +421,21 @@ fn make_pipeline_states(
         DepthClipEnable: true.into(),
         ..Default::default()
     };
-    let (mut sampler, mut rasterizer) = (None, None);
-    // SAFETY: creates bilinear clamp sampler and solid no-cull rasterizer state.
+    let scissor_desc = D3D11_RASTERIZER_DESC {
+        ScissorEnable: true.into(),
+        ..rast_desc
+    };
+    let (mut sampler, mut rasterizer, mut scissor_rasterizer) = (None, None, None);
+    // SAFETY: creates bilinear clamp sampler and solid no-cull rasterizer states.
     unsafe {
         device.CreateSamplerState(&raw const samp_desc, Some(&raw mut sampler))?;
         device.CreateRasterizerState(&raw const rast_desc, Some(&raw mut rasterizer))?;
+        device.CreateRasterizerState(&raw const scissor_desc, Some(&raw mut scissor_rasterizer))?;
     }
     Ok((
         sampler.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
         rasterizer.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
+        scissor_rasterizer.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
     ))
 }
 
@@ -569,6 +582,13 @@ unsafe fn copy_mapped_rows(
     {
         return E_FAIL;
     }
+    if pitch == row_bytes {
+        let total = row_bytes * rows;
+        // SAFETY: pitch equals row_bytes, so all `rows` form one contiguous `total`-byte block.
+        let source = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total) };
+        pixels[..total].copy_from_slice(source);
+        return S_OK;
+    }
     for (index, row) in pixels.chunks_exact_mut(row_bytes).take(rows).enumerate() {
         // SAFETY: each read lies within one mapped row and excludes pitch padding.
         let source = unsafe {
@@ -635,10 +655,14 @@ fn copy_mapped_to_d3d9(
     unsafe {
         let src_base = mapped.pData.cast::<u8>();
         let dst_base = locked.pBits.cast::<u8>();
-        for y in 0..rows {
-            let s = src_base.add(y * src_pitch);
-            let d = dst_base.add(y * dst_pitch);
-            core::ptr::copy_nonoverlapping(s, d, row_bytes);
+        if src_pitch == row_bytes && dst_pitch == row_bytes {
+            core::ptr::copy_nonoverlapping(src_base, dst_base, row_bytes * rows);
+        } else {
+            for y in 0..rows {
+                let s = src_base.add(y * src_pitch);
+                let d = dst_base.add(y * dst_pitch);
+                core::ptr::copy_nonoverlapping(s, d, row_bytes);
+            }
         }
         up.UnlockRect().into()
     }
@@ -932,8 +956,47 @@ struct GpuCapture {
     capture_wait_started_ms: u64,
     desktop_texture: Option<ID3D11Texture2D>,
     desktop_view: Option<ID3D11ShaderResourceView>,
+    desktop_dims: (u32, u32),
+    desktop_format: DXGI_FORMAT,
     dirty_rects: Vec<RECT>,
     move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+}
+
+const fn desktop_desc_matches(
+    cached_dims: (u32, u32),
+    cached_format: DXGI_FORMAT,
+    desc: &D3D11_TEXTURE2D_DESC,
+) -> bool {
+    cached_dims.0 == desc.Width && cached_dims.1 == desc.Height && cached_format.0 == desc.Format.0
+}
+
+impl GpuCapture {
+    fn set_desktop_texture(
+        &mut self,
+        (texture, view): (Option<ID3D11Texture2D>, Option<ID3D11ShaderResourceView>),
+        (dims, format): ((u32, u32), DXGI_FORMAT),
+    ) {
+        if texture.is_some() {
+            self.desktop_texture = texture;
+            self.desktop_view = view;
+            self.desktop_dims = dims;
+            self.desktop_format = format;
+        } else {
+            self.clear_desktop_texture();
+        }
+    }
+
+    fn clear_desktop_texture(&mut self) {
+        self.desktop_view = None;
+        self.desktop_texture = None;
+        self.desktop_dims = (0, 0);
+        self.desktop_format = DXGI_FORMAT::default();
+    }
+
+    const fn matches_desktop(&self, desc: &D3D11_TEXTURE2D_DESC) -> bool {
+        self.desktop_texture.is_some()
+            && desktop_desc_matches(self.desktop_dims, self.desktop_format, desc)
+    }
 }
 
 #[derive(Default)]
@@ -944,6 +1007,7 @@ struct GpuTrack {
     work_width: u32,
     work_height: u32,
     next_output: usize,
+    output_crop: Option<(i32, i32)>,
     pending_w: i32,
     pending_h: i32,
     presented_w: i32,
@@ -1201,6 +1265,20 @@ impl GpuGlass {
         }
     }
 
+    /// Configures an active top-left output crop `(width, height)` for layered-window readback.
+    pub const fn set_output_crop(&mut self, crop: Option<(i32, i32)>) {
+        self.track.output_crop = crop;
+    }
+
+    fn effective_output_size(&self, f: &GpuFrame) -> (i32, i32) {
+        if self.presentation_device.is_none()
+            && let Some((cw, ch)) = self.track.output_crop
+        {
+            return (cw.clamp(1, f.width), ch.clamp(1, f.height));
+        }
+        (f.width, f.height)
+    }
+
     /// Configures WGC minimum capture update interval from `interval_ms`.
     pub fn set_interval(&mut self, interval_ms: f64) {
         #[allow(
@@ -1420,11 +1498,17 @@ impl GpuGlass {
             != self.upload.target.texture.as_ref().map(Interface::as_raw);
         if tex_changed {
             self.upload.set(UploadTracking::DIRTY, true);
+            self.cap.set_desktop_texture(
+                (
+                    self.upload.target.texture.clone(),
+                    self.upload.target.srv.clone(),
+                ),
+                (
+                    (self.upload.target.width, self.upload.target.height),
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                ),
+            );
         }
-        self.cap
-            .desktop_texture
-            .clone_from(&self.upload.target.texture);
-        self.cap.desktop_view.clone_from(&self.upload.target.srv);
         self.sync_uploaded_output_desc(frame);
         self.track.capture_result = S_OK.0;
         let normalized = frame.normalized();
@@ -1488,8 +1572,13 @@ impl GpuGlass {
         if tex_changed || changed {
             self.state.set(FrameRenderState::SOURCE_DIRTY, true);
         }
-        self.cap.desktop_texture = composed.texture;
-        self.cap.desktop_view = composed.srv;
+        self.cap.set_desktop_texture(
+            (composed.texture, composed.srv),
+            (
+                (composed.width, composed.height),
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+            ),
+        );
         self.upload.set(UploadTracking::ACTIVE, true);
         self.sync_uploaded_output_desc(frame);
         let normalized = frame.normalized();
@@ -1750,8 +1839,7 @@ impl GpuGlass {
         self.cap.capture_item = None;
         self.cap.capture_device = None;
         self.cap.duplication = None;
-        self.cap.desktop_view = None;
-        self.cap.desktop_texture = None;
+        self.cap.clear_desktop_texture();
         self.monitor = HMONITOR::default();
         self.upload.reset();
         self.state.set(FrameRenderState::HAS_RENDERED, false);
@@ -1817,12 +1905,7 @@ impl GpuGlass {
         crate::sys::memory::trim_working_set_debounced();
     }
 
-    fn make_target(
-        &self,
-        w: u32,
-        h: u32,
-        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-    ) -> windows::core::Result<Target> {
+    fn make_target(&self, w: u32, h: u32, format: DXGI_FORMAT) -> windows::core::Result<Target> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w.max(1),
             Height: h.max(1),
@@ -1861,13 +1944,32 @@ impl GpuGlass {
         })
     }
 
-    fn draw_pass(
+    fn bind_common_fullscreen_state(&self) {
+        let cbs = [Some(self.constants.clone())];
+        let smps = [Some(self.shared_device.sampler.clone())];
+        // SAFETY: binds invariant D3D11 pipeline state once for all fullscreen passes in this frame.
+        unsafe {
+            self.context.PSSetConstantBuffers(0, Some(&cbs));
+            self.context.PSSetSamplers(0, Some(&smps));
+            self.context.OMSetBlendState(None, None, u32::MAX);
+            self.context.OMSetDepthStencilState(None, 0);
+            self.context.GSSetShader(None, None);
+            self.context.HSSetShader(None, None);
+            self.context.DSSetShader(None, None);
+            self.context.RSSetState(&self.shared_device.rasterizer);
+            self.context.IASetInputLayout(None);
+            self.context
+                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.shared_device.vertex, None);
+        }
+    }
+
+    fn draw_pass_bound(
         &self,
         inputs: (&TextureInput<'_>, &TextureInput<'_>),
         (dest, viewport): (Option<&ID3D11RenderTargetView>, (f32, f32, u32, u32)),
         (shader, data): (&ID3D11PixelShader, &mut ShaderConstants),
     ) {
-        let _guard = self.shared_device.commands.lock();
         let (src, detail) = inputs;
         set_region(&mut data.source_region, src);
         set_region(&mut data.detail_region, detail);
@@ -1881,22 +1983,7 @@ impl GpuGlass {
         };
         let rtv_slice = [dest.cloned()];
         let srvs = [src.view.cloned(), detail.view.cloned()];
-        self.bind_and_draw_fullscreen(&vp, (&rtv_slice, &srvs), (shader, data));
-    }
-
-    fn bind_and_draw_fullscreen(
-        &self,
-        vp: &D3D11_VIEWPORT,
-        (rtv_slice, srvs): (
-            &[Option<ID3D11RenderTargetView>; 1],
-            &[Option<ID3D11ShaderResourceView>; 2],
-        ),
-        (shader, data): (&ID3D11PixelShader, &ShaderConstants),
-    ) {
-        let empty: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
-        let cbs = [Some(self.constants.clone())];
-        let smps = [Some(self.shared_device.sampler.clone())];
-        // SAFETY: binds validated D3D11 pipeline state and draws fullscreen triangle (`Draw(3, 0)`).
+        // SAFETY: `bind_common_fullscreen_state` already bound invariant pipeline state under `commands`.
         unsafe {
             self.context.UpdateSubresource(
                 &self.constants,
@@ -1906,23 +1993,19 @@ impl GpuGlass {
                 0,
                 0,
             );
-            self.context.PSSetConstantBuffers(0, Some(&cbs));
-            self.context.PSSetSamplers(0, Some(&smps));
-            self.context.OMSetBlendState(None, None, u32::MAX);
-            self.context.OMSetDepthStencilState(None, 0);
-            self.context.GSSetShader(None, None);
-            self.context.HSSetShader(None, None);
-            self.context.DSSetShader(None, None);
-            self.context.OMSetRenderTargets(Some(rtv_slice), None);
-            self.context.RSSetViewports(Some(core::slice::from_ref(vp)));
-            self.context.RSSetState(&self.shared_device.rasterizer);
-            self.context.IASetInputLayout(None);
+            self.context.OMSetRenderTargets(Some(&rtv_slice), None);
             self.context
-                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.shared_device.vertex, None);
+                .RSSetViewports(Some(core::slice::from_ref(&vp)));
             self.context.PSSetShader(shader, None);
-            self.context.PSSetShaderResources(0, Some(srvs));
+            self.context.PSSetShaderResources(0, Some(&srvs));
             self.context.Draw(3, 0);
+        }
+    }
+
+    fn unbind_fullscreen_io(&self) {
+        let empty: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+        // SAFETY: clears PS SRVs and OM RTVs after a fullscreen pass sequence completes.
+        unsafe {
             self.context.PSSetShaderResources(0, Some(&empty));
             self.context.OMSetRenderTargets(None, None);
         }
@@ -2134,34 +2217,27 @@ impl GpuGlass {
     }
 
     fn recopy_held_frame(&mut self, requested: &GpuFrame) -> bool {
-        let Some(ref dt) = self.cap.desktop_texture else {
+        if self.cap.desktop_texture.is_none() {
             return false;
-        };
+        }
         let Some(ref held_frame) = self.cap.captured_frame else {
             return true;
         };
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: reads desktop texture dimensions.
-        unsafe { dt.GetDesc(&raw mut desc) };
-        let needed = needed_box(
-            requested,
-            self.output_desc.DesktopCoordinates,
-            desc.Width,
-            desc.Height,
-        );
+        let (dw, dh) = self.cap.desktop_dims;
+        if dw == 0 || dh == 0 {
+            return false;
+        }
+        let needed = needed_box(requested, self.output_desc.DesktopCoordinates, dw, dh);
         if box_contains(self.cap.copied_box, needed) {
             return true;
         }
         let Some((held, held_desc)) = surface_texture_and_desc(held_frame) else {
             return true;
         };
-        if held_desc.Width != desc.Width
-            || held_desc.Height != desc.Height
-            || held_desc.Format != desc.Format
-        {
+        if !self.cap.matches_desktop(&held_desc) {
             return true;
         }
-        let box_rect = expand_box(needed, desc.Width, desc.Height);
+        let box_rect = expand_box(needed, dw, dh);
         self.copy_box_from(&held, box_rect);
         self.cap.copied_box = box_rect;
         self.state.set(FrameRenderState::DESKTOP_CHANGED, true);
@@ -2204,6 +2280,11 @@ impl GpuGlass {
         resource: Option<IDXGIResource>,
     ) -> bool {
         let Some(res) = resource else { return false };
+        let needs_copy =
+            info.LastPresentTime != 0 || !self.state.has(FrameRenderState::HAS_RENDERED);
+        if !needs_copy && self.cap.desktop_texture.is_some() {
+            return true;
+        }
         let Ok(acquired) = res.cast::<ID3D11Texture2D>() else {
             return false;
         };
@@ -2213,7 +2294,7 @@ impl GpuGlass {
         if !self.ensure_desktop_texture(&desc) {
             return false;
         }
-        if info.LastPresentTime != 0 || !self.state.has(FrameRenderState::HAS_RENDERED) {
+        if needs_copy {
             self.track.capture_frames += 1;
             self.copy_dxgi_dirty_or_full(requested, &acquired, info);
         }
@@ -2297,15 +2378,7 @@ impl GpuGlass {
     }
 
     fn ensure_desktop_texture(&mut self, acquired_desc: &D3D11_TEXTURE2D_DESC) -> bool {
-        let matches = self.cap.desktop_texture.as_ref().is_some_and(|dt| {
-            let mut cur = D3D11_TEXTURE2D_DESC::default();
-            // SAFETY: reads current texture dimensions.
-            unsafe { dt.GetDesc(&raw mut cur) };
-            cur.Width == acquired_desc.Width
-                && cur.Height == acquired_desc.Height
-                && cur.Format == acquired_desc.Format
-        });
-        if matches {
+        if self.cap.matches_desktop(acquired_desc) {
             return true;
         }
         let desc = D3D11_TEXTURE2D_DESC {
@@ -2328,8 +2401,8 @@ impl GpuGlass {
                 })
         };
         if ok {
-            self.cap.desktop_texture = tex;
-            self.cap.desktop_view = srv;
+            self.cap
+                .set_desktop_texture((tex, srv), ((desc.Width, desc.Height), desc.Format));
         }
         ok
     }
@@ -2370,7 +2443,10 @@ impl GpuGlass {
         let _guard = cmds.commands.lock();
         let fw = u32::try_from(f.width).unwrap_or(1);
         let fh = u32::try_from(f.height).unwrap_or(1);
-        if !self.acquire_target_slot(fw, fh)? {
+        let (out_w, out_h) = self.effective_output_size(f);
+        let slot_w = u32::try_from(out_w).unwrap_or(1);
+        let slot_h = u32::try_from(out_h).unwrap_or(1);
+        if !self.acquire_target_slot(slot_w, slot_h)? {
             return Ok(S_FALSE);
         }
         let (effective_blur, levels) = dual_kawase_levels(f.blur);
@@ -2379,6 +2455,7 @@ impl GpuGlass {
         }
         let (active_w, active_h) = self.ensure_pyramid_targets(fw, fh, levels)?;
         let mut data = self.build_shader_constants(f);
+        self.bind_common_fullscreen_state();
         if rebuild_source {
             self.run_dual_kawase(
                 (fw, fh),
@@ -2386,7 +2463,7 @@ impl GpuGlass {
                 ((&active_w, &active_h), &mut data),
             );
         }
-        self.run_final_refract_or_copy(f, (fw, fh), &mut data)?;
+        self.run_final_refract_or_copy(f, ((fw, fh), (out_w, out_h)), &mut data)?;
         Ok(S_OK)
     }
 
@@ -2548,29 +2625,20 @@ impl GpuGlass {
     }
 
     fn run_crop_pass(&self, (fw, fh): (u32, u32), data: &mut ShaderConstants) {
-        let mut d_desc = D3D11_TEXTURE2D_DESC::default();
-        if let Some(ref dt) = self.cap.desktop_texture {
-            // SAFETY: reads dimensions of source desktop texture.
-            unsafe { dt.GetDesc(&raw mut d_desc) };
-        }
+        let (dw, dh) = (
+            self.cap.desktop_dims.0.max(1),
+            self.cap.desktop_dims.1.max(1),
+        );
         let upload_active = self.upload.has(UploadTracking::ACTIVE);
         let crop_in = TextureInput {
             view: self.cap.desktop_view.as_ref(),
-            width: d_desc.Width.max(1),
-            height: d_desc.Height.max(1),
-            active_w: if upload_active {
-                fw
-            } else {
-                d_desc.Width.max(1)
-            },
-            active_h: if upload_active {
-                fh
-            } else {
-                d_desc.Height.max(1)
-            },
+            width: dw,
+            height: dh,
+            active_w: if upload_active { fw } else { dw },
+            active_h: if upload_active { fh } else { dh },
         };
         let empty = TextureInput::empty();
-        self.draw_pass(
+        self.draw_pass_bound(
             (&crop_in, &empty),
             (self.track.pyramid[0].rtv.as_ref(), (0.0, 0.0, fw, fh)),
             (&self.shared_device.crop, data),
@@ -2589,7 +2657,7 @@ impl GpuGlass {
             data.pass[0] = 1.0 / u32_f32(active_w[i - 1]);
             data.pass[1] = 1.0 / u32_f32(active_h[i - 1]);
             let input = self.track.pyramid[i - 1].input(active_w[i - 1], active_h[i - 1]);
-            self.draw_pass(
+            self.draw_pass_bound(
                 (&input, &empty),
                 (
                     self.track.pyramid[i].rtv.as_ref(),
@@ -2610,7 +2678,7 @@ impl GpuGlass {
         if levels == 0 {
             let input = self.track.pyramid[0].input(fw, fh);
             let empty = TextureInput::empty();
-            self.draw_pass(
+            self.draw_pass_bound(
                 (&input, &empty),
                 (self.track.resolved.rtv.as_ref(), (0.0, 0.0, fw, fh)),
                 (&self.shared_device.resolve, data),
@@ -2652,26 +2720,62 @@ impl GpuGlass {
         } else {
             &self.shared_device.up
         };
-        self.draw_pass(
+        self.draw_pass_bound(
             (&input, &detail),
             (dst, (0.0, 0.0, active_w[i - 1], active_h[i - 1])),
             (sh, data),
         );
     }
 
+    fn draw_final_with_optional_scissor(
+        &self,
+        (fw, fh): (u32, u32),
+        (out_w, out_h, scissored): (i32, i32, bool),
+        (sh, data): (&ID3D11PixelShader, &mut ShaderConstants),
+    ) {
+        if scissored {
+            let scissor = RECT {
+                left: 0,
+                top: 0,
+                right: out_w,
+                bottom: out_h,
+            };
+            // SAFETY: restricts pixel shader output to `[0..out_w, 0..out_h]` without altering viewport/UVs.
+            unsafe {
+                self.context
+                    .RSSetState(&self.shared_device.scissor_rasterizer);
+                self.context.RSSetScissorRects(Some(&[scissor]));
+            }
+        }
+        let rtv_cloned = self.output[self.track.next_output].rtv.clone();
+        let res_in = self.track.resolved.input(fw, fh);
+        let empty = TextureInput::empty();
+        self.draw_pass_bound(
+            (&res_in, &empty),
+            (rtv_cloned.as_ref(), (0.0, 0.0, fw, fh)),
+            (sh, data),
+        );
+        if scissored {
+            // SAFETY: restores default non-scissored rasterizer state.
+            unsafe { self.context.RSSetState(&self.shared_device.rasterizer) };
+        }
+    }
+
     fn run_final_refract_or_copy(
         &mut self,
         f: &GpuFrame,
-        (fw, fh): (u32, u32),
+        ((fw, fh), (out_w, out_h)): ((u32, u32), (i32, i32)),
         data: &mut ShaderConstants,
     ) -> windows::core::Result<()> {
-        self.clear_active_output(f);
+        if self.presentation_device.is_some() {
+            self.clear_active_output(f);
+        }
         let slot = &mut self.output[self.track.next_output];
         slot.initialized = true;
-        slot.active_w = f.width;
-        slot.active_h = f.height;
-        self.track.pending_w = f.width;
-        self.track.pending_h = f.height;
+        slot.active_w = out_w;
+        slot.active_h = out_h;
+        self.track.pending_w = out_w;
+        self.track.pending_h = out_h;
         if (f.refract & 1) != 0 {
             prepare_lens_constants(&mut data.lens);
         }
@@ -2680,14 +2784,9 @@ impl GpuGlass {
         } else {
             &self.shared_device.copy
         };
-        let rtv_cloned = self.output[self.track.next_output].rtv.clone();
-        let res_in = self.track.resolved.input(fw, fh);
-        let empty = TextureInput::empty();
-        self.draw_pass(
-            (&res_in, &empty),
-            (rtv_cloned.as_ref(), (0.0, 0.0, fw, fh)),
-            (sh, data),
-        );
+        let scissored = out_w < f.width || out_h < f.height;
+        self.draw_final_with_optional_scissor((fw, fh), (out_w, out_h, scissored), (sh, data));
+        self.unbind_fullscreen_io();
         self.signal_frame_completion()
     }
 
@@ -2863,7 +2962,9 @@ impl GpuGlass {
         area: RECT,
         (regions, hits): (&[TextureRegion], &[RECT]),
     ) {
+        let _guard = self.shared_device.commands.lock();
         wb.expected_samples = 0;
+        self.bind_common_fullscreen_state();
         // SAFETY: brackets opaque window draws in `D3D11_QUERY_OCCLUSION`.
         unsafe {
             self.context.Begin(&wb.query);
@@ -2881,6 +2982,7 @@ impl GpuGlass {
         unsafe {
             self.context.End(&wb.query);
         }
+        self.unbind_fullscreen_io();
     }
 
     fn draw_wb_layer_quad(&self, dst: WbQuadTarget<'_>, reg: &TextureRegion, hit: RECT) {
@@ -2910,7 +3012,7 @@ impl GpuGlass {
             vw,
             vh,
         );
-        self.draw_pass(
+        self.draw_pass_bound(
             (&tex_in, &empty),
             (dst.rtv, vp),
             (&self.shared_device.opaque_window, &mut data),
@@ -3519,6 +3621,14 @@ fn hash_pixel_rows(pixels: &[u8], width: i32, height: i32, stride: usize) -> u64
     let (Ok(wu), Ok(hu)) = (usize::try_from(width), usize::try_from(height)) else {
         return 0;
     };
+    let row_bytes = wu.saturating_mul(4);
+    if stride == row_bytes
+        && let Some(total) = hu.checked_mul(stride)
+        && total <= pixels.len()
+    {
+        let (lo, hi) = crate::simd::glass::frame_hash_128_fast(&pixels[..total]);
+        return lo ^ hi.rotate_left(13) ^ ((wu as u64) << 32) ^ (hu as u64);
+    }
     let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ ((wu as u64) << 32) ^ (hu as u64);
     let row_words = wu / 2;
     let has_tail = (wu & 1) != 0;
@@ -3574,9 +3684,40 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        D3D11_MAPPED_SUBRESOURCE, E_FAIL, S_OK, compute_present_region, copy_mapped_rows,
-        valid_bgra_layout,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, E_FAIL, S_OK, compute_present_region, copy_mapped_rows,
+        desktop_desc_matches, valid_bgra_layout,
     };
+
+    #[test]
+    fn desktop_desc_matches_checks_width_height_and_format() {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 2560,
+            Height: 1440,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            ..Default::default()
+        };
+        assert!(desktop_desc_matches(
+            (2560, 1440),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            &desc
+        ));
+        assert!(!desktop_desc_matches(
+            (1920, 1440),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            &desc
+        ));
+        assert!(!desktop_desc_matches(
+            (2560, 1080),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            &desc
+        ));
+        assert!(!desktop_desc_matches(
+            (2560, 1440),
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            &desc
+        ));
+    }
 
     #[test]
     fn readback_skips_row_padding_and_leaves_the_remaining_buffer_untouched() {

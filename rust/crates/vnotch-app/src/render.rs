@@ -770,6 +770,16 @@ impl ContentShadow {
     }
 }
 
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixed-point channel outputs are strictly in 0..=255"
+)]
+fn scale_rb_q16(r: u8, b: u8, keep: u32) -> (u8, u8) {
+    let rb = (u64::from(r) | (u64::from(b) << 32)) * u64::from(keep) + 0x0000_8000_0000_8000;
+    (((rb >> 16) & 0xFF) as u8, (rb >> 48) as u8)
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     reason = "Fixed-point channel outputs are strictly in 0..=255"
@@ -786,9 +796,10 @@ fn compose_shadowed_row(
                 continue;
             }
             let keep = 65_536_u32.saturating_sub(u32::from(shade) * shade_q16);
-            pixel[0] = ((u32::from(pixel[0]) * keep + 32_768) >> 16) as u8;
+            let (r, b) = scale_rb_q16(pixel[0], pixel[2], keep);
+            pixel[0] = r;
             pixel[1] = ((u32::from(pixel[1]) * keep + 32_768) >> 16) as u8;
-            pixel[2] = ((u32::from(pixel[2]) * keep + 32_768) >> 16) as u8;
+            pixel[2] = b;
             if pixel[3] != 255 {
                 pixel[3] = 255 - (((u32::from(255 - pixel[3]) * keep + 32_768) >> 16) as u8);
             }
@@ -827,9 +838,10 @@ fn compose_unshadowed_row(line: &mut [[u8; 4]], ink_row: &[[u8; 4]]) {
     reason = "Fixed-point channel outputs are strictly in 0..=255"
 )]
 fn blend_content_pixel(pixel: &mut [u8; 4], ink: [u8; 4], keep: u32) {
-    pixel[0] = (((u32::from(pixel[0]) * keep + 32_768) >> 16) as u8).saturating_add(ink[0]);
+    let (r, b) = scale_rb_q16(pixel[0], pixel[2], keep);
+    pixel[0] = r.saturating_add(ink[0]);
     pixel[1] = (((u32::from(pixel[1]) * keep + 32_768) >> 16) as u8).saturating_add(ink[1]);
-    pixel[2] = (((u32::from(pixel[2]) * keep + 32_768) >> 16) as u8).saturating_add(ink[2]);
+    pixel[2] = b.saturating_add(ink[2]);
     pixel[3] = 255 - (((u32::from(255 - pixel[3]) * keep + 32_768) >> 16) as u8);
 }
 
@@ -3235,12 +3247,17 @@ impl Renderer {
         if (gain - 1.0).abs() <= 1e-4 {
             return;
         }
+        let lut: [u8; 256] =
+            std::array::from_fn(|v| byte(f64::from(u8::try_from(v).unwrap_or(255)) * gain));
+        let stride = self.surface.width() as usize;
+        let (pixels, _) = self.surface.as_mut().as_chunks_mut::<4>();
+        let (x0, x1) = (clip.left as usize, clip.right as usize);
         for y in clip.top..clip.bottom {
-            for x in clip.left..clip.right {
-                let px = self.surface.get_pixel_mut(x, y);
-                for c in &mut px.0[..3] {
-                    *c = byte(f64::from(*c) * gain);
-                }
+            let start = y as usize * stride;
+            for px in &mut pixels[start + x0..start + x1] {
+                px[0] = lut[usize::from(px[0])];
+                px[1] = lut[usize::from(px[1])];
+                px[2] = lut[usize::from(px[2])];
             }
         }
     }
@@ -6292,6 +6309,41 @@ impl<'a> GlassRowGeom<'a> {
     }
 }
 
+fn shadow_keep_table(gain: f64) -> [f64; 256] {
+    std::array::from_fn(|shade| {
+        1.0 - (f64::from(u8::try_from(shade).unwrap_or(255)) * gain).clamp(0.0, 1.0)
+    })
+}
+
+fn shadow_full_lut(keep: f64) -> ([u8; 256], [u8; 256]) {
+    let rgb = std::array::from_fn(|v| byte(f64::from(u8::try_from(v).unwrap_or(255)) * keep));
+    let alpha = std::array::from_fn(|a| {
+        let inv = 255 - u8::try_from(a).unwrap_or(255);
+        byte(255.0 - f64::from(inv) * keep)
+    });
+    (rgb, alpha)
+}
+
+#[inline]
+fn apply_shadow_pixel(px: &mut [u8; 4], keep: f64) {
+    px[0] = byte(f64::from(px[0]) * keep);
+    px[1] = byte(f64::from(px[1]) * keep);
+    px[2] = byte(f64::from(px[2]) * keep);
+    if px[3] != 255 {
+        px[3] = byte(255.0 - f64::from(255 - px[3]) * keep);
+    }
+}
+
+#[inline]
+fn apply_full_shadow_pixel(px: &mut [u8; 4], rgb: &[u8; 256], alpha: &[u8; 256]) {
+    *px = [
+        rgb[usize::from(px[0])],
+        rgb[usize::from(px[1])],
+        rgb[usize::from(px[2])],
+        alpha[usize::from(px[3])],
+    ];
+}
+
 fn apply_shadow_mask(
     surface: &mut RgbaImage,
     mask: &[u8],
@@ -6299,17 +6351,24 @@ fn apply_shadow_mask(
     (depth, opacity): (u32, f64),
 ) {
     let (w, h) = (
-        clip.right.saturating_sub(clip.left),
+        clip.right.saturating_sub(clip.left) as usize,
         clip.bottom.saturating_sub(clip.top),
     );
-    let gain = opacity.clamp(0.0, 1.0) / 255.0;
+    if w == 0 || depth >= h || opacity <= 0.0 {
+        return;
+    }
+    let keep_lut = shadow_keep_table(opacity.clamp(0.0, 1.0) / 255.0);
+    let (full_rgb, full_alpha) = shadow_full_lut(keep_lut[255]);
+    let stride = surface.width() as usize;
+    let (pixels, _) = surface.as_mut().as_chunks_mut::<4>();
     for row in depth..h {
-        let src = ((row - depth) as usize) * (w as usize);
-        for col in 0..w {
-            let shade = mask[src + (col as usize)];
-            if shade > 0 {
-                let px = surface.get_pixel_mut(clip.left + col, clip.top + row);
-                glass_ink(px, [0; 3], 0.0, f64::from(shade) * gain);
+        let src = ((row - depth) as usize) * w;
+        let dst = (clip.top + row) as usize * stride + clip.left as usize;
+        for (px, &shade) in pixels[dst..dst + w].iter_mut().zip(&mask[src..src + w]) {
+            match shade {
+                0 => {}
+                255 => apply_full_shadow_pixel(px, &full_rgb, &full_alpha),
+                _ => apply_shadow_pixel(px, keep_lut[usize::from(shade)]),
             }
         }
     }
@@ -6354,14 +6413,39 @@ fn glass_shell_row(
     );
 }
 
+fn active_shadow_span(
+    (start_col, end_col): (u32, u32),
+    (outer_limit, center, scale): (f64, f64, f64),
+) -> (u32, u32) {
+    if outer_limit <= 0.0 {
+        return (start_col, start_col);
+    }
+    let al = crate::canvas::pixel_bound(((center - outer_limit) * scale - 0.5).floor())
+        .clamp(start_col, end_col);
+    let ar = crate::canvas::pixel_bound(((center + outer_limit) * scale + 0.5).ceil())
+        .clamp(al, end_col);
+    (al, ar)
+}
+
 fn paint_glass_exterior_span(
     line: &mut [[u8; 4]],
     profile: &GlassShadow<'_>,
     band: &ShadowRow,
     (start_col, inv_scale, center, outer_limit): (u32, f64, f64, f64),
 ) {
-    for (i, px) in line.iter_mut().enumerate() {
-        let col = start_col + u32::try_from(i).unwrap_or(0);
+    if line.is_empty() {
+        return;
+    }
+    let end_col = start_col + u32::try_from(line.len()).unwrap_or(0);
+    let (active_l, active_r) =
+        active_shadow_span((start_col, end_col), (outer_limit, center, profile.scale));
+    let (rel_l, rel_r) = (
+        (active_l - start_col) as usize,
+        (active_r - start_col) as usize,
+    );
+    line[..rel_l].fill([0, 0, 0, 0]);
+    for (i, px) in line[rel_l..rel_r].iter_mut().enumerate() {
+        let col = active_l + u32::try_from(i).unwrap_or(0);
         let x = (f64::from(col) + 0.5) * inv_scale - center;
         let alpha = if x.abs() >= outer_limit {
             0.0
@@ -6370,6 +6454,7 @@ fn paint_glass_exterior_span(
         };
         *px = [0, 0, 0, byte(255.0 * alpha)];
     }
+    line[rel_r..].fill([0, 0, 0, 0]);
 }
 
 fn flat_shadow_span(
@@ -6395,7 +6480,7 @@ fn glass_shell_exterior_shadow(
     if line.is_empty() {
         return;
     }
-    let Some(band) = shade else {
+    let Some(band) = shade.filter(|b| b.full_opacity > 0.0) else {
         line.fill([0, 0, 0, 0]);
         return;
     };
@@ -8999,5 +9084,192 @@ mod view_switch_perf_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod glass_opt_tests {
+    use super::*;
+
+    fn scalar_apply_shadow_mask(
+        surface: &mut RgbaImage,
+        mask: &[u8],
+        clip: Clip,
+        (depth, opacity): (u32, f64),
+    ) {
+        let (w, h) = (
+            clip.right.saturating_sub(clip.left),
+            clip.bottom.saturating_sub(clip.top),
+        );
+        let gain = opacity.clamp(0.0, 1.0) / 255.0;
+        for row in depth..h {
+            let src = ((row - depth) as usize) * (w as usize);
+            for col in 0..w {
+                let shade = mask[src + (col as usize)];
+                if shade > 0 {
+                    let px = surface.get_pixel_mut(clip.left + col, clip.top + row);
+                    glass_ink(px, [0; 3], 0.0, f64::from(shade) * gain);
+                }
+            }
+        }
+    }
+
+    fn assert_shadow_mask_case(clip: Clip, depth: u32, opacity: f64) {
+        let (width, height) = (clip.right - clip.left, clip.bottom - clip.top);
+        let mut fast =
+            RgbaImage::from_fn(width + clip.left + 7, height + clip.top + 5, |cx, cy| {
+                let red = u8::try_from((cx * 13 + cy * 5) % 256).unwrap_or(0);
+                let green = u8::try_from((cx * 7 + cy * 19) % 256).unwrap_or(0);
+                let blue = u8::try_from((cx * 23 + cy * 11) % 256).unwrap_or(0);
+                let alpha = if (cx + cy) % 5 == 0 {
+                    255
+                } else {
+                    u8::try_from((cx * 3 + cy * 17) % 256).unwrap_or(0)
+                };
+                Rgba([red, green, blue, alpha])
+            });
+        let mut expected = fast.clone();
+        let mask: Vec<u8> = (0..(width * height) as usize)
+            .map(|idx| u8::try_from((idx * 29 + idx / 7) % 256).unwrap_or(0))
+            .collect();
+        apply_shadow_mask(&mut fast, &mask, clip, (depth, opacity));
+        scalar_apply_shadow_mask(&mut expected, &mask, clip, (depth, opacity));
+        assert_eq!(fast, expected, "depth={depth} opacity={opacity}");
+    }
+
+    #[test]
+    fn apply_shadow_mask_lut_matches_glass_ink_bit_for_bit() {
+        let clip = Clip {
+            left: 5,
+            top: 3,
+            right: 5 + 32,
+            bottom: 3 + 20,
+        };
+        let opacities = [
+            0.0_f64,
+            0.1,
+            0.18,
+            0.25,
+            1.0 / 3.0,
+            0.35,
+            0.5,
+            2.0 / 3.0,
+            0.72,
+            0.75,
+            5.0 / 6.0,
+            0.99,
+            1.0,
+        ];
+        for opacity in opacities {
+            for depth in [0_u32, 1, 3, 20] {
+                assert_shadow_mask_case(clip, depth, opacity);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_shadow_pixel_exhaustive_matches_glass_ink() {
+        for opacity in [0.18_f64, 0.25, 0.35, 0.5, 0.72, 5.0 / 6.0, 1.0] {
+            let gain = opacity.clamp(0.0, 1.0) / 255.0;
+            let keep_lut = shadow_keep_table(gain);
+            let (full_rgb, full_alpha) = shadow_full_lut(keep_lut[255]);
+            for shade in 1_u8..=255 {
+                let keep = keep_lut[usize::from(shade)];
+                for v in 0_u8..=255 {
+                    let mut fast = [v, v.wrapping_mul(3), 255 - v, v];
+                    let mut expected = Rgba(fast);
+                    if shade == 255 {
+                        fast = [
+                            full_rgb[usize::from(fast[0])],
+                            full_rgb[usize::from(fast[1])],
+                            full_rgb[usize::from(fast[2])],
+                            full_alpha[usize::from(fast[3])],
+                        ];
+                    } else {
+                        apply_shadow_pixel(&mut fast, keep);
+                    }
+                    glass_ink(&mut expected, [0; 3], 0.0, f64::from(shade) * gain);
+                    assert_eq!(fast, expected.0, "opacity={opacity} shade={shade} v={v}");
+                }
+            }
+        }
+    }
+
+    fn scalar_exterior_span(
+        line: &mut [[u8; 4]],
+        profile: &GlassShadow<'_>,
+        band: &ShadowRow,
+        (start_col, inv_scale, center, outer_limit): (u32, f64, f64, f64),
+    ) {
+        for (i, px) in line.iter_mut().enumerate() {
+            let col = start_col + u32::try_from(i).unwrap_or(0);
+            let x = (f64::from(col) + 0.5) * inv_scale - center;
+            let alpha = if x.abs() >= outer_limit {
+                0.0
+            } else {
+                profile.opacity(band, x)
+            };
+            *px = [0, 0, 0, byte(255.0 * alpha)];
+        }
+    }
+
+    fn assert_exterior_span_case(
+        (scale, width, spread): (f64, f64, f64),
+        (start_col, len): (u32, usize),
+        (y, strength): (f64, f64),
+    ) {
+        let frame = Frame {
+            width,
+            height: 120.0,
+            radius: 22.0,
+            ..Frame::default()
+        };
+        let profile = GlassShadow {
+            frame: &frame,
+            island_t: 0.35,
+            power: 3.2,
+            scale,
+            strength,
+            normalization: 20.0 / spread.max(1.0),
+        };
+        let band = ShadowRow::glass(y, &frame, profile.island_t, profile.normalization);
+        let center = f64::from(WIDTH) * 0.5;
+        let outer = frame.width * 0.5 + band.outer_edge / profile.normalization;
+        let args = (start_col, 1.0 / scale, center, outer);
+        let mut fast = vec![[99, 88, 77, 66]; len];
+        let mut expected = fast.clone();
+        paint_glass_exterior_span(&mut fast, &profile, &band, args);
+        scalar_exterior_span(&mut expected, &profile, &band, args);
+        assert_eq!(fast, expected, "span scale={scale} w={width} y={y}");
+        let mut row_fast = vec![[99, 88, 77, 66]; len];
+        glass_shell_exterior_shadow(
+            &mut row_fast,
+            &profile,
+            Some(&band),
+            (start_col, scale, center),
+        );
+        assert_eq!(row_fast, expected, "row scale={scale} w={width} y={y}");
+    }
+
+    #[test]
+    fn paint_glass_exterior_span_matches_scalar_bit_for_bit() {
+        for scale in [1.0_f64, 1.25, 1.5, 2.0] {
+            for (width, spread) in [(180.0_f64, 16.0_f64), (360.0, 24.0), (540.0, 32.0)] {
+                for (start_col, len) in [(0_u32, 900_usize), (120, 400), (450, 250), (10, 0)] {
+                    for (y, strength) in [
+                        (-18.0_f64, 0.55_f64),
+                        (40.0, 0.4),
+                        (138.0, 0.65),
+                        (220.0, 0.55),
+                    ] {
+                        assert_exterior_span_case(
+                            (scale, width, spread),
+                            (start_col, len),
+                            (y, strength),
+                        );
+                    }
+                }
+            }
+        }
     }
 }

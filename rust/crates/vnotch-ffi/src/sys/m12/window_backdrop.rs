@@ -104,10 +104,14 @@ pub fn is_borderless_capture_supported() -> bool {
 /// Returns `false` when borderless capture cannot be verified so DWM never draws a yellow border.
 #[must_use]
 pub fn configure_capture_session(session: &GraphicsCaptureSession) -> bool {
+    static HAS_MIN_INTERVAL: OnceLock<bool> = OnceLock::new();
     let _ = session.SetIsCursorCaptureEnabled(false);
-    let cls = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession");
-    let min_prop = HSTRING::from("MinUpdateInterval");
-    if ApiInformation::IsPropertyPresent(&cls, &min_prop).unwrap_or(false) {
+    let has_min_interval = *HAS_MIN_INTERVAL.get_or_init(|| {
+        let cls = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession");
+        let min_prop = HSTRING::from("MinUpdateInterval");
+        ApiInformation::IsPropertyPresent(&cls, &min_prop).unwrap_or(false)
+    });
+    if has_min_interval {
         let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
     }
     is_borderless_capture_supported()
@@ -171,6 +175,7 @@ struct WindowEntry {
     gpu_frame: Option<Direct3D11CaptureFrame>,
     gpu_texture: Option<ID3D11Texture2D>,
     gpu_view: Option<ID3D11ShaderResourceView>,
+    gpu_dims: (u32, u32),
     staging: Option<ID3D11Texture2D>,
     copied_rect: RECT,
     pixels: Vec<u32>,
@@ -579,11 +584,7 @@ fn build_entry_texture_region(
     let (hit, visible, window) = rects;
     entry.gpu_view.as_ref()?;
     let bounds = match_capture_bounds(entry.size, visible, window)?;
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    if let Some(ref tex) = entry.gpu_texture {
-        // SAFETY: `tex` is a valid `ID3D11Texture2D`.
-        unsafe { tex.GetDesc(&raw mut desc) };
-    }
+    let (tex_w, tex_h) = entry.gpu_dims;
     let crop = clamp_crop_to_dims(
         RECT {
             left: hit.left - bounds.left,
@@ -591,8 +592,8 @@ fn build_entry_texture_region(
             right: hit.right - bounds.left,
             bottom: hit.bottom - bounds.top,
         },
-        desc.Width,
-        desc.Height,
+        tex_w,
+        tex_h,
     )?;
     if (after_pixel_upload != 0 || entry.awaiting_repaint)
         && !check_repaint_and_timestamp(entry, after_pixel_upload)
@@ -602,8 +603,8 @@ fn build_entry_texture_region(
     Some(TextureRegion {
         view: entry.gpu_view.clone(),
         crop,
-        width: desc.Width,
-        height: desc.Height,
+        width: tex_w,
+        height: tex_h,
         fresh,
     })
 }
@@ -775,6 +776,7 @@ fn new_window_entry(
         gpu_frame: None,
         gpu_texture: None,
         gpu_view: None,
+        gpu_dims: (0, 0),
         staging: None,
         copied_rect: RECT::default(),
         pixels: Vec::new(),
@@ -813,6 +815,7 @@ fn update_entry_gpu_texture(
     }
     entry.gpu_texture = None;
     entry.gpu_view = None;
+    entry.gpu_dims = (0, 0);
     let size = newest.ContentSize()?;
     if size.Width != entry.size.Width || size.Height != entry.size.Height {
         let _ = newest.Close();
@@ -822,9 +825,13 @@ fn update_entry_gpu_texture(
     let access: IDirect3DDxgiInterfaceAccess = newest.Surface()?.cast()?;
     // SAFETY: queries `ID3D11Texture2D` from the WGC frame surface.
     let tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: reads `D3D11_TEXTURE2D_DESC` once per acquired texture.
+    unsafe { tex.GetDesc(&raw mut desc) };
     let mut srv = None;
     // SAFETY: creates default SRV for the WGC capture texture on `device`.
     unsafe { device.CreateShaderResourceView(&tex, None, Some(&raw mut srv)) }?;
+    entry.gpu_dims = (desc.Width, desc.Height);
     entry.gpu_texture = Some(tex);
     entry.gpu_view = srv;
     entry.gpu_frame = Some(newest);

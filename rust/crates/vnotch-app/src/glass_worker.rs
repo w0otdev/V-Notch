@@ -69,7 +69,7 @@ pub(crate) struct Pipeline {
     gpu: Option<Box<GpuLens>>,
     hwnd: isize,
     last: Option<Request>,
-    previous: Vec<u32>,
+    previous_fingerprint: Option<(usize, (u64, u64))>,
 }
 
 fn trim_oversized_vec<T>(buf: &mut Vec<T>, min_elements: usize) {
@@ -80,48 +80,64 @@ fn trim_oversized_vec<T>(buf: &mut Vec<T>, min_elements: usize) {
 }
 
 impl Pipeline {
-    fn record_processed(&mut self, request: &Request, source: &[u32], same_pixels: bool) {
-        if !same_pixels {
-            self.previous.clear();
-            self.previous.extend_from_slice(source);
-            trim_oversized_vec(&mut self.previous, 65_536);
-        }
+    fn record_processed(&mut self, request: &Request, fingerprint: (usize, (u64, u64))) {
+        self.previous_fingerprint = Some(fingerprint);
         self.last = Some(request.clone());
     }
 
+    fn render_gpu_plate(
+        &mut self,
+        request: &Request,
+        (source, same_pixels): (&[u32], bool),
+    ) -> Result<Option<Plate>> {
+        if self.gpu.is_none() {
+            self.gpu = Some(Box::new(GpuLens::new(self.hwnd)?));
+            self.cpu = CpuLens::default();
+        }
+        let Some(pixels) = self.gpu.as_mut().ok_or("missing GPU renderer")?.render(
+            request,
+            source,
+            same_pixels,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Plate::from_bgra(
+            &request.plan,
+            &request.lighting(),
+            pixels,
+            true,
+        )?))
+    }
+
     pub(crate) fn process(&mut self, request: &Request, source: &[u32]) -> Result<Option<Plate>> {
-        let same_pixels = self.previous == source;
+        let fingerprint = (
+            source.len(),
+            vnotch_rust::simd::glass::frame_hash_128_fast(super::gpu::source_as_le_bytes(source)),
+        );
+        let same_pixels = self.previous_fingerprint == Some(fingerprint);
         if same_pixels
             && self
                 .last
                 .as_ref()
-                .is_some_and(|prev| prev.same_render_inputs(request))
+                .is_some_and(|p| p.same_render_inputs(request))
         {
             return Ok(None);
         }
-        let config = &request.config;
-        let plan = &request.plan;
-        let plate = if config.use_gpu_refraction {
-            if self.gpu.is_none() {
-                self.gpu = Some(Box::new(GpuLens::new(self.hwnd)?));
-                self.cpu = CpuLens::default();
-            }
-            let Some(pixels) = self.gpu.as_mut().ok_or("missing GPU renderer")?.render(
-                request,
-                source,
-                same_pixels,
-            )?
-            else {
-                self.record_processed(request, source, same_pixels);
+        let plate = if request.config.use_gpu_refraction {
+            let Some(plate) = self.render_gpu_plate(request, (source, same_pixels))? else {
+                self.record_processed(request, fingerprint);
                 return Ok(None);
             };
-            Plate::from_bgra(plan, &request.lighting(), pixels, true)?
+            plate
         } else {
             self.gpu = None;
-            let bgra = self.cpu.render_bgra(plan, config, source)?;
-            Plate::from_bgra_slice(plan, &request.lighting(), bgra)?
+            let bgra = self
+                .cpu
+                .render_bgra(&request.plan, &request.config, source)?;
+            Plate::from_bgra_slice(&request.plan, &request.lighting(), bgra)?
         };
-        self.record_processed(request, source, same_pixels);
+        self.record_processed(request, fingerprint);
         Ok(Some(plate))
     }
 }
@@ -222,6 +238,7 @@ static CAPTURE_USERS: Mutex<usize> = Mutex::new(0);
 const MAG_MAX_FAIL_STREAK: u32 = 15;
 const MAG_RETRY_SECS: u64 = 3;
 
+#[cfg(test)]
 fn bgra_bytes_to_opaque_u32(src: &[u8], out: &mut Vec<u32>) {
     out.clear();
     out.extend(
@@ -232,13 +249,26 @@ fn bgra_bytes_to_opaque_u32(src: &[u8], out: &mut Vec<u32>) {
     );
 }
 
+fn u32_slice_as_le_bytes_mut(pixels: &mut [u32]) -> &mut [u8] {
+    const { assert!(cfg!(target_endian = "little")) };
+    let byte_len = pixels.len().saturating_mul(std::mem::size_of::<u32>());
+    // SAFETY: `pixels` is an exclusively borrowed `[u32]` on little-endian Windows, `u8` has
+    // alignment 1, and every written byte pattern forms valid `u32` values.
+    unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), byte_len) }
+}
+
+fn set_opaque_alpha_in_place(pixels: &mut [u32]) {
+    for px in pixels {
+        *px |= 0xFF00_0000;
+    }
+}
+
 #[derive(Default)]
 struct MagnifierCapture {
     source: Option<Arc<MagnifierSource>>,
     ready: bool,
     fail_streak: u32,
     retry_at: Option<Instant>,
-    bytes: Vec<u8>,
 }
 
 impl MagnifierCapture {
@@ -309,17 +339,16 @@ impl MagnifierCapture {
         if !self.ensure_ready(hwnd, rect) {
             return false;
         }
-        let Ok(byte_len) = usize::try_from(i64::from(w) * i64::from(h) * 4) else {
+        let Ok(pixel_count) = usize::try_from(i64::from(w) * i64::from(h)) else {
             return false;
         };
-        self.bytes.resize(byte_len, 0);
-        trim_oversized_vec(&mut self.bytes, 262_144);
-        if self
-            .source
-            .as_ref()
-            .is_some_and(|mag| mag.capture_into(rect, &mut self.bytes))
-        {
-            bgra_bytes_to_opaque_u32(&self.bytes, out);
+        out.resize(pixel_count, 0);
+        trim_oversized_vec(out, 65_536);
+        let captured = self.source.as_ref().is_some_and(|mag| {
+            mag.capture_into(rect, u32_slice_as_le_bytes_mut(&mut out[..pixel_count]))
+        });
+        if captured {
+            set_opaque_alpha_in_place(&mut out[..pixel_count]);
             self.fail_streak = 0;
             true
         } else {
@@ -875,6 +904,10 @@ mod tests {
         let mut out = Vec::new();
         bgra_bytes_to_opaque_u32(&bytes, &mut out);
         assert_eq!(out, [0xFF33_2211, 0xFFCC_BBAA]);
+        let mut inplace = vec![0u32; 2];
+        u32_slice_as_le_bytes_mut(&mut inplace).copy_from_slice(&bytes);
+        set_opaque_alpha_in_place(&mut inplace);
+        assert_eq!(inplace, out);
 
         let mut mag = MagnifierCapture {
             ready: true,

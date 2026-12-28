@@ -220,9 +220,132 @@ pub fn box_blur_alpha(
     if spec.radius == 0 {
         return Ok(());
     }
-    box_blur_horizontal_strided::<1>(pixels, scratch, spec);
+    box_blur_horizontal_alpha(pixels, scratch, spec);
     box_blur_vertical_strided::<1>(scratch, pixels, spec);
     Ok(())
+}
+
+#[inline]
+fn split_eight_rows(buf: &[u8], width: usize) -> [&[u8]; 8] {
+    let (r0, rest) = buf.split_at(width);
+    let (r1, rest) = rest.split_at(width);
+    let (r2, rest) = rest.split_at(width);
+    let (r3, rest) = rest.split_at(width);
+    let (r4, rest) = rest.split_at(width);
+    let (r5, rest) = rest.split_at(width);
+    let (r6, r7) = rest.split_at(width);
+    [r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+#[inline]
+fn split_eight_rows_mut(buf: &mut [u8], width: usize) -> [&mut [u8]; 8] {
+    let (r0, rest) = buf.split_at_mut(width);
+    let (r1, rest) = rest.split_at_mut(width);
+    let (r2, rest) = rest.split_at_mut(width);
+    let (r3, rest) = rest.split_at_mut(width);
+    let (r4, rest) = rest.split_at_mut(width);
+    let (r5, rest) = rest.split_at_mut(width);
+    let (r6, r7) = rest.split_at_mut(width);
+    [r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+#[inline]
+fn init_alpha_eight_sums(sp: [&[u8]; 8], width: usize, radius: usize) -> [u32; 8] {
+    let first_w = u32::try_from(radius + 1).unwrap_or(1);
+    let last_x = width - 1;
+    let mut sums: [u32; 8] = std::array::from_fn(|r| u32::from(sp[r][0]) * first_w);
+    for dx in 1..=radius {
+        let nx = dx.min(last_x);
+        for r in 0..8 {
+            sums[r] += u32::from(sp[r][nx]);
+        }
+    }
+    sums
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::needless_range_loop,
+    reason = "sum * reciprocal >> 24 fits u8 and shared column index x walks 8 rows in lockstep"
+)]
+fn blur_alpha_eight_mid(
+    sp: [&[u8]; 8],
+    dp: &mut [&mut [u8]; 8],
+    sums: &mut [u32; 8],
+    ([mid_start, mid_end, radius], reciprocal): ([usize; 3], u32),
+) {
+    for x in mid_start..mid_end {
+        let in_x = x + radius + 1;
+        let out_x = x - radius;
+        for r in 0..8 {
+            dp[r][x] = ((sums[r] * reciprocal) >> 24) as u8;
+            sums[r] = sums[r] + u32::from(sp[r][in_x]) - u32::from(sp[r][out_x]);
+        }
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::needless_range_loop,
+    reason = "sum * reciprocal >> 24 fits u8 and shared column index x walks 8 rows in lockstep"
+)]
+fn blur_alpha_eight_rows(
+    src_8: &[u8],
+    dst_8: &mut [u8],
+    (width, radius): (usize, usize),
+    reciprocal: u32,
+) {
+    let sp = split_eight_rows(src_8, width);
+    let mut dp = split_eight_rows_mut(dst_8, width);
+    let mut sums = init_alpha_eight_sums(sp, width, radius);
+    let last_x = width - 1;
+    let mid_start = radius.min(width);
+    let mid_end = width.saturating_sub(radius + 1).max(mid_start);
+    for x in 0..mid_start {
+        let in_x = (x + 1 + radius).min(last_x);
+        for r in 0..8 {
+            dp[r][x] = ((sums[r] * reciprocal) >> 24) as u8;
+            sums[r] = sums[r] + u32::from(sp[r][in_x]) - u32::from(sp[r][0]);
+        }
+    }
+    if mid_start < mid_end {
+        blur_alpha_eight_mid(
+            sp,
+            &mut dp,
+            &mut sums,
+            ([mid_start, mid_end, radius], reciprocal),
+        );
+    }
+    for x in mid_end..width {
+        let out_x = x.saturating_sub(radius);
+        for r in 0..8 {
+            dp[r][x] = ((sums[r] * reciprocal) >> 24) as u8;
+            sums[r] = sums[r] + u32::from(sp[r][last_x]) - u32::from(sp[r][out_x]);
+        }
+    }
+}
+
+fn box_blur_horizontal_alpha(source: &[u8], target: &mut [u8], spec: BlurPlaneSpec) {
+    let window = 2 * spec.radius + 1;
+    let reciprocal = window_reciprocal(window).unwrap_or(1u32 << 24);
+    #[allow(clippy::cast_sign_loss, reason = "radius >= 0")]
+    let radius = spec.radius as usize;
+    let total = spec.width * spec.height;
+    let eight_bytes = spec.width * 8;
+    let mut s_it = source[..total].chunks_exact(eight_bytes);
+    let mut d_it = target[..total].chunks_exact_mut(eight_bytes);
+    for (s8, d8) in s_it.by_ref().zip(d_it.by_ref()) {
+        blur_alpha_eight_rows(s8, d8, (spec.width, radius), reciprocal);
+    }
+    let (rem_s, rem_d) = (s_it.remainder(), d_it.into_remainder());
+    if !rem_s.is_empty() {
+        let rem_spec = BlurPlaneSpec {
+            height: rem_s.len() / spec.width,
+            ..spec
+        };
+        box_blur_horizontal_strided::<1>(rem_s, rem_d, rem_spec);
+    }
 }
 
 /// Runs `passes` separable box blur passes followed by in-place darkening on tightly packed BGRA.
@@ -582,24 +705,31 @@ fn init_vertical_strip(
 }
 
 fn run_vertical_strip(
-    planes: (&[u8], &mut [u8]),
+    (source, target): (&[u8], &mut [u8]),
     spec: BlurPlaneSpec,
-    strip_dims: [usize; 3],
-    state: (u32, &mut [i32; VERTICAL_STRIP_WIDTH]),
+    [strip, count, radius]: [usize; 3],
+    (reciprocal, sums): (u32, &mut [i32; VERTICAL_STRIP_WIDTH]),
 ) {
-    let (source, target) = planes;
-    let [strip, count, radius] = strip_dims;
-    let (reciprocal, sums) = state;
     let last_y = spec.height - 1;
-    for y in 0..spec.height {
-        let out_off = y.saturating_sub(radius) * spec.src_stride + strip;
-        let in_off = (y + radius + 1).min(last_y) * spec.src_stride + strip;
-        let dst_off = y * spec.dst_stride + strip;
-
-        let out_row = &source[out_off..out_off + count];
-        let in_row = &source[in_off..in_off + count];
-        let dst_row = &mut target[dst_off..dst_off + count];
-        step_vertical_row(dst_row, &mut sums[..count], (in_row, out_row), reciprocal);
+    let top_end = spec.height.min(radius);
+    let bot_start = top_end.max(spec.height.saturating_sub(radius + 1));
+    let src_row =
+        |y: usize| &source[y * spec.src_stride + strip..y * spec.src_stride + strip + count];
+    let mut step = |y: usize, add_row: &[u8], sub_row: &[u8]| {
+        let dst = y * spec.dst_stride + strip;
+        let out = &mut target[dst..dst + count];
+        step_vertical_row(out, &mut sums[..count], (add_row, sub_row), reciprocal);
+    };
+    let row0 = src_row(0);
+    for y in 0..top_end {
+        step(y, src_row((y + radius + 1).min(last_y)), row0);
+    }
+    for y in top_end..bot_start {
+        step(y, src_row(y + radius + 1), src_row(y - radius));
+    }
+    let last_row = src_row(last_y);
+    for y in bot_start..spec.height {
+        step(y, last_row, src_row(y.saturating_sub(radius)));
     }
 }
 
@@ -924,6 +1054,32 @@ mod tests {
                 let expected = (f32::from(u8::try_from(v).unwrap()) * factor).min(255.0) as u8;
                 assert_eq!(chunk, &[expected, expected, expected, 0xCA]);
             }
+        }
+    }
+
+    #[test]
+    fn box_blur_alpha_multi_row_matches_single_row_reference() {
+        for (w, h, r) in [
+            (17i32, 1i32, 3i32),
+            (31, 9, 5),
+            (64, 25, 11),
+            (128, 128, 7),
+            (10, 12, 20),
+        ] {
+            let len = usize::try_from(w * h).unwrap();
+            let src: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i.wrapping_mul(73) ^ 0x3C) & 0xFF).unwrap())
+                .collect();
+            let mut fast = src.clone();
+            let mut fast_scratch = vec![0u8; len];
+            box_blur_alpha(&mut fast, &mut fast_scratch, [w, h, r]).unwrap();
+
+            let spec = validate_packed_spec::<1>([len, len], [w, h, r]).unwrap();
+            let mut ref_buf = src.clone();
+            let mut ref_scratch = vec![0u8; len];
+            box_blur_horizontal_strided::<1>(&ref_buf, &mut ref_scratch, spec);
+            box_blur_vertical_strided::<1>(&ref_scratch, &mut ref_buf, spec);
+            assert_eq!(fast, ref_buf, "w={w} h={h} r={r}");
         }
     }
 

@@ -1106,25 +1106,62 @@ fn composite_printed_fallback(
     true
 }
 
+#[inline]
+fn blit_opaque_span(dst: &mut [u32], src: &[u32]) {
+    const OPAQUE_ALPHA: u32 = 0xFF00_0000;
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+    let (src_chunks, src_tail) = src.as_chunks::<8>();
+    for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks) {
+        *dc = [
+            sc[0] | OPAQUE_ALPHA,
+            sc[1] | OPAQUE_ALPHA,
+            sc[2] | OPAQUE_ALPHA,
+            sc[3] | OPAQUE_ALPHA,
+            sc[4] | OPAQUE_ALPHA,
+            sc[5] | OPAQUE_ALPHA,
+            sc[6] | OPAQUE_ALPHA,
+            sc[7] | OPAQUE_ALPHA,
+        ];
+    }
+    for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
+        *d = s | OPAQUE_ALPHA;
+    }
+}
+
+fn blit_opaque_region(
+    (src, src_stride): (&[u32], usize),
+    (dst, dst_stride): (&mut [u32], usize),
+    (dx, dy, hw, hh): (usize, usize, usize, usize),
+) {
+    if hw == 0 || hh == 0 {
+        return;
+    }
+    if src_stride == dst_stride && dx == 0 && hw == dst_stride {
+        let total = hw * hh;
+        let d0 = dy * dst_stride;
+        blit_opaque_span(&mut dst[d0..d0 + total], &src[..total]);
+        return;
+    }
+    for row in 0..hh {
+        let s0 = row * src_stride;
+        let d0 = (dy + row) * dst_stride + dx;
+        blit_opaque_span(&mut dst[d0..d0 + hw], &src[s0..s0 + hw]);
+    }
+}
+
 fn blit_or_blend_region(
     src_buf: (&[u32], usize),
     dst_buf: (&mut [u32], usize),
     rect: (usize, usize, usize, usize),
     needs_blend: bool,
 ) {
+    if !needs_blend {
+        blit_opaque_region(src_buf, dst_buf, rect);
+        return;
+    }
     let (src, src_stride) = src_buf;
     let (dst, dst_stride) = dst_buf;
     let (dx, dy, hw, hh) = rect;
-    if !needs_blend {
-        for row in 0..hh {
-            let s0 = row * src_stride;
-            let d0 = (dy + row) * dst_stride + dx;
-            for (d, s) in dst[d0..d0 + hw].iter_mut().zip(&src[s0..s0 + hw]) {
-                *d = *s | 0xFF00_0000;
-            }
-        }
-        return;
-    }
     blend_premultiplied_hit(
         src,
         dst,
@@ -1959,5 +1996,45 @@ mod tests {
         };
         assert!(!layer_needs_full_print(&normal, &scratch.full_content));
         assert!(!is_layer_verified(&normal, false, &scratch));
+    }
+
+    fn assert_opaque_blit_matches(
+        (src_stride, src_rows): (usize, usize),
+        (dst_stride, dst_rows): (usize, usize),
+        rect: (usize, usize, usize, usize),
+    ) {
+        let src: Vec<u32> = (0..src_stride * src_rows)
+            .map(|i| {
+                let v = u32::try_from(i).unwrap_or(0);
+                (v.wrapping_mul(0x0103_0507)) & 0x7FFF_FFFF
+            })
+            .collect();
+        let mut dst = vec![0xDEAD_BEEF_u32; dst_stride * dst_rows];
+        let mut expected = dst.clone();
+        let (dx, dy, hw, hh) = rect;
+        for row in 0..hh {
+            let s0 = row * src_stride;
+            let d0 = (dy + row) * dst_stride + dx;
+            for col in 0..hw {
+                expected[d0 + col] = src[s0 + col] | 0xFF00_0000;
+            }
+        }
+        blit_or_blend_region((&src, src_stride), (&mut dst, dst_stride), rect, false);
+        assert_eq!(dst, expected);
+    }
+
+    #[test]
+    fn blit_opaque_region_matches_scalar_across_aligned_unaligned_and_strided() {
+        // Contiguous full-width aligned (multiple of 8) with non-zero dy and sentinel margins.
+        assert_opaque_blit_matches((16, 3), (16, 5), (0, 1, 16, 3));
+        // Contiguous full-width unaligned (tail pixels after 8-wide chunks).
+        assert_opaque_blit_matches((13, 2), (13, 2), (0, 0, 13, 2));
+        // Strided aligned sub-region with non-zero dx/dy.
+        assert_opaque_blit_matches((12, 4), (24, 6), (4, 1, 8, 4));
+        // Strided unaligned sub-region (8-wide chunk + 3-pixel tail).
+        assert_opaque_blit_matches((15, 3), (20, 6), (3, 2, 11, 3));
+        // Sub-chunk narrow region (< 8 pixels) and empty region.
+        assert_opaque_blit_matches((9, 2), (12, 4), (2, 1, 5, 2));
+        assert_opaque_blit_matches((8, 2), (8, 2), (0, 0, 0, 2));
     }
 }
