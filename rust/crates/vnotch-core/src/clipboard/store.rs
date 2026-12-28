@@ -20,7 +20,7 @@ use super::archive::{
     metadata_modified_unix_secs, pack_directory_entries,
 };
 use super::blob::{
-    PublicBlobReader, copy_file_to_public_blob, copy_public_blob_to_plain_file,
+    PUBLIC_BLOB_MAGIC, PublicBlobReader, copy_file_to_public_blob, copy_public_blob_to_plain_file,
     load_or_create_public_blob_key, read_public_blob_to_vec, write_public_blob_bytes,
     write_public_blob_with,
 };
@@ -320,6 +320,7 @@ pub struct ClipboardStore {
     record_log: RecordLog,
     vault: ClipboardVault,
     public_blob_cipher: parking_lot::Mutex<Option<Aes256Gcm>>,
+    encrypt_history_files: bool,
     index: ClipboardIndex,
     search_cache: SearchTextCache,
     preview_cache: PreviewLruCache,
@@ -348,6 +349,7 @@ impl ClipboardStore {
             record_log,
             vault,
             public_blob_cipher: parking_lot::Mutex::new(None),
+            encrypt_history_files: false,
             index: ClipboardIndex::new(),
             search_cache: SearchTextCache::default(),
             preview_cache: PreviewLruCache::new(
@@ -389,10 +391,74 @@ impl ClipboardStore {
         self.record_log.warm_cipher_if_present();
         self.load_labels_from_disk()?;
         self.load_pending_deleted_labels_from_disk()?;
-        self.load_category_order_from_disk();
+        self.load_category_order_from_disk()?;
         self.reconcile_interrupted_moves()?;
         self.load_entries_dir(&self.public_dir(), false);
         let _ = self.purge_expired()?;
+        Ok(())
+    }
+
+    /// Protects local metadata and upgrades existing ordinary history in place.
+    /// Each replacement is atomic so a later pass can resume after interruption.
+    ///
+    /// # Errors
+    /// Returns an error if a history file cannot be inspected or encrypted.
+    pub fn set_history_encryption(&mut self, enabled: bool) -> Result<(), VnCoreError> {
+        self.encrypt_history_files = enabled;
+        if !enabled {
+            return Ok(());
+        }
+        validate_reparse_entry(&self.root, self.reparse.as_deref())?;
+        for name in [
+            "labels.json",
+            "category-order.json",
+            "pending-deleted-labels.json",
+        ] {
+            let path = self.root.join(name);
+            if path.try_exists().map_err(history_io_error)? {
+                self.encrypt_legacy_blob(&path)?;
+            }
+        }
+        let items = self.public_dir();
+        validate_reparse_entry(&items, self.reparse.as_deref())?;
+        for item in fs::read_dir(items).map_err(history_io_error)? {
+            let item = item.map_err(history_io_error)?;
+            if EntryId::parse_str(&item.file_name().to_string_lossy()).is_none() {
+                continue;
+            }
+            let dir = item.path();
+            validate_reparse_entry(&dir, self.reparse.as_deref())?;
+            if item.file_type().map_err(history_io_error)?.is_dir() {
+                self.encrypt_legacy_entry(&dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn encrypt_legacy_entry(&mut self, dir: &Path) -> Result<(), VnCoreError> {
+        for file in fs::read_dir(dir).map_err(history_io_error)? {
+            let file = file.map_err(history_io_error)?;
+            let path = file.path();
+            match file.file_name().to_str() {
+                Some("entry.json" | "content.json") => {
+                    validate_reparse_entry(&path, self.reparse.as_deref())?;
+                    self.record_log.migrate(&path)?;
+                }
+                Some(name) if name == "image.png" || is_safe_attachment_name(name) => {
+                    self.encrypt_legacy_blob(&path)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn encrypt_legacy_blob(&self, path: &Path) -> Result<(), VnCoreError> {
+        validate_reparse_entry(path, self.reparse.as_deref())?;
+        if !has_blob_header(path)? {
+            let cipher = self.public_blob_cipher(true)?;
+            copy_file_to_public_blob(path, path, &cipher)?;
+        }
         Ok(())
     }
 
@@ -2319,7 +2385,27 @@ impl ClipboardStore {
         self.category_order = order;
         let bytes = serde_json::to_vec(&self.category_order)
             .map_err(|e| VnCoreError::Failure(format!("serialize category order: {e}")))?;
-        atomic_write_bytes(&self.root.join("category-order.json"), &bytes)
+        self.write_history_metadata(&self.root.join("category-order.json"), &bytes)
+    }
+
+    fn write_history_metadata(&self, path: &Path, bytes: &[u8]) -> Result<(), VnCoreError> {
+        // Previously protected files stay encrypted even after the option is disabled.
+        if self.encrypt_history_files
+            || (path.try_exists().map_err(history_io_error)? && has_blob_header(path)?)
+        {
+            write_public_blob_bytes(path, &self.public_blob_cipher(true)?, bytes)
+        } else {
+            atomic_write_bytes(path, bytes)
+        }
+    }
+
+    fn read_history_metadata(&self, path: &Path) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
+        let key = if has_blob_header(path)? {
+            self.optional_public_blob_key()?
+        } else {
+            None
+        };
+        read_public_blob_to_vec(path, key.as_deref())
     }
 
     fn load_labels_from_disk(&mut self) -> Result<(), VnCoreError> {
@@ -2327,8 +2413,7 @@ impl ClipboardStore {
         if !path.exists() {
             return Ok(());
         }
-        let raw =
-            fs::read(&path).map_err(|e| VnCoreError::Failure(format!("read labels.json: {e}")))?;
+        let raw = self.read_history_metadata(&path)?;
         self.labels = serde_json::from_slice(&raw)
             .map_err(|e| VnCoreError::Failure(format!("parse labels.json: {e}")))?;
         Ok(())
@@ -2337,20 +2422,19 @@ impl ClipboardStore {
     fn save_labels_to_disk(&self) -> Result<(), VnCoreError> {
         let bytes = serde_json::to_vec(&self.labels)
             .map_err(|e| VnCoreError::Failure(format!("serialize labels.json: {e}")))?;
-        atomic_write_bytes(&self.root.join("labels.json"), &bytes)
+        self.write_history_metadata(&self.root.join("labels.json"), &bytes)
     }
 
-    fn load_category_order_from_disk(&mut self) {
+    fn load_category_order_from_disk(&mut self) -> Result<(), VnCoreError> {
         let path = self.root.join("category-order.json");
         if !path.is_file() {
-            return;
+            return Ok(());
         }
-        let Ok(raw) = fs::read(&path) else {
-            return;
-        };
+        let raw = self.read_history_metadata(&path)?;
         if let Ok(Some(items)) = serde_json::from_slice::<Option<Vec<Option<String>>>>(&raw) {
             self.category_order = items.into_iter().flatten().collect();
         }
+        Ok(())
     }
 
     fn load_pending_deleted_labels_from_disk(&mut self) -> Result<(), VnCoreError> {
@@ -2358,8 +2442,7 @@ impl ClipboardStore {
         if !path.exists() {
             return Ok(());
         }
-        let raw = fs::read(&path)
-            .map_err(|e| VnCoreError::Failure(format!("read pending-deleted-labels.json: {e}")))?;
+        let raw = self.read_history_metadata(&path)?;
         self.pending_deleted_labels = serde_json::from_slice(&raw)
             .map_err(|e| VnCoreError::Failure(format!("parse pending-deleted-labels.json: {e}")))?;
         Ok(())
@@ -2381,7 +2464,7 @@ impl ClipboardStore {
         let bytes = serde_json::to_vec(&self.pending_deleted_labels).map_err(|e| {
             VnCoreError::Failure(format!("serialize pending-deleted-labels.json: {e}"))
         })?;
-        atomic_write_bytes(&path, &bytes)
+        self.write_history_metadata(&path, &bytes)
     }
 
     fn reconcile_pending_deleted_labels(&mut self) -> Result<(), VnCoreError> {
@@ -2606,6 +2689,20 @@ impl ClipboardStore {
             let key = self.optional_public_blob_key()?;
             read_public_blob_to_vec(&stored, key.as_deref())
         }
+    }
+}
+
+fn history_io_error(error: std::io::Error) -> VnCoreError {
+    VnCoreError::Failure(format!("inspect clipboard history file: {error}"))
+}
+
+fn has_blob_header(path: &Path) -> Result<bool, VnCoreError> {
+    let mut file = fs::File::open(path).map_err(history_io_error)?;
+    let mut magic = [0_u8; PUBLIC_BLOB_MAGIC.len()];
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(magic == PUBLIC_BLOB_MAGIC),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(history_io_error(error)),
     }
 }
 
@@ -3957,6 +4054,80 @@ mod tests {
             .unwrap()
             .entry
             .unwrap()
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn encrypt_existing_history_files_preserves_payloads_and_skips_ciphertext() {
+        let root = temp_store_root("history_encryption");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let entry = import_text_entry(&mut store, "local note", None);
+        let dir = store.entry_dir(entry.id, false);
+        let content = store.read_content(entry.id).unwrap();
+        for (name, bytes) in [
+            ("entry.json", serde_json::to_vec(&entry).unwrap()),
+            ("content.json", serde_json::to_vec(&content).unwrap()),
+            ("image.png", b"preview".to_vec()),
+            ("0.bin", b"attachment".to_vec()),
+            ("1.zip", b"folder".to_vec()),
+        ] {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let label = store.create_label("local label").unwrap();
+        store.set_history_encryption(true).unwrap();
+        store.set_category_order(vec![label.id.clone()]).unwrap();
+        for name in ["entry.json", "content.json"] {
+            assert!(fs::read(dir.join(name)).unwrap().starts_with(b"VNCLOG1"));
+        }
+        let key = store.optional_public_blob_key().unwrap().unwrap();
+        for (name, plain) in [
+            ("image.png", "preview"),
+            ("0.bin", "attachment"),
+            ("1.zip", "folder"),
+        ] {
+            let path = dir.join(name);
+            assert!(fs::read(&path).unwrap().starts_with(b"VNPBLOB1"));
+            let data = read_public_blob_to_vec(&path, Some(&key)).unwrap();
+            assert_eq!(data.as_slice(), plain.as_bytes());
+        }
+        for name in ["labels.json", "category-order.json"] {
+            assert!(fs::read(root.join(name)).unwrap().starts_with(b"VNPBLOB1"));
+        }
+        let prior = fs::read(dir.join("0.bin")).unwrap();
+        drop(store);
+        let (mut reopened, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        reopened.set_history_encryption(true).unwrap();
+        reopened.set_history_encryption(false).unwrap();
+        assert_eq!(fs::read(dir.join("0.bin")).unwrap(), prior);
+        assert_eq!(reopened.read_content(entry.id).unwrap(), content);
+        assert_eq!(reopened.labels()[0].name, "local label");
+        assert_eq!(reopened.category_order(), &[label.id]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn shortening_history_retention_preserves_pins_archives_and_private_items() {
+        let root = temp_store_root("history_retention");
+        let (mut store, clock) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let regular = import_text_entry(&mut store, "ordinary", None);
+        let pinned = import_text_entry(&mut store, "pinned", None);
+        let archived = import_text_entry(&mut store, "archived", None);
+        store.set_pinned(pinned.id, true).unwrap();
+        store.set_archived(archived.id, true).unwrap();
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let private = import_text_entry(&mut store, "private", Some("Personal"));
+        let later = clock.utc_ticks() + 2 * TICKS_PER_DAY;
+        assert!(store.purge_expired_at(later).unwrap().is_empty());
+        store.set_policy(ClipboardPolicy {
+            retention_days: 1,
+            ..ClipboardPolicy::default()
+        });
+        assert_eq!(store.purge_expired_at(later).unwrap(), vec![regular.id]);
+        for id in [pinned.id, archived.id, private.id] {
+            assert!(store.get_entry(id).is_some());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg_attr(miri, ignore)]

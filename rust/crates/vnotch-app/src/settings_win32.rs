@@ -866,13 +866,19 @@ mod tests {
         let mut draft = baseline.clone_clean();
         draft.clipboard_capture_text = true;
         draft.clipboard_auto_delete_sensitive = true;
+        draft.clipboard_retention_days = 1;
+        draft.clipboard_encrypt_history_files = true;
         draft.clipboard_hotkey = "Ctrl+Alt+V".into();
         let preview = effective_clipboard_settings(&draft, &baseline, false);
         assert!(preview.clipboard_capture_text);
         assert_eq!(preview.clipboard_hotkey, "Ctrl+Alt+V");
         assert!(!preview.clipboard_auto_delete_sensitive);
+        assert_eq!(preview.clipboard_retention_days, 30);
+        assert!(!preview.clipboard_encrypt_history_files);
         let saved = effective_clipboard_settings(&draft, &baseline, true);
         assert!(saved.clipboard_auto_delete_sensitive);
+        assert_eq!(saved.clipboard_retention_days, 1);
+        assert!(saved.clipboard_encrypt_history_files);
     }
 
     #[test]
@@ -7260,5 +7266,9 @@ fn effective_clipboard_settings(
     let mut effective = data.clone_clean();
     effective.clipboard_auto_delete_sensitive = data.clipboard_auto_delete_sensitive
         && (committed || baseline.clipboard_auto_delete_sensitive);
+    if !committed {
+        effective.clipboard_retention_days = baseline.clipboard_retention_days;
+        effective.clipboard_encrypt_history_files = baseline.clipboard_encrypt_history_files;
+    }
     effective
 }

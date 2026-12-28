@@ -168,6 +168,8 @@ mod tests {
         editor.data.clipboard_capture_images = false;
         editor.data.clipboard_capture_text = false;
         editor.data.clipboard_capture_delay = 700;
+        editor.data.clipboard_retention_days = 60;
+        editor.data.clipboard_encrypt_history_files = true;
         editor.edit(Action::Page(Section::Behavior), 0.0);
         editor.edit(Action::Focus(Entry::ClipboardHotkey), 0.0);
         editor.insert_text("  Ctrl+Alt+V  ");
@@ -188,11 +190,15 @@ mod tests {
         assert!(!prior.valid());
         editor.data.clipboard_capture_text = true;
         editor.data.clipboard_capture_delay = 2000;
+        editor.data.clipboard_retention_days = 1;
+        editor.data.clipboard_encrypt_history_files = false;
         editor.data.clipboard_hotkey.clear();
         let reverted = editor.cancel();
         assert_eq!(reverted.clipboard_hotkey, "Ctrl+Alt+V");
         assert!(!reverted.clipboard_capture_text);
         assert_eq!(reverted.clipboard_capture_delay, 700);
+        assert_eq!(reverted.clipboard_retention_days, 60);
+        assert!(reverted.clipboard_encrypt_history_files);
         let mut editor = Editor::new(&reverted, Section::FileTray);
         editor.data.clipboard_capture_files = false;
         editor.data.clipboard_hotkey = "Alt+F9".into();
@@ -203,6 +209,8 @@ mod tests {
         monitor.configure(&restored);
         assert!(!monitor.enabled());
         assert_eq!(restored.clipboard_capture_delay, 700);
+        assert_eq!(restored.clipboard_retention_days, 60);
+        assert!(restored.clipboard_encrypt_history_files);
         assert_eq!(restored.clipboard_hotkey, "Alt+F9");
         assert!(restored.clipboard_auto_delete_sensitive);
         drop(writer);

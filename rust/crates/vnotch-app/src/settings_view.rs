@@ -506,6 +506,10 @@ mod tests {
                 .iter()
                 .any(|(_, a)| matches!(a, Action::Slider(Slider::Delay)))
         );
+        assert!(
+            view.find_hit(|action| matches!(action, Action::Slider(Slider::RetentionDays)))
+                .is_some()
+        );
         editor.data.clipboard_capture_files = true;
         view.draw(&editor)?;
         assert!(

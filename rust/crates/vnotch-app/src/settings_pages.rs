@@ -285,6 +285,10 @@ fn rows(section: Section) -> &'static [Row] {
                 "settings.trayDeleteSensitive",
                 flag!(clipboard_auto_delete_sensitive),
             ),
+            (
+                "settings.trayEncryptFiles",
+                flag!(clipboard_encrypt_history_files),
+            ),
         ],
         Section::AiUsage => &[
             ("aiUsage.showCodex", flag!(ai_usage_show_codex)),
@@ -3586,7 +3590,7 @@ impl Ui<'_> {
             | Slider::DarkOverlay => "%",
             Slider::IdleDelay | Slider::NotificationDuration => " s",
             Slider::Delay | Slider::Hover => " ms",
-            Slider::Fps | Slider::AiSpeed => "",
+            Slider::Fps | Slider::AiSpeed | Slider::RetentionDays => "",
             _ => " px",
         };
         self.text(key, x + 2.0, y + 11.0, 722.0 - x, 14.0, TEXT)?;
@@ -4350,13 +4354,9 @@ impl Ui<'_> {
         )?;
         let first_y = start + 91.0 + lines;
         let mut y = first_y;
-        let mut joints = [0.0; 5];
-        for (i, slot) in joints.iter_mut().take(4).enumerate() {
-            *slot = first_y + 48.0 * f64::from(u32::try_from(i).unwrap_or(0));
-        }
-        joints[4] = first_y + 48.0 * 4.0 - 8.0;
-        self.tree_trunk(262.0, first_y - 22.0, &joints);
+        let mut joints = [0.0; 7];
         for (idx, &(key, field)) in rows(Section::FileTray).iter().enumerate() {
+            joints[idx] = y;
             self.flag(key, 282.0, y, field)?;
             if idx < 3 {
                 self.draw_new_pill((742.0, y), idx + 1)?;
@@ -4372,6 +4372,16 @@ impl Ui<'_> {
             ui.draw_new_pill((733.2, top + 11.0), 4)?;
             Ok(h)
         })?;
-        Ok(top - start + height + 69.0)
+        let retention_top = top + height + 18.0;
+        let retention_height = self.slider(
+            Slider::RetentionDays,
+            "settings.trayRetentionDays",
+            282.0,
+            retention_top,
+        )?;
+        joints[5] = top + 10.0;
+        joints[6] = retention_top + 10.0;
+        self.tree_trunk(262.0, first_y - 22.0, &joints);
+        Ok(retention_top - start + retention_height + 69.0)
     }
 }

@@ -38,6 +38,13 @@ use zeroize::{Zeroize, Zeroizing};
 mod tests {
     use super::*;
 
+    fn sensitive_settings(enabled: bool) -> HistorySettings {
+        HistorySettings {
+            auto_delete_sensitive: enabled,
+            ..HistorySettings::default()
+        }
+    }
+
     #[test]
     fn masked_card_can_be_revealed_through_the_history_worker_then_removed() -> crate::Result<()> {
         use crate::tray::{Hit, Modifiers, Tray};
@@ -46,7 +53,7 @@ mod tests {
             EntryId::new_random()?.to_n_string()
         ));
         let mut tray = Tray::default();
-        let history = History::start_at(root.clone(), false, 0)?;
+        let history = History::start_at(root.clone(), HistorySettings::default(), 0)?;
         let sample = ClipboardCapture {
             text: "test card: 4111 1111 1111 1111".into(),
             ..Default::default()
@@ -116,7 +123,7 @@ mod tests {
             "vnotch-copy-{}",
             EntryId::new_random()?.to_n_string()
         ));
-        let history = History::start_at(root.clone(), false, 0)?;
+        let history = History::start_at(root.clone(), HistorySettings::default(), 0)?;
         let timeout = Duration::from_secs(5);
         let mut monitor = crate::tray_capture::Monitor::default();
         monitor.configure(&vnotch_core::settings::NotchSettings::default());
@@ -185,11 +192,24 @@ mod tests {
                 ..Default::default()
             }),
         };
-        assert!(save_snapshot(&mut store, &root, false, capture(revoked))?.is_none());
+        assert!(
+            save_snapshot(
+                &mut store,
+                &root,
+                HistorySettings::default(),
+                capture(revoked)
+            )?
+            .is_none()
+        );
         assert!(store.is_none());
         let ready = monitor.notice(4, false).unwrap();
         assert!(matches!(
-            save_snapshot(&mut store, &root, false, capture(ready))?,
+            save_snapshot(
+                &mut store,
+                &root,
+                HistorySettings::default(),
+                capture(ready)
+            )?,
             Some(Feedback::None)
         ));
         drop(store);
@@ -297,7 +317,7 @@ mod tests {
             "vnotch-expiry-{}",
             EntryId::new_random()?.to_n_string()
         ));
-        let mut store = open(root.clone())?;
+        let store = open(root.clone())?;
         let capture = ClipboardCapture {
             text: "test card: 4111 1111 1111 1111".into(),
             ..Default::default()
@@ -306,10 +326,10 @@ mod tests {
         assert!(entry.is_sensitive);
         let future = Win32Clock.utc_ticks() + 120 * 10_000_000;
         assert!(!store.retain_at(future, true)?);
-        store.configure(true)?;
-        store.configure(false)?;
+        store.configure(sensitive_settings(true))?;
+        store.configure(sensitive_settings(false))?;
         assert!(!store.retain_at(future, true)?);
-        store.configure(true)?;
+        store.configure(sensitive_settings(true))?;
         assert!(store.retain_at(future, true)?);
         assert!(!store.retain_at(future, true)?);
         drop(store);
@@ -319,13 +339,13 @@ mod tests {
 
     #[test]
     fn expiry_ticker_stays_unarmed_until_store_opens() -> super::super::Result<()> {
-        let (_tx, _changed, mut policy) = build_retention(true)?;
-        policy.configure(None, true);
-        assert!(policy.enabled && !policy.armed);
+        let (_tx, _changed, mut policy) = build_retention(sensitive_settings(true))?;
+        policy.configure(None, sensitive_settings(true))?;
+        assert!(policy.settings.auto_delete_sensitive && !policy.armed);
         policy.sync_expiry(true);
         assert!(policy.armed);
-        policy.configure(None, false);
-        assert!(!policy.enabled && !policy.armed);
+        policy.configure(None, HistorySettings::default())?;
+        assert!(!policy.settings.auto_delete_sensitive && !policy.armed);
         Ok(())
     }
 
@@ -335,8 +355,8 @@ mod tests {
             "vnotch-expiry-wake-{}",
             EntryId::new_random()?.to_n_string()
         ));
-        let mut store = open(root.clone())?;
-        store.configure(true)?;
+        let store = open(root.clone())?;
+        store.configure(sensitive_settings(true))?;
         let capture = ClipboardCapture {
             text: "test card: 4111 1111 1111 1111".into(),
             ..Default::default()
@@ -516,7 +536,7 @@ mod tests {
 
     #[test]
     fn bounded_history_channel_is_nonblocking_when_full() -> crate::Result<()> {
-        let (history, _inbox, _policy) = build_channels(0, false)?;
+        let (history, _inbox, _policy) = build_channels(0, HistorySettings::default())?;
         let make_req = |version| Request {
             version,
             search: SearchPageRequest::default(),
@@ -843,6 +863,34 @@ impl Drop for Payload {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HistorySettings {
+    pub auto_delete_sensitive: bool,
+    pub retention_days: i32,
+    pub encrypt_files: bool,
+}
+
+impl Default for HistorySettings {
+    fn default() -> Self {
+        Self {
+            auto_delete_sensitive: false,
+            retention_days: vnotch_core::clipboard::model::DEFAULT_RETENTION_DAYS,
+            encrypt_files: false,
+        }
+    }
+}
+
+impl HistorySettings {
+    fn policy(self) -> ClipboardPolicy {
+        ClipboardPolicy {
+            auto_delete_sensitive: self.auto_delete_sensitive,
+            retention_days: self.retention_days,
+            allow_network_artwork: false,
+            ..Default::default()
+        }
+    }
+}
+
 struct Store {
     host: ClipboardStoreHost,
     root: PathBuf,
@@ -852,12 +900,8 @@ struct Store {
 }
 
 impl Store {
-    fn configure(&mut self, enabled: bool) -> Result<(), VnCoreError> {
-        self.host.set_policy(ClipboardPolicy {
-            auto_delete_sensitive: enabled,
-            allow_network_artwork: false,
-            ..Default::default()
-        })
+    fn configure(&self, settings: HistorySettings) -> Result<(), VnCoreError> {
+        self.host.set_policy(settings.policy())
     }
 
     fn retain_at(&self, ticks: i64, sensitive_only: bool) -> Result<bool, VnCoreError> {
@@ -936,14 +980,19 @@ impl Drop for Store {
     }
 }
 
+#[cfg(any(test, feature = "frame-compare"))]
 fn open(root: PathBuf) -> Result<Store, VnCoreError> {
-    let policy = ClipboardPolicy {
-        allow_network_artwork: false,
-        ..Default::default()
-    };
+    open_with_settings(root, HistorySettings::default())
+}
+
+fn open_with_settings(root: PathBuf, settings: HistorySettings) -> Result<Store, VnCoreError> {
+    let host = ClipboardStoreHost::open(root.clone(), settings.policy(), false, 0)?;
+    if settings.encrypt_files {
+        host.set_history_encryption(true)?;
+    }
     let (release, released) = crossbeam_channel::unbounded();
     Ok(Store {
-        host: ClipboardStoreHost::open(root.clone(), policy, false, 0)?,
+        host,
         root,
         unlocked: false,
         release,
@@ -1490,16 +1539,16 @@ fn error_reply(version: u64, error: &VnCoreError) -> Reply {
 }
 
 struct Retention {
-    updates: Receiver<bool>,
+    updates: Receiver<HistorySettings>,
     changed: Arc<AtomicBool>,
     expiry: Receiver<std::time::Instant>,
-    enabled: bool,
+    settings: HistorySettings,
     armed: bool,
 }
 
 impl Retention {
     fn sync_expiry(&mut self, store_open: bool) {
-        let want = store_open && self.enabled;
+        let want = store_open && self.settings.auto_delete_sensitive;
         if self.armed == want {
             return;
         }
@@ -1511,16 +1560,21 @@ impl Retention {
         };
     }
 
-    fn configure(&mut self, store: Option<&mut Store>, enabled: bool) {
-        let store_open = store.is_some();
-        if let Some(s) = store
-            && let Err(error) = s.configure(enabled)
-        {
-            super::media::report(format_args!("Updating tray retention: {error}"));
-            return;
+    fn configure(
+        &mut self,
+        store: Option<&Store>,
+        settings: HistorySettings,
+    ) -> Result<(), VnCoreError> {
+        if let Some(active) = store {
+            active.configure(settings)?;
         }
-        self.enabled = enabled;
-        self.sync_expiry(store_open);
+        let encryption_changed = settings.encrypt_files != self.settings.encrypt_files;
+        self.settings = settings;
+        self.sync_expiry(store.is_some());
+        if encryption_changed && let Some(active) = store {
+            active.host.set_history_encryption(settings.encrypt_files)?;
+        }
+        Ok(())
     }
 }
 
@@ -1607,7 +1661,14 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
         crossbeam_channel::select_biased! {
             recv(policy.updates) -> msg => {
                 let Ok(value) = msg else { break };
-                policy.configure(store.as_mut(), value);
+                let days_changed = value.retention_days != policy.settings.retention_days;
+                if let Err(error) = policy.configure(store.as_ref(), value) {
+                    super::media::report(format_args!("Updating clipboard history: {error}"));
+                    inbox.notify(Ok(Some(Feedback::Message("clipboard.saveError"))));
+                }
+                if days_changed && policy.settings.retention_days == value.retention_days {
+                    retain(store.as_ref(), inbox, &policy.changed, false);
+                }
             }
             recv(hourly) -> _ => retain(store.as_ref(), inbox, &policy.changed, false),
             recv(policy.expiry) -> _ => retain(store.as_ref(), inbox, &policy.changed, true),
@@ -1615,7 +1676,7 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
                 let Ok(request) = msg else { break };
                 let version = request.version;
                 let was_open = store.is_some();
-                let reply = active_store(&mut store, root, policy.enabled)
+                let reply = active_store(&mut store, root, policy.settings)
                     .and_then(|s| execute(s, request))
                     .unwrap_or_else(|err| error_reply(version, &err));
                 if !was_open && store.is_some() {
@@ -1629,7 +1690,7 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
             recv(inbox.captures) -> msg => {
                 let Ok(capture) = msg else { break };
                 let was_open = store.is_some();
-                inbox.notify(save_snapshot(&mut store, root, policy.enabled, capture));
+                inbox.notify(save_snapshot(&mut store, root, policy.settings, capture));
                 if !was_open && store.is_some() {
                     policy.sync_expiry(true);
                 }
@@ -1681,27 +1742,26 @@ fn handle_drag_query(store: Option<&Store>, (ids, reply): DragQuery) {
 fn active_store<'a>(
     store: &'a mut Option<Store>,
     root: &Path,
-    enabled: bool,
+    settings: HistorySettings,
 ) -> Result<&'a mut Store, VnCoreError> {
     if let Some(active) = store {
         return Ok(active);
     }
-    let mut active = open(root.to_path_buf())?;
-    active.configure(enabled)?;
-    active.retain_at(Win32Clock.utc_ticks(), false)?;
+    // Initialization prunes immediately, so it must receive the committed duration.
+    let active = open_with_settings(root.to_path_buf(), settings)?;
     Ok(store.insert(active))
 }
 
 fn save_snapshot(
     store: &mut Option<Store>,
     root: &Path,
-    enabled: bool,
+    settings: HistorySettings,
     capture: Captured,
 ) -> Result<Option<Feedback>, VnCoreError> {
     if !capture.notice.valid() {
         return Ok(None);
     }
-    let active = active_store(store, root, enabled)?;
+    let active = active_store(store, root, settings)?;
     // Opening M08 may perform retention work while the user changes a filter.
     if !capture.notice.valid() {
         return Ok(None);
@@ -1731,7 +1791,7 @@ pub struct History {
     reader: Option<Reader>,
     snapshots: Sender<Captured>,
     events: Arc<EventQueue<Feedback>>,
-    settings: Sender<bool>,
+    settings: Sender<HistorySettings>,
     changed: Arc<AtomicBool>,
     hwnd: Arc<AtomicIsize>,
     wake: Arc<AtomicBool>,
@@ -1747,21 +1807,26 @@ impl Drop for History {
     }
 }
 
-fn build_retention(enabled: bool) -> super::Result<(Sender<bool>, Arc<AtomicBool>, Retention)> {
+fn build_retention(
+    initial: HistorySettings,
+) -> super::Result<(Sender<HistorySettings>, Arc<AtomicBool>, Retention)> {
     let (settings, updates) = crossbeam_channel::unbounded();
-    settings.send(enabled)?;
+    settings.send(initial)?;
     let changed = Arc::new(AtomicBool::new(false));
     let policy = Retention {
         updates,
         changed: changed.clone(),
         expiry: crossbeam_channel::never(),
-        enabled: false,
+        settings: HistorySettings::default(),
         armed: false,
     };
     Ok((settings, changed, policy))
 }
 
-fn build_channels(hwnd: isize, enabled: bool) -> super::Result<(History, Inbox, Retention)> {
+fn build_channels(
+    hwnd: isize,
+    initial: HistorySettings,
+) -> super::Result<(History, Inbox, Retention)> {
     let ((tx, requests), (replies, rx)) = (bounded::<Request>(32), bounded(32));
     let ((snapshots, captures), (thumbnail_tx, thumbnails)) = (bounded(8), bounded(16));
     let (drag_tx, drag) = bounded::<DragQuery>(2);
@@ -1778,7 +1843,7 @@ fn build_channels(hwnd: isize, enabled: bool) -> super::Result<(History, Inbox, 
         hwnd: Arc::clone(&hwnd_cell),
         wake: Arc::clone(&wake),
     };
-    let (settings, changed, policy) = build_retention(enabled)?;
+    let (settings, changed, policy) = build_retention(initial)?;
     let history = History {
         thumbnails: thumbnail_tx,
         reader: None,
@@ -1796,16 +1861,16 @@ fn build_channels(hwnd: isize, enabled: bool) -> super::Result<(History, Inbox, 
 }
 
 impl History {
-    pub fn start(enabled: bool, hwnd: isize) -> super::Result<Self> {
+    pub fn start(settings: HistorySettings, hwnd: isize) -> super::Result<Self> {
         let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Missing local app data")?)
             .join("V-Notch")
             .join("NativePreview")
             .join("Clipboard");
-        Self::start_at(root, enabled, hwnd)
+        Self::start_at(root, settings, hwnd)
     }
 
-    fn start_at(root: PathBuf, enabled: bool, hwnd: isize) -> super::Result<Self> {
-        let (history, inbox, policy) = build_channels(hwnd, enabled)?;
+    fn start_at(root: PathBuf, settings: HistorySettings, hwnd: isize) -> super::Result<Self> {
+        let (history, inbox, policy) = build_channels(hwnd, settings)?;
         thread::Builder::new()
             .name("MainView.Clipboard".into())
             .stack_size(1024 * 1024)
@@ -1836,8 +1901,8 @@ impl History {
         self.events.drain_into(output, 8);
     }
 
-    pub fn configure(&self, enabled: bool) {
-        if self.settings.send(enabled).is_err() {
+    pub fn configure(&self, settings: HistorySettings) {
+        if self.settings.send(settings).is_err() {
             super::media::report(format_args!("Tray worker stopped during settings update"));
         }
     }

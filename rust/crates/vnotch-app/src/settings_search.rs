@@ -646,6 +646,8 @@ impl Index {
                 }
                 append_translations(&mut title, locale, "settings.trayCaptureDelay");
                 append_translations(&mut description, locale, "settings.trayCaptureDelay.hint");
+                append_translations(&mut title, locale, "settings.trayRetentionDays");
+                append_translations(&mut description, locale, "settings.trayRetentionDays.hint");
             }
             Control::Tabs => {
                 for key in [
@@ -1151,14 +1153,7 @@ impl Ui<'_> {
                 Control::Languages => 115.0,
                 Control::Subtitles => 202.0 + hint,
                 Control::Tabs => 414.0 + hint,
-                Control::Tray => {
-                    let delay = self.wrap_lines(
-                        &self.locale.get("settings.trayCaptureDelay.hint"),
-                        width - 30.0,
-                        12.0,
-                    )?;
-                    353.0 + hint + f64::from(u32::try_from(delay.len())?) * 18.0
-                }
+                Control::Tray => self.measure_group(width, |ui| ui.tray(0.0))?,
                 Control::Skin => {
                     let warning = self.locale.get("settings.skin.warning");
                     let lines = self.canvas.font.private_lines(&warning, 12.0, width)?;

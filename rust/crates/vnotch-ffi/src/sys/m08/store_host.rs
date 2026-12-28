@@ -246,6 +246,14 @@ impl ClipboardStoreHost {
         })
     }
 
+    /// Applies encryption to local history files on the serialized store writer.
+    ///
+    /// # Errors
+    /// Returns the writer or migration error if protection could not be applied.
+    pub fn set_history_encryption(&self, enabled: bool) -> Result<(), VnCoreError> {
+        self.run_write(move |store| store.set_history_encryption(enabled))
+    }
+
     /// Updates runtime clipboard policy knobs including `allow_network_artwork`.
     ///
     /// # Errors

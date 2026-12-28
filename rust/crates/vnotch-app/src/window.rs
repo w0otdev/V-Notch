@@ -5527,7 +5527,9 @@ impl Preview {
             Duration::from_millis(100)
         } else if self.workers.system.is_some() {
             Duration::from_millis(250)
-        } else if self.usage_visible() || self.clipboard.active && self.clipboard.auto_delete {
+        } else if self.usage_visible()
+            || self.clipboard.active && self.clipboard.history_settings.auto_delete_sensitive
+        {
             Duration::from_secs(1)
         } else {
             Duration::ZERO

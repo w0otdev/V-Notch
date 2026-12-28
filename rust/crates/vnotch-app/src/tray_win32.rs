@@ -5,7 +5,7 @@ use crate::tray::{
     CategoryPress, CategorySlotGeom, Hit, MenuNavKey, Modifiers, Overlay, TextMove, Tray,
 };
 use crate::tray_capture::{Attempt, Kind, Monitor, Policy};
-use crate::tray_store::{Command, DropPayload, Feedback, History, Payload};
+use crate::tray_store::{Command, DropPayload, Feedback, History, HistorySettings, Payload};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -2140,7 +2140,7 @@ impl OleDropSession {
 #[derive(Default)]
 pub(super) struct Session {
     pub(super) active: bool,
-    pub(super) auto_delete: bool,
+    pub(super) history_settings: HistorySettings,
     pub(super) shortcut: crate::tray_hotkey::Registration,
     focused: bool,
     history: Option<History>,
@@ -2185,11 +2185,15 @@ impl Session {
                 }
             }
         }
-        let enabled = data.clipboard_auto_delete_sensitive;
-        if self.auto_delete != enabled {
-            self.auto_delete = enabled;
+        let settings = HistorySettings {
+            auto_delete_sensitive: data.clipboard_auto_delete_sensitive,
+            retention_days: data.clipboard_retention_days,
+            encrypt_files: data.clipboard_encrypt_history_files,
+        };
+        if self.history_settings != settings {
+            self.history_settings = settings;
             if let Some(worker) = &self.history {
-                worker.configure(enabled);
+                worker.configure(settings);
             }
         }
     }
@@ -2199,7 +2203,7 @@ impl Session {
             Some(ref mut worker) => Ok(worker),
             None => Ok(self
                 .history
-                .insert(History::start(self.auto_delete, hwnd as isize)?)),
+                .insert(History::start(self.history_settings, hwnd as isize)?)),
         }
     }
 
