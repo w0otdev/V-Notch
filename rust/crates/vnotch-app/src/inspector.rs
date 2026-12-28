@@ -19,9 +19,9 @@ use vnotch_rust::sys::m03::perf::PerfMonitorHost;
 use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, HTCAPTION, MSG, SW_SHOWNOACTIVATE, SendMessageW, SetTimer,
-    ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_NCLBUTTONDOWN, WM_TIMER,
+    DestroyWindow, DispatchMessageW, HTCAPTION, KillTimer, MSG, SW_HIDE, SW_SHOWNOACTIVATE,
+    SendMessageW, SetTimer, ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_TIMER,
 };
 
 #[cfg(test)]
@@ -120,6 +120,31 @@ mod tests {
         })();
         // SAFETY: This test owns the popup and never makes it visible.
         unsafe { DestroyWindow(hwnd) };
+        result
+    }
+
+    #[test]
+    fn inspector_hides_and_restores_with_app_visibility() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        let owner = settings_win32::create_popup(std::ptr::null_mut(), POINT::default(), true)?;
+        let result = (|| -> Result<()> {
+            let mut inspector = Inspector::new(owner, &NotchSettings::default(), true)?;
+            // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
+            assert!(inspector.hidden && unsafe { IsWindowVisible(inspector.hwnd) == 0 });
+            inspector.set_hidden(false);
+            // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
+            assert!(!inspector.hidden && unsafe { IsWindowVisible(inspector.hwnd) != 0 });
+            inspector.pressed = Some(Action::Logs);
+            inspector.state.menu = Some(Menu::Filter);
+            inspector.set_hidden(true);
+            assert!(inspector.hidden && inspector.pressed.is_none());
+            assert!(inspector.state.menu.is_none() && !inspector.active_at(POINT { x: 20, y: 20 }));
+            // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
+            assert_eq!(unsafe { IsWindowVisible(inspector.hwnd) }, 0);
+            Ok(())
+        })();
+        // SAFETY: This test owns the temporary owner popup.
+        unsafe { DestroyWindow(owner) };
         result
     }
 
@@ -1336,6 +1361,7 @@ impl GlassMeter {
 pub(super) struct Inspector {
     glass: GlassMeter,
     pub(super) hwnd: HWND,
+    hidden: bool,
     surface: Surface<Panel>,
     state: State,
     monitor: Option<Arc<PerfMonitorHost>>,
@@ -1358,14 +1384,26 @@ impl Inspector {
         self.glass.add(started.elapsed().as_secs_f64() * 1000.0);
     }
 
-    fn resources(hwnd: HWND, data: &NotchSettings) -> Result<(Surface<Panel>, Worker)> {
+    fn resources(
+        hwnd: HWND,
+        data: &NotchSettings,
+        hidden: bool,
+    ) -> Result<(Surface<Panel>, Worker)> {
         let surface = Self::allocate(hwnd, false, [false; 4], &data.language)?;
         let worker = Worker::start()?;
         // SAFETY: This freshly created popup owns the timer.
-        if unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
+        if !hidden && unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         Ok((surface, worker))
+    }
+
+    fn default_origin(owner: HWND) -> Result<POINT> {
+        let work = settings_win32::monitor_work(settings_win32::bounds(owner)?)?;
+        Ok(POINT {
+            x: work.left + 12,
+            y: work.top + 12,
+        })
     }
 
     fn initial_position(data: &NotchSettings, scale: f64, origin: POINT) -> POINT {
@@ -1378,20 +1416,17 @@ impl Inspector {
         }
     }
 
-    fn new(owner: HWND, data: &NotchSettings) -> Result<Self> {
-        let work = settings_win32::monitor_work(settings_win32::bounds(owner)?)?;
-        let origin = POINT {
-            x: work.left + 12,
-            y: work.top + 12,
-        };
+    fn new(owner: HWND, data: &NotchSettings, hidden: bool) -> Result<Self> {
+        let origin = Self::default_origin(owner)?;
         let hwnd = settings_win32::create_popup(owner, origin, true)?;
-        let (surface, worker) = Self::resources(hwnd, data).inspect_err(|_| {
+        let (surface, worker) = Self::resources(hwnd, data, hidden).inspect_err(|_| {
             // SAFETY: Ownership has not yet been transferred to Inspector.
             unsafe { DestroyWindow(hwnd) };
         })?;
         let mut inspector = Self {
             glass: GlassMeter::default(),
             hwnd,
+            hidden,
             surface,
             worker,
             monitor: None,
@@ -1404,9 +1439,75 @@ impl Inspector {
         let position = Self::initial_position(data, inspector.surface.scale, origin);
         inspector.paint(position)?;
         super::apply_visibility(hwnd, data.invisible_mode);
-        // SAFETY: A visible, non-activating tool window is owned by the main popup.
-        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        if !hidden {
+            // SAFETY: A visible, non-activating tool window is owned by the main popup.
+            unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
         Ok(inspector)
+    }
+
+    fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        self.pressed = None;
+        self.state.menu = None;
+        if hidden {
+            // SAFETY: `self.hwnd` and timer ID 1 belong to this UI thread.
+            unsafe {
+                KillTimer(self.hwnd, 1);
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+            return;
+        }
+        self.glass = GlassMeter::default();
+        self.frames = 0;
+        self.sampled = Instant::now();
+        let _ = self.repaint();
+        // SAFETY: `self.hwnd` belongs to this UI thread; reveal without stealing focus.
+        unsafe {
+            let _ = SetTimer(self.hwnd, 1, 500, None);
+            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn sync_settings(&mut self, data: &NotchSettings, hidden: bool) {
+        self.surface.renderer.locale.set_language(&data.language);
+        self.state.flags.set(
+            Flags::GLASS_MODE,
+            data.notch_style.eq_ignore_ascii_case("liquidglass"),
+        );
+        self.state
+            .flags
+            .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
+        super::apply_visibility(self.hwnd, data.invisible_mode);
+        self.set_hidden(hidden);
+        if !self.hidden {
+            let _ = self.repaint();
+        }
+    }
+
+    fn active_at(&self, point: POINT) -> bool {
+        !self.hidden
+            && (self.pressed.is_some()
+                || self.state.menu.is_some()
+                || settings_win32::bounds(self.hwnd).is_ok_and(|r| {
+                    point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
+                }))
+    }
+
+    fn reposition(&mut self, language: &str) -> Result<()> {
+        self.surface = Self::allocate(
+            self.hwnd,
+            self.state.flags.has(Flags::LOGS),
+            self.state.collapsed,
+            language,
+        )?;
+        if !self.hidden {
+            self.repaint()?;
+        }
+        Ok(())
     }
 
     fn allocate(
@@ -1608,6 +1709,7 @@ fn open_data_dir(owner: HWND) {
 impl Preview {
     pub(super) fn sync_inspector(&mut self) {
         let data = &self.view.settings;
+        let hidden = self.visibility.hidden();
         if !self.probe {
             set_runtime_log_enabled(data.enable_diagnostic_logging);
         }
@@ -1616,41 +1718,40 @@ impl Preview {
             self.view.preview_music = false;
             let _ = self.refresh_motion();
         } else if let Some(inspector) = &mut self.panels.inspector {
-            inspector
-                .surface
-                .renderer
-                .locale
-                .set_language(&data.language);
-            inspector.state.flags.set(
-                Flags::GLASS_MODE,
-                data.notch_style.eq_ignore_ascii_case("liquidglass"),
-            );
-            inspector
-                .state
-                .flags
-                .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
-            super::apply_visibility(inspector.hwnd, data.invisible_mode);
-            let _ = inspector.repaint();
+            inspector.sync_settings(data, hidden);
         } else {
-            match Inspector::new(self.hwnd, data) {
+            match Inspector::new(self.hwnd, data, hidden) {
                 Ok(inspector) => self.panels.inspector = Some(inspector),
                 Err(error) => crate::media::report(format_args!("Opening inspector: {error}")),
             }
         }
     }
 
+    pub(super) fn set_inspector_hidden(&mut self, hidden: bool) {
+        if let Some(inspector) = &mut self.panels.inspector {
+            inspector.set_hidden(hidden);
+        }
+    }
+
+    pub(super) fn inspector_active_at(&self, point: POINT) -> bool {
+        self.panels
+            .inspector
+            .as_ref()
+            .is_some_and(|i| i.active_at(point))
+    }
+
     pub(super) fn inspector_locked(&self) -> bool {
         self.panels
             .inspector
             .as_ref()
-            .is_some_and(|i| i.state.flags.has(Flags::LOCKED))
+            .is_some_and(|i| !i.hidden && i.state.flags.has(Flags::LOCKED))
     }
 
     pub(super) fn inspector_drag(&self) -> bool {
         self.panels
             .inspector
             .as_ref()
-            .is_some_and(|i| i.state.flags.has(Flags::DRAGGABLE))
+            .is_some_and(|i| !i.hidden && i.state.flags.has(Flags::DRAGGABLE))
     }
 
     pub(super) fn inspector_reduced_motion(&self) -> bool {
@@ -1661,7 +1762,9 @@ impl Preview {
     }
 
     pub(super) fn inspector_frame(&mut self) {
-        if let Some(inspector) = &mut self.panels.inspector {
+        if let Some(inspector) = &mut self.panels.inspector
+            && !inspector.hidden
+        {
             inspector.frames = inspector.frames.saturating_add(1);
         }
     }
@@ -1941,11 +2044,18 @@ impl Preview {
         let Some(inspector) = &mut self.panels.inspector else {
             return Ok(None);
         };
-        let hwnd = inspector.hwnd;
-        if hwnd != msg.hwnd {
+        if inspector.hwnd != msg.hwnd {
             return Ok(None);
         }
-        let language = &self.view.settings.language;
+        if msg.message == super::REPOSITION {
+            inspector.reposition(&self.view.settings.language)?;
+            return Ok(Some(false));
+        }
+        if inspector.hidden {
+            // SAFETY: Only non-interactive messages targeting the hidden owned HWND reach here.
+            unsafe { DispatchMessageW(msg) };
+            return Ok(Some(false));
+        }
         match msg.message {
             WM_CLOSE | settings_win32::CANCEL => {
                 self.inspector_change(None, true)?;
@@ -1958,14 +2068,6 @@ impl Preview {
                 }
             }
             WM_TIMER if msg.wParam == 1 => inspector.refresh(self.clock.refresh.cast_signed())?,
-            super::REPOSITION => {
-                inspector.surface = Inspector::allocate(
-                    hwnd,
-                    inspector.state.flags.has(Flags::LOGS),
-                    inspector.state.collapsed,
-                    language,
-                )?;
-            }
             _ => return self.route_inspector(msg, now),
         }
         inspector.repaint()?;

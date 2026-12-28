@@ -543,6 +543,7 @@ impl Preview {
                 self.view.settings.hover_zone_margin,
                 point,
             )
+            && !self.inspector_active_at(point)
     }
 
     pub(super) fn check_visibility(&mut self, now_ms: i64) -> io::Result<bool> {
@@ -598,26 +599,32 @@ impl Preview {
         changed
     }
 
+    fn pause_lyrics_for_hide(&mut self) {
+        if let Some(player) = &self.workers.player
+            && !self.probe
+        {
+            player.sync_lyrics(
+                &mut self.view.playback,
+                crate::lyrics::Presentation {
+                    expanded: false,
+                    reduced: self.reduced_motion,
+                },
+            );
+        }
+    }
+
     fn sync_visibility(&mut self, hidden: bool) -> bool {
-        if self.visibility.hidden() == hidden {
+        let is_hidden = self.visibility.hidden();
+        if is_hidden == hidden {
             return false;
         }
         self.hover_due = None;
         self.view.hovered = false;
+        self.set_inspector_hidden(is_hidden);
         let animate = !self.probe && !self.reduced_motion;
-        if self.visibility.hidden() {
+        if is_hidden {
             self.cancel_gesture();
-            if let Some(player) = &self.workers.player
-                && !self.probe
-            {
-                player.sync_lyrics(
-                    &mut self.view.playback,
-                    crate::lyrics::Presentation {
-                        expanded: false,
-                        reduced: self.reduced_motion,
-                    },
-                );
-            }
+            self.pause_lyrics_for_hide();
             if self.visibility.begin_hide(self.panels.last_now, animate) {
                 self.pause_glass();
                 // SAFETY: UI-thread popup; instant hide when probe or reduced motion.
@@ -629,8 +636,7 @@ impl Preview {
             unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         }
         if !self.probe {
-            self.desktop_layer
-                .sync_shell_timer(self.hwnd, !self.visibility.hidden());
+            self.desktop_layer.sync_shell_timer(self.hwnd, !is_hidden);
         }
         true
     }
