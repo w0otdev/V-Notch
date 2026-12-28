@@ -2223,19 +2223,17 @@ impl Session {
         if self.listener.is_none() {
             return false;
         }
-        if !self.monitor.enabled() {
-            return true;
-        }
         let sequence = sequence_number();
         let own = owner_pid(platform::get_clipboard_owner()) == std::process::id();
-        if let Some(notice) = self.monitor.notice(sequence, own)
+        let (changed, notice) = self.monitor.observe(sequence, own);
+        if let Some(notice) = notice
             && let Err(err) = self
                 .worker(hwnd)
                 .and_then(|worker| Ok(worker.capture(notice)?))
         {
             crate::media::report(format_args!("Starting clipboard reader: {err}"));
         }
-        true
+        changed
     }
 
     fn expired(&self) -> bool {

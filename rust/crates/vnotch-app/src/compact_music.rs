@@ -84,6 +84,31 @@ mod tests {
     }
 
     #[test]
+    fn rapid_duplicate_clipboard_updates_coalesce_into_a_single_peek() -> crate::Result<()> {
+        let mut view = MainView::new(Layout {
+            widget: false,
+            island: true,
+        })?;
+        view.music.update(
+            &MediaSnapshot {
+                track: "One".into(),
+                is_playing: true,
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert!(view.clipboard_peek(1000.0));
+        assert!(!view.clipboard_peek(1050.0));
+        assert!(!view.clipboard_peek(1250.0));
+        view.frame(1500.0);
+        assert_eq!(view.music.peek_deadline(), Some(2600.0));
+        assert!(view.clipboard_peek(1500.0));
+        view.frame(2000.0);
+        assert_eq!(view.music.peek_deadline(), Some(3100.0));
+        Ok(())
+    }
+
+    #[test]
     fn playback_morph_reverses_from_its_live_value_and_releases_after_resume() -> crate::Result<()>
     {
         let mut view = MainView::new(Layout {
@@ -722,6 +747,7 @@ impl Pose {
 
 const REVERT_MS: f64 = 1600.0;
 const BOUNCE_MS: f64 = 500.0;
+const PEEK_COALESCE_MS: f64 = 300.0;
 const HOVER_LEAVE_DEBOUNCE_MS: f64 = 140.0;
 const HOVER_ENTER_MS: f64 = 500.0;
 const HOVER_LEAVE_MS: f64 = 350.0;
@@ -1254,6 +1280,14 @@ impl MainView {
 
     pub fn clipboard_peek(&mut self, now: f64) -> bool {
         if !self.accepts_device(vnotch_core::platform::CompactPillSlot::Clipboard, now) {
+            return false;
+        }
+        if self
+            .music
+            .peek
+            .as_ref()
+            .is_some_and(|peek| now >= peek.started && now - peek.started < PEEK_COALESCE_MS)
+        {
             return false;
         }
         self.music.transport.advance(now, self.music.copied_until());
