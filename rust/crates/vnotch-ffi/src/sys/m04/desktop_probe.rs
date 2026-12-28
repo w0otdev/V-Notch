@@ -587,7 +587,37 @@ fn intersect_rect(first: RECT, second: RECT) -> RECT {
     }
 }
 
-fn probe_shell_bar_class(window: HWND, notch_rect: RECT, class: *const u16) -> ShellBarProbe {
+const fn has_non_empty_rect(r: RECT) -> bool {
+    r.right > r.left && r.bottom > r.top
+}
+
+fn resolve_notch_probe_rect(window: HWND, notch_rect: RECT) -> Option<(RECT, bool)> {
+    // SAFETY: `IsWindow` safely validates arbitrary HWND values.
+    if unsafe { IsWindow(window) } == 0 {
+        return None;
+    }
+    if has_non_empty_rect(notch_rect) {
+        return Some((notch_rect, true));
+    }
+    let mut host_rect = empty_rect();
+    // SAFETY: `host_rect` is a valid stack out-parameter for validated `window`.
+    (unsafe { GetWindowRect(window, &raw mut host_rect) != 0 } && has_non_empty_rect(host_rect))
+        .then_some((host_rect, false))
+}
+
+fn shell_bar_obscure_probe_rect(notch_rect: RECT, bar_rect: RECT, exact_notch_rect: bool) -> RECT {
+    if exact_notch_rect {
+        notch_rect
+    } else {
+        intersect_rect(notch_rect, bar_rect)
+    }
+}
+
+fn probe_shell_bar_class(
+    window: HWND,
+    (notch_rect, exact_notch_rect): (RECT, bool),
+    class: *const u16,
+) -> ShellBarProbe {
     let mut status = ShellBarProbe::NoOverlap;
     // SAFETY: `class` is a static NUL-terminated UTF-16 string.
     let mut taskbar = unsafe { FindWindowExW(null_mut(), null_mut(), class, null()) };
@@ -601,10 +631,10 @@ fn probe_shell_bar_class(window: HWND, notch_rect: RECT, class: *const u16) -> S
         };
         if visible && rects_intersect(notch_rect, bar_rect) && !is_window_cloaked(taskbar) {
             status = ShellBarProbe::Unobscured;
-            // Only probe the shell bar strip. The host has transparent padding
-            // below it, which can overlap maximized apps without covering the notch.
-            let overlap = intersect_rect(notch_rect, bar_rect);
-            if desktop_edge_probe_notch_rect_obscured(window as isize, overlap) {
+            // Exact visible notch bounds probe the whole notch (including below thin top
+            // bars like `MyFinderApp`); padded host HWND rects clip to the shell bar strip.
+            let probe_rect = shell_bar_obscure_probe_rect(notch_rect, bar_rect, exact_notch_rect);
+            if desktop_edge_probe_notch_rect_obscured(window as isize, probe_rect) {
                 return ShellBarProbe::Obscured;
             }
         }
@@ -614,12 +644,10 @@ fn probe_shell_bar_class(window: HWND, notch_rect: RECT, class: *const u16) -> S
     status
 }
 
-fn should_keep_above_taskbar(window: HWND) -> bool {
-    let mut notch_rect = empty_rect();
-    // SAFETY: User32 validates the HWND; `notch_rect` is a valid stack out-parameter.
-    if unsafe { IsWindow(window) == 0 || GetWindowRect(window, &raw mut notch_rect) == 0 } {
+fn should_keep_above_taskbar(window: HWND, notch_rect: RECT) -> bool {
+    let Some(probe_spec) = resolve_notch_probe_rect(window, notch_rect) else {
         return false;
-    }
+    };
 
     let mut overlaps_taskbar = false;
     for class in [
@@ -627,7 +655,7 @@ fn should_keep_above_taskbar(window: HWND) -> bool {
         windows_sys::w!("Shell_SecondaryTrayWnd"),
         windows_sys::w!("MyFinderApp"),
     ] {
-        match probe_shell_bar_class(window, notch_rect, class) {
+        match probe_shell_bar_class(window, probe_spec, class) {
             ShellBarProbe::Obscured => return false,
             ShellBarProbe::Unobscured => overlaps_taskbar = true,
             ShellBarProbe::NoOverlap => {}
@@ -647,11 +675,11 @@ fn non_topmost_desktop_anchor(anchor: HWND) -> i64 {
     }
 }
 
-/// Places the notch above desktop surfaces, yielding only to overlapping application windows.
+/// Places the notch above desktop surfaces using explicit visible notch bounds when non-empty.
 #[must_use]
-pub fn get_desktop_layer_insert_after(window: i64) -> i64 {
+pub fn get_desktop_layer_insert_after_rect(window: i64, notch_rect: RECT) -> i64 {
     let target = isize::try_from(window).unwrap_or(0) as HWND;
-    if should_keep_above_taskbar(target) {
+    if should_keep_above_taskbar(target, notch_rect) {
         return HWND_TOPMOST_RAW as i64;
     }
     let host = get_cached_desktop_host();
@@ -668,14 +696,20 @@ pub fn get_desktop_layer_insert_after(window: i64) -> i64 {
     non_topmost_desktop_anchor(prev)
 }
 
-/// Checks placement above the desktop or an unobscured taskbar occupying the notch strip.
+/// Places the notch above desktop surfaces, yielding only to overlapping application windows.
 #[must_use]
-pub fn is_window_directly_above_desktop(window: i64) -> (bool, i64) {
+pub fn get_desktop_layer_insert_after(window: i64) -> i64 {
+    get_desktop_layer_insert_after_rect(window, empty_rect())
+}
+
+/// Checks placement above the desktop or an unobscured taskbar using explicit visible notch bounds.
+#[must_use]
+pub fn is_window_directly_above_desktop_rect(window: i64, notch_rect: RECT) -> (bool, i64) {
     let target = isize::try_from(window).unwrap_or(0) as HWND;
     // SAFETY: User32 tolerates invalid HWNDs in style and sibling queries.
     let is_topmost =
         unsafe { GetWindowLongW(target, GWL_EXSTYLE) }.cast_unsigned() & WS_EX_TOPMOST != 0;
-    if should_keep_above_taskbar(target) {
+    if should_keep_above_taskbar(target, notch_rect) {
         // SAFETY: `GetWindow` reads the sibling above the validated notch HWND.
         let is_above = is_topmost && unsafe { GetWindow(target, GW_HWNDPREV) }.is_null();
         return (is_above, HWND_TOPMOST_RAW as i64);
@@ -695,6 +729,12 @@ pub fn is_window_directly_above_desktop(window: i64) -> (bool, i64) {
         return (false, non_topmost_desktop_anchor(prev));
     }
     (false, non_topmost_desktop_anchor(anchor))
+}
+
+/// Checks placement above the desktop or an unobscured taskbar occupying the notch strip.
+#[must_use]
+pub fn is_window_directly_above_desktop(window: i64) -> (bool, i64) {
+    is_window_directly_above_desktop_rect(window, empty_rect())
 }
 
 #[cfg(test)]
@@ -751,5 +791,38 @@ mod tests {
             (strip.left, strip.top, strip.right, strip.bottom),
             (800, 0, 1248, 24)
         );
+    }
+
+    const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    const fn rect_bounds(r: RECT) -> (i32, i32, i32, i32) {
+        (r.left, r.top, r.right, r.bottom)
+    }
+
+    #[test]
+    fn exact_notch_rect_detects_maximized_window_below_top_shell_bar() {
+        let bar = rect(0, 0, 2560, 30);
+        let maximized_app = rect(0, 30, 2560, 1440);
+        let compact_notch = rect(1142, 0, 1418, 48);
+        let island_notch = rect(1142, 10, 1418, 58);
+
+        let compact_probe = shell_bar_obscure_probe_rect(compact_notch, bar, true);
+        assert_eq!(rect_bounds(compact_probe), (1142, 0, 1418, 48));
+        assert!(rects_intersect(maximized_app, compact_probe));
+
+        let island_probe = shell_bar_obscure_probe_rect(island_notch, bar, true);
+        assert_eq!(rect_bounds(island_probe), (1142, 10, 1418, 58));
+        assert!(rects_intersect(maximized_app, island_probe));
+
+        let legacy_probe = shell_bar_obscure_probe_rect(compact_notch, bar, false);
+        assert_eq!(rect_bounds(legacy_probe), (1142, 0, 1418, 30));
+        assert!(!rects_intersect(maximized_app, legacy_probe));
     }
 }

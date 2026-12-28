@@ -13,8 +13,8 @@ use vnotch_core::platform::{
 };
 use vnotch_rust::events::{EventQueue, ShellEvent, WM_VNOTCH_WAKE};
 use vnotch_rust::sys::m04::desktop_probe::{
-    desktop_edge_probe_notch_rect_obscured, get_desktop_layer_insert_after,
-    invalidate_desktop_host_cache, is_window_directly_above_desktop,
+    desktop_edge_probe_notch_rect_obscured, get_desktop_layer_insert_after_rect,
+    invalidate_desktop_host_cache, is_window_directly_above_desktop_rect,
 };
 use vnotch_rust::sys::m04::hooks::{destroy_input_hook, install_foreground_hook};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
@@ -337,6 +337,30 @@ mod tests {
         let mut burst = BurstSchedule::default();
         assert_eq!(burst.arm(500, MYDOCKFINDER_BURST), Some(250));
         assert_eq!(burst.poll(750), (true, Some(3750)));
+    }
+
+    #[test]
+    fn desktop_above_shell_bar_reprobes_on_away_and_stops_once_demoted() {
+        let mut layer = Layer {
+            order: Order::Desktop,
+            above_shell_bar: true,
+            ..Default::default()
+        };
+        assert_eq!(layer.target(Activity::Away, 100.), None);
+        assert_eq!(layer.target(Activity::Away, 319.), None);
+        assert_eq!(layer.target(Activity::Away, 320.), Some(Order::Desktop));
+
+        layer.begin(Order::Desktop, true, 320.);
+        let pose = layer.pose(445.);
+        assert!(pose.0 > 0. && pose.0 < 1.);
+        assert_eq!(layer.target(Activity::Hold, 445.), None);
+        assert_eq!(layer.pose(445.), pose);
+        assert_eq!(layer.pose(795.), (1., 0.));
+        assert_eq!(layer.target(Activity::Promote, 800.), Some(Order::Top));
+
+        layer.above_shell_bar = false;
+        assert_eq!(layer.target(Activity::Away, 900.), None);
+        assert_eq!(layer.target(Activity::Away, 1200.), None);
     }
 }
 
@@ -858,10 +882,40 @@ impl Probe {
 #[derive(Default)]
 pub(super) struct Layer {
     order: Order,
+    above_shell_bar: bool,
     phase: Phase,
     probe: Option<Probe>,
     watchdog: ZOrderWatchdog,
     status_until: Option<Instant>,
+}
+
+fn place_window(hwnd: HWND, anchor: HWND) -> bool {
+    // SAFETY: Only the UI thread changes its own HWND. Keep focus, bounds
+    // and visibility, including an independently hidden fullscreen notch.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            anchor,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
+fn apply_desktop_placement(hwnd: HWND, rect: RECT) -> (bool, bool) {
+    let attempt = || {
+        let anchor = get_desktop_layer_insert_after_rect(hwnd as i64, rect) as HWND;
+        (place_window(hwnd, anchor), anchor == HWND_TOPMOST)
+    };
+    let first = attempt();
+    if first.0 {
+        return first;
+    }
+    invalidate_desktop_host_cache();
+    attempt()
 }
 
 impl Layer {
@@ -898,7 +952,10 @@ impl Layer {
     }
 
     pub(super) fn ensure_desktop(&mut self, hwnd: HWND) {
-        if self.order == Order::Desktop && !is_window_directly_above_desktop(hwnd as i64).0 {
+        if self.order == Order::Desktop
+            && !self.animating()
+            && !is_window_directly_above_desktop_rect(hwnd as i64, HIT_AREA.get()).0
+        {
             self.apply(hwnd, Order::Desktop);
         }
     }
@@ -931,8 +988,10 @@ impl Layer {
             {
                 return Some(Order::Top);
             }
-            self.phase = Phase::Rest;
-            return None;
+            if !self.above_shell_bar {
+                self.phase = Phase::Rest;
+                return None;
+            }
         }
         if matches!(self.phase, Phase::Reveal { .. }) {
             return None;
@@ -1017,39 +1076,37 @@ impl Layer {
     }
 
     fn apply(&mut self, hwnd: HWND, order: Order) {
-        let position = |anchor| {
-            // SAFETY: Only the UI thread changes its own HWND. Keep focus, bounds
-            // and visibility, including an independently hidden fullscreen notch.
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    anchor,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                ) != 0
-            }
-        };
-        let anchor = || get_desktop_layer_insert_after(hwnd as i64) as HWND;
-        let moved = match order {
-            Order::Top => position(HWND_TOPMOST),
-            Order::Desktop => {
-                position(anchor()) || {
-                    invalidate_desktop_host_cache();
-                    position(anchor())
-                }
-            }
+        let (moved, above_bar) = match order {
+            Order::Top => (place_window(hwnd, HWND_TOPMOST), false),
+            Order::Desktop => apply_desktop_placement(hwnd, HIT_AREA.get()),
         };
         if moved {
             self.order = order;
+            self.above_shell_bar = above_bar;
+            if order == Order::Desktop
+                && !above_bar
+                && matches!(
+                    self.phase,
+                    Phase::Delay(_) | Phase::Checking(Order::Desktop)
+                )
+            {
+                self.phase = Phase::Rest;
+                self.probe = None;
+            }
         } else {
             report(format_args!(
                 "Desktop placement: {}",
                 io::Error::last_os_error()
             ));
             self.phase = Phase::Restore;
+        }
+    }
+
+    fn apply_immediate(&mut self, hwnd: HWND, immediate: Order) {
+        if self.order == immediate {
+            self.ensure_desktop(hwnd);
+        } else {
+            self.apply(hwnd, immediate);
         }
     }
 
@@ -1092,7 +1149,7 @@ impl Layer {
                 ) == (rect.left, rect.top, rect.right, rect.bottom)
             {
                 if let Some(immediate) = self.begin(order, obscured && !reduced, now) {
-                    self.apply(hwnd, immediate);
+                    self.apply_immediate(hwnd, immediate);
                 }
                 return self.animating();
             }
@@ -1147,6 +1204,8 @@ impl Layer {
         self.probe = None;
         if self.order == Order::Desktop {
             self.apply(hwnd, Order::Top);
+        } else {
+            self.above_shell_bar = false;
         }
         redraw
     }
@@ -1310,6 +1369,21 @@ impl Preview {
         self.check_desktop_layer(now)
     }
 
+    fn sync_foreground_zorder(&mut self, fg_hwnd: i64, now_ms: i64) {
+        if self.visibility.hidden() || self.zorder_suspended() {
+            return;
+        }
+        if self.should_stay_on_desktop_layer() {
+            self.desktop_layer.ensure_desktop(self.hwnd);
+            return;
+        }
+        self.ensure_topmost(true, now_ms);
+        let spec = burst_spec_for_foreground(isize::try_from(fg_hwnd).unwrap_or(0) as HWND);
+        self.desktop_layer
+            .watchdog
+            .trigger_burst(self.hwnd, now_ms, spec);
+    }
+
     pub(super) fn refresh_foreground(&mut self, now_ms: i64) -> io::Result<bool> {
         let mut events = Vec::new();
         self.desktop_layer
@@ -1320,16 +1394,7 @@ impl Preview {
         let mut changed = false;
         if let Some(fg_hwnd) = batch.foreground_hwnd {
             changed = self.check_visibility(now_ms)?;
-            if !self.visibility.hidden()
-                && !self.should_stay_on_desktop_layer()
-                && !self.zorder_suspended()
-            {
-                self.ensure_topmost(true, now_ms);
-                let spec = burst_spec_for_foreground(isize::try_from(fg_hwnd).unwrap_or(0) as HWND);
-                self.desktop_layer
-                    .watchdog
-                    .trigger_burst(self.hwnd, now_ms, spec);
-            }
+            self.sync_foreground_zorder(fg_hwnd, now_ms);
         }
         if batch.topmost_obscured && self.enforce_shell_layer(now_ms) {
             self.desktop_layer
