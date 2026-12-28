@@ -199,14 +199,26 @@ impl AppSession {
         let app_version = self.app_version.clone();
 
         drop(rt.spawn_blocking(move || {
-            run_install_job_blocking(&InstallJobRun {
-                job_id,
-                options: &options,
-                cancel: &cancel,
-                stop_flag: &stop_flag,
-                app_version: &app_version,
-                queue: &queue,
-            });
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_install_job_blocking(&InstallJobRun {
+                    job_id,
+                    options: &options,
+                    cancel: &cancel,
+                    stop_flag: &stop_flag,
+                    app_version: &app_version,
+                    queue: &queue,
+                });
+            }))
+            .is_err();
+            if panicked {
+                push_install_outcome(
+                    job_id,
+                    Err(VnCoreError::Failure(
+                        "Installation task terminated unexpectedly.".to_owned(),
+                    )),
+                    &queue,
+                );
+            }
             let _ = jobs.lock().remove(&job_id);
         }));
         Ok(job_id)
@@ -291,7 +303,7 @@ fn forward_install_progress<'a>(
         if run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire) {
             combined_cancel.store(true, Ordering::Release);
         }
-        let _ = run.queue.push(AppSessionEvent::InstallProgress {
+        let _ = run.queue.push_latest(AppSessionEvent::InstallProgress {
             job_id: run.job_id,
             stage_code: progress.stage as u8,
             status_key: progress.status_key,
@@ -356,7 +368,8 @@ fn push_install_outcome(
             error: Some(err.to_string()),
         },
     };
-    let _ = queue.push(event);
+    // Evict superseded progress events if bounded capacity is full so InstallFinished is never lost.
+    let _ = queue.push_latest(event);
 }
 
 struct Win32InstallHost {
@@ -436,5 +449,40 @@ mod tests {
             Some("recovery")
         );
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn push_install_outcome_never_drops_terminal_event_when_queue_is_full() {
+        let queue = EventQueue::new(4, 0, WM_VNOTCH_WAKE);
+        for step in 1..=8_u32 {
+            let _ = queue.push_latest(AppSessionEvent::InstallProgress {
+                job_id: 7,
+                stage_code: 2,
+                status_key: "setup.install.installingFile",
+                detail: Some(format!("file-{step}")),
+                current_step: step,
+                total_steps: 8,
+                is_indeterminate: false,
+            });
+        }
+        push_install_outcome(
+            7,
+            Ok(SetupInstallOutcome {
+                install_directory: "C:\\V-Notch".into(),
+                installed_file_count: 8,
+                preserved_recovery_dir: None,
+            }),
+            &queue,
+        );
+        let mut drained = Vec::new();
+        queue.drain_into(&mut drained, 16);
+        assert!(matches!(
+            drained.last(),
+            Some(AppSessionEvent::InstallFinished {
+                job_id: 7,
+                succeeded: true,
+                ..
+            })
+        ));
     }
 }

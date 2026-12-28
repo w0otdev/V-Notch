@@ -105,6 +105,7 @@ Section "Install"
     StrCpy $WizardRunning 1
     GetDlgItem $2 $HWNDPARENT 2
     EnableWindow $2 0
+    HideWindow
     SetOutPath "$PLUGINSDIR"
     ExecWait '"$PLUGINSDIR\payload\${APP_EXE}" --setup --setup-source "$PLUGINSDIR\payload" --installer-path "$EXEPATH" $UpdateArguments' $0
     StrCpy $WizardRunning 0
