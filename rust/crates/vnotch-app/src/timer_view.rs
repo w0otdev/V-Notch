@@ -675,7 +675,10 @@ impl Canvas<'_> {
             self.glass_box(
                 [53.0 - rr, 265.0 - rr, rr * 2.0, rr * 2.0],
                 rr,
-                (0.20 - 0.08 * pose.reset_hover, 0.18 + 0.14 * pose.reset_hover),
+                (
+                    0.20 - 0.08 * pose.reset_hover,
+                    0.18 + 0.14 * pose.reset_hover,
+                ),
             );
             if pose.reset_hover > 0.001 {
                 let saved = self.target.opacity;

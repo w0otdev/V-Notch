@@ -2029,7 +2029,11 @@ impl UsageView {
                 if hover > 0.001 {
                     let saved = canvas.target.opacity;
                     canvas.target.opacity = saved * hover * (30.0 / 255.0);
-                    canvas.fill([bx + 1.0, by + 1.0, w - 2.0, h - 2.0], (8.0 * press - 1.0).max(0.0), WHITE);
+                    canvas.fill(
+                        [bx + 1.0, by + 1.0, w - 2.0, h - 2.0],
+                        (8.0 * press - 1.0).max(0.0),
+                        WHITE,
+                    );
                     canvas.target.opacity = saved;
                 }
             } else {

@@ -1633,7 +1633,11 @@ mod tests {
         pending.is_playing = false;
 
         assert_eq!(
-            host.classify_and_init_sync(&pending, (MediaPlatform::YouTube, &pending.title, true), t0),
+            host.classify_and_init_sync(
+                &pending,
+                (MediaPlatform::YouTube, &pending.title, true),
+                t0
+            ),
             (true, true)
         );
         assert_eq!(
@@ -1650,7 +1654,10 @@ mod tests {
             ),
             (true, false)
         );
-        assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t_live), None);
+        assert_eq!(
+            compute_reconcile_delay(&host.reconcile.lock(), t_live),
+            None
+        );
 
         let mut ready = mk_raw("chrome.exe|0", 1, 180, 0);
         ready.source_app_id = "chrome.exe".into();
