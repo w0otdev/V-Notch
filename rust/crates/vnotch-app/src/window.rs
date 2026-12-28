@@ -5063,6 +5063,41 @@ impl Preview {
         Ok(())
     }
 
+    pub(super) fn debug_trim_memory(&mut self) {
+        if let Some(tray) = &mut self.surface.renderer.tray {
+            tray.trim_cache();
+        }
+        if self.view.notification.is_none() {
+            self.surface.renderer.notice = None;
+            self.surface.renderer.quota = None;
+            notification_win32::trim_logo_cache();
+        }
+        if self.view.device.is_none() {
+            self.surface.renderer.device_panel = None;
+            self.surface.renderer.charge_panel = None;
+        }
+        self.clipboard.trim_idle();
+        self.display.trim_idle();
+        self.bluetooth.trim_idle();
+        crate::shell_icon_cache::trim_idle(24);
+        vnotch_rust::sys::memory::trim_working_set_debounced();
+    }
+
+    pub(super) fn debug_apply_view_settings(&mut self, now: f64) {
+        let data = self.view.settings.clone_clean();
+        let before_island = self.view.island;
+        self.view.load_settings(&data);
+        self.surface.renderer.configure(&data);
+        if !self.probe
+            && self.view.island != before_island
+            && self.view.target() == NotchView::Compact
+            && !self.view.running()
+        {
+            self.view.begin_island_morph(before_island, now);
+        }
+        let _ = self.refresh_motion();
+    }
+
     fn maybe_trim_compact(&mut self) {
         if self.view.target() != NotchView::Compact || self.view.running() || self.startup.is_some()
         {
@@ -5071,23 +5106,7 @@ impl Preview {
         }
         if !self.probe && !self.compact_trimmed {
             self.compact_trimmed = true;
-            if let Some(tray) = &mut self.surface.renderer.tray {
-                tray.trim_cache();
-            }
-            if self.view.notification.is_none() {
-                self.surface.renderer.notice = None;
-                self.surface.renderer.quota = None;
-                notification_win32::trim_logo_cache();
-            }
-            if self.view.device.is_none() {
-                self.surface.renderer.device_panel = None;
-                self.surface.renderer.charge_panel = None;
-            }
-            self.clipboard.trim_idle();
-            self.display.trim_idle();
-            self.bluetooth.trim_idle();
-            crate::shell_icon_cache::trim_idle(24);
-            vnotch_rust::sys::memory::trim_working_set_debounced();
+            self.debug_trim_memory();
         }
     }
 
@@ -7485,8 +7504,8 @@ impl Preview {
         battery
     }
 
-    fn refresh_motion(&mut self) -> bool {
-        let reduced = reduce_motion(&self.view);
+    pub(super) fn refresh_motion(&mut self) -> bool {
+        let reduced = reduce_motion(&self.view) || self.inspector_reduced_motion();
         let changed = self.reduced_motion != reduced;
         self.reduced_motion = reduced;
         self.view.set_reduced(reduced);

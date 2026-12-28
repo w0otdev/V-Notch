@@ -1031,7 +1031,12 @@ impl Preview {
             })
     }
 
-    fn present_notification(&mut self, item: &Message, now: f64, ms: i64) -> Result<bool> {
+    pub(super) fn present_notification(
+        &mut self,
+        item: &Message,
+        now: f64,
+        ms: i64,
+    ) -> Result<bool> {
         let area = self.notification_area();
         match self
             .surface
