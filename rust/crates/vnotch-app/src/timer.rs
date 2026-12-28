@@ -70,6 +70,29 @@ mod tests {
     }
 
     #[test]
+    fn ambient_preferences_persist_and_reload_from_prefs_dir() -> crate::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "vnotch-noise-prefs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut first = Timer::default();
+        first.load_preferences_from(dir.clone())?;
+        first.press(Control::Volume(0.75), 0)?;
+        first.press(Control::Sync, 0)?;
+        drop(first);
+
+        let mut reloaded = Timer::default();
+        reloaded.load_preferences_from(dir.clone())?;
+        assert!((reloaded.noise.volume - 0.75).abs() < 1e-4);
+        assert!(reloaded.noise.sync_with_timer);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
     fn timer_blur_commits_valid_edits_and_clears_invalid_ones() -> Result<(), VnCoreError> {
         let mut timer = Timer::default();
         timer.press_at(Control::Edit, (0.0, 0), false)?;
@@ -709,6 +732,7 @@ fn chip_x(kind: i32) -> f64 {
 pub struct Timer {
     countdown: CountdownEngine,
     session: Option<i64>,
+    prefs_dir: Option<PathBuf>,
     pub noise: NoiseSnapshot,
     pub held: Control,
     repeat_at: i64,
@@ -726,6 +750,7 @@ impl Default for Timer {
         Self {
             countdown: CountdownEngine::new(),
             session: None,
+            prefs_dir: None,
             noise: NoiseSnapshot {
                 playing_kind: -1,
                 failed_kind: -1,
@@ -755,24 +780,27 @@ impl Drop for Timer {
 }
 
 impl Timer {
-    // Read the same initial settings as WhiteNoiseService. Use a memory-only
-    // session so experimenting with the standalone UI cannot edit app settings.
     pub fn load_preferences(&mut self) -> super::Result<()> {
         let Some(root) = std::env::var_os("LOCALAPPDATA") else {
             return Ok(());
         };
-        let path = PathBuf::from(root).join("V-Notch/WhiteNoise/preferences.txt");
+        self.load_preferences_from(PathBuf::from(root).join("V-Notch/WhiteNoise"))
+    }
+
+    fn load_preferences_from(&mut self, dir: PathBuf) -> super::Result<()> {
+        let path = dir.join("preferences.txt");
         let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => {
                 return Err(io::Error::other(format!("Reading noise preferences: {err}")).into());
             }
         };
-        let prefs = NoisePreferences::parse(&text);
-        self.audio(3, 0, prefs.volume)?;
-        if self.noise.sync_with_timer != prefs.sync_with_timer {
-            self.audio(5, 0, 0.0)?;
+        self.prefs_dir = Some(dir);
+        if let Some(text) = text {
+            let prefs = NoisePreferences::parse(&text);
+            self.noise.volume = prefs.volume;
+            self.noise.sync_with_timer = prefs.sync_with_timer;
         }
         Ok(())
     }
@@ -1703,7 +1731,7 @@ impl Timer {
         let handle = if let Some(handle) = self.session {
             handle
         } else {
-            let handle = create_noise_session(None, None)?;
+            let handle = create_noise_session(self.prefs_dir.clone(), None)?;
             self.session = Some(handle);
             handle
         };

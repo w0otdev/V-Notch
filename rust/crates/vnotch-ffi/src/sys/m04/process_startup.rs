@@ -402,63 +402,83 @@ fn quoted_path(exe_path: &[u16]) -> Vec<u16> {
 
 const PREVIEW_VALUE: *const u16 = windows_sys::core::w!("V-Notch Native Preview");
 
-/// A snapshot for rolling back the preview's own startup preference.
-/// The installed application's entry belongs to the WPF process.
-pub struct PreviewStartup(Option<Vec<u16>>);
+fn read_run_value(name: *const u16) -> std::io::Result<Option<Vec<u16>>> {
+    let mut value = vec![0_u16; MAX_PATH_CHARS + 3];
+    let mut bytes = u32::try_from(size_of_val(value.as_slice())).map_err(std::io::Error::other)?;
+    // SAFETY: Both names are static UTF-16 strings. RegGetValueW receives
+    // the byte capacity of the buffer and ensures a terminated REG_SZ.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY_W.as_ptr(),
+            name,
+            RRF_RT_REG_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &raw mut bytes,
+        )
+    };
+    match status {
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        ERROR_SUCCESS => {
+            value.truncate(bytes as usize / size_of::<u16>());
+            Ok(Some(value))
+        }
+        error => Err(std::io::Error::from_raw_os_error(error.cast_signed())),
+    }
+}
+
+/// A snapshot for rolling back the application's HKCU Run startup preference.
+/// Manages the canonical `V-Notch` Run entry and retires any legacy `V-Notch Native Preview` entry.
+pub struct PreviewStartup {
+    canonical: Option<Vec<u16>>,
+    has_legacy: bool,
+}
 
 impl PreviewStartup {
     /// # Errors
-    /// Returns the registry error if Windows cannot read the preview entry.
+    /// Returns the registry error if Windows cannot read the startup entry.
     pub fn read() -> std::io::Result<Self> {
-        let mut value = vec![0_u16; MAX_PATH_CHARS + 3];
-        let mut bytes =
-            u32::try_from(size_of_val(value.as_slice())).map_err(std::io::Error::other)?;
-        // SAFETY: Both names are static UTF-16 strings. RegGetValueW receives
-        // the byte capacity of the buffer and ensures a terminated REG_SZ.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                RUN_SUBKEY_W.as_ptr(),
-                PREVIEW_VALUE,
-                RRF_RT_REG_SZ,
-                null_mut(),
-                value.as_mut_ptr().cast(),
-                &raw mut bytes,
-            )
-        };
-        match status {
-            ERROR_FILE_NOT_FOUND => Ok(Self(None)),
-            ERROR_SUCCESS => {
-                value.truncate(bytes as usize / size_of::<u16>());
-                Ok(Self(Some(value)))
-            }
-            error => Err(std::io::Error::from_raw_os_error(error.cast_signed())),
-        }
+        let canonical = read_run_value(APP_VALUE_W.as_ptr())?;
+        let has_legacy = read_run_value(PREVIEW_VALUE)?.is_some();
+        Ok(Self {
+            canonical,
+            has_legacy,
+        })
     }
 
-    /// Whether the native preview is registered to start at sign-in.
+    /// Whether V-Notch is registered to start at sign-in.
     #[must_use]
-    pub fn enabled(&self) -> bool {
-        self.0.is_some()
+    pub const fn enabled(&self) -> bool {
+        self.canonical.is_some() || self.has_legacy
     }
 
-    /// Set the preview to start the running executable, or restore the exact
-    /// previous command when a settings save fails.
+    /// Whether a legacy `V-Notch Native Preview` Run value still exists and needs cleanup.
+    #[must_use]
+    pub const fn has_legacy(&self) -> bool {
+        self.has_legacy
+    }
+
+    /// Set the canonical `V-Notch` Run entry to the running executable (or restore the previous
+    /// canonical command on rollback) and remove any legacy `V-Notch Native Preview` value.
     ///
     /// # Errors
-    /// Returns a path or registry error without changing the installed entry.
+    /// Returns a path or registry error if updating HKCU Run fails.
     pub fn set_enabled(&self, enable: bool) -> std::io::Result<()> {
         let path;
-        let command = if enable == self.enabled() {
-            self.0.as_deref()
-        } else if enable {
-            let exe = std::env::current_exe()?;
-            path = quoted_path(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
-            Some(path.as_slice())
+        let command = if enable {
+            if let Some(existing) = self.canonical.as_deref() {
+                Some(existing)
+            } else {
+                let exe = std::env::current_exe()?;
+                path = quoted_path(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
+                Some(path.as_slice())
+            }
         } else {
             None
         };
-        write_startup(true, command).map_err(std::io::Error::from_raw_os_error)
+        write_startup(false, command).map_err(std::io::Error::from_raw_os_error)?;
+        write_startup(true, None).map_err(std::io::Error::from_raw_os_error)
     }
 }
 

@@ -2,13 +2,15 @@
 use crate::canvas::{Target, WHITE};
 use crate::media::report;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use std::sync::Arc;
 use std::thread;
 use vnotch_core::audio::dsp::{BarFrameBuffers, BarFrameInput, bar_frame, compute_hashes_str};
 use vnotch_core::foundation::visualizer::{
     VisualizerMorphInput, VisualizerStepInput, check_bars_settled, visualizer_compute_morph_quads,
     visualizer_step_bars,
 };
-use vnotch_rust::sys::m07::{loopback, seqlock::AudioLevelsSnapshot};
+use vnotch_rust::events::{EventQueue, ShellEvent};
+use vnotch_rust::sys::m07::{loopback, mixer, seqlock::AudioLevelsSnapshot};
 use vnotch_rust::sys::m10::MediaSnapshot;
 
 #[cfg(test)]
@@ -98,6 +100,27 @@ mod tests {
         assert_eq!(blend_linear_white(dark, 0.0), dark);
         assert_eq!(blend_linear_white(dark, 1.0), WHITE);
     }
+
+    #[test]
+    fn default_device_notification_marks_system_default_capture_stale() {
+        let queue = Arc::new(EventQueue::new(4, 0, 0));
+        let (_tx, rx) = bounded(1);
+        let (lifetime, _stop) = bounded(0);
+        let capture = Capture {
+            device: String::new(),
+            ready: rx,
+            _lifetime: lifetime,
+            handle: None,
+            endpoint_events: Some(Arc::clone(&queue)),
+        };
+        assert!(!capture.default_device_changed());
+        assert!(
+            queue
+                .push(ShellEvent::AudioVolumeEndpointsChanged { flow: 0 })
+                .is_ok()
+        );
+        assert!(capture.default_device_changed());
+    }
 }
 
 fn fresh(snapshot: &AudioLevelsSnapshot, now: u64) -> bool {
@@ -111,6 +134,32 @@ struct Capture {
     ready: Receiver<i64>,
     _lifetime: Sender<()>,
     handle: Option<i64>,
+    endpoint_events: Option<Arc<EventQueue<ShellEvent>>>,
+}
+
+fn run_capture_worker(
+    id: &[u16],
+    send: &Sender<i64>,
+    stop: &Receiver<()>,
+    endpoint_events: Option<Arc<EventQueue<ShellEvent>>>,
+) {
+    let device = (!id.is_empty()).then_some(id);
+    let source = endpoint_events
+        .and_then(|queue| mixer::volume_source_create(false, Some(queue), None).ok());
+    match loopback::start_loopback(device, None, loopback::LegacyCallbacks::default()) {
+        Ok((handle, _, _)) => {
+            if send.send(handle).is_ok() {
+                let _ = stop.recv();
+            }
+            if !loopback::stop_loopback(handle) {
+                report(format_args!("Spectrum endpoint was already closed"));
+            }
+        }
+        Err((error, hr)) => report(format_args!("Spectrum startup: {error} ({hr})")),
+    }
+    if let Some(handle) = source {
+        let _ = mixer::volume_source_destroy(handle);
+    }
 }
 
 impl Capture {
@@ -118,31 +167,29 @@ impl Capture {
         let (send, ready) = bounded(1);
         let (lifetime, stop) = bounded(0);
         let id: Vec<_> = device.encode_utf16().collect();
+        let endpoint_events = device
+            .is_empty()
+            .then(|| Arc::new(EventQueue::new(4, 0, 0)));
+        let worker_events = endpoint_events.clone();
         // The worker owns the lease. A device change drops the sender even if
         // Windows is still activating the old endpoint on this thread.
         thread::Builder::new()
             .name("preview-spectrum".into())
             .stack_size(512 * 1024)
-            .spawn(move || {
-                let device = (!id.is_empty()).then_some(id.as_slice());
-                match loopback::start_loopback(device, None, loopback::LegacyCallbacks::default()) {
-                    Ok((handle, _, _)) => {
-                        if send.send(handle).is_ok() {
-                            let _ = stop.recv();
-                        }
-                        if !loopback::stop_loopback(handle) {
-                            report(format_args!("Spectrum endpoint was already closed"));
-                        }
-                    }
-                    Err((error, hr)) => report(format_args!("Spectrum startup: {error} ({hr})")),
-                }
-            })?;
+            .spawn(move || run_capture_worker(&id, &send, &stop, worker_events))?;
         Ok(Self {
             device: device.into(),
             ready,
             _lifetime: lifetime,
             handle: None,
+            endpoint_events,
         })
+    }
+
+    fn default_device_changed(&self) -> bool {
+        self.endpoint_events
+            .as_ref()
+            .is_some_and(|queue| queue.drain_latest().is_some())
     }
 
     fn read(&mut self) -> Option<AudioLevelsSnapshot> {
@@ -173,7 +220,7 @@ impl Spectrum {
         if self
             .capture
             .as_ref()
-            .is_some_and(|capture| capture.device != id)
+            .is_some_and(|capture| capture.device != id || capture.default_device_changed())
         {
             self.capture = None;
             self.retry = 0.0;

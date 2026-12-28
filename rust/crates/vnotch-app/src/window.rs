@@ -913,6 +913,50 @@ mod tests {
                 .iter()
                 .any(|p| p.exact_names.iter().any(|n| n == "spotlight-chats.enc.tmp"))
         );
+        let first_id = crate::translation_models::catalog()
+            .next()
+            .map_or("", |model| model.id);
+        assert!(!first_id.is_empty());
+        assert!(policies.iter().any(|p| {
+            p.root
+                .ends_with(&format!(r"NativePreview\Models\{first_id}"))
+                && p.exact_names
+                    .iter()
+                    .any(|n| n == "verified.txt.install.part")
+                && p.exact_names.iter().any(|n| n.ends_with(".install.part"))
+        }));
+    }
+
+    #[test]
+    fn silent_install_exit_code_matches_only_target_job_completion() {
+        use vnotch_rust::sys::app_session::AppSessionEvent;
+        let events = [
+            AppSessionEvent::PrewarmCompleted { language: None },
+            AppSessionEvent::InstallFinished {
+                job_id: 1,
+                succeeded: false,
+                outcome: None,
+                error: Some("other".into()),
+            },
+            AppSessionEvent::InstallFinished {
+                job_id: 2,
+                succeeded: true,
+                outcome: None,
+                error: None,
+            },
+        ];
+        assert_eq!(silent_install_exit_code(&events, 3), None);
+        assert_eq!(silent_install_exit_code(&events, 1), Some(1));
+        assert_eq!(silent_install_exit_code(&events, 2), Some(0));
+    }
+
+    #[test]
+    fn hover_due_stays_armed_while_transition_is_running() {
+        let mut due = Some((false, 500.0));
+        assert_eq!(take_ready_hover_due(&mut due, true), None);
+        assert_eq!(due, Some((false, 500.0)));
+        assert_eq!(take_ready_hover_due(&mut due, false), Some((false, 500.0)));
+        assert_eq!(due, None);
     }
 
     #[test]
@@ -2686,6 +2730,65 @@ fn confirm_download_source(data: &NotchSettings, url: &str, reduced: bool) -> bo
     confirm_integrity_alert(data, &locale, &message, reduced)
 }
 
+fn silent_install_exit_code(
+    events: &[vnotch_rust::sys::app_session::AppSessionEvent],
+    target_job: u64,
+) -> Option<i32> {
+    use vnotch_rust::sys::app_session::AppSessionEvent;
+    events.iter().find_map(|event| match event {
+        AppSessionEvent::InstallFinished {
+            job_id, succeeded, ..
+        } if *job_id == target_job => Some(i32::from(!*succeeded)),
+        _ => None,
+    })
+}
+
+fn run_setup_silent(source: String, language: String) -> Result<i32> {
+    use vnotch_core::setup::install::SetupInstallOptions;
+    use vnotch_rust::sys::app_session::AppSession;
+
+    let directory = vnotch_rust::sys::setup_reg::select_default_install_dir();
+    let start_with_windows = crate::setup_backend::utility(&serde_json::json!({
+        "operation": "initialStartup",
+        "path": directory,
+    }))
+    .ok()
+    .and_then(|v| v.as_bool())
+    .unwrap_or(true);
+    let handle = AppSession::create(0, 0, None)?;
+    let result = (|| -> Result<i32> {
+        let session = AppSession::acquire(handle).ok_or("Setup session unavailable")?;
+        let job_id = session.start_install_job(SetupInstallOptions {
+            source_directory: source,
+            install_directory: directory,
+            language,
+            start_with_windows,
+        })?;
+        let mut events = Vec::new();
+        loop {
+            events.clear();
+            let _ = session.drain_events(&mut events, 64);
+            if let Some(code) = silent_install_exit_code(&events, job_id) {
+                return Ok(code);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })();
+    let _ = AppSession::destroy(handle);
+    result
+}
+
+fn resolve_setup_source(cli_source: Option<String>, exe: &std::path::Path) -> Result<String> {
+    match cli_source {
+        Some(source) => Ok(source),
+        None => exe
+            .parent()
+            .and_then(std::path::Path::to_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "Missing setup directory".into()),
+    }
+}
+
 pub fn run_setup(
     cli: vnotch_core::setup::cli::CliParsedArgs,
     exe: &std::path::Path,
@@ -2694,30 +2797,28 @@ pub fn run_setup(
     use vnotch_core::setup::cli::CliMode;
 
     enable_monitor_dpi()?;
-    let data = crate::settings::setup_preferences().unwrap_or_else(|error| {
+    let mut data = crate::settings::setup_preferences().unwrap_or_else(|error| {
         crate::media::report(format_args!("Setup preferences: {error}"));
         NotchSettings::default()
     });
+    data.language = startup_locale().current_language();
     let installer = cli
         .installer_path
         .as_deref()
         .map_or(exe, std::path::Path::new);
     let reduced = system_reduces_motion();
-    if let (false, Some(url)) = check_download_origin(installer)
+    if !cli.is_silent
+        && let (false, Some(url)) = check_download_origin(installer)
         && !url.trim().is_empty()
         && confirm_download_source(&data, &url, reduced)
     {
         settings_win32::open_link(null_mut(), OFFICIAL_RELEASES_URL);
         return Ok(0);
     }
-    let source = match cli.setup_source {
-        Some(source) => source,
-        None => exe
-            .parent()
-            .and_then(std::path::Path::to_str)
-            .ok_or("Missing setup directory")?
-            .to_owned(),
-    };
+    let source = resolve_setup_source(cli.setup_source, exe)?;
+    if cli.is_silent {
+        return run_setup_silent(source, data.language);
+    }
     let wizard = crate::setup::Wizard::open(
         source,
         data.language.clone(),
@@ -2976,6 +3077,16 @@ pub fn run_uninstall(silent: bool, exe: &std::path::Path) -> i32 {
     execute_uninstall_flow(silent, validated.as_deref(), &mut host)
 }
 
+pub fn run_cleanup_worker() -> i32 {
+    match vnotch_rust::sys::app_session::run_detached_cleanup_worker() {
+        Ok(()) => 0,
+        Err(error) => {
+            crate::media::report(format_args!("Detached cleanup worker: {error}"));
+            2
+        }
+    }
+}
+
 static STARTUP_INSTANT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static CRASH_HOOK_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -3095,6 +3206,21 @@ fn exact_cleanup_policy(
     }
 }
 
+fn append_model_part_policies(
+    policies: &mut Vec<vnotch_core::setup::cleanup::CleanupPolicySpec>,
+    models_root: &std::path::Path,
+) {
+    for profile in crate::translation_models::catalog() {
+        let mut names: Vec<String> = profile
+            .assets
+            .iter()
+            .map(|asset| format!("{}.install.part", asset.name))
+            .collect();
+        names.push("verified.txt.install.part".to_owned());
+        policies.push(exact_cleanup_policy(&models_root.join(profile.id), names));
+    }
+}
+
 fn append_app_root_cleanup_policies(
     policies: &mut Vec<vnotch_core::setup::cleanup::CleanupPolicySpec>,
     root: &std::path::Path,
@@ -3103,17 +3229,8 @@ fn append_app_root_cleanup_policies(
         root,
         vec!["spotlight-chats.enc.tmp".to_owned()],
     ));
-    for profile in crate::translation_models::catalog() {
-        let names = profile
-            .assets
-            .iter()
-            .map(|asset| format!("{}.install.part", asset.name))
-            .collect();
-        policies.push(exact_cleanup_policy(
-            &root.join("translation-models").join(profile.id),
-            names,
-        ));
-    }
+    append_model_part_policies(policies, &root.join("translation-models"));
+    append_model_part_policies(policies, &root.join("NativePreview").join("Models"));
 }
 
 fn build_cleanup_policies(
@@ -3318,6 +3435,7 @@ struct Tooltip {
     shown: bool,
     fade: TooltipFade,
     reduced: bool,
+    invisible: bool,
 }
 
 impl Drop for Tooltip {
@@ -3447,6 +3565,16 @@ impl Tooltip {
                 || self.last_alpha < 255)
     }
 
+    pub(super) fn apply_invisible(&mut self, enabled: bool) {
+        if self.invisible == enabled {
+            return;
+        }
+        self.invisible = enabled;
+        if let Some(hwnd) = self.hwnd {
+            apply_visibility(hwnd, enabled);
+        }
+    }
+
     fn ensure_hwnd(&mut self) -> Option<HWND> {
         if let Some(hwnd) = self.hwnd {
             return Some(hwnd);
@@ -3474,6 +3602,9 @@ impl Tooltip {
         };
         if hwnd.is_null() {
             return None;
+        }
+        if self.invisible {
+            apply_visibility(hwnd, true);
         }
         self.hwnd = Some(hwnd);
         Some(hwnd)
@@ -3928,6 +4059,8 @@ impl Preview {
         self.select_display(settings);
         if self.view.settings.invisible_mode {
             apply_visibility(self.hwnd, true);
+            self.panels.tooltip.apply_invisible(true);
+            self.updates.apply_invisible(true);
         }
         if vnotch_core::platform::is_high_process_priority(&self.view.settings.process_priority) {
             apply_priority(&self.view.settings.process_priority);
@@ -4280,7 +4413,7 @@ impl Preview {
         if self.probe {
             return;
         }
-        let reduced = reduce_motion(&self.view);
+        let reduced = self.reduced_motion;
         let result = if let Some(host) = &mut self.panels.spotlight {
             host.apply_settings(settings, reduced)
         } else if settings.enable_spotlight {
@@ -4319,7 +4452,7 @@ impl Preview {
             &self.surface.renderer.locale,
             message,
             options,
-            reduce_motion(&self.view),
+            self.reduced_motion,
         )
         .with_fps(frame_clock::dialog_fps(
             &self.view.settings,
@@ -4415,7 +4548,7 @@ impl Preview {
         if self.probe {
             return;
         }
-        let reduced = reduce_motion(&self.view);
+        let reduced = self.reduced_motion;
         let result = if let Some(host) = &mut self.panels.translation {
             host.apply_settings(settings, reduced)
         } else if settings.enable_live_translation {
@@ -4449,6 +4582,7 @@ impl Preview {
             let now = elapsed.as_secs_f64() * 1000.0;
             let peeked = self.clipboard.updated(self.hwnd)
                 && !self.visibility.hidden()
+                && !self.panels.spotlight_owns_notch
                 && self.view.clipboard_peek(now);
             if peeked {
                 self.thumb_hover.cancel_enter();
@@ -4610,6 +4744,18 @@ impl Preview {
         self.view.privacy.configure(target, now);
     }
 
+    fn sync_weather_loading(&mut self) -> bool {
+        let loading = self
+            .workers
+            .weather
+            .as_ref()
+            .is_some_and(|(_, host)| host.is_fetching());
+        self.surface
+            .renderer
+            .widgets_mut()
+            .is_some_and(|w| w.set_weather_loading(loading))
+    }
+
     fn configure_weather(&mut self, data: &NotchSettings) {
         let enabled = widgets::weather_enabled(data, self.probe);
         let city = data.manual_city.trim();
@@ -4620,6 +4766,7 @@ impl Preview {
                 .as_ref()
                 .is_some_and(|(name, _)| name.eq_ignore_ascii_case(city))
         {
+            self.sync_weather_loading();
             return;
         }
         // A separate queue per committed city prevents a late reply from the old
@@ -4629,6 +4776,7 @@ impl Preview {
         }
         self.view.forecast = None;
         if !enabled {
+            self.sync_weather_loading();
             return;
         }
         let host = WeatherEngineHost::new();
@@ -4641,19 +4789,21 @@ impl Preview {
             ..Default::default()
         });
         self.workers.weather = Some((city.to_owned(), host));
+        self.sync_weather_loading();
     }
 
     fn refresh_weather(&mut self) -> bool {
         let Some((_, host)) = &self.workers.weather else {
-            return false;
+            return self.sync_weather_loading();
         };
         let mut events = Vec::new();
         if host.events().drain_into(&mut events, usize::MAX) == 0 {
             return false;
         }
         let next = host.snapshot();
+        let loading_changed = self.sync_weather_loading();
         if self.view.forecast == next {
-            return false;
+            return loading_changed && self.view.target() == NotchView::Media;
         }
         self.view.forecast = next;
         matches!(self.view.target(), NotchView::Compact | NotchView::Media)
@@ -4882,6 +5032,7 @@ impl Preview {
     }
 
     fn draw_with_overlays(&mut self, frame: &Frame, now: f64) -> Result<()> {
+        let _ = self.sync_weather_loading();
         let time = self.widget_time(frame);
         if !self.workers.session_unlock.needs_surface_pass(now) {
             return self.surface.draw(frame, &self.view, &time);
@@ -5165,6 +5316,9 @@ impl Preview {
             }));
         }
         if !self.probe {
+            let invisible = self.view.settings.invisible_mode;
+            self.panels.tooltip.apply_invisible(invisible);
+            self.updates.apply_invisible(invisible);
             self.panels.tooltip.tick(
                 now,
                 (
@@ -5195,6 +5349,7 @@ impl Preview {
         let fresh_audio = self.advance_spectrum(&frame, now);
         let mut center = self.frame_center(&frame);
         center.x += round_to_i32_ties_even(offset * self.surface.scale);
+        let resting = center;
         let alphas = self.apply_vertical_slide(&frame, &mut center, now);
         self.sync_glass(&frame, center, now);
         HANDOFF_BLOCKED.set(self.panels.spotlight_handoff.is_some_and(|h| h.active(now)));
@@ -5207,7 +5362,7 @@ impl Preview {
             #[cfg(not(any(test, feature = "frame-compare")))]
             let _ = fresh_audio;
         }
-        self.surface.set_hit_area(center, &frame, self.view.island);
+        self.surface.set_hit_area(resting, &frame, self.view.island);
         self.finish_paint(&frame, now)
     }
 
@@ -5719,18 +5874,16 @@ impl Preview {
     }
 
     fn fire_hover_timer(&mut self, compact: bool, now: f64) -> bool {
-        let pending = self.hover_due.take();
+        let Some((open, _)) = take_ready_hover_due(&mut self.hover_due, self.view.running()) else {
+            return false;
+        };
         let data = &self.view.settings;
-        if !self.view.running()
-            && pending.is_some_and(|(open, _)| {
-                let enabled = if open {
-                    data.enable_hover_expand
-                } else {
-                    !data.disable_mouse_leave_auto_close
-                };
-                enabled && open == compact && open != outside_shell()
-            })
-        {
+        let enabled = if open {
+            data.enable_hover_expand
+        } else {
+            !data.disable_mouse_leave_auto_close
+        };
+        if enabled && open == compact && open != outside_shell() {
             self.thumb_hover.cancel(&mut self.view, now);
             self.view.toggle(now);
             return true;
@@ -7536,6 +7689,7 @@ impl Preview {
             if let Some(charge) = charge
                 && self.view.settings.show_system_notifications
                 && !self.visibility.hidden()
+                && !self.panels.spotlight_owns_notch
                 && !self
                     .startup
                     .as_ref()
@@ -7642,6 +7796,7 @@ impl Preview {
         }
         if !self.view.settings.show_system_notifications
             || self.visibility.hidden()
+            || self.panels.spotlight_owns_notch
             || self
                 .startup
                 .as_ref()
@@ -7725,6 +7880,10 @@ enum MainTickState {
 struct SettingsTickPlan {
     advance_settings: bool,
     skip_main_tick: bool,
+}
+
+fn take_ready_hover_due(due: &mut Option<(bool, f64)>, running: bool) -> Option<(bool, f64)> {
+    (!running).then(|| due.take()).flatten()
 }
 
 fn plan_settings_tick(settings_navigating: bool, main: MainTickState) -> SettingsTickPlan {

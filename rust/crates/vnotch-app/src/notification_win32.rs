@@ -384,6 +384,36 @@ mod tests {
         cache.trim_idle(IDLE_LOGO_CACHE_KEEP);
         assert!(cache.entries.len() <= IDLE_LOGO_CACHE_KEEP);
     }
+
+    #[test]
+    fn disabling_notifications_clears_active_device_and_charging_notices() -> Result<()> {
+        let mut view = crate::motion::MainView::new(crate::Layout {
+            widget: false,
+            island: false,
+        })?;
+        let mut renderer = crate::render::Renderer::new(96, false)?;
+        let device = crate::device_notice::Connection {
+            name: "Studio Headphones".into(),
+            icon: 1,
+            connected: true,
+        };
+        assert!(renderer.show_device(&mut view, device, 0.0)?);
+        assert!(view.device.is_some() && renderer.device_panel.is_some());
+        clear_device_notice_state(&mut view, &mut renderer);
+        assert!(view.device.is_none() && renderer.device_panel.is_none());
+
+        let charge = crate::battery::Charge::new(&vnotch_core::power::BatterySnapshot {
+            has_battery: true,
+            is_plugged_in: true,
+            percentage: 82,
+            ..Default::default()
+        });
+        assert!(renderer.show_charge(&mut view, charge, 100.0)?);
+        assert!(view.device.is_some() && renderer.charge_panel.is_some());
+        clear_device_notice_state(&mut view, &mut renderer);
+        assert!(view.device.is_none() && renderer.charge_panel.is_none());
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -898,6 +928,15 @@ fn release_capture(hwnd: HWND) {
     }
 }
 
+fn clear_device_notice_state(
+    view: &mut crate::motion::MainView,
+    renderer: &mut crate::render::Renderer,
+) {
+    view.device = None;
+    renderer.device_panel = None;
+    renderer.charge_panel = None;
+}
+
 impl Preview {
     fn prepare_banner_input(&mut self, now: f64) {
         self.hover_due = None;
@@ -985,6 +1024,9 @@ impl Preview {
         if !enabled || self.probe {
             if self.surface.renderer.quota.is_none() {
                 self.clear_banner();
+            }
+            if !enabled {
+                clear_device_notice_state(&mut self.view, &mut self.surface.renderer);
             }
             self.notifications = Session::default();
         } else if self.notifications.monitor.is_none() {

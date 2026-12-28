@@ -366,6 +366,120 @@ pub fn order_subtitle_tracks<'a>(
     ranked.into_iter().map(|(_, _, t)| t).collect()
 }
 
+/// Returns all subtitle tracks ordered by the user's `subtitle_priority` CSV
+/// (`native`, `english`, `auto`) and UI `preferred_lang` BCP-47 code.
+///
+/// Falls back to [`order_subtitle_tracks`] when `subtitle_priority` contains no
+/// recognized tokens.
+#[must_use]
+pub fn order_subtitle_tracks_with_priority<'a>(
+    tracks: &'a [YoutubeSubtitleTrack],
+    preferred_lang: &str,
+    subtitle_priority: &str,
+) -> Vec<&'a YoutubeSubtitleTrack> {
+    let Some(weights) = parse_subtitle_priority_weights(subtitle_priority) else {
+        return order_subtitle_tracks(tracks, preferred_lang);
+    };
+    let pref = preferred_lang.trim().to_ascii_lowercase();
+    let pref_base = pref.split('-').next().unwrap_or("");
+    let mut ranked: Vec<(i32, usize, &'a YoutubeSubtitleTrack)> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (score_with_priority(t, &pref, pref_base, weights), i, t))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, t)| t).collect()
+}
+
+/// Priority weights for `(native, english, auto)` slots.
+#[derive(Clone, Copy)]
+struct SubtitlePriorityWeights {
+    native: i32,
+    english: i32,
+    auto: i32,
+}
+
+fn parse_subtitle_priority_weights(raw: &str) -> Option<SubtitlePriorityWeights> {
+    let mut order = [0u8; 3];
+    let mut len = 0usize;
+    for token in raw.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+        let kind = match token.as_str() {
+            "native" => 1u8,
+            "english" => 2u8,
+            "auto" => 3u8,
+            _ => continue,
+        };
+        if !order[..len].contains(&kind) {
+            order[len] = kind;
+            len += 1;
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    for kind in [1u8, 2u8, 3u8] {
+        if !order[..len].contains(&kind) {
+            order[len] = kind;
+            len += 1;
+        }
+    }
+    let weight_of = |kind: u8| {
+        let pos = order.iter().position(|&k| k == kind).unwrap_or(2);
+        3000 - i32::try_from(pos).unwrap_or(2) * 1000
+    };
+    Some(SubtitlePriorityWeights {
+        native: weight_of(1),
+        english: weight_of(2),
+        auto: weight_of(3),
+    })
+}
+
+fn language_match_bonus(code: &str, base: &str, pref: &str, pref_base: &str) -> i32 {
+    if !pref.is_empty() && code == pref {
+        30
+    } else if !pref_base.is_empty() && base == pref_base {
+        20
+    } else if code == "en" {
+        15
+    } else if base == "en" {
+        10
+    } else {
+        0
+    }
+}
+
+fn score_with_priority(
+    track: &YoutubeSubtitleTrack,
+    pref: &str,
+    pref_base: &str,
+    weights: SubtitlePriorityWeights,
+) -> i32 {
+    let code = track.language_code.to_ascii_lowercase();
+    let base = code.split('-').next().unwrap_or("");
+    if track.is_auto_generated {
+        return weights.auto + language_match_bonus(&code, base, pref, pref_base);
+    }
+    let native_score = if !pref.is_empty() && code == pref {
+        Some(weights.native + 30)
+    } else if !pref_base.is_empty() && base == pref_base {
+        Some(weights.native + 20)
+    } else {
+        None
+    };
+    let english_score = if code == "en" {
+        Some(weights.english + 30)
+    } else if base == "en" {
+        Some(weights.english + 20)
+    } else {
+        None
+    };
+    match (native_score, english_score) {
+        (Some(n), Some(e)) => n.max(e),
+        (Some(s), None) | (None, Some(s)) => s,
+        (None, None) => 500,
+    }
+}
+
 fn score_subtitle_track(track: &YoutubeSubtitleTrack, pref: &str, pref_base: &str) -> i32 {
     let code = track.language_code.to_ascii_lowercase();
     let base = code.split('-').next().unwrap_or("");
@@ -1699,5 +1813,39 @@ mod tests {
             extract_youtube_video_id_with_mode("javascript:youtube.com/watch?v=dQw4w9WgXcQ", 3),
             None
         );
+    }
+
+    #[test]
+    fn subtitle_priority_respects_order_and_native_ui_language() {
+        let mk = |code: &str, auto: bool| YoutubeSubtitleTrack {
+            language_code: code.into(),
+            is_auto_generated: auto,
+            ..Default::default()
+        };
+        let tracks = vec![
+            mk("en", false),
+            mk("vi", false),
+            mk("vi", true),
+            mk("ja", false),
+        ];
+        let order_of = |prio: &str| {
+            order_subtitle_tracks_with_priority(&tracks, "vi", prio)
+                .into_iter()
+                .map(|t| (t.language_code.as_str(), t.is_auto_generated))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order_of("native,english,auto"),
+            [("vi", false), ("en", false), ("vi", true), ("ja", false)]
+        );
+        assert_eq!(
+            order_of("english,native,auto"),
+            [("en", false), ("vi", false), ("vi", true), ("ja", false)]
+        );
+        assert_eq!(
+            order_of("auto,native,english")[..3],
+            [("vi", true), ("vi", false), ("en", false)]
+        );
+        assert_eq!(order_of("")[0], ("vi", false));
     }
 }

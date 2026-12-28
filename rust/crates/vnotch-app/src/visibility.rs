@@ -27,6 +27,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completed_timer_blocks_idle_auto_hide_under_reduced_motion() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.set_reduced(true);
+        assert!(view_allows_idle_hide(&view));
+        view.timer.press(crate::timer::Control::Edit, 0)?;
+        view.timer.insert_input("5s", 0.0);
+        view.timer.character('\r', 0);
+        view.timer.press(crate::timer::Control::Play, 0)?;
+        assert!(view.advance(6000.0, 60_000_000)?);
+        assert!(view.completing());
+        assert!(!view.needs_timer());
+        assert!(!view.timer.state().is_running);
+        assert!(!view_allows_idle_hide(&view));
+        Ok(())
+    }
+
+    #[test]
     fn outside_click_uses_the_snapshot_not_the_current_pointer() -> crate::Result<()> {
         let area = RECT {
             left: -520,
@@ -506,6 +526,7 @@ impl Preview {
     fn idle_candidate(&self, now: f64) -> bool {
         if !self.view.settings.enable_idle_auto_hide
             || self.workers.session_unlock.active(now)
+            || self.panels.spotlight_owns_notch
             || self.panels.system_menu.is_some()
             || self.notch_drag.is_some()
             || self.panels.settings_window.is_some()

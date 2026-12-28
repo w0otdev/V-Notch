@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -831,7 +832,49 @@ fn toggle_system_proxy() -> Result<String, VnCoreError> {
             "failed to write ProxyEnable".to_owned(),
         ));
     }
+    let _ = notify_wininet_proxy_changed();
     Ok(if new_val != 0 { "enabled" } else { "disabled" }.to_owned())
+}
+
+type FnInternetSetOptionW = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+
+const INTERNET_OPTION_REFRESH: u32 = 37;
+const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+
+static WININET_SET_OPTION: OnceLock<Option<FnInternetSetOptionW>> = OnceLock::new();
+
+fn resolve_internet_set_option() -> Option<FnInternetSetOptionW> {
+    *WININET_SET_OPTION.get_or_init(|| {
+        let dll = to_wide_null("wininet.dll");
+        // SAFETY: Loads `wininet.dll` strictly from `System32` to prevent DLL search-order hijacking.
+        let module =
+            unsafe { LoadLibraryExW(dll.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: `module` is a live `System32\wininet.dll` handle kept resident for process lifetime.
+        unsafe {
+            crate::ml::resolve_proc::<FnInternetSetOptionW>(module, c"InternetSetOptionW").ok()
+        }
+    })
+}
+
+fn notify_wininet_proxy_changed() -> bool {
+    let Some(set_option) = resolve_internet_set_option() else {
+        return false;
+    };
+    // SAFETY: Passing NULL handle/buffer with length 0 is the documented WinINet global proxy refresh call.
+    unsafe {
+        let changed = set_option(
+            ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            ptr::null_mut(),
+            0,
+        ) != 0;
+        let refreshed =
+            set_option(ptr::null_mut(), INTERNET_OPTION_REFRESH, ptr::null_mut(), 0) != 0;
+        changed && refreshed
+    }
 }
 
 fn write_proxy_enabled(hkey: HKEY, new_val: u32) -> u32 {
@@ -1023,7 +1066,9 @@ fn switch_to_wifi_direct(wifi_arg: &str) -> Result<String, VnCoreError> {
             Some(&snap.adapter_friendly_name),
             false,
         )?;
-        let _ = run_elevated_cmd(&script);
+        if run_elevated_cmd(&script) == "cancelled" {
+            return Ok("cancelled".to_owned());
+        }
     }
     Ok("switched_wifi".to_owned())
 }
@@ -1223,5 +1268,12 @@ mod tests {
         assert_eq!(pick(&[link_local_1, link_local_2, ula]), Some(ula));
         assert_eq!(pick(&[link_local_1, ula, global_3]), Some(global_3));
         assert_eq!(pick(&[ula, link_local_2]), Some(ula));
+    }
+
+    #[test]
+    fn wininet_proxy_refresh_resolves_and_notifies_without_error() {
+        assert_eq!(INTERNET_OPTION_SETTINGS_CHANGED, 39);
+        assert_eq!(INTERNET_OPTION_REFRESH, 37);
+        assert!(notify_wininet_proxy_changed());
     }
 }

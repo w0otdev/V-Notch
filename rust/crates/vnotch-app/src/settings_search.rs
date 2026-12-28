@@ -277,6 +277,40 @@ mod tests {
         .hint();
         assert!(matches!(static_hint, Cow::Borrowed("aiUsage.hint")));
     }
+
+    #[test]
+    fn media_blur_and_lyrics_backdrop_search_gates_match_runtime() {
+        let subject = Item {
+            section: Section::Appearance,
+            key: "settings.enableSubjectBlur",
+            control: Control::Toggle(flag!(enable_subject_blur)),
+        };
+        let brightness = Item {
+            section: Section::Appearance,
+            key: "settings.blurBrightness",
+            control: Control::Range(Slider::BlurBrightness),
+        };
+        let overlay = Item {
+            section: Section::Advanced,
+            key: "settings.lyricsDarkOverlay",
+            control: Control::Range(Slider::DarkOverlay),
+        };
+        let mut data = NotchSettings {
+            enable_blur_effects: true,
+            show_media_art_background: false,
+            enable_spotify_lyrics: false,
+            enable_you_tube_subtitles: true,
+            ..NotchSettings::default()
+        };
+        assert!(!subject.enabled(&data));
+        assert!(!brightness.enabled(&data));
+        assert!(overlay.enabled(&data));
+        data.show_media_art_background = true;
+        data.enable_you_tube_subtitles = false;
+        assert!(subject.enabled(&data));
+        assert!(brightness.enabled(&data));
+        assert!(!overlay.enabled(&data));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -338,7 +372,9 @@ impl Item {
                 data.show_system_notifications && data.auto_dismiss_notifications
             }
             "settings.manualCity" => data.enable_weather,
-            "settings.enableSubjectBlur" | "settings.blurBrightness" => data.enable_blur_effects,
+            "settings.enableSubjectBlur" | "settings.blurBrightness" => {
+                data.enable_blur_effects && data.show_media_art_background
+            }
             "settings.enableSpotifyCanvas" => {
                 data.enable_spotify_lyrics && !data.enable_local_only_mode
             }
@@ -349,7 +385,7 @@ impl Item {
                     && !data.enable_local_only_mode
             }
             "settings.lyricsDarkOverlay" | "settings.brightenDarkLyricsBackground" => {
-                data.enable_spotify_lyrics
+                data.enable_spotify_lyrics || data.enable_you_tube_subtitles
             }
             "settings.ignoreYouTubeAutoSubtitles" | "settings.subtitlePriority" => {
                 data.enable_you_tube_subtitles

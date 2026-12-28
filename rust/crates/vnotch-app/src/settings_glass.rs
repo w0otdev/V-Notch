@@ -106,6 +106,7 @@ impl GlassField {
     pub fn enabled(self, data: &NotchSettings) -> bool {
         match self {
             Self::ShadowOpacity | Self::ShadowSpread => data.enable_shadow,
+            Self::TouchLight => data.liquid_glass.use_gpu_refraction,
             _ => true,
         }
     }
@@ -590,5 +591,17 @@ mod tests {
             }
             assert!(initial.value_equals(&editor.cancel()));
         }
+    }
+
+    #[test]
+    fn touch_light_is_gated_on_gpu_refraction() {
+        let mut data = NotchSettings::default();
+        data.liquid_glass.use_gpu_refraction = true;
+        assert!(GlassField::TouchLight.enabled(&data));
+        data.liquid_glass.use_gpu_refraction = false;
+        assert!(!GlassField::TouchLight.enabled(&data));
+        let before = data.liquid_glass.touch_light;
+        GlassField::TouchLight.edit(&mut data, 200);
+        assert!((data.liquid_glass.touch_light - before).abs() < f64::EPSILON);
     }
 }

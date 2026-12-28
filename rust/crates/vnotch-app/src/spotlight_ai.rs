@@ -538,8 +538,11 @@ impl ChatPanel<'_> {
         end: f64,
     ) -> Result<(f64, Option<f64>)> {
         let (usage, quota) = self.usage(chat)?;
-        let refresh = (chat.provider == "DeepSeek" && !usage.is_empty())
-            .then_some(chat.balance_request.is_none());
+        let show_refresh = chat.provider == "DeepSeek"
+            && (!usage.is_empty()
+                || chat.deepseek_key == DeepSeekKeyState::Configured
+                || chat.status == "spotlight.ai.usage.failed");
+        let refresh = show_refresh.then_some(chat.balance_request.is_none());
         let (style, status) = self.footer_status(chat);
         // AiBottomActionRow reserves the stop button's space even while idle.
         let right = 639.;
@@ -1529,6 +1532,22 @@ impl Drop for BalanceRequest {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeepSeekKeyState {
+    Missing,
+    Configured,
+}
+
+impl DeepSeekKeyState {
+    fn from_settings(settings: &NotchSettings) -> Self {
+        if config(settings, "DeepSeek").0.is_empty() {
+            Self::Missing
+        } else {
+            Self::Configured
+        }
+    }
+}
+
 pub struct Chat {
     queue: Arc<EventQueue<SpotlightEvent>>,
     event_buf: Vec<SpotlightEvent>,
@@ -1542,13 +1561,14 @@ pub struct Chat {
     epoch: u64,
     laid_out_epoch: Option<u64>,
     preferred_provider: String,
+    deepseek_key: DeepSeekKeyState,
     profile: PathBuf,
     enabled: bool,
     current: Option<u64>,
     reveal: ReplyReveal,
     provider: String,
     model: String,
-    id: String,
+    pub(super) id: String,
     offset: usize,
     // Exclusive global end of the displayed 32-message page. None follows the tail.
     page_end: Option<usize>,
@@ -1578,6 +1598,7 @@ impl Chat {
             epoch: 0,
             laid_out_epoch: None,
             preferred_provider: s.spotlight_ai_provider.clone(),
+            deepseek_key: DeepSeekKeyState::from_settings(s),
             profile,
             enabled: s.save_ai_chat_history,
             current: None,
@@ -1601,6 +1622,7 @@ impl Chat {
     }
     pub fn configure(&mut self, previous: &NotchSettings, s: &NotchSettings) -> Result<bool> {
         self.transcript = None;
+        self.deepseek_key = DeepSeekKeyState::from_settings(s);
         let history_changed = self.enabled != s.save_ai_chat_history;
         let default = &s.spotlight_ai_provider;
         let selection_changed = previous.spotlight_ai_provider != *default
@@ -2360,8 +2382,12 @@ impl Chat {
         }
         let prompt = SpotlightAiMessage::new("user", text.trim());
         let json = self.request(key, &prompt);
-        let Ok(id) = self.client()?.start_stream(&json) else {
-            return Ok(self.reject_send("spotlight.ai.requestError", true));
+        let id = match self.client()?.start_stream(&json) {
+            Ok(id) => id,
+            Err(vnotch_core::VnCoreError::Unauthorized(_)) => {
+                return Ok(self.reject_send("spotlight.ai.authError", true));
+            }
+            Err(_) => return Ok(self.reject_send("spotlight.ai.requestError", true)),
         };
         self.start_reply(id, prompt);
         Ok(true)
@@ -2399,7 +2425,7 @@ impl Chat {
                 self.status = static_text("spotlight.ai.streaming");
             }
             AiStreamGeminiParts { request_id, parts } if request_id == id => {
-                last.gemini_parts = Some(parts);
+                append_gemini_parts(&mut last.gemini_parts, parts);
             }
             AiStreamCompleted { request_id, usage } if request_id == id => {
                 self.reveal.completed = Some(usage);
@@ -3665,5 +3691,107 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].as_ptr(), chat.reveal.chunks[0].as_ptr());
         assert_eq!(chunks[1].as_ptr(), chat.reveal.chunks[1].as_ptr());
+    }
+
+    #[test]
+    fn gemini_sse_parts_accumulate_and_preserve_thought_signatures() {
+        let s = NotchSettings {
+            spotlight_ai_provider: "Gemini".into(),
+            save_ai_chat_history: false,
+            ..Default::default()
+        };
+        let mut chat = Chat::new(0, 0, PathBuf::new(), &s);
+        chat.start_reply(5, SpotlightAiMessage::new("user", "hi"));
+        chat.stream(SpotlightEvent::AiStreamGeminiParts {
+            request_id: 5,
+            parts: vec![serde_json::json!({"text": "plan ", "thought": true})],
+        });
+        chat.stream(SpotlightEvent::AiStreamGeminiParts {
+            request_id: 5,
+            parts: vec![
+                serde_json::json!({"text": "done", "thought": true}),
+                serde_json::json!({"text": "sig", "thought": true, "thoughtSignature": "abc123"}),
+            ],
+        });
+        chat.stream(SpotlightEvent::AiStreamGeminiParts {
+            request_id: 5,
+            parts: vec![serde_json::json!({"text": "Hello "})],
+        });
+        chat.stream(SpotlightEvent::AiStreamGeminiParts {
+            request_id: 5,
+            parts: vec![serde_json::json!({"text": "world!"})],
+        });
+        let parts = chat.messages.last().unwrap().gemini_parts.as_ref().unwrap();
+        assert_eq!(
+            parts,
+            &vec![
+                serde_json::json!({"text": "plan done", "thought": true}),
+                serde_json::json!({"text": "sig", "thought": true, "thoughtSignature": "abc123"}),
+                serde_json::json!({"text": "Hello world!"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn deepseek_refresh_button_visible_when_configured_or_after_failure_and_bad_key_reports_auth()
+    -> Result<()> {
+        let s = NotchSettings {
+            spotlight_ai_provider: "DeepSeek".into(),
+            spotlight_deep_seek_api_key: Some("bad key with space".into()),
+            spotlight_deep_seek_model: "deepseek-chat".into(),
+            enable_local_only_mode: false,
+            allow_online_ai: true,
+            save_ai_chat_history: false,
+            ..Default::default()
+        };
+        let mut chat = Chat::new(0, 0, PathBuf::new(), &s);
+        let mut view = super::super::view::View::new(120, "en")?;
+        let mut model = Model::default();
+        chat.panel(&mut model, &view.loc, (&mut view.font, view.scale))?;
+        assert!(chat.buttons.contains(&Button::RefreshBalance));
+
+        assert!(!chat.send(&s, "hello")?);
+        assert_eq!(chat.status, "spotlight.ai.authError");
+
+        let empty_key = NotchSettings {
+            spotlight_ai_provider: "DeepSeek".into(),
+            save_ai_chat_history: false,
+            ..Default::default()
+        };
+        let mut failed_chat = Chat::new(0, 0, PathBuf::new(), &empty_key);
+        failed_chat.status = static_text("spotlight.ai.usage.failed");
+        failed_chat.panel(&mut model, &view.loc, (&mut view.font, view.scale))?;
+        assert!(failed_chat.buttons.contains(&Button::RefreshBalance));
+        Ok(())
+    }
+}
+
+fn plain_text_part(part: &serde_json::Value) -> Option<(bool, &str)> {
+    let obj = part.as_object()?;
+    let text = obj.get("text")?.as_str()?;
+    if obj.len() == 1 {
+        Some((false, text))
+    } else if obj.len() == 2 && obj.get("thought") == Some(&serde_json::Value::Bool(true)) {
+        Some((true, text))
+    } else {
+        None
+    }
+}
+
+fn append_gemini_parts(
+    target: &mut Option<Vec<serde_json::Value>>,
+    incoming: Vec<serde_json::Value>,
+) {
+    let dest = target.get_or_insert_with(Vec::new);
+    for part in incoming {
+        if let Some((thought, text)) = plain_text_part(&part)
+            && let Some(prev) = dest.last_mut()
+            && plain_text_part(prev).is_some_and(|(prev_thought, _)| prev_thought == thought)
+            && let Some(serde_json::Value::String(prev_text)) = prev.get_mut("text")
+        {
+            prev_text.push_str(text);
+            continue;
+        }
+        dest.push(part);
     }
 }

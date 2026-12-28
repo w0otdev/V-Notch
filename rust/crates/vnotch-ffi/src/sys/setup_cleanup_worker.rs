@@ -49,6 +49,10 @@ public static class VNotchCleanupBridge {
 exit [VNotchCleanupBridge]::Run($env:VNOTCH_CLEANUP_LIBRARY, $env:VNOTCH_CLEANUP_DIRECTORY, [uint32]$env:VNOTCH_CLEANUP_OWNER)
 "#;
 
+const CLEANUP_WORKER_FLAG: &str = "--cleanup-worker";
+const CLEANUP_WORKER_EXE_ENV: &str = "VNOTCH_CLEANUP_EXE";
+const CLEANUP_WORKER_EXE_NAME: &str = "vnotch-cleanup-worker.exe";
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkerPlan {
@@ -122,16 +126,14 @@ fn create_staging_folder(directory: &str) -> Result<PathBuf, VnCoreError> {
     Ok(temp)
 }
 
-fn prepare_pinned(directory: &str, owner: u32) -> Result<(WorkerPlan, File), VnCoreError> {
-    if owner == 0 {
-        return Err(VnCoreError::InvalidArg("owner process id"));
-    }
-    let source = crate::ml::current_module_dir()
-        .ok_or(VnCoreError::InvalidArg("module path"))?
-        .join("vnotch_rust.dll");
+fn prepare_dll_pinned(
+    directory: &str,
+    owner: u32,
+    source: &Path,
+) -> Result<(WorkerPlan, File), VnCoreError> {
     let temp = create_staging_folder(directory)?;
     let library = temp.join("vnotch_rust.dll");
-    let pin = match copy_worker(&source, &library) {
+    let pin = match copy_worker(source, &library) {
         Ok(pin) => pin,
         Err(error) => {
             discard_worker(&library);
@@ -139,6 +141,50 @@ fn prepare_pinned(directory: &str, owner: u32) -> Result<(WorkerPlan, File), VnC
         }
     };
     Ok((build_plan(directory, owner, &library), pin))
+}
+
+fn prepare_exe_pinned(directory: &str, owner: u32) -> Result<(WorkerPlan, File), VnCoreError> {
+    let source = std::env::current_exe().map_err(|error| io_error(&error))?;
+    let temp = create_staging_folder(directory)?;
+    let worker = temp.join(CLEANUP_WORKER_EXE_NAME);
+    let pin = match copy_worker(&source, &worker) {
+        Ok(pin) => pin,
+        Err(error) => {
+            discard_worker(&worker);
+            return Err(error);
+        }
+    };
+    Ok((build_exe_plan(directory, owner, &worker), pin))
+}
+
+fn prepare_pinned(directory: &str, owner: u32) -> Result<(WorkerPlan, File), VnCoreError> {
+    if owner == 0 {
+        return Err(VnCoreError::InvalidArg("owner process id"));
+    }
+    let source = crate::ml::current_module_dir()
+        .ok_or(VnCoreError::InvalidArg("module path"))?
+        .join("vnotch_rust.dll");
+    if source.is_file() {
+        prepare_dll_pinned(directory, owner, &source)
+    } else {
+        prepare_exe_pinned(directory, owner)
+    }
+}
+
+fn build_exe_plan(directory: &str, owner: u32, worker_exe: &Path) -> WorkerPlan {
+    WorkerPlan {
+        file_name: worker_exe.to_string_lossy().into_owned(),
+        arguments: vec![CLEANUP_WORKER_FLAG.to_owned()],
+        working_directory: system_directory(),
+        environment: BTreeMap::from([
+            ("VNOTCH_CLEANUP_DIRECTORY".to_owned(), directory.to_owned()),
+            ("VNOTCH_CLEANUP_OWNER".to_owned(), owner.to_string()),
+            (
+                CLEANUP_WORKER_EXE_ENV.to_owned(),
+                worker_exe.to_string_lossy().into_owned(),
+            ),
+        ]),
+    }
 }
 
 fn build_plan(directory: &str, owner: u32, library: &Path) -> WorkerPlan {
@@ -182,8 +228,12 @@ pub(crate) fn schedule(directory: &str, owner: u32) -> Result<(), VnCoreError> {
         .spawn();
     drop(pin);
     if let Err(error) = launch {
-        if let Some(library) = plan.environment.get("VNOTCH_CLEANUP_LIBRARY") {
-            discard_worker(Path::new(library));
+        if let Some(target) = plan
+            .environment
+            .get("VNOTCH_CLEANUP_LIBRARY")
+            .or_else(|| plan.environment.get(CLEANUP_WORKER_EXE_ENV))
+        {
+            discard_worker(Path::new(target));
         }
         return Err(io_error(&error));
     }
@@ -197,6 +247,49 @@ pub(crate) fn run(directory: &str, owner: u32) -> Result<(), VnCoreError> {
         let _ = spawn_self_delete_cmd(&folder.join("vnotch_rust.dll"), &folder);
     }
     result
+}
+
+pub(crate) fn run_exe_worker() -> Result<(), VnCoreError> {
+    let directory = std::env::var("VNOTCH_CLEANUP_DIRECTORY")
+        .map_err(|_| VnCoreError::InvalidArg("cleanup directory"))?;
+    let owner = std::env::var("VNOTCH_CLEANUP_OWNER")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&pid| pid > 0)
+        .ok_or(VnCoreError::InvalidArg("owner process id"))?;
+    let expected = std::env::var_os(CLEANUP_WORKER_EXE_ENV)
+        .map(PathBuf::from)
+        .ok_or(VnCoreError::InvalidArg("cleanup worker executable"))?;
+    let exe = std::env::current_exe().map_err(|error| io_error(&error))?;
+    let folder = validate_detached_exe(&exe, &expected)?;
+    let result = cleanup_after_exit(&directory, owner);
+    let _ = spawn_self_delete_cmd(&exe, &folder);
+    result
+}
+
+fn validate_detached_exe(exe: &Path, expected: &Path) -> Result<PathBuf, VnCoreError> {
+    let folder = exe
+        .parent()
+        .ok_or(VnCoreError::InvalidArg("cleanup worker folder"))?
+        .to_path_buf();
+    let (expected_parent, expected_prefix) = if is_running_as_administrator() {
+        (resolve_elevated_windows_temp(), "V-Notch-")
+    } else {
+        (resolve_non_admin_temp_root(), "cleanup-")
+    };
+    if folder.parent() != Some(expected_parent.as_path())
+        || !folder
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(expected_prefix))
+        || exe != expected
+        || exe != folder.join(CLEANUP_WORKER_EXE_NAME)
+    {
+        return Err(VnCoreError::InvalidArg(
+            "cleanup must run from a detached executable",
+        ));
+    }
+    validate_delete_path(&folder, &[], &Win32ReparseInspector)?;
+    Ok(folder)
 }
 
 fn detached_folder() -> Result<PathBuf, VnCoreError> {
@@ -301,6 +394,33 @@ mod tests {
         assert!(BOOTSTRAP.contains("LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR"));
         assert!(BOOTSTRAP.contains("LOAD_LIBRARY_SEARCH_SYSTEM32"));
         assert!(!BOOTSTRAP.contains("LoadLibraryW("));
+    }
+
+    #[test]
+    fn exe_fallback_plan_sets_worker_flag_and_rejects_untrusted_location() {
+        let fake_worker = Path::new(r"C:\Temp\cleanup-1-abc\vnotch-cleanup-worker.exe");
+        let plan = build_exe_plan(r"C:\Apps\V-Notch", 4242, fake_worker);
+        assert_eq!(plan.file_name, fake_worker.to_string_lossy());
+        assert_eq!(plan.arguments, vec![CLEANUP_WORKER_FLAG]);
+        assert_eq!(
+            plan.environment
+                .get("VNOTCH_CLEANUP_DIRECTORY")
+                .map(String::as_str),
+            Some(r"C:\Apps\V-Notch")
+        );
+        assert_eq!(
+            plan.environment
+                .get("VNOTCH_CLEANUP_OWNER")
+                .map(String::as_str),
+            Some("4242")
+        );
+        assert_eq!(
+            plan.environment
+                .get(CLEANUP_WORKER_EXE_ENV)
+                .map(String::as_str),
+            Some(r"C:\Temp\cleanup-1-abc\vnotch-cleanup-worker.exe")
+        );
+        assert!(validate_detached_exe(fake_worker, fake_worker).is_err());
     }
 
     #[test]

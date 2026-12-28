@@ -226,6 +226,10 @@ fn integrity_test_arg(args: &[std::ffi::OsString]) -> Option<IntegrityTest> {
     }
 }
 
+fn cleanup_worker_arg(args: &[std::ffi::OsString]) -> bool {
+    args.first().is_some_and(|arg| arg == "--cleanup-worker")
+}
+
 fn uninstall_args(args: &[std::ffi::OsString], exe: &Path) -> Option<bool> {
     use vnotch_core::setup::cli::{CliMode, parse_cli_summary};
     let args = args
@@ -323,6 +327,8 @@ fn cli_routes_uninstall_silent_flags_and_integrity_test_modes() {
         Some(IntegrityTest::HashMismatch)
     );
     assert_eq!(integrity_test_arg(&["--island".into()]), None);
+    assert!(cleanup_worker_arg(&["--cleanup-worker".into()]));
+    assert!(!cleanup_worker_arg(&["--uninstall".into()]));
 }
 
 #[test]
@@ -427,6 +433,9 @@ fn send_preview_quota(args: &[std::ffi::OsString]) -> bool {
 
 fn run_special_mode(args: &[std::ffi::OsString], exe: &Path) -> Result<Option<i32>> {
     let probe = std::env::var_os("VNOTCH_MAINVIEW_PROBE").is_some();
+    if cleanup_worker_arg(args) {
+        return Ok(Some(window::run_cleanup_worker()));
+    }
     if args.first().is_some_and(|arg| arg == "--preview-quota") {
         return Ok(Some(if send_preview_quota(args) { 0 } else { 2 }));
     }

@@ -405,6 +405,35 @@ mod tests {
     }
 
     #[test]
+    fn smart_crop_reloads_remote_fallback_cover_without_smtc_thumbnail() -> Result<()> {
+        let mut track = song("remote-track");
+        track.has_thumbnail = false;
+        let mut data = NotchSettings {
+            enable_smart_crop: true,
+            enable_online_artwork_lookup: true,
+            enable_local_only_mode: false,
+            ..Default::default()
+        };
+        let mut art = Artwork::default();
+        let initial = art
+            .configure(&data, true, &track)
+            .ok_or("Missing initial remote artwork request")?;
+        assert!(initial.smart.is_some() && initial.fallback.is_some());
+        art.receive(
+            initial.generation,
+            Some(RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]))),
+            10.0,
+        );
+        data.enable_smart_crop = false;
+        let recrop = art
+            .configure(&data, false, &track)
+            .ok_or("Missing remote smart-crop reload request")?;
+        assert!(recrop.smart.is_none() && recrop.fallback.is_some());
+        assert_ne!(recrop.generation, initial.generation);
+        Ok(())
+    }
+
+    #[test]
     fn crop_uses_source_rules_and_filters_browser_placeholders() -> Result<()> {
         let input = RgbaImage::from_pixel(120, 80, Rgba([7, 90, 230, 255]));
         let mut request = Request::new(1, &song("sample"));
@@ -940,6 +969,7 @@ impl Artwork {
                 .enable_smart_crop
                 .then(|| Arc::new(SmartCropEngine::new(0, Self::crop_config())));
         }
+        let recrop = crop_changed && (snapshot.has_thumbnail || self.current.is_some());
         let online = data.enable_online_artwork_lookup && !data.enable_local_only_mode;
         let next = if online && committed {
             Some(Lookup {
@@ -951,7 +981,8 @@ impl Artwork {
         } else if online && !data.enable_you_tube_api && self.lookup.is_some() {
             Some(Lookup::default())
         } else if online {
-            return if crop_changed && snapshot.has_thumbnail {
+            return if recrop {
+                self.set_flag(ART_FLAG_MATCHES, false);
                 self.reload(snapshot, false)
             } else {
                 None
@@ -959,7 +990,7 @@ impl Artwork {
         } else {
             None
         };
-        if self.lookup == next && !(crop_changed && snapshot.has_thumbnail) {
+        if self.lookup == next && !recrop {
             return None;
         }
         self.lookup = next;

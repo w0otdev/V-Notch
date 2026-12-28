@@ -103,6 +103,40 @@ mod tests {
     }
 
     #[test]
+    fn locked_model_asset_fails_removal_without_deleting_verified_marker() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("VNotch-LockedRem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let source = dir.join("Locked.gguf");
+        let mut fixture = [0_u8; 32];
+        fixture[..4].copy_from_slice(b"GGUF");
+        fixture[4] = 3;
+        fixture[8] = 1;
+        std::fs::write(&source, fixture)?;
+        let root = dir.join("Models");
+        let profiles = update_custom(&root, Custom::Import(source, PromptKind::General))?;
+        let (id, _) = profiles
+            .first_key_value()
+            .ok_or("missing custom model after import")?;
+        let model_dir = root.join(id);
+        let asset_path = model_dir.join("model.gguf");
+        let marker_path = model_dir.join("verified.txt");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&asset_path)?;
+        assert!(update_custom(&root, Custom::Remove(id.clone())).is_err());
+        assert!(asset_path.exists());
+        assert!(marker_path.exists());
+        drop(lock);
+        assert!(update_custom(&root, Custom::Remove(id.clone()))?.is_empty());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn wpf_qwen_profile_keeps_its_index_revision_and_download_manifest() -> Result<()> {
         let data = NotchSettings {
             translation_model_id: "qwen3-4b-instruct-2507-q4km-v1".into(),
@@ -384,7 +418,14 @@ pub fn custom_models(
     std::thread::Builder::new()
         .name("translation-custom".into())
         .spawn(move || {
-            let result = update_custom(&root, operation).map_err(|_| "translation.customInvalid");
+            let is_remove = matches!(operation, Custom::Remove(_));
+            let result = update_custom(&root, operation).map_err(|err| {
+                if is_remove {
+                    error_key(&*err, Operation::Remove)
+                } else {
+                    "translation.customInvalid"
+                }
+            });
             let _ = tx.send(result);
         })?;
     Ok(rx)
@@ -398,6 +439,13 @@ fn update_custom(root: &Path, operation: Custom) -> Result<CustomList> {
         Custom::Remove(id) => {
             let spec = custom_spec(root, &id)?;
             run_model_store_fs_op(3, &spec)?;
+            if spec
+                .assets
+                .iter()
+                .any(|a| Path::new(&spec.root).join(&a.name).exists())
+            {
+                return Err("Model files are still in use".into());
+            }
         }
         Custom::Import(path, kind) => {
             stage_custom(root, &path, kind)?;

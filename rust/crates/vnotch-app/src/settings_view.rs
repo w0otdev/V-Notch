@@ -376,6 +376,81 @@ mod tests {
     }
 
     #[test]
+    fn performance_dynamic_height_keeps_priority_combo_unclipped_across_locales() -> Result<()> {
+        use crate::settings_editor::Choice;
+        let mut view = SettingsView::new(96)?;
+        for language in ["en", "de", "it", "vi"] {
+            let mut editor = Editor::new(
+                &NotchSettings {
+                    language: language.into(),
+                    has_seen_cpp26_notice: true,
+                    ..NotchSettings::default()
+                },
+                Section::Performance,
+            );
+            view.draw(&editor)?;
+            editor.scroll = view.max_scroll;
+            view.draw(&editor)?;
+            let (rect, _) = view
+                .hits
+                .iter()
+                .find(|(_, a)| matches!(a, Action::Dropdown(Choice::Priority)))
+                .ok_or("Missing Process Priority dropdown")?;
+            assert!(rect[3] >= 40.0, "priority combo clipped in {language}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn appearance_and_advanced_dependency_gates_match_runtime() -> Result<()> {
+        use crate::settings_editor::Slider;
+        let mut view = SettingsView::new(96)?;
+        let mut editor = Editor::new(
+            &NotchSettings {
+                has_seen_cpp26_notice: true,
+                enable_blur_effects: true,
+                show_media_art_background: false,
+                enable_spotify_lyrics: false,
+                enable_you_tube_subtitles: true,
+                ..NotchSettings::default()
+            },
+            Section::Appearance,
+        );
+        view.draw(&editor)?;
+        editor.scroll = view.max_scroll;
+        view.draw(&editor)?;
+        assert!(
+            !view
+                .hits
+                .iter()
+                .any(|(_, a)| matches!(a, Action::Slider(Slider::BlurBrightness)))
+        );
+
+        editor.edit(Action::Page(Section::Advanced), 0.0);
+        view.draw(&editor)?;
+        let mut found = false;
+        let mut pos = 0.0;
+        while pos <= view.max_scroll + 1.0 {
+            editor.scroll = pos.min(view.max_scroll);
+            view.draw(&editor)?;
+            if view
+                .hits
+                .iter()
+                .any(|(_, a)| matches!(a, Action::Slider(Slider::DarkOverlay)))
+            {
+                found = true;
+                break;
+            }
+            if pos >= view.max_scroll {
+                break;
+            }
+            pos += 250.0;
+        }
+        assert!(found);
+        Ok(())
+    }
+
+    #[test]
     fn control_center_disables_battery_dependents_when_indicator_off() -> Result<()> {
         use crate::settings_editor::Choice;
         let mut view = SettingsView::new(120)?;
@@ -4122,6 +4197,7 @@ impl Ui<'_> {
             Section::Spotlight => Some(self.spotlight(start)?),
             Section::Translation => Some(self.translation(start)?),
             Section::Advanced => Some(self.advanced(start)?),
+            Section::Performance => Some(self.performance(start)?),
             Section::Privacy => Some(self.privacy(start)?),
             Section::System => Some(self.system(start)?),
             _ => None,

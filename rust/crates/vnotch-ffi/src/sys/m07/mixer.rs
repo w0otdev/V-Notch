@@ -269,6 +269,31 @@ fn invalidate_capture_volume_if_tick(used_tick: u64) {
     }
 }
 
+/// Gets `(scalar, is_muted)` of the default capture endpoint.
+///
+/// # Errors
+/// Returns `Err(hresult)` on `CoreAudio` failure.
+pub fn capture_volume_get_state() -> Result<(f32, bool), i32> {
+    let (vol, tick) = acquire_capture_volume()?;
+    // SAFETY: Valid COM `IAudioEndpointVolume` calls outside `CAPTURE_CACHE` lock.
+    let scalar = match unsafe { vol.0.GetMasterVolumeLevelScalar() } {
+        Ok(s) => s,
+        Err(e) => {
+            invalidate_capture_volume_if_tick(tick);
+            return Err(e.code().0);
+        }
+    };
+    // SAFETY: Valid COM `GetMute` call on live `IAudioEndpointVolume`.
+    let muted = match unsafe { vol.0.GetMute() } {
+        Ok(m) => m.as_bool(),
+        Err(e) => {
+            invalidate_capture_volume_if_tick(tick);
+            return Err(e.code().0);
+        }
+    };
+    Ok((scalar, muted))
+}
+
 /// Gets the master scalar volume (`0.0..=1.0`) of the default capture endpoint.
 ///
 /// # Errors
@@ -285,7 +310,8 @@ pub fn capture_volume_get() -> Result<f32, i32> {
     }
 }
 
-/// Sets the master scalar volume (`0.0..=1.0`) of the default capture endpoint.
+/// Sets the master scalar volume (`0.0..=1.0`) of the default capture endpoint,
+/// auto-unmuting when `scalar > 0.001`.
 ///
 /// # Errors
 /// Returns `Err(hresult)` on `CoreAudio` failure.
@@ -293,7 +319,28 @@ pub fn capture_volume_set(scalar: f32) -> Result<(), i32> {
     let (vol, tick) = acquire_capture_volume()?;
     let clamped = scalar.clamp(0.0, 1.0);
     // SAFETY: Valid COM `SetMasterVolumeLevelScalar` call outside `CAPTURE_CACHE` lock.
-    match unsafe { vol.0.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) } {
+    if let Err(e) = unsafe { vol.0.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) } {
+        invalidate_capture_volume_if_tick(tick);
+        return Err(e.code().0);
+    }
+    if clamped > 0.001 {
+        // SAFETY: Auto-unmute capture endpoint on positive slider write if currently muted.
+        if unsafe { vol.0.GetMute() }.is_ok_and(windows::core::BOOL::as_bool) {
+            // SAFETY: Valid COM `SetMute` call outside `CAPTURE_CACHE` lock.
+            let _ = unsafe { vol.0.SetMute(false, std::ptr::null()) };
+        }
+    }
+    Ok(())
+}
+
+/// Sets mute state on the default capture endpoint.
+///
+/// # Errors
+/// Returns `Err(hresult)` on `CoreAudio` failure.
+pub fn capture_volume_set_mute(muted: bool) -> Result<(), i32> {
+    let (vol, tick) = acquire_capture_volume()?;
+    // SAFETY: Valid COM `SetMute` call outside `CAPTURE_CACHE` lock.
+    match unsafe { vol.0.SetMute(muted, std::ptr::null()) } {
         Ok(()) => Ok(()),
         Err(e) => {
             invalidate_capture_volume_if_tick(tick);

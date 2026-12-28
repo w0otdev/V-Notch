@@ -396,6 +396,9 @@ impl MediaEngineHost {
         };
         drop(pin);
         self.snapshot.write().is_pinned = new_pinned;
+        if !new_pinned {
+            self.dirty.mark(super::smtc::DIRTY_SESSIONS);
+        }
         new_pinned
     }
 
@@ -549,6 +552,17 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    fn clear_expired_poll_timers(&self, now_ticks: i64) {
+        let mut rec = self.reconcile.lock();
+        if rec.edge_seek_poll_utc > 0 && rec.edge_seek_poll_utc <= now_ticks {
+            rec.edge_seek_poll_utc = 0;
+        }
+        if rec.timeline_pending_poll_utc > 0 && rec.timeline_pending_poll_utc <= now_ticks {
+            rec.timeline_pending_poll_utc = 0;
+        }
+    }
+
+    #[cfg(all(windows, not(miri)))]
     async fn pump_smtc_loop(
         &self,
         adapter: &mut super::smtc::WinRtSmtcAdapter,
@@ -567,18 +581,7 @@ impl MediaEngineHost {
             tokio::select! {
                 () = self.dirty.notified() => {}
                 () = sleep_until_opt(deadline) => {
-                    let now_ticks = current_utc_dotnet_ticks();
-                    {
-                        let mut rec = self.reconcile.lock();
-                        if rec.edge_seek_poll_utc > 0 && rec.edge_seek_poll_utc <= now_ticks {
-                            rec.edge_seek_poll_utc = 0;
-                        }
-                        if rec.timeline_pending_poll_utc > 0
-                            && rec.timeline_pending_poll_utc <= now_ticks
-                        {
-                            rec.timeline_pending_poll_utc = 0;
-                        }
-                    }
+                    self.clear_expired_poll_timers(current_utc_dotnet_ticks());
                     if let Ok(sessions) = adapter.collect_sessions(false).await {
                         self.reconcile_sessions(&sessions);
                     }
@@ -819,14 +822,44 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    fn classify_missing_duration(
+        rec: &mut ReconcileState,
+        plat: MediaPlatform,
+        duration_ticks: i64,
+        now_ticks: i64,
+    ) -> (bool, bool) {
+        const TIMELINE_PENDING_WINDOW_TICKS: i64 = 6 * TICKS_PER_SECOND;
+        const NON_LIVE_PENDING_MAX_TICKS: i64 = 15 * TICKS_PER_SECOND;
+        rec.classifier.reset();
+        if !can_platform_be_live(plat) {
+            rec.timeline_pending_poll_utc = next_timeline_pending_poll_utc(
+                now_ticks,
+                rec.last_track_change_utc,
+                NON_LIVE_PENDING_MAX_TICKS,
+            );
+            return (true, true);
+        }
+        let pending = duration_ticks <= 0
+            && now_ticks.saturating_sub(rec.last_track_change_utc) < TIMELINE_PENDING_WINDOW_TICKS;
+        rec.timeline_pending_poll_utc = if pending {
+            next_timeline_pending_poll_utc(
+                now_ticks,
+                rec.last_track_change_utc,
+                TIMELINE_PENDING_WINDOW_TICKS,
+            )
+        } else {
+            0
+        };
+        (true, pending)
+    }
+
+    #[cfg(all(windows, not(miri)))]
     fn classify_and_init_sync(
         &self,
         winner: &SmtcRawSession,
         (plat, clean_title, track_changed): (MediaPlatform, &str, bool),
         now_ticks: i64,
     ) -> (bool, bool) {
-        const TIMELINE_PENDING_WINDOW_TICKS: i64 = 6 * TICKS_PER_SECOND;
-        const NON_LIVE_PENDING_MAX_TICKS: i64 = 15 * TICKS_PER_SECOND;
         let mut rec = self.reconcile.lock();
         if rec.startup_sync_until_utc == 0 {
             rec.startup_sync_until_utc = now_ticks.saturating_add(5 * TICKS_PER_SECOND);
@@ -837,44 +870,28 @@ impl MediaEngineHost {
         if track_changed {
             rec.edge_seek_poll_utc = 0;
         }
-        if !can_platform_be_live(plat) {
-            rec.classifier.reset();
-            let missing_dur = !MediaTimelinePolicy::has_finite_duration(winner.duration_ticks);
-            rec.timeline_pending_poll_utc = if missing_dur {
-                next_timeline_pending_poll_utc(
-                    now_ticks,
-                    rec.last_track_change_utc,
-                    NON_LIVE_PENDING_MAX_TICKS,
-                )
-            } else {
-                0
-            };
-            return (missing_dur, missing_dur);
-        }
         if !MediaTimelinePolicy::has_finite_duration(winner.duration_ticks) {
-            rec.classifier.reset();
-            let pending = winner.duration_ticks <= 0
-                && now_ticks.saturating_sub(rec.last_track_change_utc)
-                    < TIMELINE_PENDING_WINDOW_TICKS;
-            rec.timeline_pending_poll_utc = if pending {
-                next_timeline_pending_poll_utc(
-                    now_ticks,
-                    rec.last_track_change_utc,
-                    TIMELINE_PENDING_WINDOW_TICKS,
-                )
-            } else {
-                0
-            };
-            return (true, pending);
+            return Self::classify_missing_duration(
+                &mut rec,
+                plat,
+                winner.duration_ticks,
+                now_ticks,
+            );
         }
         rec.timeline_pending_poll_utc = 0;
+        if !can_platform_be_live(plat) {
+            rec.classifier.reset();
+            return (false, false);
+        }
         let identity = format!("{}|{}", winner.session_key, clean_title);
-        let dur_sec = ticks_to_secs(winner.duration_ticks);
-        let seek_start_sec = ticks_to_secs(winner.seek_start_ticks);
-        let now_sec = ticks_to_secs(now_ticks);
         let classified_live = rec.classifier.classify(
             &identity,
-            (dur_sec, seek_start_sec, now_sec, winner.is_playing),
+            (
+                ticks_to_secs(winner.duration_ticks),
+                ticks_to_secs(winner.seek_start_ticks),
+                ticks_to_secs(now_ticks),
+                winner.is_playing,
+            ),
         );
         (classified_live, false)
     }
@@ -1624,56 +1641,36 @@ mod tests {
     }
 
     #[test]
-    fn timeline_pending_schedules_reconcile_and_clears_once_duration_or_live_settles() {
-        let host = MediaEngineHost::new(0, b"").expect("host");
+    fn timeline_pending_schedules_reconcile_and_clears_once_duration_or_live_settles()
+    -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, b"")?;
         let t0 = 638_700_000_000_000_000_i64;
+        let check = |raw: &SmtcRawSession, changed: bool, now: i64| {
+            let state = host.classify_and_init_sync(
+                raw,
+                (MediaPlatform::YouTube, &raw.title, changed),
+                now,
+            );
+            (state, compute_reconcile_delay(&host.reconcile.lock(), now))
+        };
         let mut pending = mk_raw("chrome.exe|0", 0, 0, 0);
-        pending.source_app_id = "chrome.exe".into();
-        pending.title = "New Video".into();
-        pending.is_playing = false;
-
+        (pending.source_app_id, pending.title, pending.is_playing) =
+            ("chrome.exe".into(), "New Video".into(), false);
         assert_eq!(
-            host.classify_and_init_sync(
-                &pending,
-                (MediaPlatform::YouTube, &pending.title, true),
-                t0
-            ),
-            (true, true)
+            check(&pending, true, t0),
+            ((true, true), Some(std::time::Duration::from_millis(375)))
         );
         assert_eq!(
-            compute_reconcile_delay(&host.reconcile.lock(), t0),
-            Some(std::time::Duration::from_millis(375))
+            check(&pending, false, t0 + 6 * TICKS_PER_SECOND),
+            ((true, false), None)
         );
-
-        let t_live = t0 + 6 * TICKS_PER_SECOND;
-        assert_eq!(
-            host.classify_and_init_sync(
-                &pending,
-                (MediaPlatform::YouTube, &pending.title, false),
-                t_live,
-            ),
-            (true, false)
-        );
-        assert_eq!(
-            compute_reconcile_delay(&host.reconcile.lock(), t_live),
-            None
-        );
-
         let mut ready = mk_raw("chrome.exe|0", 1, 180, 0);
-        ready.source_app_id = "chrome.exe".into();
-        ready.title = "New Video".into();
+        (ready.source_app_id, ready.title) = ("chrome.exe".into(), "New Video".into());
         assert_eq!(
-            host.classify_and_init_sync(
-                &ready,
-                (MediaPlatform::YouTube, &ready.title, false),
-                t0 + TICKS_PER_SECOND,
-            ),
-            (false, false)
+            check(&ready, false, t0 + TICKS_PER_SECOND),
+            ((false, false), None)
         );
-        assert_eq!(
-            compute_reconcile_delay(&host.reconcile.lock(), t0 + TICKS_PER_SECOND),
-            None
-        );
+        Ok(())
     }
 
     #[test]
@@ -1807,6 +1804,19 @@ mod tests {
         assert_eq!(host.snapshot.read().position_ticks, dur);
         let frame = host.progress_tick(t0 + TICKS_PER_SECOND);
         assert_eq!(frame.position_ticks, dur);
+    }
+
+    #[test]
+    fn unpinning_marks_smtc_sessions_dirty_for_reconcile() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        assert!(host.toggle_pin("Spotify.exe|0", true));
+        assert_eq!(host.dirty.take_all(), 0);
+        assert!(!host.toggle_pin("Spotify.exe|0", true));
+        assert_ne!(
+            host.dirty.take_all() & crate::sys::m10::smtc::DIRTY_SESSIONS,
+            0
+        );
+        Ok(())
     }
 }
 

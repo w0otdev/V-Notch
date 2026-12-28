@@ -88,7 +88,30 @@ mod tests {
         song.media_source = "YouTube".into();
         song.youtube_video_id = "abcdefghijk".into();
         assert_eq!(state.source(&song), Some(Source::Subtitles));
-        assert_eq!(state.policy.subtitles.as_ref().map(|s| s.1), Some(false));
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.allow_auto),
+            Some(false)
+        );
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.language.as_str()),
+            Some(data.language.as_str())
+        );
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.priority.as_str()),
+            Some(data.subtitle_priority.as_str())
+        );
+        data.language = "vi".into();
+        data.subtitle_priority = "english,native,auto".into();
+        state.configure(&data, false);
+        assert!(state.dirty);
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.language.as_str()),
+            Some("vi")
+        );
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.priority.as_str()),
+            Some("english,native,auto")
+        );
     }
 
     #[test]
@@ -656,10 +679,17 @@ enum Source {
     Subtitles,
 }
 
+#[derive(PartialEq)]
+struct SubtitlePolicy {
+    language: String,
+    priority: String,
+    allow_auto: bool,
+}
+
 #[derive(Default, PartialEq)]
 struct Policy {
     spotify: Option<String>,
-    subtitles: Option<(String, bool)>,
+    subtitles: Option<SubtitlePolicy>,
     canvas: bool,
 }
 
@@ -698,6 +728,7 @@ struct CanvasRequest<'a> {
 #[serde(rename_all = "camelCase")]
 struct SubtitleConfigRequest<'a> {
     preferred_language: &'a str,
+    subtitle_priority: &'a str,
     allow_auto_generated: bool,
 }
 
@@ -776,11 +807,10 @@ impl Lyrics {
             && (committed || self.policy.canvas);
         let policy = Policy {
             spotify: spotify.then(|| data.lyrics_provider_priority.clone()),
-            subtitles: subtitles.then(|| {
-                (
-                    data.subtitle_priority.clone(),
-                    !data.ignore_you_tube_auto_subtitles,
-                )
+            subtitles: subtitles.then(|| SubtitlePolicy {
+                language: data.language.clone(),
+                priority: data.subtitle_priority.clone(),
+                allow_auto: !data.ignore_you_tube_auto_subtitles,
             }),
             canvas,
         };
@@ -1081,16 +1111,19 @@ impl Lyrics {
         track: &MediaSnapshot,
         (source, force): (Source, bool),
     ) -> Result<u64> {
-        let (language, auto) = self
+        let (language, priority, auto) = self
             .policy
             .subtitles
             .as_ref()
-            .map_or(("", false), |(lang, auto)| (lang.as_str(), *auto));
+            .map_or(("", "", false), |sub| {
+                (sub.language.as_str(), sub.priority.as_str(), sub.allow_auto)
+            });
         self.request_buf.clear();
         serde_json::to_writer(
             &mut self.request_buf,
             &SubtitleConfigRequest {
                 preferred_language: language,
+                subtitle_priority: priority,
                 allow_auto_generated: auto,
             },
         )?;

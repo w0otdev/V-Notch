@@ -427,9 +427,22 @@ impl Drop for Translation {
 impl Translation {
     pub fn new(owner: HWND, data: &NotchSettings, reduced: bool) -> Result<Self> {
         let backend = Backend::new(crate::settings::profile_path()?)?;
-        let mut host = Self::empty(create(owner)?, backend, data, reduced);
+        let hwnd = create(owner)?;
+        super::apply_visibility(hwnd, data.invisible_mode);
+        let mut host = Self::empty(hwnd, backend, data, reduced);
         host.apply_settings(data, reduced)?;
         Ok(host)
+    }
+
+    pub(super) fn apply_invisible(&self, enabled: bool) {
+        super::apply_visibility(self.hwnd, enabled);
+    }
+
+    pub(super) fn unload_model(&mut self) {
+        self.active = None;
+        self.backend.unload_and_wait(Duration::from_millis(500));
+        self.idle.used = false;
+        self.stop_idle_release();
     }
     #[expect(
         clippy::too_many_lines,
@@ -565,18 +578,20 @@ impl Translation {
         let format_changed = self.data.format_translation_text != data.format_translation_text;
         let close = self.should_close(data);
         let ui_language_changed = self.data.language != data.language;
+        let invisible_changed = self.data.invisible_mode != data.invisible_mode;
         self.data = data.clone();
         self.reduced = reduced;
         self.track.expand_morph = self.track.expand_morph.filter(|_| !reduced);
         self.locale.set_language(&data.language);
+        if invisible_changed {
+            self.apply_invisible(data.invisible_mode);
+        }
         if ui_language_changed {
             self.relocalize();
         }
         if close {
             self.dismiss()?;
-            self.backend.unload();
-            self.idle.used = false;
-            self.stop_idle_release();
+            self.unload_model();
         }
         self.sync_watch(data)?;
         if !close && self.view.is_some() {
@@ -590,9 +605,7 @@ impl Translation {
         Ok(())
     }
     pub fn model_changed(&mut self) -> Result<()> {
-        self.backend.unload();
-        self.idle.used = false;
-        self.stop_idle_release();
+        self.unload_model();
         self.dismiss()
     }
 
@@ -833,7 +846,7 @@ impl Translation {
             other => {
                 let target = other
                     .as_ref()
-                    .map_or(self.data.translation_source_language.as_str(), |answer| {
+                    .map_or(self.data.translation_target_language.as_str(), |answer| {
                         answer.target.as_str()
                     });
                 Answer::new(
@@ -1470,8 +1483,11 @@ impl Translation {
 
     fn finish(&mut self, answer: Answer, now: Instant) {
         let notes = self.notes(&answer);
-        if answer.conversion.is_none() && !answer.summary && !answer.truncated {
-            self.summary = Some(answer.clone());
+        if answer.conversion.is_none() {
+            self.panel.input.currencies = None;
+            if !answer.summary && !answer.truncated {
+                self.summary = Some(answer.clone());
+            }
         }
         self.panel.activity.busy = false;
         self.panel.status = notes.join(" · ");
@@ -1684,6 +1700,26 @@ impl Translation {
             .open_menu(hit, index, self.reduced || keyboard);
     }
 
+    fn choose_currency(&mut self, side: Hit, code: String) -> Result<()> {
+        let Some((from, to)) = &mut self.panel.input.currencies else {
+            return Ok(());
+        };
+        if side == Hit::Source {
+            *from = code;
+        } else {
+            *to = code;
+        }
+        if side == Hit::Target && to.is_empty() {
+            self.backend.cancel();
+            self.active = None;
+            self.panel.answer = None;
+            self.panel
+                .status(&self.locale, "translation.currencyChoose");
+            return Ok(());
+        }
+        self.request(false)
+    }
+
     fn choose(&mut self, index: usize) -> Result<Effect> {
         let Some((side, _)) = self.panel.menu.take() else {
             return Ok(Effect::Handled);
@@ -1692,26 +1728,20 @@ impl Translation {
             return Ok(Effect::Handled);
         };
         self.panel.focus = Some(side);
-        if let Some((from, to)) = &mut self.panel.input.currencies {
-            if side == Hit::Source {
-                *from = code;
-            } else {
-                *to = code;
-            }
-            self.request(false)?;
-        } else {
-            if side == Hit::Source {
-                self.data.translation_source_language = code;
-            } else {
-                self.data.translation_target_language = code;
-            }
-            self.request(false)?;
-            return Ok(Effect::SaveLanguages(
-                self.data.translation_source_language.clone(),
-                self.data.translation_target_language.clone(),
-            ));
+        if self.panel.input.currencies.is_some() {
+            self.choose_currency(side, code)?;
+            return Ok(Effect::Handled);
         }
-        Ok(Effect::Handled)
+        if side == Hit::Source {
+            self.data.translation_source_language = code;
+        } else {
+            self.data.translation_target_language = code;
+        }
+        self.request(false)?;
+        Ok(Effect::SaveLanguages(
+            self.data.translation_source_language.clone(),
+            self.data.translation_target_language.clone(),
+        ))
     }
 
     fn can_summarize(&self) -> bool {
@@ -2972,6 +3002,91 @@ mod tests {
         host.open_menu(Hit::Target);
         let ptr = host.panel.interaction.menu_surface(Hit::Target, true);
         assert!(ptr.opacity < 0.1 && (ptr.scale_x - 0.99).abs() <= 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_summary_uses_target_language_and_detected_auto_source_swaps_cleanly() -> Result<()> {
+        let mut host = test_host(true)?;
+        host.data.translation_source_language = "auto".into();
+        host.data.translation_target_language = "ja".into();
+        host.panel.input = Input::text("Long article text without a prior translation.");
+        host.panel.answer = None;
+        host.summary = None;
+        let summary_input = host.summary_input();
+        assert_eq!(summary_input.target, "ja");
+
+        let answer = Answer::new("こんにちは".into(), "en", "ja");
+        host.finish(answer, Instant::now());
+        assert_eq!(
+            host.swapped_language_pair(),
+            Some(("ja".into(), "en".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn target_currency_index_zero_clears_output_and_non_currency_finish_clears_mode() -> Result<()>
+    {
+        let mut host = test_host(true)?;
+        host.panel.input = Input::text("15 EUR");
+        host.panel.input.currencies = Some(("EUR".into(), "USD".into()));
+        host.panel.answer = Some(Answer::new("≈ 16.50 USD".into(), "en", "vi"));
+        host.panel.output = "≈ 16.50 USD".into();
+        host.open_menu(Hit::Target);
+        host.choose(0)?;
+        assert_eq!(
+            host.panel.input.currencies,
+            Some(("EUR".into(), String::new()))
+        );
+        assert!(host.active.is_none());
+        assert!(host.panel.answer.is_none());
+        assert!(host.panel.output.is_empty());
+        assert_eq!(
+            host.panel.status_key.as_deref(),
+            Some("translation.currencyChoose")
+        );
+
+        host.finish(Answer::new("Translated".into(), "en", "vi"), Instant::now());
+        assert!(host.panel.input.currencies.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unload_model_and_invisible_mode_apply_cleanly_on_translation_hwnd() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        };
+
+        let mut settings = NotchSettings {
+            enable_live_translation: false,
+            invisible_mode: true,
+            ..Default::default()
+        };
+        let mut host = Translation::new(ptr::null_mut(), &settings, true)?;
+        let mut affinity = 0_u32;
+        // SAFETY: `host.hwnd` is a live owned window created by `Translation::new`.
+        if unsafe { GetWindowDisplayAffinity(host.hwnd, &raw mut affinity) } != 0 {
+            assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE);
+        }
+        settings.invisible_mode = false;
+        host.apply_settings(&settings, true)?;
+        // SAFETY: `host.hwnd` is a live owned window created by `Translation::new`.
+        if unsafe { GetWindowDisplayAffinity(host.hwnd, &raw mut affinity) } != 0 {
+            assert_eq!(affinity, WDA_NONE);
+        }
+        host.apply_invisible(true);
+        // SAFETY: `host.hwnd` is a live owned window created by `Translation::new`.
+        if unsafe { GetWindowDisplayAffinity(host.hwnd, &raw mut affinity) } != 0 {
+            assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE);
+        }
+
+        host.active = Some(42);
+        host.idle.used = true;
+        host.idle.armed = true;
+        host.unload_model();
+        assert!(host.active.is_none());
+        assert!(!host.idle.used && !host.idle.armed);
         Ok(())
     }
 }

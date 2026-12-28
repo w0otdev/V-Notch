@@ -226,7 +226,7 @@ impl Monitor {
     }
 
     #[cfg(test)]
-    fn notice(&mut self, sequence: u32, own: bool) -> Option<Notice> {
+    pub(crate) fn notice(&mut self, sequence: u32, own: bool) -> Option<Notice> {
         self.observe(sequence, own).1
     }
 }

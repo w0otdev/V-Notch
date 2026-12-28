@@ -8,7 +8,10 @@ use std::thread::{self, JoinHandle};
 use vnotch_core::foundation::controls::progress_format_time;
 use vnotch_core::foundation::math::{ProgressSpringState, progress_spring_step};
 use vnotch_core::log::runtime_log::{LogLevel, RuntimeLogEngine};
-use vnotch_core::media::progress::{MediaTransportLogic, ProgressState, TICKS_PER_SECOND};
+use vnotch_core::media::progress::{
+    DEFAULT_CONSECUTIVE_REWIND_MS, DEFAULT_REWIND_THRESHOLD_MS, MediaTransportLogic, ProgressState,
+    TICKS_PER_MILLISECOND, TICKS_PER_SECOND,
+};
 use vnotch_rust::events::{EventQueue, SharedStr, share_str};
 use vnotch_rust::sys::m10::{
     BrowserTabAction, MediaEngineHost, MediaEvent, MediaSnapshot, TransportAction,
@@ -677,8 +680,36 @@ mod tests {
         assert_eq!(player.position, 0);
         player.position = 20 * TICKS_PER_SECOND;
         assert!(!player.prepare_previous_track(2500.0, false));
+        player.position = 3 * TICKS_PER_SECOND;
+        assert!(player.prepare_previous_track(7000.0, false));
         player.position = 2 * TICKS_PER_SECOND;
-        assert!(!player.prepare_previous_track(7000.0, false));
+        assert!(!player.prepare_previous_track(12_000.0, false));
+    }
+
+    #[test]
+    fn same_title_different_artist_resets_track_state_and_rewinds_progress() {
+        let mut player = Playback::default();
+        let mut song = MediaSnapshot {
+            session_key: "Spotify.exe|0".into(),
+            track: "Home".into(),
+            artist: "Artist A".into(),
+            duration_ticks: 180 * TICKS_PER_SECOND,
+            position_ticks: 90 * TICKS_PER_SECOND,
+            is_seek_enabled: true,
+            is_playing: true,
+            ..Default::default()
+        };
+        player.update_animated(song.clone(), 0.0, false);
+        player.notify_user_seek(90 * TICKS_PER_SECOND, 100.0, false);
+        assert!(player.seek_guard.is_some());
+
+        song.artist = "Artist B".into();
+        song.position_ticks = 0;
+        player.update_animated(song, 200.0, false);
+        assert!(player.seek_guard.is_none());
+        assert_eq!(player.position, 0);
+        assert_eq!(player.display_text(1), "Artist B");
+        assert!(player.active_fraction(240.0) > 0.05 && player.active_fraction(240.0) < 0.5);
     }
 
     #[test]
@@ -1059,9 +1090,13 @@ const MARQUEE_MAX_TRAVEL_MS: f64 = 14_000.0;
 const MARQUEE_MS_PER_DIP: f64 = 40.0;
 const MORPH_THROTTLE_MS: f64 = 400.0;
 const MORPH_TOTAL_MS: f64 = 600.0;
-const PREV_REWIND_THRESHOLD_TICKS: i64 = 3 * TICKS_PER_SECOND;
+const PREV_REWIND_THRESHOLD_TICKS: i64 = DEFAULT_REWIND_THRESHOLD_MS * TICKS_PER_MILLISECOND;
 const EXTERNAL_SEEK_THRESHOLD_TICKS: u64 = 2 * TICKS_PER_SECOND.unsigned_abs();
-const PREV_CONSECUTIVE_WINDOW_MS: f64 = 3000.0;
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Small millisecond constant (3000) fits f64 exactly"
+)]
+const PREV_CONSECUTIVE_WINDOW_MS: f64 = DEFAULT_CONSECUTIVE_REWIND_MS as f64;
 const PREV_REWIND_GUARD_MS: f64 = 5000.0;
 const USER_SEEK_GUARD_MS: f64 = 1500.0;
 type Command = (TransportAction, i64);
@@ -2276,12 +2311,17 @@ impl Playback {
                 || self.position.abs_diff(snapshot.position_ticks) < EXTERNAL_SEEK_THRESHOLD_TICKS)
     }
 
+    fn is_track_change(&self, snapshot: &MediaSnapshot) -> bool {
+        self.snapshot.session_key != snapshot.session_key
+            || self.snapshot.track != snapshot.track
+            || self.snapshot.artist != snapshot.artist
+    }
+
     fn apply_snapshot(&mut self, snapshot: MediaSnapshot) {
         if self.is_seeking() && !Self::seekable(&snapshot) {
             self.cancel_press(self.last_now);
         }
-        let track_changed = self.snapshot.session_key != snapshot.session_key
-            || self.snapshot.track != snapshot.track;
+        let track_changed = self.is_track_change(&snapshot);
         if track_changed {
             self.reset_track_state();
         }
@@ -2344,8 +2384,7 @@ impl Playback {
         let old_position = self.seek_origin.map_or(self.position, |(_, pos)| pos);
         let old_fraction = self.active_fraction(now);
         let prev_play = (self.play_morph, self.pending_play);
-        let track_changed = self.snapshot.session_key != snapshot.session_key
-            || self.snapshot.track != snapshot.track;
+        let track_changed = self.is_track_change(&snapshot);
         self.apply_snapshot(snapshot);
         let flags = (was_active, track_changed);
         self.update_animated_text((now, reduced), flags);
@@ -2459,7 +2498,7 @@ impl Playback {
             .last_prev_rewind
             .is_some_and(|last| now - last < PREV_CONSECUTIVE_WINDOW_MS);
         let should_rewind =
-            !consecutive && self.can_seek() && self.position > PREV_REWIND_THRESHOLD_TICKS;
+            !consecutive && self.can_seek() && self.position >= PREV_REWIND_THRESHOLD_TICKS;
         if should_rewind {
             self.last_prev_rewind = Some(now);
             self.rewind_guard_until = Some(now + PREV_REWIND_GUARD_MS);

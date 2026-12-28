@@ -197,14 +197,17 @@ mod tests {
         view.settings.enable_local_only_mode = false;
         view.sync_usage_with_online(Some(0), false);
         assert!(view.usage.is_none());
+        assert!(!view.usage_online());
         view.settings.track_claude_usage = true;
         view.sync_usage_with_online(Some(0), false);
         assert!(view.usage.is_some());
+        assert!(!view.usage_online());
         if let Some(host) = view.usage.take() {
             host.shutdown();
         }
         view.sync_usage_with_online(None, true);
         assert!(view.usage.is_none());
+        assert!(view.usage_online());
         Ok(())
     }
 
@@ -1948,6 +1951,13 @@ enum ShimmerMode {
     Live,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum UsageMode {
+    #[default]
+    LocalOnly,
+    Online,
+}
+
 #[derive(Default)]
 struct UsageHeight {
     tween: Option<ValueTween>,
@@ -1995,6 +2005,7 @@ pub struct MainView {
     motion_mode: MotionMode,
     pub forecast: Option<vnotch_core::power::WeatherForecast>,
     pub usage: Option<std::sync::Arc<AiUsageMonitorHost>>,
+    usage_mode: UsageMode,
     pub usage_motion: crate::usage_view::UsageMotion,
     usage_height: UsageHeight,
     lyrics_blend: LyricsBlend,
@@ -2065,6 +2076,7 @@ impl MainView {
             motion_mode: MotionMode::Full,
             forecast: None,
             usage: None,
+            usage_mode: UsageMode::LocalOnly,
             usage_motion: crate::usage_view::UsageMotion::default(),
             usage_height: UsageHeight::default(),
             lyrics_blend: LyricsBlend::default(),
@@ -2260,11 +2272,20 @@ impl MainView {
         self.sync_usage_with_online((!probe).then_some(hwnd), online);
     }
 
+    pub fn usage_online(&self) -> bool {
+        self.usage_mode == UsageMode::Online
+    }
+
     pub fn sync_usage_with_online(&mut self, hwnd: Option<isize>, online_ai: bool) {
         if let Some(old) = self.usage.take() {
             old.events().set_target_hwnd(0);
             old.shutdown();
         }
+        self.usage_mode = if online_ai {
+            UsageMode::Online
+        } else {
+            UsageMode::LocalOnly
+        };
         let d = &self.settings;
         let enable_codex = d.enable_ai_usage_monitoring && d.track_codex_usage && online_ai;
         let enable_claude = d.enable_ai_usage_monitoring && d.track_claude_usage;

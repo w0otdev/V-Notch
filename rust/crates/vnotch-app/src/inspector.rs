@@ -105,8 +105,10 @@ mod tests {
             };
             for logs in [false, true] {
                 let mut surface = Inspector::allocate(hwnd, logs, [false; 4], "en")?;
+                let mut flags = Flags::default();
+                flags.set(Flags::LOGS, logs);
                 surface.renderer.draw(&State {
-                    logs,
+                    flags,
                     sample: state.sample,
                     ..Default::default()
                 })?;
@@ -125,8 +127,10 @@ mod tests {
     fn inspector_surface_is_opaque_and_valid_premultiplied() -> Result<()> {
         for dpi in [96, 120, 144] {
             for logs in [false, true] {
+                let mut flags = Flags::default();
+                flags.set(Flags::LOGS, logs);
                 let state = State {
-                    logs,
+                    flags,
                     ..Default::default()
                 };
                 let mut panel = Panel::new(dpi, logs, state.collapsed, "en")?;
@@ -222,7 +226,7 @@ mod tests {
             );
             assert!(panel.hits.iter().any(|(_, a)| *a == Action::Copy(false)));
             state.collapsed[2] = true;
-            state.logs = true;
+            state.flags.set(Flags::LOGS, true);
             state.menu = Some(Menu::Filter);
             let mut panel = Panel::new(dpi, true, state.collapsed, "en")?;
             panel.draw(&state)?;
@@ -283,10 +287,23 @@ mod tests {
         let mut state = State::default();
         state.select_menu(Menu::View, 2);
         assert_eq!(state.view, 2);
-        assert!(state.locked);
-        state.locked = false;
+        assert!(state.flags.has(Flags::LOCKED));
+        state.flags.set(Flags::LOCKED, false);
         state.select_menu(Menu::View, 0);
-        assert!(!state.locked);
+        assert!(!state.flags.has(Flags::LOCKED));
+    }
+
+    #[test]
+    fn select_view_index_zero_clears_preview_music() -> Result<()> {
+        let mut view = crate::motion::MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        select_view(&mut view, 5, 0.0);
+        assert!(view.preview_music);
+        select_view(&mut view, 0, 10.0);
+        assert!(!view.preview_music);
+        Ok(())
     }
 }
 
@@ -411,6 +428,7 @@ pub(super) fn log_service(severity: PerfHealthLevel, category: &str, message: &s
 }
 
 pub(super) fn start_runtime_log(path: &Path, enabled: bool) {
+    crate::settings::register_log_clearer(clear_runtime_log);
     let level = if enabled {
         LogLevel::Debug
     } else {
@@ -429,6 +447,37 @@ pub(super) fn start_runtime_log(path: &Path, enabled: bool) {
         }
         Err(error) => crate::media::report(format_args!("Starting runtime log: {error}")),
     }
+}
+
+pub(super) fn clear_runtime_log() -> Result<()> {
+    let roaming = vnotch_rust::sys::setup_fs::query_known_setup_folders().roaming_app_data;
+    let logs_dir = (!roaming.trim().is_empty()).then(|| {
+        Path::new(&roaming)
+            .join(vnotch_core::security::paths::DIRECTORY_NAME)
+            .join("logs")
+    });
+    let had_active = {
+        let guard = service_logs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(log) = &guard.runtime_log {
+            log.clear(None)?;
+            true
+        } else {
+            false
+        }
+    };
+    if let Some(dir) = logs_dir {
+        if !had_active {
+            let path = dir.join("vnotch-debug.log");
+            if path.exists() {
+                let offline = RuntimeLogEngine::create(&path, LogLevel::None, false)?;
+                offline.clear(None)?;
+            }
+        }
+        crate::settings::clear_crash_logs_in(&dir)?;
+    }
+    Ok(())
 }
 
 pub(super) fn set_runtime_log_enabled(enabled: bool) {
@@ -539,6 +588,37 @@ enum Action {
     ToggleReducedMotion,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Flags(u8);
+
+impl Flags {
+    const LOGS: u8 = 1 << 0;
+    const LOCKED: u8 = 1 << 1;
+    const DRAGGABLE: u8 = 1 << 2;
+    const GLASS_MODE: u8 = 1 << 3;
+    const ISLAND_MODE: u8 = 1 << 4;
+    const REDUCED_MOTION: u8 = 1 << 5;
+    const TEST_BT_CONNECTED: u8 = 1 << 6;
+    const TEST_CHARGE_HIGH: u8 = 1 << 7;
+
+    fn has(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    fn set(&mut self, mask: u8, on: bool) {
+        if on {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
+
+    fn toggle(&mut self, mask: u8) -> bool {
+        self.0 ^= mask;
+        self.has(mask)
+    }
+}
+
 #[derive(Default)]
 struct State {
     sample: PerfSnapshot,
@@ -549,20 +629,25 @@ struct State {
     filter: usize,
     menu: Option<Menu>,
     collapsed: [bool; 4],
-    logs: bool,
-    locked: bool,
-    draggable: bool,
-    glass_mode: bool,
-    island_mode: bool,
-    reduced_motion: bool,
-    test_bt_connected: bool,
-    test_charge_high: bool,
+    flags: Flags,
     test_toast_seq: u32,
     offsets: [usize; 2],
     copied: Option<(bool, Instant)>,
 }
 
 impl State {
+    fn from_settings(data: &NotchSettings) -> Self {
+        let mut state = Self::default();
+        state.flags.set(
+            Flags::GLASS_MODE,
+            data.notch_style.eq_ignore_ascii_case("liquidglass"),
+        );
+        state
+            .flags
+            .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
+        state
+    }
+
     fn entries(&self, service: bool) -> impl DoubleEndedIterator<Item = &DiagnosticLogEntry> {
         let items = if service { &self.service } else { &self.alerts };
         items.iter().filter(move |item| {
@@ -588,7 +673,7 @@ impl State {
             Menu::View => {
                 self.view = index;
                 if index != 0 {
-                    self.locked = true;
+                    self.flags.set(Flags::LOCKED, true);
                 }
             }
             Menu::Filter => {
@@ -605,6 +690,10 @@ fn process_ram_percent(snapshot: &PerfSnapshot) -> f64 {
 }
 
 fn select_view(view: &mut crate::motion::MainView, index: usize, now: f64) {
+    if index == 0 {
+        view.preview_music = false;
+        return;
+    }
     let page = match index {
         1 => NotchView::Media,
         2 => NotchView::Secondary,
@@ -619,62 +708,73 @@ fn select_view(view: &mut crate::motion::MainView, index: usize, now: f64) {
     view.preview_music = index == 5;
 }
 
+#[derive(Clone, Copy)]
+struct CardStyle {
+    radius: f64,
+    scale: f64,
+    border: [u8; 3],
+    fill: [u8; 3],
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "Pixel bounds and premultiplied channel bytes are clamped to valid ranges"
+    reason = "Premultiplied channel bytes are clamped to valid u8 range"
 )]
-fn paint_card(
-    image: &mut RgbaImage,
-    [x, y, w, h]: Rect,
-    radius: f64,
-    scale: f64,
-    (border, fill): ([u8; 3], [u8; 3]),
-) {
+fn card_pixel(edge: f64, style: CardStyle) -> Option<[u8; 4]> {
+    let outer = edge.clamp(0.0, 1.0);
+    if outer <= 0.0 {
+        return None;
+    }
+    let inner = (edge - style.scale).clamp(0.0, 1.0);
+    let alpha = (outer * 255.0).round().clamp(0.0, 255.0) as u8;
+    let mix = |b: u8, f: u8| {
+        let straight = f64::from(b) * (1.0 - inner) + f64::from(f) * inner;
+        ((straight * outer).round().clamp(0.0, 255.0) as u8).min(alpha)
+    };
+    Some([
+        mix(style.border[0], style.fill[0]),
+        mix(style.border[1], style.fill[1]),
+        mix(style.border[2], style.fill[2]),
+        alpha,
+    ])
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Pixel bounds are clamped to image dimensions"
+)]
+fn paint_card(image: &mut RgbaImage, [x, y, width, height]: Rect, style: CardStyle) {
+    let scale = style.scale;
     let left = (x * scale).floor().max(0.0) as u32;
     let top = (y * scale).floor().max(0.0) as u32;
-    let right = ((x + w) * scale)
+    let right = ((x + width) * scale)
         .ceil()
         .max(0.0)
         .min(f64::from(image.width())) as u32;
-    let bottom = ((y + h) * scale)
+    let bottom = ((y + height) * scale)
         .ceil()
         .max(0.0)
         .min(f64::from(image.height())) as u32;
-    let cx = (x + w * 0.5) * scale;
-    let cy = (y + h * 0.5) * scale;
-    let half_w = w * 0.5 * scale;
-    let half_h = h * 0.5 * scale;
-    let r = radius.min(w * 0.5).min(h * 0.5) * scale;
+    let (cx, cy) = ((x + width * 0.5) * scale, (y + height * 0.5) * scale);
+    let (half_w, half_h) = (width * 0.5 * scale, height * 0.5 * scale);
+    let rad = style.radius.min(width * 0.5).min(height * 0.5) * scale;
     let stride = image.width() as usize;
     let (pixels, _) = image.as_mut().as_chunks_mut::<4>();
     for py in top..bottom {
-        let dy = (f64::from(py) + 0.5 - cy).abs() - (half_h - r);
+        let dy = (f64::from(py) + 0.5 - cy).abs() - (half_h - rad);
         let row = &mut pixels[py as usize * stride..][..stride];
         for px in left..right {
-            let dx = (f64::from(px) + 0.5 - cx).abs() - (half_w - r);
+            let dx = (f64::from(px) + 0.5 - cx).abs() - (half_w - rad);
             let dist = if dx > 0.0 && dy > 0.0 {
                 (dx * dx + dy * dy).sqrt()
             } else {
                 dx.max(dy)
             };
-            let edge = r + 0.5 - dist;
-            let outer = edge.clamp(0.0, 1.0);
-            if outer <= 0.0 {
-                continue;
+            if let Some(pixel) = card_pixel(rad + 0.5 - dist, style) {
+                row[px as usize] = pixel;
             }
-            let inner = (edge - scale).clamp(0.0, 1.0);
-            let alpha = (outer * 255.0).round().clamp(0.0, 255.0) as u8;
-            let mix = |b: u8, f: u8| {
-                let straight = f64::from(b) * (1.0 - inner) + f64::from(f) * inner;
-                ((straight * outer).round().clamp(0.0, 255.0) as u8).min(alpha)
-            };
-            row[px as usize] = [
-                mix(border[0], fill[0]),
-                mix(border[1], fill[1]),
-                mix(border[2], fill[2]),
-                alpha,
-            ];
         }
     }
 }
@@ -896,7 +996,7 @@ impl Panel {
         self.image.as_mut().fill(0);
         self.hits.clear();
         for x in [0.0, 358.0] {
-            if x > 0.0 && !state.logs {
+            if x > 0.0 && !state.flags.has(Flags::LOGS) {
                 break;
             }
             let w = if x == 0.0 { 350.0 } else { 460.0 };
@@ -904,9 +1004,12 @@ impl Panel {
             paint_card(
                 &mut self.image,
                 [x, 0.0, w, height],
-                6.0,
-                self.scale,
-                ([51, 51, 60], [30, 30, 34]),
+                CardStyle {
+                    radius: 6.0,
+                    scale: self.scale,
+                    border: [51, 51, 60],
+                    fill: [30, 30, 34],
+                },
             );
         }
         let title = self.locale.get("debug.title");
@@ -940,8 +1043,7 @@ impl Panel {
     fn checkbox(
         &mut self,
         (x, y, w): (f64, f64, f64),
-        key: &str,
-        checked: bool,
+        (key, checked): (&str, bool),
         action: Action,
     ) -> Result<()> {
         let label = self.locale.get(key);
@@ -969,70 +1071,78 @@ impl Panel {
         let title = self.locale.get("debug.viewState");
         self.canvas()
             .left(&title, (180.0, 77.0, 155.0), (11.0, TEXT))?;
-        for (x, w, key, checked, action) in [
+        for (x, w, key, flag, action) in [
             (
                 10.0,
                 133.0,
                 "debug.moveWithMouse",
-                state.draggable,
+                Flags::DRAGGABLE,
                 Action::Drag,
             ),
-            (147.0, 106.0, "debug.lockView", state.locked, Action::Lock),
+            (147.0, 106.0, "debug.lockView", Flags::LOCKED, Action::Lock),
         ] {
-            self.checkbox((x, 94.0, w), key, checked, action)?;
+            self.checkbox((x, 94.0, w), (key, state.flags.has(flag)), action)?;
         }
         self.button([257.0, 94.0, 83.0, 22.0], "tray.reset", Action::Reset)?;
         Ok(())
     }
 
-    fn dev_tools(&mut self, state: &State, y: f64) -> Result<f64> {
-        for (col, (key, action)) in [
-            ("debug.testToast", Action::TestToast),
-            ("debug.testCopy", Action::TestCopy),
-            ("debug.testCharge", Action::TestCharge),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+    fn dev_button_row(&mut self, y: f64, items: [(&str, Action); 3]) -> Result<()> {
+        for (col, (key, action)) in items.into_iter().enumerate() {
             let x = 10.0 + f64::from(u32::try_from(col).unwrap_or_default()) * 112.0;
             self.button([x, y, 106.0, 22.0], key, action)?;
         }
-        for (col, (key, action)) in [
-            ("debug.testBluetooth", Action::TestBluetooth),
-            ("debug.trimMemory", Action::TrimMemory),
-            ("debug.openData", Action::OpenData),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = 10.0 + f64::from(u32::try_from(col).unwrap_or_default()) * 112.0;
-            self.button([x, y + 26.0, 106.0, 22.0], key, action)?;
-        }
-        for (x, w, key, checked, action) in [
+        Ok(())
+    }
+
+    fn dev_checkbox_row(&mut self, state: &State, y: f64) -> Result<()> {
+        const ITEMS: [(f64, f64, &str, u8, Action); 3] = [
             (
                 10.0,
                 108.0,
                 "debug.toggleGlass",
-                state.glass_mode,
+                Flags::GLASS_MODE,
                 Action::ToggleGlass,
             ),
             (
                 122.0,
                 106.0,
                 "debug.toggleIsland",
-                state.island_mode,
+                Flags::ISLAND_MODE,
                 Action::ToggleIsland,
             ),
             (
                 232.0,
                 108.0,
                 "debug.toggleMotion",
-                state.reduced_motion,
+                Flags::REDUCED_MOTION,
                 Action::ToggleReducedMotion,
             ),
-        ] {
-            self.checkbox((x, y + 52.0, w), key, checked, action)?;
+        ];
+        for (x, w, key, flag, action) in ITEMS {
+            self.checkbox((x, y, w), (key, state.flags.has(flag)), action)?;
         }
+        Ok(())
+    }
+
+    fn dev_tools(&mut self, state: &State, y: f64) -> Result<f64> {
+        self.dev_button_row(
+            y,
+            [
+                ("debug.testToast", Action::TestToast),
+                ("debug.testCopy", Action::TestCopy),
+                ("debug.testCharge", Action::TestCharge),
+            ],
+        )?;
+        self.dev_button_row(
+            y + 26.0,
+            [
+                ("debug.testBluetooth", Action::TestBluetooth),
+                ("debug.trimMemory", Action::TrimMemory),
+                ("debug.openData", Action::OpenData),
+            ],
+        )?;
+        self.dev_checkbox_row(state, y + 52.0)?;
         Ok(y + DEV_TOOLS_HEIGHT)
     }
 
@@ -1094,7 +1204,7 @@ impl Panel {
     }
 
     fn service_logs(&mut self, state: &State) -> Result<()> {
-        if state.logs {
+        if state.flags.has(Flags::LOGS) {
             let title = self.locale.get("debug.runtimeLogs");
             self.canvas()
                 .left(&title, (368.0, 17.0, 400.0), (12.0, TEXT))?;
@@ -1115,6 +1225,37 @@ impl Panel {
         Ok(())
     }
 
+    fn draw_menu(&mut self, state: &State, menu: Menu) -> Result<()> {
+        let (x, mut top, w, items, selected) = match menu {
+            Menu::View => (10.0, 90.0, 160.0, &VIEWS[..], state.view),
+            Menu::Filter => (368.0, 56.0, 260.0, &FILTERS[..], state.filter),
+        };
+        let total_h = f64::from(u32::try_from(items.len()).unwrap_or_default()) * 22.0;
+        self.canvas().fill(
+            [x - 1.0, top - 1.0, w + 2.0, total_h + 2.0],
+            4.0,
+            [74, 74, 86],
+        );
+        for (i, item) in items.iter().enumerate() {
+            let rect = [x, top, w, 22.0];
+            self.hits.push((rect, Action::Select(menu, i)));
+            let label = match *item {
+                "×" | "Spotify" => (*item).to_owned(),
+                _ => self.locale.get(item),
+            };
+            let bg = if i == selected {
+                [44, 66, 86]
+            } else {
+                [38, 38, 44]
+            };
+            let mut surface = self.canvas();
+            surface.fill(rect, 2.0, bg);
+            surface.left(&label, (x + 6.0, top + 11.0, w - 10.0), (10.5, TEXT))?;
+            top += 22.0;
+        }
+        Ok(())
+    }
+
     fn draw(&mut self, state: &State) -> Result<()> {
         self.background(state)?;
         self.health(state)?;
@@ -1123,33 +1264,7 @@ impl Panel {
         self.performance(state)?;
         self.service_logs(state)?;
         if let Some(menu) = state.menu {
-            let (x, mut top, w, items, selected) = match menu {
-                Menu::View => (10.0, 90.0, 160.0, &VIEWS[..], state.view),
-                Menu::Filter => (368.0, 56.0, 260.0, &FILTERS[..], state.filter),
-            };
-            let total_h = f64::from(u32::try_from(items.len()).unwrap_or_default()) * 22.0;
-            self.canvas().fill(
-                [x - 1.0, top - 1.0, w + 2.0, total_h + 2.0],
-                4.0,
-                [74, 74, 86],
-            );
-            for (i, item) in items.iter().enumerate() {
-                let rect = [x, top, w, 22.0];
-                self.hits.push((rect, Action::Select(menu, i)));
-                let label = match *item {
-                    "×" | "Spotify" => (*item).to_owned(),
-                    _ => self.locale.get(item),
-                };
-                let bg = if i == selected {
-                    [44, 66, 86]
-                } else {
-                    [38, 38, 44]
-                };
-                let mut surface = self.canvas();
-                surface.fill(rect, 2.0, bg);
-                surface.left(&label, (x + 6.0, top + 11.0, w - 10.0), (10.5, TEXT))?;
-                top += 22.0;
-            }
+            self.draw_menu(state, menu)?;
         }
         Ok(())
     }
@@ -1253,6 +1368,16 @@ impl Inspector {
         Ok((surface, worker))
     }
 
+    fn initial_position(data: &NotchSettings, scale: f64, origin: POINT) -> POINT {
+        match (data.debug_window_x, data.debug_window_y) {
+            (Some(x), Some(y)) => POINT {
+                x: pixel(x * scale),
+                y: pixel(y * scale),
+            },
+            _ => origin,
+        }
+    }
+
     fn new(owner: HWND, data: &NotchSettings) -> Result<Self> {
         let work = settings_win32::monitor_work(settings_win32::bounds(owner)?)?;
         let origin = POINT {
@@ -1260,8 +1385,7 @@ impl Inspector {
             y: work.top + 12,
         };
         let hwnd = settings_win32::create_popup(owner, origin, true)?;
-        let setup = Self::resources(hwnd, data);
-        let (surface, worker) = setup.inspect_err(|_| {
+        let (surface, worker) = Self::resources(hwnd, data).inspect_err(|_| {
             // SAFETY: Ownership has not yet been transferred to Inspector.
             unsafe { DestroyWindow(hwnd) };
         })?;
@@ -1271,24 +1395,13 @@ impl Inspector {
             surface,
             worker,
             monitor: None,
-            state: State {
-                glass_mode: data.notch_style.eq_ignore_ascii_case("liquid-glass"),
-                island_mode: data.enable_dynamic_island_mode,
-                ..State::default()
-            },
+            state: State::from_settings(data),
             frames: 0,
             sampled: Instant::now(),
             pressed: None,
             wheel_remainder: [0; 2],
         };
-        let scale = inspector.surface.scale;
-        let position = match (data.debug_window_x, data.debug_window_y) {
-            (Some(x), Some(y)) => POINT {
-                x: pixel(x * scale),
-                y: pixel(y * scale),
-            },
-            _ => origin,
-        };
+        let position = Self::initial_position(data, inspector.surface.scale, origin);
         inspector.paint(position)?;
         super::apply_visibility(hwnd, data.invisible_mode);
         // SAFETY: A visible, non-activating tool window is owned by the main popup.
@@ -1429,41 +1542,38 @@ impl Inspector {
             Action::Toggle(i) => {
                 let mut collapsed = self.state.collapsed;
                 collapsed[i] = !collapsed[i];
-                self.surface = Self::allocate(self.hwnd, self.state.logs, collapsed, language)?;
+                let logs = self.state.flags.has(Flags::LOGS);
+                self.surface = Self::allocate(self.hwnd, logs, collapsed, language)?;
                 self.state.collapsed = collapsed;
             }
-            Action::Drag => self.state.draggable = !self.state.draggable,
-            Action::Lock => self.state.locked = !self.state.locked,
+            Action::Drag => {
+                let _ = self.state.flags.toggle(Flags::DRAGGABLE);
+            }
+            Action::Lock => {
+                let _ = self.state.flags.toggle(Flags::LOCKED);
+            }
+            Action::ToggleReducedMotion => {
+                let _ = self.state.flags.toggle(Flags::REDUCED_MOTION);
+            }
             Action::Logs => {
-                let logs = !self.state.logs;
+                let logs = !self.state.flags.has(Flags::LOGS);
                 self.surface = Self::allocate(self.hwnd, logs, self.state.collapsed, language)?;
-                self.state.logs = logs;
+                self.state.flags.set(Flags::LOGS, logs);
             }
             Action::Menu(menu) => self.state.menu = Some(menu),
             Action::Select(menu, index) => self.state.select_menu(menu, index),
-            Action::Copy(service) => {
-                let text = self.state.log_text(service);
-                if !text.is_empty() {
-                    super::tray_win32::copy_text(self.hwnd, &text)?;
-                    self.state.copied = Some((service, Instant::now()));
-                }
-            }
-            Action::Clear(service) => {
-                self.clear_logs(service);
-            }
-            Action::ToggleReducedMotion => {
-                self.state.reduced_motion = !self.state.reduced_motion;
-            }
-            Action::Close
-            | Action::Reset
-            | Action::TestToast
-            | Action::TestCopy
-            | Action::TestCharge
-            | Action::TestBluetooth
-            | Action::TrimMemory
-            | Action::OpenData
-            | Action::ToggleGlass
-            | Action::ToggleIsland => {}
+            Action::Copy(service) => self.copy_logs(service)?,
+            Action::Clear(service) => self.clear_logs(service),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn copy_logs(&mut self, service: bool) -> Result<()> {
+        let text = self.state.log_text(service);
+        if !text.is_empty() {
+            super::tray_win32::copy_text(self.hwnd, &text)?;
+            self.state.copied = Some((service, Instant::now()));
         }
         Ok(())
     }
@@ -1511,9 +1621,16 @@ impl Preview {
                 .renderer
                 .locale
                 .set_language(&data.language);
-            inspector.state.glass_mode = data.notch_style.eq_ignore_ascii_case("liquid-glass");
-            inspector.state.island_mode = data.enable_dynamic_island_mode;
+            inspector.state.flags.set(
+                Flags::GLASS_MODE,
+                data.notch_style.eq_ignore_ascii_case("liquidglass"),
+            );
+            inspector
+                .state
+                .flags
+                .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
             super::apply_visibility(inspector.hwnd, data.invisible_mode);
+            let _ = inspector.repaint();
         } else {
             match Inspector::new(self.hwnd, data) {
                 Ok(inspector) => self.panels.inspector = Some(inspector),
@@ -1526,21 +1643,21 @@ impl Preview {
         self.panels
             .inspector
             .as_ref()
-            .is_some_and(|i| i.state.locked)
+            .is_some_and(|i| i.state.flags.has(Flags::LOCKED))
     }
 
     pub(super) fn inspector_drag(&self) -> bool {
         self.panels
             .inspector
             .as_ref()
-            .is_some_and(|i| i.state.draggable)
+            .is_some_and(|i| i.state.flags.has(Flags::DRAGGABLE))
     }
 
     pub(super) fn inspector_reduced_motion(&self) -> bool {
         self.panels
             .inspector
             .as_ref()
-            .is_some_and(|i| i.state.reduced_motion)
+            .is_some_and(|i| i.state.flags.has(Flags::REDUCED_MOTION))
     }
 
     pub(super) fn inspector_frame(&mut self) {
@@ -1550,14 +1667,10 @@ impl Preview {
     }
 
     fn inspector_change(&mut self, position: Option<(f64, f64)>, close: bool) -> Result<()> {
+        self.preferences.save_inspector(position, close)?;
         if let Some(dialog) = &mut self.panels.settings_window {
-            if dialog.editor.input.pending.is_some() {
-                return Ok(());
-            }
             dialog.editor.update_inspector(position, close);
             dialog.paint(false)?;
-        } else {
-            self.preferences.save_inspector(position, close)?;
         }
         crate::settings::apply_inspector(&mut self.view.settings, position, close);
         if close {
@@ -1586,35 +1699,90 @@ impl Preview {
         Ok(Some(false))
     }
 
+    fn preview_test_toast(&mut self, now: f64, ms: i64) -> Result<bool> {
+        let seq = self.panels.inspector.as_mut().map_or(1, |i| {
+            i.state.test_toast_seq = i.state.test_toast_seq.wrapping_add(1);
+            i.state.test_toast_seq
+        });
+        let item = vnotch_rust::sys::m05::AppNotificationEventPayload {
+            notification_id: seq,
+            creation_unix_ms: 0,
+            app_id: "VNotch.Debug".into(),
+            normalized_app: "V-Notch Debug".into(),
+            normalized_title: format!("Debug Notification #{seq}"),
+            normalized_body: "Live preview triggered from Performance Inspector.".into(),
+        };
+        let prev = self.view.settings.show_system_notifications;
+        self.view.settings.show_system_notifications = true;
+        let shown = self.present_notification(&item, now, ms)?;
+        self.view.settings.show_system_notifications = prev;
+        if !shown {
+            log_service(
+                PerfHealthLevel::Nominal,
+                "SYSTEM",
+                "Switch view to Collapsed/Compact to preview toast banner",
+            );
+        }
+        Ok(shown)
+    }
+
+    fn preview_test_charge(&mut self, now: f64) -> Result<bool> {
+        let high = self
+            .panels
+            .inspector
+            .as_mut()
+            .is_some_and(|i| i.state.flags.toggle(Flags::TEST_CHARGE_HIGH));
+        let charge = crate::battery::Charge::new(&vnotch_core::power::BatterySnapshot {
+            has_battery: true,
+            is_charging: true,
+            percentage: if high { 92 } else { 85 },
+            has_power_rate: true,
+            power_watts: if high { 18.5 } else { 45.0 },
+            ..Default::default()
+        });
+        let shown = self
+            .surface
+            .renderer
+            .show_charge(&mut self.view, charge, now)?;
+        if !shown {
+            log_service(
+                PerfHealthLevel::Nominal,
+                "BATTERY",
+                "Switch view to Collapsed/Compact to preview charging pill",
+            );
+        }
+        Ok(shown)
+    }
+
+    fn preview_test_bluetooth(&mut self, now: f64) -> Result<bool> {
+        let connected = self
+            .panels
+            .inspector
+            .as_mut()
+            .is_none_or(|i| i.state.flags.toggle(Flags::TEST_BT_CONNECTED));
+        let shown = self.surface.renderer.show_device(
+            &mut self.view,
+            crate::device_notice::Connection {
+                name: "AirPods Pro".into(),
+                icon: 0,
+                connected,
+            },
+            now,
+        )?;
+        if !shown {
+            log_service(
+                PerfHealthLevel::Nominal,
+                "BLUETOOTH",
+                "Switch view to Collapsed/Compact to preview Bluetooth pill",
+            );
+        }
+        Ok(shown)
+    }
+
     fn preview_inspector_overlay(&mut self, action: Action, now: f64) -> Result<bool> {
-        let ms = crate::desktop_layer::millis_i64(now);
+        let ms = super::desktop_layer::millis_i64(now);
         match action {
-            Action::TestToast => {
-                let seq = self.panels.inspector.as_mut().map_or(1, |i| {
-                    i.state.test_toast_seq = i.state.test_toast_seq.wrapping_add(1);
-                    i.state.test_toast_seq
-                });
-                let item = vnotch_rust::sys::m05::AppNotificationEventPayload {
-                    notification_id: seq,
-                    creation_unix_ms: 0,
-                    app_id: "VNotch.Debug".into(),
-                    normalized_app: "V-Notch Debug".into(),
-                    normalized_title: format!("Debug Notification #{seq}"),
-                    normalized_body: "Live preview triggered from Performance Inspector.".into(),
-                };
-                let prev = self.view.settings.show_system_notifications;
-                self.view.settings.show_system_notifications = true;
-                let shown = self.present_notification(&item, now, ms)?;
-                self.view.settings.show_system_notifications = prev;
-                if !shown {
-                    log_service(
-                        PerfHealthLevel::Nominal,
-                        "SYSTEM",
-                        "Switch view to Collapsed/Compact to preview toast banner",
-                    );
-                }
-                Ok(shown)
-            }
+            Action::TestToast => self.preview_test_toast(now, ms),
             Action::TestCopy => {
                 let peeked = self.view.clipboard_peek(now);
                 if !peeked {
@@ -1626,57 +1794,36 @@ impl Preview {
                 }
                 Ok(peeked)
             }
-            Action::TestCharge => {
-                let high = self.panels.inspector.as_mut().is_some_and(|i| {
-                    i.state.test_charge_high = !i.state.test_charge_high;
-                    i.state.test_charge_high
-                });
-                let charge = crate::battery::Charge::new(&vnotch_core::power::BatterySnapshot {
-                    has_battery: true,
-                    is_charging: true,
-                    percent: if high { 92 } else { 85 },
-                    has_power_rate: true,
-                    power_watts: if high { 18.5 } else { 45.0 },
-                    ..Default::default()
-                });
-                let shown = self
-                    .surface
-                    .renderer
-                    .show_charge(&mut self.view, charge, now)?;
-                if !shown {
-                    log_service(
-                        PerfHealthLevel::Nominal,
-                        "BATTERY",
-                        "Switch view to Collapsed/Compact to preview charging pill",
-                    );
-                }
-                Ok(shown)
-            }
-            Action::TestBluetooth => {
-                let connected = self.panels.inspector.as_mut().is_none_or(|i| {
-                    i.state.test_bt_connected = !i.state.test_bt_connected;
-                    i.state.test_bt_connected
-                });
-                let shown = self.surface.renderer.show_device(
-                    &mut self.view,
-                    crate::device_notice::Connection {
-                        name: "AirPods Pro".into(),
-                        icon: 0,
-                        connected,
-                    },
-                    now,
-                )?;
-                if !shown {
-                    log_service(
-                        PerfHealthLevel::Nominal,
-                        "BLUETOOTH",
-                        "Switch view to Collapsed/Compact to preview Bluetooth pill",
-                    );
-                }
-                Ok(shown)
-            }
+            Action::TestCharge => self.preview_test_charge(now),
+            Action::TestBluetooth => self.preview_test_bluetooth(now),
             _ => Ok(false),
         }
+    }
+
+    fn toggle_inspector_glass(&mut self, now: f64) {
+        let next_glass = !self
+            .view
+            .settings
+            .notch_style
+            .eq_ignore_ascii_case("liquidglass");
+        self.view.settings.notch_style = if next_glass {
+            "liquidglass".into()
+        } else {
+            "default".into()
+        };
+        if let Some(inspector) = &mut self.panels.inspector {
+            inspector.state.flags.set(Flags::GLASS_MODE, next_glass);
+        }
+        self.debug_apply_view_settings(now);
+    }
+
+    fn toggle_inspector_island(&mut self, now: f64) {
+        let next_island = !self.view.settings.enable_dynamic_island_mode;
+        self.view.settings.enable_dynamic_island_mode = next_island;
+        if let Some(inspector) = &mut self.panels.inspector {
+            inspector.state.flags.set(Flags::ISLAND_MODE, next_island);
+        }
+        self.debug_apply_view_settings(now);
     }
 
     fn apply_inspector_dev_action(&mut self, action: Action, now: f64) -> Result<bool> {
@@ -1702,37 +1849,22 @@ impl Preview {
                 );
                 Ok(false)
             }
-            Action::ToggleGlass => {
-                let next_glass = !self
-                    .view
-                    .settings
-                    .notch_style
-                    .eq_ignore_ascii_case("liquid-glass");
-                self.view.settings.notch_style = if next_glass {
-                    "liquid-glass".into()
-                } else {
-                    "default".into()
-                };
-                if let Some(inspector) = &mut self.panels.inspector {
-                    inspector.state.glass_mode = next_glass;
-                }
-                self.debug_apply_view_settings(now);
-                Ok(true)
-            }
-            Action::ToggleIsland => {
-                let next_island = !self.view.settings.enable_dynamic_island_mode;
-                self.view.settings.enable_dynamic_island_mode = next_island;
-                if let Some(inspector) = &mut self.panels.inspector {
-                    inspector.state.island_mode = next_island;
-                }
-                self.debug_apply_view_settings(now);
-                Ok(true)
-            }
-            Action::ToggleReducedMotion => {
-                let _ = self.refresh_motion();
+            Action::ToggleGlass | Action::ToggleIsland | Action::ToggleReducedMotion => {
+                self.toggle_inspector_flag(action, now);
                 Ok(true)
             }
             _ => Ok(false),
+        }
+    }
+
+    fn toggle_inspector_flag(&mut self, action: Action, now: f64) {
+        match action {
+            Action::ToggleGlass => self.toggle_inspector_glass(now),
+            Action::ToggleIsland => self.toggle_inspector_island(now),
+            Action::ToggleReducedMotion => {
+                let _ = self.refresh_motion();
+            }
+            _ => {}
         }
     }
 
@@ -1829,7 +1961,7 @@ impl Preview {
             super::REPOSITION => {
                 inspector.surface = Inspector::allocate(
                     hwnd,
-                    inspector.state.logs,
+                    inspector.state.flags.has(Flags::LOGS),
                     inspector.state.collapsed,
                     language,
                 )?;

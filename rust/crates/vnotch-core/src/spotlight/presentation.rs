@@ -64,6 +64,10 @@ fn resolve_display_title(
     target: &str,
 ) -> String {
     if let Some(entry) = sys {
+        let key = format!("spotlight.system.{}", entry.key);
+        if !super::catalog::should_use_fallback(title, &key) {
+            return title.to_owned();
+        }
         return entry.fallback_title().to_owned();
     }
     if !matches!(
@@ -160,5 +164,41 @@ mod tests {
         assert_eq!(pres.display_title, "readme");
         assert_eq!(pres.display_subtitle, r"C:\Docs");
         assert_eq!(pres.glyph, "\u{E8A5}");
+    }
+
+    #[test]
+    fn system_presentation_preserves_localized_title_and_falls_back_on_raw_key() {
+        let localized = resolve_presentation(
+            PresentationInput {
+                kind: SpotlightResultKind::SystemAction,
+                title: "Khởi động lại",
+                subtitle: "spotlight.system.tools",
+                target: "vnotch-action:restart",
+            },
+            PresentationFlags::default(),
+        );
+        assert_eq!(localized.display_title, "Khởi động lại");
+
+        let raw_key = resolve_presentation(
+            PresentationInput {
+                kind: SpotlightResultKind::SystemAction,
+                title: "spotlight.system.restart",
+                subtitle: "spotlight.system.tools",
+                target: "vnotch-action:restart",
+            },
+            PresentationFlags::default(),
+        );
+        assert_eq!(raw_key.display_title, "Restart computer");
+
+        let empty = resolve_presentation(
+            PresentationInput {
+                kind: SpotlightResultKind::SystemAction,
+                title: "",
+                subtitle: "spotlight.system.tools",
+                target: "vnotch-action:restart",
+            },
+            PresentationFlags::default(),
+        );
+        assert_eq!(empty.display_title, "Restart computer");
     }
 }

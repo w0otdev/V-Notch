@@ -327,6 +327,27 @@ mod tests {
             Some(Write::Volume(Row::App(1), 0.64))
         );
     }
+
+    #[test]
+    fn dragging_slider_to_and_from_zero_updates_mute_morph() {
+        let mut mixer = loaded();
+        // Start dragging Master slider (center y = 85.0) at 50%, then drag down to 0%.
+        assert!(mixer.press((360.0, 85.0), 100.0).is_some());
+        assert!((mixer.mute_feedback(Row::Output, 300.0).2).abs() < 1e-9);
+        mixer.point(Some((240.0, 85.0)), 200.0);
+        assert_eq!(mixer.drag(240.0), Some(Write::Volume(Row::Output, 0.0)));
+        assert!(mixer.mute_feedback(Row::Output, 290.0).2 > 0.1);
+        assert!((mixer.mute_feedback(Row::Output, 400.0).2 - 1.0).abs() < 1e-9);
+        // Dragging back up from 0% clears the muted morph even before an external snapshot differs.
+        mixer.point(Some((400.0, 85.0)), 450.0);
+        assert!(matches!(
+            mixer.drag(400.0),
+            Some(Write::Volume(Row::Output, v)) if v > 0.5
+        ));
+        assert!(mixer.mute_feedback(Row::Output, 540.0).2 < 0.9);
+        assert!((mixer.mute_feedback(Row::Output, 700.0).2).abs() < 1e-9);
+        mixer.release(700.0);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -492,6 +513,7 @@ pub struct Mixer {
     pub scroll: f64,
     scroll_target: f64,
     last_scroll_ms: Option<f64>,
+    last_now: f64,
     pub pointer: Option<(f64, f64)>,
     pub loaded: Option<f64>,
     reveal_start: Option<f64>,
@@ -547,6 +569,7 @@ impl Mixer {
     }
 
     pub fn enter(&mut self, from_compact: bool, now: f64) {
+        self.last_now = now;
         self.reveal_start =
             (from_compact && self.loaded.is_some() && !self.reduced).then_some(now + 45.0);
     }
@@ -653,6 +676,7 @@ impl Mixer {
     }
 
     pub fn update(&mut self, incoming: impl Into<MixerUpdate>, now: f64) -> bool {
+        self.last_now = now;
         let MixerUpdate {
             mut snapshot,
             icons,
@@ -847,6 +871,7 @@ impl Mixer {
     }
 
     pub fn advance(&mut self, now: f64) -> bool {
+        self.last_now = now;
         let dt = self
             .last_scroll_ms
             .map_or(0.0, |last| ((now - last) * 0.001).max(0.0));
@@ -926,6 +951,7 @@ impl Mixer {
     }
 
     pub fn press(&mut self, point: (f64, f64), now: f64) -> Option<Write> {
+        self.last_now = now;
         let (x, y) = point;
         if let Some(menu) = self.menu.take() {
             if (488.0..688.0).contains(&x)
@@ -988,11 +1014,7 @@ impl Mixer {
         if (SLIDER_LEFT..SLIDER_LEFT + SLIDER_WIDTH).contains(&x) {
             self.held = Some(row);
             self.point(Some(point), now);
-            let write = self.drag(x);
-            if self.level(row) > 0.0 {
-                self.set_mute_morph(row, 0.0, now);
-            }
-            return write;
+            return self.drag(x);
         }
         None
     }
@@ -1096,6 +1118,7 @@ impl Mixer {
     }
 
     pub fn point(&mut self, point: Option<(f64, f64)>, now: f64) -> bool {
+        self.last_now = now;
         self.pointer = point;
         let mut changed = self.update_slider_hover(point, now);
         changed |= self.update_control_hover(point, now);
@@ -1322,10 +1345,12 @@ impl Mixer {
         self.overscroll_release = None;
         let level = ((x - min_x) / (SLIDER_WIDTH - THUMB)).clamp(0.0, 1.0) as f32;
         set_level(&mut self.snapshot, row, level);
+        self.set_mute_morph(row, f64::from(level <= 0.001), self.last_now);
         Some(Write::Volume(row, level))
     }
 
     pub fn release(&mut self, now: f64) {
+        self.last_now = now;
         if let Some(row) = self.held.take() {
             if self.overscroll_row == Some(row) && self.overscroll_px.abs() > 0.5 {
                 self.overscroll_release = Some((row, self.overscroll_px, now));

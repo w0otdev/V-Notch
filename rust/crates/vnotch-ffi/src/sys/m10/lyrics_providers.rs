@@ -14,8 +14,8 @@ use vnotch_core::lyrics::{
     ParsedLyrics, classify_sync_tier, normalize_provider_order, parse_lyrics, parse_provider_order,
 };
 use vnotch_core::media::youtube::{
-    YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url, order_subtitle_tracks,
-    parse_youtube_payload,
+    YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url,
+    order_subtitle_tracks_with_priority, parse_youtube_payload,
 };
 
 use super::http_shared::{
@@ -76,6 +76,8 @@ pub struct LyricsFetchRequestJson {
 pub struct SubtitleConfigJson {
     /// Preferred BCP-47 subtitle language code.
     pub preferred_language: String,
+    /// Ordered CSV subtitle preference (`native,english,auto`).
+    pub subtitle_priority: String,
     /// Allow auto-generated (ASR) caption tracks as fallback.
     pub allow_auto_generated: bool,
 }
@@ -255,8 +257,8 @@ impl LyricsSessionHost {
         let vid = trimmed.to_owned();
         let cfg = self.subtitle_cfg.lock().clone();
         let cache_key = format!(
-            "{}|{}|{}",
-            vid, cfg.preferred_language, cfg.allow_auto_generated
+            "{}|{}|{}|{}",
+            vid, cfg.preferred_language, cfg.subtitle_priority, cfg.allow_auto_generated
         );
         if self.try_serve_or_coalesce_subtitles((&cache_key, &vid), job_id, force) {
             return Ok(job_id);
@@ -717,7 +719,7 @@ fn filter_and_order_tracks(text: &str, cfg: &SubtitleConfigJson) -> Vec<YoutubeS
         .into_iter()
         .filter(|t| cfg.allow_auto_generated || !t.is_auto_generated)
         .collect();
-    order_subtitle_tracks(&eligible, &cfg.preferred_language)
+    order_subtitle_tracks_with_priority(&eligible, &cfg.preferred_language, &cfg.subtitle_priority)
         .into_iter()
         .cloned()
         .collect()
@@ -938,5 +940,36 @@ mod tests {
         assert!(host.try_serve_or_coalesce_subtitles(("v1|en|true", "v1"), 2, true));
         let waiters = host.sub_in_flight.lock().remove("v1|en|true");
         assert_eq!(waiters, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn filter_and_order_tracks_honors_subtitle_priority_and_language() {
+        let player = r#"{"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=en","languageCode":"en","vssId":".en","name":{"runs":[{"text":"English"}]}},{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=vi","languageCode":"vi","vssId":".vi","name":{"runs":[{"text":"Vietnamese"}]}},{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=vi&kind=asr","languageCode":"vi","vssId":"a.vi","kind":"asr","name":{"runs":[{"text":"Vietnamese (auto)"}]}}]}}}"#;
+        let native_cfg = SubtitleConfigJson {
+            preferred_language: "vi".into(),
+            subtitle_priority: "native,english,auto".into(),
+            allow_auto_generated: true,
+        };
+        let ordered = filter_and_order_tracks(player, &native_cfg);
+        assert_eq!(ordered[0].language_code, "vi");
+        assert!(!ordered[0].is_auto_generated);
+        assert_eq!(ordered[1].language_code, "en");
+
+        let english_cfg = SubtitleConfigJson {
+            preferred_language: "vi".into(),
+            subtitle_priority: "english,native,auto".into(),
+            allow_auto_generated: true,
+        };
+        let ordered = filter_and_order_tracks(player, &english_cfg);
+        assert_eq!(ordered[0].language_code, "en");
+        assert_eq!(ordered[1].language_code, "vi");
+
+        let auto_cfg = SubtitleConfigJson {
+            preferred_language: "vi".into(),
+            subtitle_priority: "auto,native,english".into(),
+            allow_auto_generated: true,
+        };
+        let ordered = filter_and_order_tracks(player, &auto_cfg);
+        assert!(ordered[0].is_auto_generated);
     }
 }

@@ -1872,6 +1872,12 @@ fn action_title(loc: &LocaleService, action: Action, row: &SpotlightSearchItem) 
         Action::Preferences => "excludedFolders",
     };
     if action == Action::Open && row.kind == SpotlightResultKind::SystemAction {
+        if row.title.starts_with("spotlight.system.") {
+            let localized = loc.get(&row.title);
+            if !vnotch_core::spotlight::should_use_fallback(&localized, &row.title) {
+                return localized;
+            }
+        }
         row.title.clone()
     } else {
         loc.get(&format!("spotlight.{key}"))
@@ -3180,5 +3186,19 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn action_title_localizes_system_action_key() {
+        let loc = LocaleService::new(&[]);
+        let row = SpotlightSearchItem::new(
+            "sys:restart",
+            SpotlightResultKind::SystemAction,
+            "spotlight.system.restart",
+            "",
+        );
+        let resolved = action_title(&loc, Action::Open, &row);
+        assert!(!resolved.starts_with("spotlight.system."));
+        assert_eq!(resolved, loc.get("spotlight.system.restart"));
     }
 }

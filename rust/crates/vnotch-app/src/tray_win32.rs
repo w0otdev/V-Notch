@@ -2265,7 +2265,8 @@ impl Preview {
         now: f64,
         ms: i64,
     ) -> crate::Result<bool> {
-        if !self.clipboard.shortcut.matches(msg.wParam, msg.lParam)
+        if self.panels.spotlight_owns_notch
+            || !self.clipboard.shortcut.matches(msg.wParam, msg.lParam)
             || !self.view.toggle_clipboard(now)
         {
             return Ok(false);
@@ -2563,6 +2564,17 @@ impl Preview {
         }
     }
 
+    fn poll_expired_history(&mut self, now: f64) -> bool {
+        if !self.clipboard.expired() {
+            return false;
+        }
+        self.view.tray.history_changed();
+        if self.view.tray.search_ready() {
+            self.submit(Command::Refresh, now);
+        }
+        true
+    }
+
     pub(super) fn refresh_clipboard(&mut self, now: f64) -> bool {
         let mut changed = self.drain_drop_actions(now);
         if let Some(icons) = &self.clipboard.icons {
@@ -2576,6 +2588,7 @@ impl Preview {
             changed |= received;
             changed |= self.view.tray.poll_icons(now);
             changed |= self.view.tray.poll_thumbnails_at(now);
+            changed |= self.poll_expired_history(now);
         }
         changed |= self.drain_history_events(now);
         changed

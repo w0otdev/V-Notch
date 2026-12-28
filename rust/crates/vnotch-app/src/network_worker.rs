@@ -349,6 +349,39 @@ mod tests {
         // SAFETY: Matches the single `mem::forget(Arc::clone(&fail_ctx))` above.
         unsafe { Arc::decrement_strong_count(Arc::as_ptr(&fail_ctx)) };
     }
+
+    #[test]
+    fn concurrent_non_airplane_changes_emit_all_completions() {
+        let (tx, rx) = unbounded();
+        let events = EventQueue::new(16, 0, WM_VNOTCH_WAKE);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let first = Action::Request {
+            code: net::NET_ACTION_FLUSH_DNS,
+            argument: String::new(),
+            delay_ms: 50,
+        };
+        let second = Action::Request {
+            code: net::NET_ACTION_RENEW_DHCP,
+            argument: String::new(),
+            delay_ms: 50,
+        };
+        tx.send(Command::Change(1, first.clone())).unwrap();
+        tx.send(Command::Change(1, second.clone())).unwrap();
+        let mut state = WorkerState::default();
+        let step = state.drain_pending((&rx, &stopped), None, &mut |_| (true, 50));
+        assert!(matches!(step, Step::Query));
+        publish_snapshot(&mut state, &events, Snapshot::default());
+        let mut drained = Vec::new();
+        events.drain_into(&mut drained, 16);
+        let completed: Vec<Action> = drained
+            .into_iter()
+            .filter_map(|update| match update {
+                Update::Completed(1, action, true) => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, vec![first, second]);
+    }
 }
 
 pub fn icon(data: &Snapshot) -> u32 {
@@ -747,7 +780,7 @@ struct WorkerState {
     open: bool,
     revision: u64,
     previous: Option<Snapshot>,
-    completed: Option<Update>,
+    completed: Vec<Update>,
     deadlines: Vec<Refresh>,
     refresh: NetworkRefresh,
     tracker: InterfaceTracker,
@@ -798,8 +831,8 @@ impl WorkerState {
         let airplane = matches!(action, Action::Airplane(_));
         let mut completion = Some(Update::Completed(owner, action, success));
         // ToggleAirplaneModeAsync keeps its row disabled for the full 450 ms.
-        if !airplane {
-            self.completed = completion.take();
+        if !airplane && let Some(done) = completion.take() {
+            self.completed.push(done);
         }
         self.deadlines.push(Refresh { at, completion });
     }
@@ -889,14 +922,14 @@ fn publish_snapshot(state: &mut WorkerState, events: &EventQueue<Update>, mut da
         full.update_header(data);
         data = full;
     }
-    if state.previous.as_ref() != Some(&data) || state.completed.is_some() {
+    if state.previous.as_ref() != Some(&data) || !state.completed.is_empty() {
         send(
             events,
             Update::Status(state.revision, Box::new(data.clone())),
         );
         state.previous = Some(data);
     }
-    if let Some(update) = state.completed.take() {
+    for update in state.completed.drain(..) {
         send(events, update);
     }
 }

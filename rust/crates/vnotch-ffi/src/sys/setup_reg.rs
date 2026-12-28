@@ -161,7 +161,22 @@ pub fn select_default_install_dir() -> String {
     select_install_directory(&refs, &fallback, &Win32ReparseInspector, &is_network_drive)
 }
 
-/// Adds or removes `HKCU\...\Run` `"V-Notch"` pointing to `"<installed_exe>"`.
+const LEGACY_PREVIEW_APP_NAME: &str = "V-Notch Native Preview";
+
+fn delete_startup_value(key: HKEY, name: &str) -> Result<(), VnCoreError> {
+    let name_w = to_wide_null(name)?;
+    // SAFETY: `key` is an open writable registry handle and `name_w` is NUL-terminated.
+    let rc = unsafe { RegDeleteValueW(key, name_w.as_ptr()) };
+    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+        return Err(VnCoreError::Failure(format!(
+            "Failed to delete startup value (win32={rc})"
+        )));
+    }
+    Ok(())
+}
+
+/// Adds or removes `HKCU\...\Run` `"V-Notch"` pointing to `"<installed_exe>"` and removes any
+/// legacy `"V-Notch Native Preview"` value.
 ///
 /// # Errors
 /// Returns [`VnCoreError`] if the startup registry key cannot be opened or updated.
@@ -181,35 +196,21 @@ fn configure_startup_key(
     if start_with_windows {
         set_string_value(key, APP_NAME, &format!("\"{}\"", installed_exe.display()))?;
     } else {
-        let name_w = to_wide_null(APP_NAME)?;
-        // SAFETY: `key` is an open writable registry handle and `name_w` is NUL-terminated.
-        let rc = unsafe { RegDeleteValueW(key, name_w.as_ptr()) };
-        if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-            return Err(VnCoreError::Failure(format!(
-                "Failed to delete startup value (win32={rc})"
-            )));
-        }
+        delete_startup_value(key, APP_NAME)?;
     }
-    Ok(())
+    delete_startup_value(key, LEGACY_PREVIEW_APP_NAME)
 }
 
-/// Removes `HKCU\...\Run` `"V-Notch"` entry if present.
+/// Removes `HKCU\...\Run` `"V-Notch"` and any legacy `"V-Notch Native Preview"` entry if present.
 ///
 /// # Errors
-/// Returns [`VnCoreError`] if the key exists and deleting the value fails.
+/// Returns [`VnCoreError`] if the key exists and deleting either value fails.
 pub fn remove_startup_registration() -> Result<(), VnCoreError> {
     let Some(key) = open_subkey(HKEY_CURRENT_USER, STARTUP_REGISTRY_PATH, KEY_SET_VALUE) else {
         return Ok(());
     };
-    let name_w = to_wide_null(APP_NAME)?;
-    // SAFETY: `key.0` is writable and `name_w` is NUL-terminated.
-    let rc = unsafe { RegDeleteValueW(key.0, name_w.as_ptr()) };
-    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-        return Err(VnCoreError::Failure(format!(
-            "Failed to delete startup value (win32={rc})"
-        )));
-    }
-    Ok(())
+    delete_startup_value(key.0, APP_NAME)?;
+    delete_startup_value(key.0, LEGACY_PREVIEW_APP_NAME)
 }
 
 /// Writes ARP uninstall metadata under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\V-Notch`

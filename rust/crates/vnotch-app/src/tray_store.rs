@@ -330,6 +330,33 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_expiry_signals_change_and_wake_callback() -> super::super::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "vnotch-expiry-wake-{}",
+            EntryId::new_random()?.to_n_string()
+        ));
+        let mut store = open(root.clone())?;
+        store.configure(true)?;
+        let capture = ClipboardCapture {
+            text: "test card: 4111 1111 1111 1111".into(),
+            ..Default::default()
+        };
+        let entry = store.host.capture(capture, true)?.entry.unwrap();
+        assert!(entry.is_sensitive);
+        let mut wakes = 0usize;
+        let now = Win32Clock.utc_ticks();
+        retain_with(Some(&store), now, true, || wakes += 1);
+        assert_eq!(wakes, 0);
+        retain_with(Some(&store), now + 120 * 10_000_000, true, || wakes += 1);
+        assert_eq!(wakes, 1);
+        retain_with(Some(&store), now + 120 * 10_000_000, true, || wakes += 1);
+        assert_eq!(wakes, 1);
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn mixed_selection_retains_text_order_and_exports_a_copy_of_the_file()
     -> super::super::Result<()> {
         let root = std::env::temp_dir().join(format!(
@@ -1582,8 +1609,8 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
                 let Ok(value) = msg else { break };
                 policy.configure(store.as_mut(), value);
             }
-            recv(hourly) -> _ => retain(store.as_ref(), &policy.changed, false),
-            recv(policy.expiry) -> _ => retain(store.as_ref(), &policy.changed, true),
+            recv(hourly) -> _ => retain(store.as_ref(), inbox, &policy.changed, false),
+            recv(policy.expiry) -> _ => retain(store.as_ref(), inbox, &policy.changed, true),
             recv(inbox.requests) -> msg => {
                 let Ok(request) = msg else { break };
                 let version = request.version;
@@ -1682,14 +1709,21 @@ fn save_snapshot(
     import(active, capture.clip, false).map(Some)
 }
 
-fn retain(store: Option<&Store>, changed: &AtomicBool, sensitive_only: bool) {
+fn retain_with(store: Option<&Store>, ticks: i64, sensitive_only: bool, on_change: impl FnOnce()) {
     if let Some(s) = store {
-        match s.retain_at(Win32Clock.utc_ticks(), sensitive_only) {
-            Ok(true) => changed.store(true, Ordering::Release),
+        match s.retain_at(ticks, sensitive_only) {
+            Ok(true) => on_change(),
             Ok(false) => {}
             Err(error) => super::media::report(format_args!("Tray retention: {error}")),
         }
     }
+}
+
+fn retain(store: Option<&Store>, inbox: &Inbox, changed: &AtomicBool, sensitive_only: bool) {
+    retain_with(store, Win32Clock.utc_ticks(), sensitive_only, || {
+        changed.store(true, Ordering::Release);
+        inbox.wake_ui();
+    });
 }
 
 pub struct History {

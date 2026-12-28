@@ -670,6 +670,22 @@ mod tests {
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
+
+    #[test]
+    fn clear_crash_logs_in_removes_only_crash_reports() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("VNotch-CrashClear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("crash-100.log"), b"panic 1")?;
+        std::fs::write(root.join("crash-200.log"), b"panic 2")?;
+        std::fs::write(root.join("keep.log"), b"keep")?;
+        clear_crash_logs_in(&root)?;
+        assert!(!root.join("crash-100.log").exists());
+        assert!(!root.join("crash-200.log").exists());
+        assert!(root.join("keep.log").exists());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }
 
 fn context() -> StoreContext<'static> {
@@ -807,12 +823,16 @@ fn save_settings(
     }
     let failure = |e| VnCoreError::Failure(format!("Preview startup: {e}"));
     let startup = PreviewStartup::read().map_err(failure)?;
-    commit_startup(
+    let result = commit_startup(
         startup.enabled(),
         data.auto_start,
         |enabled| startup.set_enabled(enabled).map_err(failure),
         save,
-    )
+    );
+    if result.is_ok() && startup.has_legacy() {
+        let _ = startup.set_enabled(data.auto_start);
+    }
+    result
 }
 
 fn transfer_settings(
@@ -943,6 +963,35 @@ fn clear_cache(profile: &Path, operation: &str) -> Result<u32> {
     Ok(count?)
 }
 
+static EXTRA_LOG_CLEARER: std::sync::OnceLock<fn() -> Result<()>> = std::sync::OnceLock::new();
+
+pub(crate) fn register_log_clearer(clearer: fn() -> Result<()>) {
+    let _ = EXTRA_LOG_CLEARER.set(clearer);
+}
+
+pub(crate) fn clear_crash_logs_in(dir: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("crash-")
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 fn cleanup(profile: &Path, kind: Cleanup, logger: Option<&RuntimeLogEngine>) -> Result<u32> {
     if kind == Cleanup::Cache {
         return Ok(clear_cache(profile, "clearCacheDirectories")?
@@ -958,6 +1007,11 @@ fn cleanup(profile: &Path, kind: Cleanup, logger: Option<&RuntimeLogEngine>) -> 
         &offline
     };
     engine.clear(Some(&crash))?;
+    if manage_startup()
+        && let Some(clearer) = EXTRA_LOG_CLEARER.get()
+    {
+        clearer()?;
+    }
     Ok(0)
 }
 

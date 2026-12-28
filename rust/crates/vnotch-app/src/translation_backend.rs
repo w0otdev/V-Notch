@@ -82,7 +82,7 @@ mod tests {
         assert!(
             matches!(terminal(Input::text("15 USD"),&data)?, Update::Done(a) if a.conversion.as_ref().is_some_and(|p|p.target=="USD" && p.rate.is_none()))
         );
-        worker.unload();
+        worker.unload_and_wait(Duration::from_secs(1));
         data.enable_currency_conversion = false;
         assert!(worker.prepare(&data, true).is_err());
         assert!(
@@ -122,8 +122,8 @@ mod tests {
             "usedCpuFallback": true,
             "fromCache": false
         });
-        let a = Session::translated(Answer::new("Hi".into(), "en", "vi"), &cached)?;
-        let b = Session::translated(Answer::new("Hi".into(), "en", "vi"), &fresh)?;
+        let a = Session::translated(Answer::new("Hi".into(), "en", "vi"), &cached, None)?;
+        let b = Session::translated(Answer::new("Hi".into(), "en", "vi"), &fresh, None)?;
         assert!(!a.fallback && b.fallback && !b.preserved.dates);
         let mut session = Session::default();
         assert!(session.release_idle());
@@ -142,6 +142,97 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_translation_writes_detected_language_into_answer_source() -> Result<()> {
+        let with_detected = json!({
+            "translatedText": "Xin chào",
+            "weekdaysPreserved": true,
+            "literalsPreserved": true,
+            "detectedLanguage": "EN"
+        });
+        let a = Session::translated(
+            Answer::new("Hello".into(), "auto", "vi"),
+            &with_detected,
+            Some("fr"),
+        )?;
+        assert_eq!(a.source, "en");
+
+        let without_detected = json!({
+            "translatedText": "Xin chào",
+            "weekdaysPreserved": true,
+            "literalsPreserved": true,
+            "detectedLanguage": "not-a-lang"
+        });
+        let b = Session::translated(
+            Answer::new("Bonjour".into(), "auto", "vi"),
+            &without_detected,
+            Some("fr"),
+        )?;
+        assert_eq!(b.source, "fr");
+
+        let explicit = Session::translated(
+            Answer::new("Hello".into(), "de", "vi"),
+            &with_detected,
+            Some("fr"),
+        )?;
+        assert_eq!(explicit.source, "de");
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_runtime_dir_targets_writable_profile_subdir_and_unload_waits() -> Result<()> {
+        let profile = std::env::temp_dir().join(format!("VNotch-VkDir-{}", std::process::id()));
+        assert_eq!(
+            vulkan_runtime_dir(&profile),
+            profile.join("runtime").join("vulkan")
+        );
+        let worker = Backend::new(profile)?;
+        worker.unload_and_wait(Duration::from_millis(100));
+        let id = worker.submit(&NotchSettings::default(), Input::text("🌍"))?;
+        let (job, _) = worker.events.recv_timeout(Duration::from_secs(3))?;
+        assert_eq!(job, id);
+        worker.unload_and_wait(Duration::from_secs(2));
+        assert!(worker.take_idle_released());
+        Ok(())
+    }
+
+    #[test]
+    fn offline_currency_surfaces_unavailable_and_empty_target_override_requests_choice()
+    -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("VNotch-CurOffline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let worker = Backend::new(dir.clone())?;
+        let data = NotchSettings {
+            enable_local_only_mode: true,
+            enable_currency_conversion: true,
+            translation_source_language: "en".into(),
+            translation_target_language: "vi".into(),
+            translation_target_currency: "VND".into(),
+            ..Default::default()
+        };
+        let terminal = |input: Input| -> Result<Update> {
+            let id = worker.submit(&data, input)?;
+            loop {
+                let (job, event) = worker.events.recv_timeout(Duration::from_secs(3))?;
+                if job == id && matches!(event, Update::Done(_) | Update::Error(_)) {
+                    return Ok(event);
+                }
+            }
+        };
+        assert!(matches!(
+            terminal(Input::text("15 EUR"))?,
+            Update::Error(ref s) if s == "translation.currencyUnavailable"
+        ));
+        let mut empty_target = Input::text("15 EUR");
+        empty_target.currencies = Some(("EUR".into(), String::new()));
+        assert!(matches!(
+            terminal(empty_target)?,
+            Update::Error(ref s) if s == "translation.currencyChoose"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
@@ -243,12 +334,34 @@ pub(super) struct Work {
     preparation: Option<bool>,
 }
 
+#[cfg(test)]
+impl Work {
+    pub(super) fn for_test(
+        settings: NotchSettings,
+        input: Input,
+        tx: Sender<(u64, Update)>,
+    ) -> Self {
+        Self {
+            settings: Box::new(settings),
+            input,
+            ticket: Ticket {
+                id: 1,
+                current: Arc::new(AtomicU64::new(1)),
+                tx,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+            preparation: None,
+        }
+    }
+}
+
 pub struct Backend {
     profile: PathBuf,
     queue: Sender<Option<Work>>,
     pending: Receiver<Option<Work>>,
     current: Arc<AtomicU64>,
-    unload_requested: Arc<std::sync::atomic::AtomicBool>,
+    unload_requested: Arc<AtomicU64>,
+    unload_completed: Arc<AtomicU64>,
     idle_requested: Arc<std::sync::atomic::AtomicBool>,
     idle_released: Arc<std::sync::atomic::AtomicBool>,
     worker_started: std::sync::atomic::AtomicBool,
@@ -258,7 +371,8 @@ pub struct Backend {
 }
 
 struct DispatchFlags {
-    reset: Arc<std::sync::atomic::AtomicBool>,
+    reset: Arc<AtomicU64>,
+    reset_done: Arc<AtomicU64>,
     idle: Arc<std::sync::atomic::AtomicBool>,
     released: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -266,10 +380,14 @@ struct DispatchFlags {
 impl Backend {
     fn run_dispatch(rx: &Receiver<Option<Work>>, profile: &Path, flags: &DispatchFlags) {
         let mut session = Session::default();
+        let mut reset_seen = 0_u64;
         while let Ok(command) = rx.recv() {
             // A newer submit may replace the wake-up in the single pending slot.
-            if flags.reset.swap(false, Ordering::AcqRel) {
+            let target_reset = flags.reset.load(Ordering::Acquire);
+            if target_reset != reset_seen {
                 session = Session::default();
+                reset_seen = target_reset;
+                flags.reset_done.store(target_reset, Ordering::Release);
                 flags.released.store(true, Ordering::Release);
             }
             if flags.idle.swap(false, Ordering::AcqRel) && session.release_idle() {
@@ -322,7 +440,8 @@ impl Backend {
             queue,
             pending,
             current: Arc::new(AtomicU64::new(0)),
-            unload_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unload_requested: Arc::new(AtomicU64::new(0)),
+            unload_completed: Arc::new(AtomicU64::new(0)),
             idle_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             idle_released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             worker_started: std::sync::atomic::AtomicBool::new(false),
@@ -349,6 +468,7 @@ impl Backend {
         let profile = self.profile.clone();
         let flags = DispatchFlags {
             reset: self.unload_requested.clone(),
+            reset_done: self.unload_completed.clone(),
             idle: self.idle_requested.clone(),
             released: self.idle_released.clone(),
         };
@@ -366,14 +486,26 @@ impl Backend {
         while self.events.try_recv().is_ok() {}
     }
 
-    pub fn unload(&self) {
+    fn request_unload(&self) -> Option<u64> {
         self.cancel();
         if !self.worker_started.load(Ordering::Acquire) {
             self.idle_released.store(true, Ordering::Release);
-            return;
+            return None;
         }
-        self.unload_requested.store(true, Ordering::Release);
+        let target = self.unload_requested.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.queue.try_send(None);
+        Some(target)
+    }
+
+    pub fn unload_and_wait(&self, timeout: Duration) {
+        let Some(target) = self.request_unload() else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        while self.unload_completed.load(Ordering::Acquire) < target && Instant::now() < deadline {
+            let _ = self.queue.try_send(None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub fn release_idle(&self) {
@@ -458,6 +590,18 @@ pub fn options(s: &NotchSettings) -> TranslationOptions {
     }
 }
 
+fn vulkan_runtime_dir(profile: &Path) -> PathBuf {
+    profile.join("runtime").join("vulkan")
+}
+
+fn valid_detected_language(code: Option<&str>) -> Option<&'static str> {
+    let trimmed = code?.trim();
+    tr::SUPPORTED_LANGUAGE_CODES
+        .iter()
+        .copied()
+        .find(|supported| supported.eq_ignore_ascii_case(trimmed))
+}
+
 #[derive(Default)]
 struct Session {
     engine: Option<(String, TranslationOptions, TranslationEngine)>,
@@ -469,7 +613,7 @@ impl Session {
         let Some((_, _, engine)) = &self.engine else {
             return true;
         };
-        if engine.release_idle().unwrap_or(false) {
+        if engine.release_idle().unwrap_or(true) {
             self.engine = None;
             return true;
         }
@@ -531,8 +675,8 @@ impl Session {
             .is_none_or(|(name, options, _)| name != id || *options != budget)
         {
             self.engine = None;
-            let runtime = std::env::current_exe()?;
-            let config = json!({"modelsRoot":models,"runtimeDir":runtime.parent(),"modelId":id,
+            let runtime = vulkan_runtime_dir(profile);
+            let config = json!({"modelsRoot":models,"runtimeDir":runtime,"modelId":id,
                 "cacheDir":profile.join("currency-rates")});
             let engine = TranslationEngine::create(&config.to_string())?;
             engine.configure(&serde_json::to_string(&budget)?)?;
@@ -576,7 +720,11 @@ impl Session {
         Ok(result)
     }
 
-    fn translated(mut answer: Answer, output: &Value) -> Result<Answer> {
+    fn translated(
+        mut answer: Answer,
+        output: &Value,
+        fallback_detected: Option<&str>,
+    ) -> Result<Answer> {
         answer.text = output["translatedText"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -587,6 +735,12 @@ impl Session {
             .unwrap_or(output["fromCache"] == true);
         answer.preserved.literals = output["literalsPreserved"] == true;
         answer.fallback = output["usedCpuFallback"] == true && output["fromCache"] != true;
+        if answer.source == "auto"
+            && let Some(code) = valid_detected_language(output["detectedLanguage"].as_str())
+                .or_else(|| valid_detected_language(fallback_detected))
+        {
+            code.clone_into(&mut answer.source);
+        }
         Ok(answer)
     }
 
@@ -602,6 +756,24 @@ impl Session {
         Ok(output)
     }
 
+    fn run_currency(
+        &mut self,
+        profile: &Path,
+        work: &Work,
+        answer: &Answer,
+    ) -> Result<Option<Answer>> {
+        if !work.settings.enable_currency_conversion {
+            return Ok(None);
+        }
+        if let Some(result) = self.rates.convert(profile, work, answer)? {
+            return Ok(Some(result));
+        }
+        if work.input.currencies.is_some() {
+            return Err("translation.currencyUnavailable".into());
+        }
+        Ok(None)
+    }
+
     fn run(&mut self, profile: &Path, work: &Work) -> Result<Answer> {
         let data = &work.settings;
         let input = &work.input;
@@ -613,12 +785,11 @@ impl Session {
         let target = tr::normalize_language(Some(&data.translation_target_language), false);
         let mut answer = Answer::new(text, source, target);
         answer.truncated = input.truncated || answer.text.len() < input.text.len();
-        if data.enable_currency_conversion
-            && let Some(result) = self.rates.convert(profile, work, &answer)?
-        {
+        if let Some(result) = self.run_currency(profile, work, &answer)? {
             return Ok(result);
         }
         let language = (source == "auto").then(|| tr::analyze_language(&answer.text));
+        let detected_hint = language.as_ref().and_then(|a| a.detected_language);
         let same = source == target
             || language
                 .as_ref()
@@ -631,9 +802,9 @@ impl Session {
         }
         let engine = self.verified_engine(profile, work)?;
         let request = json!({"text":answer.text,"sourceLang":source,"targetLang":target,
-            "sourceHint":language.and_then(|analysis|analysis.detected_language)});
+            "sourceHint":detected_hint});
         let output = Self::translate(engine, &request, work)?;
-        Self::translated(answer, &output)
+        Self::translated(answer, &output, detected_hint)
     }
 }
 

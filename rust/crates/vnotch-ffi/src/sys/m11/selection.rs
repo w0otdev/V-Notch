@@ -2627,6 +2627,28 @@ impl MtaWorker<'_> {
         });
     }
 
+    fn push_empty_observed(&self) {
+        let _ = self.events.push(SelectionEvent::SelectionObserved {
+            selection_id: 0,
+            text: String::new(),
+            bounds: [0.0; 4],
+            editable: false,
+            truncated: false,
+            protected_input: false,
+            manual_version: None,
+        });
+    }
+
+    fn handle_empty_outcome(&mut self, target: isize, manual_version: Option<u64>) {
+        let had_previous = self.prev_handle != 0;
+        self.clear_previous_handle();
+        if manual_version.is_none() && had_previous {
+            self.push_empty_observed();
+        } else {
+            self.publish_unavailable(target, manual_version);
+        }
+    }
+
     fn dispatch_scan_outcome(
         &mut self,
         target: isize,
@@ -2650,8 +2672,7 @@ impl MtaWorker<'_> {
             self.clear_previous_handle();
             self.push_protected_blank(manual_version);
         } else {
-            self.clear_previous_handle();
-            self.publish_unavailable(target, manual_version);
+            self.handle_empty_outcome(target, manual_version);
         }
     }
 
@@ -2675,8 +2696,7 @@ impl MtaWorker<'_> {
             manual: manual_version.is_some(),
             limit: self.policy.limit.clamp(1, 65_536),
         }) else {
-            self.clear_previous_handle();
-            self.publish_unavailable(target, manual_version);
+            self.handle_empty_outcome(target, manual_version);
             return;
         };
         self.dispatch_scan_outcome(target, manual_version, outcome);
@@ -3039,6 +3059,63 @@ mod tests {
         assert!(LEGACY_SELECTIONS.acquire(id3).is_none());
         let mut drained = Vec::new();
         assert_eq!(events.drain_into(&mut drained, 16), 2);
+    }
+
+    #[test]
+    fn auto_empty_scan_after_selection_clears_handle_and_emits_empty_observed() {
+        let _com = ComMtaGuard::enter_mta();
+        let Ok(table) = create_git_table() else {
+            return;
+        };
+        let (events, manual) = (EventQueue::new(16, 0, WM_VNOTCH_WAKE), AtomicU64::new(0));
+        let id = insert_test_selection(&table, 202, "selected");
+        let mut worker = MtaWorker {
+            events: &events,
+            manual_version: &manual,
+            policy: SelectionPolicyDto::default(),
+            prev_handle: 0,
+        };
+        commit_test_id(&mut worker, id, false);
+        let mut drained = Vec::new();
+        assert_eq!(
+            (worker.prev_handle, events.drain_into(&mut drained, 16)),
+            (id, 1)
+        );
+        drained.clear();
+        worker.dispatch_scan_outcome(202, None, (None, false));
+        assert_eq!(
+            (worker.prev_handle, events.drain_into(&mut drained, 16)),
+            (0, 1)
+        );
+        assert!(LEGACY_SELECTIONS.acquire(id).is_none());
+        assert!(matches!(
+            &drained[0],
+            SelectionEvent::SelectionObserved { selection_id: 0, text, protected_input: false, manual_version: None, .. }
+                if text.is_empty()
+        ));
+    }
+
+    #[test]
+    fn repeated_empty_auto_scan_is_silent_and_manual_empty_emits_unavailable() {
+        let (events, manual) = (EventQueue::new(16, 0, WM_VNOTCH_WAKE), AtomicU64::new(0));
+        let mut worker = MtaWorker {
+            events: &events,
+            manual_version: &manual,
+            policy: SelectionPolicyDto::default(),
+            prev_handle: 0,
+        };
+        let mut drained = Vec::new();
+        worker.dispatch_scan_outcome(202, None, (None, false));
+        assert_eq!(events.drain_into(&mut drained, 16), 0);
+        worker.dispatch_scan_outcome(202, Some(7), (None, false));
+        assert_eq!(events.drain_into(&mut drained, 16), 1);
+        assert!(matches!(
+            &drained[0],
+            SelectionEvent::ManualSelectionUnavailable {
+                window_hwnd: 202,
+                manual_version: 7
+            }
+        ));
     }
 
     #[test]

@@ -308,19 +308,6 @@ impl Ui<'_> {
         match self.editor.section {
             Section::Devices => 406.0,
             Section::Skins => 202.64,
-            Section::Performance => {
-                1149.7233
-                    + if self.editor.notices.backup_time.is_some() {
-                        81.0
-                    } else {
-                        0.0
-                    }
-                    + if self.editor.notices.profile_status.is_some() {
-                        36.0
-                    } else {
-                        0.0
-                    }
-            }
             _ => 500.0,
         }
     }
@@ -328,7 +315,6 @@ impl Ui<'_> {
     pub(super) fn page(&mut self, top: f64) -> Result<()> {
         let section = self.editor.section;
         match section {
-            Section::Performance => self.performance(top),
             Section::Devices => self.devices(top),
             Section::Skins => self.skins(top),
             _ => Ok(()),
@@ -750,8 +736,8 @@ impl Ui<'_> {
         )?;
         if !enabled {
             self.hits.truncate(first);
-            self.canvas.target.opacity = 1.0;
         }
+        self.canvas.target.opacity = 1.0;
         Ok(height)
     }
 
@@ -1214,7 +1200,9 @@ impl Ui<'_> {
                     "translation.connecting"
                 }
                 Some(Operation::Download) => "translation.downloadingTitle",
-                Some(Operation::Import) => "translation.customImport",
+                Some(Operation::Import) if custom => "translation.customImport",
+                Some(Operation::Import) => "translation.import",
+                Some(Operation::Remove) => "translation.remove",
                 _ => "translation.verifying",
             };
             let caption = self.locale.get(cap_key);
@@ -2347,6 +2335,10 @@ impl Ui<'_> {
             header - 14.0,
             &[header + 13.0, canvas_row_y + 30.0, y + 114.0, y + 222.0],
         );
+        let lyrics_bg_enabled = data.enable_spotify_lyrics || data.enable_you_tube_subtitles;
+        self.canvas.target.opacity =
+            self.feedback
+                .dep_opacity("adv.lyricsBg", lyrics_bg_enabled, (0.45, 0.240));
         let hit_start = self.hits.len();
         self.slider(
             Slider::DarkOverlay,
@@ -2360,7 +2352,7 @@ impl Ui<'_> {
             y + 222.0,
             flag!(brighten_dark_lyrics_background),
         )?;
-        if !data.enable_spotify_lyrics {
+        if !lyrics_bg_enabled {
             self.hits.truncate(hit_start);
         }
         self.canvas.target.opacity = 1.0;
@@ -2699,7 +2691,8 @@ impl Ui<'_> {
         Ok(y)
     }
 
-    fn performance(&mut self, top: f64) -> Result<()> {
+    pub(super) fn performance(&mut self, top: f64) -> Result<f64> {
+        self.card(top, self.card_height);
         let mut y = self.presets(top)? + 57.0;
         self.flag(
             "settings.animationFps.auto",
@@ -2725,7 +2718,7 @@ impl Ui<'_> {
             y += 72.0 + self.wrapped(&format!("{key}.hint"), 254.0, y + 32.0, 551.2, 12.0, 18.0)?;
         }
         self.text("settings.gpuPreference", 254.0, y, 551.2, 14.0, TEXT)?;
-        self.wrapped(
+        let gpu_hint = self.wrapped(
             "settings.gpuPreference.hint",
             254.0,
             y + 23.0,
@@ -2733,18 +2726,19 @@ impl Ui<'_> {
             12.0,
             18.0,
         )?;
-        self.text(
-            "settings.gpuPreference.restartNote",
-            254.0,
-            y + 43.0,
+        let note_y = y + 25.0 + gpu_hint;
+        let note_lines = self.wrap_lines(
+            &self.locale.get("settings.gpuPreference.restartNote"),
             551.2,
             11.5,
-            [255, 159, 10],
         )?;
-        self.combo([254.0, y + 55.0, 200.0, 44.0], Choice::Gpu)?;
-        y += 138.0;
+        let note_h =
+            self.draw_colored_lines(&note_lines, (254.0, note_y), (11.5, 16.0), [255, 159, 10])?;
+        let gpu_combo = note_y + (note_h - 4.0).max(12.0);
+        self.combo([254.0, gpu_combo, 200.0, 44.0], Choice::Gpu)?;
+        y = gpu_combo + 83.0;
         self.text("settings.processPriority", 254.0, y, 551.2, 14.0, TEXT)?;
-        self.wrapped(
+        let pri_hint = self.wrapped(
             "settings.processPriority.hint",
             254.0,
             y + 23.0,
@@ -2752,7 +2746,9 @@ impl Ui<'_> {
             12.0,
             18.0,
         )?;
-        self.combo([254.0, y + 66.0, 200.0, 44.0], Choice::Priority)
+        let pri_combo = y + 30.0 + pri_hint;
+        self.combo([254.0, pri_combo, 200.0, 44.0], Choice::Priority)?;
+        Ok(pri_combo + 80.0 - top)
     }
 
     fn devices(&mut self, top: f64) -> Result<()> {
@@ -3126,6 +3122,7 @@ impl Ui<'_> {
             }
             y += 32.0;
         }
+        let blur_art_enabled = d.enable_blur_effects && d.show_media_art_background;
         for (key, x, field) in [
             (
                 "settings.mediaArtBackground",
@@ -3140,14 +3137,14 @@ impl Ui<'_> {
             ("settings.enableSmartCrop", 254.0, flag!(enable_smart_crop)),
         ] {
             y += if x > 254.0 { 8.0 } else { 4.0 };
-            let disabled = key == "settings.enableSubjectBlur" && !d.enable_blur_effects;
+            let disabled = key == "settings.enableSubjectBlur" && !blur_art_enabled;
             let opacity = self.canvas.target.opacity;
             let hit_start = self.hits.len();
             if key == "settings.enableSubjectBlur" {
                 self.canvas.target.opacity = opacity
                     * self.feedback.dep_opacity(
                         "appearance.subjectBlur",
-                        d.enable_blur_effects,
+                        blur_art_enabled,
                         (0.45, 0.240),
                     );
                 self.branch(282.0, y + 18.0, 26.0);
@@ -3164,11 +3161,9 @@ impl Ui<'_> {
         let opacity = self.canvas.target.opacity;
         let hit_start = self.hits.len();
         self.canvas.target.opacity = opacity
-            * self.feedback.dep_opacity(
-                "appearance.blurBright",
-                d.enable_blur_effects,
-                (0.45, 0.240),
-            );
+            * self
+                .feedback
+                .dep_opacity("appearance.blurBright", blur_art_enabled, (0.45, 0.240));
         y +=
             4.0 + self.slider(
                 Slider::BlurBrightness,
@@ -3176,7 +3171,7 @@ impl Ui<'_> {
                 254.0,
                 y + 4.0,
             )? + 28.0;
-        if !d.enable_blur_effects {
+        if !blur_art_enabled {
             self.hits.truncate(hit_start);
         }
         self.canvas.target.opacity = opacity;
@@ -3984,14 +3979,9 @@ impl Ui<'_> {
                 (d.track_claude_usage, flag!(track_claude_usage))
             };
             self.component(y - 18.0, 36.0, |ui| {
-                let opacity = ui.canvas.target.opacity;
-                if !d.enable_ai_usage_monitoring {
-                    ui.canvas.target.opacity *= 0.47;
-                }
                 ui.canvas
                     .left(name, (282.0, y + 2.0, 430.0), (14.0, TEXT))?;
                 ui.switch(name, 779.2, y, checked);
-                ui.canvas.target.opacity = opacity;
                 if d.enable_ai_usage_monitoring {
                     ui.hits
                         .push(([282.0, y - 18.0, 523.0, 36.0], Action::Toggle(field.write)));
@@ -4005,6 +3995,7 @@ impl Ui<'_> {
                 Ok(())
             })?;
         }
+        self.canvas.target.opacity = 1.0;
         let bridge = self.editor.accounts.usage_bridge;
         if !bridge.is_connected() {
             let connect = self.button_width("aiUsage.install", 0.0, 18.0)?;
@@ -4100,7 +4091,6 @@ impl Ui<'_> {
             Action::Link("https://github.com/w0otdev/V-Notch/blob/main/docs/AI_ACCOUNT_USAGE.md"),
             false,
         )?;
-        self.canvas.target.opacity = 1.0;
         Ok(y - top + 80.0)
     }
 

@@ -274,6 +274,50 @@ mod tests {
                 .any(|px| px[3] > 128 && (px[0] != px[1] || px[1] != px[2]))
         );
     }
+
+    #[test]
+    fn alias_save_preserves_existing_excluded_folders() -> Result<()> {
+        let latest = AtomicU64::new(1);
+        let replies = EventQueue::new(16, 0, 0);
+        let session = test_session(&latest, &replies, None)?;
+        let folder = r"C:\Users\Public";
+        session.save(1, None, &[folder.to_owned()])?;
+        let item = Item::new(
+            "app-1",
+            Kind::Application,
+            "Sample App",
+            r"C:\Fixture\Sample.exe",
+        );
+        // Pass an empty folder list as a stale caller would during alias editing.
+        session.save(2, Some((item, true, "smp".to_owned())), &[])?;
+        let state = prefs(&session.engine)?;
+        assert_eq!(state.excluded_folders, vec![folder.to_owned()]);
+        assert!(state.apps.iter().any(|a| a.alias == "smp" && a.pinned));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_status_reports_partial_when_indexes_unavailable_with_items() -> Result<()> {
+        let latest = AtomicU64::new(1);
+        let replies = EventQueue::new(8, 0, 0);
+        let session = test_session(&latest, &replies, None)?;
+        let item = Item::new("file-1", Kind::File, "notes.txt", r"C:\Docs\notes.txt");
+        if session.engine.availability_status() == (false, false) {
+            assert_eq!(
+                SearchSession::batch_status(&session.engine, 1, true, &[]),
+                Status::Unavailable
+            );
+            assert_eq!(
+                SearchSession::batch_status(&session.engine, 1, true, &[item]),
+                Status::Partial
+            );
+        }
+        assert_eq!(
+            SearchSession::batch_status(&session.engine, 1, false, &[]),
+            Status::Complete
+        );
+        Ok(())
+    }
 }
 
 fn run(
@@ -345,11 +389,7 @@ impl SearchSession<'_> {
             if id != request || self.latest.load(Ordering::Acquire) != generation {
                 continue;
             }
-            let status = if is_final && self.engine.availability_status() == (false, false) {
-                Status::Unavailable
-            } else {
-                Status::Complete
-            };
+            let status = Self::batch_status(&self.engine, id, is_final, &items);
             self.replies
                 .push(Reply::Batch(generation, items, is_final, status))?;
             if is_final {
@@ -357,6 +397,24 @@ impl SearchSession<'_> {
             }
         }
         Ok(())
+    }
+
+    fn batch_status(engine: &Engine, request: u64, is_final: bool, items: &[Item]) -> Status {
+        if !is_final {
+            return Status::Complete;
+        }
+        if engine.availability_status() == (false, false) {
+            return if items.is_empty() {
+                Status::Unavailable
+            } else {
+                Status::Partial
+            };
+        }
+        if engine.is_generation_partial(request) {
+            Status::Partial
+        } else {
+            Status::Complete
+        }
     }
 
     fn query(&mut self, generation: u64, text: &str) -> Result<()> {
@@ -453,7 +511,6 @@ impl SearchSession<'_> {
                     .push(Reply::Error(generation, "spotlight.pinLimit"))?;
                 return Ok(());
             }
-            model.set_excluded_folders(folders, |k| std::env::var(k).ok())?;
             let mut config = locale();
             config["preferences"] = json!(model.state());
             self.engine.update_prefs(&config.to_string())?;
