@@ -59,6 +59,7 @@ mod tests {
             widget: true,
         })?;
         let mut clicks = Clicks::default();
+        clicks.opened_at = Some(0);
         clicks.submenu = Some(RECT {
             left: 25,
             top: 100,
@@ -109,6 +110,54 @@ mod tests {
         view.frame(2100.0);
         assert!(!clicks.dismiss(&mut view, area, 2101.0));
         assert_eq!(view.target(), NotchView::Media);
+        Ok(())
+    }
+
+    #[test]
+    fn outside_click_can_interrupt_opening_but_the_opening_press_cannot() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.toggle(0.0);
+        let mut clicks = Clicks::default();
+        clicks.opened_at = Some(u32::MAX - 5);
+        let area = RECT {
+            left: 300,
+            top: 0,
+            right: 900,
+            bottom: 80,
+        };
+        for (msg_time, dismissed) in [(u32::MAX - 6, false), (20, true)] {
+            clicks.events.push(ShellEvent::RawLeftClick {
+                x: 100,
+                y: 300,
+                msg_time,
+            })?;
+            assert_eq!(clicks.dismiss(&mut view, area, 50.0), dismissed);
+        }
+        assert_eq!(view.target(), NotchView::Compact);
+        Ok(())
+    }
+
+    #[test]
+    fn tray_context_menu_does_not_block_an_outside_click() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.navigate(NotchView::Secondary, 0.0);
+        view.frame(800.0);
+        let id = crate::compare::sample_cards().page.cards[0].entry.id;
+        view.tray.overlay = crate::tray::Overlay::Menu(id, 40.0, 120.0);
+        let clicks = Clicks::default();
+        clicks.events.push(ShellEvent::RawLeftClick {
+            x: 100,
+            y: 500,
+            msg_time: 900,
+        })?;
+        assert!(clicks.dismiss(&mut view, RECT::default(), 900.0));
+        assert_eq!(view.target(), NotchView::Compact);
         Ok(())
     }
 
@@ -687,6 +736,7 @@ pub(super) fn outside(area: RECT, x: i32, y: i32) -> bool {
 // window includes transparent margins, so excluding the entire HWND would
 // cause clicks on the desktop next to the notch to be lost.
 pub(super) struct Clicks {
+    pub(super) opened_at: Option<u32>,
     pub(super) popup: Option<RECT>,
     pub(super) submenu: Option<RECT>,
     events: Arc<EventQueue<ShellEvent>>,
@@ -697,6 +747,7 @@ impl Default for Clicks {
     fn default() -> Self {
         Self {
             events: Arc::new(EventQueue::new(16, 0, super::OUTSIDE_CLICK)),
+            opened_at: None,
             hook: None,
             popup: None,
             submenu: None,
@@ -748,24 +799,34 @@ impl Clicks {
                 forward(x, y);
             }
         }
-        // Like a tab click, an outside click can interrupt a page slide. Keep
-        // ignoring the raw click that opened the compact notch.
         if locked
-            || !view.can_click_nav()
+            || view.target() == NotchView::Compact
+            || view.completing()
             || view.controls.pressed()
             || view.navigation.pressed()
             || view.mixer.dragging()
             || view.playback.held.is_some()
             || view.timer.held != crate::timer::Control::None
-            || (view.target() == NotchView::Secondary
-                && matches!(view.tray.overlay, crate::tray::Overlay::Menu(..)))
         {
             return false;
         }
+        // Raw input can arrive after the press that opened the shell. Compare
+        // Win32 message ticks across wraparound, without blocking later clicks.
+        let opening = !view.can_click_nav();
         if !clicks.iter().any(|event| {
-            matches!(*event, ShellEvent::RawLeftClick {x, y, ..} if outside(area, x, y)
+            let ShellEvent::RawLeftClick { x, y, msg_time } = *event else {
+                return false;
+            };
+            if opening
+                && self
+                    .opened_at
+                    .is_some_and(|start| msg_time.wrapping_sub(start).cast_signed() <= 0)
+            {
+                return false;
+            }
+            outside(area, x, y)
                 && self.popup.is_none_or(|popup| outside(popup, x, y))
-                && self.submenu.is_none_or(|popup| outside(popup, x, y)))
+                && self.submenu.is_none_or(|popup| outside(popup, x, y))
         }) {
             return false;
         }

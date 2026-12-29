@@ -676,14 +676,17 @@ mod tests {
             widget: true,
         })?;
         view.toggle(0.0);
+        assert!(!view.switching_page());
         view.frame(700.0);
         assert!(view.wheel(-120, 700.0));
+        assert!(view.switching_page());
         assert_eq!(view.target(), NotchView::Secondary);
         for now in [800.0, 900.0, 1000.0, 1100.0] {
             view.frame(now);
             assert!(!view.wheel(-120, now));
         }
         view.frame(1210.0);
+        assert!(!view.switching_page());
         assert!(view.wheel(-120, 1210.0));
         assert_eq!(view.target(), NotchView::Timer);
         Ok(())
@@ -2355,6 +2358,10 @@ impl MainView {
 
     pub fn running(&self) -> bool {
         self.coordinator.snapshot().is_transition_active
+    }
+
+    pub fn switching_page(&self) -> bool {
+        self.transition_kind == Transition::Page && self.running()
     }
 
     pub fn completing(&self) -> bool {

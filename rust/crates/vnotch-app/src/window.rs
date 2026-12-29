@@ -212,14 +212,17 @@ fn allow_wheel_page_flip(
     match owner {
         WheelScrollOwner::None => true,
         WheelScrollOwner::Mixer => {
-            view.mixer.menu.is_none()
-                && !view.mixer.dragging()
-                && (y < 44.0 || !view.mixer.can_scroll_list(delta, now))
+            !view.mixer.dragging()
+                && (y < 44.0
+                    || (view.mixer.menu.is_none() && !view.mixer.can_scroll_list(delta, now)))
         }
-        WheelScrollOwner::Tray { category_width } => {
-            matches!(view.tray.overlay, crate::tray::Overlay::None)
-                && (y < 38.0 || !view.tray.can_scroll_at(y, delta, category_width))
-        }
+        WheelScrollOwner::Tray { category_width } => match view.tray.overlay {
+            crate::tray::Overlay::None => {
+                y < 38.0 || !view.tray.can_scroll_at(y, delta, category_width)
+            }
+            crate::tray::Overlay::Menu(..) => y < 38.0,
+            _ => false,
+        },
     }
 }
 
@@ -1576,6 +1579,39 @@ mod tests {
             route_wheel_input(&mut view, ((150.0, 80.0), -120), (2400.0, false), true);
         assert_eq!(under_lyrics, (Some(true), true));
         assert_ne!(view.target(), NotchView::Media);
+        Ok(())
+    }
+
+    #[test]
+    fn header_wheel_navigates_above_device_and_tray_menus() -> Result<()> {
+        let mut view = MainView::new(Layout {
+            island: true,
+            widget: true,
+        })?;
+        view.mixer.update(crate::compare::sample_mixer(), -1000.0);
+        view.mixer.press((522.0, 85.0), 0.0);
+        assert!(view.mixer.menu.is_some());
+        let id = crate::compare::sample_cards().page.cards[0].entry.id;
+        view.tray.overlay = crate::tray::Overlay::Menu(id, 40.0, 120.0);
+        for owner in [
+            WheelScrollOwner::Mixer,
+            WheelScrollOwner::Tray {
+                category_width: 0.0,
+            },
+        ] {
+            assert!(allow_wheel_page_flip(
+                &view,
+                (0.0, 28.0),
+                owner,
+                (-120, 500.0)
+            ));
+            assert!(!allow_wheel_page_flip(
+                &view,
+                (0.0, 120.0),
+                owner,
+                (-120, 500.0)
+            ));
+        }
         Ok(())
     }
 
@@ -4875,6 +4911,13 @@ fn pump_messages(preview: &mut Preview) -> Result<()> {
         let previous_page = preview.view.target();
         let elapsed = start.elapsed();
         let mut changed = preview.route(&msg, elapsed)?;
+        if previous_page == NotchView::Compact && preview.view.target() != NotchView::Compact {
+            preview.clicks.opened_at = matches!(
+                msg.message,
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+            )
+            .then_some(msg.time);
+        }
         // Menus and OLE drags can dispatch OUTSIDE_CLICK in a nested loop.
         // Drain any stranded clicks so the next click can post a fresh wake.
         if preview.clicks.pending() {
@@ -5533,7 +5576,9 @@ impl Preview {
         if let Some(worker) = &self.workers.glass {
             if worker.update(Some(request.clone())) {
                 self.surface.renderer.set_glass(None);
-            } else {
+            } else if !frame.morphing || !self.view.switching_page() {
+                // Plate::paint scales the finished frame during tab slides.
+                // Reapplying the material on every resize stalls the input thread.
                 self.surface.renderer.align_glass(&request);
             }
         }
@@ -5982,6 +6027,8 @@ impl Preview {
     }
 
     fn paint(&mut self, now: f64) -> Result<()> {
+        // Pick up the latest capture even if a nested message loop handled its wake.
+        self.receive_glass();
         self.panels.last_now = now;
         self.sync_monitor()?;
         self.tick_media_player(now);
@@ -7127,7 +7174,7 @@ impl Preview {
             if let Some(inspector) = &mut self.panels.inspector {
                 inspector.glass_frame(started);
             }
-            return !self.clock.animating() || self.settings_navigating();
+            return true;
         }
         false
     }
@@ -7158,6 +7205,12 @@ impl Preview {
             return Ok(Some(true));
         }
         if msg.message == GLASS_FRAME {
+            if self.clock.animating() {
+                // Leave the plate in the worker until paint so newer frames
+                // replace it without posting a wake for each capture.
+                self.workers.glass_dirty = true;
+                return Ok(Some(false));
+            }
             return Ok(Some(self.receive_glass()));
         }
         if msg.message == QUOTA_PREVIEW && !self.probe {
@@ -7729,9 +7782,11 @@ impl Preview {
     }
 
     fn wheel_input(&mut self, msg: &MSG, now: f64) -> Option<bool> {
+        // Use the same screen point as tray_wheel and wheel coalescing.
+        let cursor = unpack(msg.lParam.cast_unsigned());
         let point = (
-            f64::from(msg.pt.x - self.monitor_center.x) / self.surface.scale,
-            f64::from(msg.pt.y - self.monitor_center.y) / self.surface.scale,
+            f64::from(cursor.x - self.monitor_center.x) / self.surface.scale,
+            f64::from(cursor.y - self.monitor_center.y) / self.surface.scale,
         );
         let owner = if self.clipboard.active {
             WheelScrollOwner::Tray {
@@ -7755,6 +7810,11 @@ impl Preview {
             (now, self.reduced_motion),
             allow_page_flip,
         );
+        if self.view.switching_page() {
+            // Consume the rest of this burst while the slide owns the wheel.
+            // Otherwise a slow frame can replay old ticks on the destination page.
+            coalesce_wheel_delta(self.hwnd, msg);
+        }
         if flipped {
             crate::sounds::play(
                 &self.view.settings,
