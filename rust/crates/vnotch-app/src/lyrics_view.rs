@@ -813,6 +813,16 @@ fn resolve_span<'a>(spans: &'a [Span], next: &mut usize, x: f64, advance: f64) -
     })
 }
 
+fn sung_lift(progress: f64) -> f64 {
+    // karaoke_progress marks completed spans with -2 and future spans with -1.
+    let p = if progress <= -2.0 {
+        1.0
+    } else {
+        progress.clamp(0.0, 1.0)
+    };
+    2.0 * p * p * (3.0 - 2.0 * p)
+}
+
 fn span_highlight(span: &Span, sung: &[f64], x: f64) -> f64 {
     let p = sung[span.index];
     if p <= -2.0 {
@@ -946,6 +956,7 @@ impl Line {
         target: &mut Target<'_>,
         ink: [u8; 3],
         row_pose: impl Fn(f64) -> (f64, f64),
+        reduced: bool,
         (position, font_scale): (i64, f64),
     ) -> Result<()> {
         let refresh = !self.words.is_empty() && self.painted_position != Some(position);
@@ -973,7 +984,18 @@ impl Line {
                 Self::highlight(&row.label, spans, opacities, (&self.sung, font_scale))?;
             }
             let opacities = self.opacities.slice(row.opacity);
-            gradient(target, &row.label, (y, ink), opacities)?;
+            let spans = self.spans.slice(row.words);
+            let advance = row.label.advance / font_scale;
+            let left = advance * 0.5 + row.label.left / font_scale;
+            let mut next = 0;
+            gradient(target, &row.label, (y, ink), opacities, |col| {
+                if reduced {
+                    return 0.0;
+                }
+                let x = (col + 0.5) / font_scale + left;
+                resolve_span(spans, &mut next, x, advance)
+                    .map_or(0.0, |span| sung_lift(self.sung[span.index]))
+            })?;
         }
         target.opacity = opacity;
         self.painted_position = Some(position);
@@ -986,6 +1008,7 @@ fn gradient(
     label: &Label,
     (y, ink): (f64, [u8; 3]),
     opacity: &[f64],
+    mut lift: impl FnMut(f64) -> f64,
 ) -> Result<()> {
     if label.width == 0 {
         return Ok(());
@@ -993,27 +1016,22 @@ fn gradient(
     let left =
         round_to_i32_ties_even(target.origin.0 * target.scale + label.left - label.advance * 0.5);
     let top_px = (target.origin.1 + y) * target.scale + label.top;
-    let top = round_to_i32_ties_even(top_px.floor());
-    let fraction = top_px - top_px.floor();
-    // Interpolate coverage before blending so every glyph follows the same fractional lift.
-    let mut previous: &[u8] = &[];
-    for (row, pixels) in label
-        .alpha
-        .chunks_exact(label.width)
-        .chain([&[][..]])
-        .enumerate()
-    {
-        let above = previous;
-        previous = pixels;
-        let Ok(y) = u32::try_from(top + i32::try_from(row)?) else {
+    for (col, &alpha) in opacity.iter().take(label.width).enumerate() {
+        let Ok(x) = u32::try_from(left + i32::try_from(col)?) else {
             continue;
         };
-        for (col, &alpha) in opacity.iter().take(label.width).enumerate() {
-            let current = f64::from(pixels.get(col).copied().unwrap_or(0));
-            let prior = f64::from(above.get(col).copied().unwrap_or(0));
+        let shifted = top_px - lift(f64::from(u32::try_from(col)?)) * target.scale;
+        let top = round_to_i32_ties_even(shifted.floor());
+        let fraction = shifted - shifted.floor();
+        let mut prior = 0.0;
+        // Include a trailing transparent pixel for fractional mask coverage.
+        let column = label.alpha.chunks_exact(label.width).map(|row| row[col]);
+        for (row, pixel) in column.chain([0]).enumerate() {
+            let current = f64::from(pixel);
             let coverage = current + fraction * (prior - current);
+            prior = current;
             if coverage > 0.0
-                && let Ok(x) = u32::try_from(left + i32::try_from(col)?)
+                && let Ok(y) = u32::try_from(top + i32::try_from(row)?)
             {
                 target.blend((x, y), ink, alpha * coverage / 255.0);
             }
@@ -1147,6 +1165,7 @@ impl View {
             target,
             ink,
             |index| lyrics.row_pose(outgoing, distance, first + index),
+            lyrics.reduced,
             (pos, self.bold.scale()),
         )
     }
@@ -1280,6 +1299,7 @@ impl View {
             label,
             (y, ink),
             self.scratch.frame_arena.f64s(shimmer_span),
+            |_| 0.0,
         )
     }
 

@@ -464,7 +464,10 @@ mod tests {
         state.hide_at(850.0);
         assert!(!state.active());
         state.reconcile(0, &track(), expanded);
+        assert_eq!(state.widget_reveal_alpha(850.0), 0.0);
         state.sample(TICKS_PER_SECOND, 900.0);
+        assert_eq!(state.widget_reveal_alpha(900.0), 0.0);
+        assert_eq!(state.widget_reveal_alpha(1000.0), 0.0);
         assert!(state.active());
         assert_eq!(state.current, Cue::Line(0));
         assert_eq!(state.provider, "lrclib");
@@ -765,6 +768,69 @@ mod tests {
         );
         assert_eq!(state.job, None);
         assert_eq!(state.canvas_job, None);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_with_pending_lyrics_reserves_widget_slot_before_canvas_arrives() {
+        let mut state = Lyrics::default();
+        state.policy.lyrics = Some(String::new());
+        state.kind = Some(Source::Lyrics);
+        state.job = Some(8);
+        state.reconcile(
+            0,
+            &track(),
+            Presentation {
+                expanded: true,
+                reduced: false,
+            },
+        );
+        assert_eq!(state.widget_reveal_alpha(0.0), 0.0);
+        state.sample(0, 100.0);
+        assert_eq!(state.widget_reveal_alpha(150.0), 0.0);
+        state.canvas_url = Some("https://canvaz.scdn.co/track.mp4".into());
+        assert_eq!(state.widget_reveal_alpha(200.0), 0.0);
+        assert!(state.receive(MediaEvent::LyricsCompleted {
+            job_id: 8,
+            provider: "lrclib".into(),
+            lyrics: None,
+        }));
+        assert_eq!(state.widget_reveal_alpha(1000.0), 1.0);
+    }
+
+    #[test]
+    fn canvas_with_cached_lyrics_keeps_widget_hidden_across_reopen() -> Result<()> {
+        for delay in [200.0, 600.0] {
+            let mut state = Lyrics::default();
+            state.expanded = true;
+            state.kind = Some(Source::Lyrics);
+            state.canvas_url = Some("https://canvaz.scdn.co/track.mp4".into());
+            state.apply_lines(
+                Some(parse_lyrics(
+                    b"[00:00.00]Hello",
+                    false,
+                    LyricFormatKind::Lrc,
+                )?),
+                "lrclib",
+            );
+            state.sample(0, 0.0);
+            state.hide_at(600.0);
+            let reopen = 600.0 + delay;
+            state.advance_hide(reopen);
+            assert_eq!(state.widget_reveal_alpha(reopen), 0.0);
+            state.reconcile(
+                0,
+                &track(),
+                Presentation {
+                    expanded: true,
+                    reduced: false,
+                },
+            );
+            state.sample(0, reopen);
+            assert_eq!(state.current, Cue::Line(0));
+            assert_eq!(state.widget_reveal_alpha(reopen), 0.0);
+            assert_eq!(state.widget_reveal_alpha(reopen + 100.0), 0.0);
+        }
         Ok(())
     }
 
@@ -1323,6 +1389,12 @@ impl Lyrics {
     }
 
     pub fn widget_reveal_alpha(&self, now: f64) -> f64 {
+        // Opening can paint before the first cue or Canvas response arrives.
+        if (self.expanded && self.kind == Some(Source::Lyrics) && self.active())
+            || (self.canvas_url.is_some() && !self.timeline.is_empty())
+        {
+            return 0.0;
+        }
         if let Some(start) = self.companion_start {
             if self.reduced {
                 return 1.0;
@@ -1661,7 +1733,7 @@ impl Lyrics {
             self.current = next;
             self.changed = now;
             if self.previous == Cue::Hidden {
-                let from = if self.companion_start.is_some() {
+                let from = if self.companion_start.is_some() || self.kind == Some(Source::Lyrics) {
                     self.widget_reveal_alpha(now)
                 } else {
                     1.0
