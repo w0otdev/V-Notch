@@ -1,6 +1,6 @@
 //! At most one pending request and one rendered backdrop. All capture and lens work stays off the UI thread.
 use crate::Result;
-use crate::glass::gpu::{GpuLens, WindowGpuOutcome};
+use crate::glass::gpu::{GpuLens, RetryTimer, WindowGpuOutcome};
 use crate::glass::{
     BUFFER_SHRINK_FLOOR_BYTES, CpuLens, Plan, Plate, PlateBufferPool, is_capacity_oversized,
     trim_oversized_vec_tight,
@@ -61,7 +61,11 @@ impl Request {
         } else {
             base
         };
-        let ms = choose_processing_interval_ms(tiered, work.as_secs_f64() * 1000.0, false);
+        let ms = choose_processing_interval_ms(
+            tiered,
+            work.as_secs_f64() * 1000.0,
+            self.config.use_gpu_refraction,
+        );
         Duration::from_secs_f64(ms * 0.001)
     }
 }
@@ -189,6 +193,10 @@ struct State {
 }
 
 impl State {
+    fn waiting_for_present(&self) -> bool {
+        self.latest.is_some() && self.request.as_ref().is_some_and(|req| req.plan.bleed > 0)
+    }
+
     fn same_viewport(&self, next: Option<&Request>) -> bool {
         self.request
             .as_ref()
@@ -258,7 +266,11 @@ impl Worker {
 
     pub fn receive(&self) -> Option<(Plate, Instant)> {
         self.0.events.drain_into(&mut Vec::new(), 1);
-        self.0.state.lock().latest.take()
+        let mut state = self.0.state.lock();
+        if state.waiting_for_present() {
+            self.0.changed.notify_one();
+        }
+        state.latest.take()
     }
 }
 
@@ -367,6 +379,7 @@ impl MagnifierCapture {
         hwnd: isize,
         (x, y, w, h): (i32, i32, i32, i32),
         out: &mut Vec<u32>,
+        wait: bool,
     ) -> bool {
         if w <= 0 || h <= 0 {
             return false;
@@ -385,7 +398,12 @@ impl MagnifierCapture {
         };
         out.resize(pixel_count, 0);
         let captured = self.source.as_ref().is_some_and(|mag| {
-            mag.capture_into(rect, u32_slice_as_le_bytes_mut(&mut out[..pixel_count]))
+            let dst = u32_slice_as_le_bytes_mut(&mut out[..pixel_count]);
+            if wait {
+                mag.capture_into(rect, dst)
+            } else {
+                mag.try_capture_into(rect, dst)
+            }
         });
         if captured {
             set_opaque_alpha_in_place(&mut out[..pixel_count]);
@@ -403,6 +421,8 @@ struct Capture {
     mag: MagnifierCapture,
     pixels: Vec<u32>,
     captured_source: Option<(i32, i32, i32, i32)>,
+    backdrop_misses: u8,
+    compositor_retry: Option<Instant>,
     publication: u64,
     retry_gpu: Option<Instant>,
     retry_gpu_secs: u64,
@@ -425,6 +445,8 @@ impl Capture {
             mag: MagnifierCapture::default(),
             pixels: Vec::new(),
             captured_source: None,
+            backdrop_misses: 0,
+            compositor_retry: None,
             publication: 0,
             retry_gpu: None,
             retry_gpu_secs: 5,
@@ -487,7 +509,10 @@ impl Capture {
 
     fn unchanged_gpu_frame(&mut self) -> Option<Result<Option<Plate>>> {
         // A pending first capture and an unchanged desktop both return S_FALSE.
-        // Without a plate to reuse, fall through to the backdrop compositor.
+        // A plate uploaded from fallback pixels cannot confirm direct capture is ready.
+        if self.pipeline.previous_fingerprint.is_some() {
+            return None;
+        }
         self.pipeline.last.as_ref()?;
         self.note_gpu_success();
         self.cpu_source_active = false;
@@ -673,32 +698,84 @@ impl Capture {
     }
 
     fn allow_magnifier_capture(&self, request: &Request) -> bool {
-        !request.invisible_mode && (!request.config.use_gpu_refraction || self.gpu_backed_off())
+        !request.invisible_mode
+            && (!request.config.use_gpu_refraction
+                || self.gpu_backed_off()
+                || self.backdrop_misses >= 3)
+    }
+
+    fn record_backdrop_result(&mut self, ready: bool) {
+        self.backdrop_misses = if ready {
+            self.compositor_retry = None;
+            0
+        } else {
+            self.backdrop_misses.saturating_add(1)
+        };
+    }
+
+    fn defer_compositor(&mut self, now: Instant) {
+        self.compositor_retry = Some(now + Duration::from_millis(500));
+    }
+
+    fn prefer_magnifier(&self, request: &Request, now: Instant) -> bool {
+        !request.invisible_mode
+            && (!request.config.use_gpu_refraction
+                || self.gpu_backed_off()
+                || self.compositor_retry.is_some_and(|deadline| now < deadline))
     }
 
     fn render_inner(&mut self, request: &Request) -> Result<Option<Plate>> {
         if let Some(result) = self.try_gpu_direct(request) {
+            if result.is_ok() {
+                self.record_backdrop_result(true);
+            }
             return result;
         }
         let expected = request.plan.source_pixels()?;
         self.cpu_source_active = true;
-        if self.allow_magnifier_capture(request)
-            && self
-                .mag
-                .capture_into(self.pipeline.hwnd, request.plan.source, &mut self.pixels)
+        if self.pixels.len() != expected {
+            self.captured_source = None;
+            self.pixels.resize(expected, 0);
+        }
+        let prefer_mag = self.prefer_magnifier(request, Instant::now());
+        let wait_for_mag = !request.config.use_gpu_refraction || self.gpu_backed_off();
+        if prefer_mag
+            && self.mag.capture_into(
+                self.pipeline.hwnd,
+                request.plan.source,
+                &mut self.pixels,
+                wait_for_mag,
+            )
         {
-            self.captured_source = Some(request.plan.source);
-            self.publication = 0;
+            self.captured_source = None;
+            if wait_for_mag {
+                self.publication = 0;
+            }
             return self.process(request);
         }
-        self.pixels.resize(expected, 0);
         let wait_ms = backdrop_composite_wait_ms(self.publication);
-        match backdrop_composite::composite_frame(
+        let backdrop = backdrop_composite::composite_frame(
             request.plan.source,
             &mut self.pixels,
             Some(&mut self.publication),
             wait_ms,
-        ) {
+        );
+        self.record_backdrop_result(backdrop == Some(true));
+        // Recheck the compositor periodically while Magnifier supplies usable frames.
+        if !prefer_mag
+            && self.allow_magnifier_capture(request)
+            && self.mag.capture_into(
+                self.pipeline.hwnd,
+                request.plan.source,
+                &mut self.pixels,
+                false,
+            )
+        {
+            self.defer_compositor(Instant::now());
+            self.captured_source = None;
+            return self.process(request);
+        }
+        match backdrop {
             Some(true) => {
                 self.captured_source = Some(request.plan.source);
                 self.process(request)
@@ -726,6 +803,8 @@ impl Drop for Capture {
 }
 
 struct Cadence {
+    timer: RetryTimer,
+    deadline: Option<Instant>,
     last_change: Instant,
     failed: bool,
 }
@@ -757,7 +836,7 @@ impl Cadence {
         }
     }
 
-    fn wait(&self, shared: &Shared, request: &Request, start: Instant) {
+    fn wait(&mut self, shared: &Shared, request: &Request, start: Instant) {
         let unchanged = i64::try_from(self.last_change.elapsed().as_millis()).unwrap_or(i64::MAX);
         let period = if self.failed {
             Duration::from_millis(250)
@@ -765,7 +844,19 @@ impl Cadence {
             request.period(unchanged, start.elapsed())
         };
         let mut state = shared.state.lock();
-        if !state.closing && state.request.as_ref() == Some(request) {
+        if state.closing || state.request.as_ref() != Some(request) {
+            self.deadline = None;
+            return;
+        }
+        if request.config.use_gpu_refraction && period <= Duration::from_secs_f64(1.0 / 240.0) {
+            // Carry wake-up jitter forward without accumulating missed frames.
+            let due = self.deadline.unwrap_or(start).min(start) + period;
+            drop(state);
+            let now = Instant::now();
+            self.deadline = Some(due.max(now));
+            self.timer.wait(due.saturating_duration_since(now));
+        } else {
+            self.deadline = None;
             shared
                 .changed
                 .wait_for(&mut state, period.saturating_sub(start.elapsed()));
@@ -870,11 +961,16 @@ fn run(shared: &Shared, hwnd: isize) {
     let mut capture: Option<Capture> = None;
     let mut active_generation = 0;
     let mut cadence = Cadence {
+        timer: RetryTimer::Uninit,
+        deadline: None,
         last_change: Instant::now(),
         failed: false,
     };
     loop {
-        let state = shared.state.lock();
+        let mut state = shared.state.lock();
+        while !state.closing && state.waiting_for_present() {
+            shared.changed.wait(&mut state);
+        }
         if state.closing {
             return;
         }
@@ -1111,6 +1207,8 @@ mod tests {
         assert!(capture.unchanged_gpu_frame().is_none());
         capture.pixels = vec![0xff44_6688; request.plan.source_pixels()?];
         assert!(capture.process(&request)?.is_some());
+        assert!(capture.unchanged_gpu_frame().is_none());
+        capture.pipeline.previous_fingerprint = None;
         assert!(matches!(capture.unchanged_gpu_frame(), Some(Ok(None))));
         let mut active = Some(capture);
         reset_capture(&mut active, false);
@@ -1168,6 +1266,27 @@ mod tests {
         source[0] ^= 1;
         assert!(pipeline.process(&request, &source)?.is_some());
         assert!(pipeline.process(&request, &source)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn morph_waits_for_the_ui_to_consume_the_pending_plate() -> Result<()> {
+        let mut req = request()?;
+        let source = vec![0xff44_6688; req.plan.source_pixels()?];
+        let plate = Pipeline::default()
+            .process(&req, &source)?
+            .ok_or("missing plate")?;
+        req.plan.bleed = 1;
+        let mut state = State::default();
+        state.update(Some(req.clone()));
+        assert!(!state.waiting_for_present());
+        assert!(state.publish(state.generation, plate, Instant::now()));
+        req.plan.extent.1 += 1.0;
+        state.update(Some(req.clone()));
+        assert!(state.waiting_for_present());
+        req.plan.bleed = 0;
+        state.update(Some(req));
+        assert!(!state.waiting_for_present());
         Ok(())
     }
 
@@ -1231,6 +1350,19 @@ mod tests {
         state.update(Some(request));
         assert!(!state.publish(generation, old, Instant::now()));
         assert!(state.latest.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn active_gpu_uses_the_high_refresh_period_without_cpu_padding() -> Result<()> {
+        let mut req = request()?;
+        req.config.use_gpu_refraction = true;
+        for fps in [240.0, 360.0, 550.0] {
+            req.interval_ms = 1000.0 / fps;
+            let period = Duration::from_secs_f64(1.0 / fps);
+            assert_eq!(req.period(0, period), period);
+            assert!(req.period(400, period) >= Duration::from_millis(33));
+        }
         Ok(())
     }
 
@@ -1407,6 +1539,40 @@ mod tests {
         reset_capture(&mut opt, true);
         assert!(opt.is_none());
         assert!(!pool.has_oversized_buffers(0));
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_holds_until_recheck_and_yields_to_direct_capture() -> Result<()> {
+        let mut req = request()?;
+        req.config.use_gpu_refraction = true;
+        let mut capture = Capture::new(0);
+        let now = Instant::now();
+        for _ in 0..3 {
+            capture.record_backdrop_result(false);
+        }
+        capture.defer_compositor(now);
+        assert!(capture.prefer_magnifier(&req, now));
+        assert!(!capture.prefer_magnifier(&req, now + Duration::from_secs(1)));
+        capture.record_backdrop_result(true);
+        assert!(!capture.prefer_magnifier(&req, now));
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_gpu_backdrop_allows_visible_capture_until_recovery() -> Result<()> {
+        let mut req = request()?;
+        req.config.use_gpu_refraction = true;
+        let mut capture = Capture::new(0);
+        for _ in 0..3 {
+            capture.record_backdrop_result(false);
+        }
+        assert!(capture.allow_magnifier_capture(&req));
+        req.invisible_mode = true;
+        assert!(!capture.allow_magnifier_capture(&req));
+        req.invisible_mode = false;
+        capture.record_backdrop_result(true);
+        assert!(!capture.allow_magnifier_capture(&req));
         Ok(())
     }
 

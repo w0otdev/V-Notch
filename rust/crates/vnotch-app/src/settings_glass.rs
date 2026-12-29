@@ -99,7 +99,7 @@ impl GlassField {
             Self::Brightness => (-50, 50, 5),
             Self::ShadowSpread => (0, 40, 2),
             Self::BevelMode => (0, 1, 1),
-            Self::TargetFps => (0, 240, 1),
+            Self::TargetFps => (0, vnotch_core::glass::policy::MAX_TARGET_FPS, 1),
         }
     }
 
@@ -519,7 +519,7 @@ mod tests {
         let custom = editor.data.liquid_glass.clone();
         assert_eq!(GlassField::Blur.read(&custom), 40);
         assert_eq!(GlassField::Refraction.read(&custom), 70);
-        assert_eq!(custom.target_fps, 120);
+        assert_eq!(custom.target_fps, 275);
 
         for (index, expected) in [40, 20, 25, 10, 20, 20, 35, 50, 5]
             .into_iter()
@@ -534,7 +534,7 @@ mod tests {
                 assert_eq!(selected, Some(index));
                 let config = &editor.data.liquid_glass;
                 assert_eq!(GlassField::Blur.read(config), expected);
-                assert_eq!(config.target_fps, 120);
+                assert_eq!(config.target_fps, 275);
                 assert!(config.hide_from_screen_capture && config.use_ultimate_gpu);
                 assert!(!config.use_gpu_refraction);
                 assert_eq!(config.variant, i32::from(PRESETS[index] == "clear"));

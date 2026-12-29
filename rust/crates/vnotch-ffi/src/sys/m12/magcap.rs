@@ -640,6 +640,15 @@ impl MagnifierSource {
 
     /// Triggers a capture request, waits briefly if stale/pending, and copies BGRA into `dst`.
     pub fn capture_into(&self, req: CaptureRect, dst: &mut [u8]) -> bool {
+        self.request_and_copy(req, dst, true)
+    }
+
+    /// Queue the next capture and copy only an already usable frame.
+    pub fn try_capture_into(&self, req: CaptureRect, dst: &mut [u8]) -> bool {
+        self.request_and_copy(req, dst, false)
+    }
+
+    fn request_and_copy(&self, req: CaptureRect, dst: &mut [u8], wait: bool) -> bool {
         if !self.ready.load(Ordering::Acquire)
             || !self.running.load(Ordering::Acquire)
             || !req.is_non_empty()
@@ -651,7 +660,11 @@ impl MagnifierSource {
             return false;
         }
         let previous = self.record_requested_rect(req, vs);
-        self.wait_for_fresh_frame_if_needed(previous);
+        if wait {
+            self.wait_for_fresh_frame_if_needed(previous);
+        } else {
+            self.signal_request();
+        }
         let st = self.frame.lock();
         if !st.has_usable(req, self.filter_version.load(Ordering::Acquire)) {
             return false;

@@ -74,7 +74,7 @@ const E_PENDING_HR: i32 = -2_147_483_638;
 const FAST_READBACK_WAIT: Duration = Duration::from_micros(400);
 const READBACK_RETRY_WAIT: Duration = Duration::from_micros(300);
 
-enum RetryTimer {
+pub(super) enum RetryTimer {
     Uninit,
     Ready(OwnedHandle),
     Unavailable,
@@ -98,7 +98,7 @@ impl RetryTimer {
         }
     }
 
-    fn wait(&mut self, duration: Duration) {
+    pub(super) fn wait(&mut self, duration: Duration) {
         if duration.is_zero() {
             return;
         }
@@ -116,7 +116,7 @@ impl RetryTimer {
         if duration <= Duration::from_millis(2) {
             std::thread::yield_now();
         } else {
-            std::thread::sleep(duration.min(Duration::from_millis(1)));
+            std::thread::sleep(duration);
         }
     }
 }

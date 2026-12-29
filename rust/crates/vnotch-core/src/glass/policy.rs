@@ -4,7 +4,7 @@ use crate::error::VnCoreError;
 use crate::glass::refraction::smoother01;
 
 /// Maximum target FPS used by `LiquidGlassController` scheduling.
-pub const MAX_TARGET_FPS: i32 = 240;
+pub const MAX_TARGET_FPS: i32 = crate::settings::MAX_ANIMATION_FPS;
 /// `E_PENDING` (`0x8000000A`) returned by per-window GPU composition fallback.
 pub const HRESULT_PENDING: i32 = -2_147_483_638; // 0x8000000A_u32 as i32
 

@@ -553,6 +553,26 @@ mod tests {
     }
 
     #[test]
+    fn spotify_prefers_catalog_even_with_a_windows_thumbnail() -> Result<()> {
+        let mut track = song("Track");
+        track.media_source = "Spotify".into();
+        track.artist = "Singer".into();
+        track.album = "Album".into();
+        let settings = NotchSettings {
+            enable_online_artwork_lookup: true,
+            enable_local_only_mode: false,
+            ..Default::default()
+        };
+        let mut art = Artwork::default();
+        let request = art.configure(&settings, true, &track).unwrap();
+        assert!(!request.local);
+        let payload: serde_json::Value =
+            serde_json::from_slice(request.fallback.as_ref().unwrap())?;
+        assert_eq!(payload["album"], "Album");
+        Ok(())
+    }
+
+    #[test]
     fn spotify_rejects_green_icon_but_keeps_a_square_cover() -> Result<()> {
         let mut track = song("Track");
         track.media_source = "Spotify".into();
@@ -1359,6 +1379,10 @@ impl Artwork {
     fn build_request(&self, new: &MediaSnapshot, lookup: bool) -> Request {
         let mut request = Request::new(self.generation, new);
         request.smart.clone_from(&self.smart);
+        // Windows can embed Spotify branding directly into the thumbnail.
+        if lookup && request.platform == MediaPlatform::Spotify && !new.artist.trim().is_empty() {
+            request.local = false;
+        }
         request.fallback = self.lookup.as_ref().filter(|_| lookup).map(|policy| {
             let key = policy
                 .youtube_api_key
@@ -1366,6 +1390,7 @@ impl Artwork {
                 .filter(|_| request.platform.is_youtube());
             serde_json::json!({
                 "track": new.track, "artist": new.artist, "sourceAppId": new.source_app_id,
+                "album": new.album, "durationMs": new.duration_ticks / 10_000,
                 "youtubeVideoId": new.youtube_video_id, "mediaSource": new.media_source,
                 "browserLookupDone": request.platform.is_youtube() || request.platform == MediaPlatform::Browser,
                 "enableYoutubeApi": key.is_some(), "youtubeApiKey": key.unwrap_or_default()
@@ -2063,8 +2088,13 @@ fn crop(
     request: &Request,
     original: (i32, i32),
 ) -> Result<Option<RgbaImage>> {
-    if request.platform == MediaPlatform::Spotify && spotify_icon(&source) {
-        return Ok(None);
+    if request.platform == MediaPlatform::Spotify {
+        let width = i32::try_from(source.width())?;
+        let height = i32::try_from(source.height())?;
+        let input = ArtworkBoundsInput::unscaled(&source, width, height, width * 4);
+        if spotify_icon(&source) || detect_spotify_smtc_cover_bounds(input)?.is_some() {
+            return Ok(None);
+        }
     }
     if request.browser {
         let sample = imageops::resize(&source, 32, 32, imageops::FilterType::Triangle);
@@ -2100,12 +2130,10 @@ fn crop(
 fn crop_bounds(source: &RgbaImage, request: &Request) -> Result<Option<(i32, i32, i32, i32)>> {
     let width = i32::try_from(source.width())?;
     let height = i32::try_from(source.height())?;
-    let input = ArtworkBoundsInput::unscaled(source, width, height, width * 4);
     let bounds = match request.platform {
         MediaPlatform::YouTubeMusic if width == height => None,
-        MediaPlatform::Spotify => detect_spotify_smtc_cover_bounds(input)?
-            .map(|content| (content.x, content.y, content.width, content.height)),
-        MediaPlatform::AppleMusic
+        MediaPlatform::Spotify
+        | MediaPlatform::AppleMusic
         | MediaPlatform::Tidal
         | MediaPlatform::Deezer
         | MediaPlatform::SoundCloud

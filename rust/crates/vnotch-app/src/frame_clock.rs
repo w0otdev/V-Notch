@@ -39,6 +39,26 @@ mod tests {
     }
 
     #[test]
+    fn glass_gpu_follows_manual_rates_above_display_refresh() -> Result<()> {
+        let mut clock = FrameClock::new()?;
+        clock.refresh = 144;
+        let mut data = NotchSettings::default();
+        data.liquid_glass.use_gpu_refraction = true;
+        data.liquid_glass.use_ultimate_gpu = false;
+        let interval =
+            |settings| Duration::from_secs_f64(clock.glass_interval_ms(settings) / 1000.0);
+        assert_eq!(interval(&data), Duration::from_nanos(6_944_444));
+        data.auto_animation_fps = false;
+        data.animation_fps = 550;
+        assert_eq!(interval(&data), Duration::from_nanos(1_818_182));
+        data.liquid_glass.target_fps = 240;
+        assert_eq!(interval(&data), Duration::from_nanos(4_166_667));
+        data.liquid_glass.use_gpu_refraction = false;
+        assert_eq!(interval(&data), Duration::from_nanos(6_944_444));
+        Ok(())
+    }
+
+    #[test]
     fn manual_rate_preserves_fractional_periods_and_automatic_follows_display() {
         let mut data = NotchSettings::default();
         assert_eq!(period(&data, 144), Duration::from_nanos(6_944_444));
@@ -188,10 +208,11 @@ impl FrameClock {
         } else {
             animation_fps(data, self.refresh).cast_signed()
         };
+        let manual_rate = config.target_fps > 0 || !data.auto_animation_fps;
         vnotch_core::glass::compute_capture_interval_ms(
             target.clamp(30, vnotch_core::glass::policy::MAX_TARGET_FPS),
             self.refresh.cast_signed(),
-            config.use_gpu_refraction && config.use_ultimate_gpu,
+            config.use_gpu_refraction && (config.use_ultimate_gpu || manual_rate),
         )
     }
 

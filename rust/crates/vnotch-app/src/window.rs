@@ -5468,7 +5468,9 @@ impl Preview {
         if let Some(worker) = &self.workers.glass {
             if worker.update(Some(request.clone())) {
                 self.surface.renderer.set_glass(None);
-            } else {
+            } else if !frame.morphing || !self.view.switching_page() {
+                // During tab slides Plate::paint fits the worker's finished pixels.
+                // Reapplying the full material here would block input on each resize.
                 self.surface.renderer.align_glass(&request);
             }
         }

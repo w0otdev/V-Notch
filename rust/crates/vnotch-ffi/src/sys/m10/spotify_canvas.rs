@@ -285,21 +285,9 @@ impl SpotifyCanvasHost {
         req: &SpotifyCanvasFetchRequestJson,
         token: &str,
     ) -> Option<String> {
-        let mut hash = self.tokens.lock().await.find_tracks_hash.clone();
-        let (bytes, rejected) = query_find_tracks(client, req, token, &hash).await;
-        let not_found = bytes
-            .as_deref()
-            .is_some_and(contains_persisted_query_not_found);
-        let bytes = if rejected || not_found {
-            if let Some(new_hash) = self.refresh_query_hash(client, &hash).await {
-                hash = new_hash;
-                query_find_tracks(client, req, token, &hash).await.0
-            } else {
-                bytes
-            }
-        } else {
-            bytes
-        }?;
+        let bytes = self
+            .find_tracks(client, &req.title, &req.artist, token)
+            .await?;
         let sel = catalog_select(
             &bytes,
             CatalogKind::SpotifyPathfinderId,
@@ -313,6 +301,32 @@ impl SpotifyCanvasHost {
         )
         .ok()?;
         (!sel.text.is_empty()).then_some(sel.text)
+    }
+
+    async fn find_tracks(
+        &self,
+        client: &Client,
+        title: &str,
+        artist: &str,
+        token: &str,
+    ) -> Option<Vec<u8>> {
+        let mut hash = self.tokens.lock().await.find_tracks_hash.clone();
+        let (bytes, rejected) = query_find_tracks(client, title, artist, token, &hash).await;
+        let not_found = bytes
+            .as_deref()
+            .is_some_and(contains_persisted_query_not_found);
+        if rejected || not_found {
+            if let Some(new_hash) = self.refresh_query_hash(client, &hash).await {
+                hash = new_hash;
+                query_find_tracks(client, title, artist, token, &hash)
+                    .await
+                    .0
+            } else {
+                bytes
+            }
+        } else {
+            bytes
+        }
     }
 
     async fn refresh_query_hash(&self, client: &Client, failed_hash: &str) -> Option<String> {
@@ -526,13 +540,25 @@ fn add_spotify_headers(req: RequestBuilder) -> RequestBuilder {
         .header("Referer", "https://open.spotify.com/")
 }
 
+pub(super) async fn find_artwork_tracks(
+    client: &Client,
+    title: &str,
+    artist: &str,
+) -> Option<Vec<u8>> {
+    static LOOKUP: std::sync::LazyLock<SpotifyCanvasHost> =
+        std::sync::LazyLock::new(|| SpotifyCanvasHost::new(0, ""));
+    let token = LOOKUP.resolve_access_token(client).await?;
+    LOOKUP.find_tracks(client, title, artist, &token).await
+}
+
 async fn query_find_tracks(
     client: &Client,
-    req: &SpotifyCanvasFetchRequestJson,
+    title: &str,
+    artist: &str,
     token: &str,
     hash: &str,
 ) -> (Option<Vec<u8>>, bool) {
-    let q = format!("{} {}", req.title.trim(), req.artist.trim());
+    let q = format!("{} {}", title.trim(), artist.trim());
     let payload = serde_json::json!({
         "variables": { "query": q.trim(), "limit": 5, "offset": 0 },
         "operationName": "findTracks",

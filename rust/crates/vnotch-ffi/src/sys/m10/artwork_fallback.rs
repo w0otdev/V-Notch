@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use reqwest::{Client, Url};
 use serde::Deserialize;
+use vnotch_core::foundation::catalog::{CatalogKind, CatalogQuery, catalog_select};
 use vnotch_core::lyrics::LyricsLookupMeta;
 use vnotch_core::media::heuristics::is_likely_soundcloud_placeholder_url;
 use vnotch_core::media::platform::MediaPlatform;
@@ -30,6 +31,8 @@ const OEMBED_TIMEOUT: Duration = Duration::from_millis(2500);
 pub(crate) struct ArtworkResolveRequest {
     pub track: String,
     pub artist: String,
+    pub album: String,
+    pub duration_ms: i64,
     pub youtube_video_id: String,
     pub source_app_id: String,
     pub media_source: String,
@@ -66,6 +69,9 @@ pub(crate) fn resolve_fallback_url_blocking(
         return String::new();
     }
     let platform = MediaPlatform::parse(&req.media_source);
+    if platform == MediaPlatform::Spotify {
+        return resolve_online_artwork(req, platform, title, &[]);
+    }
     if platform != MediaPlatform::SoundCloud
         && let Some(id) = extract_youtube_video_id_with_mode(&req.youtube_video_id, 2)
     {
@@ -97,6 +103,23 @@ fn resolve_online_artwork(
     let Ok(client) = http_client() else {
         return String::new();
     };
+    if platform == MediaPlatform::Spotify {
+        let artist = req.artist.trim();
+        if artist.is_empty() {
+            return String::new();
+        }
+        return rt.block_on(async {
+            tokio::time::timeout(
+                OEMBED_TIMEOUT,
+                super::spotify_canvas::find_artwork_tracks(client, title, artist),
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|bytes| spotify_cover(&bytes, req))
+            .unwrap_or_default()
+        });
+    }
     if platform == MediaPlatform::YouTubeMusic && !req.artist.trim().is_empty() {
         let meta = LyricsLookupMeta {
             title,
@@ -122,6 +145,22 @@ fn resolve_online_artwork(
         browser_sc.as_deref(),
     ))
     .unwrap_or_default()
+}
+
+fn spotify_cover(bytes: &[u8], req: &ArtworkResolveRequest) -> Option<String> {
+    let query = CatalogQuery {
+        title: req.track.trim(),
+        artist: req.artist.trim(),
+        album: &req.album,
+        target_ms: req.duration_ms,
+        ..Default::default()
+    };
+    let art = catalog_select(bytes, CatalogKind::SpotifyPathfinderDisplay, &query)
+        .ok()?
+        .key;
+    let url = Url::parse(&art).ok()?;
+    (url.scheme() == "https" && url.host_str()? == "i.scdn.co" && url.path().starts_with("/image/"))
+        .then_some(art)
 }
 
 fn thumbnail_url(id: &str) -> String {
@@ -238,6 +277,32 @@ async fn fetch_utf8(client: &Client, url: Url) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_selects_matching_album_art() {
+        let req = ArtworkResolveRequest {
+            track: "Summer song".into(),
+            artist: "Singer".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        let bytes = br#"{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{
+            "name":"Summer song","artists":{"items":[{"profile":{"name":"Singer"}}]},
+            "albumOfTrack":{"coverArt":{"sources":[
+                {"width":64,"url":"https://i.scdn.co/image/small"},
+                {"width":640,"url":"https://i.scdn.co/image/large"}
+            ]}}
+        }}}]}}}}"#;
+        assert_eq!(
+            spotify_cover(bytes, &req).as_deref(),
+            Some("https://i.scdn.co/image/large")
+        );
+        let other = ArtworkResolveRequest {
+            artist: "Someone else".into(),
+            ..req
+        };
+        assert!(spotify_cover(bytes, &other).is_none());
+    }
 
     #[test]
     fn youtube_lookup_requires_config_and_matching_video() {
