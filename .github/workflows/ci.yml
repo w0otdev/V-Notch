@@ -23,7 +23,7 @@ jobs:
     outputs:
       windows: ${{ steps.scope.outputs.windows }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -81,7 +81,7 @@ jobs:
       CARGO_DENY_VERSION: '0.22.3'
       CARGO_DENY_SHA256: '244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c'
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -372,7 +372,7 @@ jobs:
       CARGO_DENY_VERSION: '0.22.3'
       CARGO_DENY_SHA256: '244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c'
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
