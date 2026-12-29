@@ -323,7 +323,7 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         self.chats.clear();
         self.recovery_issues.clear();
 
-        if self.try_load_fast_catalog() {
+        if self.try_load_fast_catalog()? {
             self.initialized = true;
             return Ok(());
         }
@@ -342,15 +342,15 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
         Ok(())
     }
 
-    fn try_load_fast_catalog(&mut self) -> bool {
+    fn try_load_fast_catalog(&mut self) -> Result<bool, VnCoreError> {
         let ready = self.root.join("ready");
         let dirty = self.root.join("catalog.dirty");
         let catalog = self.root.join("catalog.enc");
         if !ready.exists() || dirty.exists() || !catalog.exists() {
-            return false;
+            return Ok(false);
         }
         let Ok(manifests) = self.read_encrypted_json::<Vec<ChatManifest>>(&catalog) else {
-            return false;
+            return Ok(false);
         };
         for manifest in manifests {
             let id = manifest.summary.id.clone();
@@ -359,18 +359,54 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
                 || self.chats.contains_key(&id)
             {
                 self.chats.clear();
-                return false;
+                return Ok(false);
+            }
+            let index = self.root.join(&id).join("index.enc");
+            if !index
+                .try_exists()
+                .map_err(|e| VnCoreError::Failure(format!("inspect chat index: {e}")))?
+                && !self.restore_catalog_index(&index, &manifest)?
+            {
+                self.chats.clear();
+                return Ok(false);
             }
             self.chats.insert(id, manifest);
         }
-        true
+        Ok(true)
+    }
+
+    fn restore_catalog_index(
+        &mut self,
+        index: &Path,
+        manifest: &ChatManifest,
+    ) -> Result<bool, VnCoreError> {
+        // A clean catalog holds the latest generation. Fall back to .bak only if
+        // the chunks referenced by this generation are unavailable.
+        for chunk in &manifest.chunks {
+            if self.read_chunk(&manifest.summary.id, chunk).is_err() {
+                return Ok(false);
+            }
+        }
+        let json = Zeroizing::new(
+            serde_json::to_string(manifest)
+                .map_err(|e| VnCoreError::Failure(format!("serialize chat index: {e}")))?,
+        );
+        let encrypted = protect_string(&json, &self.protector)?;
+        self.write_atomic(index, &encrypted, false)?;
+        Ok(true)
     }
 
     fn recover_all_directories(&mut self) -> Result<(), VnCoreError> {
         let entries = fs::read_dir(&self.root)
             .map_err(|e| VnCoreError::Failure(format!("failed to scan chat root: {e}")))?;
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| VnCoreError::Failure(format!("read chat directory: {e}")))?;
+            if !entry
+                .file_type()
+                .map_err(|e| VnCoreError::Failure(format!("inspect chat directory: {e}")))?
+                .is_dir()
+            {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().into_owned();
@@ -378,9 +414,6 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
                 continue;
             }
             let index_path = entry.path().join("index.enc");
-            if !index_path.exists() {
-                continue;
-            }
             self.load_or_recover_manifest(&id, &index_path)?;
         }
         Ok(())
@@ -408,13 +441,17 @@ impl<P: SecretProtector, R: FileReplacer> EncryptedChatStore<P, R> {
             );
             return Ok(());
         };
-        let corrupt_name = format!("index.enc.{}.corrupt", Self::next_hex_token()?);
-        if let Some(parent) = index_path.parent() {
-            let _ = fs::copy(index_path, parent.join(corrupt_name));
+        if index_path
+            .try_exists()
+            .map_err(|e| VnCoreError::Failure(format!("inspect chat index: {e}")))?
+        {
+            let corrupt_name = format!("index.enc.{}.corrupt", Self::next_hex_token()?);
+            fs::copy(index_path, index_path.with_file_name(corrupt_name))
+                .map_err(|e| VnCoreError::Failure(format!("preserve damaged chat index: {e}")))?;
         }
-        if let Ok(raw_bak) = fs::read_to_string(&backup_path) {
-            self.write_atomic(index_path, &raw_bak, false)?;
-        }
+        let raw_bak = fs::read_to_string(&backup_path)
+            .map_err(|e| VnCoreError::Failure(format!("read chat backup: {e}")))?;
+        self.write_atomic(index_path, &raw_bak, false)?;
         self.recovery_issues.insert(
             id.to_owned(),
             ChatRecoveryIssue {
@@ -1224,6 +1261,45 @@ mod tests {
         assert_eq!(list.total_count, 1);
         assert!(list.recovery_issues[0].recovered_from_backup);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn clean_catalog_restores_missing_index_without_losing_newest_turn() {
+        let root = std::env::temp_dir().join(format!("vn-chat-index-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let id = "0123456789abcdef0123456789abcdef";
+        let mut store = EncryptedChatStore::new(root.clone(), TestProtector, TestReplacer);
+        store.ensure_initialized(&[]).unwrap();
+        store.save_chat(&make_sample_chat(id, 0..4, 0)).unwrap();
+        store.save_chat(&make_sample_chat(id, 4..6, 4)).unwrap();
+        store.flush().unwrap();
+        let index = root.join(id).join("index.enc");
+        fs::remove_file(&index).unwrap();
+        let mut reopened = EncryptedChatStore::new(root.clone(), TestProtector, TestReplacer);
+        reopened.ensure_initialized(&[]).unwrap();
+        assert!(index.is_file());
+        assert_eq!(reopened.load(id, 6, 6).unwrap().unwrap().messages.len(), 6);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn missing_index_recovers_backup_before_catalog_rebuild() {
+        let root = std::env::temp_dir().join(format!("vn-missing-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let id = "0123456789abcdef0123456789abcdef";
+        let mut store = EncryptedChatStore::new(root.clone(), TestProtector, TestReplacer);
+        store.ensure_initialized(&[]).unwrap();
+        store.save_chat(&make_sample_chat(id, 0..4, 0)).unwrap();
+        store.save_chat(&make_sample_chat(id, 4..6, 4)).unwrap();
+        let index = root.join(id).join("index.enc");
+        fs::remove_file(&index).unwrap();
+        let mut reopened = EncryptedChatStore::new(root.clone(), TestProtector, TestReplacer);
+        reopened.ensure_initialized(&[]).unwrap();
+        assert_eq!(reopened.load(id, 4, 4).unwrap().unwrap().messages.len(), 4);
+        assert!(index.is_file());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

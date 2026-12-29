@@ -273,8 +273,10 @@ impl Spotlight {
                     self.motion.delay = 60.;
                 }
                 let _ = self.draw();
-            } else {
+            } else if !self.is_liquid_glass() {
                 self.glass.open_snapshot = Some(img);
+            } else {
+                self.glass.open_snapshot = None;
             }
         } else {
             self.glass.open_snapshot = None;
@@ -563,6 +565,7 @@ impl Spotlight {
         }
     }
     fn save_ai_before_hide(&mut self, now: f64) -> Result<()> {
+        self.ai.invalidate_history_requests();
         self.ai.cancel_balance();
         // A hotkey can precede EN_CHANGE, and reversing the exit skips park().
         if !self.host.composing() {
@@ -654,6 +657,17 @@ impl Spotlight {
         self.ai.release_transcript_cache();
     }
 
+    fn trim_parked_caches(&mut self) {
+        self.surface = None;
+        self.events.shrink_to_fit();
+        self.launch.history_clears.shrink_to_fit();
+        chat_view::clear_label_cache();
+        solid_icons::trim_caches();
+        self.ai.shrink_scratch();
+        crate::shell_icon_cache::trim_idle(12);
+        vnotch_rust::sys::memory::trim_working_set_debounced();
+    }
+
     fn park(&mut self) -> Result<()> {
         // SAFETY: The host remains alive while parked.
         unsafe {
@@ -671,6 +685,9 @@ impl Spotlight {
         self.glass.readability.snap(0.);
         self.visibility.closing = false;
         self.visibility.handoff = None;
+        if !self.launch.clearing_history {
+            self.worker = None;
+        }
         let generation = self.model.search.generation;
         self.model = Model {
             reduced: self.model.reduced,
@@ -678,12 +695,7 @@ impl Spotlight {
         };
         self.sync_visual_settings();
         self.model.search.generation = generation;
-        self.surface = None;
-        chat_view::clear_label_cache();
-        solid_icons::trim_caches();
-        self.ai.shrink_scratch();
-        crate::shell_icon_cache::trim_idle(24);
-        vnotch_rust::sys::memory::trim_working_set_debounced();
+        self.trim_parked_caches();
         self.schedule_ai_transcript_release();
         self.events.push_back(Event::Closed);
         self.host
@@ -1086,6 +1098,8 @@ impl Spotlight {
     }
 
     fn prune_transient(&mut self, now: f64) {
+        let morph_finished = self.motion.phase != Phase::Enter || !self.motion.moving(now);
+        let drop_open = !self.visibility.open || self.is_liquid_glass() || morph_finished;
         let m = &mut self.model;
         if m.mode_morph_at.is_some_and(|t| now - t >= 380.) {
             m.mode_morph_at = None;
@@ -1102,9 +1116,12 @@ impl Spotlight {
         }
         if m.morph_snapshot
             .as_ref()
-            .is_some_and(|(_, t)| now - *t >= 260.)
+            .is_some_and(|(_, t)| now - *t >= 260. || (!m.reduced && morph_finished))
         {
             m.morph_snapshot = None;
+        }
+        if drop_open {
+            self.glass.open_snapshot = None;
         }
         if m.search
             .glide_fade_out
@@ -1211,16 +1228,21 @@ impl Spotlight {
         Ok(())
     }
 
+    fn finish_history_clear(&mut self, ok: bool) {
+        self.launch.clearing_history = false;
+        self.launch.history_clears.push_back(ok);
+        if !self.visibility.open {
+            self.worker = None;
+        }
+    }
+
     fn reply(&mut self, response: Reply, now: f64) -> Result<()> {
         match response {
             Reply::Preferences(p) => {
                 self.prefs = p;
                 self.launch.prefs_loaded = true;
             }
-            Reply::HistoryCleared(ok) => {
-                self.launch.clearing_history = false;
-                self.launch.history_clears.push_back(ok);
-            }
+            Reply::HistoryCleared(ok) => self.finish_history_clear(ok),
             Reply::Unavailable => self.unavailable(),
             _ if !self.visibility.open || self.visibility.closing => {}
             Reply::Refresh(g) if g == self.model.search.generation => self.query()?,
@@ -1250,7 +1272,16 @@ impl Spotlight {
     fn replies(&mut self) -> Result<()> {
         let pending = self.ai.running();
         self.ai.drain();
+        let viewing_history = self.ai.viewing_history();
         let restored = self.ai.accept_restore();
+        let selected_chat = viewing_history && !self.ai.viewing_history();
+        if let Some(text) = self.ai.take_conversation()
+            && self.visibility.open
+            && !self.visibility.closing
+            && self.model.ai
+        {
+            self.copy_chat_text(&text)?;
+        }
         if restored {
             self.clear_transcript_interaction();
         }
@@ -1258,7 +1289,7 @@ impl Spotlight {
             && self.visibility.open
             && !self.visibility.closing
             && self.model.ai
-            && self.host.read().0.is_empty()
+            && (selected_chat || self.host.read().0.is_empty())
         {
             self.host.set(&self.ai.draft, false);
             self.query()?;
@@ -1529,6 +1560,7 @@ impl Spotlight {
         };
         if self.model.ai {
             self.ai.cancel_balance();
+            self.ai.invalidate_history_requests();
             self.model.agent = None;
             self.ai.draft = self.model.search.query.clone();
             self.ai.cancel()?;
@@ -2889,8 +2921,7 @@ impl Spotlight {
         self.clear_transcript_interaction();
         self.clear_ai_memory();
         if let Some(chat_id) = id {
-            self.ai.load(chat_id, 0)?;
-            self.host.set(&self.ai.draft, false);
+            self.ai.request_load(chat_id, 0)?;
         } else {
             self.ai.new_chat(&self.settings)?;
             self.host.set("", false);
@@ -2899,7 +2930,14 @@ impl Spotlight {
     }
 
     fn copy_chat_conversation(&mut self) -> Result<()> {
-        tray_win32::copy_text(self.host.hwnd, &self.ai.conversation()?)?;
+        if let Some(text) = self.ai.request_conversation()? {
+            self.copy_chat_text(&text)?;
+        }
+        Ok(())
+    }
+
+    fn copy_chat_text(&mut self, text: &str) -> Result<()> {
+        tray_win32::copy_text(self.host.hwnd, text)?;
         self.ai.set_status("spotlight.ai.copied");
         Ok(())
     }
@@ -2914,11 +2952,13 @@ impl Spotlight {
 
     fn delete_chat(&mut self, id: &str) -> Result<()> {
         self.ai_memory.scroll = None;
-        if self.ai.id == id {
+        let selected = self.ai.id == id;
+        self.ai.request_delete(id)?;
+        if selected {
             self.host.set("", false);
             self.model.search.query.clear();
         }
-        self.ai.request_delete(id)
+        Ok(())
     }
 
     fn activate_chat(&mut self, button: ai::Button) -> Result<()> {
@@ -2943,7 +2983,10 @@ impl Spotlight {
             Button::History(start) => self.ai.request_history(start)?,
             Button::Load(id) => self.open_or_reset_chat(Some(&id))?,
             Button::Older(before) => self.ai.older(before)?,
-            Button::Latest => self.ai.latest(),
+            Button::Latest => {
+                self.ai.invalidate_history_requests();
+                self.ai.latest();
+            }
             Button::Delete(id) => self.delete_chat(&id)?,
             Button::Prompt(value) => self.host.set(&value, false),
             Button::Back | Button::None => {}
@@ -3712,6 +3755,37 @@ mod tests {
         assert!(popup.glass.open_snapshot.is_none());
         popup.glass.open_snapshot = Some(image::RgbaImage::new(4, 4));
         popup.park()?;
+        assert!(popup.glass.open_snapshot.is_none());
+        assert!(popup.surface.is_none());
+        assert!(popup.glass.worker.is_none());
+        assert!(popup.worker.is_none());
+        popup.shutdown()
+    }
+
+    #[test]
+    fn open_snapshot_drops_immediately_once_open_morph_finishes() -> Result<()> {
+        let mut popup = test_popup(false)?;
+        popup.sync_surface()?;
+        popup.set_notch(Some(Notch {
+            bounds: RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 32,
+            },
+            top: 0.,
+            bottom: 14.,
+        }));
+        let now = popup.now();
+        popup.visibility.open = true;
+        popup.motion = Motion::open(now, 66., Some(Pose::default()), false);
+        popup.set_open_snapshot(Some(image::RgbaImage::new(4, 4)));
+        assert!(popup.model.morph_snapshot.is_some());
+        // Once the open morph settles, morph_snapshot and open_snapshot are dropped immediately.
+        let after_morph = now + popup.motion.duration + 10.;
+        popup.glass.open_snapshot = Some(image::RgbaImage::new(4, 4));
+        popup.prune_transient(after_morph);
+        assert!(popup.model.morph_snapshot.is_none());
         assert!(popup.glass.open_snapshot.is_none());
         popup.shutdown()
     }

@@ -124,7 +124,12 @@ impl SpotlightAiClient {
             prep: prepared,
         };
         let _handle = rt.spawn(async move {
-            run_stream_task(ctx, rx).await;
+            let mut cancelled = rx.clone();
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => {}
+                () = run_stream_task(ctx, rx) => {}
+            }
             active.lock().remove(&request_id);
         });
         Ok(request_id)
@@ -412,18 +417,27 @@ struct StreamCtx {
     prep: PreparedAiRequest,
 }
 
+impl Drop for SpotlightAiClient {
+    fn drop(&mut self) {
+        // Release stream tasks waiting for capacity after the last consumer closes.
+        for (_, cancel) in self.active.lock().drain() {
+            let _ = cancel.send(true);
+        }
+    }
+}
+
 async fn run_stream_task(ctx: StreamCtx, mut cancel_rx: watch::Receiver<bool>) {
     let resp = match send_with_503_retry(&ctx.client, &ctx.prep, &mut cancel_rx).await {
         Ok(r) => r,
         Err((key, diag)) => {
-            emit_stream_error(&ctx.queue, ctx.request_id, key, diag);
+            emit_stream_error(&ctx.queue, ctx.request_id, key, diag).await;
             return;
         }
     };
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let (key, diag) = resolve_provider_error(i32::from(status), true);
-        emit_stream_error(&ctx.queue, ctx.request_id, key.to_owned(), diag);
+        emit_stream_error(&ctx.queue, ctx.request_id, key.to_owned(), diag).await;
         return;
     }
     let header_usage = extract_header_usage(ctx.prep.provider, resp.headers());
@@ -454,53 +468,64 @@ async fn drive_sse_chunks(
             chunk_res = tokio::time::timeout(ctx.prep.idle_timeout, resp.chunk()) => chunk_res,
             _ = cancel_rx.changed() => { return; }
         };
-        let bytes = match unpack_stream_chunk(next, state.decoder.received_delta, ctx) {
+        let bytes = match unpack_stream_chunk(next, state.decoder.received_delta, ctx).await {
             ChunkOutcome::Bytes(b) => b,
             ChunkOutcome::Eof => break,
             ChunkOutcome::Abort => return,
         };
         if let Err(err) = state.decoder.feed_bytes(&bytes, &mut state.events) {
             let (key, diag) = extract_sse_error(&err, "spotlight.ai.streamInterrupted");
-            emit_stream_error(&ctx.queue, ctx.request_id, key, diag);
+            emit_stream_error(&ctx.queue, ctx.request_id, key, diag).await;
             return;
         }
-        flush_decoded_events(&ctx.queue, ctx.request_id, state);
+        flush_decoded_events(&ctx.queue, ctx.request_id, state).await;
     }
-    finish_sse_stream(ctx, state);
+    finish_sse_stream(ctx, state).await;
 }
 
-fn finish_sse_stream(ctx: &StreamCtx, state: &mut StreamDecodeState) {
+async fn finish_sse_stream(ctx: &StreamCtx, state: &mut StreamDecodeState) {
     if let Err(err) = state.decoder.finish(&mut state.events) {
         let (key, diag) = extract_sse_error(&err, "spotlight.ai.streamInterrupted");
-        emit_stream_error(&ctx.queue, ctx.request_id, key, diag);
+        emit_stream_error(&ctx.queue, ctx.request_id, key, diag).await;
         return;
     }
-    flush_decoded_events(&ctx.queue, ctx.request_id, state);
+    flush_decoded_events(&ctx.queue, ctx.request_id, state).await;
     if state.completed_emitted {
         return;
     }
-    if !state.decoder.received_delta {
+    if !state.decoder.received_delta || !state.decoder.completed {
+        let (key, reason) = if state.decoder.received_delta {
+            (
+                "spotlight.ai.networkError",
+                "AI stream ended before completion",
+            )
+        } else {
+            ("spotlight.ai.emptyError", "empty AI stream response")
+        };
         emit_stream_error(
             &ctx.queue,
             ctx.request_id,
-            "spotlight.ai.emptyError".to_owned(),
-            "empty AI stream response".to_owned(),
-        );
+            key.to_owned(),
+            reason.to_owned(),
+        )
+        .await;
         return;
     }
-    if !state.decoder.completed {
-        emit_stream_error(
-            &ctx.queue,
-            ctx.request_id,
-            "spotlight.ai.networkError".to_owned(),
-            "AI stream ended before completion".to_owned(),
-        );
-        return;
-    }
-    let _ = ctx.queue.push(SpotlightEvent::AiStreamCompleted {
-        request_id: ctx.request_id,
-        usage: state.latest_usage.clone(),
-    });
+    emit_completion(&ctx.queue, ctx.request_id, &state.latest_usage).await;
+    state.completed_emitted = true;
+}
+
+async fn emit_completion(
+    queue: &EventQueue<SpotlightEvent>,
+    request_id: u64,
+    usage: &AiUsageSnapshot,
+) {
+    queue
+        .push_when_available(SpotlightEvent::AiStreamCompleted {
+            request_id,
+            usage: usage.clone(),
+        })
+        .await;
 }
 
 fn extract_sse_error(err: &VnCoreError, default_key: &str) -> (String, String) {
@@ -522,7 +547,7 @@ enum ChunkOutcome<T> {
     Abort,
 }
 
-fn unpack_stream_chunk<T>(
+async fn unpack_stream_chunk<T>(
     next: Result<Result<Option<T>, reqwest::Error>, tokio::time::error::Elapsed>,
     received_delta: bool,
     ctx: &StreamCtx,
@@ -532,7 +557,7 @@ fn unpack_stream_chunk<T>(
         Ok(Ok(None)) => ChunkOutcome::Eof,
         Ok(Err(e)) => {
             let (k, d) = map_reqwest_error(&e, received_delta);
-            emit_stream_error(&ctx.queue, ctx.request_id, k, d);
+            emit_stream_error(&ctx.queue, ctx.request_id, k, d).await;
             ChunkOutcome::Abort
         }
         Err(_) => {
@@ -541,48 +566,60 @@ fn unpack_stream_chunk<T>(
                 ctx.request_id,
                 "spotlight.ai.timeout".to_owned(),
                 "stream idle timeout".to_owned(),
-            );
+            )
+            .await;
             ChunkOutcome::Abort
         }
     }
 }
 
-fn flush_decoded_events(
+async fn flush_decoded_events(
     queue: &EventQueue<SpotlightEvent>,
     request_id: u64,
     state: &mut StreamDecodeState,
 ) {
-    for ev in state.events.drain(..) {
-        match ev {
-            SseDecodedEvent::Delta(delta) => {
-                let _ = queue.push(SpotlightEvent::AiStreamDelta { request_id, delta });
+    let mut events = state.events.drain(..).peekable();
+    while let Some(event) = events.next() {
+        let output = match event {
+            SseDecodedEvent::Delta(mut delta) => {
+                while let Some(SseDecodedEvent::Delta(next)) = events.peek() {
+                    delta.push_str(next);
+                    let _ = events.next();
+                }
+                SpotlightEvent::AiStreamDelta { request_id, delta }
             }
-            SseDecodedEvent::Usage(u) => state.latest_usage = u,
+            SseDecodedEvent::Usage(usage) => {
+                state.latest_usage = usage;
+                continue;
+            }
             SseDecodedEvent::GeminiParts(parts) => {
-                let _ = queue.push(SpotlightEvent::AiStreamGeminiParts { request_id, parts });
+                SpotlightEvent::AiStreamGeminiParts { request_id, parts }
             }
             SseDecodedEvent::Completed => {
+                if !state.completed_emitted {
+                    emit_completion(queue, request_id, &state.latest_usage).await;
+                }
                 state.completed_emitted = true;
-                let _ = queue.push(SpotlightEvent::AiStreamCompleted {
-                    request_id,
-                    usage: state.latest_usage.clone(),
-                });
+                continue;
             }
-        }
+        };
+        queue.push_when_available(output).await;
     }
 }
 
-fn emit_stream_error(
+async fn emit_stream_error(
     queue: &EventQueue<SpotlightEvent>,
     request_id: u64,
     message_key: String,
     diagnostic: String,
 ) {
-    let _ = queue.push(SpotlightEvent::AiStreamError {
-        request_id,
-        message_key,
-        diagnostic,
-    });
+    queue
+        .push_when_available(SpotlightEvent::AiStreamError {
+            request_id,
+            message_key,
+            diagnostic,
+        })
+        .await;
 }
 
 async fn read_bounded_body(
@@ -760,8 +797,43 @@ mod tests {
         );
     }
 
-    #[test]
-    fn flush_decoded_events_emits_gemini_parts_event() {
+    #[tokio::test]
+    async fn full_queue_delivers_deltas_and_completion_in_order() {
+        let queue = EventQueue::new(1, 0, 0);
+        let mut state = StreamDecodeState {
+            decoder: SseStreamDecoder::new(AiProvider::Gemini, AiUsageSnapshot::default()),
+            events: vec![
+                SseDecodedEvent::Delta("a".into()),
+                SseDecodedEvent::Delta("b".into()),
+                SseDecodedEvent::Completed,
+            ],
+            latest_usage: AiUsageSnapshot::default(),
+            completed_emitted: false,
+        };
+        let mut drained = Vec::new();
+        let consume = async {
+            while drained.len() < 2 {
+                queue.drain_into(&mut drained, 1);
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(flush_decoded_events(&queue, 42, &mut state), consume);
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&drained[0], SpotlightEvent::AiStreamDelta { delta, .. } if delta == "ab")
+        );
+        assert!(matches!(
+            &drained[1],
+            SpotlightEvent::AiStreamCompleted { .. }
+        ));
+        assert!(state.completed_emitted);
+    }
+
+    #[tokio::test]
+    async fn flush_decoded_events_emits_gemini_parts_event() {
         let queue = EventQueue::new(16, 0, 0);
         let mut decoder = SseStreamDecoder::new(AiProvider::Gemini, AiUsageSnapshot::default());
         let chunk = br#"data: {"candidates":[{"content":{"parts":[{"text":"hi","thoughtSignature":"sig-1"}]}}]}
@@ -775,7 +847,7 @@ mod tests {
             latest_usage: AiUsageSnapshot::default(),
             completed_emitted: false,
         };
-        flush_decoded_events(&queue, 42, &mut state);
+        flush_decoded_events(&queue, 42, &mut state).await;
         let mut drained = Vec::new();
         let _ = queue.drain_into(&mut drained, 8);
         assert!(drained.iter().any(|e| matches!(
