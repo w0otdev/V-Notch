@@ -171,7 +171,7 @@ jobs:
 
       - name: Save C++ chunk build cache
         if: ${{ steps.reuse.outputs.hit != 'true' && (!cancelled() && steps.cpp-build.outcome != 'skipped' && steps.cpp-build-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             artifacts/chunk-tests
@@ -275,7 +275,7 @@ jobs:
       # Save before validation so a later lint or test failure does not lose the verified archive cache.
       - name: Save cargo-audit and cargo-deny archives
         if: ${{ steps.reuse.outputs.hit != 'true' && (steps.cargo-audit-cache.outputs.cache-hit != 'true' || steps.cargo-tools-setup.outputs.refresh == 'true') }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/cargo-tools-cache
           key: ${{ steps.cargo-audit-cache.outputs.cache-primary-key }}
@@ -320,7 +320,7 @@ jobs:
 
       - name: Save Rust build cache
         if: ${{ steps.reuse.outputs.hit != 'true' && (steps.rust-verify.outcome == 'success' && steps.rust-build-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index
@@ -348,7 +348,7 @@ jobs:
       - name: Save successful validation outputs
         if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.reuse-key.outputs.paths }}
           key: ${{ steps.reuse-key.outputs.key }}
@@ -485,7 +485,7 @@ jobs:
 
       - name: Save ML runtime, translation runtime & NSIS cache
         if: ${{ steps.reuse.outputs.hit != 'true' && (steps.package-build.outcome == 'success' && steps.packaging-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             .cache/ml-runtime
@@ -543,7 +543,7 @@ jobs:
       - name: Save successful validation outputs
         if: steps.reuse-key.outputs.enabled == 'true' && steps.reuse.outputs.hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.reuse-key.outputs.paths }}
           key: ${{ steps.reuse-key.outputs.key }}
