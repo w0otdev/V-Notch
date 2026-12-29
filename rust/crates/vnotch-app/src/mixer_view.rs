@@ -335,6 +335,19 @@ impl Panel<'_> {
         }
     }
 
+    fn slider_percent(&mut self, value: f64, y: f64) -> Result<()> {
+        let percent = format!("{}%", (value * 100.0).round_ties_even());
+        let half =
+            self.canvas.font.label(&percent, 12.5)?.advance / (2.0 * self.canvas.target.scale);
+        let pct_ink = if self.mixer.is_liquid_glass() {
+            WHITE
+        } else {
+            MUTED
+        };
+        self.canvas
+            .label(&percent, (484.0 - half, y), (12.5, pct_ink))
+    }
+
     fn slider(&mut self, row: Row, y: f64) -> Result<()> {
         let value = f64::from(self.mixer.level(row));
         let fill = THUMB / 2.0 + (SLIDER_WIDTH - THUMB) * value;
@@ -348,12 +361,7 @@ impl Panel<'_> {
         let width = SLIDER_WIDTH * sx;
         let fill_w = fill * sx;
         self.mute_button(row, y);
-        self.canvas.neutral_fill(
-            [left, y - radius, width, radius * 2.0],
-            radius,
-            TRACK[0],
-            self.mixer.is_liquid_glass(),
-        );
+        self.canvas.neutral_fill([left, y - radius, width, radius * 2.0], radius, (TRACK[0], self.mixer.is_liquid_glass()));
         let accent = self.mixer.accent_color();
         self.canvas
             .fill([left, y - radius, fill_w, radius * 2.0], radius, accent);
@@ -363,16 +371,7 @@ impl Panel<'_> {
             thumb,
             WHITE,
         );
-        let percent = format!("{}%", (value * 100.0).round_ties_even());
-        let half =
-            self.canvas.font.label(&percent, 12.5)?.advance / (2.0 * self.canvas.target.scale);
-        let pct_ink = if self.mixer.is_liquid_glass() {
-            WHITE
-        } else {
-            MUTED
-        };
-        self.canvas
-            .label(&percent, (484.0 - half, y), (12.5, pct_ink))
+        self.slider_percent(value, y)
     }
 
     fn thumb_glow(&mut self, held: bool, (cx, cy): (f64, f64), thumb: f64) {
@@ -424,30 +423,29 @@ impl Panel<'_> {
         self.canvas.left(text, (516.0, y, width), (12.0, color))
     }
 
-    fn menu(&mut self, menu: Menu) -> Result<()> {
-        let top = menu.top(self.now);
-        self.canvas.target.opacity *= menu.fade(self.now);
-        let glass = self.mixer.is_liquid_glass();
-        if glass {
+    fn menu_background(&mut self, top: f64, height: f64) {
+        if self.mixer.is_liquid_glass() {
             self.canvas.glass_box(
-                [488., top, 200., menu.height],
+                [488., top, 200., height],
                 9.,
                 (1. - 28. / 255., 60. / 255.),
             );
         } else {
             self.canvas
-                .fill([488.0, top, 200.0, menu.height], 9.0, [60; 3]);
+                .fill([488.0, top, 200.0, height], 9.0, [60; 3]);
             self.canvas
-                .fill([489.0, top + 1.0, 198.0, menu.height - 2.0], 8.0, [28; 3]);
+                .fill([489.0, top + 1.0, 198.0, height - 2.0], 8.0, [28; 3]);
         }
+    }
+
+    fn menu(&mut self, menu: Menu) -> Result<()> {
+        let top = menu.top(self.now);
+        self.canvas.target.opacity *= menu.fade(self.now);
+        let glass = self.mixer.is_liquid_glass();
+        self.menu_background(top, menu.height);
         self.clip_y(top + 5.0, top + menu.height - 5.0);
         if let Some(hy) = self.mixer.menu_highlight_y(self.now) {
-            self.canvas.neutral_fill(
-                [493.0, hy - MENU_ITEM / 2.0, 190.0, MENU_ITEM],
-                5.0,
-                54,
-                glass,
-            );
+            self.canvas.neutral_fill([493.0, hy - MENU_ITEM / 2.0, 190.0, MENU_ITEM], 5.0, (54, glass));
         }
         for (index, device) in self.mixer.devices(menu.row).iter().enumerate() {
             let y = top + 5.0 + (f64::from(u32::try_from(index)?) + 0.5) * MENU_ITEM - menu.offset;
@@ -455,12 +453,7 @@ impl Panel<'_> {
                 continue;
             }
             if device.is_default {
-                self.canvas.neutral_fill(
-                    [493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM],
-                    5.0,
-                    54,
-                    glass,
-                );
+                self.canvas.neutral_fill([493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM], 5.0, (54, glass));
                 self.canvas.label("✓", (506.0, y), (12.0, WHITE))?;
             }
             self.canvas

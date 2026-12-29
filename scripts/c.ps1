@@ -393,7 +393,7 @@ if ($startStep -le 6) {
     $version = if (Test-Path -LiteralPath $cargoManifest -PathType Leaf) {
         Get-WorkspaceVersion $cargoManifest
     } else {
-        '2.7.0'
+        '2.7.1'
     }
     Invoke-StepScript { & "$repository/Tools/Assert-UpdateCompatibility.ps1" -ReleaseVersion $version -InstalledVersion "$version-beta.65534.65534+build.promotion-probe" } | Out-Null
     Invoke-StepScript { & "$repository/Tools/Assert-ForwardUpdateCompatibility.ps1" } | Out-Null

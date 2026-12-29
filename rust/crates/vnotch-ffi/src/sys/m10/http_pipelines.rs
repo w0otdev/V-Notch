@@ -193,6 +193,7 @@ struct ReconcileState {
     gap_started_utc: i64,
     missing_duration_since_utc: Option<i64>,
     timeline_pending_poll_utc: i64,
+    last_winner_stamp: i64,
     tidal_page: String,
     tidal_stamp: i64,
     tidal_wait_since: Option<i64>,
@@ -998,6 +999,14 @@ impl MediaEngineHost {
                 rec.tidal_stamp = 0;
             }
             rec.tidal_wait_since = None;
+            // Chromium can publish the new playback clock seconds before the song metadata.
+            if plat == MediaPlatform::YouTubeMusic
+                && rec.last_winner_stamp > 0
+                && winner.last_updated_utc_ticks > rec.last_winner_stamp
+            {
+                reset_stale_clock = false;
+            }
+            rec.last_winner_stamp = winner.last_updated_utc_ticks;
         }
         let (is_indeterminate, is_timeline_pending) =
             self.classify_and_init_sync(winner, (plat, &clean_title, track_changed), now_ticks);
@@ -2326,6 +2335,30 @@ mod tests {
         junk.title = "Advertisement".into();
         host.apply_winner_snapshot(&junk, &[], t0);
         assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t0), None);
+    }
+
+    #[test]
+    fn youtube_music_delayed_metadata_uses_only_the_new_track_clock() -> Result<(), VnCoreError> {
+        let now = 638_700_000_000_000_000;
+        for (stamp_delta, expected_seconds) in [(0, 0), (10, 4)] {
+            let host = MediaEngineHost::new(0, &[])?;
+            let mut song = mk_raw("chrome.exe|1", 0, 270, 0);
+            song.source_app_id = "chrome.exe".into();
+            song.album = "https://music.youtube.com/watch?v=abcdefghijk".into();
+            song.last_updated_utc_ticks = now;
+            host.apply_winner_snapshot(&song, &[], now);
+
+            song.title = "Next song".into();
+            song.album = "https://music.youtube.com/watch?v=lmnopqrstuv".into();
+            song.last_updated_utc_ticks = now + stamp_delta * TICKS_PER_SECOND;
+            let received = now + 14 * TICKS_PER_SECOND;
+            host.apply_winner_snapshot(&song, &[], received);
+            let expected = expected_seconds * TICKS_PER_SECOND;
+            assert_eq!(host.snapshot.read().media_source, "YouTube Music");
+            assert_eq!(host.snapshot.read().position_ticks, expected);
+            assert_eq!(host.progress_tick(received).position_ticks, expected);
+        }
+        Ok(())
     }
 
     #[test]

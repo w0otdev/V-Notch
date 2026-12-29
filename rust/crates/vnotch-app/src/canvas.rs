@@ -81,7 +81,7 @@ mod tests {
                     },
                     font: &mut font,
                 };
-                canvas.control_fill([4., 4., 52., 24.], 6., fill, true);
+                canvas.control_fill([4., 4., 52., 24.], 6., (fill, true));
                 assert_eq!(canvas.target.opacity.to_bits(), opacity.to_bits());
                 let center = image.get_pixel(40, 20);
                 assert_eq!(image.get_pixel(0, 0), &base);
@@ -1147,7 +1147,7 @@ impl Canvas<'_> {
         }
     }
 
-    pub fn control_fill(&mut self, rect: Rect, radius: f64, color: Color, glass: bool) {
+    pub fn control_fill(&mut self, rect: Rect, radius: f64, (color, glass): (Color, bool)) {
         if !glass {
             self.fill(rect, radius, color);
             return;
@@ -1165,7 +1165,7 @@ impl Canvas<'_> {
         self.target.opacity = saved;
     }
 
-    pub fn neutral_fill(&mut self, rect: Rect, radius: f64, gray: u8, glass: bool) {
+    pub fn neutral_fill(&mut self, rect: Rect, radius: f64, (gray, glass): (u8, bool)) {
         if glass {
             // Match the original gray on black while letting the backdrop show through.
             let saved = self.target.opacity;
@@ -1177,8 +1177,8 @@ impl Canvas<'_> {
         }
     }
 
-    pub fn glass_control(&mut self, rect: Rect, radius: f64, fill: Color, border: Color) {
-        self.control_fill(rect, radius, fill, true);
+    pub fn glass_control(&mut self, rect: Rect, radius: f64, (fill, border): (Color, Color)) {
+        self.control_fill(rect, radius, (fill, true));
         let rim = border[0].max(border[1]).max(border[2]);
         self.glass_box(rect, radius, (0., f64::from(rim) / 255.));
     }
@@ -1511,6 +1511,22 @@ fn paint_glass_box_interior(line: &mut [[u8; 4]], keep: f64, rim_ink: f64) {
     }
 }
 
+fn paint_glass_span(line: &mut [[u8; 4]], span_sdf: f64, scale: f64, (shade, rim): (f64, f64)) {
+    let span_outer = (0.5 - span_sdf).clamp(0.0, 1.0);
+    if span_outer > 0.0 {
+        let span_inner = (0.5 - (span_sdf + scale)).clamp(0.0, 1.0);
+        let dark = (span_outer * shade).clamp(0.0, 1.0);
+        let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
+        if dark > 0.0 || ring > 0.0 {
+            paint_glass_box_interior(
+                line,
+                (1.0 - dark) * (1.0 - ring),
+                255.0 * ring,
+            );
+        }
+    }
+}
+
 fn paint_glass_box_row(
     target: &mut Target<'_>,
     row: u32,
@@ -1531,20 +1547,7 @@ fn paint_glass_box_row(
     let stride = target.image.width() as usize;
     let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
     let line = &mut pixels[row as usize * stride..][..stride];
-    let span_sdf = dy - r;
-    let span_outer = (0.5 - span_sdf).clamp(0.0, 1.0);
-    if span_outer > 0.0 {
-        let span_inner = (0.5 - (span_sdf + scale)).clamp(0.0, 1.0);
-        let dark = (span_outer * shade).clamp(0.0, 1.0);
-        let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
-        if dark > 0.0 || ring > 0.0 {
-            paint_glass_box_interior(
-                &mut line[start as usize..end as usize],
-                (1.0 - dark) * (1.0 - ring),
-                255.0 * ring,
-            );
-        }
-    }
+    paint_glass_span(&mut line[start as usize..end as usize], dy - r, scale, (shade, rim));
     for col in (first..start).chain(end..last) {
         let sdf = rounded_sdf((f64::from(col) + 0.5, py), edges, r);
         let outer = (0.5 - sdf).clamp(0.0, 1.0);

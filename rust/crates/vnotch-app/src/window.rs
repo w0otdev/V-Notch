@@ -7177,9 +7177,8 @@ impl Preview {
         false
     }
 
-    fn desktop_event(&mut self, msg: &MSG) -> Result<Option<bool>> {
-        if msg.message == DEFERRED_STARTUP {
-            if let Some(stage) = self.deferred_startup.expected_stage(msg.wParam) {
+    fn deferred_startup_event(&mut self, msg: &MSG) -> Result<Option<bool>> {
+        if let Some(stage) = self.deferred_startup.expected_stage(msg.wParam) {
                 let settings = self.view.settings.clone_clean();
                 self.run_deferred_stage(stage, &settings)?;
                 match DeferredStartup::next_after(stage) {
@@ -7193,7 +7192,12 @@ impl Preview {
                     }
                 }
             }
-            return Ok(Some(false));
+        Ok(Some(false))
+    }
+
+    fn desktop_event(&mut self, msg: &MSG) -> Result<Option<bool>> {
+        if msg.message == DEFERRED_STARTUP {
+            return self.deferred_startup_event(msg);
         }
         if msg.message == WM_SETTINGCHANGE {
             self.refresh_motion();

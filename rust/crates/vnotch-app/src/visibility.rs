@@ -786,6 +786,17 @@ impl Clicks {
         self.route_clicks((view, area), (now, false), |_, _| {})
     }
 
+    fn dismissal_blocked(view: &MainView, locked: bool) -> bool {
+        locked
+            || view.target() == NotchView::Compact
+            || view.completing()
+            || view.controls.pressed()
+            || view.navigation.pressed()
+            || view.mixer.dragging()
+            || view.playback.held.is_some()
+            || view.timer.held != crate::timer::Control::None
+    }
+
     pub(super) fn route_clicks(
         &self,
         (view, area): (&mut MainView, RECT),
@@ -799,14 +810,7 @@ impl Clicks {
                 forward(x, y);
             }
         }
-        if locked
-            || view.target() == NotchView::Compact
-            || view.completing()
-            || view.controls.pressed()
-            || view.navigation.pressed()
-            || view.mixer.dragging()
-            || view.playback.held.is_some()
-            || view.timer.held != crate::timer::Control::None
+        if Self::dismissal_blocked(view, locked)
         {
             return false;
         }

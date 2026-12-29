@@ -2083,18 +2083,20 @@ fn spotify_icon(source: &RgbaImage) -> bool {
     green > 240 && background > 100 && green + background >= 920
 }
 
+fn is_spotify_placeholder(source: &RgbaImage) -> Result<bool> {
+    let width = i32::try_from(source.width())?;
+    let height = i32::try_from(source.height())?;
+    let input = ArtworkBoundsInput::unscaled(source, width, height, width * 4);
+    Ok(spotify_icon(source) || detect_spotify_smtc_cover_bounds(input)?.is_some())
+}
+
 fn crop(
     mut source: RgbaImage,
     request: &Request,
     original: (i32, i32),
 ) -> Result<Option<RgbaImage>> {
-    if request.platform == MediaPlatform::Spotify {
-        let width = i32::try_from(source.width())?;
-        let height = i32::try_from(source.height())?;
-        let input = ArtworkBoundsInput::unscaled(&source, width, height, width * 4);
-        if spotify_icon(&source) || detect_spotify_smtc_cover_bounds(input)?.is_some() {
-            return Ok(None);
-        }
+    if request.platform == MediaPlatform::Spotify && is_spotify_placeholder(&source)? {
+        return Ok(None);
     }
     if request.browser {
         let sample = imageops::resize(&source, 32, 32, imageops::FilterType::Triangle);

@@ -3220,7 +3220,7 @@ impl Panel<'_> {
             (ink, sym, cnt)
         } else {
             if self.liquid_glass {
-                self.canvas.control_fill(pill, 13., [41, 41, 45], true);
+                self.canvas.control_fill(pill, 13., ([41, 41, 45], true));
                 self.canvas.glass_box(pill, 13., (0., 96. / 255.));
             } else {
                 self.canvas
@@ -3279,7 +3279,7 @@ impl Panel<'_> {
 
     fn chip_surface(&mut self, pill: Rect, fill: Color, hover: f64) {
         if self.liquid_glass {
-            self.canvas.control_fill(pill, 13., fill, true);
+            self.canvas.control_fill(pill, 13., (fill, true));
             if hover > 0.001 {
                 self.canvas.glass_box(pill, 13., (0., 24. / 255. * hover));
             }
@@ -5100,12 +5100,7 @@ impl Panel<'_> {
             } else {
                 [66; 3]
             };
-            self.canvas.control_fill(
-                [area[0], area[1] + drift_y, area[2], area[3]],
-                7.0,
-                fill,
-                self.liquid_glass,
-            );
+            self.canvas.control_fill([area[0], area[1] + drift_y, area[2], area[3]], 7.0, (fill, self.liquid_glass));
         }
         let pose = self.tray.control_pose(hit);
         let ink = menu_row_ink(hit, hovered, pose.hover);
@@ -5200,7 +5195,7 @@ impl Panel<'_> {
     ) -> Result<()> {
         let hit = Hit::Assign(id.to_owned());
         if interactive && fallback_hover && hit == self.tray.hover {
-            self.canvas.neutral_fill(area, 6.0, 66, self.liquid_glass);
+            self.canvas.neutral_fill(area, 6.0, (66, self.liquid_glass));
         }
         let pose = self.tray.control_pose(&hit);
         let saved = self.canvas.target.opacity;

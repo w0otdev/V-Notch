@@ -92,7 +92,7 @@ mod tests {
                 },
             };
             canvas.controls_flow((&timer, &pose), &mut view.countdown_flow, (0.0, true, true))?;
-            canvas.ambient(&timer, &pose, (&view.sounds, &view.sync, AMBER), true)?;
+            canvas.ambient(&timer, &pose, (&view.sounds, &view.sync, AMBER, true))?;
             for x in [29, 99, 169, 239, 309, 379, 449, 519] {
                 let chip = image.get_pixel(x, 315);
                 assert_ne!(chip, &backdrop);
@@ -644,7 +644,7 @@ impl TimerView {
         )?;
         canvas.target.opacity = base_opacity * unfold.noise.0;
         canvas.target.origin = (base_origin.0, base_origin.1 + unfold.noise.1);
-        canvas.ambient(timer, pose, (&self.sounds, &self.sync, accent), glass)?;
+        canvas.ambient(timer, pose, (&self.sounds, &self.sync, accent, glass))?;
         Ok(())
     }
 }
@@ -771,7 +771,7 @@ impl Canvas<'_> {
         self.duration_text((timer, &text), disp, (flow, now, reduced))?;
         let saved_opacity = self.target.opacity;
         self.target.opacity = saved_opacity * pose.track_alpha.clamp(0.0, 1.0);
-        self.neutral_fill([154.0 + sx, 277.0, 354.0, 3.0], 1.5, 26, glass);
+        self.neutral_fill([154.0 + sx, 277.0, 354.0, 3.0], 1.5, (26, glass));
         let length = pose.progress.clamp(0.0, 1.0) * 354.0;
         if length > 0.0 {
             self.fill([154.0 + sx, 277.0, length, 3.0], 1.5, AMBER);
@@ -968,11 +968,11 @@ impl Canvas<'_> {
                 if glass {
                     self.target.opacity *= active;
                 }
-                self.neutral_fill([534.0, top, 32.0, 21.0], 10.0, hi[0], glass);
+                self.neutral_fill([534.0, top, 32.0, 21.0], 10.0, (hi[0], glass));
                 self.target.opacity = saved;
             }
         }
-        self.neutral_fill([538.0, 265.0, 24.0, 1.0], 0.5, scale_rgb([58; 3])[0], glass);
+        self.neutral_fill([538.0, 265.0, 24.0, 1.0], 0.5, (scale_rgb([58; 3])[0], glass));
         let glyph = scale_rgb([235; 3]);
         self.fill([549.25, 248.0, 1.5, 11.0], 0.75, glyph);
         for y in [253.0, 276.0] {
@@ -980,14 +980,8 @@ impl Canvas<'_> {
         }
     }
 
-    fn ambient(
-        &mut self,
-        timer: &Timer,
-        pose: &TimerPose,
-        (sounds, sync, accent): (&[String], &str, Color),
-        glass: bool,
-    ) -> Result<()> {
-        self.ambient_chips(timer.noise.playing_kind, pose, (sounds, accent), glass)?;
+    fn ambient(&mut self, timer: &Timer, pose: &TimerPose, (sounds, sync, accent, glass): (&[String], &str, Color, bool)) -> Result<()> {
+        self.ambient_chips(timer.noise.playing_kind, pose, (sounds, accent, glass))?;
         self.ambient_volume(pose, accent, glass);
         self.speaker(pose);
         let base = [42; 3];
@@ -1029,17 +1023,11 @@ impl Canvas<'_> {
         self.target.opacity = saved;
     }
 
-    fn ambient_chips(
-        &mut self,
-        playing: i32,
-        pose: &TimerPose,
-        (sounds, accent): (&[String], Color),
-        glass: bool,
-    ) -> Result<()> {
+    fn ambient_chips(&mut self, playing: i32, pose: &TimerPose, (sounds, accent, glass): (&[String], Color, bool)) -> Result<()> {
         for (i, entry) in NOISE_CATALOG.iter().enumerate() {
             let x = 22.0 + f64::from(entry.kind) * 70.0;
             let bg = blend_rgb([18; 3], [32; 3], pose.chip_hover[i]);
-            self.neutral_fill([x, 302.0, 66.0, 26.0], 13.0, bg[0], glass);
+            self.neutral_fill([x, 302.0, 66.0, 26.0], 13.0, (bg[0], glass));
         }
         let saved = self.target.opacity;
         self.ambient_pill(pose, accent, saved);
@@ -1070,12 +1058,7 @@ impl Canvas<'_> {
         let left = pivot + (62.0 - pivot) * sx;
         let width = 389.5 * sx;
         let fill = width * volume;
-        self.neutral_fill(
-            [left, 349.0 - radius, width, radius * 2.0],
-            radius,
-            34,
-            glass,
-        );
+        self.neutral_fill([left, 349.0 - radius, width, radius * 2.0], radius, (34, glass));
         if fill > 0.0 {
             self.fill([left, 349.0 - radius, fill, radius * 2.0], radius, accent);
         }
