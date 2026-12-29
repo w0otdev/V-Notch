@@ -1,5 +1,35 @@
 ﻿# Changelog
 
+## [2.7.1] - Unreleased
+
+Changes since V-Notch 2.7.0 (`37ae397f`), through commit `f8f59624`.
+
+### Music and lyrics
+
+- Added lyrics and Canvas support for YouTube Music and TIDAL. TIDAL previews use the full song for lookup while keeping the playback timer aligned with the clip.
+- Improved lyric timing on YouTube Music when song details arrive late or a music video includes an intro.
+- Animated seeking and kept elapsed time visible during track changes. Fixed widgets appearing at the wrong time while Canvas was playing.
+- Kept Spotify cover art visible during refreshes and filtered out placeholder icons.
+
+### Notch and Control Center
+
+- Fixed mouse wheel navigation between tabs and dismissal when clicking outside the notch.
+- Fixed Control Center menus closing when the pointer moved quickly between items. Network submenus now open after a short hover delay.
+- Fixed repeated privacy alerts and duplicate Copied animations. Device popups now follow the system notification setting.
+
+### Clipboard, Spotlight and settings
+
+- Added a clipboard history retention setting with a 30-day default. V-Notch now encrypts existing clipboard files during migration.
+- Fixed screenshot cards showing `svchost` as the source in File Tray.
+- Limited memory use in private Spotlight chats and restored missing icons in Spotlight AI.
+- Marked settings added since the last stable release. Translation model cards now show when verification is in progress.
+- Fixed the setup wizard hanging after installation.
+
+### Liquid Glass and performance
+
+- Fixed Desktop Window Manager memory growth during notch animations. Reduced startup memory use by loading interface resources in stages.
+- Reduced redundant Liquid Glass redraws and reused capture buffers. Fixed the glass effect disappearing while capture starts and transparency glitches in the mixer.
+
 ## [2.7.0] - Unreleased
 
 Changes since tag `v2.6`, through commit `bdfd8ee0`. V-Notch 2.7.0 expands Control Center, improves lyrics and Spotlight search, reduces memory use, and fixes playback, display, clipboard, and chat reliability issues.

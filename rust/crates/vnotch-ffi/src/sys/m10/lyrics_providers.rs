@@ -341,32 +341,38 @@ impl LyricsSessionHost {
             key.spotify_track_id.clone(),
             sub_cfg,
         ));
-        let captions = LyricsProvider::YouTubeCaptions as u8;
-        let resolved = if MediaPlatform::parse(&key.media_source) == MediaPlatform::YouTubeMusic
+        let verify_video = if MediaPlatform::parse(&key.media_source) == MediaPlatform::YouTubeMusic
             && is_valid_video_id(&key.youtube_video_id)
-            && let Some(rank) = order.iter().position(|&id| id == captions)
         {
-            // Keep the exact video's timing available even when a word-synced provider wins early.
-            order.remove(rank);
+            let player = super::lyrics_upstreams::music_player_details(&key.youtube_video_id).await;
+            !player
+                .as_ref()
+                .is_some_and(|data| is_music_audio(data, &key.youtube_video_id))
+        } else {
+            false
+        };
+        let resolved = if verify_video {
+            // Captions must be independent of the lyrics being checked.
+            let captions = LyricsProvider::YouTubeCaptions as u8;
+            order.retain(|&id| id != captions);
             let (song, video) = tokio::join!(
-                run_parallel_lyrics_race(&self, &key, &order, &ctx),
+                run_parallel_lyrics_race(&self, &key, &order, &ctx, false),
                 tokio::time::timeout(
                     TIMEOUT_YT_SUBTITLES,
                     try_fetch_from_provider(captions, &ctx)
                 )
             );
             match (song, video) {
-                (None | Some((LyricsSyncTier::Plain, _)), Ok(ProviderOutcome::Hit(hit))) => {
-                    Some(hit.entry)
-                }
-                (Some((_, mut entry)), Ok(ProviderOutcome::Hit(hit))) => {
-                    align_music_video(&mut entry.lyrics, &hit.entry.lyrics);
+                (Some((tier, entry)), Ok(ProviderOutcome::Hit(hit)))
+                    if tier >= LyricsSyncTier::Line
+                        && video_cues_match(&entry.lyrics, &hit.entry.lyrics) =>
+                {
                     Some(entry)
                 }
-                (result, _) => result.map(|(_, entry)| entry),
+                _ => None,
             }
         } else {
-            run_parallel_lyrics_race(&self, &key, &order, &ctx)
+            run_parallel_lyrics_race(&self, &key, &order, &ctx, true)
                 .await
                 .map(|(_, entry)| entry)
         };
@@ -483,6 +489,7 @@ struct ParallelRaceCoordinator<'a> {
     arb: LyricsRaceArbiter<LyricsCacheEntry>,
     word_timing: bool,
     preview_tier: Option<LyricsSyncTier>,
+    allow_preview: bool,
     word_deadline: Option<tokio::time::Instant>,
 }
 
@@ -499,6 +506,7 @@ impl<'a> ParallelRaceCoordinator<'a> {
             arb: LyricsRaceArbiter::new(order),
             word_timing,
             preview_tier: None,
+            allow_preview: true,
             word_deadline: None,
         }
     }
@@ -536,7 +544,7 @@ impl<'a> ParallelRaceCoordinator<'a> {
     }
 
     fn maybe_emit_preview(&mut self, upgraded: bool) {
-        if !self.word_timing || !upgraded {
+        if !self.allow_preview || !self.word_timing || !upgraded {
             return;
         }
         if let Some((tier, entry)) = self.arb.best_ref()
@@ -569,32 +577,28 @@ fn unique_cues(lyrics: &ParsedLyrics) -> HashMap<String, Option<i64>> {
     cues
 }
 
-fn align_music_video(song: &mut ParsedLyrics, captions: &ParsedLyrics) {
+fn is_music_audio(player: &serde_json::Value, video_id: &str) -> bool {
+    let details = &player["videoDetails"];
+    details["videoId"].as_str() == Some(video_id)
+        && matches!(
+            details["musicVideoType"].as_str(),
+            Some("MUSIC_VIDEO_TYPE_ATV" | "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK")
+        )
+}
+
+fn video_cues_match(song: &ParsedLyrics, captions: &ParsedLyrics) -> bool {
     let video = unique_cues(captions);
-    let mut offsets: Vec<_> = unique_cues(song)
-        .into_iter()
-        .filter_map(|(text, start)| video.get(&text)?.as_ref()?.checked_sub(start?))
-        .collect();
-    if offsets.len() < 3 {
-        return;
+    let lyrics = unique_cues(song);
+    let mut matched = 0;
+    for (text, time) in &lyrics {
+        if let (Some(start), Some(Some(cue))) = (time, video.get(text)) {
+            matched += 1;
+            if start.abs_diff(*cue) > TICKS_PER_SECOND.unsigned_abs() {
+                return false;
+            }
+        }
     }
-    offsets.sort_unstable();
-    let delay = offsets[offsets.len() / 2];
-    // Require a consistent intro delay. An outro or a mid-song cut is not an intro.
-    if delay < TICKS_PER_SECOND
-        || offsets
-            .iter()
-            .any(|offset| offset.abs_diff(delay) > TICKS_PER_SECOND as u64)
-    {
-        return;
-    }
-    for line in &mut song.lines {
-        line.start_ticks = line.start_ticks.saturating_add(delay);
-    }
-    for word in &mut song.words {
-        word.start_ticks = word.start_ticks.saturating_add(delay);
-        word.end_ticks = word.end_ticks.saturating_add(delay);
-    }
+    matched >= 3 && matched * 3 >= lyrics.len().max(video.len()) * 2
 }
 
 async fn run_parallel_lyrics_race(
@@ -602,11 +606,13 @@ async fn run_parallel_lyrics_race(
     key: &LyricsCacheKey,
     order: &[u8],
     ctx: &Arc<SharedLookupContext>,
+    allow_preview: bool,
 ) -> Option<(LyricsSyncTier, LyricsCacheEntry)> {
     if order.is_empty() {
         return None;
     }
     let mut coord = ParallelRaceCoordinator::new(host, key, order, ctx.req.find_word_timing);
+    coord.allow_preview = allow_preview;
     let mut set = tokio::task::JoinSet::new();
     let wave1_end = order.len().min(WAVE_1_CONCURRENCY);
     spawn_provider_range(&mut set, order, 0..wave1_end, ctx);
@@ -846,32 +852,35 @@ mod tests {
     }
 
     #[test]
-    fn music_video_intro_shifts_lines_and_words_only_with_consistent_cues() {
-        let mut song = parse_lyrics(
-            b"[00:05.00]<00:05.00>First <00:05.50>phrase\n[00:10.00]Second phrase\n[00:16.00]Third phrase",
-            false,
-            LyricFormatKind::Lrc,
-        )
-        .unwrap();
-        let mut captions = parse_lyrics(
-            b"[00:01.00]Opening scene\n[00:17.00]FIRST phrase!\n[00:22.20]Second phrase\n[00:28.00]Third phrase",
-            false,
-            LyricFormatKind::Lrc,
-        )
-        .unwrap();
-        let original = song.clone();
-        align_music_video(&mut song, &captions);
-        assert_eq!(song.lines[0].start_ticks, 170_000_000);
-        assert_eq!(song.words[1].start_ticks, 175_000_000);
-        assert_eq!(
-            song.words[0].end_ticks,
-            original.words[0].end_ticks + 120_000_000
-        );
+    fn youtube_music_audio_bypasses_video_timing_checks() {
+        for kind in [
+            "MUSIC_VIDEO_TYPE_ATV",
+            "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK",
+        ] {
+            let data =
+                serde_json::json!({"videoDetails":{"videoId":"abcdefghijk","musicVideoType":kind}});
+            assert!(is_music_audio(&data, "abcdefghijk"));
+            assert!(!is_music_audio(&data, "lmnopqrstuv"));
+        }
+        let mv = serde_json::json!({"videoDetails":{"videoId":"abcdefghijk","musicVideoType":"MUSIC_VIDEO_TYPE_OMV"}});
+        assert!(!is_music_audio(&mv, "abcdefghijk"));
+        assert!(!is_music_audio(&serde_json::Value::Null, "abcdefghijk"));
+    }
 
-        captions.lines[3].start_ticks += 80_000_000;
-        let mut inconsistent = original.clone();
-        align_music_video(&mut inconsistent, &captions);
-        assert_eq!(inconsistent, original);
+    #[test]
+    fn music_video_requires_matching_cues_before_showing_lyrics() {
+        let song = parse_lyrics(
+            b"[00:05.00]First phrase\n[00:10.00]Second phrase\n[00:16.00]Third phrase",
+            false,
+            LyricFormatKind::Lrc,
+        )
+        .unwrap();
+        let mut video = song.clone();
+        video.lines[0].start_ticks += TICKS_PER_SECOND / 4;
+        assert!(video_cues_match(&song, &video));
+        video.lines[2].start_ticks += 8 * TICKS_PER_SECOND;
+        assert!(!video_cues_match(&song, &video));
+        assert!(!video_cues_match(&song, &ParsedLyrics::default()));
     }
 
     fn test_race_request() -> LyricsFetchRequestJson {

@@ -622,6 +622,20 @@ pub(super) async fn search_ytm_video_id(
         .filter(|id| vnotch_core::media::youtube::is_valid_video_id(id))
 }
 
+pub(super) async fn music_player_details(video_id: &str) -> Option<serde_json::Value> {
+    let body = serde_json::json!({
+        "videoId": video_id,
+        "context": ytm_web_remix_context()
+    });
+    let bytes = post_ytm_json(
+        http_client().ok()?,
+        "https://music.youtube.com/youtubei/v1/player",
+        &body,
+    )
+    .await?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn ytm_web_remix_context() -> serde_json::Value {
     serde_json::json!({
         "client": {
