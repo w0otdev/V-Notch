@@ -341,38 +341,10 @@ impl LyricsSessionHost {
             key.spotify_track_id.clone(),
             sub_cfg,
         ));
-        let verify_video = if MediaPlatform::parse(&key.media_source) == MediaPlatform::YouTubeMusic
-            && is_valid_video_id(&key.youtube_video_id)
-        {
-            let player = super::lyrics_upstreams::music_player_details(&key.youtube_video_id).await;
-            !player
-                .as_ref()
-                .is_some_and(|data| is_music_audio(data, &key.youtube_video_id))
+        let resolved = if needs_video_verification(&key).await {
+            fetch_verified_video_lyrics(&key, &mut order, &ctx).await
         } else {
-            false
-        };
-        let resolved = if verify_video {
-            // Captions must be independent of the lyrics being checked.
-            let captions = LyricsProvider::YouTubeCaptions as u8;
-            order.retain(|&id| id != captions);
-            let (song, video) = tokio::join!(
-                run_parallel_lyrics_race(&self, &key, &order, &ctx, false),
-                tokio::time::timeout(
-                    TIMEOUT_YT_SUBTITLES,
-                    try_fetch_from_provider(captions, &ctx)
-                )
-            );
-            match (song, video) {
-                (Some((tier, entry)), Ok(ProviderOutcome::Hit(hit)))
-                    if tier >= LyricsSyncTier::Line
-                        && video_cues_match(&entry.lyrics, &hit.entry.lyrics) =>
-                {
-                    Some(entry)
-                }
-                _ => None,
-            }
-        } else {
-            run_parallel_lyrics_race(&self, &key, &order, &ctx, true)
+            run_parallel_lyrics_race(&key, &order, &ctx, true)
                 .await
                 .map(|(_, entry)| entry)
         };
@@ -601,8 +573,42 @@ fn video_cues_match(song: &ParsedLyrics, captions: &ParsedLyrics) -> bool {
     matched >= 3 && matched * 3 >= lyrics.len().max(video.len()) * 2
 }
 
+async fn needs_video_verification(key: &LyricsCacheKey) -> bool {
+    if MediaPlatform::parse(&key.media_source) != MediaPlatform::YouTubeMusic
+        || !is_valid_video_id(&key.youtube_video_id)
+    {
+        return false;
+    }
+    let player = super::lyrics_upstreams::music_player_details(&key.youtube_video_id).await;
+    !player
+        .as_ref()
+        .is_some_and(|data| is_music_audio(data, &key.youtube_video_id))
+}
+
+async fn fetch_verified_video_lyrics(
+    key: &LyricsCacheKey,
+    order: &mut Vec<u8>,
+    ctx: &Arc<SharedLookupContext>,
+) -> Option<LyricsCacheEntry> {
+    // Captions must be independent of the lyrics being checked.
+    let captions = LyricsProvider::YouTubeCaptions as u8;
+    order.retain(|&id| id != captions);
+    let (song, video) = tokio::join!(
+        run_parallel_lyrics_race(key, order, ctx, false),
+        tokio::time::timeout(TIMEOUT_YT_SUBTITLES, try_fetch_from_provider(captions, ctx))
+    );
+    match (song, video) {
+        (Some((tier, entry)), Ok(ProviderOutcome::Hit(hit)))
+            if tier >= LyricsSyncTier::Line
+                && video_cues_match(&entry.lyrics, &hit.entry.lyrics) =>
+        {
+            Some(entry)
+        }
+        _ => None,
+    }
+}
+
 async fn run_parallel_lyrics_race(
-    host: &LyricsSessionHost,
     key: &LyricsCacheKey,
     order: &[u8],
     ctx: &Arc<SharedLookupContext>,
@@ -611,7 +617,7 @@ async fn run_parallel_lyrics_race(
     if order.is_empty() {
         return None;
     }
-    let mut coord = ParallelRaceCoordinator::new(host, key, order, ctx.req.find_word_timing);
+    let mut coord = ParallelRaceCoordinator::new(&ctx.host, key, order, ctx.req.find_word_timing);
     coord.allow_preview = allow_preview;
     let mut set = tokio::task::JoinSet::new();
     let wave1_end = order.len().min(WAVE_1_CONCURRENCY);
