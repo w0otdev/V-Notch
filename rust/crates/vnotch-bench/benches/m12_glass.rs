@@ -12,9 +12,9 @@ use vnotch_core::glass::{
     BackdropSampleRect, DynamicFresnelInput, GlassInteractionState, GlassMapParams,
     HorizontalBlurRegion, RefractGatherConfig, RefractionLutParams, UploadDeltaRequest,
     VerticalBlurRegion, box_blur_horizontal, box_blur_vertical, build_refraction_lut,
-    build_refraction_rows, compute_cpu_rim_opacities, copy_changed_rows, frame_fingerprint_fnv1a,
-    frame_hash_128, generate_micro_grain_pbgra32, refract_gather, sample_backdrop_optics,
-    step_dynamic_fresnel,
+    build_refraction_rows, build_refraction_rows_parallel, compute_cpu_rim_opacities,
+    copy_changed_rows, frame_fingerprint_fnv1a, frame_hash_128, generate_micro_grain_pbgra32,
+    refract_gather, sample_backdrop_optics, step_dynamic_fresnel,
 };
 use vnotch_rust::simd::glass::{
     box_blur_horizontal_fast, box_blur_vertical_fast, copy_changed_rows_fast,
@@ -115,6 +115,20 @@ fn bench_box_blur(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
 }
 
+fn bench_refraction_rows(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    params: &GlassMapParams,
+    lut: &[f64],
+    map: &mut [i32],
+) {
+    group.bench_function("m12_refraction_rows_512x128", |b| {
+        b.iter(|| black_box(build_refraction_rows(black_box(params), lut, (0, H), map)));
+    });
+    group.bench_function("m12_refraction_rows_parallel_512x128", |b| {
+        b.iter(|| black_box(build_refraction_rows_parallel(black_box(params), lut, map)));
+    });
+}
+
 fn bench_refraction(group: &mut BenchmarkGroup<'_, WallTime>) {
     let params = default_map_params();
     let lut_params = RefractionLutParams {
@@ -130,16 +144,7 @@ fn bench_refraction(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
     let _ = build_refraction_lut(lut_params, &mut lut);
     let mut map = vec![0i32; PIXELS * 6];
-    group.bench_function("m12_refraction_rows_512x128", |b| {
-        b.iter(|| {
-            black_box(build_refraction_rows(
-                black_box(&params),
-                &lut,
-                (0, H),
-                &mut map,
-            ))
-        });
-    });
+    bench_refraction_rows(group, &params, &lut, &mut map);
     let _ = build_refraction_rows(&params, &lut, (0, H), &mut map);
     bench_refract_gather(group, &params, &map);
 }
