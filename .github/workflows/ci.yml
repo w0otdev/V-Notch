@@ -54,7 +54,7 @@ jobs:
 
       - name: Retain redacted secret scan evidence
         if: ${{ !cancelled() && steps.gitleaks.outcome != 'skipped' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: secret-scan
           path: artifacts/security/gitleaks.sarif
@@ -330,7 +330,7 @@ jobs:
             rust/target
           key: ${{ steps.rust-build-cache.outputs.cache-primary-key }}
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: tested-native
           path: |
@@ -527,7 +527,7 @@ jobs:
 
       - name: Retain package audit evidence
         if: ${{ !cancelled() && steps.gates.outcome != 'skipped' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: package-audit
           path: artifacts/package-audit.json
