@@ -19,7 +19,8 @@ use vnotch_core::media::spotify::{
 
 use super::http_shared::{
     MAX_TEXT_RESPONSE_BYTES, MediaEvent, decode_base64, http_client, next_job_id,
-    read_limited_bytes, resolve_media_queue, runtime, try_acquire_media_fetch_slot,
+    read_limited_bytes, resolve_media_queue, runtime, track_lookup_url,
+    try_acquire_media_fetch_slot,
 };
 use crate::events::EventQueue;
 
@@ -293,9 +294,8 @@ impl SpotifyCanvasHost {
         req: &SpotifyCanvasFetchRequestJson,
     ) -> Option<String> {
         let mxm_tok = self.get_musixmatch_token(client).await?;
-        let dur = ((req.duration_ms.max(0) + 500) / 1000).max(1);
-        let dur_str = dur.to_string();
-        let url = reqwest::Url::parse_with_params(
+        let dur = req.duration_ms.max(0).saturating_add(500) / 1000;
+        let url = track_lookup_url(
             "https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get",
             &[
                 ("format", "json"),
@@ -306,11 +306,10 @@ impl SpotifyCanvasHost {
                 ("q_artist", req.artist.trim()),
                 ("q_artists", req.artist.trim()),
                 ("q_track", req.title.trim()),
-                ("q_duration", dur_str.as_str()),
-                ("f_subtitle_length", dur_str.as_str()),
             ],
-        )
-        .ok()?;
+            dur,
+            &["q_duration", "f_subtitle_length"],
+        )?;
         let body = send_mxm(client, url).await?;
         pick_mxm_spotify_uri(&body, req, dur)
     }
@@ -379,7 +378,7 @@ fn pick_mxm_spotify_uri(
         title: req.title.trim(),
         artist: req.artist.trim(),
         album: "",
-        target_ms: dur * 1000,
+        target_ms: dur.saturating_mul(1000),
         context_bytes: &[],
         context_id: 0,
     };

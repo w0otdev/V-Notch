@@ -169,6 +169,24 @@ pub fn http_client() -> Result<&'static Client, VnCoreError> {
     Ok(MEDIA_HTTP_CLIENT.get_or_init(|| client))
 }
 
+/// Send duration filters only when the full track length is known.
+pub(super) fn track_lookup_url(
+    endpoint: &str,
+    params: &[(&str, &str)],
+    duration: i64,
+    duration_keys: &[&str],
+) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse_with_params(endpoint, params).ok()?;
+    if duration > 0 {
+        let value = duration.to_string();
+        let mut query = url.query_pairs_mut();
+        for key in duration_keys {
+            query.append_pair(key, &value);
+        }
+    }
+    Some(url)
+}
+
 /// Reads an HTTP response body incrementally up to `max_bytes`, rejecting oversized payloads.
 pub async fn read_limited_bytes(mut resp: Response, max_bytes: usize) -> Option<Vec<u8>> {
     if let Some(len) = resp.content_length()
@@ -289,4 +307,29 @@ fn decode_b64_quad(chunk: &[u8]) -> Option<[u8; 4]> {
         };
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::track_lookup_url;
+
+    #[test]
+    fn track_lookup_omits_duration_filters_for_preview_clips() {
+        let lookup = |seconds| {
+            track_lookup_url(
+                "https://example.com/",
+                &[("q_track", "Song"), ("q_artist", "Artist")],
+                seconds,
+                &["q_duration", "f_subtitle_length"],
+            )
+        };
+        assert_eq!(
+            lookup(0).as_ref().and_then(reqwest::Url::query),
+            Some("q_track=Song&q_artist=Artist")
+        );
+        assert_eq!(
+            lookup(192).as_ref().and_then(reqwest::Url::query),
+            Some("q_track=Song&q_artist=Artist&q_duration=192&f_subtitle_length=192")
+        );
+    }
 }

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::foundation::catalog_match::normalize_for_loose_match;
+use crate::foundation::catalog_match::{clean_artist_span, normalize_for_loose_match};
 
 /// Known media playback platforms (preserving retired IDs 6 and 7 as `Unknown`).
 #[repr(i32)]
@@ -948,6 +948,32 @@ pub fn parse_spotify_window_title(window_title: &str) -> Option<(String, String)
         return None;
     }
     Some((a.to_owned(), t.to_owned()))
+}
+
+/// TIDAL Web can show the artist or album page while SMTC reports the playing song.
+#[must_use]
+pub fn matches_tidal_page(window_title: &str, artist: &str, album: &str) -> bool {
+    let lower = window_title.to_lowercase();
+    let Some((_, suffix)) = lower
+        .rsplit_once(" - tidal")
+        .or_else(|| lower.rsplit_once(" – tidal"))
+    else {
+        return false;
+    };
+    if !suffix.is_empty() && !suffix.starts_with(" - ") && !suffix.starts_with(" – ") {
+        return false;
+    }
+    let page = extract_title_from_window(window_title, "");
+    if page.is_empty() {
+        return false;
+    }
+    if page.eq_ignore_ascii_case(album.trim()) {
+        return true;
+    }
+    let name = normalize_for_loose_match(&page);
+    !name.is_empty()
+        && (name == normalize_for_loose_match(artist)
+            || name == normalize_for_loose_match(clean_artist_span(artist)))
 }
 
 /// Parameters for [`detect_from_window_title`].

@@ -2876,6 +2876,9 @@ impl Player {
 
     fn transport_loop(transport: &MediaEngineHost, receiver: Receiver<Work>) {
         for work in receiver {
+            if !transport.is_running() {
+                break;
+            }
             let Work::Transport((action, ticks)) = work else {
                 if !transport.browser_tab_action(BrowserTabAction::Activate) {
                     report(format_args!("Media source window unavailable"));
@@ -3044,14 +3047,16 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.queue.set_target_hwnd(0);
         self.loader = None;
-        if let Some((sender, worker)) = self.transport.lock().take() {
+        let transport = self.transport.lock().take();
+        self.host.stop();
+        if let Some((sender, worker)) = transport {
             drop(sender);
-            if worker.join().is_err() {
+            // An unresponsive external COM server must not hold the UI thread on exit.
+            if worker.is_finished() && worker.join().is_err() {
                 report(format_args!(
                     "Media transport thread terminated unexpectedly"
                 ));
             }
         }
-        self.host.stop();
     }
 }

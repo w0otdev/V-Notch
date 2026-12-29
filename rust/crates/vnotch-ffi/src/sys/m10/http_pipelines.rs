@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
 #[cfg(all(windows, not(miri)))]
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+use tokio::sync::watch;
 use vnotch_core::VnCoreError;
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::foundation::catalog_match::{is_generic_platform_name, normalize_for_loose_match};
@@ -18,7 +18,7 @@ use vnotch_core::media::heuristics::is_track_compatible_with_window_title;
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::platform::{
     MediaPlatform, WindowTitleDetectInput, classify_app_id, detect_from_window_title,
-    detect_platform_from_metadata, is_browser_app, is_junk_title, is_pip_title,
+    detect_platform_from_metadata, is_browser_app, is_junk_title, is_pip_title, matches_tidal_page,
 };
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::policy::{
@@ -128,7 +128,24 @@ struct SmtcCommand {
     preferred_track: Option<String>,
     action: TransportAction,
     position_ticks: i64,
-    reply: oneshot::Sender<TransportOutcome>,
+    deadline: std::time::Instant,
+    reply: std::sync::mpsc::SyncSender<Result<TransportOutcome, VnCoreError>>,
+}
+
+#[cfg(all(windows, not(miri)))]
+fn next_smtc_delay(seconds: u64) -> u64 {
+    seconds.saturating_mul(2).min(30)
+}
+
+#[cfg(all(windows, not(miri)))]
+fn wait_transport(
+    rx: &std::sync::mpsc::Receiver<Result<TransportOutcome, VnCoreError>>,
+    timeout: std::time::Duration,
+) -> Result<TransportOutcome, VnCoreError> {
+    rx.recv_timeout(timeout).map_err(|error| match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout => VnCoreError::TimedOut("SMTC command"),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => VnCoreError::Cancelled,
+    })?
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -207,7 +224,8 @@ pub struct MediaEngineHost {
     enable_browser_url_inspection: AtomicBool,
     running: AtomicBool,
     shutdown: Mutex<Option<watch::Sender<bool>>>,
-    smtc_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    smtc_task: Mutex<Option<tokio::task::AbortHandle>>,
+    smtc_done: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     #[cfg(all(windows, not(miri)))]
     cmd_tx: Mutex<Option<mpsc::UnboundedSender<SmtcCommand>>>,
 }
@@ -242,17 +260,19 @@ impl MediaEngineHost {
             enable_browser_url_inspection: AtomicBool::new(config.enable_browser_url_inspection),
             running: AtomicBool::new(false),
             shutdown: Mutex::new(None),
-            smtc_thread: Mutex::new(None),
+            smtc_task: Mutex::new(None),
+            smtc_done: Mutex::new(None),
             #[cfg(all(windows, not(miri)))]
             cmd_tx: Mutex::new(None),
         })
     }
 
-    /// Starts WinRT SMTC event monitoring and the dedicated STA UIA/WinEvent worker.
+    /// Starts WinRT SMTC event monitoring on the shared Tokio runtime and the dedicated STA UIA/WinEvent worker.
     ///
     /// # Errors
-    /// Returns [`VnCoreError::Failure`] if the Tokio runtime or worker thread fails to initialize.
+    /// Returns [`VnCoreError::Failure`] if the shared Tokio runtime fails to initialize.
     pub fn start(self: &Arc<Self>) -> Result<(), VnCoreError> {
+        let rt = crate::sys::runtime::shared_tokio_runtime()?;
         if self.running.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
@@ -264,26 +284,18 @@ impl MediaEngineHost {
             dirty_cb.mark(super::smtc::DIRTY_MEDIA_PROPS);
         }));
 
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         let this = Arc::clone(self);
-        let jh = std::thread::Builder::new()
-            .name("vn-smtc".to_owned())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let Ok(local_rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                let local = tokio::task::LocalSet::new();
-                local.block_on(&local_rt, this.run_event_loop(rx));
-            })
-            .map_err(|e| VnCoreError::Failure(format!("failed to spawn vn-smtc thread: {e}")))?;
-        *self.smtc_thread.lock() = Some(jh);
+        let handle = rt.spawn(async move {
+            this.run_event_loop(rx).await;
+            let _ = done_tx.send(());
+        });
+        *self.smtc_task.lock() = Some(handle.abort_handle());
+        *self.smtc_done.lock() = Some(done_rx);
         Ok(())
     }
 
-    /// Stops SMTC and STA UIA monitoring cleanly and joins the SMTC worker thread.
+    /// Stops SMTC and STA UIA monitoring cleanly and awaits the shared Tokio SMTC task shutdown.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Release);
         #[cfg(all(windows, not(miri)))]
@@ -294,8 +306,16 @@ impl MediaEngineHost {
             let _ = tx.send(true);
         }
         self.dirty.mark(super::smtc::DIRTY_SESSIONS);
-        if let Some(jh) = self.smtc_thread.lock().take() {
-            let _ = jh.join();
+        let abort = self.smtc_task.lock().take();
+        let done_rx = self.smtc_done.lock().take();
+        let in_tokio = tokio::runtime::Handle::try_current().is_ok();
+        let finished = !in_tokio
+            && done_rx.is_some_and(|rx| {
+                rx.recv_timeout(std::time::Duration::from_millis(500))
+                    .is_ok()
+            });
+        if !finished && let Some(handle) = abort {
+            handle.abort();
         }
         self.uia.stop();
     }
@@ -400,6 +420,12 @@ impl MediaEngineHost {
             self.dirty.mark(super::smtc::DIRTY_SESSIONS);
         }
         new_pinned
+    }
+
+    /// Whether the transport worker should still dispatch queued user actions.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
     }
 
     /// Activates the published media source, or navigates back on the tracked window.
@@ -515,34 +541,63 @@ impl MediaEngineHost {
                 guard.track.clone(),
             )
         };
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         tx.send(SmtcCommand {
             preferred_session_key: (!session_key.is_empty()).then_some(session_key),
             preferred_app_id: (!app_id.is_empty()).then_some(app_id),
             preferred_track: (!track.is_empty()).then_some(track),
             action,
             position_ticks: pos_ticks,
+            deadline,
             reply: reply_tx,
         })
         .map_err(|_| VnCoreError::Failure("SMTC worker channel closed".to_owned()))?;
-        reply_rx
-            .blocking_recv()
-            .map_err(|_| VnCoreError::Failure("SMTC command reply dropped".to_owned()))
+        wait_transport(
+            &reply_rx,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        )
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    async fn connect_smtc(&self) -> super::smtc::WinRtSmtcAdapter {
+        let mut delay = 1;
+        loop {
+            let connect = super::smtc::WinRtSmtcAdapter::connect(Arc::clone(&self.dirty));
+            if let Ok(Ok(adapter)) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), connect).await
+            {
+                return adapter;
+            }
+            if delay == 1 {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "SMTC unavailable, retrying connection"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            delay = next_smtc_delay(delay);
+        }
     }
 
     async fn run_event_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         #[cfg(all(windows, not(miri)))]
         {
-            let Ok(mut adapter) =
-                super::smtc::WinRtSmtcAdapter::connect(Arc::clone(&self.dirty)).await
-            else {
-                return;
+            let mut adapter = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                adapter = self.connect_smtc() => adapter,
             };
             let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SmtcCommand>();
             *self.cmd_tx.lock() = Some(cmd_tx);
             self.dirty.mark(super::smtc::DIRTY_SESSIONS);
-            self.pump_smtc_loop(&mut adapter, &mut cmd_rx, &mut shutdown)
-                .await;
+            // Also interrupt a pending WinRT call inside session collection or dispatch.
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {}
+                () = self.pump_smtc_loop(&mut adapter, &mut cmd_rx) => {}
+            }
             *self.cmd_tx.lock() = None;
         }
         #[cfg(not(all(windows, not(miri))))]
@@ -567,12 +622,8 @@ impl MediaEngineHost {
         &self,
         adapter: &mut super::smtc::WinRtSmtcAdapter,
         cmd_rx: &mut mpsc::UnboundedReceiver<SmtcCommand>,
-        shutdown: &mut watch::Receiver<bool>,
     ) {
         loop {
-            if *shutdown.borrow() {
-                break;
-            }
             let (any_dirty, sessions_dirty) = self.take_dirty_and_bump_props_seq();
             if any_dirty && let Ok(sessions) = adapter.collect_sessions(sessions_dirty).await {
                 self.reconcile_sessions(&sessions);
@@ -589,7 +640,6 @@ impl MediaEngineHost {
                 Some(cmd) = cmd_rx.recv() => {
                     self.handle_smtc_command(adapter, cmd).await;
                 }
-                _ = shutdown.changed() => break,
             }
         }
     }
@@ -605,9 +655,18 @@ impl MediaEngineHost {
             app_id: cmd.preferred_app_id.as_deref(),
             track: cmd.preferred_track.as_deref(),
         };
-        let outcome = adapter
-            .dispatch_transport(hint, cmd.action, cmd.position_ticks)
-            .await;
+        if std::time::Instant::now() >= cmd.deadline {
+            let _ = cmd
+                .reply
+                .send(Err(VnCoreError::TimedOut("stale SMTC command")));
+            return;
+        }
+        let outcome = tokio::time::timeout_at(
+            cmd.deadline.into(),
+            adapter.dispatch_transport(hint, cmd.action, cmd.position_ticks),
+        )
+        .await
+        .map_err(|_| VnCoreError::TimedOut("SMTC command"));
         self.dirty.mark(
             super::smtc::DIRTY_PLAYBACK
                 | super::smtc::DIRTY_TIMELINE
@@ -638,8 +697,13 @@ impl MediaEngineHost {
         if let Some(winner) = self.select_winning_session(sessions, now_ticks) {
             let mut windows = self.uia.scan_visible_windows();
             windows.retain(|w| matches_source_process(&winner.source_app_id, &w.process_name));
-            let pids: Vec<u32> = windows.iter().take(4).map(|w| w.pid).collect();
-            self.uia.set_watched_pids(&pids);
+            let mut pids = [0u32; 4];
+            let mut pid_count = 0usize;
+            for w in windows.iter().take(4) {
+                pids[pid_count] = w.pid;
+                pid_count += 1;
+            }
+            self.uia.set_watched_pids(&pids[..pid_count]);
             if let Some(window) = windows
                 .iter()
                 .find(|w| is_track_compatible_with_window_title(&winner.title, &w.title))
@@ -705,11 +769,22 @@ impl MediaEngineHost {
         windows: &[VisibleWindowInfo],
         now_ticks: i64,
     ) {
-        let (plat, clean_title) = refine_winner_platform(winner, windows);
+        let (mut plat, clean_title) = refine_winner_platform(winner, windows);
         let clean_artist = winner.artist.trim().to_owned();
         if is_junk_title(&clean_title, &clean_artist) {
             self.reconcile.lock().clear_transient_timers();
             return;
+        }
+        // Switching tabs hides the TIDAL caption while the same song keeps playing.
+        if plat == MediaPlatform::Browser {
+            let prev = self.snapshot.read();
+            if prev.session_key == winner.session_key
+                && prev.track == clean_title
+                && prev.artist == clean_artist
+                && MediaPlatform::parse(&prev.media_source) == MediaPlatform::Tidal
+            {
+                plat = MediaPlatform::Tidal;
+            }
         }
         let ad_ref = AdWinnerRef {
             raw: winner,
@@ -1065,6 +1140,13 @@ fn refine_winner_platform(
             break;
         }
     }
+    if plat == MediaPlatform::Browser
+        && windows
+            .iter()
+            .any(|w| matches_tidal_page(&w.title, &winner.artist, &winner.album))
+    {
+        plat = MediaPlatform::Tidal;
+    }
     (plat, title)
 }
 
@@ -1362,6 +1444,17 @@ impl Drop for MediaEngineHost {
 #[cfg(all(test, windows, not(miri)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smtc_backoff_is_bounded_and_unanswered_commands_expire() {
+        assert_eq!(next_smtc_delay(1), 2);
+        assert_eq!(next_smtc_delay(30), 30);
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        assert!(matches!(
+            wait_transport(&receiver, std::time::Duration::ZERO),
+            Err(VnCoreError::TimedOut(_))
+        ));
+    }
 
     fn mk_raw(key: &str, pos_s: i64, dur_s: i64, seek_start_s: i64) -> SmtcRawSession {
         SmtcRawSession {
@@ -1750,6 +1843,63 @@ mod tests {
         junk.title = "Advertisement".into();
         host.apply_winner_snapshot(&junk, &[], t0);
         assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t0), None);
+    }
+
+    #[test]
+    fn tidal_artist_page_keeps_the_same_song_across_tab_changes() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let mut track = mk_raw("chrome.exe|1", 9, 59, 0);
+        track.source_app_id = "chrome.exe".into();
+        track.title = "Anh Đã Ổn Hơn".into();
+        track.artist = "RPT MCK".into();
+        track.album = "99%".into();
+        let artist_page = VisibleWindowInfo {
+            title: "RPT MCK - TIDAL - Helium".into(),
+            process_name: "chrome".into(),
+            ..Default::default()
+        };
+        let now = 638_700_000_000_000_000;
+        host.apply_winner_snapshot(&track, &[artist_page], now);
+        {
+            let snap = host.snapshot.read();
+            assert_eq!(snap.media_source, "TIDAL");
+            assert_eq!(snap.track, track.title);
+            assert!(snap.is_browser_session);
+        }
+        host.apply_winner_snapshot(&track, &[], now + TICKS_PER_SECOND);
+        assert_eq!(host.snapshot.read().media_source, "TIDAL");
+        track.title = "Another song".into();
+        host.apply_winner_snapshot(&track, &[], now + 2 * TICKS_PER_SECOND);
+        assert_eq!(host.snapshot.read().media_source, "Browser");
+        Ok(())
+    }
+
+    #[test]
+    fn tidal_page_match_requires_related_metadata_and_yields_to_a_track_match() {
+        let mut track = mk_raw("chrome.exe|1", 9, 59, 0);
+        track.source_app_id = "chrome.exe".into();
+        track.album = "99%".into();
+        let mut windows = vec![VisibleWindowInfo {
+            title: "Other Artist - TIDAL - Helium".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            refine_winner_platform(&track, &windows).0,
+            MediaPlatform::Browser
+        );
+        windows[0].title = "99% – TIDAL - Google Chrome".into();
+        assert_eq!(
+            refine_winner_platform(&track, &windows).0,
+            MediaPlatform::Tidal
+        );
+        windows.push(VisibleWindowInfo {
+            title: "Track - YouTube - Helium".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            refine_winner_platform(&track, &windows).0,
+            MediaPlatform::YouTube
+        );
     }
 
     #[test]

@@ -21,6 +21,7 @@ use vnotch_core::media::youtube::{YoutubeParseKind, parse_youtube_payload};
 
 use super::http_shared::{
     MAX_TEXT_RESPONSE_BYTES, decode_base64, http_client, is_public_ip_addr, read_limited_bytes,
+    track_lookup_url,
 };
 use super::lyrics_providers::{
     LyricsCacheEntry, LyricsFetchRequestJson, LyricsSessionHost, SubtitleConfigJson,
@@ -263,16 +264,16 @@ async fn resolve_structured_or_redirect(
 }
 
 async fn fetch_binilyrics(client: &Client, req: &LyricsFetchRequestJson) -> ProviderOutcome {
-    let dur = req.duration_seconds.max(0).to_string();
     let title = strip_title_extras(&req.title, false);
-    let Ok(url) = Url::parse_with_params(
+    let Some(url) = track_lookup_url(
         "https://lyrics-api.binimum.org/",
         &[
             ("track", title.as_str()),
             ("artist", req.artist.trim()),
             ("album", req.album.trim()),
-            ("duration", dur.as_str()),
         ],
+        req.duration_seconds,
+        &["duration"],
     ) else {
         return ProviderOutcome::Miss;
     };
@@ -291,19 +292,17 @@ async fn fetch_betterlyrics(
     endpoint: &str,
     name: &str,
 ) -> ProviderOutcome {
-    let dur = ctx.req.duration_seconds.max(0).to_string();
     let title = strip_title_extras(&ctx.req.title, false);
     let mut params = vec![
         ("s", title.as_str()),
         ("a", ctx.req.artist.trim()),
         ("al", ctx.req.album.trim()),
-        ("d", dur.as_str()),
     ];
     let vid = ctx.req.youtube_video_id.trim();
     if !vid.is_empty() {
         params.push(("v", vid));
     }
-    let Ok(url) = Url::parse_with_params(endpoint, &params) else {
+    let Some(url) = track_lookup_url(endpoint, &params, ctx.req.duration_seconds, &["d"]) else {
         return ProviderOutcome::Miss;
     };
     let Ok(maybe) = get_https_bytes(client, url, None, TIMEOUT_FAST).await else {
@@ -389,24 +388,22 @@ async fn resolve_apple_track_id(client: &Client, ctx: &SharedLookupContext) -> O
 
 async fn fetch_paxsenix_spotify(client: &Client, ctx: &SharedLookupContext) -> ProviderOutcome {
     let sid = resolve_paxsenix_spotify_id(client, ctx).await;
-    let dur = ctx.req.duration_seconds.max(0).to_string();
     let title = strip_title_extras(&ctx.req.title, false);
     let url = if sid.is_empty() {
-        Url::parse_with_params(
+        track_lookup_url(
             "https://lyrics.paxsenix.org/spotify/lyrics",
-            &[
-                ("t", title.as_str()),
-                ("a", ctx.req.artist.trim()),
-                ("d", dur.as_str()),
-            ],
+            &[("t", title.as_str()), ("a", ctx.req.artist.trim())],
+            ctx.req.duration_seconds,
+            &["d"],
         )
     } else {
         Url::parse_with_params(
             "https://lyrics.paxsenix.org/spotify/lyrics",
             &[("id", sid.as_str())],
         )
+        .ok()
     };
-    let Ok(parsed_url) = url else {
+    let Some(parsed_url) = url else {
         return ProviderOutcome::Miss;
     };
     let Ok(maybe) = get_https_bytes(client, parsed_url, None, TIMEOUT_FAST).await else {
@@ -440,17 +437,17 @@ async fn fetch_paxsenix_musixmatch(
     client: &Client,
     req: &LyricsFetchRequestJson,
 ) -> ProviderOutcome {
-    let dur = req.duration_seconds.max(0).to_string();
     let title = strip_title_extras(&req.title, false);
     for mode in ["word", "line"] {
-        let Ok(url) = Url::parse_with_params(
+        let Some(url) = track_lookup_url(
             "https://lyrics.paxsenix.org/musixmatch/lyrics",
             &[
                 ("t", title.as_str()),
                 ("a", req.artist.trim()),
-                ("d", dur.as_str()),
                 ("type", mode),
             ],
+            req.duration_seconds,
+            &["d"],
         ) else {
             continue;
         };
@@ -473,18 +470,18 @@ const LYRICSPLUS_MIRRORS: [&str; 2] = [
 ];
 
 async fn fetch_lyricsplus(client: &Client, req: &LyricsFetchRequestJson) -> ProviderOutcome {
-    let dur = req.duration_seconds.max(0).to_string();
     let title = strip_title_extras(&req.title, false);
     let mut all_err = true;
     for base in LYRICSPLUS_MIRRORS {
-        let Ok(url) = Url::parse_with_params(
+        let Some(url) = track_lookup_url(
             base,
             &[
                 ("title", title.as_str()),
                 ("artist", req.artist.trim()),
                 ("album", req.album.trim()),
-                ("duration", dur.as_str()),
             ],
+            req.duration_seconds,
+            &["duration"],
         ) else {
             continue;
         };
@@ -690,17 +687,17 @@ async fn fetch_megalobiz(client: &Client, ctx: &SharedLookupContext) -> Provider
 
 async fn fetch_kugou(client: &Client, req: &LyricsFetchRequestJson) -> ProviderOutcome {
     let kw = clean_query(&req.title, &req.artist, " - ");
-    let dur_ms = (req.duration_seconds.max(0) * 1000).to_string();
-    let Ok(search_url) = Url::parse_with_params(
+    let Some(search_url) = track_lookup_url(
         "https://lyrics.kugou.com/search",
         &[
             ("ver", "1"),
             ("man", "yes"),
             ("client", "pc"),
             ("keyword", kw.as_str()),
-            ("duration", dur_ms.as_str()),
             ("hash", ""),
         ],
+        req.duration_seconds.saturating_mul(1000),
+        &["duration"],
     ) else {
         return ProviderOutcome::Miss;
     };
@@ -807,7 +804,7 @@ async fn fetch_lrclib_one(
     req: &LyricsFetchRequestJson,
 ) -> ProviderOutcome {
     let (title, artist) = title_artist;
-    if !artist.trim().is_empty() {
+    if req.duration_seconds > 0 && !artist.trim().is_empty() {
         let hit = fetch_lrclib_exact(client, title, artist, req).await;
         if !matches!(hit, ProviderOutcome::Miss) {
             return hit;
@@ -964,9 +961,8 @@ async fn fetch_musixmatch_direct(client: &Client, ctx: &SharedLookupContext) -> 
     let Some(token) = ctx.host.get_or_fetch_mxm_token(client).await else {
         return ProviderOutcome::Miss;
     };
-    let dur = ctx.req.duration_seconds.max(1).to_string();
     let title = strip_title_extras(&ctx.req.title, false);
-    let Ok(url) = Url::parse_with_params(
+    let Some(url) = track_lookup_url(
         "https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get",
         &[
             ("format", "json"),
@@ -976,9 +972,9 @@ async fn fetch_musixmatch_direct(client: &Client, ctx: &SharedLookupContext) -> 
             ("usertoken", token.as_str()),
             ("q_artist", ctx.req.artist.trim()),
             ("q_track", title.as_str()),
-            ("q_duration", dur.as_str()),
-            ("f_subtitle_length", dur.as_str()),
         ],
+        ctx.req.duration_seconds,
+        &["q_duration", "f_subtitle_length"],
     ) else {
         return ProviderOutcome::Miss;
     };
@@ -1175,6 +1171,28 @@ mod tests {
                 "song": meta.title, "singer": meta.artist, "duration": 173_000
             }),
             meta
+        ));
+    }
+
+    #[test]
+    fn preview_search_accepts_full_length_lyrics_only_for_the_matching_artist() {
+        let meta = LyricsLookupMeta {
+            title: "Track",
+            artist: "Artist",
+            duration_secs: 0,
+        };
+        let mut item = serde_json::json!({
+            "trackName": "Track", "artistName": "Other", "duration": 192,
+            "syncedLyrics": "[00:01.00]Line one\n[00:12.00]Line two"
+        });
+        assert!(matches!(
+            pick_best_lrclib_item(std::slice::from_ref(&item), meta),
+            ProviderOutcome::Miss
+        ));
+        item["artistName"] = serde_json::json!("Artist");
+        assert!(matches!(
+            pick_best_lrclib_item(&[item], meta),
+            ProviderOutcome::Hit(_)
         ));
     }
 
