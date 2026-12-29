@@ -3920,3 +3920,615 @@ pub fn settings(directory: &Path, all_locales: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod liquid_glass_bench {
+    use super::{Layout, MainView, Renderer, Result, Rgba, RgbaImage, SYSTEMTIME, glass_source};
+    use crate::clock::Clip;
+    use crate::glass::interaction::LensInput;
+    use crate::glass::worker::{Pipeline, Request};
+    use crate::glass::{Placement, Plan, Plate, expansion};
+    use crate::motion::Frame;
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::hint::black_box;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    use vnotch_core::platform::NotchView;
+    use vnotch_core::power::TICKS_PER_SECOND;
+    use vnotch_rust::simd::glass::swizzle_bgra_to_rgba_fast;
+    use vnotch_rust::sys::m10::MediaSnapshot;
+
+    const WARMUP: usize = 15;
+    const ITERS: usize = 81;
+    const DPIS: [u32; 2] = [96, 120];
+
+    #[derive(Clone, Copy)]
+    struct Stats {
+        median_us: f64,
+        p95_us: f64,
+    }
+
+    struct BenchRow {
+        dpi: u32,
+        scenario: &'static str,
+        default: Option<Stats>,
+        glass: Stats,
+    }
+
+    #[derive(Clone, Copy)]
+    enum LensShape {
+        Compact,
+        Expanded512,
+    }
+
+    struct PairedRig {
+        view_def: MainView,
+        ui_def: Renderer,
+        view_glass: MainView,
+        ui_glass: Renderer,
+    }
+
+    fn bench_time(second: u16) -> SYSTEMTIME {
+        SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 15,
+            wDayOfWeek: 2,
+            wHour: 10,
+            wMinute: 30,
+            wSecond: second,
+            wMilliseconds: 0,
+        }
+    }
+
+    fn summarize(mut samples: Vec<Duration>) -> Stats {
+        samples.sort_unstable();
+        let n = samples.len();
+        let p95_idx = (n * 95).div_ceil(100).saturating_sub(1).min(n - 1);
+        Stats {
+            median_us: samples[n / 2].as_secs_f64() * 1_000_000.0,
+            p95_us: samples[p95_idx].as_secs_f64() * 1_000_000.0,
+        }
+    }
+
+    fn measure_paired(
+        mut run_def: impl FnMut(usize) -> Result<()>,
+        mut run_glass: impl FnMut(usize) -> Result<()>,
+    ) -> Result<(Stats, Stats)> {
+        for i in 0..WARMUP {
+            run_def(i)?;
+            run_glass(i)?;
+        }
+        let mut def_samples = Vec::with_capacity(ITERS);
+        let mut glass_samples = Vec::with_capacity(ITERS);
+        for i in 0..ITERS {
+            let step = WARMUP + i;
+            if i % 2 == 0 {
+                let t0 = Instant::now();
+                run_def(step)?;
+                def_samples.push(t0.elapsed());
+                let t1 = Instant::now();
+                run_glass(step)?;
+                glass_samples.push(t1.elapsed());
+            } else {
+                let t1 = Instant::now();
+                run_glass(step)?;
+                glass_samples.push(t1.elapsed());
+                let t0 = Instant::now();
+                run_def(step)?;
+                def_samples.push(t0.elapsed());
+            }
+        }
+        Ok((summarize(def_samples), summarize(glass_samples)))
+    }
+
+    fn measure_single(mut run: impl FnMut(usize) -> Result<()>) -> Result<Stats> {
+        for i in 0..WARMUP {
+            run(i)?;
+        }
+        let mut samples = Vec::with_capacity(ITERS);
+        for i in 0..ITERS {
+            let t0 = Instant::now();
+            run(WARMUP + i)?;
+            samples.push(t0.elapsed());
+        }
+        Ok(summarize(samples))
+    }
+
+    fn swizzle_dirty(surface: &RgbaImage, dirty: Clip, dib: &mut [u8]) {
+        if dirty.left >= dirty.right || dirty.top >= dirty.bottom {
+            return;
+        }
+        let width = surface.width() as usize;
+        let src = surface.as_raw();
+        if dirty.left == 0 && dirty.right == surface.width() {
+            let start = dirty.top as usize * width * 4;
+            let end = dirty.bottom as usize * width * 4;
+            swizzle_bgra_to_rgba_fast(&src[start..end], &mut dib[start..end]);
+            black_box(dib.get(start));
+            return;
+        }
+        for row in dirty.top..dirty.bottom {
+            let off = row as usize * width * 4;
+            let s = off + dirty.left as usize * 4;
+            let e = off + dirty.right as usize * 4;
+            swizzle_bgra_to_rgba_fast(&src[s..e], &mut dib[s..e]);
+        }
+        black_box(dib.first());
+    }
+
+    fn make_request(frame: &Frame, view: &MainView, dpi: u32, use_gpu: bool) -> Result<Request> {
+        let placement = Placement {
+            scale: f64::from(dpi) / 96.0,
+            center: (960, 0),
+            desktop: (0, 0, 1920, 1080),
+            island: false,
+        };
+        let mut config = view.settings.liquid_glass.clone();
+        config.use_gpu_refraction = use_gpu;
+        let plan = Plan::new(frame, &config, placement)?;
+        Ok(Request {
+            plan,
+            config,
+            interval_ms: 1000.0 / 60.0,
+            expansion: expansion(frame, view),
+            input: LensInput::SHADER_DEFAULTS,
+            invisible_mode: false,
+        })
+    }
+
+    fn make_paired_rig(dpi: u32) -> Result<PairedRig> {
+        let layout = Layout {
+            island: false,
+            widget: true,
+        };
+        let mut view_def = MainView::new(layout)?;
+        "default".clone_into(&mut view_def.settings.notch_style);
+        view_def.settings.enable_shadow = true;
+        let mut ui_def = Renderer::new(dpi, false)?;
+        ui_def.configure(&view_def.settings);
+        let mut view_glass = MainView::new(layout)?;
+        "liquidglass".clone_into(&mut view_glass.settings.notch_style);
+        view_glass.settings.enable_shadow = true;
+        let mut ui_glass = Renderer::new(dpi, false)?;
+        ui_glass.configure(&view_glass.settings);
+        Ok(PairedRig {
+            view_def,
+            ui_def,
+            view_glass,
+            ui_glass,
+        })
+    }
+
+    fn attach_plate(
+        ui: &mut Renderer,
+        frame: &Frame,
+        view: &MainView,
+        dpi: u32,
+    ) -> Result<Request> {
+        let req = make_request(frame, view, dpi, true)?;
+        let plate = Plate::synthetic_for_test(&req.plan, &req.config, true)?;
+        ui.set_glass(Some(plate));
+        ui.align_glass(&req);
+        Ok(req)
+    }
+
+    fn populate_media(view: &mut MainView) {
+        let song = MediaSnapshot {
+            track: "Midnight City".into(),
+            artist: "M83".into(),
+            is_playing: true,
+            duration_ticks: 243 * TICKS_PER_SECOND,
+            position_ticks: 87 * TICKS_PER_SECOND,
+            ..Default::default()
+        };
+        view.playback.update(song);
+        let cover = RgbaImage::from_pixel(48, 48, Rgba([180, 90, 220, 255]));
+        view.playback.artwork.receive(0, Some(cover), 0.0);
+        view.navigate(NotchView::Media, 0.0);
+    }
+
+    fn populate_compact_music(view: &mut MainView) {
+        let song = MediaSnapshot {
+            is_playing: true,
+            track: "Midnight City".into(),
+            ..Default::default()
+        };
+        view.music.update(&song, 0.0);
+        let cover = RgbaImage::from_pixel(16, 16, Rgba([255, 75, 200, 255]));
+        view.playback.artwork.receive(0, Some(cover), 0.0);
+    }
+
+    fn bench_ui_compact_settled(dpi: u32) -> Result<BenchRow> {
+        let mut rig = make_paired_rig(dpi)?;
+        let frame_def = rig.view_def.frame(0.0);
+        let frame_glass = rig.view_glass.frame(0.0);
+        let _ = attach_plate(&mut rig.ui_glass, &frame_glass, &rig.view_glass, dpi)?;
+        let time = bench_time(15);
+        let mut dib_def = vec![0u8; rig.ui_def.surface.as_raw().len()];
+        let mut dib_glass = vec![0u8; rig.ui_glass.surface.as_raw().len()];
+        let (default, glass) = measure_paired(
+            |_| {
+                rig.ui_def.draw(&frame_def, &time, &rig.view_def)?;
+                swizzle_dirty(&rig.ui_def.surface, rig.ui_def.dirty, &mut dib_def);
+                Ok(())
+            },
+            |_| {
+                rig.ui_glass.draw(&frame_glass, &time, &rig.view_glass)?;
+                swizzle_dirty(&rig.ui_glass.surface, rig.ui_glass.dirty, &mut dib_glass);
+                Ok(())
+            },
+        )?;
+        Ok(BenchRow {
+            dpi,
+            scenario: "ui_compact_settled",
+            default: Some(default),
+            glass,
+        })
+    }
+
+    fn spectrum_heights(step: usize) -> [f64; 5] {
+        let base = f64::from(u32::try_from(step % 7).unwrap_or(0)) * 0.11;
+        [
+            (0.15 + base).min(0.95),
+            (0.35 + base * 0.7).min(0.95),
+            (0.55 - base * 0.4).max(0.1),
+            (0.25 + base * 0.8).min(0.95),
+            (0.45 - base * 0.3).max(0.1),
+        ]
+    }
+
+    fn bench_ui_compact_spectrum(dpi: u32) -> Result<BenchRow> {
+        let mut rig = make_paired_rig(dpi)?;
+        populate_compact_music(&mut rig.view_def);
+        populate_compact_music(&mut rig.view_glass);
+        let frame_def = rig.view_def.frame(1000.0);
+        let frame_glass = rig.view_glass.frame(1000.0);
+        let _ = attach_plate(&mut rig.ui_glass, &frame_glass, &rig.view_glass, dpi)?;
+        let time = bench_time(15);
+        let (default, glass) = measure_paired(
+            |step| {
+                rig.view_def.music.bars.heights = spectrum_heights(step);
+                rig.ui_def.draw(&frame_def, &time, &rig.view_def)?;
+                black_box(rig.ui_def.dirty);
+                Ok(())
+            },
+            |step| {
+                rig.view_glass.music.bars.heights = spectrum_heights(step);
+                rig.ui_glass.draw(&frame_glass, &time, &rig.view_glass)?;
+                black_box(rig.ui_glass.dirty);
+                Ok(())
+            },
+        )?;
+        Ok(BenchRow {
+            dpi,
+            scenario: "ui_compact_spectrum_tick",
+            default: Some(default),
+            glass,
+        })
+    }
+
+    fn bench_ui_media_clock_tick(dpi: u32) -> Result<BenchRow> {
+        let mut rig = make_paired_rig(dpi)?;
+        populate_media(&mut rig.view_def);
+        populate_media(&mut rig.view_glass);
+        let frame_def = rig.view_def.frame(900.0);
+        let frame_glass = rig.view_glass.frame(900.0);
+        let _ = attach_plate(&mut rig.ui_glass, &frame_glass, &rig.view_glass, dpi)?;
+        let (default, glass) = measure_paired(
+            |step| {
+                let time = bench_time(u16::try_from(step % 60)?);
+                rig.ui_def.draw(&frame_def, &time, &rig.view_def)?;
+                black_box(rig.ui_def.dirty);
+                Ok(())
+            },
+            |step| {
+                let time = bench_time(u16::try_from(step % 60)?);
+                rig.ui_glass.draw(&frame_glass, &time, &rig.view_glass)?;
+                black_box(rig.ui_glass.dirty);
+                Ok(())
+            },
+        )?;
+        Ok(BenchRow {
+            dpi,
+            scenario: "ui_media_settled_clock_tick",
+            default: Some(default),
+            glass,
+        })
+    }
+
+    fn bench_ui_media_full_redraw(dpi: u32) -> Result<BenchRow> {
+        let mut rig = make_paired_rig(dpi)?;
+        populate_media(&mut rig.view_def);
+        populate_media(&mut rig.view_glass);
+        let (mut def_a, mut glass_a) = (rig.view_def.frame(900.0), rig.view_glass.frame(900.0));
+        (def_a.glow, glass_a.glow) = (0.65, 0.65);
+        let (mut def_b, mut glass_b) = (def_a, glass_a);
+        (def_b.glow, glass_b.glow) = (0.66, 0.66);
+        let _ = attach_plate(&mut rig.ui_glass, &glass_a, &rig.view_glass, dpi)?;
+        let time = bench_time(15);
+        let (default, glass) = measure_paired(
+            |step| {
+                let f = if step % 2 == 0 { &def_a } else { &def_b };
+                rig.ui_def.draw(f, &time, &rig.view_def)?;
+                black_box(rig.ui_def.dirty);
+                Ok(())
+            },
+            |step| {
+                let f = if step % 2 == 0 { &glass_a } else { &glass_b };
+                rig.ui_glass.draw(f, &time, &rig.view_glass)?;
+                black_box(rig.ui_glass.dirty);
+                Ok(())
+            },
+        )?;
+        Ok(BenchRow {
+            dpi,
+            scenario: "ui_media_full_redraw",
+            default: Some(default),
+            glass,
+        })
+    }
+
+    fn bench_ui_morphing_frame(dpi: u32) -> Result<BenchRow> {
+        let mut rig = make_paired_rig(dpi)?;
+        populate_media(&mut rig.view_def);
+        populate_media(&mut rig.view_glass);
+        let (def_a, def_b) = (rig.view_def.frame(100.0), rig.view_def.frame(116.0));
+        let (glass_a, glass_b) = (rig.view_glass.frame(100.0), rig.view_glass.frame(116.0));
+        assert!(glass_a.morphing && glass_b.morphing);
+        let req_a = attach_plate(&mut rig.ui_glass, &glass_a, &rig.view_glass, dpi)?;
+        let req_b = make_request(&glass_b, &rig.view_glass, dpi, true)?;
+        assert!(req_a.plan != req_b.plan);
+        let time = bench_time(15);
+        let (default, glass) = measure_paired(
+            |step| {
+                let f = if step % 2 == 0 { &def_a } else { &def_b };
+                rig.ui_def.draw(f, &time, &rig.view_def)?;
+                black_box(rig.ui_def.dirty);
+                Ok(())
+            },
+            |step| {
+                let (f, r) = if step % 2 == 0 {
+                    (&glass_a, &req_a)
+                } else {
+                    (&glass_b, &req_b)
+                };
+                rig.ui_glass.align_glass(r);
+                rig.ui_glass.draw(f, &time, &rig.view_glass)?;
+                black_box(rig.ui_glass.dirty);
+                Ok(())
+            },
+        )?;
+        Ok(BenchRow {
+            dpi,
+            scenario: "ui_morphing_frame",
+            default: Some(default),
+            glass,
+        })
+    }
+
+    fn lens_frames(view: &mut MainView, shape: LensShape, morph: bool) -> (Frame, Frame) {
+        let mut frame_a = view.frame(0.0);
+        if matches!(shape, LensShape::Expanded512) {
+            frame_a.width = 512.0;
+            frame_a.height = 128.0;
+            frame_a.radius = 20.0;
+        }
+        let mut frame_b = frame_a;
+        if morph {
+            frame_a.morphing = true;
+            frame_b.morphing = true;
+            frame_b.width += 2.0;
+        }
+        (frame_a, frame_b)
+    }
+
+    fn bench_lens_cpu(
+        dpi: u32,
+        scenario: &'static str,
+        shape: LensShape,
+        morph: bool,
+    ) -> Result<BenchRow> {
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        "liquidglass".clone_into(&mut view.settings.notch_style);
+        let (frame_a, frame_b) = lens_frames(&mut view, shape, morph);
+        let req_a = make_request(&frame_a, &view, dpi, false)?;
+        let req_b = make_request(&frame_b, &view, dpi, false)?;
+        let src_a = glass_source(req_a.plan.source, 1);
+        let src_b = if morph {
+            glass_source(req_b.plan.source, 1)
+        } else {
+            let mut copy = src_a.clone();
+            if let Some(first) = copy.first_mut() {
+                *first ^= 1;
+            }
+            copy
+        };
+        let mut pipeline = Pipeline::default();
+        let glass = measure_single(|step| {
+            let (req, src) = if step % 2 == 0 {
+                (&req_a, &src_a)
+            } else {
+                (&req_b, &src_b)
+            };
+            let plate = pipeline.process(req, src)?.ok_or("missing CPU plate")?;
+            black_box(plate);
+            Ok(())
+        })?;
+        Ok(BenchRow {
+            dpi,
+            scenario,
+            default: None,
+            glass,
+        })
+    }
+
+    fn bench_lens_gpu_postprocess(dpi: u32) -> Result<BenchRow> {
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        "liquidglass".clone_into(&mut view.settings.notch_style);
+        let (frame_a, _) = lens_frames(&mut view, LensShape::Expanded512, false);
+        let req = make_request(&frame_a, &view, dpi, true)?;
+        let src_a = glass_source(req.plan.source, 1);
+        let mut src_b = src_a.clone();
+        if let Some(first) = src_b.first_mut() {
+            *first ^= 1;
+        }
+        let mut pipeline = Pipeline::default();
+        let glass = measure_single(|step| {
+            let src = if step % 2 == 0 { &src_a } else { &src_b };
+            let plate = pipeline.process(&req, src)?.ok_or("missing GPU plate")?;
+            black_box(plate);
+            Ok(())
+        })?;
+        Ok(BenchRow {
+            dpi,
+            scenario: "lens_gpu_postprocess_512x128",
+            default: None,
+            glass,
+        })
+    }
+
+    fn bench_lens_gpu_align(dpi: u32) -> Result<BenchRow> {
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        "liquidglass".clone_into(&mut view.settings.notch_style);
+        let (frame_a, frame_b) = lens_frames(&mut view, LensShape::Expanded512, true);
+        let req_a = make_request(&frame_a, &view, dpi, true)?;
+        let req_b = make_request(&frame_b, &view, dpi, true)?;
+        let mut plate = Plate::synthetic_for_test(&req_a.plan, &req_a.config, true)?;
+        let glass = measure_single(|step| {
+            let req = if step % 2 == 0 { &req_a } else { &req_b };
+            plate.align(req);
+            black_box(plate.power);
+            Ok(())
+        })?;
+        Ok(BenchRow {
+            dpi,
+            scenario: "lens_gpu_align_512x128",
+            default: None,
+            glass,
+        })
+    }
+
+    fn format_opt(stats: Option<Stats>) -> String {
+        stats.map_or_else(
+            || "-".to_owned(),
+            |s| format!("{:.1} / {:.1}", s.median_us, s.p95_us),
+        )
+    }
+
+    fn format_report(rows: &[BenchRow]) -> String {
+        let mut out = String::from(
+            "# Liquid Glass vs Default Frame-Time Benchmark\n\n\
+             Warmup: 15 iterations, Measured: 81 paired iterations per DPI (`us/frame`, `median / p95`).\n\n\
+             | DPI | Scenario | Default med/p95 (us) | Liquid Glass med/p95 (us) | Delta (us) |\n\
+             |---:|---|---:|---:|---:|\n",
+        );
+        for row in rows {
+            let delta = row.default.map_or_else(
+                || "-".to_owned(),
+                |d| format!("{:+.1}", row.glass.median_us - d.median_us),
+            );
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} | {:.1} / {:.1} | {} |",
+                row.dpi,
+                row.scenario,
+                format_opt(row.default),
+                row.glass.median_us,
+                row.glass.p95_us,
+                delta
+            );
+        }
+        out.push_str("\n```json\n[\n");
+        for (idx, row) in rows.iter().enumerate() {
+            let sep = if idx + 1 == rows.len() { "" } else { "," };
+            let def_json = row.default.map_or_else(
+                || "null".to_owned(),
+                |d| {
+                    format!(
+                        "{{\"median_us\":{:.2},\"p95_us\":{:.2}}}",
+                        d.median_us, d.p95_us
+                    )
+                },
+            );
+            let _ = writeln!(
+                out,
+                "  {{\"dpi\":{},\"scenario\":\"{}\",\"default\":{},\"glass\":{{\"median_us\":{:.2},\"p95_us\":{:.2}}}}}{}",
+                row.dpi, row.scenario, def_json, row.glass.median_us, row.glass.p95_us, sep
+            );
+        }
+        out.push_str("]\n```\n");
+        out
+    }
+
+    fn run_dpi_suite(dpi: u32, rows: &mut Vec<BenchRow>) -> Result<()> {
+        rows.push(bench_ui_compact_settled(dpi)?);
+        rows.push(bench_ui_compact_spectrum(dpi)?);
+        rows.push(bench_ui_media_clock_tick(dpi)?);
+        rows.push(bench_ui_media_full_redraw(dpi)?);
+        rows.push(bench_ui_morphing_frame(dpi)?);
+        rows.push(bench_lens_cpu(
+            dpi,
+            "lens_cpu_compact_cached",
+            LensShape::Compact,
+            false,
+        )?);
+        rows.push(bench_lens_cpu(
+            dpi,
+            "lens_cpu_compact_morph",
+            LensShape::Compact,
+            true,
+        )?);
+        rows.push(bench_lens_cpu(
+            dpi,
+            "lens_cpu_512x128_cached",
+            LensShape::Expanded512,
+            false,
+        )?);
+        rows.push(bench_lens_cpu(
+            dpi,
+            "lens_cpu_512x128_morph",
+            LensShape::Expanded512,
+            true,
+        )?);
+        rows.push(bench_lens_gpu_postprocess(dpi)?);
+        rows.push(bench_lens_gpu_align(dpi)?);
+        Ok(())
+    }
+
+    fn bench_report_path() -> PathBuf {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.ancestors().nth(3).unwrap_or(manifest);
+        if root.file_name().and_then(|n| n.to_str()) == Some("glass-sandbox") {
+            root.parent().unwrap_or(root).join("liquid-glass-bench.md")
+        } else {
+            root.join("artifacts/liquid-glass-bench.md")
+        }
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_liquid_glass_vs_default_frame_times() -> Result<()> {
+        let mut rows = Vec::new();
+        for dpi in DPIS {
+            run_dpi_suite(dpi, &mut rows)?;
+        }
+        let report = format_report(&rows);
+        let path = bench_report_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, report)?;
+        Ok(())
+    }
+}
