@@ -2875,7 +2875,7 @@ impl ClipboardStore {
     }
 }
 
-fn history_io_error(error: std::io::Error) -> VnCoreError {
+fn history_io_error(error: impl std::fmt::Display) -> VnCoreError {
     VnCoreError::Failure(format!("inspect clipboard history file: {error}"))
 }
 
@@ -3580,7 +3580,7 @@ mod tests {
             EntryId([0; 16]),
             String::with_capacity(MAX_BACKFILL_BYTES + 1),
         );
-        assert!(fill.entries.is_empty());
+        assert_eq!(fill.entries, []);
         for _ in 0..=MAX_BACKFILL_ITEMS {
             fill.push(EntryId([1; 16]), String::from("hit"));
         }
@@ -4334,6 +4334,10 @@ mod tests {
 
     #[cfg_attr(miri, ignore)]
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep both encryption passes on one history fixture"
+    )]
     fn encrypt_existing_history_files_preserves_payloads_and_skips_ciphertext() {
         let root = temp_store_root("history_encryption");
         let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
@@ -4394,7 +4398,7 @@ mod tests {
         assert!(store.unlock_personal("123456", true).unwrap().succeeded());
         let private = import_text_entry(&mut store, "private", Some("Personal"));
         let later = clock.utc_ticks() + 2 * TICKS_PER_DAY;
-        assert!(store.purge_expired_at(later).unwrap().is_empty());
+        assert_eq!(store.purge_expired_at(later).unwrap(), []);
         store.set_policy(ClipboardPolicy {
             retention_days: 1,
             ..ClipboardPolicy::default()

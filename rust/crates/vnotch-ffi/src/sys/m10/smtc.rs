@@ -425,6 +425,10 @@ mod winrt_impl {
         ///
         /// # Errors
         /// Returns [`VnCoreError::Failure`] if SMTC manager acquisition or handler binding fails.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "Bind handlers in the manager creation scope"
+        )]
         pub async fn connect(dirty: Arc<SmtcDirtyFlags>) -> Result<Self, VnCoreError> {
             WinRtMtaGuard::ensure_thread()?;
             let manager = SmtcManager::RequestAsync()
@@ -545,6 +549,10 @@ mod winrt_impl {
         }
 
         /// Dispatches a transport command to the matching or current SMTC session with smart fallbacks.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "Keep transport fallback order explicit"
+        )]
         pub async fn dispatch_transport(
             &mut self,
             hint: SessionHint<'_>,
@@ -791,6 +799,10 @@ mod winrt_impl {
             .map_or_default(|s| s.to_string_lossy())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Read timing and metadata from one bound session"
+    )]
     async fn read_single_session(
         bound: &BoundSession,
         current_key: Option<&str>,

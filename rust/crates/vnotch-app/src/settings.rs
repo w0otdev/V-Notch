@@ -1325,6 +1325,10 @@ impl Preferences {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep write variants in one dispatch match"
+    )]
     fn handle_write(
         store: &mut SettingsStoreCore,
         profile: &Path,

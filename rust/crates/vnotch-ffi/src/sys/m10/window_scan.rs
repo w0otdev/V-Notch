@@ -126,6 +126,10 @@ pub struct BrowserChromeResult {
 }
 
 impl BrowserChromeResult {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep URL extraction independent of matching inputs"
+    )]
     fn matching_urls<T>(
         self,
         track: &str,
@@ -445,6 +449,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compare tabs from one browser fixture"
+    )]
     fn only_matching_tab_titles_can_supply_urls() {
         let result = BrowserChromeResult {
             address: "https://youtu.be/aaaaaaaaaaa".into(),

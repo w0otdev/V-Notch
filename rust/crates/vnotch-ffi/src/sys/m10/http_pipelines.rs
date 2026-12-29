@@ -725,6 +725,10 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep command routing with its reconciliation decision"
+    )]
     async fn handle_smtc_command(
         &self,
         adapter: &mut super::smtc::WinRtSmtcAdapter,
@@ -777,6 +781,10 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Use one session snapshot through scoring and selection"
+    )]
     async fn collect_and_reconcile(
         &self,
         adapter: &mut super::smtc::WinRtSmtcAdapter,
@@ -901,6 +909,11 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Publish all fields from one winner and window snapshot"
+    )]
     fn publish_winner(
         &self,
         winner: &SmtcRawSession,
@@ -1006,6 +1019,10 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Compare identity fields against one snapshot lock"
+    )]
     fn session_transition_flags(
         &self,
         winner: &SmtcRawSession,
@@ -1058,6 +1075,10 @@ impl MediaEngineHost {
     }
 
     #[cfg(all(windows, not(miri)))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep ambiguity separate from window and track context"
+    )]
     fn resolve_youtube_video_id(
         &self,
         winner: &SmtcRawSession,
@@ -1347,6 +1368,10 @@ fn window_rank(session: &SmtcRawSession, caption: &str) -> u8 {
 }
 
 #[cfg(all(windows, not(miri)))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep source precedence visible in one decision tree"
+)]
 fn resolve_source(
     session: &SmtcRawSession,
     sessions: &[SmtcRawSession],
@@ -1493,6 +1518,10 @@ fn select_winning_idx(
 }
 
 #[cfg(all(windows, not(miri)))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Update timings under one record borrow"
+)]
 fn update_session_timings(
     rec: &mut ReconcileState,
     sessions: &[SmtcRawSession],
@@ -1563,6 +1592,10 @@ fn age_ticks_secs(now_ticks: i64, then_ticks: i64) -> Option<f64> {
 }
 
 #[cfg(all(windows, not(miri)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep timeline evidence separate from platform and session"
+)]
 fn score_with_state(
     rec: &ReconcileState,
     s: &SmtcRawSession,
@@ -1604,6 +1637,10 @@ fn score_with_state(
 }
 
 #[cfg(all(windows, not(miri)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Borrow parallel session and source slices without copying"
+)]
 fn apply_switch_hysteresis_idx(
     rec: &mut ReconcileState,
     sessions: &[SmtcRawSession],
@@ -1654,6 +1691,10 @@ fn detect_yt_windows(windows: &[VisibleWindowInfo], clean_title: &str) -> (bool,
 }
 
 #[cfg(all(windows, not(miri)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Compare both candidates against one timestamp"
+)]
 fn eval_switch_hold(
     rec: &mut ReconcileState,
     curr: &SmtcRawSession,
@@ -1812,6 +1853,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep both orderings on the same session fixtures"
+    )]
     fn competing_captions_and_music_scores_are_order_independent() {
         let mut song = mk_raw("chrome.exe|3", 0, 200, 0);
         song.source_app_id = "chrome.exe".into();
@@ -1860,7 +1905,7 @@ mod tests {
                 winner.map(|i| sessions[i].source_app_id.as_str()),
                 Some("Spotify.exe")
             );
-            assert!(rec.latest_playing_session_key.is_empty());
+            assert_eq!(rec.latest_playing_session_key, "");
             sessions.reverse();
         }
         for platform in [MediaPlatform::Tidal, MediaPlatform::YouTubeMusic] {
@@ -2041,6 +2086,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verify a sequence of transitions on one media host"
+    )]
     fn switching_winner_sessions_resets_progress_and_stabilizes_selection() {
         let host = MediaEngineHost::new(0, &[]);
         assert!(host.is_ok());
@@ -2094,6 +2143,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Reuse one timing record across timeline updates"
+    )]
     fn single_record_timeline_position_produces_real_advance_and_stall_scores() {
         let mut rec = ReconcileState::default();
         let t0 = 638_700_000_000_000_000_i64;
@@ -2163,6 +2216,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verify pending state through the entire reconciliation"
+    )]
     fn timeline_pending_schedules_reconcile_and_clears_once_duration_or_live_settles()
     -> Result<(), VnCoreError> {
         let host = MediaEngineHost::new(0, b"")?;
@@ -2400,6 +2457,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compare browser and native classifications together"
+    )]
     fn classify_app_id_handles_generic_browser_audio_and_apple_music() {
         let mut chrome = mk_raw("chrome.exe|1", 20, 200, 0);
         chrome.source_app_id = "chrome.exe".into();

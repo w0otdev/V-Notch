@@ -1465,6 +1465,10 @@ enum HistoryCommand {
 }
 
 impl HistoryCommand {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep replies alongside history command variants"
+    )]
     fn run(self, store: &ChatRepoActor) -> Result<Option<HistoryReply>> {
         let result = match self {
             Self::Restore(provider, model) => return restore_chat(store, &provider, &model),
@@ -1479,7 +1483,7 @@ impl HistoryCommand {
                 HistoryReply::Selected(Box::new(chat), before)
             }
             Self::Copy(id, before, tail, ticket) => {
-                return conversation_text(store, &id, before, tail, &ticket)
+                return conversation_text(store, &id, (before, &tail), &ticket)
                     .map(|text| text.map(HistoryReply::Copied));
             }
             Self::Save(chat, trim) => {
@@ -1524,8 +1528,7 @@ fn restore_chat(
 fn conversation_text(
     store: &ChatRepoActor,
     id: &str,
-    before: usize,
-    tail: String,
+    (before, tail): (usize, &str),
     ticket: &std::sync::Weak<()>,
 ) -> Result<Option<String>> {
     if ticket.strong_count() == 0 {
@@ -1554,7 +1557,7 @@ fn conversation_text(
     if before > 0 {
         text.push_str("\n\n");
     }
-    text.push_str(&tail);
+    text.push_str(tail);
     Ok(Some(text))
 }
 
@@ -1606,6 +1609,10 @@ struct HistoryWorker {
 }
 
 impl HistoryWorker {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep history channel setup with thread startup"
+    )]
     fn start(
         profile: PathBuf,
         events: Arc<EventQueue<SpotlightEvent>>,
@@ -1855,6 +1862,10 @@ pub struct Chat {
     pending_error_fade: bool,
 }
 impl Chat {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Initialize the chat state in one struct literal"
+    )]
     pub fn new(hwnd: isize, wake: u32, profile: PathBuf, s: &NotchSettings) -> Self {
         Self {
             queue: Arc::new(EventQueue::new(512, hwnd, wake)),

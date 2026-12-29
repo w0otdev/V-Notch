@@ -1344,6 +1344,10 @@ fn blit_or_blend_region(
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the scratch surface borrowed throughout the copy"
+)]
 fn copy_printed_layer(
     scratch: &mut Scratch,
     req: (&WindowLayer, RECT, bool),
@@ -1523,6 +1527,10 @@ fn spawn_async_print_refresh(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep job lifetime checks with scratch reuse and publication"
+)]
 fn run_async_print_worker(temp: &mut Scratch, job: &AsyncPrintJob) {
     if Arc::strong_count(&job.worker_job) == 1
         || job.queued.elapsed() > Duration::from_millis(500)

@@ -86,7 +86,7 @@ fn git(args: &[&str]) -> Result<String, Box<dyn Error>> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-fn release_delta(en: &ParsedLocale) -> Result<(String, Vec<&str>), Box<dyn Error>> {
+fn track_release_refs() -> Result<(), Box<dyn Error>> {
     for path in git(&[
         "rev-parse",
         "--git-path",
@@ -104,6 +104,11 @@ fn release_delta(en: &ParsedLocale) -> Result<(String, Vec<&str>), Box<dyn Error
             println!("cargo:rerun-if-changed={path}");
         }
     }
+    Ok(())
+}
+
+fn release_delta(en: &ParsedLocale) -> Result<(String, Vec<&str>), Box<dyn Error>> {
+    track_release_refs()?;
     // A tagged release must still display the features it introduces.
     let tags = git(&[
         "tag",

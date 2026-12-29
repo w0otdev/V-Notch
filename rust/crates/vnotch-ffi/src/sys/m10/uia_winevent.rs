@@ -240,14 +240,18 @@ impl StaUiaWorker {
     }
 
     /// Starts the dedicated STA WinEvent/UIA message-pump thread if not already running.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep pump startup under one join lock"
+    )]
     pub fn start(&self, on_caption: std::sync::Arc<dyn Fn(u32, String) + Send + Sync>) {
         #[cfg(all(windows, not(miri)))]
         {
+            static PUMPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
             let mut guard = self.join.lock();
             if guard.as_ref().is_some_and(|thread| !thread.is_finished()) {
                 return;
             }
-            static PUMPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
             let Ok(permit) = PUMPS.try_acquire() else {
                 return;
             };
@@ -328,6 +332,10 @@ impl StaUiaWorker {
 
     /// Dispatches a browser tab activate or navigate-back action onto the STA UIA worker thread.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Pair the action request with its response wait"
+    )]
     pub fn perform_browser_action(&self, action: BrowserTabAction) -> bool {
         #[cfg(all(windows, not(miri)))]
         {
@@ -491,6 +499,10 @@ pub(crate) mod win32_sta {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep STA initialization and teardown together"
+    )]
     pub(crate) fn run_sta_pump(args: StaPumpArgs<'_>) {
         // SAFETY: STA thread initializes COM once, pumps Win32 messages with per-PID hooks,
         // executes queued UIA browser actions on-thread, and symmetrically unhooks + uninitializes COM.
@@ -532,6 +544,10 @@ pub(crate) mod win32_sta {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep mutable hook and message borrows distinct from shared state"
+    )]
     unsafe fn pump_sta_messages(
         msg: &mut MSG,
         filter: &Arc<WinEventCaptionFilter>,

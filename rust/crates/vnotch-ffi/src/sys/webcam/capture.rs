@@ -341,6 +341,10 @@ impl WebcamCaptureEngine {
     ///
     /// # Errors
     /// Returns `VnCoreError::Failure` if the background capture initialization thread cannot spawn.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Pair generation setup with startup failure handling"
+    )]
     pub fn start(self: &Arc<Self>, cfg: CaptureStartConfig) -> Result<u64, VnCoreError> {
         let max_w = if cfg.max_preview_width == 0 {
             DEFAULT_PREVIEW_MAX_WIDTH
@@ -787,6 +791,10 @@ impl WebcamCaptureEngine {
         Ok(Some(reader))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Transfer the permit alongside borrowed capture resources"
+    )]
     fn attach_reader(
         self: &Arc<Self>,
         params: &OpenParams<'_>,
@@ -885,7 +893,12 @@ impl WebcamCaptureEngine {
         self.surface_busy.store(false, Ordering::Release);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep GPU and CPU fallback under one frame lifetime"
+    )]
     fn process_acquired_frame(&self, frame: &MediaFrameReference, generation: u64, now_ns: u64) {
+        static COPY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let Ok(video) = frame.VideoMediaFrame() else {
             return;
         };
@@ -909,7 +922,6 @@ impl WebcamCaptureEngine {
                 GpuSubmitOutcome::FallbackCpu => {}
             }
         }
-        static COPY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let Ok(_copy) = COPY_SLOTS.try_acquire() else {
             return;
         };
@@ -1264,6 +1276,10 @@ fn find_color_source(capture: &MediaCapture) -> Option<MediaFrameSource> {
         })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Select format and reader for the same capture"
+)]
 fn create_preview_reader(
     capture: &MediaCapture,
     color_source: &MediaFrameSource,

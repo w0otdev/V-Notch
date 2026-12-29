@@ -141,6 +141,10 @@ impl NotificationInner {
             .then_some(listener)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Hold the poll permit through notification publication"
+    )]
     async fn poll_winrt_notifications(&self) {
         static POLL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let Ok(_permit) = POLL.try_acquire() else {

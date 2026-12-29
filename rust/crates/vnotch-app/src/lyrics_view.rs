@@ -951,6 +951,11 @@ impl Line {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Borrow paint inputs for one pass over the karaoke mask"
+    )]
     fn paint(
         &mut self,
         target: &mut Target<'_>,
@@ -1003,12 +1008,16 @@ impl Line {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pass displacement independently of the opacity mask"
+)]
 fn gradient(
     target: &mut Target<'_>,
     label: &Label,
     (y, ink): (f64, [u8; 3]),
     opacity: &[f64],
-    mut lift: impl FnMut(f64) -> f64,
+    mut column_offset: impl FnMut(f64) -> f64,
 ) -> Result<()> {
     if label.width == 0 {
         return Ok(());
@@ -1020,7 +1029,7 @@ fn gradient(
         let Ok(x) = u32::try_from(left + i32::try_from(col)?) else {
             continue;
         };
-        let shifted = top_px - lift(f64::from(u32::try_from(col)?)) * target.scale;
+        let shifted = top_px - column_offset(f64::from(u32::try_from(col)?)) * target.scale;
         let top = round_to_i32_ties_even(shifted.floor());
         let fraction = shifted - shifted.floor();
         let mut prior = 0.0;

@@ -1708,6 +1708,10 @@ impl Lyrics {
         self.fading.is_some() || hiding || active
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Sample lyric transitions at one timestamp"
+    )]
     pub fn sample(&mut self, position: i64, now: f64) {
         self.now = now;
         self.position = position;
@@ -1788,6 +1792,10 @@ impl Lyrics {
         self.row_pose(outgoing, LINE_HEIGHT, 0.0)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep incoming and outgoing row equations together"
+    )]
     pub(super) fn row_pose(&self, outgoing: bool, distance: f64, row: f64) -> (f64, f64) {
         if self.reduced {
             return (f64::from(!outgoing), 0.0);

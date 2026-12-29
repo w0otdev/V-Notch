@@ -361,6 +361,10 @@ fn run_round_robin(
     LocalWalkOutcome { items, partial }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Check deadlines alongside volume queue mutations"
+)]
 fn step_volume_queue(
     queue: &mut VecDeque<(String, usize)>,
     ctx: &WalkTurnCtx<'_>,
@@ -462,6 +466,10 @@ impl Drop for FindGuard {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the search handle and callback in one enumeration"
+)]
 fn enumerate_directory(
     dir: &str,
     cancelled: &AtomicBool,
@@ -645,9 +653,12 @@ mod tests {
     fn cancelled_enumeration_never_yields_a_publishable_directory() {
         let stopped = AtomicBool::new(true);
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert_eq!(
-            enumerate_directory(".", &stopped, deadline, |_| panic!("cancelled walk")),
-            Some(false)
-        );
+        let mut called = false;
+        let result = enumerate_directory(".", &stopped, deadline, |_| {
+            called = true;
+            false
+        });
+        assert_eq!(result, Some(false));
+        assert!(!called);
     }
 }

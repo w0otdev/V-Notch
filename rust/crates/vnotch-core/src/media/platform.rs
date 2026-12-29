@@ -437,20 +437,18 @@ pub fn classify_app_id(app_id: &str) -> AppIdClassification {
             set_running: false,
         };
     }
-    if is_youtube_music_app(app_id) {
+    let known = if is_youtube_music_app(app_id) {
+        Some(MediaPlatform::YouTubeMusic)
+    } else {
+        APP_ID_PLATFORM_TABLE
+            .iter()
+            .find(|(tok, _)| contains_icase(app_id, tok))
+            .map(|(_, platform)| *platform)
+    };
+    if let Some(platform) = known {
         return AppIdClassification {
-            platform: MediaPlatform::YouTubeMusic,
-            is_spotify_playing: false,
-            set_running: true,
-        };
-    }
-    if let Some((_, plat)) = APP_ID_PLATFORM_TABLE
-        .iter()
-        .find(|(tok, _)| contains_icase(app_id, tok))
-    {
-        return AppIdClassification {
-            platform: *plat,
-            is_spotify_playing: *plat == MediaPlatform::Spotify,
+            platform,
+            is_spotify_playing: platform == MediaPlatform::Spotify,
             set_running: true,
         };
     }

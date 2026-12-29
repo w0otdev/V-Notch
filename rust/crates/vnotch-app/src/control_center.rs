@@ -920,6 +920,10 @@ impl Drag {
         updated.join(",")
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Update constraints and anchor within one drag step"
+    )]
     fn drag_to(&mut self, x: f64) -> Option<[f64; 5]> {
         let delta = x - self.anchor;
         if self.entering_menu

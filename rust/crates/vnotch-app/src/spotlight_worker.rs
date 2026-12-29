@@ -64,6 +64,10 @@ pub struct Worker {
     icons: Sender<(u64, String)>,
 }
 impl Worker {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep thread startup with channel ownership"
+    )]
     pub fn start(profile: PathBuf, hwnd: isize, wake: u32) -> Result<Self> {
         let (tx, rx) = bounded(1);
         let inbox = Arc::new(Mutex::new(VecDeque::new()));
@@ -370,6 +374,10 @@ mod tests {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Borrow worker endpoints independently for the thread lifetime"
+)]
 fn run(
     profile: &std::path::Path,
     rx: &Receiver<()>,
@@ -417,11 +425,11 @@ impl SearchSession<'_> {
                 return Ok(Some(command));
             }
             if let Some((generation, request)) = self.active {
-                if self.latest.load(Ordering::Acquire) != generation {
+                if self.latest.load(Ordering::Acquire) == generation {
+                    self.poll(generation, request)?;
+                } else {
                     self.engine.cancel_query_generation(request);
                     self.active = None;
-                } else {
-                    self.poll(generation, request)?;
                 }
             } else if rx.recv().is_err() {
                 return Ok(None);
