@@ -26,10 +26,15 @@ pub(crate) fn coalesce_wheel_delta(hwnd: HWND, msg: &MSG) -> i32 {
     }
     let modifiers = msg.wParam & 0xffff;
     let mut next = MSG::default();
-    // SAFETY: Peeks queued wheel messages for this UI-owned HWND without removing
-    // until confirming the modifier low-word matches `msg`.
-    while unsafe { PeekMessageW(&raw mut next, hwnd, msg.message, msg.message, PM_NOREMOVE) } != 0 {
-        if (next.wParam & 0xffff) != modifiers {
+    // Bound a burst so input and frame deadlines get a turn. Moving from a
+    // list to the header changes who handles the wheel, even on the same HWND.
+    for _ in 0..32 {
+        // SAFETY: Inspect the next wheel event for this UI-owned HWND before removing it.
+        if unsafe { PeekMessageW(&raw mut next, hwnd, msg.message, msg.message, PM_NOREMOVE) } == 0
+            || next.message != msg.message
+            || next.lParam != msg.lParam
+            || (next.wParam & 0xffff) != modifiers
+        {
             break;
         }
         // SAFETY: Removes the exact matching wheel message inspected directly above.
@@ -110,14 +115,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_IBEAM, IDC_SIZEWE, IDC_WAIT, LoadCursorW, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SPI_SETWORKAREA, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOMOVE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WINDOWPOS,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_IME_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOWPOS, WM_APP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_IME_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -190,12 +194,46 @@ fn calendar_wheel_hit((x, y): (f64, f64), island: bool) -> bool {
     (78.0..223.0).contains(&x) && (33.0 + top..143.0 + top).contains(&y)
 }
 
+#[derive(Clone, Copy)]
+enum WheelScrollOwner {
+    None,
+    Mixer,
+    TraySearch,
+    TrayContent,
+}
+
+fn allow_wheel_page_flip(
+    view: &MainView,
+    point: (f64, f64),
+    owner: WheelScrollOwner,
+    (delta, now): (i16, f64),
+) -> bool {
+    let top = if view.island { 8.0 } else { 0.0 };
+    let y = point.1 - top;
+    match owner {
+        WheelScrollOwner::None => true,
+        WheelScrollOwner::Mixer => {
+            !view.mixer.dragging()
+                && (y < 44.0
+                    || (view.mixer.menu.is_none() && !view.mixer.can_scroll_list(delta, now)))
+        }
+        WheelScrollOwner::TraySearch => matches!(
+            view.tray.overlay,
+            crate::tray::Overlay::None | crate::tray::Overlay::Menu(..)
+        ),
+        WheelScrollOwner::TrayContent => false,
+    }
+}
+
 fn route_wheel_input(
     view: &mut MainView,
     (point, delta): ((f64, f64), i16),
     (now, reduced): (f64, bool),
     allow_page_flip: bool,
 ) -> (Option<bool>, bool) {
+    if view.running() || view.navigation.pressed() || view.controls.pressed() {
+        return (Some(false), false);
+    }
     if view.target() == NotchView::Media
         && !view.playback.lyrics.active()
         && view.visible_widget() == "calendar"
@@ -324,6 +362,37 @@ mod tests {
             assert_ne!(DestroyWindow(hwnd), 0);
         }
         Ok(())
+    }
+
+    #[test]
+    fn layered_presents_retry_a_resize_and_use_the_current_frame_bounds() -> Result<()> {
+        let surface = Surface::allocate_surface((), SIZE { cx: 64, cy: 48 }, 96)?;
+        let position = POINT { x: 40, y: 60 };
+        assert!(surface.show_at(null_mut(), position, 255).is_err());
+        assert!(surface.resized.get());
+
+        let hwnd = power_win32::create(null_mut(), position, w!("VNotchPresentTest"), w!(""))?;
+        let result = (|| -> Result<()> {
+            for alpha in [255, 128, 0, 255] {
+                surface.show_at(hwnd, position, alpha)?;
+                assert!(!surface.resized.get());
+                let bounds = settings_win32::bounds(hwnd)?;
+                assert_eq!((bounds.left, bounds.top), (position.x, position.y));
+                assert_eq!(bounds.right - bounds.left, surface.size.cx);
+                assert_eq!(bounds.bottom - bounds.top, surface.size.cy);
+
+                // The translation popup reuses a larger bitmap as it animates.
+                let frame = SIZE { cx: 32, cy: 24 };
+                surface.show_frame_at(hwnd, (position, frame), 255)?;
+                let bounds = settings_win32::bounds(hwnd)?;
+                assert_eq!(bounds.right - bounds.left, frame.cx);
+                assert_eq!(bounds.bottom - bounds.top, frame.cy);
+            }
+            Ok(())
+        })();
+        // SAFETY: This thread created and owns the hidden layered window.
+        unsafe { DestroyWindow(hwnd) };
+        result
     }
 
     #[test]
@@ -894,6 +963,50 @@ mod tests {
                 .iter()
                 .any(|p| p.exact_names.iter().any(|n| n == "spotlight-chats.enc.tmp"))
         );
+        let first_id = crate::translation_models::catalog()
+            .next()
+            .map_or("", |model| model.id);
+        assert!(!first_id.is_empty());
+        assert!(policies.iter().any(|p| {
+            p.root
+                .ends_with(&format!(r"NativePreview\Models\{first_id}"))
+                && p.exact_names
+                    .iter()
+                    .any(|n| n == "verified.txt.install.part")
+                && p.exact_names.iter().any(|n| n.ends_with(".install.part"))
+        }));
+    }
+
+    #[test]
+    fn silent_install_exit_code_matches_only_target_job_completion() {
+        use vnotch_rust::sys::app_session::AppSessionEvent;
+        let events = [
+            AppSessionEvent::PrewarmCompleted { language: None },
+            AppSessionEvent::InstallFinished {
+                job_id: 1,
+                succeeded: false,
+                outcome: None,
+                error: Some("other".into()),
+            },
+            AppSessionEvent::InstallFinished {
+                job_id: 2,
+                succeeded: true,
+                outcome: None,
+                error: None,
+            },
+        ];
+        assert_eq!(silent_install_exit_code(&events, 3), None);
+        assert_eq!(silent_install_exit_code(&events, 1), Some(1));
+        assert_eq!(silent_install_exit_code(&events, 2), Some(0));
+    }
+
+    #[test]
+    fn hover_due_stays_armed_while_transition_is_running() {
+        let mut due = Some((false, 500.0));
+        assert_eq!(take_ready_hover_due(&mut due, true), None);
+        assert_eq!(due, Some((false, 500.0)));
+        assert_eq!(take_ready_hover_due(&mut due, false), Some((false, 500.0)));
+        assert_eq!(due, None);
     }
 
     #[test]
@@ -1468,6 +1581,94 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn header_wheel_navigates_above_device_and_tray_menus() -> Result<()> {
+        let mut view = MainView::new(Layout {
+            island: true,
+            widget: true,
+        })?;
+        view.mixer.update(crate::compare::sample_mixer(), -1000.0);
+        view.mixer.press((522.0, 85.0), 0.0);
+        assert!(view.mixer.menu.is_some());
+        let id = crate::compare::sample_cards().page.cards[0].entry.id;
+        view.tray.overlay = crate::tray::Overlay::Menu(id, 40.0, 120.0);
+        for owner in [WheelScrollOwner::Mixer, WheelScrollOwner::TraySearch] {
+            assert!(allow_wheel_page_flip(
+                &view,
+                (0.0, 28.0),
+                owner,
+                (-120, 500.0)
+            ));
+        }
+        for owner in [WheelScrollOwner::Mixer, WheelScrollOwner::TrayContent] {
+            assert!(!allow_wheel_page_flip(
+                &view,
+                (0.0, 120.0),
+                owner,
+                (-120, 500.0)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_page_flip_works_on_mixer_header_and_tray_search_bar_but_scrolls_content() -> Result<()>
+    {
+        let mut notch = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        let mut island = MainView::new(Layout {
+            island: true,
+            widget: true,
+        })?;
+        let flip = |view: &MainView, y, owner, delta| {
+            allow_wheel_page_flip(view, (0.0, y), owner, (delta, 1000.0))
+        };
+        let tray = WheelScrollOwner::TrayContent;
+        assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, -120));
+        assert!(!flip(&notch, 110.0, tray, -120));
+        notch.tray.data.page.cards.resize(1, Default::default());
+        assert!(!flip(&notch, 110.0, tray, 120));
+        assert!(!flip(&notch, 20.0, tray, -120));
+        assert!(flip(&notch, 20.0, WheelScrollOwner::TraySearch, -120));
+        let mut snapshot = crate::compare::sample_mixer();
+        for pid in 3..=12 {
+            let mut app = snapshot.sessions[0].clone();
+            app.process_id = pid;
+            snapshot.sessions.push(app);
+        }
+        notch.mixer.update(snapshot, 0.0);
+        for view in [&mut notch, &mut island] {
+            view.tray.data.page.cards.resize(6, Default::default());
+        }
+        for (view, y, owner, expected) in [
+            (&notch, 20.0, WheelScrollOwner::Mixer, true),
+            (&notch, 60.0, WheelScrollOwner::Mixer, false),
+            (&notch, 20.0, WheelScrollOwner::TraySearch, true),
+            (&notch, 56.0, tray, false),
+            (&notch, 110.0, tray, false),
+            (&island, 28.0, WheelScrollOwner::TraySearch, true),
+            (&island, 74.0, tray, false),
+            (&island, 82.0, tray, false),
+        ] {
+            assert_eq!(flip(view, y, owner, -120), expected);
+        }
+        assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, 120));
+        assert!(!flip(&island, 110.0, tray, 120));
+        notch.mixer.set_reduced(true);
+        assert!(notch.mixer.scroll_by(5000.0, 1000.0));
+        assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, -120));
+        assert!(!flip(&notch, 60.0, WheelScrollOwner::Mixer, 120));
+        notch.tray.set_motion_mode(true);
+        notch.tray.scroll_clamped((56.0, 150.0), 1500.0, 1000.0);
+        assert!(!flip(&notch, 56.0, tray, 120));
+        notch.tray.scroll_clamped((110.0, 5000.0), 0.0, 1000.0);
+        assert!(!flip(&notch, 110.0, tray, -120));
+        assert!(!flip(&notch, 110.0, tray, 120));
+        Ok(())
+    }
+
     fn sync_test_worker(
         slot: &mut Option<usize>,
         view: &MainView,
@@ -1626,7 +1827,100 @@ mod tests {
             has_text_alpha |= px[3] > 235;
         }
         assert!(has_aa_corner && has_text_alpha);
+        assert!(tip.font.is_some());
+        // Switching directly to another hovered target keeps the cached DirectWrite font warm.
+        tip.hover(
+            Some((2, "Other tooltip".into(), POINT { x: 410, y: 120 })),
+            200.0,
+        );
+        assert!(tip.font.is_some());
+        // Ending hover via hide_now() releases the cached font immediately.
+        tip.hide_now();
+        assert!(tip.font.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn surface_dirty_row_hygiene_skips_zero_tail_and_resizes_tiers_cleanly() -> Result<()> {
+        let surface = Surface::allocate_surface((), SIZE { cx: 16, cy: 12 }, 96)?;
+        assert_eq!(surface.written_bottom.get(), 0);
+        assert!(surface.resized.get());
+        let mut image = image::RgbaImage::new(16, 12);
+        for x in 0..8 {
+            image.put_pixel(x, 2, image::Rgba([10, 20, 30, 255]));
+        }
+        let full = crate::clock::Clip {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 12,
+        };
+        surface.upload_pixels(&image, full)?;
+        // Untouched all-zero rows 3..12 were never dirtied in the fresh zeroed DIB.
+        assert_eq!(surface.written_bottom.get(), 3);
+        // SAFETY: The surface owns a 16-pixel-wide, top-down 32-bpp bitmap.
+        let pixel = || unsafe { surface.pixels.add(2 * 16 * 4).cast::<[u8; 4]>().read() };
+        assert_eq!(pixel(), [30, 20, 10, 255]);
+        // Clearing row 2 overwrites previously written rows 0..3 cleanly.
+        for x in 0..8 {
+            image.put_pixel(x, 2, image::Rgba([0, 0, 0, 0]));
+        }
+        surface.upload_pixels(&image, full)?;
+        assert_eq!(pixel(), [0; 4]);
+        // Two-tier height calculation preserves compact vs expanded bounds across DPIs.
+        for dpi in [96_u32, 120, 144] {
+            let scale = f64::from(dpi) / 96.0;
+            let full_cy = round_to_i32_ties_even(f64::from(crate::render::HEIGHT) * scale);
+            let compact_cy = compact_dib_height(scale, full_cy);
+            assert!(compact_cy > 0 && compact_cy < full_cy);
+            let compact_frame = Frame {
+                height: 36.0,
+                ..Default::default()
+            };
+            assert!(frame_dib_bottom(&compact_frame, true, scale, full_cy) <= compact_cy);
+            let expanded_frame = Frame {
+                height: 220.0,
+                ..Default::default()
+            };
+            assert!(frame_dib_bottom(&expanded_frame, false, scale, full_cy) > compact_cy);
+        }
+        // Verify settled compact shrinks DIB back from full_cy even when dirty clip includes
+        // a tall previous-frame outline (e.g. final frame after startup greeting or collapse).
+        let hwnd = power_win32::create(
+            null_mut(),
+            POINT::default(),
+            w!("VNotchDibTierTest"),
+            w!(""),
+        )?;
+        let res = (|| -> Result<()> {
+            let mut main_surface = Surface::new(hwnd, false)?;
+            let view = MainView::new(Layout {
+                island: false,
+                widget: true,
+            })?;
+            let full_cy = i32::try_from(main_surface.renderer.surface.height())?;
+            let compact_cy = compact_dib_height(main_surface.scale, full_cy);
+            assert_eq!(main_surface.size.cy, compact_cy);
+            // Tall greeting promotes to full_cy.
+            let greeting_frame = Frame {
+                height: 147.0,
+                ..Default::default()
+            };
+            main_surface.sync_dib_tier((&greeting_frame, &view), true)?;
+            assert_eq!(main_surface.size.cy, full_cy);
+            // Settled compact frame shrinks back to compact_cy immediately.
+            let compact_frame = Frame {
+                height: 32.0,
+                ..Default::default()
+            };
+            main_surface.sync_dib_tier((&compact_frame, &view), false)?;
+            assert_eq!(main_surface.size.cy, compact_cy);
+            assert!(main_surface.resized.get());
+            Ok(())
+        })();
+        // SAFETY: Test owns this hidden popup HWND on the current thread.
+        unsafe { DestroyWindow(hwnd) };
+        res
     }
 
     #[test]
@@ -1694,10 +1988,20 @@ mod tests {
         unsafe {
             assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(120, 0), 0), 0);
             assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(-60, 0), 0), 0);
-            assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(120, 0x0008), 0), 0);
+            assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(-120, 0), 1), 0);
+            assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(120, 0x0008), 1), 0);
         }
         assert_eq!(coalesce_wheel_delta(hwnd, &first), 180);
         let mut next = MSG::default();
+        // SAFETY: The wheel event at the new pointer position belongs to this test HWND.
+        unsafe {
+            assert_ne!(
+                PeekMessageW(&raw mut next, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE),
+                0
+            );
+        }
+        assert_eq!(next.lParam, 1);
+        assert_eq!(coalesce_wheel_delta(hwnd, &next), -120);
         // SAFETY: Reads back the mismatched-modifier message left in the queue and destroys HWND.
         unsafe {
             assert_ne!(
@@ -1733,6 +2037,60 @@ mod tests {
             swizzle_rgba_to_bgra_scalar(&src, &mut expected);
             assert_eq!(actual, expected, "mismatch for length {len}");
         }
+    }
+
+    fn assert_swizzle_mirrored(src: &[[u8; 4]], w: usize, h: usize) {
+        let mut mir = vec![[0_u8; 4]; w * h];
+        let partial = crate::clock::Clip {
+            left: 3,
+            top: 1,
+            right: 19,
+            bottom: 6,
+        };
+        let (ml, mr) = (
+            u32::try_from(w).unwrap() - partial.right,
+            u32::try_from(w).unwrap() - partial.left,
+        );
+        let _ = swizzle_dirty_rows((src, &mut mir), (w, 0, true), (partial, ml, mr));
+        for row in partial.top..partial.bottom {
+            let off = row as usize * w;
+            let mut row_exp = vec![[0_u8; 4]; (partial.right - partial.left) as usize];
+            swizzle_rgba_to_bgra_scalar(
+                &src[off + partial.left as usize..off + partial.right as usize],
+                &mut row_exp,
+            );
+            row_exp.reverse();
+            assert_eq!(mir[off + ml as usize..off + mr as usize], row_exp);
+        }
+    }
+
+    #[test]
+    fn swizzle_dirty_rows_contiguous_partial_and_mirrored_match_scalar() {
+        let (w, h) = (24_usize, 10_usize);
+        let mut src = vec![[0_u8; 4]; w * h];
+        for row in 0..7 {
+            for col in 0..w {
+                let v = u8::try_from((row * 29 + col * 7) % 251 + 1).unwrap();
+                src[row * w + col] = [v, v.wrapping_add(11), v.wrapping_add(37), 255];
+            }
+        }
+        let mut dst = vec![[0_u8; 4]; w * h];
+        let full = crate::clock::Clip {
+            left: 0,
+            top: 0,
+            right: u32::try_from(w).unwrap(),
+            bottom: u32::try_from(h).unwrap(),
+        };
+        let written = swizzle_dirty_rows((&src, &mut dst), (w, 0, false), (full, 0, full.right));
+        assert_eq!(written, 7);
+        let hot = crate::clock::Clip { bottom: 7, ..full };
+        let written2 =
+            swizzle_dirty_rows((&src, &mut dst), (w, written, false), (hot, 0, full.right));
+        assert_eq!(written2, 7);
+        let mut expected = vec![[0_u8; 4]; w * h];
+        swizzle_rgba_to_bgra_scalar(&src, &mut expected);
+        assert_eq!(dst, expected);
+        assert_swizzle_mirrored(&src, w, h);
     }
 
     #[test]
@@ -1886,6 +2244,62 @@ mod tests {
     fn clicking_rendered_media_transport_buttons_fires_commands() -> Result<()> {
         assert_media_transport_clicks(false)?;
         assert_media_transport_clicks(true)
+    }
+
+    #[test]
+    fn deferred_startup_stages_advance_sequentially_and_ignore_stale_messages() {
+        let mut state = DeferredStartup::Stage(0);
+        assert_eq!(state.expected_stage(1), None);
+        for expected in 0..DEFERRED_STARTUP_STAGES {
+            assert_eq!(state.expected_stage(usize::from(expected)), Some(expected));
+            assert_eq!(
+                state.expected_stage(usize::from(expected) + 1),
+                None,
+                "stale or future stage must not execute out of order"
+            );
+            state = DeferredStartup::next_after(expected);
+        }
+        assert_eq!(state, DeferredStartup::Ready);
+        assert_eq!(state.expected_stage(0), None);
+    }
+
+    #[test]
+    fn expired_post_startup_trim_never_clamps_greeting_clock_to_1ms() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("VNotch-TrimSpin-{}", std::process::id()));
+        let (preferences, _) = crate::settings::Preferences::open_at(&root.join("settings.json"))?;
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.settings.auto_animation_fps = true;
+        let hwnd = power_win32::create(null_mut(), POINT::default(), w!("VNotchTrimSpin"), w!(""))?;
+        let res = (|| -> Result<()> {
+            let mut host = create_preview(hwnd, view, preferences, true)?;
+            host.clock.refresh = 144;
+            host.startup = Some(Startup::new(&host.view.settings)?);
+            host.post_startup_trim_at = Some(Instant::now() - Duration::from_millis(50));
+            host.frame_start = Instant::now();
+            host.schedule(100.0);
+            assert_eq!(
+                host.clock.scheduled_period(),
+                host.clock.animation_period(&host.view.settings)
+            );
+            assert!(host.clock.scheduled_period() > Duration::from_millis(5));
+            assert!(host.tick(100.0, 0)?);
+            assert!(
+                host.post_startup_trim_at
+                    .is_some_and(|due| due > host.frame_start)
+            );
+            host.startup = None;
+            host.post_startup_trim_at = Some(Instant::now() - Duration::from_millis(50));
+            let _ = host.tick(7000.0, 0)?;
+            assert!(host.post_startup_trim_at.is_none());
+            Ok(())
+        })();
+        // SAFETY: This hidden test window belongs to the calling thread.
+        unsafe { DestroyWindow(hwnd) };
+        let _ = std::fs::remove_dir_all(root);
+        res
     }
 }
 
@@ -2278,9 +2692,26 @@ struct Surface<R = Renderer> {
     previous: HBITMAP,
     pixels: *mut u8,
     size: SIZE,
-    damage: RECT,
+    written_bottom: Cell<u32>,
+    resized: Cell<bool>,
     mirror_x: bool,
     scale: f64,
+}
+
+#[inline]
+fn row_is_zero(row: &[[u8; 4]]) -> bool {
+    row.iter().all(|px| *px == [0; 4])
+}
+
+fn compact_dib_height(scale: f64, full_cy: i32) -> i32 {
+    round_to_i32_ties_even((128.0 * scale).ceil()).clamp(1, full_cy)
+}
+
+fn frame_dib_bottom(frame: &Frame, island: bool, scale: f64, full_cy: i32) -> i32 {
+    let top = if island { 8.0 } else { 0.0 };
+    // Covers island inset, frame height, bounce stretch, and max glass/plain shadow spread.
+    let dip_bottom = top + frame.height + 48.0;
+    round_to_i32_ties_even((dip_bottom * scale).ceil()).clamp(1, full_cy)
 }
 
 fn swizzle_rgba_to_bgra_scalar(src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
@@ -2384,6 +2815,75 @@ fn swizzle_padded_surface(image: &image::RgbaImage, dst_px: &mut [[u8; 4]], cap_
     dst_px[h * cap_w..].fill([0; 4]);
 }
 
+fn top_down_dib_info(width: i32, height: i32) -> Result<BITMAPINFO> {
+    Ok(BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: u32::try_from(size_of::<BITMAPINFOHEADER>())?,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+fn swizzle_full_width_rows(
+    (source, dest): (&[[u8; 4]], &mut [[u8; 4]]),
+    (width, prev_written): (usize, u32),
+    clip: super::clock::Clip,
+) -> u32 {
+    if clip.top >= clip.bottom {
+        return prev_written;
+    }
+    let hot_end = clip.bottom.min(prev_written);
+    let mut next_written = prev_written;
+    if clip.top < hot_end {
+        let start = clip.top as usize * width;
+        let end = hot_end as usize * width;
+        swizzle_rgba_to_bgra_row(&source[start..end], &mut dest[start..end]);
+    }
+    for row in hot_end.max(clip.top)..clip.bottom {
+        let start = row as usize * width;
+        let end = start + width;
+        if row_is_zero(&source[start..end]) {
+            continue;
+        }
+        swizzle_rgba_to_bgra_row(&source[start..end], &mut dest[start..end]);
+        next_written = next_written.max(row + 1);
+    }
+    next_written
+}
+
+fn swizzle_dirty_rows(
+    (source, dest): (&[[u8; 4]], &mut [[u8; 4]]),
+    (width, prev_written, mirror_x): (usize, u32, bool),
+    (clip, left, right): (super::clock::Clip, u32, u32),
+) -> u32 {
+    if !mirror_x && clip.left == 0 && clip.right as usize == width {
+        return swizzle_full_width_rows((source, dest), (width, prev_written), clip);
+    }
+    let mut next_written = prev_written;
+    for row in clip.top..clip.bottom {
+        let offset = row as usize * width;
+        let range = offset + clip.left as usize..offset + clip.right as usize;
+        // CreateDIBSection starts 100% zero-initialized by Win32; skip writing
+        // untouched all-zero bottom rows so cold DIB pages stay unfaulted.
+        if row >= prev_written && row_is_zero(&source[range.clone()]) {
+            continue;
+        }
+        let dst_row = &mut dest[offset + left as usize..offset + right as usize];
+        swizzle_rgba_to_bgra_row(&source[range], dst_row);
+        if mirror_x {
+            dst_row.reverse();
+        }
+        next_written = next_written.max(row + 1);
+    }
+    next_written
+}
+
 impl Surface {
     fn new(hwnd: HWND, island: bool) -> Result<Self> {
         // SAFETY: The calling message loop owns this live window.
@@ -2392,9 +2892,11 @@ impl Surface {
             return Err(io::Error::last_os_error().into());
         }
         let renderer = Renderer::new(dpi, island)?;
+        let scale = f64::from(dpi) / 96.0;
+        let full_cy = i32::try_from(renderer.surface.height())?;
         let size = SIZE {
             cx: i32::try_from(renderer.surface.width())?,
-            cy: i32::try_from(renderer.surface.height())?,
+            cy: compact_dib_height(scale, full_cy),
         };
         Self::allocate_surface(renderer, size, dpi)
     }
@@ -2402,18 +2904,7 @@ impl Surface {
 
 impl<R> Surface<R> {
     fn allocate_surface(renderer: R, size: SIZE, dpi: u32) -> Result<Self> {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>())?,
-                biWidth: size.cx,
-                biHeight: -size.cy,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = top_down_dib_info(size.cx, size.cy)?;
         let mut surface = Self {
             renderer,
             dc: null_mut(),
@@ -2421,7 +2912,8 @@ impl<R> Surface<R> {
             previous: null_mut(),
             pixels: null_mut(),
             size,
-            damage: RECT::default(),
+            written_bottom: Cell::new(0),
+            resized: Cell::new(true),
             mirror_x: false,
             scale: f64::from(dpi) / 96.0,
         };
@@ -2457,47 +2949,50 @@ impl<R> Surface<R> {
         get: impl FnOnce(&R) -> (&image::RgbaImage, super::clock::Clip),
     ) -> Result<()> {
         let (image, clip) = get(&self.renderer);
-        self.damage = self.upload_pixels(image, clip)?;
-        Ok(())
+        self.upload_pixels(image, clip)
     }
 
-    fn upload_pixels(&self, image: &image::RgbaImage, clip: super::clock::Clip) -> Result<RECT> {
+    fn upload_pixels(&self, image: &image::RgbaImage, clip: super::clock::Clip) -> Result<()> {
         if i32::try_from(image.width())? != self.size.cx
             || i32::try_from(image.height())? != self.size.cy
         {
             return Err("Layered surface size mismatch".into());
         }
-        let (left, right) = if self.mirror_x {
-            (image.width() - clip.right, image.width() - clip.left)
-        } else {
-            (clip.left, clip.right)
-        };
-        let damage = RECT {
-            left: i32::try_from(left)?,
-            top: i32::try_from(clip.top)?,
-            right: i32::try_from(right)?,
-            bottom: i32::try_from(clip.bottom)?,
-        };
-        let pixels = image.as_raw();
-        // SAFETY: allocate created a top-down, 32-bpp DIB with exactly these
-        // dimensions. Only the UI thread writes to it, before presenting it.
-        let dib = unsafe { std::slice::from_raw_parts_mut(self.pixels, pixels.len()) };
-        let width = image.width() as usize;
-        let (source, _) = pixels.as_chunks::<4>();
-        let (dest, _) = dib.as_chunks_mut::<4>();
-        for row in clip.top..clip.bottom {
-            let offset = row as usize * width;
-            let range = offset + clip.left as usize..offset + clip.right as usize;
-            let pixels = &mut dest[offset + left as usize..offset + right as usize];
-            swizzle_rgba_to_bgra_row(&source[range], pixels);
-            if self.mirror_x {
-                pixels.reverse();
-            }
-        }
-        Ok(damage)
+        self.upload_rows(image, clip)
     }
 
-    fn upload_subrect(&self, image: &image::RgbaImage) -> Result<RECT> {
+    fn upload_rows(&self, image: &image::RgbaImage, clip: super::clock::Clip) -> Result<()> {
+        let dib_h = u32::try_from(self.size.cy)?;
+        let clamped = super::clock::Clip {
+            top: clip.top.min(dib_h),
+            bottom: clip.bottom.min(dib_h),
+            ..clip
+        };
+        let (left, right) = if self.mirror_x {
+            (image.width() - clamped.right, image.width() - clamped.left)
+        } else {
+            (clamped.left, clamped.right)
+        };
+        let width = image.width() as usize;
+        let dib_bytes = width
+            .checked_mul(usize::try_from(self.size.cy)?)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("Layered surface byte overflow")?;
+        // SAFETY: allocate created a top-down, 32-bpp DIB of `self.size` pixels.
+        // Only the UI thread writes to it, before presenting it.
+        let dib = unsafe { std::slice::from_raw_parts_mut(self.pixels, dib_bytes) };
+        let (source, _) = image.as_raw().as_chunks::<4>();
+        let (dest, _) = dib.as_chunks_mut::<4>();
+        let next_written = swizzle_dirty_rows(
+            (source, dest),
+            (width, self.written_bottom.get(), self.mirror_x),
+            (clamped, left, right),
+        );
+        self.written_bottom.set(next_written);
+        Ok(())
+    }
+
+    fn upload_subrect(&self, image: &image::RgbaImage) -> Result<()> {
         let img_w = i32::try_from(image.width())?;
         let img_h = i32::try_from(image.height())?;
         if img_w > self.size.cx || img_h > self.size.cy {
@@ -2521,45 +3016,140 @@ impl<R> Surface<R> {
         // only the UI thread writes to it before presenting.
         let dib = unsafe { std::slice::from_raw_parts_mut(self.pixels, bytes) };
         swizzle_padded_surface(image, dib.as_chunks_mut::<4>().0, cap_w);
-        Ok(RECT {
-            left: 0,
-            top: 0,
-            right: self.size.cx,
-            bottom: self.size.cy,
-        })
+        self.written_bottom.set(u32::try_from(self.size.cy)?);
+        Ok(())
     }
 
     fn show_at(&self, hwnd: HWND, position: POINT, opacity: u8) -> Result<()> {
+        self.show_frame_at(hwnd, (position, self.size), opacity)
+    }
+
+    fn show_frame_at(
+        &self,
+        hwnd: HWND,
+        (position, size): (POINT, SIZE),
+        opacity: u8,
+    ) -> Result<()> {
         let blend = BLENDFUNCTION {
             SourceConstantAlpha: opacity,
             AlphaFormat: AC_SRC_ALPHA.to_le_bytes()[0],
             ..Default::default()
         };
         let origin = POINT::default();
-        let info = UPDATELAYEREDWINDOWINFO {
-            cbSize: u32::try_from(size_of::<UPDATELAYEREDWINDOWINFO>())?,
-            pptDst: &raw const position,
-            psize: &raw const self.size,
-            hdcSrc: self.dc,
-            pptSrc: &raw const origin,
-            pblend: &raw const blend,
-            dwFlags: ULW_ALPHA,
-            prcDirty: &raw const self.damage,
-            ..Default::default()
-        };
-        // SAFETY: All pointers and the selected top-down DIB stay live until
-        // the synchronous call returns. Damage is in source device pixels.
-        if unsafe { UpdateLayeredWindowIndirect(hwnd, &raw const info) } == 0 {
+        // Indirect presents can leave a surface per frame in DWM on affected drivers (#104).
+        // Keep partial uploads in the DIB and present the complete visible frame.
+        // SAFETY: The frame fits the selected DIB and all pointers outlive the synchronous call.
+        if unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                &raw const position,
+                &raw const size,
+                self.dc,
+                &raw const origin,
+                0,
+                &raw const blend,
+                ULW_ALPHA,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error().into());
         }
+        self.resized.set(false);
         Ok(())
     }
 }
 
 impl Surface {
-    fn draw(&mut self, frame: &Frame, view: &MainView, time: &SYSTEMTIME) -> Result<()> {
+    fn ensure_dib_height(&mut self, target_cy: i32) -> Result<()> {
+        if self.size.cy == target_cy {
+            return Ok(());
+        }
+        let info = top_down_dib_info(self.size.cx, target_cy)?;
+        let mut data = null_mut();
+        // SAFETY: `self.dc` belongs to this UI thread. We allocate and select the new
+        // top-down DIB before deleting the old bitmap so failures leave the old DIB intact.
+        unsafe {
+            let bitmap = CreateDIBSection(
+                self.dc,
+                &raw const info,
+                DIB_RGB_COLORS,
+                &raw mut data,
+                null_mut(),
+                0,
+            );
+            if bitmap.is_null() || data.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            if SelectObject(self.dc, bitmap).is_null() {
+                DeleteObject(bitmap);
+                return Err(io::Error::last_os_error().into());
+            }
+            DeleteObject(self.bitmap);
+            self.bitmap = bitmap;
+            self.pixels = data.cast();
+        }
+        self.size.cy = target_cy;
+        self.written_bottom.set(0);
+        self.resized.set(true);
+        Ok(())
+    }
+
+    fn sync_dib_tier(&mut self, (frame, view): (&Frame, &MainView), startup: bool) -> Result<()> {
+        let full_h = self.renderer.surface.height();
+        let full_cy = i32::try_from(full_h)?;
+        let compact_cy = compact_dib_height(self.scale, full_cy);
+        let needed_cy = frame_dib_bottom(frame, view.island, self.scale, full_cy);
+        let needs_full = frame.page != NotchView::Compact || needed_cy > compact_cy;
+        if needs_full {
+            self.ensure_dib_height(full_cy)
+        } else if !startup
+            && view.target() == NotchView::Compact
+            && !view.running()
+            && frame.notification.is_none()
+        {
+            self.ensure_dib_height(compact_cy)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn upload_main(
+        &mut self,
+        (frame, view): (&Frame, &MainView),
+        clip: super::clock::Clip,
+        startup: bool,
+    ) -> Result<()> {
+        self.sync_dib_tier((frame, view), startup)?;
+        let image = &self.renderer.surface;
+        if i32::try_from(image.width())? != self.size.cx
+            || i32::try_from(image.height())? < self.size.cy
+        {
+            return Err("Layered surface size mismatch".into());
+        }
+        let dib_h = u32::try_from(self.size.cy)?;
+        let effective_clip = if self.resized.get() {
+            super::clock::Clip {
+                left: 0,
+                top: 0,
+                right: image.width(),
+                bottom: dib_h,
+            }
+        } else {
+            clip
+        };
+        self.upload_rows(image, effective_clip)
+    }
+
+    fn draw(
+        &mut self,
+        (frame, view): (&Frame, &MainView),
+        time: &SYSTEMTIME,
+        startup: bool,
+    ) -> Result<()> {
         self.renderer.draw(frame, time, view)?;
-        self.upload(|renderer| (&renderer.surface, renderer.dirty))
+        let dirty = self.renderer.dirty;
+        self.upload_main((frame, view), dirty, startup)
     }
 
     fn present(&self, hwnd: HWND, center: POINT, opacity: f64) -> Result<()> {
@@ -2643,6 +3233,65 @@ fn confirm_download_source(data: &NotchSettings, url: &str, reduced: bool) -> bo
     confirm_integrity_alert(data, &locale, &message, reduced)
 }
 
+fn silent_install_exit_code(
+    events: &[vnotch_rust::sys::app_session::AppSessionEvent],
+    target_job: u64,
+) -> Option<i32> {
+    use vnotch_rust::sys::app_session::AppSessionEvent;
+    events.iter().find_map(|event| match event {
+        AppSessionEvent::InstallFinished {
+            job_id, succeeded, ..
+        } if *job_id == target_job => Some(i32::from(!*succeeded)),
+        _ => None,
+    })
+}
+
+fn run_setup_silent(source: String, language: String) -> Result<i32> {
+    use vnotch_core::setup::install::SetupInstallOptions;
+    use vnotch_rust::sys::app_session::AppSession;
+
+    let directory = vnotch_rust::sys::setup_reg::select_default_install_dir();
+    let start_with_windows = crate::setup_backend::utility(&serde_json::json!({
+        "operation": "initialStartup",
+        "path": directory,
+    }))
+    .ok()
+    .and_then(|v| v.as_bool())
+    .unwrap_or(true);
+    let handle = AppSession::create(0, 0, None)?;
+    let result = (|| -> Result<i32> {
+        let session = AppSession::acquire(handle).ok_or("Setup session unavailable")?;
+        let job_id = session.start_install_job(SetupInstallOptions {
+            source_directory: source,
+            install_directory: directory,
+            language,
+            start_with_windows,
+        })?;
+        let mut events = Vec::new();
+        loop {
+            events.clear();
+            let _ = session.drain_events(&mut events, 64);
+            if let Some(code) = silent_install_exit_code(&events, job_id) {
+                return Ok(code);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })();
+    let _ = AppSession::destroy(handle);
+    result
+}
+
+fn resolve_setup_source(cli_source: Option<String>, exe: &std::path::Path) -> Result<String> {
+    match cli_source {
+        Some(source) => Ok(source),
+        None => exe
+            .parent()
+            .and_then(std::path::Path::to_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "Missing setup directory".into()),
+    }
+}
+
 pub fn run_setup(
     cli: vnotch_core::setup::cli::CliParsedArgs,
     exe: &std::path::Path,
@@ -2651,30 +3300,28 @@ pub fn run_setup(
     use vnotch_core::setup::cli::CliMode;
 
     enable_monitor_dpi()?;
-    let data = crate::settings::setup_preferences().unwrap_or_else(|error| {
+    let mut data = crate::settings::setup_preferences().unwrap_or_else(|error| {
         crate::media::report(format_args!("Setup preferences: {error}"));
         NotchSettings::default()
     });
+    data.language = startup_locale().current_language();
     let installer = cli
         .installer_path
         .as_deref()
         .map_or(exe, std::path::Path::new);
     let reduced = system_reduces_motion();
-    if let (false, Some(url)) = check_download_origin(installer)
+    if !cli.is_silent
+        && let (false, Some(url)) = check_download_origin(installer)
         && !url.trim().is_empty()
         && confirm_download_source(&data, &url, reduced)
     {
         settings_win32::open_link(null_mut(), OFFICIAL_RELEASES_URL);
         return Ok(0);
     }
-    let source = match cli.setup_source {
-        Some(source) => source,
-        None => exe
-            .parent()
-            .and_then(std::path::Path::to_str)
-            .ok_or("Missing setup directory")?
-            .to_owned(),
-    };
+    let source = resolve_setup_source(cli.setup_source, exe)?;
+    if cli.is_silent {
+        return run_setup_silent(source, data.language);
+    }
     let wizard = crate::setup::Wizard::open(
         source,
         data.language.clone(),
@@ -2933,6 +3580,16 @@ pub fn run_uninstall(silent: bool, exe: &std::path::Path) -> i32 {
     execute_uninstall_flow(silent, validated.as_deref(), &mut host)
 }
 
+pub fn run_cleanup_worker() -> i32 {
+    match vnotch_rust::sys::app_session::run_detached_cleanup_worker() {
+        Ok(()) => 0,
+        Err(error) => {
+            crate::media::report(format_args!("Detached cleanup worker: {error}"));
+            2
+        }
+    }
+}
+
 static STARTUP_INSTANT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static CRASH_HOOK_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -3052,6 +3709,21 @@ fn exact_cleanup_policy(
     }
 }
 
+fn append_model_part_policies(
+    policies: &mut Vec<vnotch_core::setup::cleanup::CleanupPolicySpec>,
+    models_root: &std::path::Path,
+) {
+    for profile in crate::translation_models::catalog() {
+        let mut names: Vec<String> = profile
+            .assets
+            .iter()
+            .map(|asset| format!("{}.install.part", asset.name))
+            .collect();
+        names.push("verified.txt.install.part".to_owned());
+        policies.push(exact_cleanup_policy(&models_root.join(profile.id), names));
+    }
+}
+
 fn append_app_root_cleanup_policies(
     policies: &mut Vec<vnotch_core::setup::cleanup::CleanupPolicySpec>,
     root: &std::path::Path,
@@ -3060,17 +3732,8 @@ fn append_app_root_cleanup_policies(
         root,
         vec!["spotlight-chats.enc.tmp".to_owned()],
     ));
-    for profile in crate::translation_models::catalog() {
-        let names = profile
-            .assets
-            .iter()
-            .map(|asset| format!("{}.install.part", asset.name))
-            .collect();
-        policies.push(exact_cleanup_policy(
-            &root.join("translation-models").join(profile.id),
-            names,
-        ));
-    }
+    append_model_part_policies(policies, &root.join("translation-models"));
+    append_model_part_policies(policies, &root.join("NativePreview").join("Models"));
 }
 
 fn build_cleanup_policies(
@@ -3265,6 +3928,7 @@ enum TooltipFade {
 struct Tooltip {
     hwnd: Option<HWND>,
     surface: Option<(Surface<()>, POINT)>,
+    font: Option<(u32, crate::text::Font)>,
     target_id: u32,
     text: String,
     anchor: POINT,
@@ -3275,6 +3939,7 @@ struct Tooltip {
     shown: bool,
     fade: TooltipFade,
     reduced: bool,
+    invisible: bool,
 }
 
 impl Drop for Tooltip {
@@ -3344,7 +4009,7 @@ fn composite_pill_aa(fg: &mut image::RgbaImage, (w_dip, h_dip): (f64, f64), scal
 }
 
 impl Tooltip {
-    fn hide_now(&mut self) {
+    fn reset_visible(&mut self) {
         self.due = None;
         self.target_id = 0;
         self.fade = TooltipFade::Idle;
@@ -3358,6 +4023,11 @@ impl Tooltip {
                 unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
         }
+    }
+
+    fn hide_now(&mut self) {
+        self.reset_visible();
+        self.font = None;
     }
 
     fn hide(&mut self) {
@@ -3382,7 +4052,7 @@ impl Tooltip {
             self.anchor = anchor;
             return;
         }
-        self.hide_now();
+        self.reset_visible();
         self.target_id = id;
         self.text = text;
         self.anchor = anchor;
@@ -3402,6 +4072,16 @@ impl Tooltip {
             && (self.alpha.animating(now)
                 || self.fade != TooltipFade::Idle
                 || self.last_alpha < 255)
+    }
+
+    pub(super) fn apply_invisible(&mut self, enabled: bool) {
+        if self.invisible == enabled {
+            return;
+        }
+        self.invisible = enabled;
+        if let Some(hwnd) = self.hwnd {
+            apply_visibility(hwnd, enabled);
+        }
     }
 
     fn ensure_hwnd(&mut self) -> Option<HWND> {
@@ -3431,6 +4111,9 @@ impl Tooltip {
         };
         if hwnd.is_null() {
             return None;
+        }
+        if self.invisible {
+            apply_visibility(hwnd, true);
         }
         self.hwnd = Some(hwnd);
         Some(hwnd)
@@ -3499,9 +4182,24 @@ impl Tooltip {
         self.apply_alpha(byte_alpha);
     }
 
-    fn render_pill(&self, dpi: u32, scale: f64) -> Result<(image::RgbaImage, crate::clock::Clip)> {
-        let mut font = crate::text::Font::new(dpi)?;
-        let advance = font.label(&self.text, 11.5)?.advance / scale;
+    fn font_mut(&mut self, dpi: u32) -> Result<&mut crate::text::Font> {
+        if !matches!(self.font, Some((cached, _)) if cached == dpi) {
+            self.font = Some((dpi, crate::text::Font::new(dpi)?));
+        }
+        self.font
+            .as_mut()
+            .map(|(_, font)| font)
+            .ok_or_else(|| "Tooltip font unavailable".into())
+    }
+
+    fn render_pill(
+        &mut self,
+        dpi: u32,
+        scale: f64,
+    ) -> Result<(image::RgbaImage, crate::clock::Clip)> {
+        let text = self.text.clone();
+        let font = self.font_mut(dpi)?;
+        let advance = font.label(&text, 11.5)?.advance / scale;
         let (w_dip, h_dip) = ((advance + 18.0).ceil().clamp(40.0, 260.0), 26.0);
         let w = u32::try_from(round_to_i32_ties_even(w_dip * scale).max(8))?;
         let h = u32::try_from(round_to_i32_ties_even(h_dip * scale).max(8))?;
@@ -3512,12 +4210,7 @@ impl Tooltip {
             right: w,
             bottom: h,
         };
-        paint_pill_fg(
-            &self.text,
-            &mut font,
-            (&mut image, clip),
-            (w_dip, h_dip, scale),
-        )?;
+        paint_pill_fg(&text, font, (&mut image, clip), (w_dip, h_dip, scale))?;
         composite_pill_aa(&mut image, (w_dip, h_dip), scale);
         Ok((image, clip))
     }
@@ -3533,14 +4226,14 @@ impl Tooltip {
         }
     }
 
-    fn build_surface(&self, dpi: u32, scale: f64) -> Result<(Surface<()>, POINT)> {
+    fn build_surface(&mut self, dpi: u32, scale: f64) -> Result<(Surface<()>, POINT)> {
         let (image, clip) = self.render_pill(dpi, scale)?;
         let size = SIZE {
             cx: i32::try_from(image.width())?,
             cy: i32::try_from(image.height())?,
         };
-        let mut surface = Surface::allocate_surface((), size, dpi)?;
-        surface.damage = surface.upload_pixels(&image, clip)?;
+        let surface = Surface::allocate_surface((), size, dpi)?;
+        surface.upload_pixels(&image, clip)?;
         Ok((surface, self.clamped_origin(size, scale)))
     }
 }
@@ -3605,10 +4298,30 @@ struct Workers {
     glass_dirty: bool,
 }
 
+const DEFERRED_STARTUP_STAGES: u8 = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredStartup {
-    Pending,
+    Stage(u8),
     Ready,
+}
+
+impl DeferredStartup {
+    fn expected_stage(self, wparam: WPARAM) -> Option<u8> {
+        match self {
+            Self::Stage(stage) if wparam == usize::from(stage) => Some(stage),
+            _ => None,
+        }
+    }
+
+    const fn next_after(stage: u8) -> Self {
+        let next = stage.saturating_add(1);
+        if next < DEFERRED_STARTUP_STAGES {
+            Self::Stage(next)
+        } else {
+            Self::Ready
+        }
+    }
 }
 
 struct Preview {
@@ -3632,6 +4345,7 @@ struct Preview {
     probe: bool,
     deferred_startup: DeferredStartup,
     compact_trimmed: bool,
+    post_startup_trim_at: Option<Instant>,
     #[cfg(any(test, feature = "frame-compare"))]
     trace: Option<PresentTrace>,
     hwnd: HWND,
@@ -3679,8 +4393,9 @@ fn create_preview(
         thumb_hover: CompactThumbHover::default(),
         hover_grace_until: 0.0,
         probe,
-        deferred_startup: DeferredStartup::Pending,
+        deferred_startup: DeferredStartup::Stage(0),
         compact_trimmed: false,
+        post_startup_trim_at: None,
         #[cfg(any(test, feature = "frame-compare"))]
         trace: PresentTrace::from_environment(probe),
         hwnd,
@@ -3714,6 +4429,8 @@ fn stop_session_and_logs(preview: &mut Preview) {
 }
 
 fn shutdown_preview(preview: &mut Preview) {
+    preview.deferred_startup = DeferredStartup::Ready;
+    preview.post_startup_trim_at = None;
     IME_COMPOSING.set(false);
     CURSOR_KIND.set(CursorKind::Arrow);
     HANDOFF_BLOCKED.set(false);
@@ -3727,6 +4444,7 @@ fn shutdown_preview(preview: &mut Preview) {
     preview.close_system_menu();
     preview.close_status_menus();
     preview.view.camera.reset();
+    preview.workers.spectrum.stop();
     preview.pause_glass();
     preview.workers.glass = None;
     if let Some(host) = preview.view.usage.take() {
@@ -3816,6 +4534,9 @@ impl Preview {
     }
 
     fn start_session_and_logs(&mut self, settings: &NotchSettings) {
+        if self.workers.session_watch.is_some() {
+            return;
+        }
         self.workers.session_watch = session_unlock::Registration::register(self.hwnd);
         if self.workers.session_watch.is_none() {
             crate::media::report(format_args!("Session notification registration failed"));
@@ -3840,51 +4561,107 @@ impl Preview {
         if let Err(error) = self.preferences.record_version(&mut self.view.settings) {
             crate::media::report(format_args!("Recording preview version: {error}"));
         }
+        // Schedule one gentle settled trim ~4s after deferred services boot so transient
+        // startup allocations are reclaimed without faulting active animations.
+        self.post_startup_trim_at = Some(Instant::now() + Duration::from_secs(4));
+        self.compact_trimmed = true;
     }
 
-    fn start_desktop_services(&mut self, settings: &NotchSettings) -> Result<()> {
-        self.start_session_and_logs(settings);
-        QUOTA_MESSAGE
-            .set(vnotch_rust::sys::m05::ai_usage::register_ai_preview_hwnd_v2(self.hwnd as isize));
-        if QUOTA_MESSAGE.get().is_none() {
-            crate::media::report(format_args!("AI quota preview registration failed"));
+    fn run_deferred_stage_0(&mut self, settings: &NotchSettings) -> Result<()> {
+        crate::shell_icon_cache::apply_window_icon(self.hwnd.cast());
+        self.view.timer.load_preferences()?;
+        self.sync_icon(settings.invisible_mode);
+        self.invisible_shortcut
+            .configure_invisible((!self.probe).then_some(self.hwnd as i64));
+        if !self.probe {
+            self.start_session_and_logs(settings);
         }
-        self.clicks.start(self.hwnd as isize);
+        Ok(())
+    }
+
+    fn run_deferred_stage_1(&mut self, settings: &NotchSettings) {
+        self.start_player();
+        if self.live_media() && self.workers.device_watcher.is_none() {
+            self.workers.device_watcher =
+                Some(crate::bluetooth_worker::Watcher::start(self.hwnd as isize));
+        }
+        self.configure_privacy(settings.enable_privacy_indicators, self.panels.last_now);
+        self.configure_notifications(settings.show_system_notifications);
+    }
+
+    fn run_deferred_stage_2(&mut self, settings: &NotchSettings) {
+        self.clipboard.configure(self.hwnd, settings, self.probe);
+        self.register_ole_drop();
+        self.configure_weather(settings);
+        self.view.sync_usage(self.probe, self.hwnd as isize);
+        if !self.probe && QUOTA_MESSAGE.get().is_none() {
+            QUOTA_MESSAGE.set(
+                vnotch_rust::sys::m05::ai_usage::register_ai_preview_hwnd_v2(self.hwnd as isize),
+            );
+            if QUOTA_MESSAGE.get().is_none() {
+                crate::media::report(format_args!("AI quota preview registration failed"));
+            }
+        }
+    }
+
+    fn run_deferred_stage_3(&mut self, settings: &NotchSettings) -> Result<()> {
         self.desktop_layer.start_watchdog(self.hwnd);
+        self.clicks.start(self.hwnd as isize);
         self.configure_translation(settings);
         self.configure_spotlight(settings);
-        self.configure_updates(0.0, true)?;
+        self.configure_updates(self.panels.last_now, true)?;
         self.sync_inspector();
+        self.finish_desktop_startup();
+        Ok(())
+    }
+
+    fn run_deferred_stage(&mut self, stage: u8, settings: &NotchSettings) -> Result<()> {
+        match stage {
+            0 => self.run_deferred_stage_0(settings)?,
+            1 => self.run_deferred_stage_1(settings),
+            2 => self.run_deferred_stage_2(settings),
+            3 if !self.probe => self.run_deferred_stage_3(settings)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn run_remaining_deferred_stages(
+        &mut self,
+        from_stage: u8,
+        settings: &NotchSettings,
+    ) -> Result<()> {
+        for stage in from_stage..DEFERRED_STARTUP_STAGES {
+            self.run_deferred_stage(stage, settings)?;
+        }
+        self.deferred_startup = DeferredStartup::Ready;
+        Ok(())
+    }
+
+    fn schedule_deferred_stage(&mut self, stage: u8) -> Result<()> {
+        if stage >= DEFERRED_STARTUP_STAGES {
+            self.deferred_startup = DeferredStartup::Ready;
+            return Ok(());
+        }
+        self.deferred_startup = DeferredStartup::Stage(stage);
+        // SAFETY: This UI thread owns `self.hwnd` and processes staged `DEFERRED_STARTUP`.
+        if unsafe { PostMessageW(self.hwnd, DEFERRED_STARTUP, usize::from(stage), 0) } == 0 {
+            let settings = self.view.settings.clone_clean();
+            self.run_remaining_deferred_stages(stage, &settings)?;
+        }
         Ok(())
     }
 
     fn initialize_deferred_services(&mut self, settings: &NotchSettings) -> Result<()> {
-        crate::shell_icon_cache::apply_window_icon(self.hwnd.cast());
-        self.view.timer.load_preferences()?;
-        self.configure_weather(settings);
-        self.configure_notifications(settings.show_system_notifications);
-        self.configure_privacy(settings.enable_privacy_indicators, 0.0);
-        self.sync_icon(self.view.settings.invisible_mode);
-        self.invisible_shortcut
-            .configure_invisible((!self.probe).then_some(self.hwnd as i64));
-        self.clipboard.configure(self.hwnd, settings, self.probe);
-        self.register_ole_drop();
-        self.view.sync_usage(self.probe, self.hwnd as isize);
-        self.start_player();
-        if self.live_media() {
-            self.workers.device_watcher =
-                Some(crate::bluetooth_worker::Watcher::start(self.hwnd as isize));
-        }
-        if !self.probe {
-            self.start_desktop_services(settings)?;
-        }
-        Ok(())
+        self.run_remaining_deferred_stages(0, settings)
     }
 
     fn prepare_first_frame(&mut self, settings: &NotchSettings) {
         self.select_display(settings);
         if self.view.settings.invisible_mode {
             apply_visibility(self.hwnd, true);
+            self.panels.tooltip.apply_invisible(true);
+            self.updates.apply_invisible(true);
         }
         if vnotch_core::platform::is_high_process_priority(&self.view.settings.process_priority) {
             apply_priority(&self.view.settings.process_priority);
@@ -3910,17 +4687,17 @@ impl Preview {
             self.initialize_deferred_services(&settings)?;
         }
         // Paint and present the compact notch frame first so cold start completes under 100ms,
-        // then run non-critical stores, hooks, secondary popups and workers on the next tick.
+        // then run non-critical stores, hooks, secondary popups and workers in posted micro-stages.
         self.paint(0.0)?;
         // SAFETY: This thread owns the initialized window and its message queue.
         unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         self.check_visibility(0)?;
         self.activate_zorder_watchdog();
-        // SAFETY: This UI thread owns `self.hwnd` and drains `DEFERRED_STARTUP` once.
-        if !self.probe && unsafe { PostMessageW(self.hwnd, DEFERRED_STARTUP, 0, 0) } == 0 {
-            self.deferred_startup = DeferredStartup::Ready;
-            self.initialize_deferred_services(&settings)?;
-            self.finish_desktop_startup();
+        if !self.probe {
+            self.schedule_deferred_stage(0)?;
+            if self.deferred_startup == DeferredStartup::Ready {
+                self.schedule(self.panels.last_now);
+            }
         }
         Ok(())
     }
@@ -3941,7 +4718,7 @@ fn apply_visibility(hwnd: HWND, enabled: bool) {
     if matches!(result, Err((_, 8))) {
         // Windows can reject a changed affinity with ERROR_NOT_ENOUGH_MEMORY
         // on an existing layered surface. Restore the full style before the
-        // next UpdateLayeredWindowIndirect, even if the retry failed.
+        // next UpdateLayeredWindow, even if the retry failed.
         let style = get_window_long(handle, GWL_EXSTYLE);
         let layered = WS_EX_LAYERED.cast_signed();
         if style & layered != 0 && set_window_long(handle, GWL_EXSTYLE, style & !layered) != 0 {
@@ -4123,6 +4900,7 @@ fn pump_messages(preview: &mut Preview) -> Result<()> {
             break;
         }
         preview.frame_start = Instant::now();
+        let inspector_was_visible = preview.inspector_visible();
         coalesce_mouse_move(preview, &mut msg);
         if msg.hwnd == preview.hwnd {
             msg.message = preview.panels.pointer_message(msg.message);
@@ -4130,8 +4908,24 @@ fn pump_messages(preview: &mut Preview) -> Result<()> {
         let editing = preview.editing();
         let previous_page = preview.view.target();
         let elapsed = start.elapsed();
-        if preview.route(&msg, elapsed)? {
+        let mut changed = preview.route(&msg, elapsed)?;
+        if previous_page == NotchView::Compact && preview.view.target() != NotchView::Compact {
+            preview.clicks.opened_at = matches!(
+                msg.message,
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+            )
+            .then_some(msg.time);
+        }
+        // Menus and OLE drags can dispatch OUTSIDE_CLICK in a nested loop.
+        // Drain any stranded clicks so the next click can post a fresh wake.
+        if preview.clicks.pending() {
+            changed |= preview.outside_click(elapsed.as_secs_f64() * 1000.0);
+        }
+        if changed {
             after_route(preview, (editing, previous_page), elapsed)?;
+        }
+        if inspector_was_visible {
+            preview.inspector_turn(preview.frame_start.elapsed());
         }
     }
     Ok(())
@@ -4237,7 +5031,7 @@ impl Preview {
         if self.probe {
             return;
         }
-        let reduced = reduce_motion(&self.view);
+        let reduced = self.reduced_motion;
         let result = if let Some(host) = &mut self.panels.spotlight {
             host.apply_settings(settings, reduced)
         } else if settings.enable_spotlight {
@@ -4276,7 +5070,7 @@ impl Preview {
             &self.surface.renderer.locale,
             message,
             options,
-            reduce_motion(&self.view),
+            self.reduced_motion,
         )
         .with_fps(frame_clock::dialog_fps(
             &self.view.settings,
@@ -4284,6 +5078,7 @@ impl Preview {
         ));
         let colors = crate::settings_view::dialog_palette(&self.view.settings.accent_color);
         let confirmed = dialogs_win32::confirm(self.hwnd, dialog, colors);
+        self.reset_inspector_turn_after_modal();
         if let Some(host) = &mut self.panels.spotlight {
             host.confirm(session, confirmed)?;
         }
@@ -4309,9 +5104,11 @@ impl Preview {
             if thumb_reset || shell_reset {
                 let frame = self.view.frame(self.panels.last_now);
                 let time = self.widget_time(&frame);
-                self.surface.draw(&frame, &self.view, &time)?;
+                self.surface.draw((&frame, &self.view), &time, false)?;
             }
-            if let Some(host) = &mut self.panels.spotlight {
+            if !self.reduced_motion
+                && let Some(host) = &mut self.panels.spotlight
+            {
                 host.set_open_snapshot(Some(self.surface.renderer.surface.clone()));
             }
             self.panels.spotlight_owns_notch = true;
@@ -4372,7 +5169,7 @@ impl Preview {
         if self.probe {
             return;
         }
-        let reduced = reduce_motion(&self.view);
+        let reduced = self.reduced_motion;
         let result = if let Some(host) = &mut self.panels.translation {
             host.apply_settings(settings, reduced)
         } else if settings.enable_live_translation {
@@ -4406,6 +5203,7 @@ impl Preview {
             let now = elapsed.as_secs_f64() * 1000.0;
             let peeked = self.clipboard.updated(self.hwnd)
                 && !self.visibility.hidden()
+                && !self.panels.spotlight_owns_notch
                 && self.view.clipboard_peek(now);
             if peeked {
                 self.thumb_hover.cancel_enter();
@@ -4533,6 +5331,9 @@ impl Preview {
     }
 
     fn start_player(&mut self) {
+        if self.workers.player.is_some() {
+            return;
+        }
         if self.probe && !self.trace_active() {
             match std::env::var("VNOTCH_PROBE_MEDIA").as_deref() {
                 Ok("idle") => return,
@@ -4567,6 +5368,18 @@ impl Preview {
         self.view.privacy.configure(target, now);
     }
 
+    fn sync_weather_loading(&mut self) -> bool {
+        let loading = self
+            .workers
+            .weather
+            .as_ref()
+            .is_some_and(|(_, host)| host.is_fetching());
+        self.surface
+            .renderer
+            .widgets_mut()
+            .is_some_and(|w| w.set_weather_loading(loading))
+    }
+
     fn configure_weather(&mut self, data: &NotchSettings) {
         let enabled = widgets::weather_enabled(data, self.probe);
         let city = data.manual_city.trim();
@@ -4577,6 +5390,7 @@ impl Preview {
                 .as_ref()
                 .is_some_and(|(name, _)| name.eq_ignore_ascii_case(city))
         {
+            self.sync_weather_loading();
             return;
         }
         // A separate queue per committed city prevents a late reply from the old
@@ -4586,6 +5400,7 @@ impl Preview {
         }
         self.view.forecast = None;
         if !enabled {
+            self.sync_weather_loading();
             return;
         }
         let host = WeatherEngineHost::new();
@@ -4598,19 +5413,21 @@ impl Preview {
             ..Default::default()
         });
         self.workers.weather = Some((city.to_owned(), host));
+        self.sync_weather_loading();
     }
 
     fn refresh_weather(&mut self) -> bool {
         let Some((_, host)) = &self.workers.weather else {
-            return false;
+            return self.sync_weather_loading();
         };
         let mut events = Vec::new();
         if host.events().drain_into(&mut events, usize::MAX) == 0 {
             return false;
         }
         let next = host.snapshot();
+        let loading_changed = self.sync_weather_loading();
         if self.view.forecast == next {
-            return false;
+            return loading_changed && self.view.target() == NotchView::Media;
         }
         self.view.forecast = next;
         matches!(self.view.target(), NotchView::Compact | NotchView::Media)
@@ -4757,7 +5574,9 @@ impl Preview {
         if let Some(worker) = &self.workers.glass {
             if worker.update(Some(request.clone())) {
                 self.surface.renderer.set_glass(None);
-            } else {
+            } else if !frame.morphing || !self.view.switching_page() {
+                // Plate::paint scales the finished frame during tab slides.
+                // Reapplying the material on every resize stalls the input thread.
                 self.surface.renderer.align_glass(&request);
             }
         }
@@ -4839,9 +5658,12 @@ impl Preview {
     }
 
     fn draw_with_overlays(&mut self, frame: &Frame, now: f64) -> Result<()> {
+        let _ = self.sync_weather_loading();
         let time = self.widget_time(frame);
         if !self.workers.session_unlock.needs_surface_pass(now) {
-            return self.surface.draw(frame, &self.view, &time);
+            return self
+                .surface
+                .draw((frame, &self.view), &time, self.startup.is_some());
         }
         let restored = self
             .workers
@@ -4860,7 +5682,8 @@ impl Preview {
         if let Some(clip) = painted {
             dirty = session_unlock::union_clip(dirty, clip);
         }
-        self.surface.upload(|renderer| (&renderer.surface, dirty))
+        self.surface
+            .upload_main((frame, &self.view), dirty, self.startup.is_some())
     }
 
     fn finish_visibility_hide(&mut self, now: f64) {
@@ -4900,23 +5723,25 @@ impl Preview {
         (center, alphas): (POINT, (f64, f64)),
         now: f64,
     ) -> Result<()> {
+        let started = Instant::now();
         self.workers.glass_dirty = false;
         if let Some(startup) = &self.startup
             && startup.blocked(now)
         {
             self.surface.renderer.draw_greeting(frame, startup, now);
-            self.surface
-                .upload(|renderer| (&renderer.surface, renderer.dirty))?;
+            let dirty = self.surface.renderer.dirty;
+            self.surface.upload_main((frame, &self.view), dirty, true)?;
         } else {
             self.draw_with_overlays(frame, now)?;
         }
         let opacity = self.present_opacity(now, alphas);
         self.surface.present(self.hwnd, center, opacity)?;
+        let frame_elapsed = started.elapsed();
         self.finish_visibility_hide(now);
         if self.desktop_layer.presented(self.hwnd, now) {
             self.ensure_topmost(true, desktop_layer::millis_i64(now));
         }
-        self.inspector_frame();
+        self.inspector_frame(frame_elapsed);
         if self.probe {
             // SAFETY: Only the public view number is shared. Reserve zero for startup.
             unsafe {
@@ -5035,15 +5860,31 @@ impl Preview {
     fn advance_spectrum(&mut self, frame: &Frame, now: f64) -> bool {
         let visible = frame.music.is_some() && !self.visibility.hidden();
         let playing = self.view.playback.snapshot.is_playing;
-        let output = (visible && playing && self.live_media())
-            .then_some(self.view.settings.visualizer_audio_device_id.as_str());
-        let levels = self.workers.spectrum.sample(output, now);
+        let live = self.live_media();
         self.view
             .music
             .bars
             .set_buffering(self.view.playback.is_seek_dragging());
+        let levels = if live && visible && playing {
+            self.workers.spectrum.sample_for_state(
+                Some(self.view.settings.visualizer_audio_device_id.as_str()),
+                false,
+                now,
+            )
+        } else {
+            vnotch_rust::sys::m07::seqlock::AudioLevelsSnapshot::default()
+        };
         if visible {
             self.view.music.bars.advance(now, playing, levels);
+        }
+        if !live {
+            self.workers.spectrum.stop();
+        } else if !(visible && playing) {
+            let idle_settled = !visible || self.view.music.bars.settled;
+            let _ = self
+                .workers
+                .spectrum
+                .sample_for_state(None, idle_settled, now);
         }
         levels.has_fresh_audio != 0
     }
@@ -5063,7 +5904,81 @@ impl Preview {
         Ok(())
     }
 
+    pub(super) fn debug_trim_memory(&mut self) {
+        if let Some(tray) = &mut self.surface.renderer.tray {
+            tray.trim_cache();
+        }
+        if self.view.notification.is_none() {
+            self.surface.renderer.notice = None;
+            self.surface.renderer.quota = None;
+            notification_win32::trim_logo_cache();
+        }
+        if self.view.device.is_none() {
+            self.surface.renderer.device_panel = None;
+            self.surface.renderer.charge_panel = None;
+        }
+        self.view.playback.artwork.trim_idle();
+        if self.panels.inspector.is_none() {
+            inspector::trim_service_logs();
+        }
+        if !self.panels.tooltip.shown && self.panels.tooltip.due.is_none() {
+            self.panels.tooltip.hide_now();
+        }
+        if self
+            .workers
+            .usage_refresh
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(worker) = self.workers.usage_refresh.take()
+        {
+            let _ = worker.join();
+        }
+        self.clipboard.trim_idle();
+        self.display.trim_idle();
+        self.bluetooth.trim_idle();
+        crate::shell_icon_cache::trim_idle(12);
+        vnotch_rust::sys::memory::trim_working_set_debounced();
+    }
+
+    pub(super) fn debug_apply_view_settings(&mut self, now: f64) {
+        let data = self.view.settings.clone_clean();
+        let before_island = self.view.island;
+        self.view.load_settings(&data);
+        self.surface.renderer.configure(&data);
+        if !self.probe
+            && self.view.island != before_island
+            && self.view.target() == NotchView::Compact
+            && !self.view.running()
+        {
+            self.view.begin_island_morph(before_island, now);
+        }
+        let _ = self.refresh_motion();
+    }
+
+    fn poll_post_startup_trim(&mut self) {
+        let Some(due) = self.post_startup_trim_at else {
+            return;
+        };
+        if Instant::now() < due {
+            return;
+        }
+        if self.startup.is_some() || self.view.target() != NotchView::Compact || self.view.running()
+        {
+            // Defer until Compact settles so no animation frame ever faults.
+            self.post_startup_trim_at = Some(Instant::now() + Duration::from_secs(1));
+            return;
+        }
+        self.post_startup_trim_at = None;
+        self.compact_trimmed = true;
+        if !self.probe {
+            self.debug_trim_memory();
+        }
+    }
+
     fn maybe_trim_compact(&mut self) {
+        if self.deferred_startup != DeferredStartup::Ready || self.post_startup_trim_at.is_some() {
+            return;
+        }
         if self.view.target() != NotchView::Compact || self.view.running() || self.startup.is_some()
         {
             self.compact_trimmed = false;
@@ -5071,23 +5986,7 @@ impl Preview {
         }
         if !self.probe && !self.compact_trimmed {
             self.compact_trimmed = true;
-            if let Some(tray) = &mut self.surface.renderer.tray {
-                tray.trim_cache();
-            }
-            if self.view.notification.is_none() {
-                self.surface.renderer.notice = None;
-                self.surface.renderer.quota = None;
-                notification_win32::trim_logo_cache();
-            }
-            if self.view.device.is_none() {
-                self.surface.renderer.device_panel = None;
-                self.surface.renderer.charge_panel = None;
-            }
-            self.clipboard.trim_idle();
-            self.display.trim_idle();
-            self.bluetooth.trim_idle();
-            crate::shell_icon_cache::trim_idle(24);
-            vnotch_rust::sys::memory::trim_working_set_debounced();
+            self.debug_trim_memory();
         }
     }
 
@@ -5103,6 +6002,9 @@ impl Preview {
             }));
         }
         if !self.probe {
+            let invisible = self.view.settings.invisible_mode;
+            self.panels.tooltip.apply_invisible(invisible);
+            self.updates.apply_invisible(invisible);
             self.panels.tooltip.tick(
                 now,
                 (
@@ -5123,6 +6025,8 @@ impl Preview {
     }
 
     fn paint(&mut self, now: f64) -> Result<()> {
+        // Pick up the latest capture even if a nested message loop handled its wake.
+        self.receive_glass();
         self.panels.last_now = now;
         self.sync_monitor()?;
         self.tick_media_player(now);
@@ -5133,6 +6037,7 @@ impl Preview {
         let fresh_audio = self.advance_spectrum(&frame, now);
         let mut center = self.frame_center(&frame);
         center.x += round_to_i32_ties_even(offset * self.surface.scale);
+        let resting = center;
         let alphas = self.apply_vertical_slide(&frame, &mut center, now);
         self.sync_glass(&frame, center, now);
         HANDOFF_BLOCKED.set(self.panels.spotlight_handoff.is_some_and(|h| h.active(now)));
@@ -5145,7 +6050,7 @@ impl Preview {
             #[cfg(not(any(test, feature = "frame-compare")))]
             let _ = fresh_audio;
         }
-        self.surface.set_hit_area(center, &frame, self.view.island);
+        self.surface.set_hit_area(resting, &frame, self.view.island);
         self.finish_paint(&frame, now)
     }
 
@@ -5174,7 +6079,7 @@ impl Preview {
         })
     }
 
-    fn pending_delays(&self, now: f64) -> [Option<Duration>; 13] {
+    fn pending_delays(&self, now: f64) -> [Option<Duration>; 14] {
         let until = |end: f64| Duration::from_secs_f64(((end - now) / 1000.0).max(0.000_001));
         [
             self.view.volume.deadline().filter(|&e| e > now).map(until),
@@ -5197,6 +6102,7 @@ impl Preview {
                 .timer
                 .caret_deadline(now, self.reduced_motion)
                 .map(until),
+            self.workers.spectrum.idle_deadline().map(until),
         ]
     }
 
@@ -5213,9 +6119,15 @@ impl Preview {
                 periodic = false;
             }
         }
-        if !self.visibility.hidden()
-            && let Some(due) = self.workers.clock_due
-        {
+        let clock_due = (!self.visibility.hidden())
+            .then_some(self.workers.clock_due)
+            .flatten();
+        let trim_due = (self.startup.is_none()
+            && !self.view.running()
+            && self.view.target() == NotchView::Compact)
+            .then_some(self.post_startup_trim_at)
+            .flatten();
+        for due in [clock_due, trim_due].into_iter().flatten() {
             let until = due
                 .saturating_duration_since(self.frame_start)
                 .max(Duration::from_millis(1));
@@ -5310,7 +6222,9 @@ impl Preview {
             Duration::from_millis(100)
         } else if self.workers.system.is_some() {
             Duration::from_millis(250)
-        } else if self.usage_visible() || self.clipboard.active && self.clipboard.auto_delete {
+        } else if self.usage_visible()
+            || self.clipboard.active && self.clipboard.history_settings.auto_delete_sensitive
+        {
             Duration::from_secs(1)
         } else {
             Duration::ZERO
@@ -5484,7 +6398,7 @@ impl Preview {
                     &self.view.settings,
                     vnotch_core::audio::InteractionCue::Transport,
                 );
-                player.send(cmd);
+                player.send(cmd, &self.view.playback.snapshot.session_key);
             }
         } else {
             self.view.playback.cancel_press(now);
@@ -5585,7 +6499,7 @@ impl Preview {
     fn suppress_hover(&self) -> bool {
         self.inspector_locked()
             || self.gestures.dragging_widget()
-            || self.panels.settings_window.is_some()
+            || self.settings_navigating()
             || self.system_menu_open()
             || self.notch_drag.is_some()
             || self.gestures.tracking()
@@ -5657,18 +6571,16 @@ impl Preview {
     }
 
     fn fire_hover_timer(&mut self, compact: bool, now: f64) -> bool {
-        let pending = self.hover_due.take();
+        let Some((open, _)) = take_ready_hover_due(&mut self.hover_due, self.view.running()) else {
+            return false;
+        };
         let data = &self.view.settings;
-        if !self.view.running()
-            && pending.is_some_and(|(open, _)| {
-                let enabled = if open {
-                    data.enable_hover_expand
-                } else {
-                    !data.disable_mouse_leave_auto_close
-                };
-                enabled && open == compact && open != outside_shell()
-            })
-        {
+        let enabled = if open {
+            data.enable_hover_expand
+        } else {
+            !data.disable_mouse_leave_auto_close
+        };
+        if enabled && open == compact && open != outside_shell() {
             self.thumb_hover.cancel(&mut self.view, now);
             self.view.toggle(now);
             return true;
@@ -5906,6 +6818,7 @@ impl Preview {
 
     fn repaint_due(&self) -> bool {
         self.desktop_layer.animating()
+            || self.visibility.needs_present()
             || self.status_moving()
             || self.workers.glass_dirty
             || self.clock.animating()
@@ -5954,9 +6867,11 @@ impl Preview {
     }
 
     fn tick(&mut self, now: f64, ticks: i64) -> Result<bool> {
+        self.poll_post_startup_trim();
         if self.startup.is_some() {
             return Ok(true);
         }
+        self.workers.spectrum.poll_idle_stop(now);
         if self.view.advance(now, ticks)? {
             self.handle_timer_completion(now);
             return Ok(true);
@@ -6000,6 +6915,7 @@ impl Preview {
         }
         let worker = std::thread::Builder::new()
             .name("usage-refresh".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 if let Err(error) = host.refresh(true) {
                     crate::media::report(format_args!("Refreshing AI limits: {error}"));
@@ -6125,9 +7041,10 @@ impl Preview {
 
     fn controls_event(&mut self, msg: &MSG, now: f64) -> Result<Option<bool>> {
         if msg.message == WM_MOUSEMOVE {
-            let (x, _) = self.point(msg.lParam, now);
+            let point = self.point(msg.lParam, now);
             let was_dragging = self.view.controls.dragging();
-            self.view.controls.move_to(x, now);
+            self.view.controls.track_menu_motion(point);
+            self.view.controls.move_to(point.0, now);
             if !was_dragging && self.view.controls.dragging() {
                 self.dismiss_status_menus(now);
             }
@@ -6146,7 +7063,11 @@ impl Preview {
                 ReleaseCapture();
             }
         }
-        let pointer = clicked.then(|| self.point(msg.lParam, now).0);
+        let pointer = clicked.then(|| {
+            let point = self.point(msg.lParam, now);
+            self.view.controls.track_menu_motion(point);
+            point.0
+        });
         let release = self
             .view
             .controls
@@ -6251,23 +7172,32 @@ impl Preview {
             if let Some(inspector) = &mut self.panels.inspector {
                 inspector.glass_frame(started);
             }
-            return !self.clock.animating() || self.settings_navigating();
+            return true;
         }
         false
     }
 
+    fn deferred_startup_event(&mut self, msg: &MSG) -> Result<Option<bool>> {
+        if let Some(stage) = self.deferred_startup.expected_stage(msg.wParam) {
+            let settings = self.view.settings.clone_clean();
+            self.run_deferred_stage(stage, &settings)?;
+            match DeferredStartup::next_after(stage) {
+                DeferredStartup::Stage(next) => {
+                    self.schedule_deferred_stage(next)?;
+                    return Ok(Some(self.deferred_startup == DeferredStartup::Ready));
+                }
+                DeferredStartup::Ready => {
+                    self.deferred_startup = DeferredStartup::Ready;
+                    return Ok(Some(true));
+                }
+            }
+        }
+        Ok(Some(false))
+    }
+
     fn desktop_event(&mut self, msg: &MSG) -> Result<Option<bool>> {
         if msg.message == DEFERRED_STARTUP {
-            if self.deferred_startup == DeferredStartup::Pending {
-                self.deferred_startup = DeferredStartup::Ready;
-                let settings = self.view.settings.clone_clean();
-                self.initialize_deferred_services(&settings)?;
-                if !self.probe {
-                    self.finish_desktop_startup();
-                }
-                return Ok(Some(true));
-            }
-            return Ok(Some(false));
+            return self.deferred_startup_event(msg);
         }
         if msg.message == WM_SETTINGCHANGE {
             self.refresh_motion();
@@ -6277,6 +7207,12 @@ impl Preview {
             return Ok(Some(true));
         }
         if msg.message == GLASS_FRAME {
+            if self.clock.animating() {
+                // Leave the plate in the worker until paint so newer frames
+                // replace it without posting a wake for each capture.
+                self.workers.glass_dirty = true;
+                return Ok(Some(false));
+            }
             return Ok(Some(self.receive_glass()));
         }
         if msg.message == QUOTA_PREVIEW && !self.probe {
@@ -6592,7 +7528,7 @@ impl Preview {
                 .activate_button(action, now, self.reduced_motion)
         {
             self.play_cue(vnotch_core::audio::InteractionCue::Transport);
-            player.send(cmd);
+            player.send(cmd, &self.view.playback.snapshot.session_key);
             return true;
         }
         false
@@ -6848,17 +7784,36 @@ impl Preview {
     }
 
     fn wheel_input(&mut self, msg: &MSG, now: f64) -> Option<bool> {
+        // Use the same screen point as tray_wheel and wheel coalescing.
+        let cursor = unpack(msg.lParam.cast_unsigned());
         let point = (
-            f64::from(msg.pt.x - self.monitor_center.x) / self.surface.scale,
-            f64::from(msg.pt.y - self.monitor_center.y) / self.surface.scale,
+            f64::from(cursor.x - self.monitor_center.x) / self.surface.scale,
+            f64::from(cursor.y - self.monitor_center.y) / self.surface.scale,
         );
-        let allow_page_flip = self.workers.mixer.is_none() && !self.clipboard.active;
+        let owner = if self.clipboard.active {
+            let local = self.wheel_point(msg.lParam, now);
+            match self.tray_hit(local) {
+                crate::tray::Hit::Search | crate::tray::Hit::Clear => WheelScrollOwner::TraySearch,
+                _ => WheelScrollOwner::TrayContent,
+            }
+        } else if self.workers.mixer.is_some() {
+            WheelScrollOwner::Mixer
+        } else {
+            WheelScrollOwner::None
+        };
+        let delta = wheel_delta(msg.wParam);
+        let allow_page_flip = allow_wheel_page_flip(&self.view, point, owner, (delta, now));
         let (result, flipped) = route_wheel_input(
             &mut self.view,
-            (point, wheel_delta(msg.wParam)),
+            (point, delta),
             (now, self.reduced_motion),
             allow_page_flip,
         );
+        if self.view.switching_page() {
+            // Consume the rest of this burst while the slide owns the wheel.
+            // Otherwise a slow frame can replay old ticks on the destination page.
+            coalesce_wheel_delta(self.hwnd, msg);
+        }
         if flipped {
             crate::sounds::play(
                 &self.view.settings,
@@ -7250,7 +8205,7 @@ impl Preview {
             && self.view.playback.active()
             && let Some(player) = &self.workers.player
         {
-            player.activate();
+            player.activate(&self.view.playback.snapshot.session_key);
         }
     }
 
@@ -7465,7 +8420,9 @@ impl Preview {
             let charge = self.view.battery.update(value, now);
             battery |= self.refresh_motion();
             if let Some(charge) = charge
+                && self.view.settings.show_system_notifications
                 && !self.visibility.hidden()
+                && !self.panels.spotlight_owns_notch
                 && !self
                     .startup
                     .as_ref()
@@ -7484,8 +8441,8 @@ impl Preview {
         battery
     }
 
-    fn refresh_motion(&mut self) -> bool {
-        let reduced = reduce_motion(&self.view);
+    pub(super) fn refresh_motion(&mut self) -> bool {
+        let reduced = reduce_motion(&self.view) || self.inspector_reduced_motion();
         let changed = self.reduced_motion != reduced;
         self.reduced_motion = reduced;
         self.view.set_reduced(reduced);
@@ -7534,11 +8491,13 @@ impl Preview {
         let display = self.refresh_display(now);
         let notification = self.refresh_notifications(now, ms)?;
         let device = self.refresh_device_notice(now);
-        let privacy = self.view.privacy.receive(self.view.camera.polling(), now);
+        // Keep the indicator current for the next reveal without waking a hidden notch.
+        let privacy =
+            self.view.privacy.receive(self.view.camera.polling(), now) && !self.visibility.hidden();
         let media = self.refresh_player(now);
         let volume = self.refresh_volume(now);
         let foreground = self.refresh_foreground(ms)?;
-        let visibility = (privacy || media) && self.check_visibility(ms)?;
+        let visibility = media && self.check_visibility(ms)?;
         Ok(media
             || volume
             || clipboard
@@ -7570,7 +8529,9 @@ impl Preview {
         {
             worker.refresh();
         }
-        if self.visibility.hidden()
+        if !self.view.settings.show_system_notifications
+            || self.visibility.hidden()
+            || self.panels.spotlight_owns_notch
             || self
                 .startup
                 .as_ref()
@@ -7654,6 +8615,10 @@ enum MainTickState {
 struct SettingsTickPlan {
     advance_settings: bool,
     skip_main_tick: bool,
+}
+
+fn take_ready_hover_due(due: &mut Option<(bool, f64)>, running: bool) -> Option<(bool, f64)> {
+    (!running).then(|| due.take()).flatten()
 }
 
 fn plan_settings_tick(settings_navigating: bool, main: MainTickState) -> SettingsTickPlan {

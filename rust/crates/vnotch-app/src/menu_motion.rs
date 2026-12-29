@@ -234,6 +234,17 @@ mod tests {
     }
 
     #[test]
+    fn settings_hover_moves_without_stretching_across_distant_rows() {
+        let mut hover = Highlight::settings_hover();
+        hover.select(Some((12.0, 34.0)), true);
+        hover.select(Some((320.0, 34.0)), false);
+        hover.advance(0.016, false);
+        assert!((12.0..320.0).contains(&hover.shape.top));
+        assert!((hover.shape.bottom - hover.shape.top - 34.0).abs() < 1e-6);
+        assert_eq!(hover.shape.width_scale, 1.0);
+    }
+
+    #[test]
     fn highlight_latch_keeps_pill_across_gaps_and_releases_on_leave() {
         let mut pill = Highlight::default();
         pill.select(Some((42.0, 34.0)), false);
@@ -479,7 +490,13 @@ pub fn in_menu_surface((x, y): (f64, f64), (width, height): (f64, f64)) -> bool 
     (LEFT..LEFT + width).contains(&x) && (TOP..TOP + height).contains(&y)
 }
 
+enum HighlightStyle {
+    Menu,
+    Settings,
+}
+
 pub struct Highlight {
+    style: HighlightStyle,
     shape: NavPillSpringState,
     fade: NavHoverSpringState,
     target: (f64, f64),
@@ -491,6 +508,7 @@ pub struct Highlight {
 impl Default for Highlight {
     fn default() -> Self {
         Self {
+            style: HighlightStyle::Menu,
             shape: NavPillSpringState {
                 top: 0.0,
                 bottom: 32.0,
@@ -516,6 +534,13 @@ impl Default for Highlight {
 }
 
 impl Highlight {
+    pub fn settings_hover() -> Self {
+        Self {
+            style: HighlightStyle::Settings,
+            ..Self::default()
+        }
+    }
+
     pub fn set_latch(&mut self, latched: bool) -> bool {
         let changed = self.latched != latched;
         self.latched = latched;
@@ -546,6 +571,10 @@ impl Highlight {
     }
 
     fn step(&mut self, elapsed_seconds: f64, snap: bool) {
+        if matches!(self.style, HighlightStyle::Settings) {
+            self.step_settings(elapsed_seconds, snap);
+            return;
+        }
         let hidden = !self.moving && self.fade.opacity == 0.0;
         let (_, shape_done) = step_menu_highlight(
             &mut self.shape,
@@ -567,6 +596,24 @@ impl Highlight {
             },
         );
         self.moving = !(shape_done && fade_done);
+    }
+    fn step_settings(&mut self, elapsed_seconds: f64, snap: bool) {
+        if !self.moving && self.fade.opacity == 0.0 {
+            self.fade.y = self.target.0;
+            self.fade.y_velocity = 0.0;
+        }
+        self.moving = !step_nav_hover(
+            &mut self.fade,
+            NavHoverStepInput {
+                target_y: self.target.0,
+                visible: self.visible,
+                selected: false,
+                elapsed_seconds,
+                reduced_motion: snap,
+            },
+        );
+        self.shape.top = self.fade.y;
+        self.shape.bottom = self.fade.y + self.target.1;
     }
 
     pub fn draw(&self, canvas: &mut Canvas<'_>, width: f64, scroll: f64) {

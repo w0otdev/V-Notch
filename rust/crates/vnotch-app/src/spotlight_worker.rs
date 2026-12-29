@@ -1,9 +1,11 @@
 //! The M09 engine serializes immediate provider work. Only run it off the window thread.
 use super::search::{Action, LIMIT, capabilities};
 use crate::Result;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use image::RgbaImage;
+use parking_lot::Mutex;
 use serde_json::json;
+use std::collections::{HashSet, VecDeque};
 use std::{
     path::PathBuf,
     sync::{
@@ -43,62 +45,100 @@ pub enum Reply {
     Icon(u64, String, RgbaImage),
     Unavailable,
 }
+fn queue_command(inbox: &mut VecDeque<Command>, command: Command) -> Result<()> {
+    if matches!(command, Command::Query(..) | Command::Cancel) {
+        inbox.retain(|cmd| !matches!(cmd, Command::Query(..) | Command::Cancel));
+    } else if inbox.len() >= 128 {
+        return Err("Spotlight command queue full".into());
+    }
+    inbox.push_back(command);
+    Ok(())
+}
+
 pub struct Worker {
-    tx: Sender<Command>,
+    tx: Sender<()>,
+    inbox: Arc<Mutex<VecDeque<Command>>>,
+    pending_icons: Arc<Mutex<HashSet<(u64, String)>>>,
     latest: Arc<AtomicU64>,
     pub replies: Arc<EventQueue<Reply>>,
     icons: Sender<(u64, String)>,
 }
 impl Worker {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep thread startup with channel ownership"
+    )]
     pub fn start(profile: PathBuf, hwnd: isize, wake: u32) -> Result<Self> {
-        let (tx, rx) = unbounded();
-        let (icons, requests) = unbounded::<(u64, String)>();
+        let (tx, rx) = bounded(1);
+        let inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let commands = inbox.clone();
+        let (icons, requests) = bounded::<(u64, String)>(128);
+        let pending_icons = Arc::new(Mutex::new(HashSet::new()));
+        let pending = pending_icons.clone();
         let latest = Arc::new(AtomicU64::new(0));
         let replies = Arc::new(EventQueue::new(256, hwnd, wake));
         let epoch = latest.clone();
         let queue = replies.clone();
         std::thread::Builder::new()
             .name("Spotlight icons".into())
-            .stack_size(512 * 1024)
+            .stack_size(384 * 1024)
             .spawn(move || {
-                while let Ok((generation, path)) = requests.recv() {
-                    if epoch.load(Ordering::Acquire) != generation {
-                        continue;
+                while let Ok(request) = requests.recv() {
+                    let (generation, path) = &request;
+                    if epoch.load(Ordering::Acquire) == *generation
+                        && let Some(image) = icon(path)
+                        && epoch.load(Ordering::Acquire) == *generation
+                    {
+                        let _ = queue.push(Reply::Icon(*generation, path.clone(), image));
                     }
-                    if let Some(image) = icon(&path) {
-                        let _ = queue.push(Reply::Icon(generation, path, image));
-                    }
+                    pending.lock().remove(&request);
                 }
             })?;
         let epoch = latest.clone();
         let out = replies.clone();
         std::thread::Builder::new()
             .name("Spotlight search".into())
-            .stack_size(512 * 1024)
+            .stack_size(384 * 1024)
             .spawn(move || {
-                if run(&profile, &rx, &epoch, &out).is_err() {
+                if run(&profile, &rx, &commands, &epoch, &out).is_err() {
                     let _ = out.push(Reply::Unavailable);
                 }
             })?;
         Ok(Self {
             tx,
+            inbox,
+            pending_icons,
             latest,
             replies,
             icons,
         })
     }
     pub fn hydrate(&self, g: u64, path: String) {
-        let _ = self.icons.send((g, path));
+        let request = (g, path);
+        let mut pending = self.pending_icons.lock();
+        if self.latest.load(Ordering::Acquire) == g
+            && pending.insert(request.clone())
+            && let Err(err) = self.icons.try_send(request)
+        {
+            pending.remove(&err.into_inner());
+        }
     }
     pub fn send(&self, cmd: Command) -> Result<()> {
-        match &cmd {
-            Command::Query(g, _) => self.latest.store(*g, Ordering::Release),
-            Command::Cancel => self.latest.store(0, Ordering::Release),
-            _ => {}
+        let mut inbox = self.inbox.lock();
+        let epoch = match &cmd {
+            Command::Query(g, _) => Some(*g),
+            Command::Cancel => Some(0),
+            _ => None,
+        };
+        queue_command(&mut inbox, cmd)?;
+        if let Some(generation) = epoch {
+            self.latest.store(generation, Ordering::Release);
         }
-        self.tx
-            .send(cmd)
-            .map_err(|_| "Spotlight worker stopped".into())
+        if let Err(crossbeam_channel::TrySendError::Disconnected(())) = self.tx.try_send(()) {
+            inbox.clear();
+            return Err("Spotlight worker stopped".into());
+        }
+        Ok(())
     }
 }
 impl Drop for Worker {
@@ -211,6 +251,20 @@ mod tests {
     }
 
     #[test]
+    fn query_storm_preserves_control_order_and_only_latest_text() -> Result<()> {
+        let mut inbox = std::collections::VecDeque::new();
+        queue_command(&mut inbox, Command::Query(1, "first".into()))?;
+        queue_command(&mut inbox, Command::ClearHistory)?;
+        for i in 2..=1000 {
+            queue_command(&mut inbox, Command::Query(i, i.to_string()))?;
+        }
+        assert!(matches!(inbox.pop_front(), Some(Command::ClearHistory)));
+        assert!(matches!(inbox.pop_front(), Some(Command::Query(1000, _))));
+        assert!(inbox.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_superseded_search_cannot_publish_a_late_batch() -> Result<()> {
         let latest = AtomicU64::new(8);
         let replies = EventQueue::new(8, 0, 0);
@@ -274,11 +328,60 @@ mod tests {
                 .any(|px| px[3] > 128 && (px[0] != px[1] || px[1] != px[2]))
         );
     }
+
+    #[test]
+    fn alias_save_preserves_existing_excluded_folders() -> Result<()> {
+        let latest = AtomicU64::new(1);
+        let replies = EventQueue::new(16, 0, 0);
+        let session = test_session(&latest, &replies, None)?;
+        let folder = r"C:\Users\Public";
+        session.save(1, None, &[folder.to_owned()])?;
+        let item = Item::new(
+            "app-1",
+            Kind::Application,
+            "Sample App",
+            r"C:\Fixture\Sample.exe",
+        );
+        // Pass an empty folder list as a stale caller would during alias editing.
+        session.save(2, Some((item, true, "smp".to_owned())), &[])?;
+        let state = prefs(&session.engine)?;
+        assert_eq!(state.excluded_folders, vec![folder.to_owned()]);
+        assert!(state.apps.iter().any(|a| a.alias == "smp" && a.pinned));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_status_reports_partial_when_indexes_unavailable_with_items() -> Result<()> {
+        let latest = AtomicU64::new(1);
+        let replies = EventQueue::new(8, 0, 0);
+        let session = test_session(&latest, &replies, None)?;
+        let item = Item::new("file-1", Kind::File, "notes.txt", r"C:\Docs\notes.txt");
+        if session.engine.availability_status() == (false, false) {
+            assert_eq!(
+                SearchSession::batch_status(&session.engine, 1, true, &[]),
+                Status::Unavailable
+            );
+            assert_eq!(
+                SearchSession::batch_status(&session.engine, 1, true, &[item]),
+                Status::Partial
+            );
+        }
+        assert_eq!(
+            SearchSession::batch_status(&session.engine, 1, false, &[]),
+            Status::Complete
+        );
+        Ok(())
+    }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Borrow worker endpoints independently for the thread lifetime"
+)]
 fn run(
     profile: &std::path::Path,
-    rx: &Receiver<Command>,
+    rx: &Receiver<()>,
+    inbox: &Mutex<VecDeque<Command>>,
     latest: &AtomicU64,
     replies: &EventQueue<Reply>,
 ) -> Result<()> {
@@ -299,7 +402,7 @@ fn run(
         buffer: Vec::new(),
         warmed: false,
     };
-    while let Some(command) = search.receive(rx)? {
+    while let Some(command) = search.receive(rx, inbox)? {
         search.handle(command)?;
     }
     Ok(())
@@ -312,21 +415,26 @@ impl Drop for SearchSession<'_> {
 }
 
 impl SearchSession<'_> {
-    fn receive(&mut self, rx: &Receiver<Command>) -> Result<Option<Command>> {
-        while let Some((generation, request)) = self.active {
-            if self.latest.load(Ordering::Acquire) != generation {
-                self.engine.cancel_query_generation(request);
-                self.active = None;
-                break;
+    fn receive(
+        &mut self,
+        rx: &Receiver<()>,
+        inbox: &Mutex<VecDeque<Command>>,
+    ) -> Result<Option<Command>> {
+        loop {
+            if let Some(command) = inbox.lock().pop_front() {
+                return Ok(Some(command));
             }
-            self.poll(generation, request)?;
-            match rx.try_recv() {
-                Ok(command) => return Ok(Some(command)),
-                Err(crossbeam_channel::TryRecvError::Empty) => {}
-                Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(None),
+            if let Some((generation, request)) = self.active {
+                if self.latest.load(Ordering::Acquire) == generation {
+                    self.poll(generation, request)?;
+                } else {
+                    self.engine.cancel_query_generation(request);
+                    self.active = None;
+                }
+            } else if rx.recv().is_err() {
+                return Ok(None);
             }
         }
-        Ok(rx.recv().ok())
     }
 
     fn poll(&mut self, generation: u64, request: u64) -> Result<()> {
@@ -345,18 +453,35 @@ impl SearchSession<'_> {
             if id != request || self.latest.load(Ordering::Acquire) != generation {
                 continue;
             }
-            let status = if is_final && self.engine.availability_status() == (false, false) {
-                Status::Unavailable
-            } else {
-                Status::Complete
-            };
+            let status = Self::batch_status(&self.engine, id, is_final, &items);
             self.replies
                 .push(Reply::Batch(generation, items, is_final, status))?;
             if is_final {
                 self.active = None;
             }
         }
+        if self.active.is_none() && self.buffer.capacity() > 32 {
+            self.buffer.shrink_to(32);
+        }
         Ok(())
+    }
+
+    fn batch_status(engine: &Engine, request: u64, is_final: bool, items: &[Item]) -> Status {
+        if !is_final {
+            return Status::Complete;
+        }
+        if engine.availability_status() == (false, false) {
+            return if items.is_empty() {
+                Status::Unavailable
+            } else {
+                Status::Partial
+            };
+        }
+        if engine.is_generation_partial(request) {
+            Status::Partial
+        } else {
+            Status::Complete
+        }
     }
 
     fn query(&mut self, generation: u64, text: &str) -> Result<()> {
@@ -453,7 +578,6 @@ impl SearchSession<'_> {
                     .push(Reply::Error(generation, "spotlight.pinLimit"))?;
                 return Ok(());
             }
-            model.set_excluded_folders(folders, |k| std::env::var(k).ok())?;
             let mut config = locale();
             config["preferences"] = json!(model.state());
             self.engine.update_prefs(&config.to_string())?;

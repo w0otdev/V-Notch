@@ -159,6 +159,37 @@ impl Drop for WakeState {
     }
 }
 
+trait CloseFrame {
+    fn close_frame(&self);
+}
+
+impl CloseFrame for Direct3D11CaptureFrame {
+    fn close_frame(&self) {
+        if let Err(error) = self.Close() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "WGC frame Close failed: {error}");
+        }
+    }
+}
+
+struct FrameGuard<T: CloseFrame>(T);
+
+impl<T: CloseFrame> Drop for FrameGuard<T> {
+    fn drop(&mut self) {
+        self.0.close_frame();
+    }
+}
+
+fn recreate_pool(
+    size: &mut SizeInt32,
+    next: SizeInt32,
+    recreate: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    recreate()?;
+    *size = next;
+    Ok(())
+}
+
 struct WindowEntry {
     hwnd: isize,
     pid: u32,
@@ -168,7 +199,7 @@ struct WindowEntry {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
-    gpu_frame: Option<Direct3D11CaptureFrame>,
+    gpu_frame: Option<FrameGuard<Direct3D11CaptureFrame>>,
     gpu_texture: Option<ID3D11Texture2D>,
     gpu_view: Option<ID3D11ShaderResourceView>,
     staging: Option<ID3D11Texture2D>,
@@ -194,24 +225,28 @@ impl WindowEntry {
         self.initial_color_confirmed = false;
     }
 
-    fn resize_pool(&mut self, device: &IDirect3DDevice, next: SizeInt32) {
+    fn resize_pool(
+        &mut self,
+        device: &IDirect3DDevice,
+        next: SizeInt32,
+    ) -> windows::core::Result<()> {
         let now = now_ms();
-        if now < self.recreate_cooldown_until {
-            return;
+        if now < self.recreate_cooldown_until || next.Width <= 0 || next.Height <= 0 {
+            return Ok(());
         }
-        self.size = next;
-        self.awaiting_repaint = true;
-        self.first_resized_at = 0;
         self.recreate_cooldown_until = now + 100;
-        self.clear_cpu_cache();
-        if next.Width > 0 && next.Height > 0 {
-            let _ = self.pool.Recreate(
+        recreate_pool(&mut self.size, next, || {
+            self.pool.Recreate(
                 device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 FRAME_POOL_BUFFERS,
                 next,
-            );
-        }
+            )
+        })?;
+        self.awaiting_repaint = true;
+        self.first_resized_at = 0;
+        self.clear_cpu_cache();
+        Ok(())
     }
 
     fn repaint_ready(&mut self, sample: i64) -> bool {
@@ -233,9 +268,9 @@ impl WindowEntry {
 
 impl Drop for WindowEntry {
     fn drop(&mut self) {
-        if let Some(ref f) = self.gpu_frame {
-            let _ = f.Close();
-        }
+        self.gpu_view = None;
+        self.gpu_texture = None;
+        self.gpu_frame = None;
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -393,10 +428,14 @@ impl WindowCaptureCache {
         let entry = &mut self.entries[idx];
         let mut fresh = false;
         if let Some(newest) = drain_newest_frame(&entry.pool) {
-            if !update_entry_gpu_texture(entry, &device, &cap_dev, newest)? {
-                return Ok(None);
+            match update_entry_gpu_texture(entry, &device, &cap_dev, newest) {
+                Ok(true) => fresh = true,
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    self.entries.remove(idx);
+                    return Err(error);
+                }
             }
-            fresh = true;
         }
         Ok(build_entry_texture_region(
             entry,
@@ -474,7 +513,7 @@ impl WindowCaptureCache {
         let entry = &mut self.entries[idx];
         let fresh = match drain_newest_frame(&entry.pool) {
             Some(frame) => {
-                read_cpu_frame_into_entry(entry, (&device, &context, &cap_dev), &frame, rects)?
+                read_cpu_frame_into_entry(entry, (&device, &context, &cap_dev), frame, rects)?
             }
             None => false,
         };
@@ -796,7 +835,7 @@ fn drain_newest_frame(pool: &Direct3D11CaptureFramePool) -> Option<Direct3D11Cap
         let Ok(next) = pool.TryGetNextFrame() else {
             break;
         };
-        let _ = newest.Close();
+        newest.close_frame();
         newest = next;
     }
     Some(newest)
@@ -808,18 +847,17 @@ fn update_entry_gpu_texture(
     cap_dev: &IDirect3DDevice,
     newest: Direct3D11CaptureFrame,
 ) -> windows::core::Result<bool> {
-    if let Some(prev) = entry.gpu_frame.take() {
-        let _ = prev.Close();
-    }
-    entry.gpu_texture = None;
+    let newest = FrameGuard(newest);
     entry.gpu_view = None;
-    let size = newest.ContentSize()?;
+    entry.gpu_texture = None;
+    entry.gpu_frame = None;
+    let size = newest.0.ContentSize()?;
     if size.Width != entry.size.Width || size.Height != entry.size.Height {
-        let _ = newest.Close();
-        entry.resize_pool(cap_dev, size);
+        drop(newest);
+        entry.resize_pool(cap_dev, size)?;
         return Ok(false);
     }
-    let access: IDirect3DDxgiInterfaceAccess = newest.Surface()?.cast()?;
+    let access: IDirect3DDxgiInterfaceAccess = newest.0.Surface()?.cast()?;
     // SAFETY: queries `ID3D11Texture2D` from the WGC frame surface.
     let tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
     let mut srv = None;
@@ -834,21 +872,21 @@ fn update_entry_gpu_texture(
 fn read_cpu_frame_into_entry(
     entry: &mut WindowEntry,
     d3d: (&ID3D11Device, &ID3D11DeviceContext, &IDirect3DDevice),
-    frame: &Direct3D11CaptureFrame,
+    frame: Direct3D11CaptureFrame,
     (hit, visible, window): (RECT, RECT, RECT),
 ) -> windows::core::Result<bool> {
     let (device, context, cap_dev) = d3d;
-    let size = frame.ContentSize()?;
+    let frame = FrameGuard(frame);
+    let size = frame.0.ContentSize()?;
     if size.Width != entry.size.Width || size.Height != entry.size.Height {
-        let _ = frame.Close();
-        entry.resize_pool(cap_dev, size);
+        drop(frame);
+        entry.resize_pool(cap_dev, size)?;
         return Ok(false);
     }
     let Some(bounds) = match_capture_bounds(size, visible, window) else {
-        let _ = frame.Close();
         return Ok(false);
     };
-    let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+    let access: IDirect3DDxgiInterfaceAccess = frame.0.Surface()?.cast()?;
     // SAFETY: queries underlying `ID3D11Texture2D` from WGC surface.
     let tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -856,7 +894,6 @@ fn read_cpu_frame_into_entry(
     unsafe { tex.GetDesc(&raw mut desc) };
     let Some((copy_rect, sub)) = compute_padded_copy_rect(hit, bounds, desc.Width, desc.Height)
     else {
-        let _ = frame.Close();
         return Ok(false);
     };
     let copied = copy_frame_to_entry(
@@ -866,9 +903,8 @@ fn read_cpu_frame_into_entry(
         (copy_rect, sub),
     )?;
     if copied {
-        entry.copied_at = frame.SystemRelativeTime().map_or(0, |t| t.Duration);
+        entry.copied_at = frame.0.SystemRelativeTime().map_or(0, |t| t.Duration);
     }
-    let _ = frame.Close();
     Ok(copied)
 }
 
@@ -1129,7 +1165,7 @@ fn check_repaint_and_timestamp(entry: &mut WindowEntry, after_pixel_upload: i64)
     let captured_at = entry
         .gpu_frame
         .as_ref()
-        .and_then(|f| f.SystemRelativeTime().ok())
+        .and_then(|f| f.0.SystemRelativeTime().ok())
         .map_or(0, |t| t.Duration);
     captured_at > after_pixel_upload && entry.repaint_ready(captured_at)
 }
@@ -1193,6 +1229,47 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_recreate_keeps_old_size_for_retry() {
+        let old = SizeInt32 {
+            Width: 80,
+            Height: 60,
+        };
+        let next = SizeInt32 {
+            Width: 160,
+            Height: 90,
+        };
+        let mut size = old;
+        let result = recreate_pool(&mut size, next, || E_ACCESSDENIED.ok());
+        assert_eq!(result.map_err(|error| error.code()), Err(E_ACCESSDENIED));
+        assert_eq!(size, old);
+        assert!(recreate_pool(&mut size, next, || Ok(())).is_ok());
+        assert_eq!(size, next);
+    }
+
+    #[test]
+    fn frame_closes_on_error_or_when_cached_owner_is_dropped() {
+        struct FakeFrame<'a>(&'a std::cell::Cell<i32>);
+        impl CloseFrame for FakeFrame<'_> {
+            fn close_frame(&self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let closes = std::cell::Cell::new(0);
+        let acquire = || FrameGuard(FakeFrame(&closes));
+        let failed = || -> windows::core::Result<()> {
+            let _frame = acquire();
+            E_ACCESSDENIED.ok()?;
+            Ok(())
+        };
+        assert!(failed().is_err());
+        assert_eq!(closes.get(), 1);
+        let mut cached = Some(acquire());
+        assert_eq!(closes.get(), 1);
+        drop(cached.take());
+        assert_eq!(closes.get(), 2);
+    }
 
     const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT {

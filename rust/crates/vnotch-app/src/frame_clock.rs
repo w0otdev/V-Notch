@@ -81,6 +81,28 @@ mod tests {
     }
 
     #[test]
+    fn glass_wake_leaves_room_for_wheel_input_before_an_overdue_frame() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEWHEEL};
+        let mut msg = MSG::default();
+        let mut clock = FrameClock::new()?;
+        // SAFETY: These messages are posted only to this test thread's queue.
+        unsafe {
+            PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_REMOVE);
+            assert_ne!(PostMessageW(null_mut(), super::super::GLASS_FRAME, 0, 0), 0);
+            assert_ne!(PostMessageW(null_mut(), WM_MOUSEWHEEL, 0, 0), 0);
+        }
+        clock.schedule(
+            Instant::now() - Duration::from_secs(1),
+            Duration::from_millis(8),
+        );
+        for expected in [super::super::GLASS_FRAME, WM_MOUSEWHEEL, WM_TIMER] {
+            assert!(clock.next(null_mut(), &mut msg)?);
+            assert_eq!(msg.message, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn input_does_not_postpone_deadline_and_missed_frames_do_not_accumulate() -> Result<()> {
         let mut clock = FrameClock::new()?;
         let start = Instant::now();
@@ -199,6 +221,11 @@ impl FrameClock {
         self.due.is_some() && self.period <= Duration::from_millis(34)
     }
 
+    #[cfg(test)]
+    pub(super) const fn scheduled_period(&self) -> Duration {
+        self.period
+    }
+
     pub fn schedule(&mut self, start: Instant, period: Duration) {
         self.schedule_deadline(start, period, true);
     }
@@ -249,7 +276,10 @@ impl FrameClock {
                 // SAFETY: Peek processes synchronous sends before waiting on this thread's queue.
                 && unsafe { PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) } != 0
             {
-                self.input_serviced = true;
+                // The coalesced glass wake only marks the next frame dirty.
+                // It must not take the mouse's turn between expensive frames.
+                self.input_serviced =
+                    msg.hwnd != hwnd || msg.message != super::GLASS_FRAME || !self.animating();
                 return Ok(msg.message != WM_QUIT);
             }
             // PeekMessageW may dispatch synchronous sent messages; refresh timestamp only if peeked.

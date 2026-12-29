@@ -131,6 +131,7 @@ struct LaunchState {
     launching: Option<String>,
     confirm: Option<(Item, String)>,
     dialog: bool,
+    prefs_loaded: bool,
     restore: Option<(String, f64)>,
     history_clears: VecDeque<bool>,
     clearing_history: bool,
@@ -154,6 +155,7 @@ struct HoverSnapshot {
 pub struct Spotlight {
     editor: Option<preferences::Dialog>,
     settings: NotchSettings,
+    committed_settings: NotchSettings,
     profile: PathBuf,
     surface: Option<Surface<View>>,
     worker: Option<Worker>,
@@ -185,6 +187,7 @@ impl Spotlight {
             editor: None,
             host,
             settings: settings.clone(),
+            committed_settings: settings.clone(),
             profile,
             surface: None,
             worker: None,
@@ -235,6 +238,7 @@ impl Spotlight {
         reduced: bool,
     ) -> Result<Self> {
         let mut host = Host::new(owner)?;
+        super::apply_visibility(host.hwnd, settings.invisible_mode);
         host.configure(settings.enable_spotlight.then_some(false))?;
         Ok(Self::initial(host, profile, settings, reduced))
     }
@@ -356,14 +360,35 @@ impl Spotlight {
             self.model.scroll = 0;
         }
     }
+    pub(super) fn apply_invisible(&self, enabled: bool) {
+        super::apply_visibility(self.host.hwnd, enabled);
+    }
+
     pub fn apply_settings(&mut self, settings: &NotchSettings, reduced: bool) -> Result<()> {
-        self.close_providers();
-        if self.ai.configure(&self.settings, settings)? {
-            self.reset_ai_chat();
+        self.apply_settings_with_commit(settings, reduced, true)
+    }
+
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "Distinct reduced-motion and commit flags matching settings coordinator hook"
+    )]
+    pub(super) fn apply_settings_with_commit(
+        &mut self,
+        settings: &NotchSettings,
+        reduced: bool,
+        committed: bool,
+    ) -> Result<()> {
+        if committed {
+            self.close_providers();
+            if self.ai.configure(&self.committed_settings, settings)? {
+                self.reset_ai_chat();
+            }
+            self.committed_settings = settings.clone();
         }
         self.animation_fps = super::frame_clock::dialog_fps(settings, None);
         self.settings = settings.clone();
         self.model.reduced = reduced;
+        self.apply_invisible(settings.invisible_mode);
         self.sync_visual_settings();
         if !settings.enable_spotlight {
             self.close()?;
@@ -538,6 +563,7 @@ impl Spotlight {
         }
     }
     fn save_ai_before_hide(&mut self, now: f64) -> Result<()> {
+        self.ai.invalidate_history_requests();
         self.ai.cancel_balance();
         // A hotkey can precede EN_CHANGE, and reversing the exit skips park().
         if !self.host.composing() {
@@ -629,6 +655,17 @@ impl Spotlight {
         self.ai.release_transcript_cache();
     }
 
+    fn trim_parked_caches(&mut self) {
+        self.surface = None;
+        self.events.shrink_to_fit();
+        self.launch.history_clears.shrink_to_fit();
+        chat_view::clear_label_cache();
+        solid_icons::trim_caches();
+        self.ai.shrink_scratch();
+        crate::shell_icon_cache::trim_idle(12);
+        vnotch_rust::sys::memory::trim_working_set_debounced();
+    }
+
     fn park(&mut self) -> Result<()> {
         // SAFETY: The host remains alive while parked.
         unsafe {
@@ -646,6 +683,9 @@ impl Spotlight {
         self.glass.readability.snap(0.);
         self.visibility.closing = false;
         self.visibility.handoff = None;
+        if !self.launch.clearing_history {
+            self.worker = None;
+        }
         let generation = self.model.search.generation;
         self.model = Model {
             reduced: self.model.reduced,
@@ -653,12 +693,7 @@ impl Spotlight {
         };
         self.sync_visual_settings();
         self.model.search.generation = generation;
-        self.surface = None;
-        chat_view::clear_label_cache();
-        solid_icons::trim_caches();
-        self.ai.shrink_scratch();
-        crate::shell_icon_cache::trim_idle(24);
-        vnotch_rust::sys::memory::trim_working_set_debounced();
+        self.trim_parked_caches();
         self.schedule_ai_transcript_release();
         self.events.push_back(Event::Closed);
         self.host
@@ -1061,6 +1096,8 @@ impl Spotlight {
     }
 
     fn prune_transient(&mut self, now: f64) {
+        let morph_finished = self.motion.phase != Phase::Enter || !self.motion.moving(now);
+        let drop_open = !self.visibility.open || morph_finished;
         let m = &mut self.model;
         if m.mode_morph_at.is_some_and(|t| now - t >= 380.) {
             m.mode_morph_at = None;
@@ -1077,9 +1114,12 @@ impl Spotlight {
         }
         if m.morph_snapshot
             .as_ref()
-            .is_some_and(|(_, t)| now - *t >= 260.)
+            .is_some_and(|(_, t)| now - *t >= 260. || (!m.reduced && morph_finished))
         {
             m.morph_snapshot = None;
+        }
+        if drop_open {
+            self.glass.open_snapshot = None;
         }
         if m.search
             .glide_fade_out
@@ -1186,13 +1226,21 @@ impl Spotlight {
         Ok(())
     }
 
+    fn finish_history_clear(&mut self, ok: bool) {
+        self.launch.clearing_history = false;
+        self.launch.history_clears.push_back(ok);
+        if !self.visibility.open {
+            self.worker = None;
+        }
+    }
+
     fn reply(&mut self, response: Reply, now: f64) -> Result<()> {
         match response {
-            Reply::Preferences(p) => self.prefs = p,
-            Reply::HistoryCleared(ok) => {
-                self.launch.clearing_history = false;
-                self.launch.history_clears.push_back(ok);
+            Reply::Preferences(p) => {
+                self.prefs = p;
+                self.launch.prefs_loaded = true;
             }
+            Reply::HistoryCleared(ok) => self.finish_history_clear(ok),
             Reply::Unavailable => self.unavailable(),
             _ if !self.visibility.open || self.visibility.closing => {}
             Reply::Refresh(g) if g == self.model.search.generation => self.query()?,
@@ -1222,7 +1270,16 @@ impl Spotlight {
     fn replies(&mut self) -> Result<()> {
         let pending = self.ai.running();
         self.ai.drain();
+        let viewing_history = self.ai.viewing_history();
         let restored = self.ai.accept_restore();
+        let selected_chat = viewing_history && !self.ai.viewing_history();
+        if let Some(text) = self.ai.take_conversation()
+            && self.visibility.open
+            && !self.visibility.closing
+            && self.model.ai
+        {
+            self.copy_chat_text(&text)?;
+        }
         if restored {
             self.clear_transcript_interaction();
         }
@@ -1230,7 +1287,7 @@ impl Spotlight {
             && self.visibility.open
             && !self.visibility.closing
             && self.model.ai
-            && self.host.read().0.is_empty()
+            && (selected_chat || self.host.read().0.is_empty())
         {
             self.host.set(&self.ai.draft, false);
             self.query()?;
@@ -1251,15 +1308,27 @@ impl Spotlight {
         }
     }
 
+    fn resolve_item_title(loc: &vnotch_core::i18n::LocaleService, title: &str) -> String {
+        if title.starts_with("spotlight.system.") {
+            let localized = loc.get(title);
+            if !vnotch_core::spotlight::should_use_fallback(&localized, title) {
+                return localized;
+            }
+        }
+        title.to_owned()
+    }
+
     fn fail(&mut self, key: &str, title: &str) {
         let now = self.now();
         if let Some(v) = &self.surface {
-            self.model.failure = v.renderer.loc.get(key).replace("{0}", title);
+            let display = Self::resolve_item_title(&v.renderer.loc, title);
+            self.model.failure = v.renderer.loc.get(key).replace("{0}", &display);
             self.expires = now + 2800.;
         }
         self.trigger_shake(now);
     }
     fn pin(&mut self, item: Item, g: u64) -> Result<()> {
+        self.hydrate_prefs();
         let alias = self
             .prefs
             .apps
@@ -1287,15 +1356,16 @@ impl Spotlight {
 
     fn confirm_item(&mut self, item: Item, query: String) {
         if let Some(v) = &self.surface {
+            let display_title = Self::resolve_item_title(&v.renderer.loc, &item.title);
             self.launch.dialog = true;
             self.events.push_back(Event::Confirm {
                 session: self.visibility.id,
-                title: item.title.clone(),
+                title: display_title.clone(),
                 message: v
                     .renderer
                     .loc
                     .get("spotlight.system.confirmMessage")
-                    .replace("{0}", &item.title),
+                    .replace("{0}", &display_title),
             });
             self.launch.confirm = Some((item, query));
         }
@@ -1381,7 +1451,24 @@ impl Spotlight {
         }
         Ok(())
     }
+    fn hydrate_prefs(&mut self) {
+        if self.launch.prefs_loaded {
+            return;
+        }
+        let path = self.profile.join("spotlight-usage.preferences.json");
+        if let Ok(json) = std::fs::read_to_string(path)
+            && let Ok(model) =
+                vnotch_core::spotlight::SpotlightPreferencesModel::from_json_str(&json, |name| {
+                    std::env::var(name).ok()
+                })
+        {
+            self.prefs = model.state().clone();
+            self.launch.prefs_loaded = true;
+        }
+    }
+
     fn edit_preferences(&mut self, item: Option<Item>) -> Result<()> {
+        self.hydrate_prefs();
         let Some(view) = self.surface.as_ref().map(|s| &s.renderer) else {
             return Ok(());
         };
@@ -1471,6 +1558,7 @@ impl Spotlight {
         };
         if self.model.ai {
             self.ai.cancel_balance();
+            self.ai.invalidate_history_requests();
             self.model.agent = None;
             self.ai.draft = self.model.search.query.clone();
             self.ai.cancel()?;
@@ -2831,8 +2919,7 @@ impl Spotlight {
         self.clear_transcript_interaction();
         self.clear_ai_memory();
         if let Some(chat_id) = id {
-            self.ai.load(chat_id, 0)?;
-            self.host.set(&self.ai.draft, false);
+            self.ai.request_load(chat_id, 0)?;
         } else {
             self.ai.new_chat(&self.settings)?;
             self.host.set("", false);
@@ -2841,7 +2928,14 @@ impl Spotlight {
     }
 
     fn copy_chat_conversation(&mut self) -> Result<()> {
-        tray_win32::copy_text(self.host.hwnd, &self.ai.conversation()?)?;
+        if let Some(text) = self.ai.request_conversation()? {
+            self.copy_chat_text(&text)?;
+        }
+        Ok(())
+    }
+
+    fn copy_chat_text(&mut self, text: &str) -> Result<()> {
+        tray_win32::copy_text(self.host.hwnd, text)?;
         self.ai.set_status("spotlight.ai.copied");
         Ok(())
     }
@@ -2856,7 +2950,13 @@ impl Spotlight {
 
     fn delete_chat(&mut self, id: &str) -> Result<()> {
         self.ai_memory.scroll = None;
-        self.ai.request_delete(id)
+        let selected = self.ai.id == id;
+        self.ai.request_delete(id)?;
+        if selected {
+            self.host.set("", false);
+            self.model.search.query.clear();
+        }
+        Ok(())
     }
 
     fn activate_chat(&mut self, button: ai::Button) -> Result<()> {
@@ -2881,7 +2981,10 @@ impl Spotlight {
             Button::History(start) => self.ai.request_history(start)?,
             Button::Load(id) => self.open_or_reset_chat(Some(&id))?,
             Button::Older(before) => self.ai.older(before)?,
-            Button::Latest => self.ai.latest(),
+            Button::Latest => {
+                self.ai.invalidate_history_requests();
+                self.ai.latest();
+            }
             Button::Delete(id) => self.delete_chat(&id)?,
             Button::Prompt(value) => self.host.set(&value, false),
             Button::Back | Button::None => {}
@@ -3651,6 +3754,37 @@ mod tests {
         popup.glass.open_snapshot = Some(image::RgbaImage::new(4, 4));
         popup.park()?;
         assert!(popup.glass.open_snapshot.is_none());
+        assert!(popup.surface.is_none());
+        assert!(popup.glass.worker.is_none());
+        assert!(popup.worker.is_none());
+        popup.shutdown()
+    }
+
+    #[test]
+    fn open_snapshot_drops_immediately_once_open_morph_finishes() -> Result<()> {
+        let mut popup = test_popup(false)?;
+        popup.sync_surface()?;
+        popup.set_notch(Some(Notch {
+            bounds: RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 32,
+            },
+            top: 0.,
+            bottom: 14.,
+        }));
+        let now = popup.now();
+        popup.visibility.open = true;
+        popup.motion = Motion::open(now, 66., Some(Pose::default()), false);
+        popup.set_open_snapshot(Some(image::RgbaImage::new(4, 4)));
+        assert!(popup.model.morph_snapshot.is_some());
+        // Once the open morph settles, morph_snapshot and open_snapshot are dropped immediately.
+        let after_morph = now + popup.motion.duration + 10.;
+        popup.glass.open_snapshot = Some(image::RgbaImage::new(4, 4));
+        popup.prune_transient(after_morph);
+        assert!(popup.model.morph_snapshot.is_none());
+        assert!(popup.glass.open_snapshot.is_none());
         popup.shutdown()
     }
 
@@ -3675,6 +3809,72 @@ mod tests {
         popup.set_open_snapshot(Some(image::RgbaImage::new(4, 4)));
         assert!(popup.model.morph_snapshot.is_some());
         assert!(popup.motion.delay.abs() <= f64::EPSILON);
+        popup.shutdown()
+    }
+
+    #[test]
+    fn hydrate_prefs_loads_excluded_folders_from_disk_before_worker_reply() -> Result<()> {
+        let mut popup = test_popup(true)?;
+        std::fs::create_dir_all(&popup.profile)?;
+        let prefs_path = popup.profile.join("spotlight-usage.preferences.json");
+        std::fs::write(
+            &prefs_path,
+            r#"{"Apps":[],"ExcludedFolders":["C:\\Users\\Public"]}"#,
+        )?;
+        assert!(popup.prefs.excluded_folders.is_empty());
+        popup.hydrate_prefs();
+        assert_eq!(popup.prefs.excluded_folders, vec![r"C:\Users\Public"]);
+        assert!(popup.launch.prefs_loaded);
+        popup.shutdown()
+    }
+
+    #[test]
+    fn system_item_confirm_and_launch_failure_localize_key() -> Result<()> {
+        let mut popup = test_popup(true)?;
+        popup.sync_surface()?;
+        let item = Item::new(
+            "sys:restart",
+            Kind::SystemAction,
+            "spotlight.system.restart",
+            "",
+        );
+        popup.confirm_item(item, "restart".into());
+        let Some(Event::Confirm { title, message, .. }) = popup.next_event() else {
+            return Err("Expected confirm event".into());
+        };
+        assert!(!title.starts_with("spotlight.system."));
+        assert!(!message.contains("spotlight.system."));
+        popup.handle_launch_reply((false, false, "spotlight.system.restart".into()), 10.0)?;
+        assert!(!popup.model.failure.contains("spotlight.system."));
+        popup.shutdown()
+    }
+
+    #[test]
+    fn preview_settings_preserve_ai_draft() -> Result<()> {
+        let mut popup = test_popup(true)?;
+        popup.sync_surface()?;
+        popup.ai.draft = "keep this draft".into();
+        let mut preview = popup.settings.clone();
+        preview.spotlight_ai_provider = "Gemini".into();
+        preview.invisible_mode = true;
+        popup.apply_settings_with_commit(&preview, true, false)?;
+        assert_eq!(popup.ai.draft, "keep this draft");
+        popup.apply_settings_with_commit(&preview, true, true)?;
+        assert!(popup.ai.draft.is_empty());
+        popup.shutdown()
+    }
+
+    #[test]
+    fn deleting_active_chat_clears_edit_box() -> Result<()> {
+        let mut popup = test_popup(true)?;
+        popup.ai.id = "chat-active".into();
+        popup.host.set("unsent prompt", false);
+        popup.model.search.query = "unsent prompt".into();
+        popup.delete_chat("chat-other")?;
+        assert_eq!(popup.host.read().0, "unsent prompt");
+        popup.delete_chat("chat-active")?;
+        assert!(popup.host.read().0.is_empty());
+        assert!(popup.model.search.query.is_empty());
         popup.shutdown()
     }
 }

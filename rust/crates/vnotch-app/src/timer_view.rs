@@ -68,6 +68,46 @@ mod tests {
     }
 
     #[test]
+    fn glass_controls_preserve_the_panel_through_transitions() -> Result<()> {
+        let locale = vnotch_core::i18n::LocaleService::new(&[]);
+        let mut view = TimerView::new(96, &locale)?;
+        let timer = Timer::default();
+        let pose = TimerPose::default();
+        for opacity in [0.5, 1.0] {
+            let backdrop = image::Rgba([40, 60, 80, 255]);
+            let mut image = image::RgbaImage::from_pixel(600, 380, backdrop);
+            let mut canvas = Canvas {
+                font: &mut view.font,
+                target: Target {
+                    image: &mut image,
+                    origin: (0.0, 0.0),
+                    scale: 1.0,
+                    opacity,
+                    clip: crate::clock::Clip {
+                        left: 0,
+                        top: 0,
+                        right: 600,
+                        bottom: 380,
+                    },
+                },
+            };
+            canvas.controls_flow((&timer, &pose), &mut view.countdown_flow, (0.0, true, true))?;
+            canvas.ambient(&timer, &pose, (&view.sounds, &view.sync, AMBER, true))?;
+            for x in [29, 99, 169, 239, 309, 379, 449, 519] {
+                let chip = image.get_pixel(x, 315);
+                assert_ne!(chip, &backdrop);
+                assert!(chip[2] > chip[0]);
+            }
+            let panel = image.get_pixel(510, 240);
+            assert_ne!(panel, &backdrop);
+            for (x, y) in [(42, 265), (480, 260), (541, 258)] {
+                assert_eq!(image.get_pixel(x, y), panel);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn aa_play_triangle_and_speaker_draw_smoothly() -> Result<()> {
         let locale = vnotch_core::i18n::LocaleService::new(&[]);
         let mut view = TimerView::new(144, &locale)?;
@@ -604,7 +644,7 @@ impl TimerView {
         )?;
         canvas.target.opacity = base_opacity * unfold.noise.0;
         canvas.target.origin = (base_origin.0, base_origin.1 + unfold.noise.1);
-        canvas.ambient(timer, pose, (&self.sounds, &self.sync, accent))?;
+        canvas.ambient(timer, pose, (&self.sounds, &self.sync, accent, glass))?;
         Ok(())
     }
 }
@@ -673,17 +713,22 @@ impl Canvas<'_> {
         let rr = 20.0 * pose.reset_scale;
         let border = blend_rgb([60; 3], [94; 3], pose.reset_hover);
         let surface = blend_rgb([34; 3], [46; 3], pose.reset_hover);
-        self.fill([53.0 - rr, 265.0 - rr, rr * 2.0, rr * 2.0], rr, border);
-        self.fill(
-            [
-                53.0 - rr + 1.0,
-                265.0 - rr + 1.0,
-                (rr - 1.0) * 2.0,
-                (rr - 1.0) * 2.0,
-            ],
-            (rr - 1.0).max(0.0),
-            surface,
-        );
+        let reset = [53.0 - rr, 265.0 - rr, rr * 2.0, rr * 2.0];
+        if glass {
+            self.glass_outline(reset, rr, border);
+        } else {
+            self.fill(reset, rr, border);
+            self.fill(
+                [
+                    53.0 - rr + 1.0,
+                    265.0 - rr + 1.0,
+                    (rr - 1.0) * 2.0,
+                    (rr - 1.0) * 2.0,
+                ],
+                (rr - 1.0).max(0.0),
+                surface,
+            );
+        }
         let sq = 11.0 * pose.reset_scale;
         self.fill(
             [53.0 - sq * 0.5, 265.0 - sq * 0.5, sq, sq],
@@ -691,8 +736,8 @@ impl Canvas<'_> {
             [235; 3],
         );
         self.play_button(pose);
-        self.display((timer, pose), flow, (now, reduced))?;
-        self.steps(timer.held, pose);
+        self.display((timer, pose), flow, (now, reduced, glass))?;
+        self.steps(timer.held, pose, glass);
         Ok(())
     }
 
@@ -700,19 +745,24 @@ impl Canvas<'_> {
         &mut self,
         (timer, pose): (&Timer, &TimerPose),
         flow: &mut crate::widgets::NumberFlow,
-        (now, reduced): (f64, bool),
+        (now, reduced, glass): (f64, bool, bool),
     ) -> Result<()> {
         let state = timer.state();
         let base_border = blend_rgb([52; 3], AMBER, pose.border_edit);
         let base_border = blend_rgb(base_border, ACCENT, pose.border_error);
         let border = blend_rgb(base_border, AMBER, pose.border_flash);
         let sx = pose.shake_x;
-        self.fill([139.0 + sx, 242.0, 384.0, 46.0], 13.0, border);
-        self.gradient(
-            [140.0 + sx, 243.0, 382.0, 44.0],
-            12.0,
-            ([11; 3], [8; 3], [5; 3]),
-        );
+        let field = [139.0 + sx, 242.0, 384.0, 46.0];
+        if glass {
+            self.glass_outline(field, 13.0, border);
+        } else {
+            self.fill(field, 13.0, border);
+            self.gradient(
+                [140.0 + sx, 243.0, 382.0, 44.0],
+                12.0,
+                ([11; 3], [8; 3], [5; 3]),
+            );
+        }
         let text = timer.visible_input(now).map_or_else(
             || format_remaining_ticks(state.remaining_ticks),
             str::to_owned,
@@ -721,7 +771,7 @@ impl Canvas<'_> {
         self.duration_text((timer, &text), disp, (flow, now, reduced))?;
         let saved_opacity = self.target.opacity;
         self.target.opacity = saved_opacity * pose.track_alpha.clamp(0.0, 1.0);
-        self.fill([154.0 + sx, 277.0, 354.0, 3.0], 1.5, [26; 3]);
+        self.neutral_fill([154.0 + sx, 277.0, 354.0, 3.0], 1.5, (26, glass));
         let length = pose.progress.clamp(0.0, 1.0) * 354.0;
         if length > 0.0 {
             self.fill([154.0 + sx, 277.0, length, 3.0], 1.5, AMBER);
@@ -896,11 +946,16 @@ impl Canvas<'_> {
         }
     }
 
-    fn steps(&mut self, held: Control, pose: &TimerPose) {
+    fn steps(&mut self, held: Control, pose: &TimerPose, glass: bool) {
         let dim = pose.step_alpha.clamp(0.4, 1.0);
         let scale_rgb = |c: Color| c.map(|v| super::render::byte(f64::from(v) * dim));
-        self.fill([533.0, 242.0, 34.0, 46.0], 13.0, scale_rgb([54; 3]));
-        self.fill([534.0, 243.0, 32.0, 44.0], 12.0, scale_rgb([33; 3]));
+        let field = [533.0, 242.0, 34.0, 46.0];
+        if glass {
+            self.glass_outline(field, 13.0, scale_rgb([54; 3]));
+        } else {
+            self.fill(field, 13.0, scale_rgb([54; 3]));
+            self.fill([534.0, 243.0, 32.0, 44.0], 12.0, scale_rgb([33; 3]));
+        }
         for (slot, dir, top) in [(0, 1, 243.0), (1, -1, 266.0)] {
             let active = if held == Control::Step(dir) {
                 1.0
@@ -909,10 +964,19 @@ impl Canvas<'_> {
             };
             if active > 0.01 {
                 let hi = blend_rgb(scale_rgb([33; 3]), scale_rgb([65; 3]), active);
-                self.fill([534.0, top, 32.0, 21.0], 10.0, hi);
+                let saved = self.target.opacity;
+                if glass {
+                    self.target.opacity *= active;
+                }
+                self.neutral_fill([534.0, top, 32.0, 21.0], 10.0, (hi[0], glass));
+                self.target.opacity = saved;
             }
         }
-        self.fill([538.0, 265.0, 24.0, 1.0], 0.5, scale_rgb([58; 3]));
+        self.neutral_fill(
+            [538.0, 265.0, 24.0, 1.0],
+            0.5,
+            (scale_rgb([58; 3])[0], glass),
+        );
         let glyph = scale_rgb([235; 3]);
         self.fill([549.25, 248.0, 1.5, 11.0], 0.75, glyph);
         for y in [253.0, 276.0] {
@@ -924,14 +988,22 @@ impl Canvas<'_> {
         &mut self,
         timer: &Timer,
         pose: &TimerPose,
-        (sounds, sync, accent): (&[String], &str, Color),
+        (sounds, sync, accent, glass): (&[String], &str, Color, bool),
     ) -> Result<()> {
-        self.ambient_chips(timer.noise.playing_kind, pose, (sounds, accent))?;
-        self.ambient_volume(pose, accent);
+        self.ambient_chips(timer.noise.playing_kind, pose, (sounds, accent, glass))?;
+        self.ambient_volume(pose, accent, glass);
         self.speaker(pose);
-        let track = blend_rgb([42; 3], accent, pose.sync_pos);
+        let base = [42; 3];
+        let track = blend_rgb(if glass { WHITE } else { base }, accent, pose.sync_pos);
         let track = blend_rgb(track, [235; 3], pose.sync_hover * 0.15);
-        self.fill([466.0, 341.0, 28.0, 16.0], 8.0, track);
+        let toggle = [466.0, 341.0, 28.0, 16.0];
+        let saved = self.target.opacity;
+        if glass {
+            let idle = blend_rgb(base, [235; 3], pose.sync_hover * 0.15);
+            self.target.opacity *= mix(f64::from(idle[0]) / 255.0, 1.0, pose.sync_pos);
+        }
+        self.fill(toggle, 8.0, track);
+        self.target.opacity = saved;
         let knob_x = mix(468.0, 480.0, pose.sync_pos);
         self.fill([knob_x, 343.0, 12.0, 12.0], 6.0, WHITE);
         self.label(sync, (539.5, 349.0), (11.0, [224; 3]))
@@ -964,12 +1036,12 @@ impl Canvas<'_> {
         &mut self,
         playing: i32,
         pose: &TimerPose,
-        (sounds, accent): (&[String], Color),
+        (sounds, accent, glass): (&[String], Color, bool),
     ) -> Result<()> {
         for (i, entry) in NOISE_CATALOG.iter().enumerate() {
             let x = 22.0 + f64::from(entry.kind) * 70.0;
             let bg = blend_rgb([18; 3], [32; 3], pose.chip_hover[i]);
-            self.fill([x, 302.0, 66.0, 26.0], 13.0, bg);
+            self.neutral_fill([x, 302.0, 66.0, 26.0], 13.0, (bg[0], glass));
         }
         let saved = self.target.opacity;
         self.ambient_pill(pose, accent, saved);
@@ -992,7 +1064,7 @@ impl Canvas<'_> {
         Ok(())
     }
 
-    fn ambient_volume(&mut self, pose: &TimerPose, accent: Color) {
+    fn ambient_volume(&mut self, pose: &TimerPose, accent: Color, glass: bool) {
         let volume = pose.vol_fill.clamp(0.0, 1.0);
         let (sx, sy, anchor) = pose.vol_overscroll;
         let radius = (2.0 + 1.2 * pose.vol_hover) * sy;
@@ -1000,7 +1072,11 @@ impl Canvas<'_> {
         let left = pivot + (62.0 - pivot) * sx;
         let width = 389.5 * sx;
         let fill = width * volume;
-        self.fill([left, 349.0 - radius, width, radius * 2.0], radius, [34; 3]);
+        self.neutral_fill(
+            [left, 349.0 - radius, width, radius * 2.0],
+            radius,
+            (34, glass),
+        );
         if fill > 0.0 {
             self.fill([left, 349.0 - radius, fill, radius * 2.0], radius, accent);
         }

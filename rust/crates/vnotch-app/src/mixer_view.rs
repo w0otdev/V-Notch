@@ -335,6 +335,19 @@ impl Panel<'_> {
         }
     }
 
+    fn slider_percent(&mut self, value: f64, y: f64) -> Result<()> {
+        let percent = format!("{}%", (value * 100.0).round_ties_even());
+        let half =
+            self.canvas.font.label(&percent, 12.5)?.advance / (2.0 * self.canvas.target.scale);
+        let pct_ink = if self.mixer.is_liquid_glass() {
+            WHITE
+        } else {
+            MUTED
+        };
+        self.canvas
+            .label(&percent, (484.0 - half, y), (12.5, pct_ink))
+    }
+
     fn slider(&mut self, row: Row, y: f64) -> Result<()> {
         let value = f64::from(self.mixer.level(row));
         let fill = THUMB / 2.0 + (SLIDER_WIDTH - THUMB) * value;
@@ -348,8 +361,11 @@ impl Panel<'_> {
         let width = SLIDER_WIDTH * sx;
         let fill_w = fill * sx;
         self.mute_button(row, y);
-        self.canvas
-            .fill([left, y - radius, width, radius * 2.0], radius, TRACK);
+        self.canvas.neutral_fill(
+            [left, y - radius, width, radius * 2.0],
+            radius,
+            (TRACK[0], self.mixer.is_liquid_glass()),
+        );
         let accent = self.mixer.accent_color();
         self.canvas
             .fill([left, y - radius, fill_w, radius * 2.0], radius, accent);
@@ -359,16 +375,7 @@ impl Panel<'_> {
             thumb,
             WHITE,
         );
-        let percent = format!("{}%", (value * 100.0).round_ties_even());
-        let half =
-            self.canvas.font.label(&percent, 12.5)?.advance / (2.0 * self.canvas.target.scale);
-        let pct_ink = if self.mixer.is_liquid_glass() {
-            WHITE
-        } else {
-            MUTED
-        };
-        self.canvas
-            .label(&percent, (484.0 - half, y), (12.5, pct_ink))
+        self.slider_percent(value, y)
     }
 
     fn thumb_glow(&mut self, held: bool, (cx, cy): (f64, f64), thumb: f64) {
@@ -396,10 +403,7 @@ impl Panel<'_> {
         let left = 588.0 - w * 0.5;
         let top = y - h * 0.5;
         let border = blend_rgb([38; 3], [64; 3], hover);
-        let fill = blend_rgb([0; 3], [31; 3], hover);
-        self.canvas.fill([left, top, w, h], 6.0, border);
-        self.canvas
-            .fill([left + 1.0, top + 1.0, w - 2.0, h - 2.0], 5.0, fill);
+        self.canvas.glass_outline([left, top, w, h], 6.0, border);
         let (icon, fallback) = match row {
             Row::Output => (0, &self.labels.speakers),
             Row::Input => (1, &self.labels.microphone),
@@ -423,19 +427,28 @@ impl Panel<'_> {
         self.canvas.left(text, (516.0, y, width), (12.0, color))
     }
 
+    fn menu_background(&mut self, top: f64, height: f64) {
+        if self.mixer.is_liquid_glass() {
+            self.canvas
+                .glass_box([488., top, 200., height], 9., (1. - 28. / 255., 60. / 255.));
+        } else {
+            self.canvas.fill([488.0, top, 200.0, height], 9.0, [60; 3]);
+            self.canvas
+                .fill([489.0, top + 1.0, 198.0, height - 2.0], 8.0, [28; 3]);
+        }
+    }
+
     fn menu(&mut self, menu: Menu) -> Result<()> {
         let top = menu.top(self.now);
         self.canvas.target.opacity *= menu.fade(self.now);
-        self.canvas
-            .fill([488.0, top, 200.0, menu.height], 9.0, [60; 3]);
-        self.canvas
-            .fill([489.0, top + 1.0, 198.0, menu.height - 2.0], 8.0, [28; 3]);
+        let glass = self.mixer.is_liquid_glass();
+        self.menu_background(top, menu.height);
         self.clip_y(top + 5.0, top + menu.height - 5.0);
         if let Some(hy) = self.mixer.menu_highlight_y(self.now) {
-            self.canvas.fill(
+            self.canvas.neutral_fill(
                 [493.0, hy - MENU_ITEM / 2.0, 190.0, MENU_ITEM],
                 5.0,
-                [54; 3],
+                (54, glass),
             );
         }
         for (index, device) in self.mixer.devices(menu.row).iter().enumerate() {
@@ -444,8 +457,11 @@ impl Panel<'_> {
                 continue;
             }
             if device.is_default {
-                self.canvas
-                    .fill([493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM], 5.0, [54; 3]);
+                self.canvas.neutral_fill(
+                    [493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM],
+                    5.0,
+                    (54, glass),
+                );
                 self.canvas.label("✓", (506.0, y), (12.0, WHITE))?;
             }
             self.canvas
@@ -538,6 +554,36 @@ fn apply_scroll_fade(target: &mut Target<'_>, strip: &StripBackup, strength: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_preserves_backdrop_during_and_after_transition() -> Result<()> {
+        let mut mixer = Mixer::default();
+        mixer.update(crate::compare::sample_mixer(), -1000.0);
+        let locale = vnotch_core::i18n::LocaleService::new(&[]);
+        let mut view = MixerView::new(96, &locale)?;
+        let backdrop = image::Rgba([40, 60, 80, 255]);
+        for opacity in [0.5, 1.0] {
+            let mut image = image::RgbaImage::from_pixel(720, 380, backdrop);
+            let target = Target {
+                clip: super::super::clock::Clip {
+                    left: 0,
+                    top: 0,
+                    right: 720,
+                    bottom: 380,
+                },
+                image: &mut image,
+                origin: (0.0, 0.0),
+                scale: 1.0,
+                opacity,
+            };
+            view.draw(target, &mixer, 500.0)?;
+            for y in [85, 127, 207] {
+                assert_ne!(*image.get_pixel(488, y), backdrop);
+                assert_eq!(*image.get_pixel(493, y), backdrop);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn scroll_fade_strips_preserve_backdrop_near_clipped_edges() {

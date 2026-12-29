@@ -72,7 +72,7 @@ impl BluetoothPnPProvider for Win32BluetoothPnPProvider {
             present_ids.extend(query_cm_device_ids(enumerator, true));
             all_ids.extend(query_cm_device_ids(enumerator, false));
         }
-        let mut candidates = Vec::with_capacity(all_ids.len());
+        let mut candidates = Vec::new();
         for instance_id in all_ids {
             if let Some(cand) = read_devnode_battery_candidate(&instance_id) {
                 candidates.push(cand);
@@ -561,6 +561,7 @@ impl PowerBtMonitorHost {
         let merged = run_pnp_with_timeout(rt, &self.inner, &self.cancel, sf_guard)?;
         let mut guard = self.inner.cache.lock();
         guard.devices.clone_from(&merged);
+        guard.devices.shrink_to_fit();
         guard.fetched_at = Some(Instant::now());
         drop(guard);
         let _ = self.inner.events.push(M05Event::BtDevicesUpdated {

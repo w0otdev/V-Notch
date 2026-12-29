@@ -13,8 +13,8 @@ use vnotch_core::platform::{
 };
 use vnotch_rust::events::{EventQueue, ShellEvent, WM_VNOTCH_WAKE};
 use vnotch_rust::sys::m04::desktop_probe::{
-    desktop_edge_probe_notch_rect_obscured, get_desktop_layer_insert_after,
-    invalidate_desktop_host_cache, is_window_directly_above_desktop,
+    desktop_edge_probe_notch_rect_obscured, get_desktop_layer_insert_after_rect,
+    invalidate_desktop_host_cache, is_window_directly_above_desktop_rect,
 };
 use vnotch_rust::sys::m04::hooks::{destroy_input_hook, install_foreground_hook};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
@@ -26,9 +26,9 @@ use windows_sys::Win32::UI::{
     WindowsAndMessaging::{
         EVENT_SYSTEM_FOREGROUND, GA_ROOTOWNER, GW_HWNDPREV, GWL_EXSTYLE, GetAncestor,
         GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-        GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, KillTimer, PostMessageW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, WS_EX_TOPMOST,
-        WindowFromPoint,
+        GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOPMOST, IsIconic, IsWindowVisible, KillTimer,
+        PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos,
+        WS_EX_TOPMOST, WindowFromPoint,
     },
 };
 
@@ -84,6 +84,157 @@ mod tests {
         layer.phase = Phase::Checking(Order::Top);
         assert_eq!(layer.target(Activity::Hold, 20.), Some(Order::Top));
         assert_eq!(layer.target(Activity::Away, 30.), None);
+    }
+
+    #[test]
+    fn leaving_the_edge_cancels_a_pending_reveal_above_the_shell_bar() {
+        let mut layer = Layer {
+            order: Order::Desktop,
+            above_shell_bar: true,
+            ..Default::default()
+        };
+        assert_eq!(layer.target(Activity::Promote, 0.), Some(Order::Top));
+        layer.phase = Phase::Checking(Order::Top);
+        assert_eq!(layer.target(Activity::Away, 50.), None);
+        assert_eq!(layer.target(Activity::Away, 270.), Some(Order::Desktop));
+    }
+
+    #[test]
+    fn recording_updates_do_not_raise_a_demoted_notch_during_idle_hide() -> crate::Result<()> {
+        use crate::window::{create_preview, power_win32};
+        use vnotch_rust::sys::m05::PrivacyStateSnapshot;
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        use windows_sys::w;
+
+        let root = std::env::temp_dir().join(format!("VNotch-IdlePrivacy-{}", std::process::id()));
+        let (preferences, _) = crate::settings::Preferences::open_at(&root.join("settings.json"))?;
+        let mut view = crate::motion::MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.settings.stay_behind_windows = true;
+        view.settings.enable_idle_auto_hide = true;
+        view.settings.idle_auto_hide_delay = 5000;
+        view.settings.hide_on_exclusive_fullscreen = false;
+        view.settings.hide_on_windowed_fullscreen = false;
+        let hwnd = power_win32::create(
+            std::ptr::null_mut(),
+            POINT::default(),
+            w!("VNotchIdlePrivacyTest"),
+            w!(""),
+        )?;
+        let result = (|| -> crate::Result<()> {
+            let mut host = create_preview(hwnd, view, preferences, false)?;
+            host.reduced_motion = false;
+            host.monitor_center.y = -100_000;
+            host.desktop_layer.order = Order::Desktop;
+            let recording = PrivacyStateSnapshot {
+                is_enabled: true,
+                screen_recording_active: true,
+                ..Default::default()
+            };
+            host.view.privacy.queue_snapshot(recording.clone())?;
+            assert!(host.refresh_backends(0., 0)?);
+            let layer = &mut host.desktop_layer;
+            assert_eq!(layer.target(Activity::Promote, 0.), Some(Order::Top));
+            layer.begin(Order::Top, true, 0.);
+            assert!(layer.presented(hwnd, 0.));
+            assert_eq!(layer.pose(350.), (1., 0.));
+            assert!(host.view.frame(500.).privacy.is_some());
+            assert!(!host.check_visibility(500)?);
+            let layer = &mut host.desktop_layer;
+            assert_eq!(layer.target(Activity::Away, 720.), Some(Order::Desktop));
+            layer.begin(Order::Desktop, true, 720.);
+            assert_eq!(layer.pose(970.), (0., 1.));
+            layer.presented(hwnd, 970.);
+            assert!(layer.is_demoted());
+            assert!(!host.check_visibility(5000)?);
+            assert!(!host.visibility.hidden());
+            assert!(host.check_visibility(5500)?);
+            for ms in [5550, 5600, 5750] {
+                host.check_visibility(ms)?;
+                assert!(host.visibility.hidden());
+                assert!(host.desktop_layer.is_demoted());
+                assert!(host.repaint_due());
+            }
+            host.finish_visibility_hide(5750.);
+            assert!(!host.visibility.visible_on_screen());
+            for state in [
+                recording.clone(),
+                PrivacyStateSnapshot::default(),
+                recording,
+            ] {
+                host.view.privacy.queue_snapshot(state)?;
+                assert!(!host.refresh_backends(6000., 6000)?);
+                assert!(host.visibility.hidden());
+                assert!(host.desktop_layer.is_demoted());
+                assert_eq!(host.next_interval(6000.), Duration::ZERO);
+            }
+            assert!(host.wake_from_idle(6100));
+            assert!(!host.desktop_layer.is_demoted());
+            assert!(!host.visibility.hidden());
+            assert!(host.view.frame(6500.).privacy.is_some());
+            Ok(())
+        })();
+        // SAFETY: The hidden window and its timers belong to this test thread.
+        unsafe { DestroyWindow(hwnd) };
+        std::fs::remove_dir_all(root)?;
+        result
+    }
+
+    #[test]
+    fn denied_desktop_anchor_falls_back_without_raising_the_notch() {
+        let mut attempts = Vec::new();
+        let mut anchor_id = 0_u8;
+        let anchor = std::ptr::from_mut(&mut anchor_id).cast();
+        let moved = place_at_anchor(anchor, |candidate| {
+            attempts.push(candidate);
+            if candidate == HWND_BOTTOM {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        });
+        assert!(moved.is_ok());
+        assert_eq!(attempts, [anchor, HWND_BOTTOM]);
+
+        for (target, error) in [
+            (HWND_TOPMOST, io::ErrorKind::PermissionDenied),
+            (anchor, io::ErrorKind::InvalidInput),
+        ] {
+            let result = place_at_anchor(target, |candidate| {
+                assert_eq!(candidate, target);
+                Err(error.into())
+            });
+            assert_eq!(result.unwrap_err().kind(), error);
+        }
+    }
+
+    #[test]
+    fn failed_placement_after_hover_retries_without_replaying_the_slide() {
+        let mut layer = Layer {
+            order: Order::Desktop,
+            ..Default::default()
+        };
+        assert_eq!(layer.target(Activity::Promote, 0.), Some(Order::Top));
+        layer.begin(Order::Top, true, 0.);
+        assert_eq!(layer.switch_after_present(0.), Some(Order::Top));
+        layer.order = Order::Top;
+        assert_eq!(layer.pose(350.), (1., 0.));
+        assert_eq!(layer.target(Activity::Away, 400.), None);
+        assert_eq!(layer.target(Activity::Away, 620.), Some(Order::Desktop));
+        layer.begin(Order::Desktop, true, 620.);
+        assert_eq!(layer.pose(870.), (0., 1.));
+        assert_eq!(layer.switch_after_present(870.), Some(Order::Desktop));
+        layer.placement_failed(Order::Desktop);
+        assert_eq!(layer.pose(880.), (1., 0.));
+        assert_eq!(layer.target(Activity::Away, 900.), None);
+        assert_eq!(layer.target(Activity::Away, 1120.), Some(Order::Desktop));
+        assert_eq!(
+            layer.begin(Order::Desktop, true, 1120.),
+            Some(Order::Desktop)
+        );
+        assert!(!layer.animating());
     }
 
     #[test]
@@ -337,6 +488,36 @@ mod tests {
         let mut burst = BurstSchedule::default();
         assert_eq!(burst.arm(500, MYDOCKFINDER_BURST), Some(250));
         assert_eq!(burst.poll(750), (true, Some(3750)));
+    }
+
+    #[test]
+    fn desktop_above_shell_bar_reprobes_on_away_and_stops_once_demoted() {
+        let mut layer = Layer {
+            order: Order::Desktop,
+            above_shell_bar: true,
+            ..Default::default()
+        };
+        assert_eq!(layer.target(Activity::Away, 100.), None);
+        assert_eq!(layer.target(Activity::Away, 319.), None);
+        assert_eq!(layer.target(Activity::Away, 320.), Some(Order::Desktop));
+
+        assert_eq!(
+            layer.begin(Order::Desktop, true, 320.),
+            Some(Order::Desktop)
+        );
+        assert_eq!(layer.pose(445.), (1., 0.));
+        assert_eq!(layer.target(Activity::Away, 450.), None);
+        assert_eq!(layer.target(Activity::Away, 670.), Some(Order::Desktop));
+        assert_eq!(
+            layer.begin(Order::Desktop, true, 670.),
+            Some(Order::Desktop)
+        );
+        assert_eq!(layer.pose(795.), (1., 0.));
+        assert_eq!(layer.target(Activity::Promote, 800.), Some(Order::Top));
+
+        layer.above_shell_bar = false;
+        assert_eq!(layer.target(Activity::Away, 900.), None);
+        assert_eq!(layer.target(Activity::Away, 1200.), None);
     }
 }
 
@@ -858,10 +1039,58 @@ impl Probe {
 #[derive(Default)]
 pub(super) struct Layer {
     order: Order,
+    above_shell_bar: bool,
+    retry_order: Option<Order>,
     phase: Phase,
     probe: Option<Probe>,
     watchdog: ZOrderWatchdog,
     status_until: Option<Instant>,
+}
+
+fn place_window(hwnd: HWND, anchor: HWND) -> io::Result<()> {
+    // SAFETY: Only the UI thread changes its own HWND. Keep focus, bounds
+    // and visibility, including an independently hidden fullscreen notch.
+    let moved = unsafe {
+        SetWindowPos(
+            hwnd,
+            anchor,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) != 0
+    };
+    if moved {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn place_at_anchor(anchor: HWND, mut place: impl FnMut(HWND) -> io::Result<()>) -> io::Result<()> {
+    match place(anchor) {
+        // A recording overlay or shell window can reject insertion relative to its HWND.
+        // Lower our own popup without referencing that window.
+        Err(error) if anchor != HWND_TOPMOST && error.kind() == io::ErrorKind::PermissionDenied => {
+            place(HWND_BOTTOM)
+        }
+        result => result,
+    }
+}
+
+fn apply_desktop_placement(hwnd: HWND, rect: RECT) -> io::Result<bool> {
+    let attempt = || {
+        let anchor = get_desktop_layer_insert_after_rect(hwnd as i64, rect) as HWND;
+        place_at_anchor(anchor, |target| place_window(hwnd, target))?;
+        Ok(anchor == HWND_TOPMOST)
+    };
+    let first = attempt();
+    if first.is_ok() {
+        return first;
+    }
+    invalidate_desktop_host_cache();
+    attempt()
 }
 
 impl Layer {
@@ -898,7 +1127,10 @@ impl Layer {
     }
 
     pub(super) fn ensure_desktop(&mut self, hwnd: HWND) {
-        if self.order == Order::Desktop && !is_window_directly_above_desktop(hwnd as i64).0 {
+        if self.order == Order::Desktop
+            && !self.animating()
+            && !is_window_directly_above_desktop_rect(hwnd as i64, HIT_AREA.get()).0
+        {
             self.apply(hwnd, Order::Desktop);
         }
     }
@@ -925,27 +1157,31 @@ impl Layer {
     }
 
     fn target(&mut self, activity: Activity, now: f64) -> Option<Order> {
+        if matches!(
+            (activity, self.retry_order),
+            (Activity::Promote, Some(Order::Desktop)) | (Activity::Away, Some(Order::Top))
+        ) {
+            self.retry_order = None;
+        }
         if self.order == Order::Desktop {
             if activity == Activity::Promote
                 || activity == Activity::Hold && matches!(self.phase, Phase::Checking(Order::Top))
             {
                 return Some(Order::Top);
             }
-            self.phase = Phase::Rest;
-            return None;
+            if !self.above_shell_bar {
+                self.phase = Phase::Rest;
+                return None;
+            }
+            if matches!(self.phase, Phase::Checking(Order::Top)) {
+                self.phase = Phase::Rest;
+            }
         }
         if matches!(self.phase, Phase::Reveal { .. }) {
             return None;
         }
         if activity != Activity::Away {
-            self.phase = if matches!(self.phase, Phase::Hide(_)) {
-                Phase::Reveal {
-                    start: now,
-                    from: self.pose(now),
-                }
-            } else {
-                Phase::Rest
-            };
+            self.interrupt_hide(now);
             return None;
         }
         match self.phase {
@@ -957,8 +1193,20 @@ impl Layer {
         None
     }
 
+    fn interrupt_hide(&mut self, now: f64) {
+        self.phase = if matches!(self.phase, Phase::Hide(_)) {
+            Phase::Reveal {
+                start: now,
+                from: self.pose(now),
+            }
+        } else {
+            Phase::Rest
+        };
+    }
+
     fn begin(&mut self, order: Order, animate: bool, now: f64) -> Option<Order> {
-        if !animate {
+        // Shell-bar retries refresh placement even when the layer stays the same.
+        if !animate || self.order == order || self.retry_order == Some(order) {
             self.phase = Phase::Rest;
             return Some(order);
         }
@@ -1016,40 +1264,44 @@ impl Layer {
         Some(order)
     }
 
+    fn placement_failed(&mut self, order: Order) {
+        self.retry_order = Some(order);
+        self.phase = Phase::Restore;
+    }
+
     fn apply(&mut self, hwnd: HWND, order: Order) {
-        let position = |anchor| {
-            // SAFETY: Only the UI thread changes its own HWND. Keep focus, bounds
-            // and visibility, including an independently hidden fullscreen notch.
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    anchor,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                ) != 0
-            }
+        let placement = match order {
+            Order::Top => place_window(hwnd, HWND_TOPMOST).map(|()| false),
+            Order::Desktop => apply_desktop_placement(hwnd, HIT_AREA.get()),
         };
-        let anchor = || get_desktop_layer_insert_after(hwnd as i64) as HWND;
-        let moved = match order {
-            Order::Top => position(HWND_TOPMOST),
-            Order::Desktop => {
-                position(anchor()) || {
-                    invalidate_desktop_host_cache();
-                    position(anchor())
+        match placement {
+            Ok(above_bar) => {
+                self.retry_order = None;
+                self.order = order;
+                self.above_shell_bar = above_bar;
+                if order == Order::Desktop
+                    && !above_bar
+                    && matches!(
+                        self.phase,
+                        Phase::Delay(_) | Phase::Checking(Order::Desktop)
+                    )
+                {
+                    self.phase = Phase::Rest;
+                    self.probe = None;
                 }
             }
-        };
-        if moved {
-            self.order = order;
+            Err(error) => {
+                report(format_args!("Desktop placement {order:?}: {error}"));
+                self.placement_failed(order);
+            }
+        }
+    }
+
+    fn apply_immediate(&mut self, hwnd: HWND, immediate: Order) {
+        if self.order == immediate {
+            self.ensure_desktop(hwnd);
         } else {
-            report(format_args!(
-                "Desktop placement: {}",
-                io::Error::last_os_error()
-            ));
-            self.phase = Phase::Restore;
+            self.apply(hwnd, immediate);
         }
     }
 
@@ -1092,7 +1344,7 @@ impl Layer {
                 ) == (rect.left, rect.top, rect.right, rect.bottom)
             {
                 if let Some(immediate) = self.begin(order, obscured && !reduced, now) {
-                    self.apply(hwnd, immediate);
+                    self.apply_immediate(hwnd, immediate);
                 }
                 return self.animating();
             }
@@ -1142,11 +1394,14 @@ impl Layer {
     }
 
     fn reset(&mut self, hwnd: HWND) -> bool {
+        self.retry_order = None;
         let redraw = self.animating();
         self.phase = Phase::Rest;
         self.probe = None;
         if self.order == Order::Desktop {
             self.apply(hwnd, Order::Top);
+        } else {
+            self.above_shell_bar = false;
         }
         redraw
     }
@@ -1167,7 +1422,6 @@ impl Preview {
             && (self.startup.is_some()
                 || now < self.hold_until
                 || self.view.running()
-                || self.view.hovered
                 || self.gestures.tracking()
                 || self.gestures.pending_tap()
                 || self.view.volume.dragging())
@@ -1310,6 +1564,21 @@ impl Preview {
         self.check_desktop_layer(now)
     }
 
+    fn sync_foreground_zorder(&mut self, fg_hwnd: i64, now_ms: i64) {
+        if self.visibility.hidden() || self.zorder_suspended() {
+            return;
+        }
+        if self.should_stay_on_desktop_layer() {
+            self.desktop_layer.ensure_desktop(self.hwnd);
+            return;
+        }
+        self.ensure_topmost(true, now_ms);
+        let spec = burst_spec_for_foreground(isize::try_from(fg_hwnd).unwrap_or(0) as HWND);
+        self.desktop_layer
+            .watchdog
+            .trigger_burst(self.hwnd, now_ms, spec);
+    }
+
     pub(super) fn refresh_foreground(&mut self, now_ms: i64) -> io::Result<bool> {
         let mut events = Vec::new();
         self.desktop_layer
@@ -1320,16 +1589,7 @@ impl Preview {
         let mut changed = false;
         if let Some(fg_hwnd) = batch.foreground_hwnd {
             changed = self.check_visibility(now_ms)?;
-            if !self.visibility.hidden()
-                && !self.should_stay_on_desktop_layer()
-                && !self.zorder_suspended()
-            {
-                self.ensure_topmost(true, now_ms);
-                let spec = burst_spec_for_foreground(isize::try_from(fg_hwnd).unwrap_or(0) as HWND);
-                self.desktop_layer
-                    .watchdog
-                    .trigger_burst(self.hwnd, now_ms, spec);
-            }
+            self.sync_foreground_zorder(fg_hwnd, now_ms);
         }
         if batch.topmost_obscured && self.enforce_shell_layer(now_ms) {
             self.desktop_layer
@@ -1341,8 +1601,14 @@ impl Preview {
     }
 
     pub(super) fn check_desktop_layer(&mut self, now: f64) -> bool {
+        // The HWND is still visible during the slide. Resetting it here would put
+        // it above the foreground application until SW_HIDE completes.
+        if self.visibility.hidden() {
+            self.desktop_layer.probe = None;
+            return false;
+        }
         let was_desktop = self.desktop_layer.order == Order::Desktop;
-        let redraw = if self.view.settings.stay_behind_windows && !self.visibility.hidden() {
+        let redraw = if self.view.settings.stay_behind_windows {
             let activity = self.desktop_activity(now);
             if let Some(order) = self.desktop_layer.target(activity, now) {
                 self.desktop_layer

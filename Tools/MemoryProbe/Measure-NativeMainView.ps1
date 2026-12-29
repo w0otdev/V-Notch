@@ -194,7 +194,7 @@ try {
         }
     }
 
-    # Timestamp immediately after each successful UpdateLayeredWindowIndirect. An idle
+    # Timestamp immediately after each successful UpdateLayeredWindow. An idle
     # window does not submit frames, so measure intervals within each transition only.
     $trace = Import-Csv (Join-Path $profileDir 'presents.csv')
 } finally {

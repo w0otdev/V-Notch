@@ -43,6 +43,7 @@ use crate::sys::fs::Win32ReparseInspector;
 use crate::sys::m03::win32::{Win32Clock, Win32FileReplacer};
 
 const WRITER_QUEUE_CAP: usize = 256;
+const WRITER_STACK_BYTES: usize = 320 * 1024;
 const EVENT_QUEUE_CAP: usize = 256;
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -84,10 +85,12 @@ pub struct ClipboardUpdateCommand {
 
 type WriteTask = Box<dyn FnOnce(&mut ClipboardStore) + Send>;
 
+#[derive(Default)]
 struct WriterRuntime {
     tx: Option<Sender<WriteTask>>,
     handle: Option<JoinHandle<()>>,
     done_rx: Option<mpsc::Receiver<()>>,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -149,6 +152,7 @@ impl ThumbFrameCache {
         for k in keys {
             self.remove_key(&k);
         }
+        self.shrink_if_small();
     }
 
     fn clear_personal(&mut self) {
@@ -161,10 +165,23 @@ impl ThumbFrameCache {
         for k in keys {
             self.remove_key(&k);
         }
+        self.shrink_if_small();
+    }
+
+    fn clear_all(&mut self) {
+        self.current_bytes = 0;
+        self.entries.clear();
+        self.order.clear();
+        self.entries.shrink_to_fit();
+        self.order.shrink_to_fit();
     }
 
     fn evict_to(&mut self, keep_items: usize, keep_bytes: usize) {
         self.evict_until(keep_items, keep_bytes);
+        self.shrink_if_small();
+    }
+
+    fn shrink_if_small(&mut self) {
         if self.entries.len() <= 4 {
             self.entries.shrink_to_fit();
             self.order.shrink_to_fit();
@@ -230,11 +247,12 @@ impl ClipboardStoreHost {
         };
         let mut inner = ClipboardStore::new(root, policy, deps);
         inner.initialize()?;
+        inner.trim_memory_caches();
         let store = Arc::new(RwLock::new(inner));
-        let (writer_rt, cancel_tx) = spawn_writer_worker(Arc::clone(&store))?;
+        let (cancel_tx, _) = watch::channel(false);
         Ok(Self {
             store,
-            writer: Mutex::new(writer_rt),
+            writer: Mutex::new(WriterRuntime::default()),
             search_gen: AtomicU64::new(0),
             events: EventQueue::new(EVENT_QUEUE_CAP, target_hwnd, WM_VNOTCH_WAKE),
             http: M08HttpFetcher::new().ok(),
@@ -244,6 +262,14 @@ impl ClipboardStoreHost {
             export_state: Mutex::new(ExportRegistry::default()),
             thumb_cache: Mutex::new(ThumbFrameCache::default()),
         })
+    }
+
+    /// Applies encryption to local history files on the serialized store writer.
+    ///
+    /// # Errors
+    /// Returns the writer or migration error if protection could not be applied.
+    pub fn set_history_encryption(&self, enabled: bool) -> Result<(), VnCoreError> {
+        self.run_write(move |store| store.set_history_encryption(enabled))
     }
 
     /// Updates runtime clipboard policy knobs including `allow_network_artwork`.
@@ -259,6 +285,20 @@ impl ClipboardStoreHost {
         })
     }
 
+    fn ensure_writer_tx(&self) -> Result<Sender<WriteTask>, VnCoreError> {
+        let mut guard = self.writer.lock();
+        if guard.closed {
+            return Err(VnCoreError::Cancelled);
+        }
+        if let Some(tx) = guard.tx.clone() {
+            return Ok(tx);
+        }
+        let spawned = spawn_writer_worker(Arc::clone(&self.store))?;
+        let tx = spawned.tx.clone().ok_or(VnCoreError::Cancelled)?;
+        *guard = spawned;
+        Ok(tx)
+    }
+
     fn run_write<R, F>(&self, op: F) -> Result<R, VnCoreError>
     where
         R: Send + 'static,
@@ -268,10 +308,7 @@ impl ClipboardStoreHost {
         let job: WriteTask = Box::new(move |store| {
             let _ = resp_tx.send(op(store));
         });
-        let tx = {
-            let guard = self.writer.lock();
-            guard.tx.clone().ok_or(VnCoreError::Cancelled)?
-        };
+        let tx = self.ensure_writer_tx()?;
         match tx.send_timeout(job, WRITER_SEND_TIMEOUT) {
             Ok(()) => resp_rx.recv().map_err(|_| {
                 VnCoreError::Failure("writer worker exited unexpectedly".to_owned())
@@ -311,6 +348,18 @@ impl ClipboardStoreHost {
             self.emit_event(1, entry.is_personal, Some(entry.id));
         }
         Ok(res)
+    }
+
+    /// Retry records missed on startup or unlock before refreshing the tray.
+    /// # Errors
+    /// Returns persistence errors while reconciling recovered entries.
+    pub fn refresh_incomplete_history(&self) -> Result<bool, VnCoreError> {
+        if !self.store.read().has_unreadable_entries() {
+            return Ok(false);
+        }
+        let incomplete = self.run_write(ClipboardStore::retry_unreadable_entries)?;
+        self.prune(false)?;
+        Ok(incomplete)
     }
 
     /// Evaluates a paginated search with generation-counter preemption, returning `(query_id, page)`.
@@ -570,13 +619,14 @@ impl ClipboardStoreHost {
     /// # Errors
     /// Returns [`VnCoreError`] on disk/vault failure.
     pub fn delete_entry(&self, id: EntryId) -> Result<bool, VnCoreError> {
-        let deleted = self.run_write(move |store| store.delete_entry(id))?;
-        if deleted {
-            self.thumb_cache.lock().remove_entries(&[id]);
-            self.release_entry_exports(&[id]);
-            self.emit_event(3, false, Some(id));
-        }
-        Ok(deleted)
+        self.delete_selected(vec![id], false)
+    }
+
+    fn delete_selected(&self, ids: Vec<EntryId>, protected: bool) -> Result<bool, VnCoreError> {
+        let (deleted, result) =
+            self.run_write(move |store| Ok(store.delete_batch_report(&ids, protected)))?;
+        self.on_batch_deleted(&deleted);
+        result.map(|()| !deleted.is_empty())
     }
 
     /// Deletes explicit entries (0), clears public entries (1), or deletes selected unprotected entries (2).
@@ -585,20 +635,7 @@ impl ClipboardStoreHost {
     /// Returns [`VnCoreError`] on invalid mode or persistence error.
     pub fn delete_batch(&self, mode: u8, ids: Vec<EntryId>) -> Result<(), VnCoreError> {
         match mode {
-            0 | 2 => {
-                if ids.is_empty() {
-                    return Ok(());
-                }
-                let deleted = self.run_write(move |store| {
-                    if mode == 2 {
-                        store.delete_unprotected_entries(&ids)
-                    } else {
-                        store.delete_entries(&ids)
-                    }
-                })?;
-                self.on_batch_deleted(&deleted);
-                Ok(())
-            }
+            0 | 2 => self.delete_selected(ids, mode == 2).map(|_| ()),
             1 => self.prune(true).map(|_| ()),
             _ => Err(VnCoreError::InvalidArg("invalid delete mode")),
         }
@@ -762,11 +799,12 @@ impl ClipboardStoreHost {
             let guard = self.store.read();
             normalize_export_path(guard.root()).join("exports")
         };
-        let deleted_ids = self.run_write(move |store| {
+        let (deleted_ids, result) = self.run_write(move |store| {
             if clear_public_unpinned {
-                store.clear_unpinned_public_ids()
+                let ids = store.clear_public_candidates()?;
+                Ok(store.delete_batch_report(&ids, false))
             } else {
-                store.purge_expired_at(now_utc_ticks)
+                Ok((store.purge_expired_at(now_utc_ticks)?, Ok(())))
             }
         })?;
         self.thumb_cache.lock().remove_entries(&deleted_ids);
@@ -778,7 +816,7 @@ impl ClipboardStoreHost {
         if count > 0 {
             self.emit_event(4, false, None);
         }
-        Ok(count)
+        result.map(|()| count)
     }
 
     /// Applies an ABI 2.2 `vn_clipboard_store_update` operation and returns postcard response bytes.
@@ -810,14 +848,27 @@ impl ClipboardStoreHost {
                 Ok(Vec::new())
             });
         }
+        if cmd.op == 10 {
+            return self.apply_batch_abi(&cmd.payload);
+        }
         if cmd.op == 3 {
             self.thumb_cache.lock().remove_entries(&[id]);
         }
-        let op = cmd.op;
         let out = self.run_write(move |store| apply_abi_update(store, &cmd))?;
-        let event_id = (op != 10).then_some(id);
-        self.emit_event(2, false, event_id);
+        self.emit_event(2, false, Some(id));
         Ok(out)
+    }
+
+    fn apply_batch_abi(&self, payload: &[u8]) -> Result<Vec<u8>, VnCoreError> {
+        let batch: BatchEntryUpdate = postcard::from_bytes(payload)
+            .map_err(|_| VnCoreError::InvalidArg("invalid batch update payload"))?;
+        let (ids, result) = self.run_write(move |store| {
+            let result = store.update_entries_batch(&batch);
+            Ok((batch.ids, result))
+        })?;
+        self.thumb_cache.lock().remove_entries(&ids);
+        self.emit_event(2, false, None);
+        result.map(|count| count.to_le_bytes().to_vec())
     }
 
     fn apply_retention_abi(&self, cmd: &AbiUpdateRequest) -> Result<Vec<u8>, VnCoreError> {
@@ -836,9 +887,7 @@ impl ClipboardStoreHost {
     fn delete_confirmed_abi(&self, payload: &[u8]) -> Result<Vec<u8>, VnCoreError> {
         let ids: Vec<EntryId> = postcard::from_bytes(payload)
             .map_err(|_| VnCoreError::InvalidArg("invalid confirmed IDs"))?;
-        let deleted = self.run_write(move |store| store.delete_unprotected_entries(&ids))?;
-        self.on_batch_deleted(&deleted);
-        Ok(vec![u8::from(!deleted.is_empty())])
+        Ok(vec![u8::from(self.delete_selected(ids, true)?)])
     }
 
     fn read_abi(&self, cmd: &AbiUpdateRequest) -> Option<Result<Vec<u8>, VnCoreError>> {
@@ -944,13 +993,17 @@ impl ClipboardStoreHost {
     /// Shuts down cancellation watchers and drains the bounded writer queue up to 3 seconds.
     pub fn close(&self) {
         let _ = self.cancel_tx.send(true);
+        self.thumb_cache.lock().clear_all();
         {
             let mut reg = self.export_state.lock();
             reg.active_leases.clear();
             reg.by_entry.clear();
+            reg.active_leases.shrink_to_fit();
+            reg.by_entry.shrink_to_fit();
         }
         let (handle, done_rx) = {
             let mut guard = self.writer.lock();
+            guard.closed = true;
             drop(guard.tx.take());
             (guard.handle.take(), guard.done_rx.take())
         };
@@ -969,14 +1022,12 @@ impl Drop for ClipboardStoreHost {
     }
 }
 
-fn spawn_writer_worker(
-    store: Arc<RwLock<ClipboardStore>>,
-) -> Result<(WriterRuntime, watch::Sender<bool>), VnCoreError> {
+fn spawn_writer_worker(store: Arc<RwLock<ClipboardStore>>) -> Result<WriterRuntime, VnCoreError> {
     let (tx, rx) = bounded::<WriteTask>(WRITER_QUEUE_CAP);
     let (done_tx, done_rx) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("vnotch-m08-writer".to_owned())
-        .stack_size(512 * 1024)
+        .stack_size(WRITER_STACK_BYTES)
         .spawn(move || {
             while let Ok(job) = rx.recv() {
                 let mut guard = store.write();
@@ -985,15 +1036,12 @@ fn spawn_writer_worker(
             let _ = done_tx.send(());
         })
         .map_err(|e| VnCoreError::Failure(format!("spawn writer thread: {e}")))?;
-    let (cancel_tx, _) = watch::channel(false);
-    Ok((
-        WriterRuntime {
-            tx: Some(tx),
-            handle: Some(handle),
-            done_rx: Some(done_rx),
-        },
-        cancel_tx,
-    ))
+    Ok(WriterRuntime {
+        tx: Some(tx),
+        handle: Some(handle),
+        done_rx: Some(done_rx),
+        closed: false,
+    })
 }
 
 fn prepare_export_dir(export_dir: &Path) -> Result<(), VnCoreError> {
@@ -1448,16 +1496,6 @@ fn move_entry_abi(
     postcard::to_allocvec(&entry).map_err(|e| VnCoreError::Failure(e.to_string()))
 }
 
-fn apply_abi_batch_update(
-    store: &mut ClipboardStore,
-    payload: &[u8],
-) -> Result<Vec<u8>, VnCoreError> {
-    let batch: BatchEntryUpdate = postcard::from_bytes(payload)
-        .map_err(|_| VnCoreError::InvalidArg("invalid batch update payload"))?;
-    let mutated = store.update_entries_batch(&batch)?;
-    Ok(mutated.to_le_bytes().to_vec())
-}
-
 fn apply_abi_update(
     store: &mut ClipboardStore,
     cmd: &AbiUpdateRequest,
@@ -1488,7 +1526,6 @@ fn apply_abi_update(
             store.set_policy(policy);
             Ok(Vec::new())
         }
-        10 => apply_abi_batch_update(store, &cmd.payload),
         _ => Err(VnCoreError::InvalidArg("unknown clipboard update op")),
     }
 }

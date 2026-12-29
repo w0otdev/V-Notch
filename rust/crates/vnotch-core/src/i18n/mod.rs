@@ -7,9 +7,9 @@ use std::fmt;
 use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,6 @@ pub const MAX_EXTERNAL_LOCALE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const FALLBACK_LANGUAGE: &str = "en";
 const EMBEDDED_PREFIX: &str = "VNotch.Locales.";
 const EMBEDDED_SUFFIX: &str = ".json";
-const DEFAULT_LOCALE_CAPACITY: usize = 1536;
 
 /// Available language entry returned by [`LocaleService::available_languages`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +161,58 @@ impl Hasher for FastHasher {
 
 type CompactLocaleMap = HashMap<LocaleStr, LocaleStr, FastBuildHasher>;
 
+static EMBEDDED_LOCALE_CACHE: OnceLock<Mutex<HashMap<Box<str>, Arc<CompactLocaleMap>>>> =
+    OnceLock::new();
+
+fn embedded_locale_cache() -> &'static Mutex<HashMap<Box<str>, Arc<CompactLocaleMap>>> {
+    EMBEDDED_LOCALE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[inline]
+fn initial_locale_capacity() -> usize {
+    defaults::embedded_key_count().max(64)
+}
+
+fn get_cached_embedded_locale(code: &str) -> Option<Arc<CompactLocaleMap>> {
+    EMBEDDED_LOCALE_CACHE
+        .get()
+        .and_then(|cache| cache.lock().get(code).cloned())
+}
+
+fn get_or_load_embedded_locale(
+    embedded: &'static defaults::EmbeddedLocaleEntry,
+) -> Arc<CompactLocaleMap> {
+    let cache = embedded_locale_cache();
+    if let Some(existing) = cache.lock().get(embedded.code) {
+        return Arc::clone(existing);
+    }
+    let mut dict =
+        CompactLocaleMap::with_capacity_and_hasher(initial_locale_capacity(), FastBuildHasher);
+    defaults::for_each_built_in_default(embedded.code, |k, v| {
+        dict.insert(LocaleStr::Borrowed(k), LocaleStr::Borrowed(v));
+    });
+    let mut inflate_scratch = Vec::new();
+    load_embedded_locale_into(embedded, &mut dict, &mut inflate_scratch);
+    dict.shrink_to_fit();
+    let built = Arc::new(dict);
+    let mut guard = cache.lock();
+    Arc::clone(
+        guard
+            .entry(Box::from(embedded.code))
+            .or_insert_with(|| Arc::clone(&built)),
+    )
+}
+
+fn load_locale_arc(lower_code: &str, external: &ExternalLocales) -> Arc<CompactLocaleMap> {
+    let has_external = !external.sources.is_empty() && external.sources.contains_key(lower_code);
+    if !has_external && let Some(embedded) = find_embedded_locale(lower_code) {
+        return get_or_load_embedded_locale(embedded);
+    }
+    let mut dict = load_locale_strings(lower_code, external);
+    dict.shrink_to_fit();
+    Arc::new(dict)
+}
+
 /// Immutable active locale snapshot keeping `"en"` fallback and optional active overlay without cloning `"en"`.
 struct LocaleCatalog {
     fallback: Arc<CompactLocaleMap>,
@@ -240,7 +291,7 @@ impl LocaleService {
             discover_external_dir(dir, &mut external);
         }
 
-        let en_table = Arc::new(load_locale_strings(FALLBACK_LANGUAGE, &external));
+        let en_table = load_locale_arc(FALLBACK_LANGUAGE, &external);
         let catalog = Arc::new(LocaleCatalog {
             fallback: en_table,
             active_code: LocaleStr::Borrowed(FALLBACK_LANGUAGE),
@@ -305,8 +356,17 @@ impl LocaleService {
             if !guard.external.has_locale(lower) {
                 return Vec::new();
             }
-            let table = load_locale_strings(lower, &guard.external);
-            let mut keys: Vec<String> = table.keys().map(|k| k.as_str().to_owned()).collect();
+            let has_external =
+                !guard.external.sources.is_empty() && guard.external.sources.contains_key(lower);
+            let mut keys: Vec<String> = if !has_external
+                && let Some(embedded) = find_embedded_locale(lower)
+                && let Some(cached) = get_cached_embedded_locale(embedded.code)
+            {
+                cached.keys().map(|k| k.as_str().to_owned()).collect()
+            } else {
+                let table = load_locale_strings(lower, &guard.external);
+                table.keys().map(|k| k.as_str().to_owned()).collect()
+            };
             keys.sort();
             keys
         })
@@ -443,8 +503,8 @@ impl LocaleService {
         let ext = &guard.external;
         let ordered_codes = collect_ordered_locale_codes(ext);
         let mut table =
-            CompactLocaleMap::with_capacity_and_hasher(DEFAULT_LOCALE_CAPACITY, FastBuildHasher);
-        let mut inflate_scratch = Vec::with_capacity(65_536);
+            CompactLocaleMap::with_capacity_and_hasher(initial_locale_capacity(), FastBuildHasher);
+        let mut inflate_scratch = Vec::new();
         let mut builder = TranslationIndexBuilder::new();
         for code in &ordered_codes {
             load_locale_strings_into(code.as_str(), ext, &mut table, &mut inflate_scratch);
@@ -463,11 +523,12 @@ struct TranslationIndexBuilder {
 
 impl TranslationIndexBuilder {
     fn new() -> Self {
+        let initial_cap = initial_locale_capacity().max(256);
         Self {
-            pool: Vec::with_capacity(16_384),
-            folded: Vec::with_capacity(16_384),
-            pool_ids: HashMap::with_capacity_and_hasher(16_384, FastBuildHasher),
-            by_key: HashMap::with_capacity_and_hasher(DEFAULT_LOCALE_CAPACITY, FastBuildHasher),
+            pool: Vec::with_capacity(initial_cap),
+            folded: Vec::with_capacity(initial_cap),
+            pool_ids: HashMap::with_capacity_and_hasher(initial_cap, FastBuildHasher),
+            by_key: HashMap::with_capacity_and_hasher(initial_cap, FastBuildHasher),
         }
     }
 
@@ -551,7 +612,7 @@ fn merge_external_locales(dst: &mut ExternalLocales, src: ExternalLocales) {
 }
 
 fn rebuild_active_catalog(guard: &mut LocaleState) {
-    let fallback = Arc::new(load_locale_strings(FALLBACK_LANGUAGE, &guard.external));
+    let fallback = load_locale_arc(FALLBACK_LANGUAGE, &guard.external);
     let active_code = guard.catalog.active_code.clone();
     let active = build_active_overlay(active_code.as_str(), &guard.external);
     guard.catalog = Arc::new(LocaleCatalog {
@@ -567,8 +628,9 @@ fn build_active_overlay(code: &str, external: &ExternalLocales) -> Option<Arc<Co
     if code.eq_ignore_ascii_case(FALLBACK_LANGUAGE) {
         return None;
     }
-    let table = with_ascii_lower(code, |lower| load_locale_strings(lower, external));
-    Some(Arc::new(table))
+    Some(with_ascii_lower(code, |lower| {
+        load_locale_arc(lower, external)
+    }))
 }
 
 fn resolve_culture_in(external: &ExternalLocales, code: &str) -> String {
@@ -840,7 +902,7 @@ fn finalize_translation_index(
 ) -> TranslationIndex {
     let mut index = TranslationIndex {
         pool,
-        lists: Vec::with_capacity(DEFAULT_LOCALE_CAPACITY),
+        lists: Vec::with_capacity(initial_locale_capacity()),
         by_norm: HashMap::with_capacity_and_hasher(folded.len(), FastBuildHasher),
     };
     for group in groups {
@@ -1071,7 +1133,7 @@ fn discover_external_dir(dir: &Path, external: &mut ExternalLocales) {
 
 fn load_locale_strings(lower_code: &str, external: &ExternalLocales) -> CompactLocaleMap {
     let mut dict =
-        CompactLocaleMap::with_capacity_and_hasher(DEFAULT_LOCALE_CAPACITY, FastBuildHasher);
+        CompactLocaleMap::with_capacity_and_hasher(initial_locale_capacity(), FastBuildHasher);
     let mut inflate_scratch = Vec::new();
     load_locale_strings_into(lower_code, external, &mut dict, &mut inflate_scratch);
     dict
@@ -1431,5 +1493,47 @@ mod tests {
         let active = state.catalog.active.as_ref().unwrap();
         let (borrowed_vi_keys, _) = count_borrowed_entries(active);
         assert_eq!(borrowed_vi_keys, active.len());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn multiple_locale_services_share_cached_embedded_maps_and_isolate_external_overrides() {
+        let svc_a = LocaleService::new(&[]);
+        let svc_b = LocaleService::new(&[]);
+        assert!(Arc::ptr_eq(
+            &svc_a.state.read().catalog.fallback,
+            &svc_b.state.read().catalog.fallback,
+        ));
+
+        let _ = svc_a.set_language("vi");
+        let _ = svc_b.set_language("vi");
+        {
+            let a = svc_a.state.read();
+            let b = svc_b.state.read();
+            assert!(Arc::ptr_eq(
+                a.catalog.active.as_ref().unwrap(),
+                b.catalog.active.as_ref().unwrap(),
+            ));
+        }
+
+        let dir = std::env::temp_dir().join("vnotch-core-locale-shared-cache-override-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vi.json"), r#"{"common.close":"CustomClose"}"#).unwrap();
+
+        let svc_ext = LocaleService::new(std::slice::from_ref(&dir));
+        let _ = svc_ext.set_language("vi");
+        assert_eq!(svc_ext.get("common.close"), "CustomClose");
+        assert_ne!(svc_a.get("common.close"), "CustomClose");
+        assert!(!Arc::ptr_eq(
+            svc_a.state.read().catalog.active.as_ref().unwrap(),
+            svc_ext.state.read().catalog.active.as_ref().unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            &svc_a.state.read().catalog.fallback,
+            &svc_ext.state.read().catalog.fallback,
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

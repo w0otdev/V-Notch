@@ -10,8 +10,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use vnotch_core::VnCoreError;
 use vnotch_core::platform::{
     FullscreenHidePolicy, SpotlightKeyEvent, SpotlightKeyboardAction, SpotlightKeyboardConfig,
-    SpotlightKeyboardState, is_raw_mouse_left_button_down, should_hide_for_fullscreen_type,
-    should_process_foreground_event,
+    SpotlightKeyboardState, decode_message_position, is_raw_mouse_left_button_down,
+    should_hide_for_fullscreen_type, should_process_foreground_event,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, GWL_EXSTYLE,
-    GetCursorPos, GetDesktopWindow, GetMessageTime, GetMessageW, GetWindow, GetWindowLongW,
+    GetDesktopWindow, GetMessagePos, GetMessageTime, GetMessageW, GetWindow, GetWindowLongW,
     GetWindowRect, HHOOK, HWND_MESSAGE, IsWindowVisible, KBDLLHOOKSTRUCT, MSG, OBJID_CLIENT,
     OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
@@ -332,12 +332,11 @@ fn handle_raw_input_packet(lparam: LPARAM) {
     if !is_raw_mouse_left_button_down(&raw_buf[..packet_len], ptr_sz) {
         return;
     }
-    let mut pt = POINT { x: 0, y: 0 };
-    // SAFETY: `pt` is valid stack storage and `GetMessageTime` takes no pointers.
-    if unsafe { GetCursorPos(&raw mut pt) } != 0 {
-        // SAFETY: `GetMessageTime` reads message queue tick timestamp.
-        dispatch_raw_left_click(pt, unsafe { GetMessageTime() }.cast_unsigned());
-    }
+    // SAFETY: Both queries refer to the WM_INPUT just dequeued by this thread,
+    // even if the pointer has moved while the message was waiting.
+    let (packed, msg_time) = unsafe { (GetMessagePos(), GetMessageTime().cast_unsigned()) };
+    let (x, y) = decode_message_position(packed);
+    dispatch_raw_left_click(POINT { x, y }, msg_time);
 }
 
 unsafe extern "system" fn raw_mouse_wnd_proc(

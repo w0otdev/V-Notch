@@ -6,7 +6,7 @@ use crate::settings_editor::{
     Action, Choice, ChoiceKey, Editor, List, ModelStage, QueryMove, Section,
 };
 use crate::settings_view::SettingsView;
-use crate::translation_models::{self, Custom, CustomList, Job, Operation};
+use crate::translation_models::{self, Custom, CustomList, Job, Operation, backend::Unload};
 use std::{cell::Cell, io, ptr};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -135,6 +135,101 @@ mod tests {
         assert!(matches!(dialog.poll_devices()?, Effect::None));
         assert!(dialog.editor.devices.displays.is_empty());
         assert_eq!(dialog.editor.data.monitor_device_id, "detached");
+        drop(dialog);
+        // SAFETY: Only the hidden test owner remains on this thread.
+        unsafe { DestroyWindow(owner) };
+        Ok(())
+    }
+
+    #[test]
+    fn batch_e1_policy_helpers_gate_preview_online_ai_spotlight_and_inspector() {
+        let mut baseline = NotchSettings {
+            enable_local_only_mode: true,
+            allow_online_ai: false,
+            enable_debug_mode: true,
+            enable_dynamic_island_mode: false,
+            spotlight_ai_provider: "OpenAI".into(),
+            spotlight_open_ai_model: "gpt-4o".into(),
+            save_ai_chat_history: false,
+            ..NotchSettings::default()
+        };
+        let mut draft = baseline.clone_clean();
+        draft.enable_local_only_mode = false;
+        draft.allow_online_ai = true;
+        assert!(!effective_online_ai(&draft, &baseline, false));
+        assert!(effective_online_ai(&draft, &baseline, true));
+
+        draft.enable_dynamic_island_mode = true;
+        assert!(inspector_settings_changed(&baseline, &draft));
+
+        draft.spotlight_ai_provider = "Claude".into();
+        draft.spotlight_open_ai_model = "gpt-5".into();
+        draft.save_ai_chat_history = true;
+        let preview = effective_spotlight_settings(&draft, &baseline, false);
+        assert_eq!(preview.spotlight_ai_provider, "OpenAI");
+        assert_eq!(preview.spotlight_open_ai_model, "gpt-4o");
+        assert!(!preview.save_ai_chat_history);
+        let committed = effective_spotlight_settings(&draft, &baseline, true);
+        assert_eq!(committed.spotlight_ai_provider, "Claude");
+        assert_eq!(committed.spotlight_open_ai_model, "gpt-5");
+        assert!(committed.save_ai_chat_history);
+
+        baseline.save_ai_chat_history = true;
+        draft.save_ai_chat_history = false;
+        assert!(effective_spotlight_settings(&draft, &baseline, false).save_ai_chat_history);
+        assert!(!effective_spotlight_settings(&draft, &baseline, true).save_ai_chat_history);
+    }
+
+    #[test]
+    fn custom_model_import_previews_removal_resets_saved_and_watch_clears_stale_status()
+    -> Result<()> {
+        let mut view = super::super::MainView::new(crate::Layout {
+            island: true,
+            widget: true,
+        })?;
+        view.settings.enable_local_only_mode = true;
+        let owner = create(ptr::null_mut(), POINT::default())?;
+        let mut dialog = Dialog::new(owner, &view, (Section::Translation, None), true)?;
+        let manifest = vnotch_core::translation::custom_manifest::CustomManifest {
+            name: "Custom GGUF".into(),
+            size: 1024,
+            hash: "b".repeat(64),
+            prompt_kind: 0,
+            model_path: None,
+        };
+        let mut list = CustomList::new();
+        list.insert("custom-test".into(), manifest);
+        let effect = dialog.finish_custom(Some(Operation::Import), None, list);
+        assert!(matches!(effect, Effect::Preview));
+        assert_eq!(dialog.editor.data.translation_model_id, "custom-test");
+        assert!(!dialog.editor.select_custom_model("custom-test".into()));
+
+        dialog.editor.model.status = Some("translation.downloadFailed");
+        dialog.jobs.custom_job = None;
+        dialog.jobs.loaded.custom = true;
+        dialog.jobs.watched_model = "other-model".into();
+        dialog.watch_model();
+        assert!(dialog.editor.model.status.is_none());
+        assert!(!dialog.editor.model.installed);
+        assert!(
+            dialog
+                .jobs
+                .model
+                .as_ref()
+                .is_some_and(|job| job.operation == Operation::Check && job.id == "custom-test")
+        );
+
+        dialog.editor.committed(false);
+        let reset = dialog.finish_custom(
+            Some(Operation::Remove),
+            Some("custom-test".into()),
+            CustomList::new(),
+        );
+        assert!(matches!(reset, Effect::CustomSelectionReset));
+        assert_eq!(
+            dialog.editor.baseline().translation_model_id,
+            "qwen3-4b-instruct-2507-q4km-v1"
+        );
         drop(dialog);
         // SAFETY: Only the hidden test owner remains on this thread.
         unsafe { DestroyWindow(owner) };
@@ -774,13 +869,19 @@ mod tests {
         let mut draft = baseline.clone_clean();
         draft.clipboard_capture_text = true;
         draft.clipboard_auto_delete_sensitive = true;
+        draft.clipboard_retention_days = 1;
+        draft.clipboard_encrypt_history_files = true;
         draft.clipboard_hotkey = "Ctrl+Alt+V".into();
         let preview = effective_clipboard_settings(&draft, &baseline, false);
         assert!(preview.clipboard_capture_text);
         assert_eq!(preview.clipboard_hotkey, "Ctrl+Alt+V");
         assert!(!preview.clipboard_auto_delete_sensitive);
+        assert_eq!(preview.clipboard_retention_days, 30);
+        assert!(!preview.clipboard_encrypt_history_files);
         let saved = effective_clipboard_settings(&draft, &baseline, true);
         assert!(saved.clipboard_auto_delete_sensitive);
+        assert_eq!(saved.clipboard_retention_days, 1);
+        assert!(saved.clipboard_encrypt_history_files);
     }
 
     #[test]
@@ -1046,13 +1147,12 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_partial_upload_marks_the_physical_damage_and_preserves_its_neighbors() -> Result<()>
-    {
+    fn mirrored_partial_upload_writes_only_the_mirrored_pixels() -> Result<()> {
         let mut surface = Surface::allocate_surface((), SIZE { cx: 6, cy: 2 }, 96)?;
         surface.mirror_x = true;
         let image =
             image::RgbaImage::from_fn(6, 2, |x, _| image::Rgba([x.to_le_bytes()[0], 20, 30, 255]));
-        let rect = surface.upload_pixels(
+        surface.upload_pixels(
             &image,
             crate::clock::Clip {
                 left: 1,
@@ -1061,10 +1161,11 @@ mod tests {
                 bottom: 1,
             },
         )?;
-        assert_eq!((rect.left, rect.right), (3, 5));
         // SAFETY: This test owns a live top-down DIB with six BGRA pixels per row.
         let row = unsafe { std::slice::from_raw_parts(surface.pixels, 24) };
+        assert_eq!(&row[..12], &[0; 12]);
         assert_eq!(&row[12..20], &[30, 20, 2, 255, 30, 20, 1, 255]);
+        assert_eq!(&row[20..], &[0; 4]);
         Ok(())
     }
 
@@ -2449,7 +2550,8 @@ struct DialogJobs {
     model: Option<Job>,
     model_tick: Option<(std::time::Instant, u64)>,
     custom_job: Option<CustomJob>,
-    inspected: Option<&'static str>,
+    inspected: Option<String>,
+    watched_model: String,
     hardware: Option<crossbeam_channel::Receiver<(f64, f64, usize)>>,
     devices: Option<DeviceDiscovery>,
     batteries: Option<
@@ -2547,6 +2649,8 @@ enum Effect {
     Update(super::update_win32::Request),
     ClearHistory,
     TranslationPreview,
+    RemoveModel,
+    CustomSelectionReset,
     ModelChanged,
     Dropdown,
     Paint,
@@ -2580,7 +2684,10 @@ impl Dialog {
             close_origin: POINT::default(),
             usage_state: UsageState::default(),
             timers: TimersState::default(),
-            jobs: DialogJobs::default(),
+            jobs: DialogJobs {
+                watched_model: data.translation_model_id.clone(),
+                ..DialogJobs::default()
+            },
         };
         SETTINGS_HWND.set(hwnd as isize);
         SETTINGS_CURSOR.set(CursorKind::Arrow);
@@ -2913,7 +3020,7 @@ impl Dialog {
         ))
     }
 
-    fn start_custom(&mut self, operation: Custom) -> Result<()> {
+    fn start_custom(&mut self, operation: Custom, unload: Option<Unload>) -> Result<()> {
         if self.jobs.model.is_some() || self.jobs.custom_job.is_some() {
             return Ok(());
         }
@@ -2926,7 +3033,7 @@ impl Dialog {
         if unsafe { SetTimer(self.hwnd, MODEL, 100, None) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let reply = translation_models::custom_models(operation).inspect_err(|_| {
+        let reply = translation_models::custom_models(operation, unload).inspect_err(|_| {
             // SAFETY: No operation owns this timer if the worker failed to start.
             unsafe { KillTimer(self.hwnd, MODEL) };
         })?;
@@ -2955,7 +3062,7 @@ impl Dialog {
             _ => PromptKind::General,
         };
         if let Some(path) = self.pick_file(Transfer::Import, Some("GGUF\0*.gguf\0"))? {
-            self.start_custom(Custom::Import(path.into(), kind))?;
+            self.start_custom(Custom::Import(path.into(), kind), None)?;
         }
         Ok(())
     }
@@ -2992,10 +3099,16 @@ impl Dialog {
     ) -> Effect {
         let imported = self.replace_custom_models(models);
         if let Some(id) = removed {
-            self.editor.remove_custom_selection(&id);
+            let replaced_saved = self.editor.remove_custom_selection(&id);
+            self.jobs.inspected = None;
+            return if replaced_saved {
+                Effect::CustomSelectionReset
+            } else {
+                Effect::Preview
+            };
         } else if operation == Some(Operation::Import) {
             if let Some(id) = imported {
-                self.editor.data.translation_model_id = id;
+                self.editor.select_custom_model(id);
             }
         } else {
             return Effect::Paint;
@@ -3055,13 +3168,13 @@ impl Dialog {
         Ok(())
     }
 
-    fn handle_model(&mut self, operation: Operation) -> Result<()> {
+    fn handle_model(&mut self, operation: Operation, unload: Option<Unload>) -> Result<()> {
         if self.jobs.custom_job.is_some() || (self.probe && operation != Operation::Check) {
             return Ok(());
         }
         let id = &self.editor.data.translation_model_id;
         if operation == Operation::Remove && self.editor.model.custom.contains_key(id) {
-            return self.start_custom(Custom::Remove(id.clone()));
+            return self.start_custom(Custom::Remove(id.clone()), unload);
         }
         if let Some(job) = &self.jobs.model {
             if job.operation == Operation::Download && operation == Operation::Download {
@@ -3081,7 +3194,7 @@ impl Dialog {
         } else {
             None
         };
-        let job = Job::start(&self.editor.data, operation, source)?;
+        let job = Job::start(&self.editor.data, operation, source, unload)?;
         self.begin_model_job(operation, job)
     }
 
@@ -3094,7 +3207,7 @@ impl Dialog {
             && self.jobs.model.is_none()
         {
             self.jobs.loaded.custom = true;
-            if let Err(error) = self.start_custom(Custom::List) {
+            if let Err(error) = self.start_custom(Custom::List, None) {
                 self.editor.model.status = Some("translation.modelIoFailed");
                 crate::media::report(format_args!("Custom model discovery: {error}"));
             } else {
@@ -3105,47 +3218,54 @@ impl Dialog {
     }
 
     fn watch_model(&mut self) {
+        if self.jobs.watched_model != self.editor.data.translation_model_id {
+            self.jobs
+                .watched_model
+                .clone_from(&self.editor.data.translation_model_id);
+            self.editor.model.installed = false;
+            self.jobs.inspected = None;
+            self.editor.model.status = None;
+        }
         if self.loading_custom_models() {
             return;
         }
         let data = &self.editor.data;
-        let id = translation_models::selected(data).map(|p| p.id);
+        let id = translation_models::selected(data)
+            .map(|p| p.id)
+            .or_else(|| {
+                self.editor
+                    .model
+                    .custom
+                    .contains_key(&data.translation_model_id)
+                    .then_some(data.translation_model_id.as_str())
+            });
         if let Some(job) = &self.jobs.model {
             if Self::should_cancel_model_job(job, id, data) {
                 job.cancel();
+                self.jobs.inspected = None;
             }
             return;
         }
-        if self
-            .editor
-            .model
-            .custom
-            .contains_key(&data.translation_model_id)
-        {
-            self.jobs.inspected = None;
-            self.editor.model.installed = true;
-            return;
-        }
         if (self.editor.section != Section::Translation && !self.editor.searching())
-            || self.jobs.inspected == id
+            || self.jobs.inspected.as_deref() == id
         {
             return;
         }
-        self.inspect_model(id);
+        self.inspect_model(id.map(str::to_owned));
     }
 
     fn should_cancel_model_job(job: &Job, id: Option<&str>, data: &NotchSettings) -> bool {
-        Some(job.id) != id
+        Some(job.id.as_str()) != id
             || (job.operation == Operation::Download
                 && (data.enable_local_only_mode || !data.enable_live_translation))
     }
 
-    fn inspect_model(&mut self, id: Option<&'static str>) {
+    fn inspect_model(&mut self, id: Option<String>) {
         self.jobs.inspected = id;
         self.editor.model.installed = false;
-        if id.is_none() {
+        if self.jobs.inspected.is_none() {
             self.editor.model.status = Some("translation.modelInvalid");
-        } else if let Err(error) = self.handle_model(Operation::Check) {
+        } else if let Err(error) = self.handle_model(Operation::Check, None) {
             self.editor.model.status = Some("translation.modelIoFailed");
             crate::media::report(format_args!("Translation model discovery: {error}"));
         }
@@ -3837,13 +3957,6 @@ impl Dialog {
                 )
             })?;
         }
-        // UpdateLayeredWindowIndirect takes one dirty rectangle for all four strips.
-        self.surface.damage = RECT {
-            left: 0,
-            top: 0,
-            right: self.surface.size.cx,
-            bottom: self.surface.size.cy,
-        };
         self.show_current()
     }
 
@@ -4487,6 +4600,9 @@ impl Dialog {
         store: &crate::settings::Preferences,
     ) -> Result<Effect> {
         self.pointer.history_focus = false;
+        if let Some(key) = self.surface.renderer.setting_badge_at(&self.editor, point) {
+            self.dismiss_setting_badge(store, key);
+        }
         let prompt = matches!(
             self.surface.renderer.hit(point),
             Some((
@@ -4925,8 +5041,9 @@ impl Dialog {
                 }
                 return Ok(Effect::Paint);
             }
+            Action::Model(Operation::Remove) => return Ok(Effect::RemoveModel),
             Action::Model(op) => {
-                if let Err(error) = self.handle_model(op) {
+                if let Err(error) = self.handle_model(op, None) {
                     crate::media::report(format_args!("Translation model: {error}"));
                     self.editor.model.status = Some("translation.installUnexpected");
                 }
@@ -5190,13 +5307,11 @@ impl Dialog {
         self.editor.input.search = false;
         self.editor.reset_query_cursor();
         self.editor.input.entry = None;
-        if let Some(action) = next.and_then(|r| self.surface.renderer.focus_hit(r)) {
-            if let Some(idx) = self
-                .surface
-                .renderer
-                .tray_badge_for_action(&self.editor, action)
-            {
-                self.dismiss_tray_badge(store, idx);
+        if let Some(rect) = next
+            && let Some(action) = self.surface.renderer.focus_hit(rect)
+        {
+            if let Some(key) = self.surface.renderer.setting_badge_for_action(rect, action) {
+                self.dismiss_setting_badge(store, key);
             }
             if matches!(
                 action,
@@ -5264,18 +5379,21 @@ impl Dialog {
         })
     }
 
-    fn dismiss_tray_badge(&mut self, store: &crate::settings::Preferences, index: usize) -> bool {
-        let bit = 1u8 << index;
-        if (self.editor.notices.tray_badges_unseen & bit) == 0 {
+    fn dismiss_setting_badge(
+        &mut self,
+        store: &crate::settings::Preferences,
+        key: &'static str,
+    ) -> bool {
+        if !self.editor.notices.unseen_settings.contains(key) {
             return false;
         }
-        self.editor.notices.tray_badges_unseen &= !bit;
         if !self.probe
-            && let Err(error) = store.dismiss_tray_badge(index)
+            && let Err(error) = store.dismiss_setting(key)
         {
-            crate::media::report(format_args!("Dismissing tray badge: {error}"));
+            crate::media::report(format_args!("Dismissing setting badge: {error}"));
+            return false;
         }
-        true
+        self.editor.notices.unseen_settings.remove(key)
     }
 
     fn reanchor_usage_scroll(&mut self, action: Action, before_y: f64) -> Result<()> {
@@ -6513,11 +6631,19 @@ impl Preview {
         self.dismiss_system_menu(now);
         self.sync_icon(enabled);
         super::apply_visibility(self.hwnd, enabled);
+        self.panels.tooltip.apply_invisible(enabled);
+        self.updates.apply_invisible(enabled);
         if let Some(dialog) = &self.panels.settings_window {
             super::apply_visibility(dialog.hwnd, enabled);
         }
         if let Some(inspector) = &self.panels.inspector {
             super::apply_visibility(inspector.hwnd, enabled);
+        }
+        if let Some(host) = &self.panels.spotlight {
+            host.apply_invisible(enabled);
+        }
+        if let Some(host) = &self.panels.translation {
+            host.apply_invisible(enabled);
         }
     }
 
@@ -6591,11 +6717,9 @@ impl Preview {
         self.updates.populate(&mut dialog.editor);
         dialog.editor.startup = self.startup_preferences;
         dialog.editor.notices.discord_visible = !self.probe && !self.preferences.discord_seen();
-        dialog.editor.notices.tray_badges_unseen = if self.probe {
-            0
-        } else {
-            self.preferences.tray_badges_unseen()
-        };
+        if !self.probe {
+            dialog.editor.notices.unseen_settings = self.preferences.unseen_settings();
+        }
         dialog.editor.notices.hotkeys.invisible_registered =
             !self.probe && self.invisible_shortcut.matches(0x5650, (0x49 << 16) | 7);
         dialog.editor.notices.hotkeys.spotlight_conflict = !self.probe
@@ -6680,6 +6804,7 @@ impl Preview {
         reason = "Commit-dependent effects happen only after the settings worker replies"
     )]
     pub(super) fn settings_event(&mut self, msg: &MSG, now: f64) -> Result<bool> {
+        let inspector_reduced = self.inspector_reduced_motion();
         let Some(dialog) = &mut self.panels.settings_window else {
             return Ok(false);
         };
@@ -6699,7 +6824,8 @@ impl Preview {
         }
         dialog.prime_nav_clock(before, now);
         if matches!(msg.message, WM_SETTINGCHANGE | REPOSITION | WM_LBUTTONDOWN) {
-            dialog.surface.renderer.reduced_motion = super::reduce_motion(&self.view);
+            dialog.surface.renderer.reduced_motion =
+                super::reduce_motion(&self.view) || inspector_reduced;
         }
         dialog.nav_input(msg, &self.view)?;
         let controls_changed = dialog.control_input(msg)?;
@@ -6717,9 +6843,9 @@ impl Preview {
                 self.panels.tooltip.hover(tip, now);
             }
             if let Some(p) = mapped
-                && let Some(idx) = dialog.surface.renderer.tray_badge_at(&dialog.editor, p)
+                && let Some(key) = dialog.surface.renderer.setting_badge_at(&dialog.editor, p)
             {
-                badge_changed = dialog.dismiss_tray_badge(&self.preferences, idx);
+                badge_changed = dialog.dismiss_setting_badge(&self.preferences, key);
             }
         } else if msg.message == super::WM_MOUSELEAVE {
             dialog.update_cursor(None);
@@ -6769,8 +6895,12 @@ impl Preview {
                 if self.probe || dialog.usage_state.usage_job.is_some() {
                     return Ok(false);
                 }
-                if self.view.usage.is_none() {
-                    self.view.sync_usage(self.probe, self.hwnd as isize);
+                let online_ai = effective_online_ai(&self.view.settings, &baseline, false);
+                if self.view.usage.is_none() || self.view.usage_online() != online_ai {
+                    self.view.sync_usage_with_online(
+                        (!self.probe).then_some(self.hwnd as isize),
+                        online_ai,
+                    );
                 }
                 if let Err(error) = dialog.start_usage(action, self.view.usage.clone()) {
                     crate::media::report(format_args!("AI usage worker: {error}"));
@@ -6789,7 +6919,7 @@ impl Preview {
                             self.hwnd,
                             crate::settings::profile_path()?,
                             &self.view.settings,
-                            super::reduce_motion(&self.view),
+                            self.reduced_motion,
                         )?);
                     }
                     self.panels
@@ -6814,7 +6944,7 @@ impl Preview {
                             Some(super::translation_window::Translation::new(
                                 self.hwnd,
                                 &self.view.settings,
-                                super::reduce_motion(&self.view),
+                                self.reduced_motion,
                             )?);
                     }
                     if let Some(host) = &mut self.panels.translation {
@@ -6827,6 +6957,29 @@ impl Preview {
                 }
                 return Ok(false);
             }
+            Effect::RemoveModel => {
+                let unload = self
+                    .panels
+                    .translation
+                    .as_mut()
+                    .filter(|_| !self.probe)
+                    .map(super::translation_window::Translation::unload_model);
+                if let Err(error) = dialog.handle_model(Operation::Remove, unload) {
+                    crate::media::report(format_args!("Translation model: {error}"));
+                    dialog.editor.model.status = Some("translation.installUnexpected");
+                }
+                dialog.paint(false)?;
+                return Ok(false);
+            }
+            Effect::CustomSelectionReset => {
+                if !self.probe
+                    && let Err(error) = self.preferences.save(&dialog.editor.baseline())
+                {
+                    dialog.failure(&error);
+                }
+                dialog.paint(false)?;
+                dialog.editor.data.clone_clean()
+            }
             Effect::ModelChanged => {
                 let data = &dialog.editor.data;
                 if let Some(host) = &mut self.panels.translation
@@ -6835,7 +6988,7 @@ impl Preview {
                     let result = (|| -> Result<()> {
                         host.model_changed()?;
                         if dialog.editor.model.installed && data.enable_live_translation {
-                            host.apply_settings(data, super::reduce_motion(&self.view))?;
+                            host.apply_settings(data, self.reduced_motion)?;
                             host.prepare_model(!data.enable_local_only_mode)?;
                         }
                         Ok(())
@@ -6918,7 +7071,7 @@ impl Preview {
         }
         self.apply_settings(&data, now);
         if let Some(restart) = close_after {
-            let reduced = super::reduce_motion(&self.view);
+            let reduced = self.reduced_motion;
             if reduced || self.probe || restart {
                 self.panels.settings_window = None;
             } else if let Some(mut dialog) = self.panels.settings_window.take() {
@@ -6929,7 +7082,8 @@ impl Preview {
             }
         }
         self.configure_updates(now, committed)?;
-        self.configure_spotlight(&data);
+        let spotlight_data = effective_spotlight_settings(&data, &baseline, committed);
+        self.configure_spotlight(&spotlight_data);
         let spotlight_changed = self.sync_spotlight_conflict();
         self.configure_translation(&data);
         self.sync_live_usage(&baseline, committed, close_after)?;
@@ -6965,14 +7119,10 @@ impl Preview {
         committed: bool,
         close_after: Option<bool>,
     ) -> Result<()> {
-        if self.view.usage.is_some() {
+        let online_ai = effective_online_ai(&self.view.settings, baseline, committed);
+        if self.view.usage.is_some() && self.view.usage_online() == online_ai {
             return Ok(());
         }
-        let d = &self.view.settings;
-        let online_ai = (committed
-            || (!baseline.enable_local_only_mode && baseline.allow_online_ai))
-            && !d.enable_local_only_mode
-            && d.allow_online_ai;
         self.view
             .sync_usage_with_online((!self.probe).then_some(self.hwnd as isize), online_ai);
         if !self.probe
@@ -7033,9 +7183,7 @@ impl Preview {
             self.select_display(data);
         }
         let old = &self.view.settings;
-        let inspector_changed = old.enable_debug_mode != data.enable_debug_mode
-            || (data.enable_debug_mode
-                && (old.language != data.language || old.invisible_mode != data.invisible_mode));
+        let inspector_changed = inspector_settings_changed(old, data);
         let usage_changed = usage_settings_changed(old, data);
         if !self.probe && old.process_priority != data.process_priority {
             super::apply_priority(&data.process_priority);
@@ -7068,6 +7216,47 @@ fn usage_settings_changed(old: &NotchSettings, next: &NotchSettings) -> bool {
         || old.allow_online_ai != next.allow_online_ai
 }
 
+fn inspector_settings_changed(old: &NotchSettings, next: &NotchSettings) -> bool {
+    old.enable_debug_mode != next.enable_debug_mode
+        || (next.enable_debug_mode
+            && (old.language != next.language
+                || old.invisible_mode != next.invisible_mode
+                || old.enable_dynamic_island_mode != next.enable_dynamic_island_mode))
+}
+
+fn effective_online_ai(data: &NotchSettings, baseline: &NotchSettings, committed: bool) -> bool {
+    (committed || (!baseline.enable_local_only_mode && baseline.allow_online_ai))
+        && !data.enable_local_only_mode
+        && data.allow_online_ai
+}
+
+fn effective_spotlight_settings(
+    data: &NotchSettings,
+    baseline: &NotchSettings,
+    committed: bool,
+) -> NotchSettings {
+    let mut effective = data.clone_clean();
+    if !committed {
+        effective
+            .spotlight_ai_provider
+            .clone_from(&baseline.spotlight_ai_provider);
+        effective
+            .spotlight_open_ai_model
+            .clone_from(&baseline.spotlight_open_ai_model);
+        effective
+            .spotlight_gemini_model
+            .clone_from(&baseline.spotlight_gemini_model);
+        effective
+            .spotlight_claude_model
+            .clone_from(&baseline.spotlight_claude_model);
+        effective
+            .spotlight_deep_seek_model
+            .clone_from(&baseline.spotlight_deep_seek_model);
+        effective.save_ai_chat_history = baseline.save_ai_chat_history;
+    }
+    effective
+}
+
 fn effective_clipboard_settings(
     data: &NotchSettings,
     baseline: &NotchSettings,
@@ -7076,5 +7265,9 @@ fn effective_clipboard_settings(
     let mut effective = data.clone_clean();
     effective.clipboard_auto_delete_sensitive = data.clipboard_auto_delete_sensitive
         && (committed || baseline.clipboard_auto_delete_sensitive);
+    if !committed {
+        effective.clipboard_retention_days = baseline.clipboard_retention_days;
+        effective.clipboard_encrypt_history_files = baseline.clipboard_encrypt_history_files;
+    }
     effective
 }

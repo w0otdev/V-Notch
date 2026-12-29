@@ -60,10 +60,9 @@ pub extern "system" fn vn_m05_poll_events(
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_m05_set_wake_hwnd(session: i64, hwnd: isize) -> i32 {
     ffi_guard(|| {
-        if session <= 0 {
+        if !set_m05_session_wake_hwnd(session, hwnd) {
             return Err(VnStatus::InvalidArg);
         }
-        set_m05_session_wake_hwnd(session, hwnd);
         Ok(())
     })
 }
@@ -78,6 +77,19 @@ mod tests {
 
     const VN_OK: i32 = VnStatus::Ok as i32;
     const VN_ERR_INVALID_ARG: i32 = VnStatus::InvalidArg as i32;
+
+    #[cfg(not(miri))]
+    #[test]
+    fn destroying_session_disarms_live_queue_and_rejects_stale_wake() {
+        use crate::sys::app_session::AppSession;
+        let session = AppSession::create(0, 0, None).unwrap();
+        let queue = crate::sys::m05::acquire_m05_session_queue(session);
+        assert_eq!(vn_m05_set_wake_hwnd(session, 123), VN_OK);
+        assert_eq!(queue.target_hwnd(), 123);
+        assert!(AppSession::destroy(session));
+        assert_eq!(queue.target_hwnd(), 0);
+        assert_eq!(vn_m05_set_wake_hwnd(session, 456), VN_ERR_INVALID_ARG);
+    }
 
     #[test]
     fn abi22_pod_sizes_and_alignment_match_adr() {

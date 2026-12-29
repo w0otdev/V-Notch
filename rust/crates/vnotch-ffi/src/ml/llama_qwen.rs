@@ -476,24 +476,76 @@ impl LlamaApi {
     }
 }
 
-fn collect_runtime_candidates(runtime_dir: &Path, avx2: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut bases = vec![runtime_dir.to_path_buf()];
-    let nested = runtime_dir.join("runtimes").join("win-x64").join("native");
-    if nested != runtime_dir {
-        bases.push(nested);
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
     }
+}
+
+fn append_base_candidates(
+    base: &Path,
+    avx2: bool,
+    vulkan: &mut Vec<PathBuf>,
+    cpu: &mut Vec<PathBuf>,
+) {
+    push_unique_path(vulkan, base.join("vulkan"));
+    push_unique_path(vulkan, base.to_path_buf());
+    if avx2 {
+        push_unique_path(cpu, base.join("avx2"));
+    }
+    push_unique_path(cpu, base.join("noavx"));
+    push_unique_path(cpu, base.to_path_buf());
+}
+
+fn collect_runtime_candidates_with_bundled(
+    runtime_dir: &Path,
+    bundled_roots: &[PathBuf],
+    avx2: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut vulkan = Vec::new();
     let mut cpu = Vec::new();
+    // Prefer bundled `<exe_dir>/vulkan` and `<exe_dir>/runtimes/win-x64/native/vulkan`
+    // before downloaded Vulkan assets in the writable `%LOCALAPPDATA%` runtime directory.
+    for root in bundled_roots {
+        push_unique_path(&mut vulkan, root.join("vulkan"));
+        push_unique_path(
+            &mut vulkan,
+            root.join("runtimes")
+                .join("win-x64")
+                .join("native")
+                .join("vulkan"),
+        );
+    }
+    let mut bases = vec![runtime_dir.to_path_buf()];
+    push_unique_path(
+        &mut bases,
+        runtime_dir.join("runtimes").join("win-x64").join("native"),
+    );
+    for root in bundled_roots {
+        push_unique_path(&mut bases, root.clone());
+        push_unique_path(
+            &mut bases,
+            root.join("runtimes").join("win-x64").join("native"),
+        );
+    }
     for base in &bases {
-        vulkan.push(base.join("vulkan"));
-        vulkan.push(base.clone());
-        if avx2 {
-            cpu.push(base.join("avx2"));
-        }
-        cpu.push(base.join("noavx"));
-        cpu.push(base.clone());
+        append_base_candidates(base, avx2, &mut vulkan, &mut cpu);
     }
     (vulkan, cpu)
+}
+
+fn collect_runtime_candidates(runtime_dir: &Path, avx2: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut bundled = Vec::new();
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        push_unique_path(&mut bundled, exe_dir);
+    }
+    if let Some(mod_dir) = current_module_dir() {
+        push_unique_path(&mut bundled, mod_dir);
+    }
+    collect_runtime_candidates_with_bundled(runtime_dir, &bundled, avx2)
 }
 
 static LLAMA_API: Mutex<Option<(PathBuf, bool, Arc<LlamaApi>)>> = Mutex::new(None);
@@ -1477,6 +1529,27 @@ mod tests {
         assert!(vk.iter().any(|p| p.ends_with("vulkan")));
         assert!(cpu.iter().any(|p| p.ends_with("avx2")));
         assert!(cpu.iter().any(|p| p.ends_with("noavx")));
+    }
+
+    #[test]
+    fn runtime_candidates_prioritize_bundled_vulkan_and_keep_exe_cpu_dirs() {
+        let writable = Path::new(r"C:\Users\u\AppData\Local\V-Notch\NativePreview\runtime\vulkan");
+        let exe_dir = PathBuf::from(r"C:\Program Files\V-Notch");
+        let (vk, cpu) =
+            collect_runtime_candidates_with_bundled(writable, std::slice::from_ref(&exe_dir), true);
+        assert_eq!(vk[0], exe_dir.join("vulkan"));
+        assert_eq!(
+            vk[1],
+            exe_dir
+                .join("runtimes")
+                .join("win-x64")
+                .join("native")
+                .join("vulkan")
+        );
+        assert!(vk.iter().any(|p| p == writable));
+        assert!(cpu.iter().any(|p| p == &exe_dir.join("avx2")));
+        assert!(cpu.iter().any(|p| p == &exe_dir.join("noavx")));
+        assert!(cpu.iter().any(|p| p == &exe_dir));
     }
 
     #[test]

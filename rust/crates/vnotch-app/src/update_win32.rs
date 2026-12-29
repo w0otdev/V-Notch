@@ -41,6 +41,12 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn apply_invisible(&mut self, enabled: bool) {
+        if let Some(progress) = &mut self.progress {
+            progress.apply_invisible(enabled);
+        }
+    }
+
     pub(super) fn badge_enabled(&self, badge: Option<&UpdateBadge>) -> bool {
         badge.is_some_and(|badge| !badge.installing && !badge.is_exiting())
             && !self.badge_transition.is_exiting()
@@ -339,7 +345,7 @@ impl Preview {
             .presenter
             .as_ref()
             .is_some_and(|p| p.has_candidate());
-        let reduced = super::reduce_motion(&self.view);
+        let reduced = self.reduced_motion;
         if visible {
             self.show_update_badge(now, reduced);
         } else if was_visible {

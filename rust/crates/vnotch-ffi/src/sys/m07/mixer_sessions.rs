@@ -33,8 +33,8 @@ use crate::handles::ImmortalRegistry;
 
 use super::ComMtaGuard;
 use super::mixer::{
-    capture_volume_get, capture_volume_invalidate, capture_volume_set, enumerate_devices,
-    volume_endpoint_close, volume_endpoint_get, volume_endpoint_open,
+    capture_volume_get, capture_volume_get_state, capture_volume_invalidate, capture_volume_set,
+    enumerate_devices, volume_endpoint_close, volume_endpoint_get, volume_endpoint_open,
 };
 
 const SET_CACHE_LIFETIME_MS: u64 = 3_000;
@@ -920,6 +920,10 @@ pub fn audio_mixer_destroy(handle: i64) -> bool {
     AUDIO_MIXERS.remove(handle)
 }
 
+const fn effective_endpoint_level(scalar: f32, muted: bool) -> f32 {
+    if muted { 0.0 } else { scalar }
+}
+
 /// Builds a complete [`AudioMixerSnapshot`] for `handle`.
 ///
 /// # Errors
@@ -944,13 +948,13 @@ pub fn audio_mixer_snapshot(handle: i64) -> Result<AudioMixerSnapshot, (VnCoreEr
     })?;
     let sessions = build_snapshot_sessions(raw_sessions);
     let master = if let Ok(ep) = volume_endpoint_open() {
-        let val = volume_endpoint_get(ep).map_or(0.5, |(s, _)| s);
+        let val = volume_endpoint_get(ep).map_or(0.5, |(s, m)| effective_endpoint_level(s, m));
         let _ = volume_endpoint_close(ep);
         val
     } else {
         0.5
     };
-    let capture = capture_volume_get().unwrap_or(0.5);
+    let capture = capture_volume_get_state().map_or(0.5, |(s, m)| effective_endpoint_level(s, m));
     Ok(AudioMixerSnapshot {
         output,
         input,
@@ -1037,7 +1041,9 @@ pub fn is_valid_mixer_handle(handle: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{VAR_FILE_INFO_TRANSLATION_W, build_file_description_key_w};
+    use super::{
+        VAR_FILE_INFO_TRANSLATION_W, build_file_description_key_w, effective_endpoint_level,
+    };
 
     #[test]
     fn stack_utf16_version_keys_match_utf16_literals() {
@@ -1051,5 +1057,11 @@ mod tests {
             build_file_description_key_w(0x0409, 0x04B0).as_slice(),
             expected_desc
         );
+    }
+
+    #[test]
+    fn muted_system_endpoints_report_zero_volume() {
+        assert!((effective_endpoint_level(0.75, false) - 0.75).abs() < f32::EPSILON);
+        assert!(effective_endpoint_level(0.75, true).abs() < f32::EPSILON);
     }
 }

@@ -38,6 +38,13 @@ use zeroize::{Zeroize, Zeroizing};
 mod tests {
     use super::*;
 
+    fn sensitive_settings(enabled: bool) -> HistorySettings {
+        HistorySettings {
+            auto_delete_sensitive: enabled,
+            ..HistorySettings::default()
+        }
+    }
+
     #[test]
     fn masked_card_can_be_revealed_through_the_history_worker_then_removed() -> crate::Result<()> {
         use crate::tray::{Hit, Modifiers, Tray};
@@ -46,7 +53,7 @@ mod tests {
             EntryId::new_random()?.to_n_string()
         ));
         let mut tray = Tray::default();
-        let history = History::start_at(root.clone(), false, 0)?;
+        let history = History::start_at(root.clone(), HistorySettings::default(), 0)?;
         let sample = ClipboardCapture {
             text: "test card: 4111 1111 1111 1111".into(),
             ..Default::default()
@@ -116,7 +123,7 @@ mod tests {
             "vnotch-copy-{}",
             EntryId::new_random()?.to_n_string()
         ));
-        let history = History::start_at(root.clone(), false, 0)?;
+        let history = History::start_at(root.clone(), HistorySettings::default(), 0)?;
         let timeout = Duration::from_secs(5);
         let mut monitor = crate::tray_capture::Monitor::default();
         monitor.configure(&vnotch_core::settings::NotchSettings::default());
@@ -185,11 +192,24 @@ mod tests {
                 ..Default::default()
             }),
         };
-        assert!(save_snapshot(&mut store, &root, false, capture(revoked))?.is_none());
+        assert!(
+            save_snapshot(
+                &mut store,
+                &root,
+                HistorySettings::default(),
+                capture(revoked)
+            )?
+            .is_none()
+        );
         assert!(store.is_none());
         let ready = monitor.notice(4, false).unwrap();
         assert!(matches!(
-            save_snapshot(&mut store, &root, false, capture(ready))?,
+            save_snapshot(
+                &mut store,
+                &root,
+                HistorySettings::default(),
+                capture(ready)
+            )?,
             Some(Feedback::None)
         ));
         drop(store);
@@ -297,7 +317,7 @@ mod tests {
             "vnotch-expiry-{}",
             EntryId::new_random()?.to_n_string()
         ));
-        let mut store = open(root.clone())?;
+        let store = open(root.clone())?;
         let capture = ClipboardCapture {
             text: "test card: 4111 1111 1111 1111".into(),
             ..Default::default()
@@ -306,10 +326,10 @@ mod tests {
         assert!(entry.is_sensitive);
         let future = Win32Clock.utc_ticks() + 120 * 10_000_000;
         assert!(!store.retain_at(future, true)?);
-        store.configure(true)?;
-        store.configure(false)?;
+        store.configure(sensitive_settings(true))?;
+        store.configure(sensitive_settings(false))?;
         assert!(!store.retain_at(future, true)?);
-        store.configure(true)?;
+        store.configure(sensitive_settings(true))?;
         assert!(store.retain_at(future, true)?);
         assert!(!store.retain_at(future, true)?);
         drop(store);
@@ -319,13 +339,40 @@ mod tests {
 
     #[test]
     fn expiry_ticker_stays_unarmed_until_store_opens() -> super::super::Result<()> {
-        let (_tx, _changed, mut policy) = build_retention(true)?;
-        policy.configure(None, true);
-        assert!(policy.enabled && !policy.armed);
+        let (_tx, _changed, mut policy) = build_retention(sensitive_settings(true))?;
+        policy.configure(None, sensitive_settings(true))?;
+        assert!(policy.settings.auto_delete_sensitive && !policy.armed);
         policy.sync_expiry(true);
         assert!(policy.armed);
-        policy.configure(None, false);
-        assert!(!policy.enabled && !policy.armed);
+        policy.configure(None, HistorySettings::default())?;
+        assert!(!policy.settings.auto_delete_sensitive && !policy.armed);
+        Ok(())
+    }
+
+    #[test]
+    fn sensitive_expiry_signals_change_and_wake_callback() -> super::super::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "vnotch-expiry-wake-{}",
+            EntryId::new_random()?.to_n_string()
+        ));
+        let store = open(root.clone())?;
+        store.configure(sensitive_settings(true))?;
+        let capture = ClipboardCapture {
+            text: "test card: 4111 1111 1111 1111".into(),
+            ..Default::default()
+        };
+        let entry = store.host.capture(capture, true)?.entry.unwrap();
+        assert!(entry.is_sensitive);
+        let mut wakes = 0usize;
+        let now = Win32Clock.utc_ticks();
+        retain_with(Some(&store), now, true, || wakes += 1);
+        assert_eq!(wakes, 0);
+        retain_with(Some(&store), now + 120 * 10_000_000, true, || wakes += 1);
+        assert_eq!(wakes, 1);
+        retain_with(Some(&store), now + 120 * 10_000_000, true, || wakes += 1);
+        assert_eq!(wakes, 1);
+        drop(store);
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -488,8 +535,67 @@ mod tests {
     }
 
     #[test]
+    fn partial_import_keeps_the_target_and_reports_both_counts() -> crate::Result<()> {
+        let root = std::env::temp_dir().join(EntryId::new_random()?.to_n_string());
+        std::fs::create_dir(&root)?;
+        let store = open(root.clone())?;
+        let file = root.join("one.txt");
+        std::fs::write(&file, b"body")?;
+        let capture = ClipboardCapture {
+            file_paths: vec![
+                file.to_string_lossy().into_owned(),
+                root.join("gone").to_string_lossy().into_owned(),
+            ],
+            target_category: Some("Pin".into()),
+            separate_files: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            import(&store, Box::new(capture), true)?,
+            Feedback::PartialImport(1, 1)
+        ));
+        let req = SearchPageRequest {
+            category: "Pin".into(),
+            ..Default::default()
+        };
+        assert_eq!(snapshot(&store, &req)?.page.cards.len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn passive_refresh_bursts_leave_space_for_approval() -> crate::Result<()> {
+        let (history, inbox, _) = build_channels(0, HistorySettings::default())?;
+        for _ in 0..32 {
+            inbox.notify(Ok(Some(Feedback::None)));
+        }
+        inbox.notify(Ok(Some(Feedback::Approval(Approval::new(
+            Box::default(),
+            100,
+        )))));
+        let mut events = Vec::new();
+        history.drain_captures(&mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [Feedback::None, Feedback::Approval(_)]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn drag_export_returns_before_worker_processes_query() -> crate::Result<()> {
+        let (history, inbox, _) = build_channels(0, HistorySettings::default())?;
+        let reply = history.export_selection(vec![EntryId::default()]).unwrap();
+        assert!(reply.is_empty());
+        handle_drag_query(None, inbox.drag.try_recv()?);
+        assert!(reply.try_recv()?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn bounded_history_channel_is_nonblocking_when_full() -> crate::Result<()> {
-        let (history, _inbox, _policy) = build_channels(0, false)?;
+        let (history, _inbox, _policy) = build_channels(0, HistorySettings::default())?;
         let make_req = |version| Request {
             version,
             search: SearchPageRequest::default(),
@@ -764,6 +870,7 @@ pub enum Feedback {
     Details(EntryId, Box<DetailsData>),
     Approval(Approval),
     DropImported,
+    PartialImport(i32, i32),
     UnlockFailed(ClipboardUnlockResult),
     LabelCreated(String),
     LabelInvalid(&'static str),
@@ -816,6 +923,34 @@ impl Drop for Payload {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HistorySettings {
+    pub auto_delete_sensitive: bool,
+    pub retention_days: i32,
+    pub encrypt_files: bool,
+}
+
+impl Default for HistorySettings {
+    fn default() -> Self {
+        Self {
+            auto_delete_sensitive: false,
+            retention_days: vnotch_core::clipboard::model::DEFAULT_RETENTION_DAYS,
+            encrypt_files: false,
+        }
+    }
+}
+
+impl HistorySettings {
+    fn policy(self) -> ClipboardPolicy {
+        ClipboardPolicy {
+            auto_delete_sensitive: self.auto_delete_sensitive,
+            retention_days: self.retention_days,
+            allow_network_artwork: false,
+            ..Default::default()
+        }
+    }
+}
+
 struct Store {
     host: ClipboardStoreHost,
     root: PathBuf,
@@ -825,12 +960,8 @@ struct Store {
 }
 
 impl Store {
-    fn configure(&mut self, enabled: bool) -> Result<(), VnCoreError> {
-        self.host.set_policy(ClipboardPolicy {
-            auto_delete_sensitive: enabled,
-            allow_network_artwork: false,
-            ..Default::default()
-        })
+    fn configure(&self, settings: HistorySettings) -> Result<(), VnCoreError> {
+        self.host.set_policy(settings.policy())
     }
 
     fn retain_at(&self, ticks: i64, sensitive_only: bool) -> Result<bool, VnCoreError> {
@@ -909,14 +1040,19 @@ impl Drop for Store {
     }
 }
 
+#[cfg(any(test, feature = "frame-compare"))]
 fn open(root: PathBuf) -> Result<Store, VnCoreError> {
-    let policy = ClipboardPolicy {
-        allow_network_artwork: false,
-        ..Default::default()
-    };
+    open_with_settings(root, HistorySettings::default())
+}
+
+fn open_with_settings(root: PathBuf, settings: HistorySettings) -> Result<Store, VnCoreError> {
+    let host = ClipboardStoreHost::open(root.clone(), settings.policy(), false, 0)?;
+    if settings.encrypt_files {
+        host.set_history_encryption(true)?;
+    }
     let (release, released) = crossbeam_channel::unbounded();
     Ok(Store {
-        host: ClipboardStoreHost::open(root.clone(), policy, false, 0)?,
+        host,
         root,
         unlocked: false,
         release,
@@ -1049,14 +1185,31 @@ fn selection(store: &Store, ids: &[EntryId]) -> Result<Feedback, VnCoreError> {
 }
 
 fn import(
-    store: &mut Store,
+    store: &Store,
     mut capture: Box<ClipboardCapture>,
     approved: bool,
 ) -> Result<Feedback, VnCoreError> {
     capture.copied_utc = UtcTicks(Win32Clock.utc_ticks());
-    let result = store.host.capture((*capture).clone(), approved)?;
+    let result = match store.host.capture((*capture).clone(), approved) {
+        Ok(result) => result,
+        Err(VnCoreError::LimitExceeded("clipboard history quota")) => {
+            return Ok(Feedback::Message("clipboard.quotaExceeded"));
+        }
+        Err(VnCoreError::LimitExceeded(
+            "clipboard import exceeds max item limit" | "directory import exceeds max contents",
+        )) => {
+            return Ok(Feedback::Message("clipboard.tooManyFiles"));
+        }
+        Err(error) => return Err(error),
+    };
     if result.needs_approval {
         return Ok(Feedback::Approval(Approval::new(capture, result.byte_size)));
+    }
+    if result.failed_count > 0 && result.imported_count > 0 {
+        return Ok(Feedback::PartialImport(
+            result.imported_count,
+            result.failed_count,
+        ));
     }
     if result.entry.is_none() && result.imported_count == 0 {
         return Ok(Feedback::Message("clipboard.saveError"));
@@ -1122,10 +1275,11 @@ fn assign_category_many(store: &Store, ids: &[EntryId], category: &str) -> Resul
         if !store.unlocked {
             return Err(VnCoreError::Unauthorized("Personal vault is locked"));
         }
+        let mut result = Ok(());
         for &id in ids {
-            store.update(3, id, true)?;
+            result = result.and(store.update(3, id, true).map(|_| ()));
         }
-        return Ok(());
+        return result;
     }
     let demote = ids.iter().any(|&id| entry_is_personal(store, id));
     let Some(batch) = category_batch_update(ids.to_vec(), category, demote) else {
@@ -1210,41 +1364,6 @@ fn resolve_drop_capture(
     Ok(capture)
 }
 
-fn commit_drop_capture(
-    store: &Store,
-    capture: ClipboardCapture,
-    target: Option<&str>,
-) -> Result<Feedback, VnCoreError> {
-    let res = match store.host.capture(capture.clone(), false) {
-        Ok(res) => res,
-        Err(VnCoreError::LimitExceeded(_)) => {
-            return Ok(Feedback::Message("clipboard.tooManyFiles"));
-        }
-        Err(err) => return Err(err),
-    };
-    if res.needs_approval {
-        return Ok(Feedback::Approval(Approval::new(
-            Box::new(capture),
-            res.byte_size,
-        )));
-    }
-    let ids: Vec<EntryId> = if res.entries.is_empty() {
-        res.entry.into_iter().map(|e| e.id).collect()
-    } else {
-        res.entries.into_iter().map(|e| e.id).collect()
-    };
-    if let Some(cat) = target
-        && cat != "Personal"
-        && !ids.is_empty()
-    {
-        assign_category_many(store, &ids, cat)?;
-    }
-    if ids.is_empty() && res.imported_count == 0 {
-        return Ok(Feedback::Message("clipboard.saveError"));
-    }
-    Ok(Feedback::DropImported)
-}
-
 fn import_drop(
     store: &Store,
     payload: &DropPayload,
@@ -1266,9 +1385,11 @@ fn import_drop(
         Err(key) => return Ok(Feedback::Message(key)),
     };
     capture.separate_files = capture.file_paths.len() > 1;
-    capture.target_category.clone_from(&target);
-    capture.copied_utc = UtcTicks(Win32Clock.utc_ticks());
-    commit_drop_capture(store, capture, target.as_deref())
+    capture.target_category = target;
+    match import(store, Box::new(capture), false)? {
+        Feedback::None => Ok(Feedback::DropImported),
+        feedback => Ok(feedback),
+    }
 }
 
 fn decode_details_preview(
@@ -1441,11 +1562,28 @@ fn execute(store: &mut Store, mut request: Request) -> Result<Reply, VnCoreError
             feedback: Feedback::PageAppended(page),
         });
     }
-    let feedback = apply(store, request.command)?;
-    let data = snapshot(store, &request.search)?;
+    let refresh = matches!(request.command, Command::Refresh | Command::Unlock(..));
+    let mut feedback = apply(store, request.command)
+        .unwrap_or_else(|error| error_reply(request.version, &error).feedback);
+    if refresh && matches!(feedback, Feedback::None) && store.host.refresh_incomplete_history()? {
+        feedback = Feedback::Message("clipboard.historyIncomplete");
+    }
+    let data = match snapshot(store, &request.search) {
+        Ok(data) => Some(data),
+        Err(error)
+            if matches!(
+                feedback,
+                Feedback::Approval(_) | Feedback::Message(_) | Feedback::PartialImport(..)
+            ) =>
+        {
+            super::media::report(format_args!("Refreshing clipboard: {error}"));
+            None
+        }
+        Err(error) => return Err(error),
+    };
     Ok(Reply {
         version: request.version,
-        data: Some(data),
+        data,
         feedback,
     })
 }
@@ -1463,16 +1601,16 @@ fn error_reply(version: u64, error: &VnCoreError) -> Reply {
 }
 
 struct Retention {
-    updates: Receiver<bool>,
+    updates: Receiver<HistorySettings>,
     changed: Arc<AtomicBool>,
     expiry: Receiver<std::time::Instant>,
-    enabled: bool,
+    settings: HistorySettings,
     armed: bool,
 }
 
 impl Retention {
     fn sync_expiry(&mut self, store_open: bool) {
-        let want = store_open && self.enabled;
+        let want = store_open && self.settings.auto_delete_sensitive;
         if self.armed == want {
             return;
         }
@@ -1484,16 +1622,21 @@ impl Retention {
         };
     }
 
-    fn configure(&mut self, store: Option<&mut Store>, enabled: bool) {
-        let store_open = store.is_some();
-        if let Some(s) = store
-            && let Err(error) = s.configure(enabled)
-        {
-            super::media::report(format_args!("Updating tray retention: {error}"));
-            return;
+    fn configure(
+        &mut self,
+        store: Option<&Store>,
+        settings: HistorySettings,
+    ) -> Result<(), VnCoreError> {
+        if let Some(active) = store {
+            active.configure(settings)?;
         }
-        self.enabled = enabled;
-        self.sync_expiry(store_open);
+        let encryption_changed = settings.encrypt_files != self.settings.encrypt_files;
+        self.settings = settings;
+        self.sync_expiry(store.is_some());
+        if encryption_changed && let Some(active) = store {
+            active.host.set_history_encryption(settings.encrypt_files)?;
+        }
+        Ok(())
     }
 }
 
@@ -1534,7 +1677,14 @@ impl ThumbnailRequest {
 
 type DragQuery = (Vec<EntryId>, Sender<Option<Payload>>);
 
+#[derive(Default)]
+struct CaptureFlags {
+    refresh_pending: AtomicBool,
+    overflowed: AtomicBool,
+}
+
 struct Inbox {
+    capture_flags: Arc<CaptureFlags>,
     requests: Receiver<Request>,
     replies: Sender<Reply>,
     captures: Receiver<Captured>,
@@ -1559,9 +1709,19 @@ impl Inbox {
             super::media::report(format_args!("Saving clipboard snapshot: {error}"));
             Some(Feedback::Message("clipboard.saveError"))
         });
-        if let Some(event) = feedback
-            && let Err(error) = self.events.push(event)
+        let Some(event) = feedback else { return };
+        // Many captures can share one refresh. Keep queue slots for interactive results.
+        if matches!(event, Feedback::None)
+            && self
+                .capture_flags
+                .refresh_pending
+                .swap(true, Ordering::AcqRel)
         {
+            return;
+        }
+        if let Err(error) = self.events.push(event) {
+            self.capture_flags.overflowed.store(true, Ordering::Release);
+            self.wake_ui();
             super::media::report(format_args!("Clipboard notification: {error}"));
         }
     }
@@ -1580,15 +1740,27 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
         crossbeam_channel::select_biased! {
             recv(policy.updates) -> msg => {
                 let Ok(value) = msg else { break };
-                policy.configure(store.as_mut(), value);
+                let days_changed = value.retention_days != policy.settings.retention_days;
+                if let Err(error) = policy.configure(store.as_ref(), value) {
+                    super::media::report(format_args!("Updating clipboard history: {error}"));
+                    inbox.notify(Ok(Some(Feedback::Message("clipboard.saveError"))));
+                }
+                if days_changed && policy.settings.retention_days == value.retention_days {
+                    retain(store.as_ref(), inbox, &policy.changed, false);
+                }
             }
-            recv(hourly) -> _ => retain(store.as_ref(), &policy.changed, false),
-            recv(policy.expiry) -> _ => retain(store.as_ref(), &policy.changed, true),
+            recv(hourly) -> _ => retain(store.as_ref(), inbox, &policy.changed, false),
+            recv(policy.expiry) -> _ => retain(store.as_ref(), inbox, &policy.changed, true),
+            recv(inbox.drag) -> msg => {
+                let Ok(query) = msg else { break };
+                handle_drag_query(store.as_ref(), query);
+                inbox.wake_ui();
+            }
             recv(inbox.requests) -> msg => {
                 let Ok(request) = msg else { break };
                 let version = request.version;
                 let was_open = store.is_some();
-                let reply = active_store(&mut store, root, policy.enabled)
+                let reply = active_store(&mut store, root, policy.settings)
                     .and_then(|s| execute(s, request))
                     .unwrap_or_else(|err| error_reply(version, &err));
                 if !was_open && store.is_some() {
@@ -1602,7 +1774,7 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
             recv(inbox.captures) -> msg => {
                 let Ok(capture) = msg else { break };
                 let was_open = store.is_some();
-                inbox.notify(save_snapshot(&mut store, root, policy.enabled, capture));
+                inbox.notify(save_snapshot(&mut store, root, policy.settings, capture));
                 if !was_open && store.is_some() {
                     policy.sync_expiry(true);
                 }
@@ -1618,10 +1790,6 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
                 let Ok(request) = msg else { break };
                 drain_thumbnails(&request, inbox, store.as_ref());
             }
-            recv(inbox.drag) -> msg => {
-                let Ok(query) = msg else { break };
-                handle_drag_query(store.as_ref(), query);
-            }
         }
     }
 }
@@ -1632,6 +1800,7 @@ fn drain_thumbnails(first: &ThumbnailRequest, inbox: &Inbox, store: Option<&Stor
     };
     let mut resolved = first.load(active);
     while inbox.requests.is_empty()
+        && inbox.drag.is_empty()
         && let Ok(next) = inbox.thumbnails.try_recv()
     {
         resolved |= next.load(active);
@@ -1654,27 +1823,26 @@ fn handle_drag_query(store: Option<&Store>, (ids, reply): DragQuery) {
 fn active_store<'a>(
     store: &'a mut Option<Store>,
     root: &Path,
-    enabled: bool,
+    settings: HistorySettings,
 ) -> Result<&'a mut Store, VnCoreError> {
     if let Some(active) = store {
         return Ok(active);
     }
-    let mut active = open(root.to_path_buf())?;
-    active.configure(enabled)?;
-    active.retain_at(Win32Clock.utc_ticks(), false)?;
+    // Initialization prunes immediately, so it must receive the committed duration.
+    let active = open_with_settings(root.to_path_buf(), settings)?;
     Ok(store.insert(active))
 }
 
 fn save_snapshot(
     store: &mut Option<Store>,
     root: &Path,
-    enabled: bool,
+    settings: HistorySettings,
     capture: Captured,
 ) -> Result<Option<Feedback>, VnCoreError> {
     if !capture.notice.valid() {
         return Ok(None);
     }
-    let active = active_store(store, root, enabled)?;
+    let active = active_store(store, root, settings)?;
     // Opening M08 may perform retention work while the user changes a filter.
     if !capture.notice.valid() {
         return Ok(None);
@@ -1682,22 +1850,30 @@ fn save_snapshot(
     import(active, capture.clip, false).map(Some)
 }
 
-fn retain(store: Option<&Store>, changed: &AtomicBool, sensitive_only: bool) {
+fn retain_with(store: Option<&Store>, ticks: i64, sensitive_only: bool, on_change: impl FnOnce()) {
     if let Some(s) = store {
-        match s.retain_at(Win32Clock.utc_ticks(), sensitive_only) {
-            Ok(true) => changed.store(true, Ordering::Release),
+        match s.retain_at(ticks, sensitive_only) {
+            Ok(true) => on_change(),
             Ok(false) => {}
             Err(error) => super::media::report(format_args!("Tray retention: {error}")),
         }
     }
 }
 
+fn retain(store: Option<&Store>, inbox: &Inbox, changed: &AtomicBool, sensitive_only: bool) {
+    retain_with(store, Win32Clock.utc_ticks(), sensitive_only, || {
+        changed.store(true, Ordering::Release);
+        inbox.wake_ui();
+    });
+}
+
 pub struct History {
+    capture_flags: Arc<CaptureFlags>,
     pub thumbnails: Sender<ThumbnailRequest>,
     reader: Option<Reader>,
     snapshots: Sender<Captured>,
     events: Arc<EventQueue<Feedback>>,
-    settings: Sender<bool>,
+    settings: Sender<HistorySettings>,
     changed: Arc<AtomicBool>,
     hwnd: Arc<AtomicIsize>,
     wake: Arc<AtomicBool>,
@@ -1713,28 +1889,35 @@ impl Drop for History {
     }
 }
 
-fn build_retention(enabled: bool) -> super::Result<(Sender<bool>, Arc<AtomicBool>, Retention)> {
+fn build_retention(
+    initial: HistorySettings,
+) -> super::Result<(Sender<HistorySettings>, Arc<AtomicBool>, Retention)> {
     let (settings, updates) = crossbeam_channel::unbounded();
-    settings.send(enabled)?;
+    settings.send(initial)?;
     let changed = Arc::new(AtomicBool::new(false));
     let policy = Retention {
         updates,
         changed: changed.clone(),
         expiry: crossbeam_channel::never(),
-        enabled: false,
+        settings: HistorySettings::default(),
         armed: false,
     };
     Ok((settings, changed, policy))
 }
 
-fn build_channels(hwnd: isize, enabled: bool) -> super::Result<(History, Inbox, Retention)> {
+fn build_channels(
+    hwnd: isize,
+    initial: HistorySettings,
+) -> super::Result<(History, Inbox, Retention)> {
     let ((tx, requests), (replies, rx)) = (bounded::<Request>(32), bounded(32));
     let ((snapshots, captures), (thumbnail_tx, thumbnails)) = (bounded(8), bounded(16));
     let (drag_tx, drag) = bounded::<DragQuery>(2);
     let events = Arc::new(EventQueue::new(8, hwnd, WM_VNOTCH_WAKE));
     let hwnd_cell = Arc::new(AtomicIsize::new(hwnd));
     let wake = Arc::new(AtomicBool::new(false));
+    let capture_flags = Arc::new(CaptureFlags::default());
     let inbox = Inbox {
+        capture_flags: capture_flags.clone(),
         thumbnails,
         requests,
         replies,
@@ -1744,8 +1927,9 @@ fn build_channels(hwnd: isize, enabled: bool) -> super::Result<(History, Inbox, 
         hwnd: Arc::clone(&hwnd_cell),
         wake: Arc::clone(&wake),
     };
-    let (settings, changed, policy) = build_retention(enabled)?;
+    let (settings, changed, policy) = build_retention(initial)?;
     let history = History {
+        capture_flags,
         thumbnails: thumbnail_tx,
         reader: None,
         snapshots,
@@ -1762,19 +1946,19 @@ fn build_channels(hwnd: isize, enabled: bool) -> super::Result<(History, Inbox, 
 }
 
 impl History {
-    pub fn start(enabled: bool, hwnd: isize) -> super::Result<Self> {
+    pub fn start(settings: HistorySettings, hwnd: isize) -> super::Result<Self> {
         let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Missing local app data")?)
             .join("V-Notch")
             .join("NativePreview")
             .join("Clipboard");
-        Self::start_at(root, enabled, hwnd)
+        Self::start_at(root, settings, hwnd)
     }
 
-    fn start_at(root: PathBuf, enabled: bool, hwnd: isize) -> super::Result<Self> {
-        let (history, inbox, policy) = build_channels(hwnd, enabled)?;
+    fn start_at(root: PathBuf, settings: HistorySettings, hwnd: isize) -> super::Result<Self> {
+        let (history, inbox, policy) = build_channels(hwnd, settings)?;
         thread::Builder::new()
             .name("MainView.Clipboard".into())
-            .stack_size(1024 * 1024)
+            .stack_size(384 * 1024)
             .spawn(move || serve(&root, &inbox, policy))?;
         Ok(history)
     }
@@ -1783,10 +1967,10 @@ impl History {
         self.wake.store(false, Ordering::Release);
     }
 
-    pub fn export_selection(&self, ids: Vec<EntryId>) -> Option<Payload> {
+    pub fn export_selection(&self, ids: Vec<EntryId>) -> Option<Receiver<Option<Payload>>> {
         let (reply_tx, reply_rx) = bounded(1);
         self.drag.try_send((ids, reply_tx)).ok()?;
-        reply_rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        Some(reply_rx)
     }
 
     pub fn capture(&mut self, notice: Notice) -> std::io::Result<()> {
@@ -1800,10 +1984,23 @@ impl History {
 
     pub fn drain_captures(&self, output: &mut Vec<Feedback>) {
         self.events.drain_into(output, 8);
+        // Observe a capture racing the drain before allowing the next wake.
+        if self
+            .capture_flags
+            .refresh_pending
+            .swap(false, Ordering::AcqRel)
+            && !output.iter().any(|event| matches!(event, Feedback::None))
+        {
+            output.push(Feedback::None);
+        }
+        if self.capture_flags.overflowed.swap(false, Ordering::AcqRel) {
+            output.push(Feedback::None);
+            output.push(Feedback::Message("clipboard.approvalQueueFull"));
+        }
     }
 
-    pub fn configure(&self, enabled: bool) {
-        if self.settings.send(enabled).is_err() {
+    pub fn configure(&self, settings: HistorySettings) {
+        if self.settings.send(settings).is_err() {
             super::media::report(format_args!("Tray worker stopped during settings update"));
         }
     }

@@ -225,7 +225,10 @@ pub fn eval_transient_session_gap(input: &SessionGapEvalInput<'_>) -> (bool, i64
     let plat = MediaPlatform::parse(input.last_source);
     let recoverable = matches!(
         plat,
-        MediaPlatform::Browser | MediaPlatform::YouTube | MediaPlatform::SoundCloud
+        MediaPlatform::Browser
+            | MediaPlatform::YouTube
+            | MediaPlatform::YouTubeMusic
+            | MediaPlatform::SoundCloud
     );
     if input.has_resolved_session || !input.has_stable_track || !recoverable {
         return (false, 0);

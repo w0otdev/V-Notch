@@ -15,9 +15,10 @@ use vnotch_core::translation::{
     VULKAN_NUPKG_URL, build_meaning_instruction, build_specialist_prompt, build_summary_input_json,
     build_summary_instruction, clean_text, describe_weekdays, detect_language, english_name,
     english_statement_subject, escape_json_html, format_translation_preview, glossary_hint,
-    inspect_integrity, prepare_input, preserves_statement_and_subject, preserves_weekdays,
-    protect_literals, protect_weekdays, requires_new_context, should_cache_result,
-    source_structured_signature, summarize_with_loops, verify_structured_translation,
+    inspect_integrity, is_supported_language, prepare_input, preserves_statement_and_subject,
+    preserves_weekdays, protect_literals, protect_weekdays, requires_new_context,
+    should_cache_result, source_structured_signature, summarize_with_loops,
+    verify_structured_translation,
 };
 use vnotch_core::{TranslationError, VnCoreError};
 
@@ -444,6 +445,8 @@ struct CachedOut<'a> {
     translated_text: &'a str,
     from_cache: bool,
     literals_preserved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detected_language: Option<&'a str>,
 }
 
 type MlWorkers = (Sender<MlCommand>, Sender<IoCommand>);
@@ -920,10 +923,15 @@ impl TranslationEngine {
         let entry = cache.get(&key, now_utc_ticks())?;
         let literals_preserved =
             inspect_integrity(prepared, &entry.translated_text).literals_preserved;
+        let detected_language = entry
+            .detected_language
+            .as_deref()
+            .or_else(|| detect_language(prepared));
         serde_json::to_string(&CachedOut {
             translated_text: &entry.translated_text,
             from_cache: true,
             literals_preserved,
+            detected_language,
         })
         .ok()
     }
@@ -1589,7 +1597,7 @@ impl MlWorkerState {
         &mut self,
         shared: &EngineShared,
         job: &SummarizeJob,
-    ) -> Result<String, VnCoreError> {
+    ) -> Result<(String, bool), VnCoreError> {
         let cfg = shared
             .config
             .lock()
@@ -1609,11 +1617,15 @@ impl MlWorkerState {
             ));
         }
         let _ = self.ensure_llama(&cfg, &model_id, &job.cancel)?;
+        let load_fallback = self
+            .llama
+            .as_ref()
+            .is_some_and(|l| l.requested_gpu_layers > 0 && l.effective_gpu_layers == 0);
         match self.run_summarize_attempt(&cfg, job) {
-            Ok(sum) => Ok(sum),
+            Ok(sum) => Ok((sum, load_fallback)),
             Err(err) if self.should_fallback_to_cpu(&err, &job.cancel) => {
                 self.reload_llama_cpu(&cfg, &model_id, &job.cancel)?;
-                self.run_summarize_attempt(&cfg, job)
+                Ok((self.run_summarize_attempt(&cfg, job)?, true))
             }
             Err(err) => Err(err),
         }
@@ -1672,14 +1684,24 @@ impl MlWorkerState {
         })
     }
 
-    fn should_release_idle(&self, idle_minutes: i32, now: Instant) -> bool {
+    fn idle_threshold_elapsed(&self, idle_minutes: i32, now: Instant) -> bool {
         if idle_minutes <= 0 {
             return false;
         }
         let threshold =
             Duration::from_secs(u64::try_from(idle_minutes).unwrap_or(0).saturating_mul(60));
+        now.saturating_duration_since(self.last_used) >= threshold
+    }
+
+    fn should_release_idle(&self, idle_minutes: i32, now: Instant) -> bool {
         (self.llama.is_some() || self.lite.is_some())
-            && now.saturating_duration_since(self.last_used) >= threshold
+            && self.idle_threshold_elapsed(idle_minutes, now)
+    }
+
+    fn is_idle_released(&self, idle_minutes: i32, now: Instant) -> bool {
+        self.llama.is_none()
+            && self.lite.is_none()
+            && self.idle_threshold_elapsed(idle_minutes, now)
     }
 }
 
@@ -1745,8 +1767,23 @@ fn handle_release_idle_cmd(
     shared: &EngineShared,
     done_tx: &Sender<bool>,
 ) {
-    let released = evict_idle_models_if_due(state, shared);
+    let idle_minutes = shared
+        .config
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .options
+        .model_idle_minutes;
+    let released = evict_idle_models_if_due(state, shared)
+        || state.is_idle_released(idle_minutes, Instant::now());
     let _ = done_tx.send(released);
+}
+
+fn format_summarize_completed_json(summary: &str, used_cpu_fallback: bool) -> String {
+    serde_json::json!({
+        "summary": summary,
+        "usedCpuFallback": used_cpu_fallback,
+    })
+    .to_string()
 }
 
 fn handle_ml_summarize(state: &mut MlWorkerState, shared: &EngineShared, job: &SummarizeJob) {
@@ -1757,10 +1794,10 @@ fn handle_ml_summarize(state: &mut MlWorkerState, shared: &EngineShared, job: &S
         return;
     }
     match state.execute_summarize(shared, job) {
-        Ok(summary) => {
+        Ok((summary, used_cpu_fallback)) => {
             shared.publish(TranslationEvent::Completed {
                 job_id: job.job_id,
-                output_json: serde_json::json!({ "summary": summary }).to_string(),
+                output_json: format_summarize_completed_json(&summary, used_cpu_fallback),
             });
             state.last_used = Instant::now();
         }
@@ -1826,7 +1863,20 @@ fn run_ml_worker(shared: &EngineShared, rx: &Receiver<MlCommand>) {
     }
 }
 
-fn cache_completed_translation(args: &TranslateExecArgs<'_>, ok: &TranslateSuccess) {
+fn detected_language_for_request(req: &TranslateRequestDto, prepared: &str) -> Option<String> {
+    detect_language(prepared).map(str::to_owned).or_else(|| {
+        req.source_hint
+            .as_deref()
+            .filter(|code| req.source_lang == "auto" && is_supported_language(code))
+            .map(str::to_owned)
+    })
+}
+
+fn cache_completed_translation(
+    args: &TranslateExecArgs<'_>,
+    ok: &TranslateSuccess,
+    detected_language: Option<&str>,
+) {
     let cfg = args
         .shared
         .config
@@ -1855,10 +1905,25 @@ fn cache_completed_translation(args: &TranslateExecArgs<'_>, ok: &TranslateSucce
             key,
             CacheInsertValue {
                 translated_text: ok.text.clone(),
-                detected_language: detect_language(args.prepared).map(str::to_owned),
+                detected_language: detected_language.map(str::to_owned),
             },
             now_utc_ticks(),
         );
+}
+
+fn format_translate_completed_json(
+    res: &TranslateSuccess,
+    detected_language: Option<&str>,
+) -> String {
+    serde_json::json!({
+        "translatedText": res.text,
+        "fromCache": false,
+        "literalsPreserved": res.literals_preserved,
+        "weekdaysPreserved": res.weekdays_preserved,
+        "usedCpuFallback": res.used_cpu_fallback,
+        "detectedLanguage": detected_language,
+    })
+    .to_string()
 }
 
 fn handle_ml_translate(state: &mut MlWorkerState, args: &TranslateExecArgs<'_>) {
@@ -1874,17 +1939,11 @@ fn handle_ml_translate(state: &mut MlWorkerState, args: &TranslateExecArgs<'_>) 
     }
     match state.execute_translate(args) {
         Ok(res) => {
-            cache_completed_translation(args, &res);
+            let detected_language = detected_language_for_request(args.req, args.prepared);
+            cache_completed_translation(args, &res, detected_language.as_deref());
             args.shared.publish(TranslationEvent::Completed {
                 job_id: args.job_id,
-                output_json: serde_json::json!({
-                    "translatedText": res.text,
-                    "fromCache": false,
-                    "literalsPreserved": res.literals_preserved,
-                    "weekdaysPreserved": res.weekdays_preserved,
-                    "usedCpuFallback": res.used_cpu_fallback,
-                })
-                .to_string(),
+                output_json: format_translate_completed_json(&res, detected_language.as_deref()),
             });
         }
         Err(err) => args.shared.fail_job(args.job_id, &err),
@@ -2030,6 +2089,75 @@ fn handle_download_cmd(io_rt: &IoRuntime<'_>, job_id: u64, model_id: &str, cance
     io_rt.shared.finish_job(job_id);
 }
 
+fn same_windows_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let mut s = p.to_string_lossy().replace('/', r"\");
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        s
+    };
+    norm(a).eq_ignore_ascii_case(&norm(b))
+}
+
+fn bundled_vulkan_candidates(exe_dir: Option<&Path>, mod_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for base in exe_dir.into_iter().chain(mod_dir) {
+        for sub in [
+            base.join("vulkan"),
+            base.join("runtimes")
+                .join("win-x64")
+                .join("native")
+                .join("vulkan"),
+        ] {
+            if !dirs
+                .iter()
+                .any(|existing| same_windows_dir(existing.as_path(), &sub))
+            {
+                dirs.push(sub);
+            }
+        }
+    }
+    dirs
+}
+
+fn resolve_vulkan_download_dir(
+    configured: Option<&Path>,
+    models_root: &Path,
+    exe_dir: Option<&Path>,
+    mod_dir: Option<&Path>,
+) -> PathBuf {
+    let fallback = models_root
+        .parent()
+        .unwrap_or(models_root)
+        .join("runtime")
+        .join("vulkan");
+    match configured {
+        Some(dir)
+            if exe_dir.is_none_or(|exe| !same_windows_dir(dir, exe))
+                && mod_dir.is_none_or(|m| !same_windows_dir(dir, m)) =>
+        {
+            dir.to_path_buf()
+        }
+        _ => fallback,
+    }
+}
+
+fn vulkan_runtime_paths(cfg: &SharedRuntimeConfig) -> (PathBuf, Vec<PathBuf>) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let mod_dir = crate::ml::current_module_dir();
+    let bundled = bundled_vulkan_candidates(exe_dir.as_deref(), mod_dir.as_deref());
+    let runtime_dir = resolve_vulkan_download_dir(
+        cfg.runtime_dir.as_deref(),
+        &cfg.models_root,
+        exe_dir.as_deref(),
+        mod_dir.as_deref(),
+    );
+    (runtime_dir, bundled)
+}
+
 fn handle_ensure_vulkan_cmd(io_rt: &IoRuntime<'_>, job_id: u64, cancel: &AtomicBool) {
     io_rt.shared.publish(TranslationEvent::Started { job_id });
     if cancel.load(Ordering::Acquire) {
@@ -2043,13 +2171,8 @@ fn handle_ensure_vulkan_cmd(io_rt: &IoRuntime<'_>, job_id: u64, cancel: &AtomicB
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let runtime_dir = cfg.runtime_dir.unwrap_or_else(|| {
-        cfg.models_root
-            .parent()
-            .unwrap_or(&cfg.models_root)
-            .join("runtime")
-    });
-    match run_ensure_vulkan_io(io_rt, &runtime_dir, cancel) {
+    let (runtime_dir, bundled) = vulkan_runtime_paths(&cfg);
+    match run_ensure_vulkan_io(io_rt, &runtime_dir, &bundled, cancel) {
         Ok(payload) => io_rt.shared.publish(TranslationEvent::Completed {
             job_id,
             output_json: payload.to_string(),
@@ -2072,14 +2195,24 @@ pub(crate) fn verify_vulkan_assets_on_disk(runtime_dir: &Path) -> bool {
     true
 }
 
+fn find_existing_vulkan_dir(runtime_dir: &Path, bundled: &[PathBuf]) -> Option<PathBuf> {
+    bundled
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(std::iter::once(runtime_dir))
+        .find(|dir| verify_vulkan_assets_on_disk(dir))
+        .map(Path::to_path_buf)
+}
+
 fn run_ensure_vulkan_io(
     io_rt: &IoRuntime<'_>,
     runtime_dir: &Path,
+    bundled: &[PathBuf],
     cancel: &AtomicBool,
 ) -> Result<serde_json::Value, VnCoreError> {
-    if verify_vulkan_assets_on_disk(runtime_dir) {
+    if let Some(existing) = find_existing_vulkan_dir(runtime_dir, bundled) {
         return Ok(serde_json::json!({
-            "runtimeDir": runtime_dir.to_string_lossy(),
+            "runtimeDir": existing.to_string_lossy(),
             "alreadyPresent": true,
         }));
     }
@@ -2336,5 +2469,96 @@ mod tests {
         ] {
             assert!(validate_model_id(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn translate_and_cache_outputs_include_detected_language() {
+        let req = TranslateRequestDto {
+            text: "Xin chào thế giới".to_owned(),
+            source_lang: "auto".to_owned(),
+            target_lang: "en".to_owned(),
+            model_id: None,
+            source_hint: Some("fr".to_owned()),
+            bypass_cache: false,
+        };
+        assert_eq!(
+            detected_language_for_request(&req, &req.text).as_deref(),
+            Some("vi")
+        );
+        assert_eq!(
+            detected_language_for_request(&req, "ok").as_deref(),
+            Some("fr")
+        );
+        let res = TranslateSuccess {
+            text: "Hello world".to_owned(),
+            literals_preserved: true,
+            weekdays_preserved: true,
+            used_cpu_fallback: false,
+        };
+        let completed: serde_json::Value =
+            serde_json::from_str(&format_translate_completed_json(&res, Some("vi"))).unwrap();
+        assert_eq!(completed["detectedLanguage"], "vi");
+        let engine = TranslationEngine::create(r#"{"modelId":"translategemma-4b"}"#).unwrap();
+        engine.insert_cache_for_test(&req, "Hello world");
+        let raw = engine
+            .cache_lookup(r#"{"text":"Xin chào thế giới","sourceLang":"auto","targetLang":"en"}"#)
+            .unwrap()
+            .unwrap();
+        let cached: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(cached["detectedLanguage"], "vi");
+    }
+
+    #[test]
+    fn summarize_output_includes_cpu_fallback_flag() {
+        let json = format_summarize_completed_json("Short summary", true);
+        let summary: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(summary["summary"], "Short summary");
+        assert_eq!(summary["usedCpuFallback"], true);
+    }
+
+    #[test]
+    fn release_idle_reports_true_after_models_are_already_evicted_past_threshold() {
+        let mut state = MlWorkerState::new();
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .unwrap_or_else(Instant::now);
+        state.last_used = past;
+        assert!(state.is_idle_released(1, Instant::now()));
+        assert!(!state.is_idle_released(5, Instant::now()));
+        assert!(!state.is_idle_released(0, Instant::now()));
+        let engine = TranslationEngine::create("").unwrap();
+        engine.configure(r#"{"modelIdleMinutes":1}"#).unwrap();
+        let (tx, rx) = bounded(1);
+        handle_release_idle_cmd(&mut state, &engine.shared, &tx);
+        assert!(rx.recv().unwrap());
+    }
+
+    #[test]
+    fn vulkan_resolution_prefers_bundled_dirs_and_never_overwrites_exe_dir() {
+        let exe_dir = Path::new(r"C:\Program Files\V-Notch");
+        let models_root = Path::new(r"C:\Users\u\AppData\Local\V-Notch\NativePreview\Models");
+        let bundled = bundled_vulkan_candidates(Some(exe_dir), Some(exe_dir));
+        assert_eq!(
+            bundled,
+            vec![
+                exe_dir.join("vulkan"),
+                exe_dir
+                    .join("runtimes")
+                    .join("win-x64")
+                    .join("native")
+                    .join("vulkan"),
+            ]
+        );
+        let redirected =
+            resolve_vulkan_download_dir(Some(exe_dir), models_root, Some(exe_dir), Some(exe_dir));
+        assert_eq!(
+            redirected,
+            PathBuf::from(r"C:\Users\u\AppData\Local\V-Notch\NativePreview\runtime\vulkan")
+        );
+        let custom = Path::new(r"C:\Users\u\AppData\Local\V-Notch\NativePreview\runtime\vulkan");
+        assert_eq!(
+            resolve_vulkan_download_dir(Some(custom), models_root, Some(exe_dir), Some(exe_dir)),
+            custom
+        );
     }
 }

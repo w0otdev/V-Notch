@@ -245,6 +245,9 @@ impl SetupWindow<'_> {
             || self.view.status_animating(&self.wizard)
         {
             self.clock.animation_period(self.settings)
+        } else if self.wizard.installing() {
+            // Fallback drain if a Win32 modal loop (drag/resize/MessageBox) swallows WAKE.
+            std::time::Duration::from_millis(250)
         } else {
             self.wizard
                 .caret_blink_period()
@@ -326,6 +329,8 @@ impl SetupWindow<'_> {
             if let Some(code) = self.dispatch(action)? {
                 return Ok(Some(code));
             }
+            // Drain events queued while a modal dialog (e.g., MessageBoxW) ran its own loop.
+            let _ = self.drain();
         } else if !changed {
             return Ok(None);
         }
@@ -361,13 +366,15 @@ impl SetupWindow<'_> {
         Ok(())
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self) -> bool {
         let mut events = Vec::new();
+        let mut handled = false;
         while self.session.drain_events(&mut events, 64) > 0 {
             for event in events.drain(..) {
-                self.wizard.event(&event);
+                handled |= self.wizard.event(&event);
             }
         }
+        handled
     }
 
     fn ime_event(&mut self, msg: &MSG) -> bool {
@@ -438,6 +445,15 @@ impl SetupWindow<'_> {
         }
     }
 
+    fn timer_tick_needed(&mut self) -> bool {
+        let drained = self.drain();
+        drained
+            || self.wizard.moving()
+            || self.scroll_target.is_some()
+            || self.view.status_animating(&self.wizard)
+            || self.wizard.caret_blink_period().is_some()
+    }
+
     fn event(&mut self, msg: &MSG) -> Result<Option<Action>> {
         if self.ime_event(msg) {
             return Ok(None);
@@ -446,16 +462,25 @@ impl SetupWindow<'_> {
             WM_CLOSE | CLOSE => return Ok(Some(self.wizard.press(Control::Close))),
             MOTION => return Ok(Some(self.motion_event())),
             REPOSITION => self.reposition()?,
-            WAKE => self.drain(),
+            WAKE => {
+                if !self.drain() {
+                    return Ok(None);
+                }
+            }
             RESIZED => {
-                if !self.resize()? {
+                let drained = self.drain();
+                if !self.resize()? && !drained {
                     return Ok(None);
                 }
             }
             LEAVE | BLUR | RELEASE => return self.pointer(msg),
             WM_LBUTTONUP | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_KEYDOWN
             | WM_KEYUP | WM_CHAR => return self.input_event(msg),
-            WM_TIMER => {}
+            WM_TIMER => {
+                if !self.timer_tick_needed() {
+                    return Ok(None);
+                }
+            }
             _ => {
                 Self::dispatch_default(msg);
                 return Ok(None);

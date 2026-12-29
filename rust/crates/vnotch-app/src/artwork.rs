@@ -10,7 +10,7 @@ use vnotch_core::media::artwork::{
     ArtworkBoundsInput, compute_square_crop_metrics, detect_content_bounds_checked,
     detect_spotify_smtc_cover_bounds,
 };
-use vnotch_core::media::platform::{MediaPlatform, contains_icase};
+use vnotch_core::media::platform::MediaPlatform;
 use vnotch_core::settings::NotchSettings;
 use vnotch_rust::events::{EventQueue, WM_VNOTCH_WAKE};
 use vnotch_rust::ml::ort_dml::{SmartCropEngine, SmartCropEngineConfig};
@@ -20,7 +20,7 @@ use windows::Graphics::Imaging::{
     BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
     ColorManagementMode, ExifOrientationMode,
 };
-use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
 use super::Result;
@@ -39,6 +39,52 @@ mod tests {
             has_thumbnail: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn youtube_music_uses_embedded_art_and_passes_video_id_to_online_fallback() -> Result<()> {
+        let mut art = Artwork::default();
+        let track = MediaSnapshot {
+            media_source: "YouTube Music".into(),
+            youtube_video_id: "abcdefghijk".into(),
+            ..song("Song")
+        };
+        let mut settings = NotchSettings {
+            enable_local_only_mode: true,
+            enable_online_artwork_lookup: true,
+            ..Default::default()
+        };
+        art.configure(&settings, true, &track);
+        let local = art.changed(&MediaSnapshot::default(), &track).unwrap();
+        assert!(local.local && local.fallback.is_none());
+        let image = RgbaImage::new(128, 128);
+        assert_eq!(crop_bounds(&image, &local)?, None);
+        settings.enable_local_only_mode = false;
+        let missing = MediaSnapshot {
+            has_thumbnail: false,
+            ..track
+        };
+        let remote = art.configure(&settings, true, &missing).unwrap();
+        assert!(!remote.local);
+        let request: serde_json::Value =
+            serde_json::from_slice(remote.fallback.as_deref().unwrap())?;
+        assert_eq!(request["youtubeVideoId"], "abcdefghijk");
+        assert_eq!(request["mediaSource"], "YouTube Music");
+        Ok(())
+    }
+
+    #[test]
+    fn same_title_from_another_session_rejects_the_old_thumbnail() {
+        let mut art = Artwork::default();
+        let first = song("Same");
+        let second = MediaSnapshot {
+            session_key: "other".into(),
+            ..first.clone()
+        };
+        let old = art.changed(&MediaSnapshot::default(), &first).unwrap();
+        let new = art.changed(&first, &second).unwrap();
+        assert_ne!(old.generation, new.generation);
+        assert!(new.properties.is_none());
     }
 
     #[test]
@@ -89,6 +135,27 @@ mod tests {
     }
 
     #[test]
+    fn pending_metadata_keeps_outgoing_cover_until_latest_request_arrives() {
+        let mut art = Artwork::default();
+        let first = song("First");
+        let request = art.changed(&MediaSnapshot::default(), &first).unwrap();
+        let image = RgbaImage::new(4, 4);
+        art.receive(request.generation, Some(image.clone()), 0.0);
+        let mut pending = song("");
+        pending.is_metadata_pending = true;
+        pending.has_thumbnail = false;
+        assert!(art.changed_at(&first, &pending, (100.0, false)).is_none());
+        let next = art
+            .changed_at(&pending, &song("Next"), (150.0, false))
+            .unwrap();
+        art.receive(request.generation, None, 160.0);
+        assert_eq!(art.current, Some(image));
+        let replacement = RgbaImage::new(6, 6);
+        art.receive(next.generation, Some(replacement.clone()), 180.0);
+        assert_eq!(art.current, Some(replacement));
+    }
+
+    #[test]
     fn failed_new_track_refresh_never_adopts_the_outgoing_cover() {
         let mut art = Artwork::default();
         let first = song("first");
@@ -129,7 +196,8 @@ mod tests {
     fn reused_cover_ends_pending_blur_and_reduced_motion_finishes_a_switch() {
         let mut art = Artwork::default();
         let cover = RgbaImage::new(4, 4);
-        art.receive(0, Some(cover.clone()), 0.0);
+        art.receive(0, Some(cover.clone()), -1000.0);
+        art.advance(0.0);
         art.start_pending_out_blur(100.0, false);
         art.receive(0, Some(cover), 200.0);
         assert_eq!(art.out_blur_radius(200.0, false), 0.0);
@@ -155,7 +223,7 @@ mod tests {
         let first = RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255]));
         let second = RgbaImage::from_pixel(8, 8, Rgba([0, 255, 0, 255]));
         cover.receive(0, Some(first), 100.0);
-        assert!(!cover.animating());
+        assert!(cover.animating());
         cover.receive(0, Some(second.clone()), 200.0);
         let (outgoing, incoming) = transition(220.0);
         assert_eq!(incoming, (0.0, 1.05));
@@ -198,9 +266,8 @@ mod tests {
             0.0,
         );
         art.accept((stale.generation, None, None), 10.0);
-        assert_eq!(art.elapsed(0.0), 820.0);
-        assert_eq!(art.advance(0.0), 820.0);
-        assert!(!art.animating());
+        assert_eq!(transition(art.advance(0.0)).1, (0.0, 1.05));
+        assert!(art.animating());
         let next = RgbaImage::from_pixel(96, 96, Rgba([40, 140, 215, 255]));
         let next_bg = Backdrop::prepare(&next)?;
         art.accept((current.generation, Some(next), Some(next_bg)), 20.0);
@@ -379,7 +446,59 @@ mod tests {
         assert!(!config.idle_timeout.is_zero());
         assert!(config.idle_timeout <= Duration::from_secs(2));
         assert!(!config.prefer_dml);
-        assert_eq!(config.max_cache_entries, 24);
+        assert_eq!(config.max_cache_entries, 12);
+    }
+
+    #[test]
+    fn trim_idle_keeps_active_track_cover_instant_while_clearing_settled_buffers() -> Result<()> {
+        let mut art = Artwork::default();
+        let cover = RgbaImage::from_pixel(32, 32, Rgba([40, 120, 220, 255]));
+        art.load_with_backdrop(cover.clone(), 0.0)?;
+        art.load_with_backdrop(
+            RgbaImage::from_pixel(32, 32, Rgba([90, 20, 180, 255])),
+            10.0,
+        )?;
+        assert!(art.animating());
+        art.advance(900.0);
+        assert!(!art.animating());
+        art.trim_idle();
+        assert!(art.current.is_some());
+        assert!(art.has_backdrop());
+        assert!(art.previous.is_none() && art.outgoing.is_none() && art.exit_cover.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn next_worker_request_timeout_runs_on_non_tokio_thread_without_panic() -> Result<()> {
+        let (wake_tx, mut wake_rx) = watch::channel(0u64);
+        let state = Arc::new(Mutex::new(LoaderState {
+            pending: None,
+            worker_active: true,
+            closed: false,
+        }));
+        let worker_state = Arc::clone(&state);
+        let timed_out = std::thread::spawn(move || -> std::result::Result<bool, String> {
+            let runtime =
+                vnotch_rust::sys::runtime::shared_tokio_runtime().map_err(|e| e.to_string())?;
+            let mut active_guard = ActiveWorkerGuard {
+                state: &worker_state,
+                armed: true,
+            };
+            let req = next_worker_request_with_timeout(
+                (runtime, Duration::from_millis(25)),
+                &mut wake_rx,
+                &worker_state,
+                &mut active_guard,
+            );
+            Ok(req.is_none())
+        })
+        .join()
+        .map_err(|_| "Artwork timeout test thread panicked")?
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        drop(wake_tx);
+        assert!(timed_out);
+        assert!(!state.lock().unwrap().worker_active);
+        Ok(())
     }
 
     #[test]
@@ -401,6 +520,76 @@ mod tests {
             .configure(&data, false, &track)
             .ok_or("Missing center crop request")?;
         assert!(plain.smart.is_none() && plain.generation != smart.generation);
+        Ok(())
+    }
+
+    #[test]
+    fn smart_crop_reloads_remote_fallback_cover_without_smtc_thumbnail() -> Result<()> {
+        let mut track = song("remote-track");
+        track.has_thumbnail = false;
+        let mut data = NotchSettings {
+            enable_smart_crop: true,
+            enable_online_artwork_lookup: true,
+            enable_local_only_mode: false,
+            ..Default::default()
+        };
+        let mut art = Artwork::default();
+        let initial = art
+            .configure(&data, true, &track)
+            .ok_or("Missing initial remote artwork request")?;
+        assert!(initial.smart.is_some() && initial.fallback.is_some());
+        art.receive(
+            initial.generation,
+            Some(RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]))),
+            10.0,
+        );
+        data.enable_smart_crop = false;
+        let recrop = art
+            .configure(&data, false, &track)
+            .ok_or("Missing remote smart-crop reload request")?;
+        assert!(recrop.smart.is_none() && recrop.fallback.is_some());
+        assert_ne!(recrop.generation, initial.generation);
+        Ok(())
+    }
+
+    #[test]
+    fn spotify_prefers_catalog_even_with_a_windows_thumbnail() -> Result<()> {
+        let mut track = song("Track");
+        track.media_source = "Spotify".into();
+        track.artist = "Singer".into();
+        track.album = "Album".into();
+        let settings = NotchSettings {
+            enable_online_artwork_lookup: true,
+            enable_local_only_mode: false,
+            ..Default::default()
+        };
+        let mut art = Artwork::default();
+        let request = art.configure(&settings, true, &track).unwrap();
+        assert!(!request.local);
+        let payload: serde_json::Value =
+            serde_json::from_slice(request.fallback.as_ref().unwrap())?;
+        assert_eq!(payload["album"], "Album");
+        Ok(())
+    }
+
+    #[test]
+    fn spotify_rejects_green_icon_but_keeps_a_square_cover() -> Result<()> {
+        let mut track = song("Track");
+        track.media_source = "Spotify".into();
+        let request = Request::new(1, &track);
+        let icon = RgbaImage::from_fn(128, 128, |x, y| {
+            if x.abs_diff(64).pow(2) + y.abs_diff(64).pow(2) < 60 * 60 {
+                image::Rgba([84, 185, 29, 255])
+            } else {
+                image::Rgba([0, 0, 0, 255])
+            }
+        });
+        assert!(crop(icon, &request, (128, 128))?.is_none());
+        let cover = RgbaImage::from_pixel(128, 128, image::Rgba([84, 185, 29, 255]));
+        assert_eq!(
+            crop(cover, &request, (128, 128))?.unwrap().dimensions(),
+            (128, 128)
+        );
         Ok(())
     }
 
@@ -459,10 +648,11 @@ mod tests {
         let first = song("first");
         let second = song("second");
         let req = art
-            .changed_at(&MediaSnapshot::default(), &first, (0.0, false))
+            .changed_at(&MediaSnapshot::default(), &first, (-1000.0, false))
             .unwrap();
         let cover = RgbaImage::from_pixel(4, 4, Rgba([20, 100, 200, 255]));
-        art.receive(req.generation, Some(cover.clone()), 10.0);
+        art.receive(req.generation, Some(cover.clone()), -1000.0);
+        art.advance(0.0);
         assert!(art.changed_at(&first, &second, (100.0, false)).is_some());
         assert!(art.animating());
         let exp_mid = art.out_blur_radius(250.0, false);
@@ -512,18 +702,28 @@ mod tests {
     }
 
     #[test]
-    fn normal_switch_has_zero_out_blur_and_first_reveal_skips_crossfade() {
+    fn late_thumbnail_animates_from_delivery_and_duplicate_does_not_restart_it() {
         let mut art = Artwork::default();
+        let mut track = song("video");
+        track.has_thumbnail = false;
+        art.changed_at(&MediaSnapshot::default(), &track, (0.0, false));
+        let mut ready = track.clone();
+        ready.has_thumbnail = true;
+        let request = art.changed_at(&track, &ready, (1000.0, false)).unwrap();
         let cover_a = RgbaImage::from_pixel(4, 4, Rgba([20, 100, 200, 255]));
         let cover_b = RgbaImage::from_pixel(4, 4, Rgba([200, 60, 20, 255]));
-        art.receive(0, Some(cover_a), 100.0);
-        assert_eq!(art.elapsed(100.0), 820.0);
-        assert_eq!(transition(art.elapsed(100.0)).1, (1.0, 1.0));
+        art.receive(request.generation, Some(cover_a.clone()), 2000.0);
+        assert!(art.animating());
+        assert_eq!(transition(art.advance(2000.0)).1, (0.0, 1.05));
+        let (alpha, scale) = transition(art.advance(2100.0)).1;
+        assert!(alpha > 0.0 && alpha < 1.0 && scale > 1.0);
+        art.receive(request.generation, Some(cover_a), 2200.0);
+        assert_eq!(transition(art.advance(2600.0)).1, (1.0, 1.0));
         assert!(!art.animating());
-        art.receive(0, Some(cover_b), 200.0);
+        art.receive(request.generation, Some(cover_b), 2700.0);
         assert!(art.previous.is_some());
-        assert_eq!(art.out_blur_radius(300.0, false), 0.0);
-        assert_eq!(art.out_blur_radius(300.0, true), 0.0);
+        assert_eq!(art.out_blur_radius(2800.0, false), 0.0);
+        assert_eq!(art.out_blur_radius(2800.0, true), 0.0);
     }
 
     #[test]
@@ -846,6 +1046,7 @@ const ART_FLAG_FADING_IN: u8 = 2;
 const ART_FLAG_BLUR_DISABLED: u8 = 4;
 const ART_FLAG_PENDING_BLUR_MOVING: u8 = 8;
 const ART_FLAG_DEFER: u8 = 16;
+const COVER_OVERLAP_DELAY_MS: f64 = 220.0;
 
 #[derive(Default)]
 pub struct Artwork {
@@ -921,7 +1122,7 @@ impl Artwork {
             // Metadata and thumbnail changes arrive in bursts. Only the ONNX
             // session needs to expire after a burst. Cached crops remain usable.
             idle_timeout: Duration::from_millis(1500),
-            max_cache_entries: 24,
+            max_cache_entries: 12,
             // Match SmartThumbnailCropService. DirectML pins ORT beyond the idle timeout.
             prefer_dml: false,
         }
@@ -940,6 +1141,7 @@ impl Artwork {
                 .enable_smart_crop
                 .then(|| Arc::new(SmartCropEngine::new(0, Self::crop_config())));
         }
+        let recrop = crop_changed && (snapshot.has_thumbnail || self.current.is_some());
         let online = data.enable_online_artwork_lookup && !data.enable_local_only_mode;
         let next = if online && committed {
             Some(Lookup {
@@ -951,7 +1153,8 @@ impl Artwork {
         } else if online && !data.enable_you_tube_api && self.lookup.is_some() {
             Some(Lookup::default())
         } else if online {
-            return if crop_changed && snapshot.has_thumbnail {
+            return if recrop {
+                self.set_flag(ART_FLAG_MATCHES, false);
                 self.reload(snapshot, false)
             } else {
                 None
@@ -959,7 +1162,7 @@ impl Artwork {
         } else {
             None
         };
-        if self.lookup == next && !(crop_changed && snapshot.has_thumbnail) {
+        if self.lookup == next && !recrop {
             return None;
         }
         self.lookup = next;
@@ -968,11 +1171,7 @@ impl Artwork {
     }
 
     fn same_track(old: &MediaSnapshot, new: &MediaSnapshot) -> bool {
-        if new.track.trim().is_empty()
-            || (!new.youtube_video_id.is_empty()
-                && !old.youtube_video_id.is_empty()
-                && old.youtube_video_id != new.youtube_video_id)
-        {
+        if new.track.trim().is_empty() || old.recording_changed(&new.album, &new.youtube_video_id) {
             return false;
         }
         let identity = |song: &MediaSnapshot| {
@@ -1144,6 +1343,18 @@ impl Artwork {
     ) -> Option<Request> {
         self.generation = self.generation.wrapping_add(1);
         self.pending_reply = None;
+        // Invalidate old requests, but retain the outgoing image across an empty
+        // metadata frame from the same player until it identifies the new track.
+        if !session_changed
+            && new.is_metadata_pending
+            && new.track.trim().is_empty()
+            && let Some((now, reduced)) = timing
+        {
+            if self.pending_blur_started.is_none() {
+                self.start_pending_out_blur(now, reduced);
+            }
+            return None;
+        }
         let lookup = self.lookup.is_some() && !new.track.trim().is_empty();
         let load = !new.is_metadata_pending
             && ((new.has_thumbnail && !new.source_app_id.is_empty()) || lookup);
@@ -1168,14 +1379,20 @@ impl Artwork {
     fn build_request(&self, new: &MediaSnapshot, lookup: bool) -> Request {
         let mut request = Request::new(self.generation, new);
         request.smart.clone_from(&self.smart);
+        // Windows can embed Spotify branding directly into the thumbnail.
+        if lookup && request.platform == MediaPlatform::Spotify && !new.artist.trim().is_empty() {
+            request.local = false;
+        }
         request.fallback = self.lookup.as_ref().filter(|_| lookup).map(|policy| {
             let key = policy
                 .youtube_api_key
                 .as_deref()
-                .filter(|_| request.platform == MediaPlatform::YouTube);
+                .filter(|_| request.platform.is_youtube());
             serde_json::json!({
                 "track": new.track, "artist": new.artist, "sourceAppId": new.source_app_id,
+                "album": new.album, "durationMs": new.duration_ticks / 10_000,
                 "youtubeVideoId": new.youtube_video_id, "mediaSource": new.media_source,
+                "browserLookupDone": request.platform.is_youtube() || request.platform == MediaPlatform::Browser,
                 "enableYoutubeApi": key.is_some(), "youtubeApiKey": key.unwrap_or_default()
             })
             .to_string()
@@ -1243,7 +1460,10 @@ impl Artwork {
         self.set_flag(ART_FLAG_PENDING_BLUR_MOVING, false);
         self.exit_cover = None;
         self.outgoing = self.background.take().filter(|_| background.is_some());
-        self.set_flag(ART_FLAG_FADING_IN, false);
+        self.set_flag(
+            ART_FLAG_FADING_IN,
+            image.is_some() && self.current.is_none(),
+        );
         self.background = background;
         self.revision = self.revision.wrapping_add(1);
         self.previous = image.as_ref().and_then(|_| self.current.take());
@@ -1374,10 +1594,25 @@ impl Artwork {
     }
 
     pub fn elapsed(&self, now: f64) -> f64 {
+        let elapsed = (now - self.started).max(0.0);
+        if self.flag(ART_FLAG_FADING_IN) {
+            // With no outgoing cover, begin the entrance as soon as pixels arrive.
+            return (elapsed + COVER_OVERLAP_DELAY_MS).min(820.0);
+        }
         if self.previous.is_none() {
             return 820.0;
         }
-        (now - self.started).clamp(0.0, 820.0)
+        elapsed.min(820.0)
+    }
+
+    pub fn trim_idle(&mut self) {
+        if self.animating() {
+            return;
+        }
+        self.previous = None;
+        self.outgoing = None;
+        self.exit_cover = None;
+        self.pending_reply = None;
     }
 
     pub fn advance(&mut self, now: f64) -> f64 {
@@ -1395,26 +1630,21 @@ impl Artwork {
             self.set_flag(ART_FLAG_PENDING_BLUR_MOVING, false);
         }
         let elapsed = self.elapsed(now);
-        // The backdrop settles at 500 ms, but ThumbnailImageNext still has
-        // 320 ms of its delayed entrance left, even for a paused first track.
+        // Keep drawing a paused track until the incoming cover settles.
         if elapsed >= 820.0 {
             self.set_flag(ART_FLAG_FADING_IN, false);
             self.previous = None;
             self.outgoing = None;
             self.out_blur_start = (0.0, 0.0);
         }
-        if self.previous.is_some() || self.flag(ART_FLAG_FADING_IN) {
-            elapsed
-        } else {
-            820.0
-        }
+        elapsed
     }
 }
 
 // MainWindow.Media.cs fades out over 560ms and starts the 600ms incoming
 // quintic scale and cubic fade after a 220ms delay.
 pub fn transition(elapsed: f64) -> ((f64, f64), (f64, f64)) {
-    let incoming = 1.0 - progress(elapsed - 220.0, 600.0);
+    let incoming = 1.0 - progress(elapsed - COVER_OVERLAP_DELAY_MS, 600.0);
     let outgoing = progress(elapsed, 560.0);
     let angle = std::f64::consts::PI * progress(elapsed, 820.0);
     (
@@ -1429,8 +1659,7 @@ pub struct Request {
     local: bool,
     fallback: Option<Vec<u8>>,
     generation: u64,
-    app: String,
-    title: String,
+    properties: Option<GlobalSystemMediaTransportControlsSessionMediaProperties>,
     platform: MediaPlatform,
     browser: bool,
     topic: bool,
@@ -1443,8 +1672,7 @@ impl Request {
             local: snapshot.has_thumbnail && !snapshot.source_app_id.is_empty(),
             fallback: None,
             generation,
-            app: snapshot.source_app_id.clone(),
-            title: snapshot.track.clone(),
+            properties: snapshot.properties.clone(),
             platform: MediaPlatform::parse(&snapshot.media_source),
             browser: snapshot.is_browser_session,
             topic: snapshot.artist.to_ascii_lowercase().ends_with(" - topic"),
@@ -1454,31 +1682,116 @@ impl Request {
 
 type Reply = (u64, Option<RgbaImage>, Option<Backdrop>);
 
+const IDLE_WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct LoaderState {
+    pending: Option<Request>,
+    worker_active: bool,
+    closed: bool,
+}
+
+struct ActiveWorkerGuard<'a> {
+    state: &'a Mutex<LoaderState>,
+    armed: bool,
+}
+
+impl ActiveWorkerGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.worker_active = false;
+        }
+    }
+}
+
+struct RoMtaGuard;
+
+impl RoMtaGuard {
+    fn enter() -> Result<Self> {
+        // SAFETY: Balanced with `RoUninitialize` in `Drop` on the same worker thread.
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
+        Ok(Self)
+    }
+}
+
+impl Drop for RoMtaGuard {
+    fn drop(&mut self) {
+        // SAFETY: Matches the successful `RoInitialize` call in `RoMtaGuard::enter`.
+        unsafe { RoUninitialize() };
+    }
+}
+
 pub struct Loader {
     download: Arc<Mutex<Option<Arc<DownloadRequest>>>>,
-    input: watch::Sender<Option<Request>>,
+    state: Arc<Mutex<LoaderState>>,
+    wake: watch::Sender<u64>,
     output: Arc<EventQueue<Reply>>,
+    engine: Arc<MediaEngineHost>,
+}
+
+struct WorkerContext {
+    state: Arc<Mutex<LoaderState>>,
+    replies: Arc<EventQueue<Reply>>,
+    engine: Arc<MediaEngineHost>,
+    download: Arc<Mutex<Option<Arc<DownloadRequest>>>>,
 }
 
 impl Loader {
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Preserves Loader::start Result signature while spawning the worker lazily on first artwork request"
+    )]
     pub fn start(hwnd: isize, engine: Arc<MediaEngineHost>) -> Result<Self> {
-        let (input, requests) = watch::channel(None);
+        let (wake, _) = watch::channel(0u64);
         let output = Arc::new(EventQueue::new(4, hwnd, WM_VNOTCH_WAKE));
-        let replies = Arc::clone(&output);
         let download = Arc::new(Mutex::new(None));
-        let active = Arc::clone(&download);
-        std::thread::Builder::new()
-            .name("preview-artwork".into())
-            .spawn(move || {
-                if let Err(err) = worker(requests, &replies, &engine, &active) {
-                    super::media::report(format_args!("Artwork worker stopped: {err}"));
-                }
-            })?;
+        let state = Arc::new(Mutex::new(LoaderState {
+            pending: None,
+            worker_active: false,
+            closed: false,
+        }));
         Ok(Self {
             download,
-            input,
+            state,
+            wake,
             output,
+            engine,
         })
+    }
+
+    fn spawn_worker(&self) {
+        let wake_rx = self.wake.subscribe();
+        let ctx = WorkerContext {
+            state: Arc::clone(&self.state),
+            replies: Arc::clone(&self.output),
+            engine: Arc::clone(&self.engine),
+            download: Arc::clone(&self.download),
+        };
+        if let Err(err) = std::thread::Builder::new()
+            .name("preview-artwork".into())
+            .stack_size(384 * 1024)
+            .spawn(move || {
+                if let Err(err) = worker(wake_rx, &ctx) {
+                    super::media::report(format_args!("Artwork worker stopped: {err}"));
+                }
+            })
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.worker_active = false;
+            super::media::report(format_args!("Artwork worker spawn: {err}"));
+        }
     }
 
     pub fn send(&self, request: Option<Request>) {
@@ -1489,7 +1802,24 @@ impl Loader {
         if let Some(job) = active.take() {
             job.cancel();
         }
-        self.input.send_replace(request);
+        drop(active);
+        let should_spawn = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending = request;
+            self.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
+            if guard.pending.is_some() && !guard.worker_active && !guard.closed {
+                guard.worker_active = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            self.spawn_worker();
+        }
     }
 
     pub fn drain(&self, cover: &mut Artwork, now: f64) {
@@ -1504,7 +1834,21 @@ impl Loader {
 impl Drop for Loader {
     fn drop(&mut self) {
         self.output.set_target_hwnd(0);
-        self.send(None);
+        let mut active = self
+            .download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(job) = active.take() {
+            job.cancel();
+        }
+        drop(active);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        guard.pending = None;
+        self.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 }
 
@@ -1532,49 +1876,97 @@ fn prepare_background(cover: &RgbaImage) -> Option<Backdrop> {
     }
 }
 
-fn worker(
-    mut requests: watch::Receiver<Option<Request>>,
-    replies: &EventQueue<Reply>,
-    engine: &MediaEngineHost,
-    download: &Mutex<Option<Arc<DownloadRequest>>>,
-) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    // SAFETY: This dedicated thread owns a balanced WinRT initialization.
-    // All COM objects are confined to the runtime and dropped before uninitializing.
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-    while runtime.block_on(requests.changed()).is_ok() {
-        let Some(request) = requests.borrow_and_update().clone() else {
-            continue;
-        };
-        let mut image = runtime.block_on(local_image(&request));
-        if requests.has_changed().unwrap_or(true) {
-            continue;
+fn next_worker_request_with_timeout(
+    (runtime, timeout): (&tokio::runtime::Runtime, Duration),
+    wake: &mut watch::Receiver<u64>,
+    state: &Mutex<LoaderState>,
+    active_guard: &mut ActiveWorkerGuard<'_>,
+) -> Option<Request> {
+    loop {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = wake.borrow_and_update();
+        if guard.closed {
+            guard.worker_active = false;
+            active_guard.disarm();
+            return None;
         }
-        if image.is_none() && request.fallback.is_some() {
-            match fallback(engine, &requests, &request, download) {
-                Ok(remote) => image = remote,
-                Err(_) if requests.has_changed().unwrap_or(true) => continue,
-                Err(_) => super::media::report(format_args!("Remote artwork unavailable")),
-            }
+        if let Some(request) = guard.pending.take() {
+            return Some(request);
         }
-        let background = image.as_ref().and_then(prepare_background);
-        if requests.has_changed().unwrap_or(true) {
+        drop(guard);
+        // Construct `tokio::time::timeout` inside the async block so `Sleep` sees
+        // the shared Tokio reactor instead of panicking on a non-Tokio OS thread.
+        let woken = runtime
+            .block_on(async { tokio::time::timeout(timeout, wake.changed()).await })
+            .is_ok_and(|res| res.is_ok());
+        if woken {
             continue;
         }
-        if let Err(err) = replies.push((request.generation, image, background)) {
-            super::media::report(format_args!("Artwork queue: {err}"));
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.pending.is_none() || guard.closed {
+            guard.worker_active = false;
+            active_guard.disarm();
+            return None;
         }
     }
-    // SAFETY: RoInitialize succeeded on this worker.
-    unsafe { RoUninitialize() };
+}
+
+fn next_worker_request(
+    runtime: &tokio::runtime::Runtime,
+    wake: &mut watch::Receiver<u64>,
+    state: &Mutex<LoaderState>,
+    active_guard: &mut ActiveWorkerGuard<'_>,
+) -> Option<Request> {
+    next_worker_request_with_timeout((runtime, IDLE_WORKER_TIMEOUT), wake, state, active_guard)
+}
+
+fn process_worker_request(
+    runtime: &tokio::runtime::Runtime,
+    wake: &watch::Receiver<u64>,
+    ctx: &WorkerContext,
+    request: &Request,
+) {
+    let mut image = runtime.block_on(local_image(request));
+    if wake.has_changed().unwrap_or(true) {
+        return;
+    }
+    if image.is_none() && request.fallback.is_some() {
+        match fallback(&ctx.engine, wake, request, &ctx.download) {
+            Ok(remote) => image = remote,
+            Err(_) if wake.has_changed().unwrap_or(true) => return,
+            Err(_) => super::media::report(format_args!("Remote artwork unavailable")),
+        }
+    }
+    let background = image.as_ref().and_then(prepare_background);
+    if wake.has_changed().unwrap_or(true) {
+        return;
+    }
+    if let Err(err) = ctx.replies.push((request.generation, image, background)) {
+        super::media::report(format_args!("Artwork queue: {err}"));
+    }
+}
+
+fn worker(mut wake: watch::Receiver<u64>, ctx: &WorkerContext) -> Result<()> {
+    let mut active_guard = ActiveWorkerGuard {
+        state: &ctx.state,
+        armed: true,
+    };
+    let runtime = vnotch_rust::sys::runtime::shared_tokio_runtime()?;
+    let _ro = RoMtaGuard::enter()?;
+    while let Some(request) = next_worker_request(runtime, &mut wake, &ctx.state, &mut active_guard)
+    {
+        process_worker_request(runtime, &wake, ctx, &request);
+    }
     Ok(())
 }
 
 fn fallback(
     engine: &MediaEngineHost,
-    requests: &watch::Receiver<Option<Request>>,
+    wake: &watch::Receiver<u64>,
     request: &Request,
     active: &Mutex<Option<Arc<DownloadRequest>>>,
 ) -> Result<Option<RgbaImage>> {
@@ -1596,7 +1988,7 @@ fn fallback(
         let mut slot = active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if requests.has_changed().unwrap_or(true) {
+        if wake.has_changed().unwrap_or(true) {
             return Ok(None);
         }
         *slot = Some(Arc::clone(&job));
@@ -1606,7 +1998,7 @@ fn fallback(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if requests.has_changed().unwrap_or(true) {
+    if wake.has_changed().unwrap_or(true) {
         return Ok(None);
     }
     decode_remote(response?, request)
@@ -1622,6 +2014,11 @@ fn decode_remote(bytes: Vec<u8>, request: &Request) -> Result<Option<RgbaImage>>
     let image = reader.decode()?;
     let original = (image.width().try_into()?, image.height().try_into()?);
     let mut bgra = image.thumbnail(256, 256).into_rgba8();
+    drop(image);
+    // The catalog returns album art directly, without the Windows media card.
+    if request.platform == MediaPlatform::Spotify {
+        return Ok(Some(bgra));
+    }
     for pixel in bgra.pixels_mut() {
         pixel.0.swap(0, 2);
     }
@@ -1632,27 +2029,12 @@ async fn load(request: &Request) -> Result<Option<RgbaImage>> {
     if !request.local {
         return Ok(None);
     }
-    let manager = Manager::RequestAsync()?.await?;
-    let sessions = manager.GetSessions()?;
-    for index in 0..sessions.Size()? {
-        let session = sessions.GetAt(index)?;
-        if !session
-            .SourceAppUserModelId()?
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&request.app)
-        {
-            continue;
-        }
-        let props = session.TryGetMediaPropertiesAsync()?.await?;
-        let title = props.Title()?.to_string_lossy();
-        if !request.title.is_empty() && !contains_icase(&title, &request.title) {
-            continue;
-        }
-        let stream = props.Thumbnail()?.OpenReadAsync()?.await?;
-        let decoder = BitmapDecoder::CreateAsync(&stream)?.await?;
-        return decode(&decoder, request).await;
-    }
-    Ok(None)
+    let Some(props) = &request.properties else {
+        return Ok(None);
+    };
+    let stream = props.Thumbnail()?.OpenReadAsync()?.await?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.await?;
+    decode(&decoder, request).await
 }
 
 async fn decode(decoder: &BitmapDecoder, request: &Request) -> Result<Option<RgbaImage>> {
@@ -1679,7 +2061,33 @@ async fn decode(decoder: &BitmapDecoder, request: &Request) -> Result<Option<Rgb
         .DetachPixelData()?;
     let image = RgbaImage::from_raw(dims(w), dims(h), pixels.to_vec())
         .ok_or("Invalid SMTC image buffer")?;
+    drop(pixels);
     crop(image, request, (i32::try_from(w)?, i32::try_from(h)?))
+}
+
+fn spotify_icon(source: &RgbaImage) -> bool {
+    if source.width() != source.height() {
+        return false;
+    }
+    let sample = imageops::resize(source, 32, 32, imageops::FilterType::Triangle);
+    let mut green = 0;
+    let mut background = 0;
+    for pixel in sample.pixels() {
+        let [blue, g, red, alpha] = pixel.0;
+        if alpha < 32 || g.max(red).max(blue) < 48 {
+            background += 1;
+        } else if g >= 150 && red < 65 && (55..=135).contains(&blue) {
+            green += 1;
+        }
+    }
+    green > 240 && background > 100 && green + background >= 920
+}
+
+fn is_spotify_placeholder(source: &RgbaImage) -> Result<bool> {
+    let width = i32::try_from(source.width())?;
+    let height = i32::try_from(source.height())?;
+    let input = ArtworkBoundsInput::unscaled(source, width, height, width * 4);
+    Ok(spotify_icon(source) || detect_spotify_smtc_cover_bounds(input)?.is_some())
 }
 
 fn crop(
@@ -1687,6 +2095,9 @@ fn crop(
     request: &Request,
     original: (i32, i32),
 ) -> Result<Option<RgbaImage>> {
+    if request.platform == MediaPlatform::Spotify && is_spotify_placeholder(&source)? {
+        return Ok(None);
+    }
     if request.browser {
         let sample = imageops::resize(&source, 32, 32, imageops::FilterType::Triangle);
         if is_likely_browser_icon_bgra(&sample, original) {
@@ -1721,11 +2132,10 @@ fn crop(
 fn crop_bounds(source: &RgbaImage, request: &Request) -> Result<Option<(i32, i32, i32, i32)>> {
     let width = i32::try_from(source.width())?;
     let height = i32::try_from(source.height())?;
-    let input = ArtworkBoundsInput::unscaled(source, width, height, width * 4);
     let bounds = match request.platform {
-        MediaPlatform::Spotify => detect_spotify_smtc_cover_bounds(input)?
-            .map(|content| (content.x, content.y, content.width, content.height)),
-        MediaPlatform::AppleMusic
+        MediaPlatform::YouTubeMusic if width == height => None,
+        MediaPlatform::Spotify
+        | MediaPlatform::AppleMusic
         | MediaPlatform::Tidal
         | MediaPlatform::Deezer
         | MediaPlatform::SoundCloud
@@ -1756,6 +2166,7 @@ fn square_bounds(
     let square = compute_square_crop_metrics(width, height);
     // A topic thumbnail or a framed album cover is deliberately centered.
     if inset.is_none()
+        && request.platform != MediaPlatform::YouTubeMusic
         && !request.topic
         && let Some(engine) = &request.smart
     {

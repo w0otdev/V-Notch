@@ -192,6 +192,7 @@ mod tests {
         let mut popup = Popup {
             root: make(Page::Network)?,
             child: Some(make(Page::Wifi)?),
+            pending_submenu: None,
             closing_children: Vec::new(),
             lookup: Lookup::new(0),
             latency: None,
@@ -201,6 +202,15 @@ mod tests {
         popup.child = Some(make(Page::Dns)?);
         popup.retire_child(30.0, false);
         assert_eq!(popup.closing_children.len(), 2);
+        popup.root.menu.focus = submenu_row_index(&popup.root.menu, Page::Wifi);
+        popup.pending_submenu = Some((Page::Wifi, 210.0));
+        assert_eq!(popup.take_due_submenu(209.0), None);
+        popup.root.menu.focus = None;
+        assert_eq!(popup.take_due_submenu(210.0), None);
+        popup.root.menu.focus = submenu_row_index(&popup.root.menu, Page::Wifi);
+        popup.pending_submenu = Some((Page::Wifi, 390.0));
+        assert_eq!(popup.take_due_submenu(390.0), Some(Page::Wifi));
+        assert_eq!(popup.take_due_submenu(391.0), None);
         Ok(())
     }
 }
@@ -602,15 +612,22 @@ impl Panel {
         (now, switch_flags): (f64, u8),
     ) -> Result<()> {
         let reduced = switch_flags & SWITCH_REDUCED != 0;
+        let elapsed = (now - self.last) / 1000.0;
         let seconds = if self.settled && !self.morph.moving() {
             0.0
         } else {
-            (now - self.last) / 1000.0
+            elapsed
         };
         self.last = now;
         let scroll_done = self.step_scroll(seconds, reduced);
         self.dirty |= self.view.animating();
-        self.view.advance_with_reduced(seconds, reduced);
+        // A settled popup may have been idle for seconds. Only credit one frame on wake.
+        let view_seconds = if self.settled {
+            elapsed.clamp(0.0, 1.0 / 60.0)
+        } else {
+            seconds
+        };
+        self.view.advance_menu(&self.menu, view_seconds, reduced);
         self.view.set_morphing(self.morph.moving());
         if self.dirty {
             self.view.draw(&self.menu, locale, accent)?;
@@ -923,6 +940,7 @@ const NET_PUBLIC_TIMEOUT: u8 = 1 << 3;
 
 struct Popup {
     root: Panel,
+    pending_submenu: Option<(Page, f64)>,
     child: Option<Panel>,
     closing_children: Vec<Panel>,
     lookup: Lookup,
@@ -931,6 +949,15 @@ struct Popup {
 }
 
 impl Popup {
+    fn take_due_submenu(&mut self, now: f64) -> Option<Page> {
+        let (page, due) = self.pending_submenu?;
+        if now < due {
+            return None;
+        }
+        self.pending_submenu = None;
+        (self.root.menu.selected() == Some(&Action::Open(page))).then_some(page)
+    }
+
     fn flag(&self, bit: u8) -> bool {
         self.flags & bit != 0
     }
@@ -1157,6 +1184,7 @@ impl Session {
         std::iter::once(&popup.root)
             .chain(popup.child.iter())
             .flat_map(|panel| panel.feedback.iter().map(|item| item.until))
+            .chain(popup.pending_submenu.map(|(_, due)| due))
             .reduce(f64::min)
     }
 
@@ -1174,6 +1202,13 @@ impl Session {
             popup.refresh(&self.data, locale, local, &self.pending);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum SubmenuTrigger {
+    Hover,
+    Click,
+    Keyboard,
 }
 
 impl Preview {
@@ -1322,6 +1357,7 @@ impl Preview {
         self.network.popup = Some(Popup {
             root,
             child: None,
+            pending_submenu: None,
             closing_children: Vec::new(),
             lookup,
             latency: (!measuring && !self.probe)
@@ -1365,6 +1401,14 @@ impl Preview {
                 self.dismiss_network(now);
             }
             return Ok(());
+        }
+        if let Some(page) = self
+            .network
+            .popup
+            .as_mut()
+            .and_then(|popup| popup.take_due_submenu(now))
+        {
+            self.open_network_submenu(page, now, SubmenuTrigger::Hover)?;
         }
         self.present_network(frame, offset, now)
     }
@@ -1471,6 +1515,14 @@ impl Preview {
             return Ok(true);
         }
         let reduced = self.reduced_motion || self.probe;
+        if key.is_some()
+            || matches!(
+                msg.message,
+                WM_LBUTTONDOWN | WM_MOUSEWHEEL | super::WM_MOUSELEAVE
+            )
+        {
+            popup.pending_submenu = None;
+        }
         if matches!(key, Some(VK_LEFT | VK_ESCAPE)) {
             if popup.child.is_some() {
                 popup.back(now, reduced);
@@ -1503,12 +1555,17 @@ impl Preview {
                     && (s.bounds.left..s.bounds.right).contains(&msg.pt.x)
                     && (s.bounds.top..s.bounds.bottom).contains(&msg.pt.y))
         });
+        let in_child = child.is_some();
         let target = child.unwrap_or(&mut popup.root);
         if msg.message == WM_MOUSEMOVE && !target.tracking_leave {
             Self::track_window_leave(target.hwnd)?;
             target.tracking_leave = true;
         }
+        let previous_focus = target.menu.focus;
         let request = target.input(msg, self.surface.scale);
+        if msg.message == WM_MOUSEMOVE && (previous_focus != target.menu.focus || in_child) {
+            popup.pending_submenu = None;
+        }
         if msg.message == WM_MOUSEWHEEL {
             let moving = target.scroll_moving();
             if reduced || self.probe {
@@ -1545,36 +1602,62 @@ impl Preview {
         };
         let local = self.view.settings.enable_local_only_mode;
         if let Action::Open(page) = action {
-            if popup.child.as_ref().is_none_or(|s| s.menu.page != page) {
-                let root_bounds = popup.root.bounds;
-                let row_metrics =
-                    submenu_row_index(&popup.root.menu, page).map_or((6.0, 36.0), |index| {
-                        (
-                            popup.root.menu.top(index),
-                            popup.root.menu.rows[index].height(),
-                        )
-                    });
-                let work = panel::work_area(self.monitor_center)?;
-                let snap = self.reduced_motion || key.is_some();
-                let mut sub =
-                    Panel::new_submenu(self, (page, now, snap), (root_bounds, work), row_metrics)?;
-                if key.is_some() {
-                    sub.menu.navigate(false);
-                    sub.view.select(&sub.menu, true);
+            if msg.message == WM_MOUSEMOVE {
+                if popup.child.as_ref().is_none_or(|s| s.menu.page != page) {
+                    popup.pending_submenu = Some((page, now + 180.0));
                 }
-                if let Some(menu) = &mut self.network.popup {
-                    menu.retire_child(now, reduced);
-                    menu.child = Some(sub);
-                }
-                if !self.probe && msg.message != WM_MOUSEMOVE {
-                    crate::sounds::play(&self.view.settings, InteractionCue::Menu);
-                }
+                return Ok(dirty);
             }
+            let trigger = if key.is_some() {
+                SubmenuTrigger::Keyboard
+            } else {
+                SubmenuTrigger::Click
+            };
+            self.open_network_submenu(page, now, trigger)?;
         } else if !self.probe {
             self.network_action(action, now);
         }
         self.network.refresh(&self.surface.renderer.locale, local);
         Ok(true)
+    }
+
+    fn open_network_submenu(
+        &mut self,
+        page: Page,
+        now: f64,
+        trigger: SubmenuTrigger,
+    ) -> Result<()> {
+        let Some(popup) = self.network.popup.as_ref() else {
+            return Ok(());
+        };
+        let reduced = self.reduced_motion || self.probe;
+        if popup.child.as_ref().is_none_or(|s| s.menu.page != page) {
+            let root_bounds = popup.root.bounds;
+            let row_metrics =
+                submenu_row_index(&popup.root.menu, page).map_or((6.0, 36.0), |index| {
+                    (
+                        popup.root.menu.top(index),
+                        popup.root.menu.rows[index].height(),
+                    )
+                });
+            let work = panel::work_area(self.monitor_center)?;
+            let keyboard = matches!(trigger, SubmenuTrigger::Keyboard);
+            let snap = self.reduced_motion || keyboard;
+            let mut sub =
+                Panel::new_submenu(self, (page, now, snap), (root_bounds, work), row_metrics)?;
+            if keyboard {
+                sub.menu.navigate(false);
+                sub.view.select(&sub.menu, true);
+            }
+            if let Some(menu) = &mut self.network.popup {
+                menu.retire_child(now, reduced);
+                menu.child = Some(sub);
+            }
+            if !self.probe && !matches!(trigger, SubmenuTrigger::Hover) {
+                crate::sounds::play(&self.view.settings, InteractionCue::Menu);
+            }
+        }
+        Ok(())
     }
 
     fn play_network_cue(&self, action: &Action) {

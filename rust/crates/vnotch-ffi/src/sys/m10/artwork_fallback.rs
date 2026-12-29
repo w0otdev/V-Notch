@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use reqwest::{Client, Url};
 use serde::Deserialize;
+use vnotch_core::foundation::catalog::{CatalogKind, CatalogQuery, catalog_select};
+use vnotch_core::lyrics::LyricsLookupMeta;
 use vnotch_core::media::heuristics::is_likely_soundcloud_placeholder_url;
 use vnotch_core::media::platform::MediaPlatform;
 use vnotch_core::media::soundcloud::{
@@ -15,7 +17,8 @@ use vnotch_core::media::youtube::{
     parse_youtube_payload_with_expected,
 };
 
-use super::window_scan::{find_browser_url, matches_source_process, youtube_url_id};
+use super::lyrics_upstreams::search_ytm_video_id;
+use super::window_scan::{find_browser_url, find_youtube_link, matches_source_process};
 
 use super::http_shared::{MAX_TEXT_RESPONSE_BYTES, http_client, read_limited_bytes, runtime};
 use super::uia_winevent::StaUiaWorker;
@@ -28,9 +31,12 @@ const OEMBED_TIMEOUT: Duration = Duration::from_millis(2500);
 pub(crate) struct ArtworkResolveRequest {
     pub track: String,
     pub artist: String,
+    pub album: String,
+    pub duration_ms: i64,
     pub youtube_video_id: String,
     pub source_app_id: String,
     pub media_source: String,
+    pub browser_lookup_done: bool,
     pub enable_youtube_api: bool,
     pub youtube_api_key: String,
 }
@@ -40,8 +46,8 @@ impl ArtworkResolveRequest {
         let key = self.youtube_api_key.trim();
         (self.enable_youtube_api
             && !key.is_empty()
-            && MediaPlatform::parse(&self.media_source) == MediaPlatform::YouTube)
-            .then_some(key)
+            && MediaPlatform::parse(&self.media_source).is_youtube())
+        .then_some(key)
     }
 }
 
@@ -63,20 +69,22 @@ pub(crate) fn resolve_fallback_url_blocking(
         return String::new();
     }
     let platform = MediaPlatform::parse(&req.media_source);
+    if platform == MediaPlatform::Spotify {
+        return resolve_online_artwork(req, platform, title, &[]);
+    }
     if platform != MediaPlatform::SoundCloud
         && let Some(id) = extract_youtube_video_id_with_mode(&req.youtube_video_id, 2)
     {
         return thumbnail_url(&id);
     }
     let mut windows = Vec::new();
-    if inspect_browser_urls {
+    if inspect_browser_urls && !req.browser_lookup_done {
         windows = uia.scan_visible_windows();
         windows.retain(|w| matches_source_process(&req.source_app_id, &w.process_name));
     }
-    if matches!(
-        platform,
-        MediaPlatform::YouTube | MediaPlatform::Browser | MediaPlatform::Unknown
-    ) && let Some(id) = find_browser_url(&windows, title, youtube_url_id)
+    if (platform.is_youtube()
+        || matches!(platform, MediaPlatform::Browser | MediaPlatform::Unknown))
+        && let Some((id, _)) = find_youtube_link(&windows, title, &req.artist, platform)
     {
         return thumbnail_url(&id);
     }
@@ -95,13 +103,27 @@ fn resolve_online_artwork(
     let Ok(client) = http_client() else {
         return String::new();
     };
-    if platform == MediaPlatform::YouTube {
+    if platform == MediaPlatform::Spotify {
+        let artwork = rt.block_on(resolve_spotify_artwork(client, title, req));
+        return artwork.unwrap_or_default();
+    }
+    if platform == MediaPlatform::YouTubeMusic && !req.artist.trim().is_empty() {
+        let meta = LyricsLookupMeta {
+            title,
+            artist: req.artist.trim(),
+            duration_secs: 0,
+        };
+        if let Some(id) = rt.block_on(search_ytm_video_id(client, meta)) {
+            return thumbnail_url(&id);
+        }
+    }
+    if platform.is_youtube() {
         return req
             .search_key()
             .and_then(|key| rt.block_on(search_youtube(client, title, &req.artist, key)))
             .map_or_else(String::new, |id| thumbnail_url(&id));
     }
-    let browser_sc = find_browser_url(windows, title, extract_track_url);
+    let browser_sc = find_browser_url(windows, title, None, extract_track_url);
     let primary_artist = strip_playlist_artist_suffix(req.artist.trim());
     rt.block_on(resolve_soundcloud_artwork(
         client,
@@ -110,6 +132,40 @@ fn resolve_online_artwork(
         browser_sc.as_deref(),
     ))
     .unwrap_or_default()
+}
+
+async fn resolve_spotify_artwork(
+    client: &Client,
+    title: &str,
+    req: &ArtworkResolveRequest,
+) -> Option<String> {
+    let artist = req.artist.trim();
+    if artist.is_empty() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(
+        OEMBED_TIMEOUT,
+        super::spotify_canvas::find_artwork_tracks(client, title, artist),
+    )
+    .await
+    .ok()??;
+    spotify_cover(&bytes, req)
+}
+
+fn spotify_cover(bytes: &[u8], req: &ArtworkResolveRequest) -> Option<String> {
+    let query = CatalogQuery {
+        title: req.track.trim(),
+        artist: req.artist.trim(),
+        album: &req.album,
+        target_ms: req.duration_ms,
+        ..Default::default()
+    };
+    let art = catalog_select(bytes, CatalogKind::SpotifyPathfinderDisplay, &query)
+        .ok()?
+        .key;
+    let url = Url::parse(&art).ok()?;
+    (url.scheme() == "https" && url.host_str()? == "i.scdn.co" && url.path().starts_with("/image/"))
+        .then_some(art)
 }
 
 fn thumbnail_url(id: &str) -> String {
@@ -228,6 +284,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spotify_selects_matching_album_art() {
+        let req = ArtworkResolveRequest {
+            track: "Summer song".into(),
+            artist: "Singer".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        let bytes = br#"{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{
+            "name":"Summer song","artists":{"items":[{"profile":{"name":"Singer"}}]},
+            "albumOfTrack":{"coverArt":{"sources":[
+                {"width":64,"url":"https://i.scdn.co/image/small"},
+                {"width":640,"url":"https://i.scdn.co/image/large"}
+            ]}}
+        }}}]}}}}"#;
+        assert_eq!(
+            spotify_cover(bytes, &req).as_deref(),
+            Some("https://i.scdn.co/image/large")
+        );
+        let other = ArtworkResolveRequest {
+            artist: "Someone else".into(),
+            ..req
+        };
+        assert!(spotify_cover(bytes, &other).is_none());
+    }
+
+    #[test]
     fn youtube_lookup_requires_config_and_matching_video() {
         let mut req = ArtworkResolveRequest {
             track: "Summer song".into(),
@@ -238,6 +320,8 @@ mod tests {
         req.youtube_api_key = "fixture".into();
         assert!(req.search_key().is_none());
         req.enable_youtube_api = true;
+        assert_eq!(req.search_key(), Some("fixture"));
+        req.media_source = "YouTube Music".into();
         assert_eq!(req.search_key(), Some("fixture"));
         req.media_source = "SoundCloud".into();
         assert!(req.search_key().is_none());

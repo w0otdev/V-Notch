@@ -189,6 +189,17 @@ const CONTROL_FLAGS: [Row; 5] = [
 
 type Row = (&'static str, Flag);
 
+const IDLE_FLAGS: [Row; 3] = [
+    ("settings.idleWidget.showSeconds", flag!(idle_show_seconds)),
+    ("settings.idleWidget.showDate", flag!(idle_show_date)),
+    ("settings.idleWidget.hoverOnly", flag!(idle_hover_only)),
+];
+
+const TRAY_SLIDERS: [(&str, Slider); 2] = [
+    ("settings.trayCaptureDelay", Slider::Delay),
+    ("settings.trayRetentionDays", Slider::RetentionDays),
+];
+
 #[expect(
     clippy::too_many_lines,
     reason = "The settings table maps localization keys to typed properties"
@@ -285,6 +296,10 @@ fn rows(section: Section) -> &'static [Row] {
                 "settings.trayDeleteSensitive",
                 flag!(clipboard_auto_delete_sensitive),
             ),
+            (
+                "settings.trayEncryptFiles",
+                flag!(clipboard_encrypt_history_files),
+            ),
         ],
         Section::AiUsage => &[
             ("aiUsage.showCodex", flag!(ai_usage_show_codex)),
@@ -308,19 +323,6 @@ impl Ui<'_> {
         match self.editor.section {
             Section::Devices => 406.0,
             Section::Skins => 202.64,
-            Section::Performance => {
-                1149.7233
-                    + if self.editor.notices.backup_time.is_some() {
-                        81.0
-                    } else {
-                        0.0
-                    }
-                    + if self.editor.notices.profile_status.is_some() {
-                        36.0
-                    } else {
-                        0.0
-                    }
-            }
             _ => 500.0,
         }
     }
@@ -328,7 +330,6 @@ impl Ui<'_> {
     pub(super) fn page(&mut self, top: f64) -> Result<()> {
         let section = self.editor.section;
         match section {
-            Section::Performance => self.performance(top),
             Section::Devices => self.devices(top),
             Section::Skins => self.skins(top),
             _ => Ok(()),
@@ -401,28 +402,6 @@ impl Ui<'_> {
         for &joint_y in joints {
             self.tree_elbow(x, joint_y, x + 16.0, (top_y, 8.0));
         }
-    }
-
-    fn draw_new_pill(&mut self, (right, center_y): (f64, f64), badge_idx: usize) -> Result<()> {
-        let Some((alpha, scale)) = self.feedback.tray_badge_pose(badge_idx) else {
-            return Ok(());
-        };
-        if alpha <= 0.001 {
-            return Ok(());
-        }
-        let text = self.locale.get("common.new");
-        let tw = self.canvas.font.label(&text, 9.0)?.advance / self.canvas.target.scale;
-        let w = (tw + 10.0) * scale;
-        let h = 15.0 * scale;
-        let x = right - w;
-        let y = center_y - h * 0.5;
-        let saved = self.canvas.target.opacity;
-        self.canvas.target.opacity = saved * alpha;
-        self.canvas.fill([x, y, w, h], 4.0 * scale, [157, 218, 184]);
-        self.canvas
-            .label(&text, (x + w * 0.5, center_y), (9.0, [21, 48, 34]))?;
-        self.canvas.target.opacity = saved;
-        Ok(())
     }
 
     fn draw_scaled_layer(
@@ -750,8 +729,8 @@ impl Ui<'_> {
         )?;
         if !enabled {
             self.hits.truncate(first);
-            self.canvas.target.opacity = 1.0;
         }
+        self.canvas.target.opacity = 1.0;
         Ok(height)
     }
 
@@ -1205,7 +1184,7 @@ impl Ui<'_> {
 
     fn model_actions(&mut self, mut y: f64, custom: bool) -> Result<f64> {
         let job = self.editor.model.operation;
-        let installed = custom || self.editor.model.installed;
+        let installed = self.editor.model.installed;
         let active_job = job.is_some_and(|op| op != Operation::Check);
         let downloading = job == Some(Operation::Download);
         if active_job {
@@ -1214,11 +1193,16 @@ impl Ui<'_> {
                     "translation.connecting"
                 }
                 Some(Operation::Download) => "translation.downloadingTitle",
-                Some(Operation::Import) => "translation.customImport",
+                Some(Operation::Import) if custom => "translation.customImport",
+                Some(Operation::Import) => "translation.import",
+                Some(Operation::Remove) => "translation.remove",
                 _ => "translation.verifying",
             };
             let caption = self.locale.get(cap_key);
             y += self.draw_model_progress_card(y, &caption)?;
+        } else if job == Some(Operation::Check) {
+            let status = self.locale.get("translation.verifying");
+            y += self.wrap_value(&status, 282.0, y, 523.2, 12.0, 18.0)? + 18.0;
         } else if installed && self.editor.model.status.is_none() {
             y += self.draw_model_ready_card(y)?;
         } else {
@@ -1260,12 +1244,12 @@ impl Ui<'_> {
             (
                 "translation.remove",
                 Action::Model(Operation::Remove),
-                job.is_none() && installed,
+                job.is_none() && (installed || custom),
                 123.0,
             ),
         ] {
             let primary = matches!(action, Action::Model(Operation::Download));
-            if primary && installed || custom && matches!(action, Action::ModelSource) {
+            if primary && (installed || custom) || custom && matches!(action, Action::ModelSource) {
                 continue;
             }
             let label = self.locale.get(key);
@@ -2347,6 +2331,10 @@ impl Ui<'_> {
             header - 14.0,
             &[header + 13.0, canvas_row_y + 30.0, y + 114.0, y + 222.0],
         );
+        let lyrics_bg_enabled = data.enable_spotify_lyrics || data.enable_you_tube_subtitles;
+        self.canvas.target.opacity =
+            self.feedback
+                .dep_opacity("adv.lyricsBg", lyrics_bg_enabled, (0.45, 0.240));
         let hit_start = self.hits.len();
         self.slider(
             Slider::DarkOverlay,
@@ -2360,7 +2348,7 @@ impl Ui<'_> {
             y + 222.0,
             flag!(brighten_dark_lyrics_background),
         )?;
-        if !data.enable_spotify_lyrics {
+        if !lyrics_bg_enabled {
             self.hits.truncate(hit_start);
         }
         self.canvas.target.opacity = 1.0;
@@ -2699,7 +2687,8 @@ impl Ui<'_> {
         Ok(y)
     }
 
-    fn performance(&mut self, top: f64) -> Result<()> {
+    pub(super) fn performance(&mut self, top: f64) -> Result<f64> {
+        self.card(top, self.card_height);
         let mut y = self.presets(top)? + 57.0;
         self.flag(
             "settings.animationFps.auto",
@@ -2725,7 +2714,7 @@ impl Ui<'_> {
             y += 72.0 + self.wrapped(&format!("{key}.hint"), 254.0, y + 32.0, 551.2, 12.0, 18.0)?;
         }
         self.text("settings.gpuPreference", 254.0, y, 551.2, 14.0, TEXT)?;
-        self.wrapped(
+        let gpu_hint = self.wrapped(
             "settings.gpuPreference.hint",
             254.0,
             y + 23.0,
@@ -2733,18 +2722,19 @@ impl Ui<'_> {
             12.0,
             18.0,
         )?;
-        self.text(
-            "settings.gpuPreference.restartNote",
-            254.0,
-            y + 43.0,
+        let note_y = y + 25.0 + gpu_hint;
+        let note_lines = self.wrap_lines(
+            &self.locale.get("settings.gpuPreference.restartNote"),
             551.2,
             11.5,
-            [255, 159, 10],
         )?;
-        self.combo([254.0, y + 55.0, 200.0, 44.0], Choice::Gpu)?;
-        y += 138.0;
+        let note_h =
+            self.draw_colored_lines(&note_lines, (254.0, note_y), (11.5, 16.0), [255, 159, 10])?;
+        let gpu_combo = note_y + (note_h - 4.0).max(12.0);
+        self.combo([254.0, gpu_combo, 200.0, 44.0], Choice::Gpu)?;
+        y = gpu_combo + 83.0;
         self.text("settings.processPriority", 254.0, y, 551.2, 14.0, TEXT)?;
-        self.wrapped(
+        let pri_hint = self.wrapped(
             "settings.processPriority.hint",
             254.0,
             y + 23.0,
@@ -2752,7 +2742,9 @@ impl Ui<'_> {
             12.0,
             18.0,
         )?;
-        self.combo([254.0, y + 66.0, 200.0, 44.0], Choice::Priority)
+        let pri_combo = y + 30.0 + pri_hint;
+        self.combo([254.0, pri_combo, 200.0, 44.0], Choice::Priority)?;
+        Ok(pri_combo + 80.0 - top)
     }
 
     fn devices(&mut self, top: f64) -> Result<()> {
@@ -3126,6 +3118,7 @@ impl Ui<'_> {
             }
             y += 32.0;
         }
+        let blur_art_enabled = d.enable_blur_effects && d.show_media_art_background;
         for (key, x, field) in [
             (
                 "settings.mediaArtBackground",
@@ -3140,14 +3133,14 @@ impl Ui<'_> {
             ("settings.enableSmartCrop", 254.0, flag!(enable_smart_crop)),
         ] {
             y += if x > 254.0 { 8.0 } else { 4.0 };
-            let disabled = key == "settings.enableSubjectBlur" && !d.enable_blur_effects;
+            let disabled = key == "settings.enableSubjectBlur" && !blur_art_enabled;
             let opacity = self.canvas.target.opacity;
             let hit_start = self.hits.len();
             if key == "settings.enableSubjectBlur" {
                 self.canvas.target.opacity = opacity
                     * self.feedback.dep_opacity(
                         "appearance.subjectBlur",
-                        d.enable_blur_effects,
+                        blur_art_enabled,
                         (0.45, 0.240),
                     );
                 self.branch(282.0, y + 18.0, 26.0);
@@ -3164,11 +3157,9 @@ impl Ui<'_> {
         let opacity = self.canvas.target.opacity;
         let hit_start = self.hits.len();
         self.canvas.target.opacity = opacity
-            * self.feedback.dep_opacity(
-                "appearance.blurBright",
-                d.enable_blur_effects,
-                (0.45, 0.240),
-            );
+            * self
+                .feedback
+                .dep_opacity("appearance.blurBright", blur_art_enabled, (0.45, 0.240));
         y +=
             4.0 + self.slider(
                 Slider::BlurBrightness,
@@ -3176,7 +3167,7 @@ impl Ui<'_> {
                 254.0,
                 y + 4.0,
             )? + 28.0;
-        if !d.enable_blur_effects {
+        if !blur_art_enabled {
             self.hits.truncate(hit_start);
         }
         self.canvas.target.opacity = opacity;
@@ -3314,26 +3305,11 @@ impl Ui<'_> {
                     (iy, 560.0, 88.0),
                     appearance.show_time,
                     |inner| {
-                        inner.flag(
-                            "settings.idleWidget.showSeconds",
-                            254.0,
-                            iy + 22.0,
-                            flag!(idle_show_seconds),
-                        )?;
-                        inner.flag(
-                            "settings.idleWidget.showDate",
-                            254.0,
-                            iy + 66.0,
-                            flag!(idle_show_date),
-                        )
+                        inner.flag(IDLE_FLAGS[0].0, 254.0, iy + 22.0, IDLE_FLAGS[0].1)?;
+                        inner.flag(IDLE_FLAGS[1].0, 254.0, iy + 66.0, IDLE_FLAGS[1].1)
                     },
                 )?;
-                ui.flag(
-                    "settings.idleWidget.hoverOnly",
-                    254.0,
-                    iy + 22.0,
-                    flag!(idle_hover_only),
-                )?;
+                ui.flag(IDLE_FLAGS[2].0, 254.0, iy + 22.0, IDLE_FLAGS[2].1)?;
                 ui.slider(Slider::IdleOpacity, "settings.opacity", 254.0, iy + 54.0)?;
                 Ok(())
             },
@@ -3591,7 +3567,7 @@ impl Ui<'_> {
             | Slider::DarkOverlay => "%",
             Slider::IdleDelay | Slider::NotificationDuration => " s",
             Slider::Delay | Slider::Hover => " ms",
-            Slider::Fps | Slider::AiSpeed => "",
+            Slider::Fps | Slider::AiSpeed | Slider::RetentionDays => "",
             _ => " px",
         };
         self.text(key, x + 2.0, y + 11.0, 722.0 - x, 14.0, TEXT)?;
@@ -3984,14 +3960,9 @@ impl Ui<'_> {
                 (d.track_claude_usage, flag!(track_claude_usage))
             };
             self.component(y - 18.0, 36.0, |ui| {
-                let opacity = ui.canvas.target.opacity;
-                if !d.enable_ai_usage_monitoring {
-                    ui.canvas.target.opacity *= 0.47;
-                }
                 ui.canvas
                     .left(name, (282.0, y + 2.0, 430.0), (14.0, TEXT))?;
                 ui.switch(name, 779.2, y, checked);
-                ui.canvas.target.opacity = opacity;
                 if d.enable_ai_usage_monitoring {
                     ui.hits
                         .push(([282.0, y - 18.0, 523.0, 36.0], Action::Toggle(field.write)));
@@ -4005,6 +3976,7 @@ impl Ui<'_> {
                 Ok(())
             })?;
         }
+        self.canvas.target.opacity = 1.0;
         let bridge = self.editor.accounts.usage_bridge;
         if !bridge.is_connected() {
             let connect = self.button_width("aiUsage.install", 0.0, 18.0)?;
@@ -4100,7 +4072,6 @@ impl Ui<'_> {
             Action::Link("https://github.com/w0otdev/V-Notch/blob/main/docs/AI_ACCOUNT_USAGE.md"),
             false,
         )?;
-        self.canvas.target.opacity = 1.0;
         Ok(y - top + 80.0)
     }
 
@@ -4360,28 +4331,28 @@ impl Ui<'_> {
         )?;
         let first_y = start + 91.0 + lines;
         let mut y = first_y;
-        let mut joints = [0.0; 5];
-        for (i, slot) in joints.iter_mut().take(4).enumerate() {
-            *slot = first_y + 48.0 * f64::from(u32::try_from(i).unwrap_or(0));
-        }
-        joints[4] = first_y + 48.0 * 4.0 - 8.0;
-        self.tree_trunk(262.0, first_y - 22.0, &joints);
-        for (idx, &(key, field)) in rows(Section::FileTray).iter().enumerate() {
+        let mut joints = Vec::with_capacity(rows(Section::FileTray).len() + TRAY_SLIDERS.len());
+        for &(key, field) in rows(Section::FileTray) {
+            joints.push(y);
             self.flag(key, 282.0, y, field)?;
-            if idx < 3 {
-                self.draw_new_pill((742.0, y), idx + 1)?;
-            }
             y += 48.0;
         }
-        let top = y - 18.0;
         let d = &self.editor.data;
         let any_capture =
             d.clipboard_capture_text || d.clipboard_capture_images || d.clipboard_capture_files;
-        let height = self.maybe_disabled("tray.delay", any_capture, (0.4, 0.240), |ui| {
-            let h = ui.slider(Slider::Delay, "settings.trayCaptureDelay", 282.0, top)?;
-            ui.draw_new_pill((733.2, top + 11.0), 4)?;
-            Ok(h)
-        })?;
-        Ok(top - start + height + 69.0)
+        y -= 18.0;
+        for (key, slider) in TRAY_SLIDERS {
+            joints.push(y + 10.0);
+            let height = if slider == Slider::Delay {
+                self.maybe_disabled("tray.delay", any_capture, (0.4, 0.240), |ui| {
+                    ui.slider(slider, key, 282.0, y)
+                })?
+            } else {
+                self.slider(slider, key, 282.0, y)?
+            };
+            y += height + 18.0;
+        }
+        self.tree_trunk(262.0, first_y - 22.0, &joints);
+        Ok(y - start + 51.0)
     }
 }

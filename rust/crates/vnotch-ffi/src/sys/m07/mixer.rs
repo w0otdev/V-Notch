@@ -269,6 +269,31 @@ fn invalidate_capture_volume_if_tick(used_tick: u64) {
     }
 }
 
+/// Gets `(scalar, is_muted)` of the default capture endpoint.
+///
+/// # Errors
+/// Returns `Err(hresult)` on `CoreAudio` failure.
+pub fn capture_volume_get_state() -> Result<(f32, bool), i32> {
+    let (vol, tick) = acquire_capture_volume()?;
+    // SAFETY: Valid COM `IAudioEndpointVolume` calls outside `CAPTURE_CACHE` lock.
+    let scalar = match unsafe { vol.0.GetMasterVolumeLevelScalar() } {
+        Ok(s) => s,
+        Err(e) => {
+            invalidate_capture_volume_if_tick(tick);
+            return Err(e.code().0);
+        }
+    };
+    // SAFETY: Valid COM `GetMute` call on live `IAudioEndpointVolume`.
+    let muted = match unsafe { vol.0.GetMute() } {
+        Ok(m) => m.as_bool(),
+        Err(e) => {
+            invalidate_capture_volume_if_tick(tick);
+            return Err(e.code().0);
+        }
+    };
+    Ok((scalar, muted))
+}
+
 /// Gets the master scalar volume (`0.0..=1.0`) of the default capture endpoint.
 ///
 /// # Errors
@@ -285,7 +310,8 @@ pub fn capture_volume_get() -> Result<f32, i32> {
     }
 }
 
-/// Sets the master scalar volume (`0.0..=1.0`) of the default capture endpoint.
+/// Sets the master scalar volume (`0.0..=1.0`) of the default capture endpoint,
+/// auto-unmuting when `scalar > 0.001`.
 ///
 /// # Errors
 /// Returns `Err(hresult)` on `CoreAudio` failure.
@@ -293,7 +319,28 @@ pub fn capture_volume_set(scalar: f32) -> Result<(), i32> {
     let (vol, tick) = acquire_capture_volume()?;
     let clamped = scalar.clamp(0.0, 1.0);
     // SAFETY: Valid COM `SetMasterVolumeLevelScalar` call outside `CAPTURE_CACHE` lock.
-    match unsafe { vol.0.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) } {
+    if let Err(e) = unsafe { vol.0.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) } {
+        invalidate_capture_volume_if_tick(tick);
+        return Err(e.code().0);
+    }
+    if clamped > 0.001 {
+        // SAFETY: Auto-unmute capture endpoint on positive slider write if currently muted.
+        if unsafe { vol.0.GetMute() }.is_ok_and(windows::core::BOOL::as_bool) {
+            // SAFETY: Valid COM `SetMute` call outside `CAPTURE_CACHE` lock.
+            let _ = unsafe { vol.0.SetMute(false, std::ptr::null()) };
+        }
+    }
+    Ok(())
+}
+
+/// Sets mute state on the default capture endpoint.
+///
+/// # Errors
+/// Returns `Err(hresult)` on `CoreAudio` failure.
+pub fn capture_volume_set_mute(muted: bool) -> Result<(), i32> {
+    let (vol, tick) = acquire_capture_volume()?;
+    // SAFETY: Valid COM `SetMute` call outside `CAPTURE_CACHE` lock.
+    match unsafe { vol.0.SetMute(muted, std::ptr::null()) } {
         Ok(()) => Ok(()),
         Err(e) => {
             invalidate_capture_volume_if_tick(tick);
@@ -576,7 +623,7 @@ pub struct VolumeSource {
     enumerator: SendEnumerator,
     client: SendClient,
     sink_ref: *const EndpointNotificationSink_Impl,
-    default_endpoint_handle: Mutex<Option<i64>>,
+    endpoint: Mutex<EndpointCache>,
 }
 
 // SAFETY: `sink_ref` points to the ref-counted COM object owned by `client` until `Drop` / `Unregister`.
@@ -628,32 +675,67 @@ pub fn volume_source_create(
             enumerator: SendEnumerator(enumerator),
             client: SendClient(client),
             sink_ref: sink_ptr,
-            default_endpoint_handle: Mutex::new(None),
+            endpoint: Mutex::default(),
         })
         .map_err(|e| (e, -2_147_024_882_i32))?;
     Ok(id)
 }
 
-fn acquire_cached_endpoint(source: &VolumeSource) -> Result<i64, (VnCoreError, i32)> {
-    if let Some(existing) = *source.default_endpoint_handle.lock() {
-        return Ok(existing);
-    }
-    let opened = volume_endpoint_open()?;
-    let mut guard = source.default_endpoint_handle.lock();
-    if let Some(existing) = *guard {
-        drop(guard);
-        let _ = volume_endpoint_close(opened);
-        Ok(existing)
-    } else {
-        *guard = Some(opened);
-        Ok(opened)
+#[derive(Default)]
+struct EndpointCache {
+    closed: bool,
+    handle: Option<i64>,
+}
+
+impl Drop for EndpointCache {
+    fn drop(&mut self) {
+        if let Some(ep) = self.handle.take() {
+            let _ = volume_endpoint_close(ep);
+        }
     }
 }
 
+fn acquire_cached_endpoint(source: &VolumeSource) -> Result<i64, (VnCoreError, i32)> {
+    {
+        let cache = source.endpoint.lock();
+        if cache.closed {
+            return Err((
+                VnCoreError::InvalidArg("closed volume source"),
+                -2_147_024_809,
+            ));
+        }
+        if let Some(ep) = cache.handle {
+            return Ok(ep);
+        }
+    }
+    publish_endpoint(&source.endpoint, volume_endpoint_open()?, |ep| {
+        let _ = volume_endpoint_close(ep);
+    })
+}
+
+fn publish_endpoint(
+    cache: &Mutex<EndpointCache>,
+    opened: i64,
+    close: impl FnOnce(i64),
+) -> Result<i64, (VnCoreError, i32)> {
+    let mut guard = cache.lock();
+    if !guard.closed && guard.handle.is_none() {
+        guard.handle = Some(opened);
+        return Ok(opened);
+    }
+    let existing = guard.handle;
+    drop(guard);
+    close(opened);
+    existing.ok_or((
+        VnCoreError::InvalidArg("closed volume source"),
+        -2_147_024_809,
+    ))
+}
+
 fn clear_cached_endpoint_if_matches(source: &VolumeSource, ep: i64) {
-    let mut guard = source.default_endpoint_handle.lock();
-    if *guard == Some(ep) {
-        *guard = None;
+    let mut guard = source.endpoint.lock();
+    if guard.handle == Some(ep) {
+        guard.handle = None;
         drop(guard);
         let _ = volume_endpoint_close(ep);
     }
@@ -706,7 +788,15 @@ pub fn volume_source_destroy(handle: i64) -> bool {
     let Some(lease) = VOLUME_SOURCES.acquire(handle) else {
         return false;
     };
-    if let Some(ep) = lease.default_endpoint_handle.lock().take() {
+    let endpoint = {
+        let mut cache = lease.endpoint.lock();
+        if cache.closed {
+            return false;
+        }
+        cache.closed = true;
+        cache.handle.take()
+    };
+    if let Some(ep) = endpoint {
         let _ = volume_endpoint_close(ep);
     }
     // SAFETY: `sink_ref` remains live while `lease.client` holds the COM reference.
@@ -723,6 +813,16 @@ pub fn volume_source_destroy(handle: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_wins_over_a_late_endpoint_open() {
+        let cache = Mutex::new(EndpointCache::default());
+        cache.lock().closed = true;
+        let mut discarded = None;
+        assert!(publish_endpoint(&cache, 77, |ep| discarded = Some(ep)).is_err());
+        assert_eq!(discarded, Some(77));
+        assert!(cache.lock().handle.is_none());
+    }
 
     #[test]
     fn build_endpoint_id_z_accepts_511_with_single_nul_and_rejects_512() {

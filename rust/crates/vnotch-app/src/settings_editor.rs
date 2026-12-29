@@ -97,6 +97,50 @@ mod tests {
     }
 
     #[test]
+    fn restart_prompt_clears_when_reverted_to_startup_even_after_apply() {
+        let initial = NotchSettings {
+            gpu_preference: 0,
+            process_priority: "Normal".into(),
+            ..NotchSettings::default()
+        };
+        let mut editor = Editor::new(&initial, Section::Performance);
+        assert!(editor.edit(Action::Select(Choice::Gpu, 1), 0.0));
+        assert!(editor.notices.restart_visible);
+        assert!(editor.edit(Action::Select(Choice::Gpu, 0), 0.0));
+        assert!(!editor.notices.restart_visible);
+        assert!(editor.edit(Action::Select(Choice::Gpu, 2), 0.0));
+        assert!(editor.notices.restart_visible);
+        editor.committed(false);
+        assert!(editor.edit(Action::Select(Choice::Gpu, 0), 0.0));
+        assert!(!editor.notices.restart_visible);
+    }
+
+    #[test]
+    fn reset_tabs_usage_and_update_inspector_keep_fields_in_sync() {
+        let mut initial = NotchSettings {
+            enable_debug_mode: true,
+            ai_usage_show_account: false,
+            ..NotchSettings::default()
+        };
+        let mut editor = Editor::new(&initial, Section::Appearance);
+        assert!(editor.edit(Action::Tab(4), 0.0));
+        assert!(editor.data.hide_camera);
+        assert!(editor.edit(Action::ResetTabs, 0.0));
+        assert!(!editor.data.hide_camera);
+
+        assert!(editor.edit(Action::ResetUsage, 0.0));
+        assert!(editor.data.ai_usage_show_account);
+
+        editor.update_inspector(Some((120.0, 48.0)), true);
+        let reverted = editor.cancel();
+        assert!(!reverted.enable_debug_mode);
+        assert_eq!(reverted.debug_window_x, Some(120.0));
+        assert_eq!(reverted.debug_window_y, Some(48.0));
+        initial.enable_debug_mode = false;
+        assert_eq!(reverted.enable_debug_mode, initial.enable_debug_mode);
+    }
+
+    #[test]
     fn wheel_accumulates_while_moving_and_settles_on_the_clamped_target() {
         let mut editor = Editor::new(&NotchSettings::default(), Section::Behavior);
         editor.wheel(-120, 400.0);
@@ -400,12 +444,22 @@ mod tests {
         assert_eq!(editor.data.translation_model_id, id);
         editor.edit(Action::Select(Choice::CustomPrompt, 2), 0.0);
         assert_eq!(editor.model.prompt, 2);
-        editor.remove_custom_selection(id);
+        assert!(!editor.remove_custom_selection(id));
         assert_eq!(
             editor.data.translation_model_id,
             "qwen3-4b-instruct-2507-q4km-v1"
         );
         assert!(crate::translation_models::selected(&editor.data).is_some());
+        let saved_custom = NotchSettings {
+            translation_model_id: id.into(),
+            ..NotchSettings::default()
+        };
+        let mut saved_editor = Editor::new(&saved_custom, Section::Translation);
+        assert!(saved_editor.remove_custom_selection(id));
+        assert_eq!(
+            saved_editor.baseline().translation_model_id,
+            "qwen3-4b-instruct-2507-q4km-v1"
+        );
     }
 
     #[test]
@@ -1491,6 +1545,7 @@ pub enum Slider {
     IdleDelay,
     NotificationDuration,
     Delay,
+    RetentionDays,
     Volume,
     BlurBrightness,
     Brightness,
@@ -1515,6 +1570,7 @@ impl Slider {
             Self::NotificationDuration => (1500, 15_000, 500),
             Self::IdleDelay => (100, 30_000, 100),
             Self::Delay => (100, 2000, 50),
+            Self::RetentionDays => (1, 90, 1),
             Self::UsageBar => (3, 10, 1),
             Self::BlurBrightness => (100, 200, 5),
             Self::Brightness => (20, 100, 5),
@@ -1539,6 +1595,7 @@ impl Slider {
             Self::NotificationDuration => d.notification_duration,
             Self::IdleDelay => d.idle_auto_hide_delay,
             Self::Delay => d.clipboard_capture_delay,
+            Self::RetentionDays => d.clipboard_retention_days,
             Self::BlurBrightness => round_to_i32_ties_even(d.media_blur_brightness_boost * 100.0),
             Self::Brightness => round_to_i32_ties_even(d.spotify_canvas_brightness * 100.0),
             Self::DarkOverlay => round_to_i32_ties_even(d.media_blur_dark_overlay * 100.0),
@@ -1567,6 +1624,7 @@ impl Slider {
             Self::NotificationDuration => d.notification_duration = value,
             Self::IdleDelay => d.idle_auto_hide_delay = value,
             Self::Delay => d.clipboard_capture_delay = value,
+            Self::RetentionDays => d.clipboard_retention_days = value,
             Self::BlurBrightness => d.media_blur_brightness_boost = f64::from(value) / 100.0,
             Self::Brightness => d.spotify_canvas_brightness = f64::from(value) / 100.0,
             Self::DarkOverlay => d.media_blur_dark_overlay = f64::from(value) / 100.0,
@@ -2872,7 +2930,7 @@ impl TextUndo {
 pub struct Notices {
     pub restart_visible: bool,
     pub discord_visible: bool,
-    pub tray_badges_unseen: u8,
+    pub unseen_settings: std::collections::HashSet<&'static str>,
     pub hotkeys: HotkeyNotices,
     pub announcements: Vec<PinnedAnnouncement>,
     pub announcement_index: usize,
@@ -3526,6 +3584,9 @@ impl Editor {
     }
 
     pub fn update_inspector(&mut self, position: Option<(f64, f64)>, close: bool) {
+        let mut baseline = self.session.baseline();
+        crate::settings::apply_inspector(&mut baseline, position, close);
+        self.session.commit(&baseline);
         crate::settings::apply_inspector(&mut self.data, position, close);
         self.session.preview(&self.data);
     }
@@ -4226,10 +4287,16 @@ impl Editor {
         self.insert_text(ch.encode_utf8(&mut [0; 4]))
     }
 
-    pub fn remove_custom_selection(&mut self, id: &str) {
+    pub fn select_custom_model(&mut self, id: String) -> bool {
+        self.data.translation_model_id = id;
+        self.session.preview(&self.data)
+    }
+
+    pub fn remove_custom_selection(&mut self, id: &str) -> bool {
         let fallback = "qwen3-4b-instruct-2507-q4km-v1";
         let mut baseline = self.session.baseline();
-        if baseline.translation_model_id == id {
+        let replaced_saved = baseline.translation_model_id == id;
+        if replaced_saved {
             fallback.clone_into(&mut baseline.translation_model_id);
             self.session.commit(&baseline);
         }
@@ -4237,6 +4304,7 @@ impl Editor {
             fallback.clone_into(&mut self.data.translation_model_id);
         }
         self.session.preview(&self.data);
+        replaced_saved
     }
 
     pub fn edit(&mut self, action: Action, fraction: f64) -> bool {
@@ -4297,6 +4365,7 @@ impl Editor {
                 data.ai_usage_show_resets = defaults.ai_usage_show_resets;
                 data.ai_usage_show_plan = defaults.ai_usage_show_plan;
                 data.ai_usage_show_logos = defaults.ai_usage_show_logos;
+                data.ai_usage_show_account = defaults.ai_usage_show_account;
                 data.ai_usage_status_colors = defaults.ai_usage_status_colors;
                 data.ai_usage_bar_height = defaults.ai_usage_bar_height;
                 data.ai_usage_motion_intensity = defaults.ai_usage_motion_intensity;
@@ -4410,6 +4479,7 @@ impl Editor {
             Action::ResetTabs => {
                 DEFAULT_NAV_TABS.clone_into(&mut data.nav_tab_order);
                 DEFAULT_NAV_TABS.clone_into(&mut data.visible_nav_tabs);
+                data.hide_camera = false;
             }
             Action::Tab(4) => data.hide_camera = !data.hide_camera,
             Action::Tab(index) if index > 0 && index < SUPPORTED_NAV_TAB_KEYS.len() => {
@@ -4480,10 +4550,8 @@ impl Editor {
         }
         data.apply_property_constraints();
         let after = restart_endpoint(data);
-        if before != after
-            && check_requires_restart(after, restart_endpoint(&self.session.baseline()))
-        {
-            self.notices.restart_visible = true;
+        if before != after {
+            self.notices.restart_visible = check_requires_restart(after, self.startup);
         }
         let changed = self.session.preview(data);
         if changed {

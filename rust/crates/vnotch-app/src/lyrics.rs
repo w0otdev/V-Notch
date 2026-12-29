@@ -1,13 +1,15 @@
 //! M10 request ownership and the timeline behind MainWindow.Lyrics.
 use crate::Result;
-use crate::motion::{exponential, mix, progress};
+use crate::motion::{exponential, mix, progress, spline};
 use std::sync::Arc;
-use vnotch_core::lyrics::{ParsedLyrics, find_active_lyric_index};
-use vnotch_core::media::platform::MediaPlatform;
-use vnotch_core::media::progress::TICKS_PER_SECOND;
+use vnotch_core::lyrics::{ParsedLyrics, classify_sync_tier, find_active_lyric_index};
+use vnotch_core::media::platform::{MediaPlatform, is_tidal_preview_duration};
+use vnotch_core::media::progress::{TICKS_PER_MILLISECOND, TICKS_PER_SECOND};
 use vnotch_core::media::youtube::is_valid_video_id;
 use vnotch_core::settings::{NotchSettings, has_accepted_spotify_canvas_consent};
 use vnotch_rust::sys::m10::{LyricsSessionHost, MediaEvent, MediaSnapshot, SpotifyCanvasHost};
+
+pub(super) const LINE_HEIGHT: f64 = 18.5;
 
 #[cfg(test)]
 mod tests {
@@ -43,12 +45,12 @@ mod tests {
         state.configure(&data, false);
         assert!(state.source(&song).is_none());
         state.configure(&data, true);
-        assert_eq!(state.source(&song), Some(Source::Spotify));
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
         assert!(!state.policy.canvas);
         song.is_playing = false;
         assert_eq!(state.source(&song), None);
         state.expanded = true;
-        assert_eq!(state.source(&song), Some(Source::Spotify));
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
         song.media_source = "YouTube".into();
         assert_eq!(state.source(&song), None);
         song.youtube_video_id = "abcdefghijk".into();
@@ -59,6 +61,151 @@ mod tests {
         data.enable_local_only_mode = false;
         state.configure(&data, false);
         assert_eq!(state.source(&song), None);
+    }
+
+    #[test]
+    fn youtube_music_uses_lyrics_and_canvas_with_or_without_a_video_id() -> Result<()> {
+        let mut settings = NotchSettings {
+            enable_local_only_mode: false,
+            enable_online_lyrics: true,
+            enable_spotify_lyrics: true,
+            enable_spotify_canvas: true,
+            allow_online_canvas: true,
+            spotify_canvas_consent_version: vnotch_core::settings::SPOTIFY_CANVAS_CONSENT_VERSION,
+            enable_you_tube_subtitles: true,
+            allow_online_subtitles: true,
+            ..Default::default()
+        };
+        let mut state = Lyrics::default();
+        let mut song = MediaSnapshot {
+            media_source: "YouTube Music".into(),
+            ..track()
+        };
+        state.configure(&settings, true);
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        song.youtube_video_id = "abcdefghijk".into();
+        state.expanded = true;
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        assert!(state.policy.canvas);
+        state.write_lyrics_request(&song, &song.youtube_video_id)?;
+        let lyrics: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
+        assert_eq!(lyrics["youtubeVideoId"], song.youtube_video_id);
+        state.serialize_canvas_request(&song)?;
+        let canvas: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
+        assert_eq!(canvas["durationMs"], 60_000);
+        song.media_source = "YouTube".into();
+        assert_eq!(state.source(&song), Some(Source::Subtitles));
+        settings.enable_local_only_mode = true;
+        state.configure(&settings, true);
+        song.media_source = "YouTube Music".into();
+        assert_eq!(state.source(&song), None);
+        assert!(!state.policy.canvas);
+        Ok(())
+    }
+
+    #[test]
+    fn tidal_preview_uses_full_song_lookup_and_keeps_clip_timing() -> Result<()> {
+        let mut state = Lyrics::default();
+        let mut song = MediaSnapshot {
+            media_source: "TIDAL".into(),
+            duration_ticks: 59_989 * TICKS_PER_MILLISECOND,
+            position_ticks: 9 * TICKS_PER_SECOND,
+            ..track()
+        };
+        state.policy.lyrics = Some("LRCLIB".into());
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        state.write_lyrics_request(&song, "")?;
+        let lyrics: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
+        assert_eq!(lyrics["durationSeconds"], 0);
+        assert_eq!(lyrics["title"], song.track);
+        state.serialize_canvas_request(&song)?;
+        let canvas: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
+        assert_eq!(canvas["durationMs"], 0);
+        assert_eq!(canvas["previewMs"], 59_989);
+        assert_eq!(canvas["mediaSource"], "TIDAL");
+        assert_eq!(canvas["artist"], song.artist);
+        state.sample(song.position_ticks, 0.0);
+        assert_eq!(state.position, 9 * TICKS_PER_SECOND);
+
+        song.duration_ticks = 30 * TICKS_PER_SECOND;
+        assert_eq!(lookup_duration_ticks(&song), 0);
+        song.duration_ticks = 45 * TICKS_PER_SECOND;
+        assert_eq!(lookup_duration_ticks(&song), song.duration_ticks);
+        assert_eq!(lookup_duration_ticks(&track()), 60 * TICKS_PER_SECOND);
+        Ok(())
+    }
+
+    #[test]
+    fn tidal_preview_to_full_song_invalidates_pending_requests() {
+        let preview = MediaSnapshot {
+            media_source: "TIDAL".into(),
+            ..track()
+        };
+        let full = MediaSnapshot {
+            duration_ticks: 181 * TICKS_PER_SECOND,
+            ..preview.clone()
+        };
+        let mut state = Lyrics::default();
+        state.kind = Some(Source::Lyrics);
+        state.job = Some(1);
+        state.canvas_job = Some(2);
+        state.new_track(&preview, &full);
+        assert_eq!(state.job, None);
+        assert_eq!(state.canvas_job, None);
+        assert!(state.dirty);
+    }
+
+    #[test]
+    fn tidal_uses_song_metadata_and_respects_lyrics_and_canvas_permissions() -> Result<()> {
+        let mut data = NotchSettings {
+            enable_local_only_mode: false,
+            enable_online_lyrics: true,
+            enable_spotify_lyrics: true,
+            enable_spotify_canvas: true,
+            allow_online_canvas: true,
+            spotify_canvas_consent_version: vnotch_core::settings::SPOTIFY_CANVAS_CONSENT_VERSION,
+            lyrics_provider_priority: "LRCLIB,BetterLyrics".into(),
+            ..Default::default()
+        };
+        let mut state = Lyrics::default();
+        let mut song = MediaSnapshot {
+            media_source: "TIDAL".into(),
+            album: "Album".into(),
+            duration_ticks: 181 * TICKS_PER_SECOND,
+            ..track()
+        };
+        state.configure(&data, true);
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        state.write_lyrics_request(&song, "")?;
+        let lyrics: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
+        assert_eq!(lyrics["album"], song.album);
+        assert_eq!(lyrics["durationSeconds"], 181);
+        assert_eq!(lyrics["providerOrder"], data.lyrics_provider_priority);
+
+        state.expanded = true;
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        assert!(state.policy.canvas);
+        state.serialize_canvas_request(&song)?;
+        let canvas: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
+        assert_eq!(canvas["title"], song.track);
+        assert_eq!(canvas["artist"], song.artist);
+        assert_eq!(canvas["durationMs"], 181_000);
+
+        data.allow_online_canvas = false;
+        state.configure(&data, true);
+        assert!(!state.policy.canvas);
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        data.allow_online_canvas = true;
+        data.enable_local_only_mode = true;
+        state.configure(&data, true);
+        assert!(!state.policy.canvas);
+        assert_eq!(state.source(&song), None);
+
+        data.enable_local_only_mode = false;
+        state.configure(&data, true);
+        song.duration_ticks = 0;
+        assert_eq!(state.source(&song), None);
+        Ok(())
     }
 
     #[test]
@@ -79,8 +226,8 @@ mod tests {
         data.enable_spotify_lyrics = true;
         data.lyrics_provider_priority = "LRCLIB,BetterLyrics".into();
         state.configure(&data, false);
-        assert_eq!(state.source(&song), Some(Source::Spotify));
-        assert_eq!(state.policy.spotify.as_deref(), Some("LRCLIB,BetterLyrics"));
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        assert_eq!(state.policy.lyrics.as_deref(), Some("LRCLIB,BetterLyrics"));
         data.enable_you_tube_subtitles = true;
         data.ignore_you_tube_auto_subtitles = true;
         state.configure(&data, false);
@@ -88,7 +235,30 @@ mod tests {
         song.media_source = "YouTube".into();
         song.youtube_video_id = "abcdefghijk".into();
         assert_eq!(state.source(&song), Some(Source::Subtitles));
-        assert_eq!(state.policy.subtitles.as_ref().map(|s| s.1), Some(false));
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.allow_auto),
+            Some(false)
+        );
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.language.as_str()),
+            Some(data.language.as_str())
+        );
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.priority.as_str()),
+            Some(data.subtitle_priority.as_str())
+        );
+        data.language = "vi".into();
+        data.subtitle_priority = "english,native,auto".into();
+        state.configure(&data, false);
+        assert!(state.dirty);
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.language.as_str()),
+            Some("vi")
+        );
+        assert_eq!(
+            state.policy.subtitles.as_ref().map(|s| s.priority.as_str()),
+            Some("english,native,auto")
+        );
     }
 
     #[test]
@@ -118,10 +288,35 @@ mod tests {
     }
 
     #[test]
+    fn syllable_preview_replaces_words_and_survives_a_late_line_result() -> Result<()> {
+        let mut state = Lyrics::default();
+        state.job = Some(42);
+        for (provider, text) in [
+            ("word", "[00:01.00]<00:01.00>sun <00:01.50>shine"),
+            ("syllable", "[00:01.00]<00:01.00>sun<00:01.50>shine"),
+        ] {
+            assert!(state.receive(MediaEvent::LyricsPreview {
+                job_id: 42,
+                provider: provider.into(),
+                lyrics: parse_lyrics(text.as_bytes(), false, LyricFormatKind::Lrc)?,
+            }));
+            assert_eq!(state.provider, provider);
+        }
+        let line = parse_lyrics(b"[00:01.00]sunshine", false, LyricFormatKind::Lrc)?;
+        assert!(state.receive(MediaEvent::LyricsCompleted {
+            job_id: 42,
+            provider: "line".into(),
+            lyrics: Some(line),
+        }));
+        assert_eq!(state.provider, "syllable");
+        Ok(())
+    }
+
+    #[test]
     fn late_previews_cannot_replace_the_active_word_timeline() -> Result<()> {
         let mut state = Lyrics::default();
         state.job = Some(32);
-        state.kind = Some(Source::Spotify);
+        state.kind = Some(Source::Lyrics);
         let lines = parse_lyrics(
             "[00:01.00]Đêm\n[00:03.00]歌手".as_bytes(),
             false,
@@ -214,7 +409,7 @@ mod tests {
     fn empty_search_result_returns_the_companion_without_restarting_search() {
         let mut state = Lyrics::default();
         state.expanded = true;
-        state.kind = Some(Source::Spotify);
+        state.kind = Some(Source::Lyrics);
         state.job = Some(9);
         state.sample(0, 0.0);
         state.sample(0, 500.0);
@@ -233,6 +428,7 @@ mod tests {
         );
         assert!(!state.active());
         assert_eq!(state.current, Cue::Hidden);
+        assert!(matches!(state.display().current, Cue::Search(_)));
         assert_eq!(state.widget_reveal_alpha(600.0), 0.0);
         assert!(state.widget_reveal_alpha(750.0) > 0.5);
         assert_eq!(state.widget_reveal_alpha(1000.0), 1.0);
@@ -241,8 +437,8 @@ mod tests {
     #[test]
     fn compact_prefetch_stays_hidden_and_is_reused_across_repeated_syncs() -> Result<()> {
         let mut state = Lyrics::default();
-        state.policy.spotify = Some(String::new());
-        state.kind = Some(Source::Spotify);
+        state.policy.lyrics = Some(String::new());
+        state.kind = Some(Source::Lyrics);
         state.job = Some(8);
         let compact = Presentation {
             expanded: false,
@@ -268,7 +464,10 @@ mod tests {
         state.hide_at(850.0);
         assert!(!state.active());
         state.reconcile(0, &track(), expanded);
+        assert_eq!(state.widget_reveal_alpha(850.0), 0.0);
         state.sample(TICKS_PER_SECOND, 900.0);
+        assert_eq!(state.widget_reveal_alpha(900.0), 0.0);
+        assert_eq!(state.widget_reveal_alpha(1000.0), 0.0);
         assert!(state.active());
         assert_eq!(state.current, Cue::Line(0));
         assert_eq!(state.provider, "lrclib");
@@ -359,11 +558,11 @@ mod tests {
     }
 
     #[test]
-    fn reopening_mid_hide_preserves_spotify_prefetch_and_does_not_restart_empty_result() {
+    fn reopening_mid_hide_preserves_lyrics_prefetch_and_does_not_restart_empty_result() {
         let mut state = Lyrics::default();
-        state.policy.spotify = Some(String::new());
+        state.policy.lyrics = Some(String::new());
         state.expanded = true;
-        state.kind = Some(Source::Spotify);
+        state.kind = Some(Source::Lyrics);
         state.job = Some(11);
         let song = track();
         let compact = Presentation {
@@ -415,9 +614,9 @@ mod tests {
     #[test]
     fn empty_search_result_clears_canvas_and_stays_settled_across_collapse_and_reopen() {
         let mut state = Lyrics::default();
-        state.policy.spotify = Some(String::new());
+        state.policy.lyrics = Some(String::new());
         state.expanded = true;
-        state.kind = Some(Source::Spotify);
+        state.kind = Some(Source::Lyrics);
         state.job = Some(12);
         state.canvas_job = Some(22);
         state.canvas_url = Some("https://canvaz.scdn.co/a.mp4".into());
@@ -454,9 +653,54 @@ mod tests {
     }
 
     #[test]
+    fn track_change_fades_old_cue_without_reusing_jobs_or_flashing_widget() -> Result<()> {
+        let mut state = Lyrics::default();
+        state.expanded = true;
+        state.kind = Some(Source::Lyrics);
+        state.apply_lines(
+            Some(parse_lyrics(
+                b"[00:00.00]First",
+                false,
+                LyricFormatKind::Lrc,
+            )?),
+            "lrclib",
+        );
+        state.sample(0, 0.0);
+        state.sample(0, 600.0);
+        let first = MediaSnapshot {
+            album: "Original".into(),
+            ..track()
+        };
+        let second = MediaSnapshot {
+            album: "Live".into(),
+            ..first.clone()
+        };
+        state.new_track(&first, &second);
+        assert!(state.lines.lines.is_empty() && !state.active());
+        assert_eq!(state.display().current, Cue::Line(0));
+        assert_eq!(state.widget_reveal_alpha(600.0), 0.0);
+        state.advance_hide(800.0);
+        assert!((0.0..1.0).contains(&state.display().container_alpha(800.0)));
+        let mid = state.widget_reveal_alpha(800.0);
+        assert!(mid > 0.0 && mid < 1.0);
+        state.job = Some(2);
+        state.sample(0, 800.0);
+        assert_eq!(state.widget_reveal_alpha(800.0), mid);
+        state.advance_hide(1100.0);
+        state.sample(0, 1100.0);
+        assert!(matches!(state.display().current, Cue::Search(_)));
+        assert_eq!(state.widget_reveal_alpha(1100.0), 0.0);
+        state.reduced = true;
+        state.new_track(&second, &first);
+        assert_eq!(state.display().current, Cue::Hidden);
+        assert_eq!(state.widget_reveal_alpha(1100.0), 1.0);
+        Ok(())
+    }
+
+    #[test]
     fn track_switch_ignores_stale_lyrics_and_canvas_responses_from_previous_track() -> Result<()> {
         let mut state = Lyrics::default();
-        state.policy.spotify = Some(String::new());
+        state.policy.lyrics = Some(String::new());
         state.expanded = true;
         let first = MediaSnapshot {
             session_key: "sp".into(),
@@ -471,7 +715,7 @@ mod tests {
             track: "Track B".into(),
             ..first.clone()
         };
-        state.kind = Some(Source::Spotify);
+        state.kind = Some(Source::Lyrics);
         state.job = Some(1);
         state.canvas_job = Some(10);
         state.canvas_url = Some("https://canvaz.scdn.co/track-a.mp4".into());
@@ -480,7 +724,7 @@ mod tests {
         assert_eq!(state.canvas_job, None);
         assert!(state.canvas_url.is_none());
         assert!(state.dirty);
-        state.kind = Some(Source::Spotify);
+        state.kind = Some(Source::Lyrics);
         state.job = Some(2);
         state.canvas_job = Some(11);
         state.dirty = false;
@@ -528,10 +772,73 @@ mod tests {
     }
 
     #[test]
+    fn opening_with_pending_lyrics_reserves_widget_slot_before_canvas_arrives() {
+        let mut state = Lyrics::default();
+        state.policy.lyrics = Some(String::new());
+        state.kind = Some(Source::Lyrics);
+        state.job = Some(8);
+        state.reconcile(
+            0,
+            &track(),
+            Presentation {
+                expanded: true,
+                reduced: false,
+            },
+        );
+        assert_eq!(state.widget_reveal_alpha(0.0), 0.0);
+        state.sample(0, 100.0);
+        assert_eq!(state.widget_reveal_alpha(150.0), 0.0);
+        state.canvas_url = Some("https://canvaz.scdn.co/track.mp4".into());
+        assert_eq!(state.widget_reveal_alpha(200.0), 0.0);
+        assert!(state.receive(MediaEvent::LyricsCompleted {
+            job_id: 8,
+            provider: "lrclib".into(),
+            lyrics: None,
+        }));
+        assert_eq!(state.widget_reveal_alpha(1000.0), 1.0);
+    }
+
+    #[test]
+    fn canvas_with_cached_lyrics_keeps_widget_hidden_across_reopen() -> Result<()> {
+        for delay in [200.0, 600.0] {
+            let mut state = Lyrics::default();
+            state.expanded = true;
+            state.kind = Some(Source::Lyrics);
+            state.canvas_url = Some("https://canvaz.scdn.co/track.mp4".into());
+            state.apply_lines(
+                Some(parse_lyrics(
+                    b"[00:00.00]Hello",
+                    false,
+                    LyricFormatKind::Lrc,
+                )?),
+                "lrclib",
+            );
+            state.sample(0, 0.0);
+            state.hide_at(600.0);
+            let reopen = 600.0 + delay;
+            state.advance_hide(reopen);
+            assert_eq!(state.widget_reveal_alpha(reopen), 0.0);
+            state.reconcile(
+                0,
+                &track(),
+                Presentation {
+                    expanded: true,
+                    reduced: false,
+                },
+            );
+            state.sample(0, reopen);
+            assert_eq!(state.current, Cue::Line(0));
+            assert_eq!(state.widget_reveal_alpha(reopen), 0.0);
+            assert_eq!(state.widget_reveal_alpha(reopen + 100.0), 0.0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn preview_upgrade_and_same_provider_completion_never_flash_companion_widget() -> Result<()> {
         let mut state = Lyrics::default();
         state.expanded = true;
-        state.kind = Some(Source::Spotify);
+        state.kind = Some(Source::Lyrics);
         state.job = Some(40);
         let plain = parse_lyrics(b"[00:01.00]Hello world", false, LyricFormatKind::Lrc)?;
         let karaoke = parse_lyrics(
@@ -577,7 +884,7 @@ mod tests {
             album: "Late Album".into(),
             ..initial.clone()
         };
-        state.kind = Some(Source::Spotify);
+        state.kind = Some(Source::Lyrics);
         state.job = Some(5);
         state.canvas_url = Some("https://canvaz.scdn.co/keep.mp4".into());
         state.lines = parse_lyrics(b"[00:01.00]Keep me", false, LyricFormatKind::Lrc)?;
@@ -596,6 +903,58 @@ mod tests {
         state.new_track(&with_album, &renamed);
         assert_eq!(state.job, None);
         assert!(state.lines.lines.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn lyric_lines_scroll_together_and_settle_slightly_raised() {
+        let mut state = Lyrics::default();
+        state.current = Cue::Line(0);
+        state.now = 1000.0;
+        state.outgoing = state.pose(false);
+        assert_eq!(state.outgoing, (1.0, -1.25));
+        state.previous = state.current;
+        state.current = Cue::Line(1);
+        state.changed = state.now;
+        let distance = 55.5;
+        state.now += 140.0;
+        let (old_alpha, old_y) = state.row_pose(true, distance, 0.0);
+        let (new_alpha, new_y) = state.row_pose(false, distance, 0.0);
+        assert!(old_y < -1.25 && new_y > -1.25);
+        assert!(new_alpha > old_alpha);
+        assert!((new_y - old_y - distance).abs() < 1e-6);
+        assert!(state.row_pose(true, distance, -1.0).1 < old_y);
+        assert!(state.row_pose(false, distance, 1.0).1 > new_y);
+        state.now += 280.0;
+        assert_eq!(state.pose(false), (1.0, -1.25));
+        assert_eq!(state.row_pose(false, distance, 4.0), (1.0, -1.25));
+        assert_eq!(state.pose(true).0, 0.0);
+        state.reduced = true;
+        assert_eq!(state.pose(false), (1.0, 0.0));
+    }
+
+    #[test]
+    fn karaoke_baseline_stays_fixed_after_scrolling() -> Result<()> {
+        let mut state = Lyrics::default();
+        state.lines = parse_lyrics(
+            b"[00:01.00]<00:01.00>First <00:02.00>line<00:03.00>",
+            false,
+            LyricFormatKind::Lrc,
+        )?;
+        state.current = Cue::Line(0);
+        state.previous = Cue::Line(1);
+        for (now, position) in [
+            (420.0, 14_200_000),
+            (650.0, 16_500_000),
+            (1000.0, 20_000_000),
+        ] {
+            state.now = now;
+            state.position = position;
+            assert_eq!(state.pose(false), (1.0, 0.0));
+            assert_eq!(state.row_pose(false, 55.5, 3.0), (1.0, 0.0));
+        }
+        state.reduced = true;
+        assert_eq!(state.pose(false).1, 0.0);
         Ok(())
     }
 
@@ -652,14 +1011,21 @@ mod tests {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Source {
-    Spotify,
+    Lyrics,
     Subtitles,
+}
+
+#[derive(PartialEq)]
+struct SubtitlePolicy {
+    language: String,
+    priority: String,
+    allow_auto: bool,
 }
 
 #[derive(Default, PartialEq)]
 struct Policy {
-    spotify: Option<String>,
-    subtitles: Option<(String, bool)>,
+    lyrics: Option<String>,
+    subtitles: Option<SubtitlePolicy>,
     canvas: bool,
 }
 
@@ -688,6 +1054,10 @@ struct OnlineConsent {
 #[serde(rename_all = "camelCase")]
 struct CanvasRequest<'a> {
     title: &'a str,
+    album: &'a str,
+    media_source: &'a str,
+    youtube_video_id: &'a str,
+    preview_ms: i64,
     artist: &'a str,
     duration_ms: i64,
     consent_granted: bool,
@@ -698,6 +1068,7 @@ struct CanvasRequest<'a> {
 #[serde(rename_all = "camelCase")]
 struct SubtitleConfigRequest<'a> {
     preferred_language: &'a str,
+    subtitle_priority: &'a str,
     allow_auto_generated: bool,
 }
 
@@ -707,6 +1078,7 @@ struct LyricsFetchRequest<'a> {
     title: &'a str,
     artist: &'a str,
     album: &'a str,
+    media_source: &'a str,
     duration_seconds: i64,
     provider_order: Option<&'a str>,
     youtube_video_id: &'a str,
@@ -742,6 +1114,10 @@ pub struct Lyrics {
     outgoing: (f64, f64),
     hiding_at: Option<f64>,
     companion_start: Option<f64>,
+    companion_from: f64,
+    widget_exit: Option<(f64, f64)>,
+    // Only the outgoing presentation survives a track switch, never its jobs or video URL.
+    fading: Option<Box<(Lyrics, MediaSnapshot)>>,
     hide_from: f64,
     reveal_from: f64,
 }
@@ -757,6 +1133,20 @@ fn exp_in(t: f64, exponent: f64) -> f64 {
     ((exponent * (t - 1.0)).exp() - min_val) / (1.0 - min_val)
 }
 
+fn is_tidal_preview(track: &MediaSnapshot) -> bool {
+    MediaPlatform::parse(&track.media_source) == MediaPlatform::Tidal
+        && is_tidal_preview_duration(track.duration_ticks)
+}
+
+fn lookup_duration_ticks(track: &MediaSnapshot) -> i64 {
+    if is_tidal_preview(track) {
+        // Zero means unknown full-track length to the catalog and lyrics matchers.
+        0
+    } else {
+        track.duration_ticks
+    }
+}
+
 impl Lyrics {
     pub fn configure(&mut self, data: &NotchSettings, committed: bool) {
         let online = !data.enable_local_only_mode;
@@ -767,20 +1157,19 @@ impl Lyrics {
             self.consent.lyrics &= online && data.enable_online_lyrics;
             self.consent.subtitles &= online && data.allow_online_subtitles;
         }
-        let spotify = self.consent.lyrics && data.enable_spotify_lyrics;
+        let lyrics = self.consent.lyrics && data.enable_spotify_lyrics;
         let subtitles = self.consent.subtitles && data.enable_you_tube_subtitles;
-        let canvas = spotify
+        let canvas = lyrics
             && data.enable_spotify_canvas
             && data.allow_online_canvas
             && has_accepted_spotify_canvas_consent(data.spotify_canvas_consent_version)
             && (committed || self.policy.canvas);
         let policy = Policy {
-            spotify: spotify.then(|| data.lyrics_provider_priority.clone()),
-            subtitles: subtitles.then(|| {
-                (
-                    data.subtitle_priority.clone(),
-                    !data.ignore_you_tube_auto_subtitles,
-                )
+            lyrics: lyrics.then(|| data.lyrics_provider_priority.clone()),
+            subtitles: subtitles.then(|| SubtitlePolicy {
+                language: data.language.clone(),
+                priority: data.subtitle_priority.clone(),
+                allow_auto: !data.ignore_you_tube_auto_subtitles,
             }),
             canvas,
         };
@@ -806,11 +1195,14 @@ impl Lyrics {
         if track.is_metadata_pending || track.track.trim().is_empty() {
             return None;
         }
-        if MediaPlatform::parse(&track.media_source) == MediaPlatform::Spotify {
-            return (self.policy.spotify.is_some()
+        let platform = MediaPlatform::parse(&track.media_source);
+        if matches!(platform, MediaPlatform::Spotify | MediaPlatform::Tidal)
+            || (platform == MediaPlatform::YouTubeMusic && self.policy.lyrics.is_some())
+        {
+            return (self.policy.lyrics.is_some()
                 && track.duration_ticks > 0
                 && (self.expanded || track.is_playing && !track.artist.trim().is_empty()))
-            .then_some(Source::Spotify);
+            .then_some(Source::Lyrics);
         }
         (self.expanded
             && self.policy.subtitles.is_some()
@@ -823,9 +1215,18 @@ impl Lyrics {
             || old.track != new.track
             || old.artist != new.artist
             || old.media_source != new.media_source
-            || (!new.youtube_video_id.is_empty() && old.youtube_video_id != new.youtube_video_id)
+            || old.recording_changed(&new.album, &new.youtube_video_id)
+            || (old.duration_ticks != new.duration_ticks
+                && is_tidal_preview(old) != is_tidal_preview(new))
+            || (!new.youtube_video_id.is_empty()
+                && self.effective_video_id(old) != new.youtube_video_id)
         {
+            self.begin_exit(old);
+            let fading = self.fading.take();
+            let companion = self.companion_start;
             self.reset();
+            self.fading = fading;
+            self.companion_start = companion;
             self.last_video_id = if is_valid_video_id(&new.youtube_video_id) {
                 new.youtube_video_id.clone()
             } else {
@@ -841,7 +1242,50 @@ impl Lyrics {
         }
     }
 
+    fn begin_exit(&mut self, track: &MediaSnapshot) {
+        if self.reduced {
+            self.fading = None;
+            self.companion_start = None;
+            return;
+        }
+        if !self.expanded || self.current == Cue::Hidden {
+            return;
+        }
+        self.companion_from = self.widget_exit_alpha(self.now);
+        self.companion_start = Some(self.now);
+        if self.fading.is_some() {
+            return;
+        }
+        let alpha = self.container_alpha(self.now);
+        if alpha <= 0.001 {
+            return;
+        }
+        let mut exit = Self::default();
+        exit.hide_from = alpha;
+        exit.hiding_at = Some(self.now);
+        exit.now = self.now;
+        exit.started = self.started;
+        exit.changed = self.changed;
+        exit.outgoing = self.outgoing;
+        exit.current = self.current;
+        exit.previous = self.previous;
+        exit.position = self.position;
+        exit.lines = std::mem::take(&mut self.lines);
+        exit.provider = std::mem::take(&mut self.provider);
+        self.fading = Some(Box::new((exit, track.clone())));
+    }
+
+    pub fn display(&self) -> &Self {
+        self.fading.as_ref().map_or(self, |exit| &exit.0)
+    }
+
+    pub fn display_track<'a>(&'a self, current: &'a MediaSnapshot) -> &'a MediaSnapshot {
+        self.fading.as_ref().map_or(current, |exit| &exit.1)
+    }
+
     fn reset(&mut self) {
+        self.fading = None;
+        self.widget_exit = None;
         if self.job.take().is_some()
             && let Some(host) = self.host.take()
         {
@@ -872,9 +1316,10 @@ impl Lyrics {
             return;
         }
         self.hide_from = self.container_alpha(now);
+        self.companion_from = self.widget_reveal_alpha(now);
         self.expanded = false;
-        // Spotify shares an in-flight prefetch with the next expansion.
-        if self.kind != Some(Source::Spotify)
+        // Reuse the pending lyrics lookup when the notch expands again.
+        if self.kind != Some(Source::Lyrics)
             && self.job.take().is_some()
             && let Some(host) = self.host.take()
         {
@@ -891,6 +1336,12 @@ impl Lyrics {
 
     pub fn advance_hide(&mut self, now: f64) {
         self.now = now;
+        if let Some(exit) = &mut self.fading {
+            exit.0.now = now;
+            if self.reduced || exit.0.hiding_at.is_some_and(|start| now - start >= 300.0) {
+                self.fading = None;
+            }
+        }
         if self.reduced
             || self
                 .companion_start
@@ -901,7 +1352,7 @@ impl Lyrics {
         if let Some(start) = self.hiding_at
             && (self.reduced || now - start >= 300.0)
         {
-            if self.kind == Some(Source::Spotify) {
+            if self.kind == Some(Source::Lyrics) {
                 self.hiding_at = None;
                 self.reveal_from = 0.0;
                 self.current = Cue::Hidden;
@@ -932,15 +1383,30 @@ impl Lyrics {
         )
     }
 
+    fn widget_exit_alpha(&self, now: f64) -> f64 {
+        let (start, from) = self.widget_exit.unwrap_or((self.started, 1.0));
+        from * (1.0 - exp_in(progress(now - start, 250.0), 4.0))
+    }
+
     pub fn widget_reveal_alpha(&self, now: f64) -> f64 {
+        // Opening can paint before the first cue or Canvas response arrives.
+        if (self.expanded && self.kind == Some(Source::Lyrics) && self.active())
+            || (self.canvas_url.is_some() && !self.timeline.is_empty())
+        {
+            return 0.0;
+        }
         if let Some(start) = self.companion_start {
             if self.reduced {
                 return 1.0;
             }
-            return exponential(progress(now - start - 150.0, 350.0), 6.0);
+            return mix(
+                self.companion_from,
+                1.0,
+                exponential(progress(now - start - 150.0, 350.0), 6.0),
+            );
         }
         if self.active() && !self.reduced {
-            return 1.0 - exp_in(progress(now - self.started, 250.0), 4.0);
+            return self.widget_exit_alpha(now);
         }
         f64::from(!self.active())
     }
@@ -953,7 +1419,7 @@ impl Lyrics {
     fn maybe_fetch_canvas(&mut self, session: i64, track: &MediaSnapshot, source: Source) {
         if self.expanded
             && self.policy.canvas
-            && source == Source::Spotify
+            && source == Source::Lyrics
             && self.canvas_job.is_none()
             && self.canvas_url.is_none()
             && (self.job.is_some() || !self.timeline.is_empty())
@@ -1035,8 +1501,16 @@ impl Lyrics {
         self.request_buf.clear();
         let request = CanvasRequest {
             title: &track.track,
+            album: &track.album,
+            media_source: &track.media_source,
+            youtube_video_id: resolve_video_id(&track.youtube_video_id, &self.last_video_id),
+            preview_ms: if is_tidal_preview(track) {
+                track.duration_ticks / TICKS_PER_MILLISECOND
+            } else {
+                0
+            },
             artist: &track.artist,
-            duration_ms: track.duration_ticks / 10_000,
+            duration_ms: lookup_duration_ticks(track) / TICKS_PER_MILLISECOND,
             consent_granted: true,
             feature_enabled: true,
         };
@@ -1066,8 +1540,9 @@ impl Lyrics {
                 title: &track.track,
                 artist: &track.artist,
                 album: &track.album,
-                duration_seconds: track.duration_ticks / TICKS_PER_SECOND,
-                provider_order: self.policy.spotify.as_deref(),
+                media_source: &track.media_source,
+                duration_seconds: lookup_duration_ticks(track) / TICKS_PER_SECOND,
+                provider_order: self.policy.lyrics.as_deref(),
                 youtube_video_id: video_id,
                 find_word_timing: true,
             },
@@ -1081,16 +1556,19 @@ impl Lyrics {
         track: &MediaSnapshot,
         (source, force): (Source, bool),
     ) -> Result<u64> {
-        let (language, auto) = self
+        let (language, priority, auto) = self
             .policy
             .subtitles
             .as_ref()
-            .map_or(("", false), |(lang, auto)| (lang.as_str(), *auto));
+            .map_or(("", "", false), |sub| {
+                (sub.language.as_str(), sub.priority.as_str(), sub.allow_auto)
+            });
         self.request_buf.clear();
         serde_json::to_writer(
             &mut self.request_buf,
             &SubtitleConfigRequest {
                 preferred_language: language,
+                subtitle_priority: priority,
                 allow_auto_generated: auto,
             },
         )?;
@@ -1101,7 +1579,7 @@ impl Lyrics {
         host.configure_subtitles(&self.request_buf)?;
         let video_id = resolve_video_id(&track.youtube_video_id, &self.last_video_id).to_owned();
         match source {
-            Source::Spotify => {
+            Source::Lyrics => {
                 self.write_lyrics_request(track, &video_id)?;
                 Ok(host.fetch_lyrics_async(&self.request_buf)?)
             }
@@ -1125,9 +1603,7 @@ impl Lyrics {
                 job_id,
                 lyrics,
                 provider,
-            } if self.job == Some(job_id) && self.lines.words.is_empty() => {
-                (Some(lyrics), provider)
-            }
+            } if self.job == Some(job_id) => (Some(lyrics), provider),
             MediaEvent::LyricsCompleted {
                 job_id,
                 lyrics,
@@ -1159,7 +1635,7 @@ impl Lyrics {
         if lines.lines.is_empty() {
             return false;
         }
-        if !self.lines.words.is_empty() && lines.words.is_empty() {
+        if classify_sync_tier(lines, false) < classify_sync_tier(&self.lines, false) {
             return false;
         }
         !(lines.words.is_empty()
@@ -1185,9 +1661,9 @@ impl Lyrics {
             }
         } else if self.job.is_none() && self.timeline.is_empty() {
             if self.expanded && matches!(self.current, Cue::Search(_)) {
+                self.begin_exit(&MediaSnapshot::default());
                 self.current = Cue::Hidden;
                 self.previous = Cue::Hidden;
-                self.companion_start = (!self.reduced).then_some(self.now);
             }
             self.canvas_url = None;
             self.canvas_job = None;
@@ -1209,7 +1685,7 @@ impl Lyrics {
 
     pub fn active(&self) -> bool {
         self.hiding_at.is_some()
-            || ((self.expanded || self.kind != Some(Source::Spotify))
+            || ((self.expanded || self.kind != Some(Source::Lyrics))
                 && (self.job.is_some() || !self.timeline.is_empty()))
     }
 
@@ -1229,9 +1705,13 @@ impl Lyrics {
             && (matches!(self.current, Cue::Search(_))
                 || self.now - self.changed < 560.0
                 || self.now - self.started < 420.0);
-        hiding || active
+        self.fading.is_some() || hiding || active
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Sample lyric transitions at one timestamp"
+    )]
     pub fn sample(&mut self, position: i64, now: f64) {
         self.now = now;
         self.position = position;
@@ -1257,7 +1737,20 @@ impl Lyrics {
             self.current = next;
             self.changed = now;
             if self.previous == Cue::Hidden {
-                self.started = now;
+                let from = if self.companion_start.is_some() || self.kind == Some(Source::Lyrics) {
+                    self.widget_reveal_alpha(now)
+                } else {
+                    1.0
+                };
+                self.companion_start = None;
+                self.widget_exit = Some((now, from));
+                // A fast cache hit can arrive while the previous line is still fading.
+                self.started = self
+                    .fading
+                    .as_ref()
+                    .and_then(|exit| exit.0.hiding_at)
+                    .map_or(now, |start| now.max(start + 300.0));
+                self.changed = self.started;
             }
         }
     }
@@ -1270,6 +1763,9 @@ impl Lyrics {
     }
 
     fn line_entrance(&self) -> (f64, f64, f64) {
+        if matches!(self.previous, Cue::Line(_)) {
+            return (0.0, 420.0, LINE_HEIGHT);
+        }
         let karaoke = self.word_timed();
         let (delay, y) = match self.previous {
             Cue::Search(_) => (75.0, 10.0),
@@ -1293,10 +1789,32 @@ impl Lyrics {
     }
 
     pub fn pose(&self, outgoing: bool) -> (f64, f64) {
+        self.row_pose(outgoing, LINE_HEIGHT, 0.0)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep incoming and outgoing row equations together"
+    )]
+    pub(super) fn row_pose(&self, outgoing: bool, distance: f64, row: f64) -> (f64, f64) {
         if self.reduced {
             return (f64::from(!outgoing), 0.0);
         }
         let elapsed = self.now - self.changed;
+        let active_y = if self.word_timed() { 0.0 } else { -1.25 };
+        if matches!((self.previous, self.current), (Cue::Line(_), Cue::Line(_))) {
+            let (_, duration, _) = self.line_entrance();
+            let p = progress(elapsed, duration);
+            // Stagger around the cue boundary, keeping both endpoints fixed.
+            let p = p - 0.2 * row * p * (1.0 - p);
+            let t = spline(p, (0.25, 0.05), (0.22, 1.0));
+            let y = mix(self.outgoing.1 + distance, active_y, t);
+            return if outgoing {
+                (self.outgoing.0 * (1.0 - t).powi(2), y - distance)
+            } else {
+                (1.0 - (1.0 - t).powi(2), y)
+            };
+        }
         if outgoing {
             return self.outgoing_pose(elapsed, self.word_timed());
         }
@@ -1315,7 +1833,7 @@ impl Lyrics {
         }
         let (delay, duration, y) = self.line_entrance();
         let t = exponential(progress(elapsed - delay, duration), 5.0);
-        (t, (1.0 - t) * y)
+        (t, mix(y, active_y, t))
     }
 
     fn outgoing_pose(&self, elapsed: f64, karaoke: bool) -> (f64, f64) {

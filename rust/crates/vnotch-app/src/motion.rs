@@ -197,14 +197,17 @@ mod tests {
         view.settings.enable_local_only_mode = false;
         view.sync_usage_with_online(Some(0), false);
         assert!(view.usage.is_none());
+        assert!(!view.usage_online());
         view.settings.track_claude_usage = true;
         view.sync_usage_with_online(Some(0), false);
         assert!(view.usage.is_some());
+        assert!(!view.usage_online());
         if let Some(host) = view.usage.take() {
             host.shutdown();
         }
         view.sync_usage_with_online(None, true);
         assert!(view.usage.is_none());
+        assert!(view.usage_online());
         Ok(())
     }
 
@@ -664,6 +667,29 @@ mod tests {
         assert!(halfway > 50.0 && halfway < 90.0);
         assert!(!tween.animating(400.0));
         assert!((tween.value(400.0) - 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn continuous_wheel_input_can_switch_again_when_the_page_settles() -> crate::Result<()> {
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.toggle(0.0);
+        assert!(!view.switching_page());
+        view.frame(700.0);
+        assert!(view.wheel(-120, 700.0));
+        assert!(view.switching_page());
+        assert_eq!(view.target(), NotchView::Secondary);
+        for now in [800.0, 900.0, 1000.0, 1100.0] {
+            view.frame(now);
+            assert!(!view.wheel(-120, now));
+        }
+        view.frame(1210.0);
+        assert!(!view.switching_page());
+        assert!(view.wheel(-120, 1210.0));
+        assert_eq!(view.target(), NotchView::Timer);
+        Ok(())
     }
 
     #[test]
@@ -1922,10 +1948,6 @@ impl ValueTween {
     pub fn animating(self, now: f64) -> bool {
         self.duration > 0.0 && now < self.start + self.duration
     }
-
-    pub fn target(self) -> f64 {
-        self.to
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1946,6 +1968,13 @@ enum ShimmerMode {
     #[default]
     Off,
     Live,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum UsageMode {
+    #[default]
+    LocalOnly,
+    Online,
 }
 
 #[derive(Default)]
@@ -1995,6 +2024,7 @@ pub struct MainView {
     motion_mode: MotionMode,
     pub forecast: Option<vnotch_core::power::WeatherForecast>,
     pub usage: Option<std::sync::Arc<AiUsageMonitorHost>>,
+    usage_mode: UsageMode,
     pub usage_motion: crate::usage_view::UsageMotion,
     usage_height: UsageHeight,
     lyrics_blend: LyricsBlend,
@@ -2065,6 +2095,7 @@ impl MainView {
             motion_mode: MotionMode::Full,
             forecast: None,
             usage: None,
+            usage_mode: UsageMode::LocalOnly,
             usage_motion: crate::usage_view::UsageMotion::default(),
             usage_height: UsageHeight::default(),
             lyrics_blend: LyricsBlend::default(),
@@ -2128,7 +2159,7 @@ impl MainView {
     }
 
     fn effective_media_widget(&self) -> bool {
-        self.compact.widget || self.playback.lyrics.active()
+        self.compact.widget || self.playback.lyrics.display().active()
     }
 
     fn live_compact_bounds(&self) -> (f64, f64, f64) {
@@ -2260,11 +2291,20 @@ impl MainView {
         self.sync_usage_with_online((!probe).then_some(hwnd), online);
     }
 
+    pub fn usage_online(&self) -> bool {
+        self.usage_mode == UsageMode::Online
+    }
+
     pub fn sync_usage_with_online(&mut self, hwnd: Option<isize>, online_ai: bool) {
         if let Some(old) = self.usage.take() {
             old.events().set_target_hwnd(0);
             old.shutdown();
         }
+        self.usage_mode = if online_ai {
+            UsageMode::Online
+        } else {
+            UsageMode::LocalOnly
+        };
         let d = &self.settings;
         let enable_codex = d.enable_ai_usage_monitoring && d.track_codex_usage && online_ai;
         let enable_claude = d.enable_ai_usage_monitoring && d.track_claude_usage;
@@ -2320,6 +2360,10 @@ impl MainView {
         self.coordinator.snapshot().is_transition_active
     }
 
+    pub fn switching_page(&self) -> bool {
+        self.transition_kind == Transition::Page && self.running()
+    }
+
     pub fn completing(&self) -> bool {
         self.completion.is_some()
     }
@@ -2343,6 +2387,21 @@ impl MainView {
 
     pub fn needs_timer(&self) -> bool {
         self.needs_high_fps_timer() || self.timer_page_steady_countdown()
+    }
+
+    pub fn blocks_idle_hide(&self) -> bool {
+        self.running()
+            || self.tab_fallback.is_some()
+            || self.island_morph.is_some()
+            || self.shell_bounce.is_some()
+            || self.compact_resize.is_some()
+            || self.completion_restore.is_some()
+            || self.flying_morph.is_some()
+            || self.compact_restore.is_some()
+            || (self.target() == NotchView::Compact
+                && self.notification.is_none()
+                && self.device.is_none()
+                && self.music.animating())
     }
 
     pub fn needs_high_fps_timer(&self) -> bool {
@@ -2724,11 +2783,8 @@ impl MainView {
 
     pub fn wheel(&mut self, delta: i16, now: f64) -> bool {
         let current = self.target();
-        if current == NotchView::Compact || self.running() || now < self.wheel_until {
-            self.wheel_until = now + 400.0;
-            return false;
-        }
-        if delta == 0 || now - self.started < 600.0 {
+        // Touchpad momentum must not extend the cooldown with every ignored tick.
+        if current == NotchView::Compact || self.running() || delta == 0 || now < self.wheel_until {
             return false;
         }
         let Some(page) = self.navigation.wheel_tab(current, i32::from(delta)) else {

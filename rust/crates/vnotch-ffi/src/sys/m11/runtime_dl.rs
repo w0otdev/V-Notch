@@ -990,10 +990,14 @@ pub async fn download_builtin_model_with_progress(
 ) -> Result<PathBuf, VnCoreError> {
     let (revision, verified_marker, plans) = plan_builtin_assets(req.models_root, req.model_id)?;
     if let Some(parent) = verified_marker.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| map_fs_write_err(&e))?;
     }
     let total_bytes: u64 = plans.iter().map(|p| p.size_bytes).sum();
-    let _ = fs::remove_file(&verified_marker);
+    if let Err(error) = fs::remove_file(&verified_marker)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(map_fs_write_err(&error));
+    }
 
     let mut completed = 0_u64;
     for plan in &plans {
@@ -1010,7 +1014,7 @@ pub async fn download_builtin_model_with_progress(
         .await?;
         completed = completed.saturating_add(plan.size_bytes);
     }
-    let _ = fs::write(&verified_marker, revision);
+    fs::write(&verified_marker, revision).map_err(|e| map_fs_write_err(&e))?;
     Ok(plans[0].dest.clone())
 }
 
@@ -1225,12 +1229,12 @@ fn remove_single_asset_files(root: &Path, asset_name: &str) -> Result<(), VnCore
         root.join(format!("{asset_name}.part")),
         root.join(format!("{asset_name}.install.part")),
     ] {
-        let _ = safe_delete_path(
+        safe_delete_path(
             &candidate,
             SafeDeleteMode::File,
             &[],
             &Win32ReparseInspector,
-        );
+        )?;
     }
     Ok(())
 }
@@ -1238,23 +1242,25 @@ fn remove_single_asset_files(root: &Path, asset_name: &str) -> Result<(), VnCore
 fn remove_model_store_assets(req: &ModelStoreFsRequest) -> Result<(), VnCoreError> {
     let root = Path::new(&req.root);
     if root.is_dir() {
-        let _ = safe_delete_path(
+        // Delete model payloads before verified.txt so a locked asset never leaves
+        // unreferenced gigabytes behind while marking the model as uninstalled.
+        for asset in &req.assets {
+            remove_single_asset_files(root, &asset.name)?;
+        }
+        safe_delete_path(
             &root.join("verified.txt"),
             SafeDeleteMode::File,
             &[],
             &Win32ReparseInspector,
-        );
-        for asset in &req.assets {
-            remove_single_asset_files(root, &asset.name)?;
-        }
+        )?;
     }
     if req.is_custom && root.is_dir() {
-        let _ = safe_delete_path(
+        safe_delete_path(
             &root.join("custom.json"),
             SafeDeleteMode::File,
             &[],
             &Win32ReparseInspector,
-        );
+        )?;
         safe_delete_path(root, SafeDeleteMode::Directory, &[], &Win32ReparseInspector)?;
     }
     Ok(())
@@ -1542,5 +1548,45 @@ mod tests {
         })
         .to_string();
         assert!(plan_manifest_json_assets(&root, &raw).is_err());
+    }
+
+    #[test]
+    fn remove_model_store_assets_keeps_verified_marker_when_asset_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("vnotch-dl-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asset_path = dir.join("model.gguf");
+        let marker_path = dir.join("verified.txt");
+        fs::write(&asset_path, b"weights").unwrap();
+        fs::write(&marker_path, b"rev1").unwrap();
+        let req = ModelStoreFsRequest {
+            root: dir.to_string_lossy().into_owned(),
+            repository: String::new(),
+            revision: "rev1".to_owned(),
+            is_custom: false,
+            source_folder: None,
+            assets: vec![ModelStoreAssetSpec {
+                name: "model.gguf".to_owned(),
+                remote_path: String::new(),
+                size: 7,
+                sha256: "0".repeat(64),
+            }],
+        };
+        // Hold the file open without FILE_SHARE_DELETE to simulate an active mmap/load lock.
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&asset_path)
+            .unwrap();
+        assert!(remove_model_store_assets(&req).is_err());
+        assert!(asset_path.exists());
+        assert!(marker_path.exists());
+        drop(lock);
+        assert!(remove_model_store_assets(&req).is_ok());
+        assert!(!asset_path.exists());
+        assert!(!marker_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

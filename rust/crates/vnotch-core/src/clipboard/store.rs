@@ -20,7 +20,7 @@ use super::archive::{
     metadata_modified_unix_secs, pack_directory_entries,
 };
 use super::blob::{
-    PublicBlobReader, copy_file_to_public_blob, copy_public_blob_to_plain_file,
+    PUBLIC_BLOB_MAGIC, PublicBlobReader, copy_file_to_public_blob, copy_public_blob_to_plain_file,
     load_or_create_public_blob_key, read_public_blob_to_vec, write_public_blob_bytes,
     write_public_blob_with,
 };
@@ -44,11 +44,32 @@ use super::preview::{create_attachment_preview_png, hash_encoded_image_sha256};
 use super::record_log::{RecordLog, RecordReadStatus};
 use super::sensitive::{DETECTOR_VERSION, analyze, create_layout_mask, is_sensitive_file_name};
 use super::ssrf::{is_cloud_placeholder_tag, is_local_import_path};
+use super::tray_ui::{extract_executable_stem, is_system_clipboard_host};
 use super::vault::{ClipboardVault, PreparedUnlock, UnlockSnapshot, atomic_write_bytes};
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
 const TICKS_PER_DAY: i64 = 86_400 * TICKS_PER_SECOND;
 const SCREENSHOT_DEDUP_TICKS: i64 = 2 * TICKS_PER_SECOND;
+const MAX_BACKFILL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BACKFILL_ITEMS: usize = 2048;
+
+#[derive(Default)]
+struct SearchBackfill {
+    entries: Vec<(EntryId, String)>,
+    bytes: usize,
+}
+
+impl SearchBackfill {
+    fn push(&mut self, id: EntryId, text: String) {
+        if self.entries.len() < MAX_BACKFILL_ITEMS
+            && text.capacity() <= MAX_BACKFILL_BYTES - self.bytes
+        {
+            self.bytes += text.capacity();
+            self.entries.push((id, text));
+        }
+    }
+}
+
 const DEFAULT_PREVIEW_CACHE_ITEMS: usize = 24;
 const DEFAULT_PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const FILE_ATTR_REPARSE_POINT: u32 = 0x400;
@@ -94,10 +115,10 @@ enum ApprovalMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PruneMode {
     Immediate,
-    Deferred,
+    Deferred { imported_bytes: i64 },
 }
 
-/// Batch mutation payload applied atomically across multiple entries (`op == 10`).
+/// Batch mutation payload applied under one writer lock, committing each entry independently (`op == 10`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchEntryUpdate {
     /// Target entry IDs.
@@ -319,7 +340,9 @@ pub struct ClipboardStore {
     record_log: RecordLog,
     vault: ClipboardVault,
     public_blob_cipher: parking_lot::Mutex<Option<Aes256Gcm>>,
+    encrypt_history_files: bool,
     index: ClipboardIndex,
+    unreadable: Vec<(EntryId, bool)>,
     search_cache: SearchTextCache,
     preview_cache: PreviewLruCache,
     labels: Vec<ClipboardLabel>,
@@ -347,7 +370,9 @@ impl ClipboardStore {
             record_log,
             vault,
             public_blob_cipher: parking_lot::Mutex::new(None),
+            encrypt_history_files: false,
             index: ClipboardIndex::new(),
+            unreadable: Vec::new(),
             search_cache: SearchTextCache::default(),
             preview_cache: PreviewLruCache::new(
                 DEFAULT_PREVIEW_CACHE_ITEMS,
@@ -388,10 +413,74 @@ impl ClipboardStore {
         self.record_log.warm_cipher_if_present();
         self.load_labels_from_disk()?;
         self.load_pending_deleted_labels_from_disk()?;
-        self.load_category_order_from_disk();
+        self.load_category_order_from_disk()?;
         self.reconcile_interrupted_moves()?;
-        self.load_entries_dir(&self.public_dir(), false);
+        self.load_entries_dir(&self.public_dir(), false)?;
         let _ = self.purge_expired()?;
+        Ok(())
+    }
+
+    /// Protects local metadata and upgrades existing ordinary history in place.
+    /// Each replacement is atomic so a later pass can resume after interruption.
+    ///
+    /// # Errors
+    /// Returns an error if a history file cannot be inspected or encrypted.
+    pub fn set_history_encryption(&mut self, enabled: bool) -> Result<(), VnCoreError> {
+        self.encrypt_history_files = enabled;
+        if !enabled {
+            return Ok(());
+        }
+        validate_reparse_entry(&self.root, self.reparse.as_deref())?;
+        for name in [
+            "labels.json",
+            "category-order.json",
+            "pending-deleted-labels.json",
+        ] {
+            let path = self.root.join(name);
+            if path.try_exists().map_err(history_io_error)? {
+                self.encrypt_legacy_blob(&path)?;
+            }
+        }
+        let items = self.public_dir();
+        validate_reparse_entry(&items, self.reparse.as_deref())?;
+        for item in fs::read_dir(items).map_err(history_io_error)? {
+            let item = item.map_err(history_io_error)?;
+            if EntryId::parse_str(&item.file_name().to_string_lossy()).is_none() {
+                continue;
+            }
+            let dir = item.path();
+            validate_reparse_entry(&dir, self.reparse.as_deref())?;
+            if item.file_type().map_err(history_io_error)?.is_dir() {
+                self.encrypt_legacy_entry(&dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn encrypt_legacy_entry(&mut self, dir: &Path) -> Result<(), VnCoreError> {
+        for file in fs::read_dir(dir).map_err(history_io_error)? {
+            let file = file.map_err(history_io_error)?;
+            let path = file.path();
+            match file.file_name().to_str() {
+                Some("entry.json" | "content.json") => {
+                    validate_reparse_entry(&path, self.reparse.as_deref())?;
+                    self.record_log.migrate(&path)?;
+                }
+                Some(name) if name == "image.png" || is_safe_attachment_name(name) => {
+                    self.encrypt_legacy_blob(&path)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn encrypt_legacy_blob(&self, path: &Path) -> Result<(), VnCoreError> {
+        validate_reparse_entry(path, self.reparse.as_deref())?;
+        if !has_blob_header(path)? {
+            let cipher = self.public_blob_cipher(true)?;
+            copy_file_to_public_blob(path, path, &cipher)?;
+        }
         Ok(())
     }
 
@@ -417,8 +506,7 @@ impl ClipboardStore {
     ) -> Result<ClipboardUnlockResult, VnCoreError> {
         let res = self.vault.commit_prepared_unlock(prepared);
         if res.succeeded() {
-            self.load_entries_dir(&self.personal_dir(), true);
-            self.reconcile_pending_deleted_labels()?;
+            self.load_unlocked_entries()?;
         }
         Ok(res)
     }
@@ -434,14 +522,24 @@ impl ClipboardStore {
     ) -> Result<ClipboardUnlockResult, VnCoreError> {
         let res = self.vault.unlock(pin, create_if_missing);
         if res.succeeded() {
-            self.load_entries_dir(&self.personal_dir(), true);
-            self.reconcile_pending_deleted_labels()?;
+            self.load_unlocked_entries()?;
         }
         Ok(res)
     }
 
+    fn load_unlocked_entries(&mut self) -> Result<(), VnCoreError> {
+        let result = self
+            .load_entries_dir(&self.personal_dir(), true)
+            .and_then(|()| self.reconcile_pending_deleted_labels());
+        if result.is_err() {
+            self.lock_personal();
+        }
+        result
+    }
+
     /// Locks the personal vault and scrubs personal entries and preview bytes from memory.
     pub fn lock_personal(&mut self) {
+        self.unreadable.retain(|&(_, personal)| !personal);
         let removed_ids = self.index.clear_personal();
         for id in removed_ids {
             self.search_cache.remove(id);
@@ -573,7 +671,7 @@ impl ClipboardStore {
             personal,
             tokens: &tokens,
         };
-        let mut backfill = Vec::new();
+        let mut backfill = SearchBackfill::default();
         let (cards, has_more, next_offset) =
             self.collect_search_cards_shared(req, &ctx, (&mut should_cancel, &mut backfill))?;
         let category_counts = self.index.category_counts();
@@ -584,7 +682,7 @@ impl ClipboardStore {
                 next_offset,
                 category_counts,
             },
-            backfill,
+            backfill.entries,
         ))
     }
 
@@ -608,7 +706,7 @@ impl ClipboardStore {
         &self,
         req: &SearchPageRequest,
         ctx: &SearchContext<'_>,
-        (should_cancel, backfill): (&mut F, &mut Vec<(EntryId, String)>),
+        (should_cancel, backfill): (&mut F, &mut SearchBackfill),
     ) -> Result<(Vec<ClipboardSearchCard>, bool, i32), VnCoreError>
     where
         F: FnMut() -> bool,
@@ -654,7 +752,7 @@ impl ClipboardStore {
         &self,
         entry: &ClipboardEntry,
         ctx: &SearchContext<'_>,
-        backfill: &mut Vec<(EntryId, String)>,
+        backfill: &mut SearchBackfill,
     ) -> bool {
         if ctx.tokens.is_empty() {
             return true;
@@ -682,7 +780,7 @@ impl ClipboardStore {
         &self,
         entry: &ClipboardEntry,
         ctx: &SearchContext<'_>,
-        backfill: &mut Vec<(EntryId, String)>,
+        backfill: &mut SearchBackfill,
     ) -> bool {
         let Ok(content) = self.read_content(entry.id) else {
             return false;
@@ -700,7 +798,7 @@ impl ClipboardStore {
             SearchMatchOutcome::Match
         );
         if !entry.is_sensitive {
-            backfill.push((entry.id, content.text));
+            backfill.push(entry.id, content.text);
         }
         matched
     }
@@ -758,6 +856,49 @@ impl ClipboardStore {
         self.import_single(capture, (approval, to_personal, PruneMode::Immediate))
     }
 
+    // Approval permits a large copy, but cannot make an unpinned item fit.
+    fn check_import_quota(
+        &self,
+        capture: &ClipboardCapture,
+        bytes: i64,
+        count: usize,
+    ) -> Result<(), VnCoreError> {
+        let target = capture.target_category.as_deref().unwrap_or_default();
+        if target.eq_ignore_ascii_case("Personal") || matches!(target, "Pin" | "Archive") {
+            return Ok(());
+        }
+        if bytes > self.policy.max_unpinned_bytes.max(0)
+            || i32::try_from(count).unwrap_or(i32::MAX) > self.policy.max_unpinned_entries
+        {
+            return Err(VnCoreError::LimitExceeded("clipboard history quota"));
+        }
+        Ok(())
+    }
+
+    fn apply_import_target(
+        &self,
+        entry: &mut ClipboardEntry,
+        capture: &ClipboardCapture,
+    ) -> Result<(), VnCoreError> {
+        match capture.target_category.as_deref() {
+            Some("Pin") => entry.is_pinned = true,
+            Some("Archive") => entry.is_archived = true,
+            Some("All") => entry.is_archived = false,
+            Some(label) if super::categories::is_label(label) => {
+                let valid = self.filter_valid_groups(&[label.to_owned()]);
+                let label = valid
+                    .first()
+                    .ok_or(VnCoreError::InvalidArg("missing target label"))?;
+                entry.is_archived = false;
+                if !entry.groups.iter().any(|g| g.eq_ignore_ascii_case(label)) {
+                    entry.groups.push(label.clone());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn import_separated_files(
         &mut self,
         capture: &ClipboardCapture,
@@ -765,6 +906,7 @@ impl ClipboardStore {
     ) -> Result<(ClipboardImportResult, Vec<EntryId>), VnCoreError> {
         let paths: Vec<&str> = capture.file_paths.iter().map(String::as_str).collect();
         let total_size = self.estimate_capture_size(capture, &paths)?;
+        self.check_import_quota(capture, total_size, paths.len())?;
         if !approved && total_size > self.policy.approval_threshold_bytes {
             let res = ClipboardImportResult {
                 needs_approval: true,
@@ -777,25 +919,57 @@ impl ClipboardStore {
             .target_category
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case("Personal"));
+        let mut combined = self.store_separate_files(capture, to_personal)?;
+        let evicted = self.purge_expired()?;
+        combined.entries.retain(|entry| {
+            let retained = self.index.get(entry.id).is_some();
+            if !retained {
+                combined.imported_count = combined.imported_count.saturating_sub(1).max(0);
+                combined.failed_count += 1;
+            }
+            retained
+        });
+        combined.entry = combined.entries.first().cloned();
+        Ok((combined, evicted))
+    }
+
+    fn store_separate_files(
+        &mut self,
+        capture: &ClipboardCapture,
+        to_personal: bool,
+    ) -> Result<ClipboardImportResult, VnCoreError> {
         let mut combined = ClipboardImportResult::default();
-        for path in paths {
-            let mut single = capture.clone();
-            single.file_paths = vec![path.to_owned()];
-            single.separate_files = false;
-            let (one, _) = self.import_single(
-                &single,
-                (ApprovalMode::Approved, to_personal, PruneMode::Deferred),
-            )?;
-            combined.byte_size += one.byte_size;
+        let mut first_error = None;
+        let mut single = capture.clone();
+        single.separate_files = false;
+        for path in &capture.file_paths {
+            single.file_paths.clear();
+            single.file_paths.push(path.clone());
+            let mode = PruneMode::Deferred {
+                imported_bytes: combined.byte_size,
+            };
+            let options = (ApprovalMode::Approved, to_personal, mode);
+            let (one, _) = match self.import_single(&single, options) {
+                Ok(result) => result,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    combined.failed_count += 1;
+                    continue;
+                }
+            };
+            combined.byte_size = combined.byte_size.saturating_add(one.byte_size);
             combined.imported_count += one.imported_count;
             combined.failed_count += one.failed_count;
             if let Some(entry) = one.entry {
-                combined.entry.get_or_insert_with(|| entry.clone());
                 combined.entries.push(entry);
             }
         }
-        let evicted = self.purge_expired()?;
-        Ok((combined, evicted))
+        if combined.entries.is_empty()
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+        Ok(combined)
     }
 
     fn import_single(
@@ -808,6 +982,7 @@ impl ClipboardStore {
         if byte_size == 0 && capture.image_png.is_none() && paths.is_empty() {
             return Ok((ClipboardImportResult::default(), Vec::new()));
         }
+        self.check_import_quota(capture, byte_size, 1)?;
         if approval == ApprovalMode::Pending && byte_size > self.policy.approval_threshold_bytes {
             return Ok((
                 ClipboardImportResult {
@@ -914,6 +1089,15 @@ impl ClipboardStore {
         } else {
             Vec::new()
         };
+        if evicted.contains(&entry.id) {
+            return Ok((
+                ClipboardImportResult {
+                    failed_count: persisted.failed_count + persisted.imported_count.max(1),
+                    ..Default::default()
+                },
+                evicted,
+            ));
+        }
         Ok((
             ClipboardImportResult {
                 entry: Some(entry.clone()),
@@ -1050,7 +1234,14 @@ impl ClipboardStore {
             pending.byte_size
         };
         let effective_pending = PendingEntry { kind, ..*pending };
-        let entry = build_entry_metadata(&effective_pending, &att.files, total_bytes);
+        // File size can change between the approval prompt and the actual copy.
+        let prior_bytes = match pending.prune_mode {
+            PruneMode::Deferred { imported_bytes } => imported_bytes,
+            PruneMode::Immediate => 0,
+        };
+        self.check_import_quota(pending.capture, prior_bytes.saturating_add(total_bytes), 1)?;
+        let mut entry = build_entry_metadata(&effective_pending, &att.files, total_bytes);
+        self.apply_import_target(&mut entry, pending.capture)?;
         self.write_entry_records(entry_dir, &entry, pending.capture, &att.files)?;
         if let Some(png) = preview_png {
             self.preview_cache
@@ -1424,14 +1615,8 @@ impl ClipboardStore {
                 entry.preview = hex;
             }
         }
-        if !q.capture.source_app.is_empty() {
-            entry.source_app.clone_from(&q.capture.source_app);
-        }
-        if !q.capture.source_executable.is_empty() {
-            entry
-                .source_executable
-                .clone_from(&q.capture.source_executable);
-        }
+        self.apply_import_target(&mut entry, q.capture)?;
+        merge_duplicate_source(&mut entry, q);
         entry.sensitivity_version = DETECTOR_VERSION;
         self.save_updated_entry(&entry)?;
         Ok(duplicate_import_result(entry, counts))
@@ -1511,9 +1696,9 @@ impl ClipboardStore {
     fn save_updated_entry(&mut self, entry: &ClipboardEntry) -> Result<(), VnCoreError> {
         let dir = self.entry_dir(entry.id, entry.is_personal);
         self.write_entry_doc(&dir, entry)?;
-        sync_sensitive_marker(&dir, entry)?;
+        // The document has already committed, even if the auxiliary marker fails.
         self.index.put(entry.clone());
-        Ok(())
+        sync_sensitive_marker(&dir, entry)
     }
 
     /// Looks up a single entry by ID (hiding Personal entries while locked).
@@ -1562,13 +1747,35 @@ impl ClipboardStore {
     /// # Errors
     /// Returns [`VnCoreError`] if directory deletion fails.
     pub fn delete_entries(&mut self, ids: &[EntryId]) -> Result<Vec<EntryId>, VnCoreError> {
+        let (deleted, result) = self.delete_batch_report(ids, false);
+        result.map(|()| deleted)
+    }
+
+    /// Reports committed removals even when another item or final cleanup fails.
+    pub fn delete_batch_report(
+        &mut self,
+        ids: &[EntryId],
+        preserve_protected: bool,
+    ) -> (Vec<EntryId>, Result<(), VnCoreError>) {
         let mut deleted = Vec::with_capacity(ids.len());
+        let mut result = Ok(());
         for &id in ids {
-            if self.delete_entry(id)? {
-                deleted.push(id);
+            let existed = self.index.get(id).is_some();
+            if preserve_protected && existed && !self.can_empty_tray_entry(id) {
+                continue;
+            }
+            match self.delete_entry(id) {
+                Ok(true) => deleted.push(id),
+                Ok(false) => {}
+                Err(error) => {
+                    if existed && self.index.get(id).is_none() {
+                        deleted.push(id);
+                    }
+                    result = result.and(Err(error));
+                }
             }
         }
-        Ok(deleted)
+        (deleted, result)
     }
 
     /// Deletes selected tray entries while preserving pinned, archived and personal entries.
@@ -1578,15 +1785,11 @@ impl ClipboardStore {
         &mut self,
         ids: &[EntryId],
     ) -> Result<Vec<EntryId>, VnCoreError> {
-        let allowed: Vec<_> = ids
-            .iter()
-            .copied()
-            .filter(|id| self.index.get(*id).is_none() || self.can_empty_tray_entry(*id))
-            .collect();
-        self.delete_entries(&allowed)
+        let (deleted, result) = self.delete_batch_report(ids, true);
+        result.map(|()| deleted)
     }
 
-    /// Applies pin, archive, group replacement, and/or group addition across `req.ids` in one transaction.
+    /// Applies all requested edits per entry and continues after individual failures.
     ///
     /// # Errors
     /// Returns [`VnCoreError`] on persistence failure or locked personal entry group edit.
@@ -1603,12 +1806,15 @@ impl ClipboardStore {
             .and_then(|l| self.filter_valid_groups(&[l.to_owned()]).into_iter().next());
         let mut mutated = 0u32;
         let group_patch = (filtered_groups.as_deref(), valid_add_group.as_deref());
+        let mut result = Ok(());
         for &id in &req.ids {
-            if self.apply_single_batch_item(id, req, group_patch)? {
-                mutated = mutated.saturating_add(1);
+            match self.apply_single_batch_item(id, req, group_patch) {
+                Ok(true) => mutated = mutated.saturating_add(1),
+                Ok(false) => {}
+                Err(error) => result = result.and(Err(error)),
             }
         }
-        Ok(mutated)
+        result.map(|()| mutated)
     }
 
     fn apply_single_batch_item(
@@ -1645,6 +1851,14 @@ impl ClipboardStore {
     /// # Errors
     /// Returns [`VnCoreError`] on deletion failure.
     pub fn clear_unpinned_public_ids(&mut self) -> Result<Vec<EntryId>, VnCoreError> {
+        let ids = self.clear_public_candidates()?;
+        self.delete_entries(&ids)
+    }
+
+    /// Collect ordinary items and interrupted cleanup operations under the writer lock.
+    /// # Errors
+    /// Returns an error when the public directory cannot be listed.
+    pub fn clear_public_candidates(&self) -> Result<Vec<EntryId>, VnCoreError> {
         let mut ids = self.empty_tray_ids(usize::MAX);
         let entries = fs::read_dir(self.public_dir())
             .map_err(|e| VnCoreError::Failure(format!("list pending clipboard deletions: {e}")))?;
@@ -1655,7 +1869,7 @@ impl ClipboardStore {
                 ids.push(id);
             }
         }
-        self.delete_entries(&ids)
+        Ok(ids)
     }
 
     /// Moves a public entry into the unlocked Personal encrypted vault (`VNC1` + `image.png.enc`).
@@ -2325,7 +2539,27 @@ impl ClipboardStore {
         self.category_order = order;
         let bytes = serde_json::to_vec(&self.category_order)
             .map_err(|e| VnCoreError::Failure(format!("serialize category order: {e}")))?;
-        atomic_write_bytes(&self.root.join("category-order.json"), &bytes)
+        self.write_history_metadata(&self.root.join("category-order.json"), &bytes)
+    }
+
+    fn write_history_metadata(&self, path: &Path, bytes: &[u8]) -> Result<(), VnCoreError> {
+        // Previously protected files stay encrypted even after the option is disabled.
+        if self.encrypt_history_files
+            || (path.try_exists().map_err(history_io_error)? && has_blob_header(path)?)
+        {
+            write_public_blob_bytes(path, &self.public_blob_cipher(true)?, bytes)
+        } else {
+            atomic_write_bytes(path, bytes)
+        }
+    }
+
+    fn read_history_metadata(&self, path: &Path) -> Result<Zeroizing<Vec<u8>>, VnCoreError> {
+        let key = if has_blob_header(path)? {
+            self.optional_public_blob_key()?
+        } else {
+            None
+        };
+        read_public_blob_to_vec(path, key.as_deref())
     }
 
     fn load_labels_from_disk(&mut self) -> Result<(), VnCoreError> {
@@ -2333,8 +2567,7 @@ impl ClipboardStore {
         if !path.exists() {
             return Ok(());
         }
-        let raw =
-            fs::read(&path).map_err(|e| VnCoreError::Failure(format!("read labels.json: {e}")))?;
+        let raw = self.read_history_metadata(&path)?;
         self.labels = serde_json::from_slice(&raw)
             .map_err(|e| VnCoreError::Failure(format!("parse labels.json: {e}")))?;
         Ok(())
@@ -2343,20 +2576,19 @@ impl ClipboardStore {
     fn save_labels_to_disk(&self) -> Result<(), VnCoreError> {
         let bytes = serde_json::to_vec(&self.labels)
             .map_err(|e| VnCoreError::Failure(format!("serialize labels.json: {e}")))?;
-        atomic_write_bytes(&self.root.join("labels.json"), &bytes)
+        self.write_history_metadata(&self.root.join("labels.json"), &bytes)
     }
 
-    fn load_category_order_from_disk(&mut self) {
+    fn load_category_order_from_disk(&mut self) -> Result<(), VnCoreError> {
         let path = self.root.join("category-order.json");
         if !path.is_file() {
-            return;
+            return Ok(());
         }
-        let Ok(raw) = fs::read(&path) else {
-            return;
-        };
+        let raw = self.read_history_metadata(&path)?;
         if let Ok(Some(items)) = serde_json::from_slice::<Option<Vec<Option<String>>>>(&raw) {
             self.category_order = items.into_iter().flatten().collect();
         }
+        Ok(())
     }
 
     fn load_pending_deleted_labels_from_disk(&mut self) -> Result<(), VnCoreError> {
@@ -2364,8 +2596,7 @@ impl ClipboardStore {
         if !path.exists() {
             return Ok(());
         }
-        let raw = fs::read(&path)
-            .map_err(|e| VnCoreError::Failure(format!("read pending-deleted-labels.json: {e}")))?;
+        let raw = self.read_history_metadata(&path)?;
         self.pending_deleted_labels = serde_json::from_slice(&raw)
             .map_err(|e| VnCoreError::Failure(format!("parse pending-deleted-labels.json: {e}")))?;
         Ok(())
@@ -2387,7 +2618,7 @@ impl ClipboardStore {
         let bytes = serde_json::to_vec(&self.pending_deleted_labels).map_err(|e| {
             VnCoreError::Failure(format!("serialize pending-deleted-labels.json: {e}"))
         })?;
-        atomic_write_bytes(&path, &bytes)
+        self.write_history_metadata(&path, &bytes)
     }
 
     fn reconcile_pending_deleted_labels(&mut self) -> Result<(), VnCoreError> {
@@ -2413,6 +2644,9 @@ impl ClipboardStore {
                     .retain(|g| !pending.iter().any(|del| g.eq_ignore_ascii_case(del)));
                 self.save_updated_entry(&entry)?;
             }
+        }
+        if self.unreadable.iter().any(|&(_, personal)| personal) {
+            return Ok(());
         }
         self.pending_deleted_labels.clear();
         self.save_pending_deleted_labels_to_disk()
@@ -2520,42 +2754,68 @@ impl ClipboardStore {
         Ok(())
     }
 
-    fn load_entries_dir(&mut self, dir: &Path, is_personal: bool) {
-        let Ok(iter) = fs::read_dir(dir) else {
-            return;
-        };
-        for item in iter.flatten() {
-            let entry_dir = item.path();
-            let Some(name) = entry_dir.file_name().and_then(|n| n.to_str()) else {
+    fn load_entries_dir(&mut self, dir: &Path, personal: bool) -> Result<(), VnCoreError> {
+        let listing = fs::read_dir(dir)
+            .map_err(|e| VnCoreError::Failure(format!("open clipboard history: {e}")))?;
+        self.unreadable.retain(|&(_, scope)| scope != personal);
+        for item in listing {
+            let item =
+                item.map_err(|e| VnCoreError::Failure(format!("list clipboard history: {e}")))?;
+            let Some(id) = item.file_name().to_str().and_then(EntryId::parse_str) else {
                 continue;
             };
-            let Some(dir_id) = EntryId::parse_str(name) else {
-                continue;
-            };
-            if !entry_dir.is_dir() {
-                continue;
-            }
-            let entry_opt = if is_personal {
-                self.vault
-                    .read_encrypted_bytes(&entry_dir.join("entry.json.enc"))
-                    .ok()
-                    .and_then(|plain| serde_json::from_slice::<ClipboardEntry>(&plain).ok())
-                    .filter(|e| e.id == dir_id && e.is_personal)
-            } else {
-                let entry_path = entry_dir.join("entry.json");
-                let raw_opt = match self.record_log.read_shared(&entry_path) {
-                    Ok(RecordReadStatus::Authenticated(b)) => Some(b),
-                    Ok(RecordReadStatus::LegacyPlaintext) => fs::read(&entry_path).ok(),
-                    _ => None,
-                };
-                raw_opt
-                    .and_then(|plain| serde_json::from_slice::<ClipboardEntry>(&plain).ok())
-                    .filter(|e| e.id == dir_id && !e.is_personal)
-            };
-            if let Some(entry) = entry_opt {
-                self.index.put(entry);
-            }
+            self.load_or_defer_entry(id, personal, &item.path());
         }
+        Ok(())
+    }
+
+    fn load_or_defer_entry(&mut self, id: EntryId, personal: bool, dir: &Path) {
+        match self.read_history_entry(dir, personal) {
+            Ok(entry) if entry.id == id && entry.is_personal == personal => self.index.put(entry),
+            _ => self.unreadable.push((id, personal)),
+        }
+    }
+
+    fn read_history_entry(
+        &self,
+        dir: &Path,
+        personal: bool,
+    ) -> Result<ClipboardEntry, VnCoreError> {
+        let bytes = if personal {
+            self.vault
+                .read_encrypted_bytes(&dir.join("entry.json.enc"))?
+        } else {
+            let path = dir.join("entry.json");
+            Zeroizing::new(match self.record_log.read_shared(&path)? {
+                RecordReadStatus::Authenticated(data) => data,
+                RecordReadStatus::LegacyPlaintext => fs::read(path)
+                    .map_err(|e| VnCoreError::Failure(format!("read clipboard record: {e}")))?,
+                RecordReadStatus::NotFound => {
+                    return Err(VnCoreError::InvalidArg("missing clipboard record"));
+                }
+            })
+        };
+        serde_json::from_slice(&bytes)
+            .map_err(|e| VnCoreError::Failure(format!("parse clipboard record: {e}")))
+    }
+
+    /// Retry only the missing records. True means that some are still unavailable.
+    /// # Errors
+    /// Returns an error if reconciling deleted personal labels fails.
+    pub fn retry_unreadable_entries(&mut self) -> Result<bool, VnCoreError> {
+        for (id, personal) in std::mem::take(&mut self.unreadable) {
+            self.load_or_defer_entry(id, personal, &self.entry_dir(id, personal));
+        }
+        if self.is_vault_unlocked() {
+            self.reconcile_pending_deleted_labels()?;
+        }
+        Ok(!self.unreadable.is_empty())
+    }
+
+    /// Whether a refresh needs to retry any records.
+    #[must_use]
+    pub fn has_unreadable_entries(&self) -> bool {
+        !self.unreadable.is_empty()
     }
 
     fn public_dir(&self) -> PathBuf {
@@ -2612,6 +2872,20 @@ impl ClipboardStore {
             let key = self.optional_public_blob_key()?;
             read_public_blob_to_vec(&stored, key.as_deref())
         }
+    }
+}
+
+fn history_io_error(error: impl std::fmt::Display) -> VnCoreError {
+    VnCoreError::Failure(format!("inspect clipboard history file: {error}"))
+}
+
+fn has_blob_header(path: &Path) -> Result<bool, VnCoreError> {
+    let mut file = fs::File::open(path).map_err(history_io_error)?;
+    let mut magic = [0_u8; PUBLIC_BLOB_MAGIC.len()];
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(magic == PUBLIC_BLOB_MAGIC),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(history_io_error(error)),
     }
 }
 
@@ -2726,6 +3000,52 @@ fn is_capture_sensitive(capture: &ClipboardCapture, files: &[ClipboardFile]) -> 
             })
 }
 
+fn is_screenshot_capture(capture: &ClipboardCapture) -> bool {
+    is_screenshot_source_app(&capture.source_app)
+        || is_screenshot_source_app(extract_executable_stem(capture.source_executable.trim()))
+}
+
+fn sanitize_capture_source(capture: &ClipboardCapture) -> (String, String) {
+    if is_system_clipboard_host(&capture.source_app, &capture.source_executable) {
+        (String::new(), String::new())
+    } else {
+        (
+            capture.source_app.clone(),
+            capture.source_executable.clone(),
+        )
+    }
+}
+
+fn merge_duplicate_source(entry: &mut ClipboardEntry, q: &DedupQuery<'_>) {
+    let incoming_shot_file = q.paths.len() == 1
+        && Path::new(q.paths[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_screenshot_file_name);
+    if !entry.is_sensitive
+        && entry.kind == ClipboardKind::Image
+        && entry.title == "Image"
+        && (is_screenshot_capture(q.capture) || incoming_shot_file)
+    {
+        "Screenshot".clone_into(&mut entry.title);
+    }
+    if is_system_clipboard_host(&q.capture.source_app, &q.capture.source_executable) {
+        if is_system_clipboard_host(&entry.source_app, &entry.source_executable) {
+            entry.source_app.clear();
+            entry.source_executable.clear();
+        }
+        return;
+    }
+    if !q.capture.source_app.is_empty() {
+        entry.source_app.clone_from(&q.capture.source_app);
+    }
+    if !q.capture.source_executable.is_empty() {
+        entry
+            .source_executable
+            .clone_from(&q.capture.source_executable);
+    }
+}
+
 fn build_entry_metadata(
     pending: &PendingEntry<'_>,
     files: &[ClipboardFile],
@@ -2733,9 +3053,10 @@ fn build_entry_metadata(
 ) -> ClipboardEntry {
     let capture = pending.capture;
     let is_sensitive = is_capture_sensitive(capture, files);
-    let resolved_title = resolve_import_title(files, pending.kind, &capture.text);
+    let resolved_title = resolve_import_title(files, pending.kind, capture);
     let (title, preview, masked_preview) =
         resolve_entry_display(&resolved_title, pending.kind, capture, is_sensitive);
+    let (source_app, source_executable) = sanitize_capture_source(capture);
     ClipboardEntry {
         id: pending.id,
         kind: pending.kind,
@@ -2745,8 +3066,8 @@ fn build_entry_metadata(
         file_count: i32::try_from(files.len()).unwrap_or(i32::MAX),
         primary_extension: primary_file_ext(files),
         fingerprint: pending.fingerprint.to_owned(),
-        source_app: capture.source_app.clone(),
-        source_executable: capture.source_executable.clone(),
+        source_app,
+        source_executable,
         groups: collect_entry_group_names(&capture.text, &resolved_title, !files.is_empty()),
         copied_utc: UtcTicks(pending.now_ticks),
         byte_size,
@@ -2772,17 +3093,24 @@ fn primary_file_ext(files: &[ClipboardFile]) -> String {
 fn resolve_import_title<'a>(
     files: &'a [ClipboardFile],
     kind: ClipboardKind,
-    text: &'a str,
+    capture: &'a ClipboardCapture,
 ) -> std::borrow::Cow<'a, str> {
     if files.is_empty() {
         return if kind == ClipboardKind::Image {
-            std::borrow::Cow::Borrowed("Image")
+            let label = if is_screenshot_capture(capture) {
+                "Screenshot"
+            } else {
+                "Image"
+            };
+            std::borrow::Cow::Borrowed(label)
         } else {
-            std::borrow::Cow::Borrowed(text.trim())
+            std::borrow::Cow::Borrowed(capture.text.trim())
         };
     }
     if files.len() == 1 {
-        return if is_screenshot_file_name(&files[0].name) {
+        let is_shot = is_screenshot_file_name(&files[0].name)
+            || (kind == ClipboardKind::Image && is_screenshot_capture(capture));
+        return if is_shot {
             std::borrow::Cow::Borrowed("Screenshot")
         } else {
             std::borrow::Cow::Borrowed(files[0].name.as_str())
@@ -3243,6 +3571,99 @@ mod tests {
         let mut store = ClipboardStore::new(root, policy, deps);
         store.initialize().unwrap();
         (store, clock)
+    }
+
+    #[test]
+    fn search_backfill_bounds_retained_capacity_and_entry_count() {
+        let mut fill = SearchBackfill::default();
+        fill.push(
+            EntryId([0; 16]),
+            String::with_capacity(MAX_BACKFILL_BYTES + 1),
+        );
+        assert_eq!(fill.entries, []);
+        for _ in 0..=MAX_BACKFILL_ITEMS {
+            fill.push(EntryId([1; 16]), String::from("hit"));
+        }
+        assert_eq!(fill.entries.len(), MAX_BACKFILL_ITEMS);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn separated_files_keep_labels_after_approval_and_reject_oversized_batches() {
+        let root = temp_store_root("approval-label");
+        let (mut store, _) = make_test_store(
+            root.clone(),
+            ClipboardPolicy {
+                max_unpinned_bytes: 8,
+                approval_threshold_bytes: 3,
+                ..Default::default()
+            },
+        );
+        let label = store.create_label("Work").unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        fs::write(&a, b"abcd").unwrap();
+        fs::write(&b, b"efgh").unwrap();
+        let capture = ClipboardCapture {
+            file_paths: vec![
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+            ],
+            target_category: Some(label.id.clone()),
+            separate_files: true,
+            ..Default::default()
+        };
+        assert!(store.import(&capture, false).unwrap().needs_approval);
+        let res = store.import(&capture, true).unwrap();
+        assert_eq!(res.entries.len(), 2);
+        assert!(res.entries.iter().all(|e| e.groups.contains(&label.id)));
+        fs::write(&a, b"abcde").unwrap();
+        assert!(matches!(
+            store.import(&capture, true),
+            Err(VnCoreError::LimitExceeded(_))
+        ));
+        assert!(res.entries.iter().all(|e| store.get_entry(e.id).is_some()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn approved_import_respects_quota_and_applies_target_before_pruning() {
+        let root = temp_store_root("import-quota");
+        let (mut store, _) = make_test_store(
+            root.clone(),
+            ClipboardPolicy {
+                max_unpinned_bytes: 8,
+                approval_threshold_bytes: 4,
+                ..ClipboardPolicy::default()
+            },
+        );
+        let mut capture = ClipboardCapture {
+            text: "old".into(),
+            ..Default::default()
+        };
+        let old = store.import(&capture, true).unwrap().entry.unwrap();
+        capture.text = "oversized".into();
+        assert!(matches!(
+            store.import(&capture, true),
+            Err(VnCoreError::LimitExceeded(_))
+        ));
+        assert!(store.get_entry(old.id).is_some());
+        capture.target_category = Some("Pin".into());
+        assert!(store.import(&capture, false).unwrap().needs_approval);
+        let pinned = store.import(&capture, true).unwrap().entry.unwrap();
+        assert!(store.get_entry(pinned.id).unwrap().is_pinned);
+        assert!(store.get_entry(old.id).is_some());
+        capture.target_category = Some("Archive".into());
+        assert!(
+            store
+                .import(&capture, true)
+                .unwrap()
+                .entry
+                .unwrap()
+                .is_archived
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg_attr(miri, ignore)]
@@ -3812,6 +4233,56 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn svchost_capture(image_png: Option<Vec<u8>>, file_paths: Vec<String>) -> ClipboardCapture {
+        ClipboardCapture {
+            image_png,
+            file_paths,
+            source_app: "svchost".into(),
+            source_executable: r"C:\Windows\System32\svchost.exe".into(),
+            ..ClipboardCapture::default()
+        }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn svchost_screenshot_sanitizes_source_deduplicates_and_searches() {
+        let root = temp_store_root("svchost_shot");
+        let (mut store, clock) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let png = sample_2x1_png();
+        let first = store
+            .import(&svchost_capture(Some(png.clone()), Vec::new()), true)
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(first.title, "Screenshot");
+        assert!(first.source_app.is_empty() && first.source_executable.is_empty());
+        let shot_path = root.join("{11111111-2222-3333-4444-555555555555}.png");
+        fs::write(&shot_path, &png).unwrap();
+        clock.0.fetch_add(TICKS_PER_SECOND, Ordering::SeqCst);
+        let paths = vec![shot_path.to_string_lossy().into_owned()];
+        let dup = store
+            .import(&svchost_capture(None, paths), true)
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(dup.id, first.id);
+        assert_eq!(dup.source_app, "");
+        let mut count = |q: &str| {
+            let req = SearchPageRequest {
+                category: "All".into(),
+                query: q.into(),
+                now_ticks: clock.utc_ticks(),
+                ..SearchPageRequest::default()
+            };
+            store.search_page(&req).cards.len()
+        };
+        assert_eq!(
+            (count("screenshot"), count("host"), count("svchost")),
+            (1, 0, 0)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg_attr(miri, ignore)]
     #[test]
     fn reconcile_interrupted_moves_restores_staged_src_trash_on_reload() {
@@ -3859,6 +4330,84 @@ mod tests {
             .unwrap()
             .entry
             .unwrap()
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep both encryption passes on one history fixture"
+    )]
+    fn encrypt_existing_history_files_preserves_payloads_and_skips_ciphertext() {
+        let root = temp_store_root("history_encryption");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let entry = import_text_entry(&mut store, "local note", None);
+        let dir = store.entry_dir(entry.id, false);
+        let content = store.read_content(entry.id).unwrap();
+        for (name, bytes) in [
+            ("entry.json", serde_json::to_vec(&entry).unwrap()),
+            ("content.json", serde_json::to_vec(&content).unwrap()),
+            ("image.png", b"preview".to_vec()),
+            ("0.bin", b"attachment".to_vec()),
+            ("1.zip", b"folder".to_vec()),
+        ] {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let label = store.create_label("local label").unwrap();
+        store.set_history_encryption(true).unwrap();
+        store.set_category_order(vec![label.id.clone()]).unwrap();
+        for name in ["entry.json", "content.json"] {
+            assert!(fs::read(dir.join(name)).unwrap().starts_with(b"VNCLOG1"));
+        }
+        let key = store.optional_public_blob_key().unwrap().unwrap();
+        for (name, plain) in [
+            ("image.png", "preview"),
+            ("0.bin", "attachment"),
+            ("1.zip", "folder"),
+        ] {
+            let path = dir.join(name);
+            assert!(fs::read(&path).unwrap().starts_with(b"VNPBLOB1"));
+            let data = read_public_blob_to_vec(&path, Some(&key)).unwrap();
+            assert_eq!(data.as_slice(), plain.as_bytes());
+        }
+        for name in ["labels.json", "category-order.json"] {
+            assert!(fs::read(root.join(name)).unwrap().starts_with(b"VNPBLOB1"));
+        }
+        let prior = fs::read(dir.join("0.bin")).unwrap();
+        drop(store);
+        let (mut reopened, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        reopened.set_history_encryption(true).unwrap();
+        reopened.set_history_encryption(false).unwrap();
+        assert_eq!(fs::read(dir.join("0.bin")).unwrap(), prior);
+        assert_eq!(reopened.read_content(entry.id).unwrap(), content);
+        assert_eq!(reopened.labels()[0].name, "local label");
+        assert_eq!(reopened.category_order(), &[label.id]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn shortening_history_retention_preserves_pins_archives_and_private_items() {
+        let root = temp_store_root("history_retention");
+        let (mut store, clock) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let regular = import_text_entry(&mut store, "ordinary", None);
+        let pinned = import_text_entry(&mut store, "pinned", None);
+        let archived = import_text_entry(&mut store, "archived", None);
+        store.set_pinned(pinned.id, true).unwrap();
+        store.set_archived(archived.id, true).unwrap();
+        assert!(store.unlock_personal("123456", true).unwrap().succeeded());
+        let private = import_text_entry(&mut store, "private", Some("Personal"));
+        let later = clock.utc_ticks() + 2 * TICKS_PER_DAY;
+        assert_eq!(store.purge_expired_at(later).unwrap(), []);
+        store.set_policy(ClipboardPolicy {
+            retention_days: 1,
+            ..ClipboardPolicy::default()
+        });
+        assert_eq!(store.purge_expired_at(later).unwrap(), vec![regular.id]);
+        for id in [pinned.id, archived.id, private.id] {
+            assert!(store.get_entry(id).is_some());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg_attr(miri, ignore)]
@@ -3913,6 +4462,60 @@ mod tests {
         assert!(store.get_entry(archived.id).is_some());
         assert!(store.get_entry(personal.id).is_some());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn failed_batch_item_does_not_skip_later_entries() {
+        let root = temp_store_root("partial_batch");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let first = import_text_entry(&mut store, "first", None);
+        let last = import_text_entry(&mut store, "last", None);
+        let dir = store.entry_dir(first.id, false);
+        let record = dir.join("entry.json");
+        fs::remove_file(&record).unwrap();
+        fs::create_dir(&record).unwrap();
+        let ids = vec![first.id, last.id];
+        assert!(
+            store
+                .update_entries_batch(&BatchEntryUpdate {
+                    ids: ids.clone(),
+                    pinned: Some(true),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(!store.get_entry(first.id).unwrap().is_pinned);
+        assert!(store.get_entry(last.id).unwrap().is_pinned);
+        let blocked = dir.with_file_name(format!("delete-{}", first.id.to_n_string()));
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("busy"), b"x").unwrap();
+        let (deleted, result) = store.delete_batch_report(&ids, false);
+        assert!(result.is_err());
+        assert_eq!(deleted, [last.id]);
+        assert!(store.get_entry(first.id).is_some());
+        assert!(store.get_entry(last.id).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn unreadable_record_is_reported_and_retried_without_hiding_siblings() {
+        let root = temp_store_root("partial_history");
+        let (mut store, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        let a = import_text_entry(&mut store, "a", None);
+        let b = import_text_entry(&mut store, "b", None);
+        let file = store.entry_dir(a.id, false).join("entry.json");
+        let saved = fs::read(&file).unwrap();
+        fs::write(&file, b"{").unwrap();
+        drop(store);
+        let (mut reopened, _) = make_test_store(root.clone(), ClipboardPolicy::default());
+        assert!(reopened.get_entry(b.id).is_some());
+        assert!(reopened.retry_unreadable_entries().unwrap());
+        fs::write(&file, saved).unwrap();
+        assert!(!reopened.retry_unreadable_entries().unwrap());
+        assert!(reopened.get_entry(a.id).is_some());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg_attr(miri, ignore)]

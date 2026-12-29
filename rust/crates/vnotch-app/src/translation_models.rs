@@ -32,16 +32,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_locks_share_case_variants_but_isolate_different_models() -> Result<()> {
+        assert_eq!(model_lock("Models/Foo")?, model_lock("Models/foo")?);
+        assert_ne!(model_lock("Models/Foo")?, model_lock("Models/bar")?);
+        Ok(())
+    }
+
+    #[test]
     fn local_only_and_unknown_ids_cannot_start_a_download() {
         let mut data = NotchSettings {
             enable_local_only_mode: true,
             ..Default::default()
         };
-        assert!(Job::start(&data, Operation::Download, None).is_err());
+        assert!(Job::start(&data, Operation::Download, None, None).is_err());
         data.enable_local_only_mode = false;
         data.translation_model_id = "../other".into();
-        assert!(Job::start(&data, Operation::Download, None).is_err());
-        assert!(Job::start(&data, Operation::Remove, None).is_err());
+        assert!(Job::start(&data, Operation::Download, None, None).is_err());
+        assert!(Job::start(&data, Operation::Remove, None, None).is_err());
     }
 
     #[test]
@@ -96,8 +103,46 @@ mod tests {
         assert!(update_custom(&root, Custom::Import(source.clone(), PromptKind::General)).is_err());
         assert_eq!(std::fs::read(root.join(id).join("model.gguf"))?, fixture);
         assert_eq!(std::fs::read_dir(&root)?.count(), 1);
+        let spec = custom_spec(&root, id)?;
+        assert!(execute(Operation::Check, &spec, &Signal::default())?);
+        std::fs::remove_file(root.join(id).join("model.gguf"))?;
+        assert!(!execute(Operation::Check, &spec, &Signal::default())?);
         assert!(update_custom(&root, Custom::Remove(id.clone()))?.is_empty());
         assert!(source.exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn locked_model_asset_fails_removal_without_deleting_verified_marker() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("VNotch-LockedRem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let source = dir.join("Locked.gguf");
+        let mut fixture = [0_u8; 32];
+        fixture[..4].copy_from_slice(b"GGUF");
+        fixture[4] = 3;
+        fixture[8] = 1;
+        std::fs::write(&source, fixture)?;
+        let root = dir.join("Models");
+        let profiles = update_custom(&root, Custom::Import(source, PromptKind::General))?;
+        let (id, _) = profiles
+            .first_key_value()
+            .ok_or("missing custom model after import")?;
+        let model_dir = root.join(id);
+        let asset_path = model_dir.join("model.gguf");
+        let marker_path = model_dir.join("verified.txt");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&asset_path)?;
+        assert!(update_custom(&root, Custom::Remove(id.clone())).is_err());
+        assert!(asset_path.exists());
+        assert!(marker_path.exists());
+        drop(lock);
+        assert!(update_custom(&root, Custom::Remove(id.clone()))?.is_empty());
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -240,7 +285,7 @@ struct Signal {
 }
 
 pub struct Job {
-    pub id: &'static str,
+    pub id: String,
     pub operation: Operation,
     pub reply: Receiver<std::result::Result<bool, &'static str>>,
     signal: Arc<Signal>,
@@ -257,21 +302,48 @@ impl Job {
         data: &NotchSettings,
         operation: Operation,
         source: Option<String>,
+        unload: Option<backend::Unload>,
     ) -> Result<Self> {
         if operation == Operation::Download && data.enable_local_only_mode {
             return Err("translation.downloadBlocked".into());
         }
-        let model = selected(data).ok_or("translation.modelInvalid")?;
+        let model = selected(data);
+        if model.is_none() && operation != Operation::Check {
+            return Err("translation.modelInvalid".into());
+        }
+        let id = data.translation_model_id.clone();
+        let worker_id = id.clone();
         let root = crate::settings::profile_path()?.join("Models");
-        let mut spec = manifest(&root, model)?;
-        spec.source_folder = source;
+        let prepare = move || -> Result<ModelStoreFsRequest> {
+            let mut spec = match model {
+                Some(profile) => manifest(&root, profile)?,
+                None => custom_spec(&root, &worker_id)?,
+            };
+            spec.source_folder = source;
+            Ok(spec)
+        };
+        Self::spawn(id, operation, prepare, unload)
+    }
+
+    fn spawn(
+        id: String,
+        operation: Operation,
+        prepare: impl FnOnce() -> Result<ModelStoreFsRequest> + Send + 'static,
+        unload: Option<backend::Unload>,
+    ) -> Result<Self> {
         let signal = Arc::new(Signal::default());
         let worker = signal.clone();
         let (tx, reply) = bounded(1);
         std::thread::Builder::new()
             .name("translation-model".into())
             .spawn(move || {
-                let result = execute(operation, &spec, &worker).map_err(|error| {
+                let run = || -> Result<bool> {
+                    if let Some(ticket) = &unload {
+                        ticket.wait(std::time::Duration::from_secs(5))?;
+                    }
+                    execute(operation, &prepare()?, &worker)
+                };
+                let result = run().map_err(|error| {
                     if worker.stop.load(Ordering::Acquire) {
                         return "translation.downloadCancelled";
                     }
@@ -282,7 +354,7 @@ impl Job {
                 let _ = tx.send(result);
             })?;
         Ok(Self {
-            id: model.id,
+            id,
             operation,
             reply,
             signal,
@@ -302,30 +374,46 @@ fn error_key(error: &(dyn std::error::Error + 'static), operation: Operation) ->
     match error.downcast_ref::<VnCoreError>() {
         Some(VnCoreError::Unauthorized(_)) => "translation.modelAccessDenied",
         Some(VnCoreError::Translation(_)) => "translation.modelInvalid",
-        Some(VnCoreError::TimedOut(_)) => "translation.downloadTimeout",
+        Some(VnCoreError::TimedOut(_)) if operation == Operation::Download => {
+            "translation.downloadTimeout"
+        }
+        Some(VnCoreError::TimedOut(_)) => "translation.modelBusy",
         _ if operation == Operation::Download => "translation.downloadFailed",
         _ => "translation.modelIoFailed",
     }
 }
 
+const CUSTOM_CATALOG_LOCK: &str = r"Local\VNotchNativePreviewTranslationModels";
+
+fn model_lock(root: &str) -> Result<String> {
+    let id = Path::new(root)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("translation.modelInvalid")?;
+    Ok(format!(
+        r"Local\VNotchNativePreviewTranslationModels-{}",
+        id.to_ascii_lowercase()
+    ))
+}
+
 fn execute(operation: Operation, spec: &ModelStoreFsRequest, signal: &Signal) -> Result<bool> {
-    // Multiple previews can share a profile. Never interleave writes to a .part file.
-    let _guard =
-        Win32CrossProcessLock.acquire("Local\\VNotchNativePreviewTranslationModels", 5000)?;
+    let _guard = Win32CrossProcessLock.acquire(&model_lock(&spec.root)?, 5000)?;
     if signal.stop.load(Ordering::Acquire) {
         return Err("Cancelled".into());
     }
     match operation {
         Operation::Check => {
-            if !run_model_store_fs_op(0, spec)? {
-                return Ok(false);
-            }
-            return Ok(run_model_store_fs_op(1, spec)?);
+            let installed = run_model_store_fs_op(0, spec)?;
+            return Ok(installed && run_model_store_fs_op(1, spec)?);
         }
         Operation::Import => {
             run_model_store_fs_op(2, spec)?;
         }
         Operation::Remove => {
+            let _catalog = spec
+                .is_custom
+                .then(|| Win32CrossProcessLock.acquire(CUSTOM_CATALOG_LOCK, 5000))
+                .transpose()?;
             run_model_store_fs_op(3, spec)?;
         }
         Operation::Download => download(spec, signal)?,
@@ -378,31 +466,43 @@ pub type CustomList = std::collections::BTreeMap<String, CustomManifest>;
 
 pub fn custom_models(
     operation: Custom,
+    unload: Option<backend::Unload>,
 ) -> Result<Receiver<std::result::Result<CustomList, &'static str>>> {
     let root = crate::settings::profile_path()?.join("Models");
     let (tx, rx) = bounded(1);
     std::thread::Builder::new()
         .name("translation-custom".into())
         .spawn(move || {
-            let result = update_custom(&root, operation).map_err(|_| "translation.customInvalid");
+            let is_remove = matches!(operation, Custom::Remove(_));
+            let ready = unload.as_ref().map_or(Ok(()), |ticket| {
+                ticket.wait(std::time::Duration::from_secs(5))
+            });
+            let result = ready
+                .and_then(|()| update_custom(&root, operation))
+                .map_err(|err| {
+                    if is_remove {
+                        error_key(&*err, Operation::Remove)
+                    } else {
+                        "translation.customInvalid"
+                    }
+                });
             let _ = tx.send(result);
         })?;
     Ok(rx)
 }
 
 fn update_custom(root: &Path, operation: Custom) -> Result<CustomList> {
-    let _guard =
-        Win32CrossProcessLock.acquire("Local\\VNotchNativePreviewTranslationModels", 5000)?;
     match operation {
         Custom::List => {}
         Custom::Remove(id) => {
             let spec = custom_spec(root, &id)?;
-            run_model_store_fs_op(3, &spec)?;
+            execute(Operation::Remove, &spec, &Signal::default())?;
         }
         Custom::Import(path, kind) => {
             stage_custom(root, &path, kind)?;
         }
     }
+    let _catalog = Win32CrossProcessLock.acquire(CUSTOM_CATALOG_LOCK, 5000)?;
     Ok(Registry::installed(root))
 }
 
@@ -426,6 +526,12 @@ fn import_verified(root: &Path, staging: &Path, path: &Path, kind: PromptKind) -
     Registry::install(staging, profile.model_id.clone(), metadata)
         .map_err(|_| "translation.modelIoFailed")?;
     run_model_store_fs_op(1, &custom_spec(staging, &profile.model_id)?)?;
+    let lock = model_lock(destination.to_str().ok_or("translation.modelInvalid")?)?;
+    let _guard = Win32CrossProcessLock.acquire(&lock, 5000)?;
+    if destination.try_exists()? {
+        return Err("translation.customInvalid".into());
+    }
+    let _catalog = Win32CrossProcessLock.acquire(CUSTOM_CATALOG_LOCK, 5000)?;
     std::fs::rename(staging.join(profile.model_id), destination)?;
     Ok(())
 }

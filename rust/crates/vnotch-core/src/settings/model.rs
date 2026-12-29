@@ -14,6 +14,7 @@ where
 }
 
 use super::base64::{protect_string, unprotect_string};
+use crate::clipboard::model::DEFAULT_RETENTION_DAYS;
 use crate::error::VnCoreError;
 use crate::seam::SecretProtector;
 
@@ -318,6 +319,10 @@ pub struct NotchSettings {
     pub hide_camera: bool,
     /// Auto-delete sensitive clipboard entries.
     pub clipboard_auto_delete_sensitive: bool,
+    /// Encrypt legacy clipboard files and local label metadata.
+    pub clipboard_encrypt_history_files: bool,
+    /// Maximum age of ordinary clipboard entries in days.
+    pub clipboard_retention_days: i32,
     /// Capture text clipboard changes.
     pub clipboard_capture_text: bool,
     /// Capture image clipboard changes.
@@ -510,12 +515,12 @@ pub struct NotchSettings {
     /// `DeepSeek` model override.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub spotlight_deep_seek_model: String,
-    /// Spotify lyrics overlay toggle.
+    /// Shared lyrics overlay toggle for Spotify, TIDAL and `YouTube Music`.
     pub enable_spotify_lyrics: bool,
     /// Comma-separated lyrics provider priority order.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub lyrics_provider_priority: String,
-    /// Spotify Canvas video background toggle.
+    /// Spotify Canvas video background toggle for Spotify, TIDAL and `YouTube Music`.
     pub enable_spotify_canvas: bool,
     /// Spotify Canvas consent acknowledgement version.
     pub spotify_canvas_consent_version: i32,
@@ -676,6 +681,8 @@ impl Default for NotchSettings {
             monitor_device_id: String::new(),
             hide_camera: false,
             clipboard_auto_delete_sensitive: false,
+            clipboard_encrypt_history_files: false,
+            clipboard_retention_days: DEFAULT_RETENTION_DAYS,
             clipboard_capture_text: true,
             clipboard_capture_images: true,
             clipboard_capture_files: true,
@@ -936,6 +943,11 @@ impl NotchSettings {
         self.height = self.height.clamp(1, 8192);
         self.corner_radius = self.corner_radius.clamp(0, 4096);
         self.clipboard_capture_delay = self.clipboard_capture_delay.clamp(100, 2000);
+        // A missing or invalid duration must not cause immediate deletion.
+        self.clipboard_retention_days = match self.clipboard_retention_days {
+            ..=0 => DEFAULT_RETENTION_DAYS,
+            days => days.min(90),
+        };
         self.clamp_translation_bounds();
         self.ai_usage_bar_height = self.ai_usage_bar_height.clamp(3, 10);
         self.ai_usage_motion_intensity = self.ai_usage_motion_intensity.clamp(0, 100);
@@ -1056,6 +1068,8 @@ impl NotchSettings {
 
     fn clip_trans_scalars_eq(&self, o: &Self) -> bool {
         self.clipboard_auto_delete_sensitive == o.clipboard_auto_delete_sensitive
+            && self.clipboard_encrypt_history_files == o.clipboard_encrypt_history_files
+            && self.clipboard_retention_days == o.clipboard_retention_days
             && self.clipboard_capture_text == o.clipboard_capture_text
             && self.clipboard_capture_images == o.clipboard_capture_images
             && self.clipboard_capture_files == o.clipboard_capture_files
@@ -1453,6 +1467,18 @@ mod tests {
 
         fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, VnCoreError> {
             Ok(ciphertext.iter().map(|b| b ^ 0x5A).collect())
+        }
+    }
+
+    #[test]
+    fn clipboard_retention_defaults_and_bounds() {
+        let mut settings = NotchSettings::from_plain_json_str("{}").unwrap();
+        assert_eq!(settings.clipboard_retention_days, 30);
+        assert!(!settings.clipboard_encrypt_history_files);
+        for (input, expected) in [(-1, 30), (0, 30), (1, 1), (14, 14), (999, 90)] {
+            settings.clipboard_retention_days = input;
+            settings.apply_property_constraints();
+            assert_eq!(settings.clipboard_retention_days, expected);
         }
     }
 

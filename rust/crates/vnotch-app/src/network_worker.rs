@@ -313,41 +313,48 @@ mod tests {
     }
 
     #[test]
-    fn cancel_sets_stopped_retains_one_bounded_arc_on_failure_and_late_callbacks_noop() {
-        let (tx, rx) = unbounded();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let ok_ctx = Arc::new(WatchContext {
-            stopped: Arc::clone(&stopped),
-            sender: tx.clone(),
-        });
-        let mut ok_handles = vec![
-            ("address", std::ptr::without_provenance_mut(1)),
-            ("interface", std::ptr::without_provenance_mut(2)),
-        ];
-        cancel_registrations(&mut ok_handles, &ok_ctx, |_| 0);
-        assert!(stopped.load(Ordering::Acquire));
-        assert_eq!(Arc::strong_count(&ok_ctx), 1);
+    fn failed_unregister_keeps_only_the_registration_for_retry() {
+        let mut registrations = vec![("address", 3), ("interface", 4)];
+        cancel_registrations(
+            &mut registrations,
+            |handle| if handle.addr() == 3 { 5 } else { 0 },
+        );
+        assert_eq!(registrations, [("address", 3)]);
+        cancel_registrations(&mut registrations, |_| 0);
+        assert!(registrations.is_empty());
+    }
 
-        let fail_stopped = Arc::new(AtomicBool::new(false));
-        let fail_ctx = Arc::new(WatchContext {
-            stopped: Arc::clone(&fail_stopped),
-            sender: tx,
-        });
-        let ptr = Arc::as_ptr(&fail_ctx).cast::<c_void>();
-        let mut fail_handles = vec![
-            ("address", std::ptr::without_provenance_mut(3)),
-            ("interface", std::ptr::without_provenance_mut(4)),
-        ];
-        cancel_registrations(&mut fail_handles, &fail_ctx, |_| 5);
-        assert!(fail_stopped.load(Ordering::Acquire));
-        // Both handles failed to cancel, yet only a single Arc clone is retained.
-        assert_eq!(Arc::strong_count(&fail_ctx), 2);
-        // SAFETY: `fail_ctx` remains alive; late callback must no-op because `stopped` is true.
-        unsafe { enqueue_change(ptr, NetworkSignal::Address) };
-        assert!(rx.try_recv().is_err());
-        // Reclaim the deliberately leaked test refcount so leak detectors stay clean.
-        // SAFETY: Matches the single `mem::forget(Arc::clone(&fail_ctx))` above.
-        unsafe { Arc::decrement_strong_count(Arc::as_ptr(&fail_ctx)) };
+    #[test]
+    fn concurrent_non_airplane_changes_emit_all_completions() {
+        let (tx, rx) = unbounded();
+        let events = EventQueue::new(16, 0, WM_VNOTCH_WAKE);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let first = Action::Request {
+            code: net::NET_ACTION_FLUSH_DNS,
+            argument: String::new(),
+            delay_ms: 50,
+        };
+        let second = Action::Request {
+            code: net::NET_ACTION_RENEW_DHCP,
+            argument: String::new(),
+            delay_ms: 50,
+        };
+        tx.send(Command::Change(1, first.clone())).unwrap();
+        tx.send(Command::Change(1, second.clone())).unwrap();
+        let mut state = WorkerState::default();
+        let step = state.drain_pending((&rx, &stopped), None, &mut |_| (true, 50));
+        assert!(matches!(step, Step::Query));
+        publish_snapshot(&mut state, &events, Snapshot::default());
+        let mut drained = Vec::new();
+        events.drain_into(&mut drained, 16);
+        let completed: Vec<Action> = drained
+            .into_iter()
+            .filter_map(|update| match update {
+                Update::Completed(1, action, true) => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, vec![first, second]);
     }
 }
 
@@ -494,94 +501,89 @@ struct WatchContext {
     sender: Sender<Command>,
 }
 
-struct NetworkWatch {
-    context: Arc<WatchContext>,
-    handles: Vec<(&'static str, HANDLE)>,
-}
+// IP Helper callbacks never receive a pointer to a worker. Failed unregisters
+// stay in the two process-wide slots and are reused until the next teardown.
+static WATCHERS: parking_lot::Mutex<Vec<Arc<WatchContext>>> = parking_lot::Mutex::new(Vec::new());
+static REGISTRATIONS: parking_lot::Mutex<Vec<(&'static str, usize)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+struct NetworkWatch(Arc<WatchContext>);
 
 impl NetworkWatch {
-    fn record_handle(&mut self, name: &'static str, status: u32, handle: HANDLE) {
-        if status == 0 && !handle.is_null() {
-            self.handles.push((name, handle));
-        } else {
-            report(format_args!("Network {name} notifications: {status}"));
+    fn subscribe(sender: Sender<Command>, stopped: Arc<AtomicBool>) -> Self {
+        let context = Arc::new(WatchContext { stopped, sender });
+        let mut registrations = REGISTRATIONS.lock();
+        WATCHERS.lock().push(Arc::clone(&context));
+        for name in ["address", "interface"] {
+            if registrations.iter().any(|(kind, _)| *kind == name) {
+                continue;
+            }
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: The callbacks are static and ignore CallerContext. The output is writable.
+            let status = unsafe {
+                if name == "address" {
+                    NotifyUnicastIpAddressChange(
+                        AF_UNSPEC,
+                        Some(address_changed),
+                        std::ptr::null(),
+                        false,
+                        &raw mut handle,
+                    )
+                } else {
+                    NotifyIpInterfaceChange(
+                        AF_UNSPEC,
+                        Some(interface_changed),
+                        std::ptr::null(),
+                        false,
+                        &raw mut handle,
+                    )
+                }
+            };
+            if status == 0 && !handle.is_null() {
+                registrations.push((name, handle.expose_provenance()));
+            } else {
+                report(format_args!("Network {name} notifications: {status}"));
+            }
         }
-    }
-
-    fn subscribe(tx: Sender<Command>, stopped: Arc<AtomicBool>) -> Self {
-        let mut watch = Self {
-            context: Arc::new(WatchContext {
-                stopped,
-                sender: tx,
-            }),
-            handles: Vec::new(),
-        };
-        let context = Arc::as_ptr(&watch.context).cast::<c_void>();
-        let (mut addresses, mut interfaces) = (std::ptr::null_mut(), std::ptr::null_mut());
-        // SAFETY: `watch.context` stays at a stable heap address until all callbacks are
-        // unregistered (or retained once on cancel failure). Only the worker thread cancels.
-        let (addr_status, iface_status) = unsafe {
-            (
-                NotifyUnicastIpAddressChange(
-                    AF_UNSPEC,
-                    Some(address_changed),
-                    context,
-                    false,
-                    &raw mut addresses,
-                ),
-                NotifyIpInterfaceChange(
-                    AF_UNSPEC,
-                    Some(interface_changed),
-                    context,
-                    false,
-                    &raw mut interfaces,
-                ),
-            )
-        };
-        watch.record_handle("address", addr_status, addresses);
-        watch.record_handle("interface", iface_status, interfaces);
-        watch
+        Self(context)
     }
 }
 
-fn cancel_registrations<F>(
-    handles: &mut Vec<(&'static str, HANDLE)>,
-    context: &Arc<WatchContext>,
-    mut cancel: F,
-) where
-    F: FnMut(HANDLE) -> u32,
-{
-    // Mark stopped before cancelling so in-flight or post-failure callbacks no-op immediately.
-    context.stopped.store(true, Ordering::Release);
-    let mut retain_context = false;
-    for (name, handle) in handles.drain(..) {
-        let status = cancel(handle);
+fn cancel_registrations(
+    handles: &mut Vec<(&'static str, usize)>,
+    mut cancel: impl FnMut(HANDLE) -> u32,
+) {
+    handles.retain(|&(name, handle)| {
+        let status = cancel(std::ptr::with_exposed_provenance_mut(handle));
         if status != 0 {
-            retain_context = true;
             report(format_args!(
                 "Cancel network {name} notifications failed: {status}"
             ));
         }
-    }
-    if retain_context {
-        // Tradeoff: if Windows fails to unregister a callback, it can still dereference
-        // `CallerContext` later. Leaking one `Arc<WatchContext>` per failed watch teardown
-        // is strictly bounded (~48 B) and prevents UAF/double-free; `stopped` makes late calls no-op.
-        std::mem::forget(Arc::clone(context));
-    }
+        status != 0
+    });
 }
 
 impl Drop for NetworkWatch {
     fn drop(&mut self) {
-        cancel_registrations(&mut self.handles, &self.context, |handle| {
-            // SAFETY: Each handle belongs to one live registration; called on the worker thread.
+        self.0.stopped.store(true, Ordering::Release);
+        let mut registrations = REGISTRATIONS.lock();
+        {
+            let mut watchers = WATCHERS.lock();
+            watchers.retain(|ctx| !Arc::ptr_eq(ctx, &self.0));
+            if !watchers.is_empty() {
+                return;
+            }
+        }
+        cancel_registrations(&mut registrations, |handle| {
+            // SAFETY: Only the last watcher cancels, outside the callback lock.
             unsafe { CancelMibChangeNotify2(handle) }
         });
     }
 }
 
 unsafe extern "system" fn address_changed(
-    context: *const c_void,
+    _context: *const c_void,
     row: *const MIB_UNICASTIPADDRESS_ROW,
     notification_type: MIB_NOTIFICATION_TYPE,
 ) {
@@ -595,12 +597,11 @@ unsafe extern "system" fn address_changed(
             return;
         }
     }
-    // SAFETY: `NetworkWatch` keeps `WatchContext` valid while this registration can fire.
-    unsafe { enqueue_change(context, NetworkSignal::Address) };
+    enqueue_change(NetworkSignal::Address);
 }
 
 unsafe extern "system" fn interface_changed(
-    context: *const c_void,
+    _context: *const c_void,
     row: *const MIB_IPINTERFACE_ROW,
     notification_type: MIB_NOTIFICATION_TYPE,
 ) {
@@ -626,24 +627,18 @@ unsafe extern "system" fn interface_changed(
     if notice.is_some_and(|n| luid_if_type(n.luid) == IF_TYPE_SOFTWARE_LOOPBACK) {
         return;
     }
-    // SAFETY: `NetworkWatch` keeps `WatchContext` valid while this registration can fire.
-    unsafe { enqueue_change(context, NetworkSignal::Interface(notice)) };
+    enqueue_change(NetworkSignal::Interface(notice));
 }
 
-unsafe fn enqueue_change(context: *const c_void, signal: NetworkSignal) {
-    if context.is_null() {
-        return;
-    }
+fn enqueue_change(signal: NetworkSignal) {
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: `NetworkWatch` owns `WatchContext` until cancellation completes or retains it.
-        let watch = unsafe { &*context.cast::<WatchContext>() };
-        if watch.stopped.load(Ordering::Acquire) {
-            return;
+        for watch in WATCHERS.lock().iter() {
+            if !watch.stopped.load(Ordering::Acquire) {
+                let _ = watch
+                    .sender
+                    .send(Command::NetworkChanged(Instant::now(), signal));
+            }
         }
-        // A disconnected receiver means the worker is shutting down.
-        let _ = watch
-            .sender
-            .send(Command::NetworkChanged(Instant::now(), signal));
     });
 }
 
@@ -747,7 +742,7 @@ struct WorkerState {
     open: bool,
     revision: u64,
     previous: Option<Snapshot>,
-    completed: Option<Update>,
+    completed: Vec<Update>,
     deadlines: Vec<Refresh>,
     refresh: NetworkRefresh,
     tracker: InterfaceTracker,
@@ -798,8 +793,8 @@ impl WorkerState {
         let airplane = matches!(action, Action::Airplane(_));
         let mut completion = Some(Update::Completed(owner, action, success));
         // ToggleAirplaneModeAsync keeps its row disabled for the full 450 ms.
-        if !airplane {
-            self.completed = completion.take();
+        if !airplane && let Some(done) = completion.take() {
+            self.completed.push(done);
         }
         self.deadlines.push(Refresh { at, completion });
     }
@@ -889,14 +884,14 @@ fn publish_snapshot(state: &mut WorkerState, events: &EventQueue<Update>, mut da
         full.update_header(data);
         data = full;
     }
-    if state.previous.as_ref() != Some(&data) || state.completed.is_some() {
+    if state.previous.as_ref() != Some(&data) || !state.completed.is_empty() {
         send(
             events,
             Update::Status(state.revision, Box::new(data.clone())),
         );
         state.previous = Some(data);
     }
-    if let Some(update) = state.completed.take() {
+    for update in state.completed.drain(..) {
         send(events, update);
     }
 }

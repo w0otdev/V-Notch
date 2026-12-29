@@ -18,8 +18,8 @@ use vnotch_core::clipboard::store::SearchPageRequest;
 use vnotch_core::clipboard::tray_ui::{
     CategoryGapInput, CategoryGhostInput, ScrollStepInput, category_drop_speed,
     category_overscroll, compute_category_gap_x, compute_category_preview_shift,
-    eval_category_ghost, match_tray_icon_extension, match_tray_icon_source, resolve_category_move,
-    step_cards_frame, step_category_frame,
+    eval_category_ghost, match_tray_icon_extension, resolve_category_move,
+    resolve_entry_source_icon, step_cards_frame, step_category_frame,
 };
 use vnotch_core::clipboard::vault::PASSCODE_LENGTH;
 use vnotch_core::clipboard::{
@@ -241,6 +241,41 @@ mod tests {
             }),
             60 * 1024 * 1024,
         )
+    }
+
+    #[test]
+    fn newer_refresh_keeps_earlier_approval_and_partial_import_feedback() {
+        let mut tray = Tray::default();
+        let older = tray.request(Command::Refresh).version;
+        let latest = tray.request(Command::Refresh).version;
+        for feedback in [
+            Feedback::Approval(approval("one")),
+            Feedback::PartialImport(2, 1),
+        ] {
+            tray.receive(
+                Reply {
+                    version: older,
+                    data: None,
+                    feedback,
+                },
+                1.0,
+            );
+        }
+        assert!(tray.pending);
+        assert_eq!(tray.partial_counts, (2, 1));
+        tray.receive(
+            Reply {
+                version: latest,
+                data: None,
+                feedback: Feedback::None,
+            },
+            2.0,
+        );
+        tray.show_approval();
+        assert!(matches!(
+            tray.character('\r'),
+            Some(Command::Import(_, true))
+        ));
     }
 
     #[test]
@@ -683,6 +718,31 @@ mod tests {
         assert!(tray.step(260.0, 920.0));
         assert!(!tray.animating());
         assert!((tray.source_icon(&tray.data.page.cards[1].entry).unwrap().1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn icon_hydration_skips_svchost_and_screenshots() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut tray = Tray::default();
+        let mut shot = ClipboardSearchCard::default();
+        shot.entry.id = EntryId([1; 16]);
+        shot.entry.kind = ClipboardKind::Image;
+        shot.entry.source_app = "svchost".into();
+        shot.entry.source_executable = r"C:\Windows\System32\svchost.exe".into();
+        let mut text = ClipboardSearchCard::default();
+        text.entry.id = EntryId([2; 16]);
+        text.entry.kind = ClipboardKind::Text;
+        text.entry.source_app = "svchost".into();
+        text.entry.source_executable = r"C:\Windows\System32\svchost.exe".into();
+        let mut custom = ClipboardSearchCard::default();
+        custom.entry.id = EntryId([3; 16]);
+        custom.entry.source_app = "CustomApp".into();
+        custom.entry.source_executable = r"C:\Apps\custom.exe".into();
+        tray.data.page.cards.extend([shot, text, custom]);
+        tray.sync_icons(&tx);
+        let req = rx.try_recv().unwrap();
+        assert!(matches!(&req, IconRequest::App { path, .. } if path == r"C:\Apps\custom.exe"));
+        assert!(rx.try_recv().is_err());
     }
 
     fn test_image_card(id: u8) -> ClipboardSearchCard {
@@ -4244,6 +4304,7 @@ pub struct Tray {
     pub categories: Scroll,
     pub cards: Scroll,
     pub status: Option<(&'static str, f64)>,
+    pub partial_counts: (i32, i32),
     pub pending: bool,
     sync: TraySync,
     anchor: Option<usize>,
@@ -4280,6 +4341,7 @@ impl Default for Tray {
             categories: Scroll::default(),
             cards: Scroll::default(),
             status: None,
+            partial_counts: (0, 0),
             pending: false,
             sync: TraySync::default(),
             anchor: None,
@@ -4540,7 +4602,7 @@ impl Tray {
                 continue;
             }
             let exe = entry.source_executable.trim();
-            if !exe.is_empty() && match_tray_icon_source(&entry.source_app, exe).is_none() {
+            if !exe.is_empty() && resolve_entry_source_icon(entry).is_none() {
                 apps.push(exe.to_owned());
             }
             if entry.kind == ClipboardKind::File
@@ -4594,7 +4656,8 @@ impl Tray {
     }
 
     pub fn source_icon(&self, entry: &ClipboardEntry) -> Option<(&RgbaImage, f64)> {
-        if entry.is_personal && !self.data.unlocked {
+        if (entry.is_personal && !self.data.unlocked) || resolve_entry_source_icon(entry).is_some()
+        {
             return None;
         }
         let key = entry.source_executable.trim().to_ascii_lowercase();
@@ -4605,7 +4668,8 @@ impl Tray {
     }
 
     pub fn source_icon_rev(&self, entry: &ClipboardEntry) -> u64 {
-        if entry.is_personal && !self.data.unlocked {
+        if (entry.is_personal && !self.data.unlocked) || resolve_entry_source_icon(entry).is_some()
+        {
             return 0;
         }
         let key = entry.source_executable.trim().to_ascii_lowercase();
@@ -4722,6 +4786,11 @@ impl Tray {
         }
     }
 
+    pub fn partial_import(&mut self, saved: i32, failed: i32, now: f64) {
+        self.partial_counts = (saved, failed);
+        self.message("clipboard.partialImport", now);
+    }
+
     pub fn message(&mut self, key: &'static str, now: f64) {
         let hold = if self.motion_mode == MotionMode::Reduced {
             2000.0
@@ -4812,6 +4881,16 @@ impl Tray {
 
     pub fn receive(&mut self, reply: Reply, now: f64) -> Option<Payload> {
         if reply.version != self.sync.version {
+            // These outcomes belong to completed commands, independent of the search snapshot.
+            if matches!(
+                reply.feedback,
+                Feedback::Approval(_)
+                    | Feedback::Message(_)
+                    | Feedback::PartialImport(..)
+                    | Feedback::DropImported
+            ) {
+                self.apply_feedback(reply.feedback, now);
+            }
             return None;
         }
         self.pending = false;
@@ -4850,6 +4929,7 @@ impl Tray {
         match feedback {
             Feedback::None => {}
             Feedback::Message(key) => self.message(key, now),
+            Feedback::PartialImport(saved, failed) => self.partial_import(saved, failed, now),
             Feedback::Copy(payload) => {
                 return (self.sync.refresh != Refresh::Query).then_some(payload);
             }
@@ -6230,6 +6310,17 @@ impl Tray {
         self.motion.menu.surface_pose()
     }
 
+    fn wheel_axis(&self, y: f64, category_width: f64) -> (ScrollAxis, f64) {
+        if y < 76.0 {
+            (
+                ScrollAxis::Category,
+                (category_width - self.width + 40.0).max(0.0),
+            )
+        } else {
+            (ScrollAxis::Cards, self.card_limit().max(0.0))
+        }
+    }
+
     pub fn scroll_clamped(&mut self, (y, delta): (f64, f64), category_width: f64, now: f64) {
         if let Overlay::Details(_) = self.overlay {
             self.scroll_details(delta);
@@ -6241,15 +6332,12 @@ impl Tray {
         self.held = None;
         self.held_action = None;
         let reduced = self.reduced_motion();
-        if y < 76.0 {
-            let limit = (category_width - self.width + 40.0).max(0.0);
-            self.categories
-                .by_clamped((delta, limit), (ScrollAxis::Category, now), reduced);
-        } else {
-            let limit = self.card_limit().max(0.0);
-            self.cards
-                .by_clamped((delta, limit), (ScrollAxis::Cards, now), reduced);
-        }
+        let (axis, limit) = self.wheel_axis(y, category_width);
+        let scroll = match axis {
+            ScrollAxis::Category => &mut self.categories,
+            ScrollAxis::Cards => &mut self.cards,
+        };
+        scroll.by_clamped((delta, limit), (axis, now), reduced);
     }
 
     pub fn lock_pose(&self) -> LockPose {

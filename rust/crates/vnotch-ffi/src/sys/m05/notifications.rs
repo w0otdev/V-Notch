@@ -123,25 +123,49 @@ impl NotificationInner {
         }
     }
 
-    fn ensure_winrt_listener(&self) -> Option<UserNotificationListener> {
+    async fn ensure_winrt_listener(&self) -> Option<UserNotificationListener> {
         let listener = UserNotificationListener::Current().ok()?;
-        if !self.access_requested.swap(true, Ordering::AcqRel) {
-            let _ = listener.RequestAccessAsync().and_then(|op| op.join());
+        if !self.access_requested.load(Ordering::Acquire) {
+            let op = listener.RequestAccessAsync().ok()?;
+            if await_notification(op.clone(), || {
+                let _ = op.Cancel();
+            })
+            .await?
+            .is_err()
+            {
+                return None;
+            }
+            self.access_requested.store(true, Ordering::Release);
         }
         (listener.GetAccessStatus() == Ok(UserNotificationListenerAccessStatus::Allowed))
             .then_some(listener)
     }
 
-    fn poll_winrt_notifications(&self) {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Hold the poll permit through notification publication"
+    )]
+    async fn poll_winrt_notifications(&self) {
+        static POLL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let Ok(_permit) = POLL.try_acquire() else {
+            return;
+        };
+        if crate::sys::webcam::devices::WinRtMtaGuard::ensure_thread().is_err() {
+            return;
+        }
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        let Some(listener) = self.ensure_winrt_listener() else {
+        let Some(listener) = self.ensure_winrt_listener().await else {
             return;
         };
-        let Ok(list) = listener
-            .GetNotificationsAsync(NotificationKinds::Toast)
-            .and_then(|op| op.join())
+        let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) else {
+            return;
+        };
+        let Some(Ok(list)) = await_notification(op.clone(), || {
+            let _ = op.Cancel();
+        })
+        .await
         else {
             return;
         };
@@ -218,7 +242,7 @@ impl NotificationMonitorHost {
                 access_requested: AtomicBool::new(false),
                 ring: Mutex::new(SeenNotificationRing::new()),
                 scratch: Mutex::new(NotificationEvalScratch::default()),
-                recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+                recent: Mutex::new(VecDeque::new()),
                 events: acquire_m05_session_queue(session),
                 wake: Arc::new(Notify::new()),
             }),
@@ -260,7 +284,9 @@ impl NotificationMonitorHost {
     pub fn reset_state(&self) {
         self.inner.seeded.store(false, Ordering::Release);
         self.inner.ring.lock().reset();
-        self.inner.recent.lock().clear();
+        let mut recent = self.inner.recent.lock();
+        recent.clear();
+        recent.shrink_to_fit();
     }
 
     /// Seeds an already-seen OS toast notification ID.
@@ -278,7 +304,11 @@ impl NotificationMonitorHost {
 
     /// Polls WinRT `UserNotificationListener` if access is allowed and seeds/ingests toasts.
     pub fn poll_winrt_notifications(&self) {
-        self.inner.poll_winrt_notifications();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.wake.notify_one();
+        } else if let Ok(rt) = shared_runtime() {
+            rt.block_on(self.inner.poll_winrt_notifications());
+        }
     }
 
     /// Schedules a cancel-safe background `1100 ms` `UserNotificationListener` poll loop.
@@ -368,11 +398,27 @@ async fn poll_winrt_if_enabled(inner: &Arc<NotificationInner>) {
     if !inner.enabled.load(Ordering::Acquire) {
         return;
     }
-    let inner_clone = Arc::clone(inner);
-    let _ = tokio::task::spawn_blocking(move || {
-        inner_clone.poll_winrt_notifications();
-    })
-    .await;
+    inner.poll_winrt_notifications().await;
+}
+
+async fn await_notification<F: std::future::IntoFuture>(
+    operation: F,
+    cancel: impl FnOnce(),
+) -> Option<F::Output> {
+    struct CancelOnDrop<C: FnOnce()>(Option<C>);
+    impl<C: FnOnce()> Drop for CancelOnDrop<C> {
+        fn drop(&mut self) {
+            if let Some(cancel) = self.0.take() {
+                cancel();
+            }
+        }
+    }
+    let mut guard = CancelOnDrop(Some(cancel));
+    let result = tokio::time::timeout(Duration::from_secs(10), operation)
+        .await
+        .ok()?;
+    guard.0 = None;
+    Some(result)
 }
 
 struct WinRtToastData {
@@ -569,21 +615,24 @@ fn query_process_exe_basename(pid: u32) -> String {
         .to_owned()
 }
 
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn matches_app_window(title: &str, exe: &str, app_id: &str, app_name: &str) -> bool {
     if !app_name.is_empty()
         && ((!exe.is_empty() && exe.eq_ignore_ascii_case(app_name))
-            || (!title.is_empty()
-                && title
-                    .to_ascii_lowercase()
-                    .contains(&app_name.to_ascii_lowercase())))
+            || (!title.is_empty() && contains_ascii_icase(title, app_name)))
     {
         return true;
     }
-    !app_id.is_empty()
-        && !exe.is_empty()
-        && app_id
-            .to_ascii_lowercase()
-            .contains(&exe.to_ascii_lowercase())
+    !app_id.is_empty() && !exe.is_empty() && contains_ascii_icase(app_id, exe)
 }
 
 fn foreground_window(hwnd: HWND) -> bool {
@@ -672,6 +721,24 @@ fn try_read_aumid_logo(aumid: &str) -> Option<Vec<u8>> {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_in_flight_poll_requests_cancel() {
+        let cancelled = AtomicBool::new(false);
+        {
+            let mut op = std::pin::pin!(await_notification(std::future::pending::<()>(), || {
+                cancelled.store(true, Ordering::Release);
+            },));
+            shared_runtime().unwrap().block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = &mut op => panic!("unexpected completion"),
+                    () = std::future::ready(()) => {}
+                }
+            });
+        }
+        assert!(cancelled.load(Ordering::Acquire));
+    }
 
     #[test]
     fn disabled_monitor_releases_the_worker_and_stays_idle() -> Result<(), vnotch_core::VnCoreError>

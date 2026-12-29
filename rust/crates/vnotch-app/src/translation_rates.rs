@@ -39,9 +39,44 @@ fn local_dollar() -> String {
     }
 }
 
+fn target_currency<'a>(work: &'a Work, answer: &Answer) -> &'a str {
+    let raw = match work.input.currencies.as_ref() {
+        Some((_, to)) => to.as_str(),
+        None => work.settings.translation_target_currency.as_str(),
+    };
+    if raw == "auto" {
+        tr::currency_for_language(&answer.target).unwrap_or("")
+    } else {
+        raw
+    }
+}
+
+fn build_conversion_answer(
+    answer: &Answer,
+    request: RateRequest,
+    reply: tr::currency_rates::RateReply,
+    (amount, language, assumed): (String, &str, bool),
+) -> Answer {
+    let mut result = answer.clone();
+    result.text = format!(
+        "{}{} {}",
+        if reply.rate.is_some() { "≈ " } else { "" },
+        display_amount(&amount, &request.target, language),
+        request.target
+    );
+    result.conversion = Some(Conversion {
+        amount,
+        source: request.source,
+        target: request.target,
+        rate: reply.rate,
+        cached: reply.cached,
+        assumed,
+    });
+    result
+}
+
 impl Rates {
     fn selected(work: &Work, answer: &Answer) -> Result<Option<(tr::ParsedSelectedPrice, String)>> {
-        let settings = &work.settings;
         let source = &answer.source;
         let region = local_dollar();
         let text = &answer.text;
@@ -49,15 +84,7 @@ impl Rates {
             return Err("translation.currencyAmbiguous".into());
         }
         let overrides = work.input.currencies.as_ref();
-        let target = overrides
-            .map(|pair| pair.1.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&settings.translation_target_currency);
-        let target = if target == "auto" {
-            tr::currency_for_language(&answer.target).unwrap_or("")
-        } else {
-            target
-        };
+        let target = target_currency(work, answer);
         let currency = overrides.map_or("", |pair| pair.0.as_str());
         let Some(price) = tr::try_parse_selected_price(text, source, &region, currency) else {
             if tr::try_parse_selected_price(text, source, &region, "USD").is_some() {
@@ -67,9 +94,12 @@ impl Rates {
             }
             return Ok(None);
         };
-        work.ticket
-            .emit(Update::Currencies(price.currency.clone(), target.into()));
         if target.is_empty() {
+            if overrides.is_some() {
+                work.ticket
+                    .emit(Update::Currencies(price.currency, String::new()));
+                return Err("translation.currencyChoose".into());
+            }
             return Ok(None);
         }
         Ok(Some((price, target.to_owned())))
@@ -80,7 +110,7 @@ impl Rates {
         profile: &Path,
         work: &Work,
         mut request: RateRequest,
-    ) -> Result<Option<(RateRequest, tr::currency_rates::RateReply)>> {
+    ) -> Result<(RateRequest, tr::currency_rates::RateReply)> {
         let store = self
             .0
             .get_or_insert_with(|| RateStore::new(profile.join("currency-rates")));
@@ -100,12 +130,9 @@ impl Rates {
             reply = store.resolve(&request);
         }
         if let Some(key) = reply.error {
-            if key == "translation.currencyUnavailable" {
-                return Ok(None);
-            }
             return Err(key.into());
         }
-        Ok(Some((request, reply)))
+        Ok((request, reply))
     }
 
     fn today() -> String {
@@ -113,6 +140,23 @@ impl Rates {
         // SAFETY: The system writes to this local SYSTEMTIME only during the call.
         unsafe { GetLocalTime(&raw mut time) };
         format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay)
+    }
+
+    fn make_request(
+        price: &tr::ParsedSelectedPrice,
+        target: &str,
+        settings: &vnotch_core::settings::NotchSettings,
+    ) -> Result<RateRequest> {
+        Ok(RateRequest {
+            amount: price.amount.clone(),
+            source: price.currency.clone(),
+            target: target.to_owned(),
+            today: Self::today(),
+            now: i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?,
+            allowed: settings.enable_currency_conversion && !settings.enable_local_only_mode,
+            completed: false,
+            body: None,
+        })
     }
 
     pub(super) fn convert(
@@ -127,35 +171,29 @@ impl Rates {
         };
         work.ticket
             .emit(Update::Stage("translation.currencyWorking"));
-        let request = RateRequest {
-            amount: price.amount,
-            source: price.currency,
-            target: target.clone(),
-            today: Self::today(),
-            now: i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?,
-            allowed: settings.enable_currency_conversion && !settings.enable_local_only_mode,
-            completed: false,
-            body: None,
+        let request = Self::make_request(&price, &target, settings)?;
+        let (request, reply) = match self.resolve(profile, work, request) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                work.ticket.emit(Update::Currencies(price.currency, target));
+                return Err(err);
+            }
         };
-        let Some((request, reply)) = self.resolve(profile, work, request)? else {
-            return Ok(None);
+        let Some(amount) = reply.amount.clone() else {
+            work.ticket
+                .emit(Update::Currencies(request.source, request.target));
+            return Err("translation.currencyUnavailable".into());
         };
-        let amount = reply.amount.ok_or("translation.currencyUnavailable")?;
-        let mut result = answer.clone();
-        result.text = format!(
-            "{}{} {target}",
-            if reply.rate.is_some() { "≈ " } else { "" },
-            display_amount(&amount, &target, &settings.language)
-        );
-        result.conversion = Some(Conversion {
-            amount,
-            source: request.source,
-            target: request.target,
-            rate: reply.rate,
-            cached: reply.cached,
-            assumed: price.assumed_currency,
-        });
-        Ok(Some(result))
+        work.ticket.emit(Update::Currencies(
+            request.source.clone(),
+            request.target.clone(),
+        ));
+        Ok(Some(build_conversion_answer(
+            answer,
+            request,
+            reply,
+            (amount, &settings.language, price.assumed_currency),
+        )))
     }
 }
 
@@ -212,10 +250,66 @@ fn display_amount(amount: &str, target: &str, locale: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::backend::Input;
     use super::*;
+    use crossbeam_channel::bounded;
+    use vnotch_core::settings::NotchSettings;
+
+    fn test_work(
+        settings: NotchSettings,
+        input: Input,
+    ) -> (Work, crossbeam_channel::Receiver<(u64, Update)>) {
+        let (tx, rx) = bounded(16);
+        let work = Work::for_test(settings, input, tx);
+        (work, rx)
+    }
+
     #[test]
     fn price_display_keeps_exact_decimal_digits() {
         assert_eq!(display_amount("12000.9", "USD", "en"), "12,000.90");
         assert_eq!(display_amount("125000", "VND", "vi"), "125.000");
+    }
+
+    #[test]
+    fn empty_auto_target_falls_back_without_emitting_currency_mode() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("VNotch-RatesNoEmit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = NotchSettings {
+            enable_local_only_mode: true,
+            enable_currency_conversion: true,
+            translation_target_currency: String::new(),
+            ..Default::default()
+        };
+        let (work, rx) = test_work(settings, Input::text("15 EUR"));
+        let answer = Answer::new("15 EUR".into(), "en", "vi");
+        let mut rates = Rates::default();
+        assert!(rates.convert(&dir, &work, &answer)?.is_none());
+        assert!(rx.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_rate_returns_error_instead_of_falling_through_to_llm() {
+        let dir = std::env::temp_dir().join(format!("VNotch-RatesErr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = NotchSettings {
+            enable_local_only_mode: true,
+            enable_currency_conversion: true,
+            translation_target_currency: "USD".into(),
+            ..Default::default()
+        };
+        let (work, rx) = test_work(settings, Input::text("15 EUR"));
+        let answer = Answer::new("15 EUR".into(), "en", "vi");
+        let mut rates = Rates::default();
+        let err = rates.convert(&dir, &work, &answer).err().unwrap();
+        assert_eq!(err.to_string(), "translation.currencyUnavailable");
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|(_, e)| matches!(e, Update::Currencies(s, t) if s == "EUR" && t == "USD"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

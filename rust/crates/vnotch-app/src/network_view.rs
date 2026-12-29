@@ -104,6 +104,24 @@ mod tests {
     }
 
     #[test]
+    fn pointer_retargets_hover_on_the_first_frame() -> Result<()> {
+        let locale = LocaleService::new(&[]);
+        let mut menu = Menu::new(Page::Network, &crate::network::sample(), &locale, true);
+        let mut view = View::new(96)?;
+        view.draw(&menu, &locale, "default")?;
+        menu.focus = Some(0);
+        view.advance_menu(&menu, 0.016, false);
+        assert!(view.hover.value(0) > 0.0);
+        menu.focus = Some(1);
+        view.advance_menu(&menu, 0.016, false);
+        assert!(view.hover.value(1) > 0.0);
+        view.advance_menu(&menu, 0.060, false);
+        assert_eq!(view.hover.value(0), 0.0);
+        assert_eq!(view.hover.value(1), 1.0);
+        Ok(())
+    }
+
+    #[test]
     fn row_press_and_hover_fade_settle_to_idle() -> Result<()> {
         let sample = crate::network::sample();
         let locale = LocaleService::new(&[]);
@@ -486,7 +504,7 @@ impl View {
     pub fn new(dpi: u32) -> Result<Self> {
         Ok(Self {
             size: PanelHeight::default(),
-            highlight: Highlight::default(),
+            highlight: Highlight::settings_hover(),
             hover: HoverMap::default(),
             press: PressState::default(),
             checked_fade: CheckedFades::default(),
@@ -535,6 +553,12 @@ impl View {
         self.advance_with_reduced(seconds, false);
     }
 
+    pub fn advance_menu(&mut self, menu: &Menu, seconds: f64, reduced: bool) {
+        // Retarget before integrating so a quick sweep never steps toward the previous row.
+        self.select(menu, reduced);
+        self.advance_with_reduced(seconds, reduced);
+    }
+
     pub fn advance_with_reduced(&mut self, seconds: f64, reduced: bool) {
         self.highlight.advance(seconds, reduced);
         self.hover.advance(seconds, reduced);
@@ -555,7 +579,7 @@ impl View {
         if keyboard || !self.initialized {
             self.hover.snap(menu.focus);
         } else {
-            self.hover.select(menu.focus, 0.140);
+            self.hover.select(menu.focus, 0.070);
         }
     }
 

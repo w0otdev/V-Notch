@@ -14,6 +14,8 @@ pub const TICKS_PER_DAY: i64 = 24 * TICKS_PER_HOUR;
 pub const MAX_FINITE_DURATION_TICKS: i64 = 30 * TICKS_PER_DAY;
 /// Default rewind-to-start threshold on previous-track command (3 seconds).
 pub const DEFAULT_REWIND_THRESHOLD_MS: i64 = 3_000;
+/// Window after a previous-track rewind during which a second press skips to the previous track.
+pub const DEFAULT_CONSECUTIVE_REWIND_MS: i64 = 3_000;
 
 const SNAPSHOT_OUT_OF_ORDER_TICKS: i64 = 50 * TICKS_PER_MILLISECOND;
 const PAUSE_BACKSTEP_TOLERANCE_TICKS: i64 = 450 * TICKS_PER_MILLISECOND;
@@ -1685,12 +1687,22 @@ impl MediaTransportLogic {
         if !input.has_timeline {
             return false;
         }
-        if input.same_session && input.elapsed_since_rewind_seconds < 2.0 {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "Small millisecond constant (3000) fits f64 exactly"
+        )]
+        let consecutive_secs = DEFAULT_CONSECUTIVE_REWIND_MS as f64 / 1_000.0;
+        if input.same_session && input.elapsed_since_rewind_seconds < consecutive_secs {
             return false;
         }
         let rel = input.position_seconds - input.start_seconds;
         let dur = (input.end_seconds - input.start_seconds).max(0.0);
-        rel >= 3.0 && (dur <= 0.0 || rel <= dur + 1.0)
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "Small millisecond constant (3000) fits f64 exactly"
+        )]
+        let threshold_secs = DEFAULT_REWIND_THRESHOLD_MS as f64 / 1_000.0;
+        rel >= threshold_secs && (dur <= 0.0 || rel <= dur + 1.0)
     }
 
     /// Returns `true` when pressing Previous should restart the current track (`position >= threshold`).
@@ -1750,6 +1762,26 @@ mod tests {
     fn rewind_and_seek_clamping_match_expectations() {
         assert!(!MediaTransportLogic::should_rewind_track(2_999, 0));
         assert!(MediaTransportLogic::should_rewind_track(3_000, 0));
+        assert!(!MediaTransportLogic::should_rewind_with_bounds(
+            RewindDecisionInput {
+                position_seconds: 10.0,
+                start_seconds: 0.0,
+                end_seconds: 120.0,
+                has_timeline: true,
+                elapsed_since_rewind_seconds: 2.5,
+                same_session: true,
+            }
+        ));
+        assert!(MediaTransportLogic::should_rewind_with_bounds(
+            RewindDecisionInput {
+                position_seconds: 10.0,
+                start_seconds: 0.0,
+                end_seconds: 120.0,
+                has_timeline: true,
+                elapsed_since_rewind_seconds: 3.0,
+                same_session: true,
+            }
+        ));
         assert_eq!(MediaTransportLogic::clamp_seek_target(-50, 1000), 0);
         assert_eq!(MediaTransportLogic::clamp_seek_target(1200, 1000), 1000);
         assert_eq!(MediaTransportLogic::clamp_seek_target(500, 0), 500);

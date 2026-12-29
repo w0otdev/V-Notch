@@ -2188,13 +2188,16 @@ impl GpuGlass {
         }
         self.track.capture_result = S_OK.0;
         let ok = self.process_dxgi_frame(requested, &info, resource);
-        if let Some(ref dup_rel) = self.cap.duplication {
-            // SAFETY: pairs successful `AcquireNextFrame` above.
-            unsafe {
-                let _ = dup_rel.ReleaseFrame();
-            }
-        }
-        ok
+        let Some(duplication) = &self.cap.duplication else {
+            self.track.capture_result = DXGI_ERROR_ACCESS_LOST.0;
+            return false;
+        };
+        // SAFETY: pairs the successful acquire after processing, including failed copies.
+        let released = unsafe { duplication.ReleaseFrame() };
+        finish_dxgi_frame(ok, released, |hr| {
+            self.track.capture_result = hr;
+            self.reset_capture();
+        })
     }
 
     fn process_dxgi_frame(
@@ -3571,12 +3574,42 @@ fn now_ms() -> u64 {
     }
 }
 
+fn finish_dxgi_frame(
+    processed: bool,
+    released: windows::core::Result<()>,
+    invalidate: impl FnOnce(i32),
+) -> bool {
+    if let Err(error) = released {
+        invalidate(error.code().0);
+        return false;
+    }
+    processed
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         D3D11_MAPPED_SUBRESOURCE, E_FAIL, S_OK, compute_present_region, copy_mapped_rows,
         valid_bgra_layout,
     };
+
+    #[test]
+    fn dxgi_release_failure_invalidates_even_a_processed_frame() {
+        let mut result = S_OK.0;
+        let mut resets = 0;
+        for processed in [true, false] {
+            assert!(!super::finish_dxgi_frame(processed, E_FAIL.ok(), |hr| {
+                result = hr;
+                resets += 1;
+            }));
+            assert_eq!(result, E_FAIL.0);
+            assert_eq!(
+                super::finish_dxgi_frame(processed, Ok(()), |_| resets += 1),
+                processed
+            );
+        }
+        assert_eq!(resets, 2);
+    }
 
     #[test]
     fn readback_skips_row_padding_and_leaves_the_remaining_buffer_untouched() {

@@ -8,6 +8,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::model::{ClipboardEntry, ClipboardKind, ClipboardLabel, EntryId};
+use super::tray_ui::{is_screenshot_entry, is_system_clipboard_host};
 
 /// Fast non-cryptographic 64-bit Fx-style hasher for internal `EntryId`/fingerprint maps.
 #[derive(Default)]
@@ -403,7 +404,12 @@ fn entry_matches_metadata_or_group(
     if !e.is_sensitive && (contains_icase(&e.title, token) || contains_icase(&e.preview, token)) {
         return true;
     }
-    if contains_icase(&e.source_app, token) {
+    if !e.is_sensitive && is_screenshot_entry(e) && contains_icase("Screenshot", token) {
+        return true;
+    }
+    if !is_system_clipboard_host(&e.source_app, &e.source_executable)
+        && contains_icase(&e.source_app, token)
+    {
         return true;
     }
     for g in &e.groups {

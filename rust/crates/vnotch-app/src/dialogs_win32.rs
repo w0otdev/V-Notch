@@ -352,11 +352,33 @@ impl PopupKind {
     }
 }
 
+fn window_is_invisible(hwnd: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut affinity = 0u32;
+    // SAFETY: `hwnd` is a live window on this thread and `affinity` is a valid stack u32.
+    let ok = unsafe { GetWindowDisplayAffinity(hwnd, &raw mut affinity) != 0 };
+    ok && affinity == WDA_EXCLUDEFROMCAPTURE
+}
+
+fn inherit_owner_visibility(owner: HWND, hwnd: HWND) {
+    if window_is_invisible(owner) {
+        super::apply_visibility(hwnd, true);
+    }
+}
+
 impl Popup {
     fn new(owner: HWND, title: &str, kind: PopupKind) -> Result<Self> {
         let (owner, mut flags, timer_ms) = progress_popup_config(owner, kind);
         let (owner, area) = owner_area(owner);
         let hwnd = kind.create(owner, title, area)?;
+        if kind != PopupKind::Setup {
+            inherit_owner_visibility(owner, hwnd);
+        }
         let modal = kind == PopupKind::Confirmation;
         // SAFETY: The new HWND and its owner are on this thread and remain live until Drop.
         unsafe {
@@ -454,7 +476,7 @@ impl Popup {
             right: image.width(),
             bottom: image.height(),
         };
-        surface.damage = surface.upload_pixels(image, clip)?;
+        surface.upload_pixels(image, clip)?;
         surface.show_at(self.hwnd, position, 255)?;
         if first {
             // SAFETY: Only focus a live window after the first successful upload.
@@ -913,6 +935,7 @@ pub struct ProgressWindow {
     since: Instant,
     last_tick: Instant,
     reduced: bool,
+    invisible: bool,
 }
 
 fn step_progress(shown: &mut Option<f64>, target: Option<f64>, dt: f64) -> bool {
@@ -953,6 +976,13 @@ fn cancel_progress(message: u32, key: usize) -> bool {
 }
 
 impl ProgressWindow {
+    pub fn apply_invisible(&mut self, enabled: bool) {
+        if self.invisible != enabled {
+            self.invisible = enabled;
+            super::apply_visibility(self.popup.hwnd, enabled);
+        }
+    }
+
     pub fn needs_refresh(&self, loc: &LocaleService, reduced: bool) -> bool {
         self.reduced != reduced || self.language != loc.current_language()
     }
@@ -969,6 +999,7 @@ impl ProgressWindow {
         )?;
         let view = ProgressView::new(popup.dpi, loc)?;
         let now = Instant::now();
+        let invisible = window_is_invisible(popup.hwnd);
         let mut window = Self {
             popup,
             view,
@@ -979,6 +1010,7 @@ impl ProgressWindow {
             since: now,
             last_tick: now,
             reduced,
+            invisible,
         };
         window.paint()?;
         window.popup.announce(&window.label);

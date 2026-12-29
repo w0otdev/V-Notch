@@ -13,6 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use vnotch_core::VnCoreError;
+use vnotch_core::i18n::LocaleService;
 use vnotch_core::seam::Clock as _;
 use vnotch_core::settings::normalize;
 use vnotch_core::spotlight::{
@@ -22,12 +23,12 @@ use vnotch_core::spotlight::{
     classify_everything_item_kind, compute_everything_final_score,
     compute_everything_search_params, compute_preference_score, get_extension, get_file_name,
     is_explicit_path, is_unc_path, merge_provider_batches_with_cmp, normalize_wsearch_result_path,
-    score_system_command_entry, should_include, should_search, try_evaluate_calculator,
-    try_normalize_search_input,
+    score_system_command_entry, should_include, should_search, should_use_fallback,
+    try_evaluate_calculator, try_normalize_search_input,
 };
 
 const LOCAL_WALK_DEFER_DELAY_MS: u64 = 75;
-const FILE_QUERY_CACHE_CAP: usize = 8;
+const FILE_QUERY_CACHE_CAP: usize = 4;
 const FILE_QUERY_CACHE_ITEM_CAP: usize = 200;
 const FILE_QUERY_CACHE_TTL: Duration = Duration::from_secs(2);
 
@@ -54,6 +55,9 @@ pub struct EngineConfigDto {
     /// Localized negative sign (`"-"` default).
     #[serde(default)]
     pub negative_sign: Option<String>,
+    /// Optional UI language code (e.g. `"en"`, `"vi"`, `"de"`) for system command titles.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Optional preferences JSON file path for persistence commands.
     #[serde(default)]
     pub prefs_path: Option<String>,
@@ -119,6 +123,7 @@ struct EngineState {
     prefs: SpotlightPreferencesModel,
     usage: SpotlightUsageModel,
     locale: LocaleNumberFormat,
+    i18n: LocaleService,
     prefs_path: Option<PathBuf>,
     usage_path: Option<PathBuf>,
     hidden_roots: Vec<String>,
@@ -127,18 +132,13 @@ struct EngineState {
     system_targets: Vec<String>,
 }
 
-struct ParsedEngineConfig {
-    state: EngineState,
-    has_preferences: bool,
-    has_usage: bool,
-}
-
 struct CachedFileQuery {
     query: String,
     cap: usize,
     hidden_roots: Vec<String>,
     cached_at: Instant,
     items: Vec<SpotlightSearchItem>,
+    partial: bool,
 }
 
 #[derive(Default)]
@@ -147,26 +147,34 @@ struct FileQueryCache {
 }
 
 impl FileQueryCache {
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|entry| now.saturating_duration_since(entry.cached_at) < FILE_QUERY_CACHE_TTL);
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+        }
+    }
+
     fn get(
-        &self,
+        &mut self,
         (query, cap, hidden_roots): (&str, usize, &[String]),
         now: Instant,
-    ) -> Option<Vec<SpotlightSearchItem>> {
+    ) -> Option<(Vec<SpotlightSearchItem>, bool)> {
+        self.prune_expired(now);
         self.entries
             .iter()
             .find(|entry| {
                 entry.query.eq_ignore_ascii_case(query.trim())
                     && entry.cap == cap
                     && entry.hidden_roots == hidden_roots
-                    && now.saturating_duration_since(entry.cached_at) < FILE_QUERY_CACHE_TTL
             })
-            .map(|entry| entry.items.clone())
+            .map(|entry| (entry.items.clone(), entry.partial))
     }
 
     fn insert(
         &mut self,
         (query, cap, hidden_roots): (&str, usize, &[String]),
-        items: Vec<SpotlightSearchItem>,
+        (items, partial): (Vec<SpotlightSearchItem>, bool),
         now: Instant,
     ) {
         self.entries.retain(|entry| {
@@ -175,16 +183,19 @@ impl FileQueryCache {
                     && entry.cap == cap
                     && entry.hidden_roots == hidden_roots)
         });
+        let mut merged = merge_provider_batches_with_cmp(
+            &[items],
+            FILE_QUERY_CACHE_ITEM_CAP,
+            compare_strings_linguistic_icase,
+        );
+        merged.shrink_to_fit();
         self.entries.push_back(CachedFileQuery {
             query: query.trim().to_owned(),
             cap,
             hidden_roots: hidden_roots.to_vec(),
             cached_at: now,
-            items: merge_provider_batches_with_cmp(
-                &[items],
-                FILE_QUERY_CACHE_ITEM_CAP,
-                compare_strings_linguistic_icase,
-            ),
+            items: merged,
+            partial,
         });
         while self.entries.len() > FILE_QUERY_CACHE_CAP {
             self.entries.pop_front();
@@ -201,6 +212,7 @@ pub struct SpotlightSearchEngine {
     file_cache: Mutex<FileQueryCache>,
     state: RwLock<EngineState>,
     generation: AtomicU64,
+    partial_generation: AtomicU64,
     query_gate: Mutex<()>,
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     active_watch: Mutex<Option<watch::Sender<bool>>>,
@@ -216,15 +228,16 @@ impl SpotlightSearchEngine {
         prefs_json: &str,
     ) -> Result<Self, VnCoreError> {
         let everything = Arc::new(EverythingIpcClient::new()?);
-        let parsed = build_initial_state(prefs_json, true)?;
+        let state = build_initial_state(prefs_json, true)?;
         Ok(Self {
             queue,
             everything,
             wsearch: Arc::new(WSearchClient::default()),
             app_index: RwLock::new(None),
             file_cache: Mutex::new(FileQueryCache::default()),
-            state: RwLock::new(parsed.state),
+            state: RwLock::new(state),
             generation: AtomicU64::new(0),
+            partial_generation: AtomicU64::new(0),
             query_gate: Mutex::new(()),
             active_cancel: Mutex::new(None),
             active_watch: Mutex::new(None),
@@ -236,7 +249,8 @@ impl SpotlightSearchEngine {
         if self.app_index.read().is_some() {
             return;
         }
-        let catalog = build_app_catalog();
+        let mut catalog = build_app_catalog();
+        catalog.shrink_to_fit();
         *self.app_index.write() = Some(Arc::new(AppSearchIndex::new(catalog)));
     }
 
@@ -245,21 +259,39 @@ impl SpotlightSearchEngine {
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] on malformed JSON.
     pub fn update_prefs(&self, prefs_json: &str) -> Result<(), VnCoreError> {
-        let parsed = build_initial_state(prefs_json, false)?;
+        let dto = parse_engine_dto(prefs_json, false)?;
+        let env_lookup = |k: &str| std::env::var(k).ok();
+        let next_prefs = dto
+            .preferences
+            .as_ref()
+            .map(|v| SpotlightPreferencesModel::from_json_str(&v.to_string(), env_lookup))
+            .transpose()?;
+        let next_usage = dto
+            .usage
+            .as_ref()
+            .map(|v| SpotlightUsageModel::from_json_str(&v.to_string()))
+            .transpose()?;
+        let hidden_roots = merge_hidden_roots(dto.hidden_roots);
         let mut guard = self.state.write();
-        guard.locale = parsed.state.locale;
-        if parsed.state.prefs_path.is_some() {
-            guard.prefs_path = parsed.state.prefs_path;
+        guard.locale = LocaleNumberFormat {
+            decimal_separator: dto.decimal_separator.unwrap_or_else(|| ".".to_owned()),
+            negative_sign: dto.negative_sign.unwrap_or_else(|| "-".to_owned()),
+        };
+        if let Some(lang) = dto.language {
+            guard.i18n.set_language(&lang);
         }
-        if parsed.state.usage_path.is_some() {
-            guard.usage_path = parsed.state.usage_path;
+        if let Some(path) = dto.prefs_path {
+            guard.prefs_path = Some(PathBuf::from(path));
         }
-        guard.hidden_roots = parsed.state.hidden_roots;
-        if parsed.has_preferences {
-            guard.prefs = parsed.state.prefs;
+        if let Some(path) = dto.usage_path {
+            guard.usage_path = Some(PathBuf::from(path));
         }
-        if parsed.has_usage {
-            guard.usage = parsed.state.usage;
+        guard.hidden_roots = hidden_roots;
+        if let Some(prefs) = next_prefs {
+            guard.prefs = prefs;
+        }
+        if let Some(usage) = next_usage {
+            guard.usage = usage;
         }
         Ok(())
     }
@@ -328,6 +360,7 @@ impl SpotlightSearchEngine {
     pub fn cancel_query(&self) {
         let _guard = self.query_gate.lock();
         self.cancel_query_locked();
+        self.file_cache.lock().prune_expired(Instant::now());
     }
 
     /// Cancels only the specified generation; stale iterator cleanup is a no-op.
@@ -357,6 +390,7 @@ impl SpotlightSearchEngine {
         self.cancel_query_locked();
         let query_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let Some((norm_q, cap)) = try_normalize_search_input(query, limit) else {
+            self.file_cache.lock().prune_expired(Instant::now());
             self.emit_update(query_gen, true, Vec::new());
             return Ok(query_gen);
         };
@@ -415,6 +449,12 @@ impl SpotlightSearchEngine {
         (self.wsearch.is_available(), self.everything.is_available())
     }
 
+    /// Returns whether the completed file search for `generation` degraded to partial results.
+    #[must_use]
+    pub fn is_generation_partial(&self, generation: u64) -> bool {
+        generation != 0 && self.partial_generation.load(Ordering::Acquire) == generation
+    }
+
     fn spawn_deferred_phase(self: &Arc<Self>, params: DeferredParams) -> Result<(), VnCoreError> {
         let rt = shared_tokio_runtime()?;
         let engine = Arc::clone(self);
@@ -433,18 +473,18 @@ impl SpotlightSearchEngine {
             .file_cache
             .lock()
             .get((&params.raw_query, params.cap, &hidden), Instant::now());
-        if let Some(items) = cached {
+        if let Some((items, partial)) = cached {
             if self.is_stale_deferred(&params) {
                 return;
             }
-            self.emit_final_files(params, items);
+            self.emit_final_files(params, items, partial);
             return;
         }
         // Dropping obsolete provider futures releases Everything's IPC gate and
         // signals the Windows Search worker instead of waiting for its timeout.
         let mut watch_rx = params.watch_rx.clone();
-        let file_items = tokio::select! {
-            items = self.query_file_providers_progressive(&params, &hidden) => items,
+        let (file_items, partial) = tokio::select! {
+            result = self.query_file_providers_progressive(&params, &hidden) => result,
             _ = watch_rx.changed() => return,
         };
         if self.is_stale_deferred(&params) {
@@ -452,10 +492,10 @@ impl SpotlightSearchEngine {
         }
         self.file_cache.lock().insert(
             (&params.raw_query, params.cap, &hidden),
-            file_items.clone(),
+            (file_items.clone(), partial),
             Instant::now(),
         );
-        self.emit_final_files(params, file_items);
+        self.emit_final_files(params, file_items, partial);
     }
 
     fn is_stale_deferred(&self, params: &DeferredParams) -> bool {
@@ -463,12 +503,21 @@ impl SpotlightSearchEngine {
             || self.generation.load(Ordering::Acquire) != params.generation
     }
 
-    fn emit_final_files(&self, params: DeferredParams, items: Vec<SpotlightSearchItem>) {
+    fn emit_final_files(
+        &self,
+        params: DeferredParams,
+        items: Vec<SpotlightSearchItem>,
+        partial: bool,
+    ) {
         let merged = self.apply_boosts_and_merge(
             vec![params.immediate, items],
             &params.norm_query,
             params.cap,
         );
+        if partial {
+            self.partial_generation
+                .store(params.generation, Ordering::Release);
+        }
         self.emit_update(params.generation, true, merged);
     }
 
@@ -488,7 +537,7 @@ impl SpotlightSearchEngine {
         &self,
         params: &DeferredParams,
         hidden_roots: &[String],
-    ) -> Vec<SpotlightSearchItem> {
+    ) -> (Vec<SpotlightSearchItem>, bool) {
         let query = params.raw_query.as_str();
         let (max_results, search_flags) =
             compute_everything_search_params(query, i32::try_from(params.cap).unwrap_or(20));
@@ -541,22 +590,16 @@ impl SpotlightSearchEngine {
     ) -> Vec<SpotlightSearchItem> {
         let state = self.state.read();
         let mut batches = Vec::with_capacity(6);
-        if let Some(calc) = try_evaluate_calculator(raw_query, &state.locale) {
-            let expr = raw_query.trim();
-            let mut item = SpotlightSearchItem::new(
-                format!("calc:{expr}"),
-                SpotlightResultKind::Calculation,
-                calc.display.clone(),
-                calc.display,
-            )
-            .with_subtitle(format!("{expr} ="));
-            item.score = 1100.0;
+        if let Some(item) = eval_calc_item(raw_query, &state.locale) {
             batches.push(vec![item]);
         }
-        batches.push(score_system_commands(norm_query, &state.system_targets));
+        batches.push(score_system_commands(
+            norm_query,
+            &state.system_targets,
+            &state.i18n,
+        ));
         batches.push(search_system_files(raw_query));
-        let index = self.app_index.read().clone();
-        if let Some(idx) = index {
+        if let Some(idx) = self.app_index.read().clone() {
             batches.push(idx.search_with_cmp(raw_query, cap, compare_strings_linguistic_icase));
         }
         batches.push(state.prefs.search(raw_query, is_allowed_launcher_target));
@@ -603,12 +646,26 @@ impl SpotlightSearchEngine {
     }
 }
 
+fn eval_calc_item(raw_query: &str, locale: &LocaleNumberFormat) -> Option<SpotlightSearchItem> {
+    let calc = try_evaluate_calculator(raw_query, locale)?;
+    let expr = raw_query.trim();
+    let mut item = SpotlightSearchItem::new(
+        format!("calc:{expr}"),
+        SpotlightResultKind::Calculation,
+        calc.display.clone(),
+        calc.display,
+    )
+    .with_subtitle(format!("{expr} ="));
+    item.score = 1100.0;
+    Some(item)
+}
+
 async fn collect_file_provider_results<E, W, L, P>(
     everything: E,
     wsearch: W,
     local_walk: L,
     mut publish: P,
-) -> Vec<SpotlightSearchItem>
+) -> (Vec<SpotlightSearchItem>, bool)
 where
     E: Future<Output = Result<Vec<SpotlightSearchItem>, VnCoreError>>,
     W: Future<Output = Result<Vec<SpotlightSearchItem>, VnCoreError>>,
@@ -617,33 +674,25 @@ where
 {
     tokio::pin!(everything, wsearch, local_walk);
     let mut combined = Vec::new();
-    let (mut everything_done, mut wsearch_done, mut walk_done) = (false, false, false);
-    let mut needs_walk = false;
+    let (mut ev_done, mut ws_done, mut walk_done) = (false, false, false);
+    let (mut ev_ok, mut ws_ok, mut needs_walk) = (false, false, false);
     loop {
-        let previous_len = combined.len();
+        let prev = combined.len();
         tokio::select! {
-            result = &mut everything, if !everything_done => {
-                everything_done = true;
-                match result {
-                    Ok(items) => combined.extend(items),
-                    Err(_) => needs_walk = true,
-                }
+            res = &mut everything, if !ev_done => {
+                ev_done = true;
+                if let Ok(items) = res { ev_ok = true; combined.extend(items); } else { needs_walk = true; }
             }
-            result = &mut wsearch, if !wsearch_done => {
-                wsearch_done = true;
-                if let Ok(items) = result {
-                    combined.extend(items);
-                }
+            res = &mut wsearch, if !ws_done => {
+                ws_done = true;
+                if let Ok(items) = res { ws_ok = true; combined.extend(items); }
             }
-            items = &mut local_walk, if needs_walk && !walk_done => {
-                walk_done = true;
-                combined.extend(items);
-            }
+            items = &mut local_walk, if needs_walk && !walk_done => { walk_done = true; combined.extend(items); }
         }
-        if everything_done && wsearch_done && (!needs_walk || walk_done) {
-            return combined;
+        if ev_done && ws_done && (!needs_walk || walk_done) {
+            return (combined, !ev_ok || !ws_ok);
         }
-        if combined.len() > previous_len {
+        if combined.len() > prev {
             publish(&combined);
         }
     }
@@ -689,10 +738,7 @@ struct DeferredParams {
     watch_rx: watch::Receiver<bool>,
 }
 
-fn build_initial_state(
-    prefs_json: &str,
-    load_files: bool,
-) -> Result<ParsedEngineConfig, VnCoreError> {
+fn parse_engine_dto(prefs_json: &str, load_files: bool) -> Result<EngineConfigDto, VnCoreError> {
     let mut dto: EngineConfigDto = if prefs_json.trim().is_empty() {
         EngineConfigDto::default()
     } else {
@@ -701,16 +747,20 @@ fn build_initial_state(
     };
     if load_files && dto.load_persisted_state != Some(false) {
         if dto.preferences.is_none() {
-            dto.preferences = read_config_file(dto.prefs_path.as_deref());
+            dto.preferences = read_config_file(dto.prefs_path.as_deref())?;
         }
         if dto.usage.is_none() {
-            dto.usage = read_config_file(dto.usage_path.as_deref());
+            dto.usage = read_config_file(dto.usage_path.as_deref())?;
         }
     }
-    state_from_config(dto)
+    Ok(dto)
 }
 
-fn state_from_config(dto: EngineConfigDto) -> Result<ParsedEngineConfig, VnCoreError> {
+fn build_initial_state(prefs_json: &str, load_files: bool) -> Result<EngineState, VnCoreError> {
+    state_from_config(parse_engine_dto(prefs_json, load_files)?)
+}
+
+fn state_from_config(dto: EngineConfigDto) -> Result<EngineState, VnCoreError> {
     let env_lookup = |k: &str| std::env::var(k).ok();
     let prefs = dto.preferences.as_ref().map_or_else(
         || Ok(SpotlightPreferencesModel::new()),
@@ -721,38 +771,48 @@ fn state_from_config(dto: EngineConfigDto) -> Result<ParsedEngineConfig, VnCoreE
         |v| SpotlightUsageModel::from_json_str(&v.to_string()),
     )?;
     let (start_menu_root, common_start_menu_root) = resolve_start_menu_roots();
-    Ok(ParsedEngineConfig {
-        state: EngineState {
-            prefs,
-            usage,
-            locale: LocaleNumberFormat {
-                decimal_separator: dto.decimal_separator.unwrap_or_else(|| ".".to_owned()),
-                negative_sign: dto.negative_sign.unwrap_or_else(|| "-".to_owned()),
-            },
-            prefs_path: dto.prefs_path.map(PathBuf::from),
-            usage_path: dto.usage_path.map(PathBuf::from),
-            hidden_roots: merge_hidden_roots(dto.hidden_roots),
-            start_menu_root,
-            common_start_menu_root,
-            system_targets: resolve_system_targets(),
+    let i18n = LocaleService::new(&[]);
+    if let Some(lang) = &dto.language {
+        i18n.set_language(lang);
+    }
+    Ok(EngineState {
+        prefs,
+        usage,
+        locale: LocaleNumberFormat {
+            decimal_separator: dto.decimal_separator.unwrap_or_else(|| ".".to_owned()),
+            negative_sign: dto.negative_sign.unwrap_or_else(|| "-".to_owned()),
         },
-        has_preferences: dto.preferences.is_some(),
-        has_usage: dto.usage.is_some(),
+        i18n,
+        prefs_path: dto.prefs_path.map(PathBuf::from),
+        usage_path: dto.usage_path.map(PathBuf::from),
+        hidden_roots: merge_hidden_roots(dto.hidden_roots),
+        start_menu_root,
+        common_start_menu_root,
+        system_targets: resolve_system_targets(),
     })
 }
 
-fn read_config_file(path: Option<&str>) -> Option<serde_json::Value> {
+fn read_config_file(path: Option<&str>) -> Result<Option<serde_json::Value>, VnCoreError> {
     use std::io::Read as _;
     const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
-    let file = std::fs::File::open(path?).ok()?;
+    let Some(path) = path else { return Ok(None) };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(VnCoreError::Failure(format!("open Spotlight state: {err}"))),
+    };
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG_BYTES + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
+        .map_err(|e| VnCoreError::Failure(format!("read Spotlight state: {e}")))?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return None;
+        return Err(VnCoreError::LimitExceeded(
+            "Spotlight state exceeds size limit",
+        ));
     }
-    serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).ok()
+    serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+        .map(Some)
+        .map_err(|_| VnCoreError::InvalidArg("malformed Spotlight state file"))
 }
 
 fn merge_hidden_roots(extra_roots: Vec<String>) -> Vec<String> {
@@ -763,6 +823,7 @@ fn merge_hidden_roots(extra_roots: Vec<String>) -> Vec<String> {
             hidden_roots.push(extra);
         }
     }
+    hidden_roots.shrink_to_fit();
     hidden_roots
 }
 
@@ -792,16 +853,32 @@ fn resolve_system_targets() -> Vec<String> {
         .collect()
 }
 
-fn score_system_commands(norm_query: &str, targets: &[String]) -> Vec<SpotlightSearchItem> {
+fn score_system_commands(
+    norm_query: &str,
+    targets: &[String],
+    i18n: &LocaleService,
+) -> Vec<SpotlightSearchItem> {
     let mut out = Vec::new();
+    let mut key_buf = String::with_capacity(48);
     for (entry, target) in SYSTEM_CATALOG_ENTRIES.iter().zip(targets.iter()) {
         let file_name = get_file_name(target);
-        let score = score_system_command_entry(entry.keywords, "", file_name, norm_query);
-        if score > 0.0 {
+        key_buf.clear();
+        key_buf.push_str("spotlight.system.");
+        key_buf.push_str(entry.key);
+        let matched = i18n.get_with(&key_buf, |localized| {
+            let title = if should_use_fallback(localized, &key_buf) {
+                entry.fallback_title()
+            } else {
+                localized
+            };
+            let score = score_system_command_entry(entry.keywords, title, file_name, norm_query);
+            (score > 0.0).then(|| (score, title.to_owned()))
+        });
+        if let Some((score, title)) = matched {
             let mut item = SpotlightSearchItem::new(
                 format!("sys:{}", entry.key),
                 entry.kind,
-                format!("spotlight.system.{}", entry.key),
+                title,
                 target.clone(),
             )
             .with_subtitle("spotlight.system.tools");
@@ -973,6 +1050,19 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn unreadable_spotlight_state_cannot_become_an_empty_writable_profile() {
+        let path = std::env::temp_dir().join(format!("vn-config-{}.json", std::process::id()));
+        std::fs::write(&path, b"{").unwrap();
+        for field in ["prefsPath", "usagePath"] {
+            let config = serde_json::json!({(field): path});
+            assert!(parse_engine_dto(&config.to_string(), true).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_config_file(path.to_str()).unwrap().is_none());
+    }
+
     fn file_item(name: &str) -> SpotlightSearchItem {
         let mut item = SpotlightSearchItem::new(
             name,
@@ -1081,7 +1171,7 @@ mod tests {
         let hidden_roots = engine.state.read().hidden_roots.clone();
         engine.file_cache.lock().insert(
             (query, 10, &hidden_roots),
-            vec![cached.clone()],
+            (vec![cached.clone()], false),
             Instant::now(),
         );
         let (_watch_tx, watch_rx) = watch::channel(false);
@@ -1109,10 +1199,13 @@ mod tests {
         let now = Instant::now();
         let mut cache = FileQueryCache::default();
         let items = vec![file_item("report")];
-        cache.insert(("report", 10, &[]), items.clone(), now);
+        cache.insert(("report", 10, &[]), (items.clone(), false), now);
 
-        assert_eq!(cache.get(("report", 10, &[]), now), Some(items.clone()));
-        assert_eq!(cache.get((" REPORT ", 10, &[]), now), Some(items));
+        assert_eq!(
+            cache.get(("report", 10, &[]), now),
+            Some((items.clone(), false))
+        );
+        assert_eq!(cache.get((" REPORT ", 10, &[]), now), Some((items, false)));
         assert!(cache.get(("reports", 10, &[]), now).is_none());
         assert!(cache.get(("report", 20, &[]), now).is_none());
         assert!(
@@ -1132,7 +1225,11 @@ mod tests {
         let now = Instant::now();
         let mut cache = FileQueryCache::default();
         for i in 0..=FILE_QUERY_CACHE_CAP {
-            cache.insert((&format!("query{i}"), 10, &[]), vec![file_item("old")], now);
+            cache.insert(
+                (&format!("query{i}"), 10, &[]),
+                (vec![file_item("old")], false),
+                now,
+            );
         }
         assert_eq!(cache.entries.len(), FILE_QUERY_CACHE_CAP);
         assert!(cache.get(("query0", 10, &[]), now).is_none());
@@ -1144,8 +1241,9 @@ mod tests {
             .map(|i| file_item(&format!("report{i}")))
             .collect();
         items.push(best.clone());
-        cache.insert((&latest, 10, &[]), items, now);
-        let cached = cache.get((&latest, 10, &[]), now).unwrap();
+        cache.insert((&latest, 10, &[]), (items, false), now);
+        let (cached, partial) = cache.get((&latest, 10, &[]), now).unwrap();
+        assert!(!partial);
         assert_eq!(cache.entries.len(), FILE_QUERY_CACHE_CAP);
         assert_eq!(cached.len(), FILE_QUERY_CACHE_ITEM_CAP);
         assert_eq!(cached[0], best);
@@ -1168,12 +1266,13 @@ mod tests {
                 assert_eq!(items, &[file_item("fast")]);
                 assert!(tx.take().unwrap().send(Ok(vec![file_item("slow")])).is_ok());
             };
-            let combined = if everything_first {
+            let (combined, partial) = if everything_first {
                 collect_file_provider_results(fast, slow, walk, publish).await
             } else {
                 collect_file_provider_results(slow, fast, walk, publish).await
             };
             assert_eq!(combined, vec![file_item("fast"), file_item("slow")]);
+            assert!(!partial);
             assert!(!walk_started.get());
         }
     }
@@ -1182,7 +1281,7 @@ mod tests {
     async fn windows_search_publishes_before_a_slow_local_fallback() {
         let (tx, rx) = oneshot::channel();
         let mut tx = Some(tx);
-        let combined = collect_file_provider_results(
+        let (combined, partial) = collect_file_provider_results(
             ready(Err(VnCoreError::TimedOut("everything unavailable"))),
             ready(Ok(vec![file_item("indexed")])),
             async { rx.await.unwrap() },
@@ -1193,13 +1292,14 @@ mod tests {
         )
         .await;
         assert_eq!(combined, vec![file_item("indexed"), file_item("local")]);
+        assert!(partial);
     }
 
     #[tokio::test]
     async fn local_fallback_publishes_before_a_slow_windows_search() {
         let (tx, rx) = oneshot::channel();
         let mut tx = Some(tx);
-        let combined = collect_file_provider_results(
+        let (combined, partial) = collect_file_provider_results(
             ready(Err(VnCoreError::TimedOut("everything unavailable"))),
             async { rx.await.unwrap() },
             ready(vec![file_item("local")]),
@@ -1215,12 +1315,13 @@ mod tests {
         )
         .await;
         assert_eq!(combined, vec![file_item("local"), file_item("indexed")]);
+        assert!(partial);
     }
 
     #[tokio::test]
     async fn successful_empty_everything_does_not_start_a_disk_walk() {
         let walk_started = Cell::new(false);
-        let combined = collect_file_provider_results(
+        let (combined, partial) = collect_file_provider_results(
             ready(Ok(Vec::new())),
             ready(Ok(Vec::new())),
             async {
@@ -1231,6 +1332,18 @@ mod tests {
         )
         .await;
         assert_eq!(combined, Vec::<SpotlightSearchItem>::new());
+        assert!(!partial);
         assert!(!walk_started.get());
+    }
+
+    #[test]
+    fn system_commands_resolve_localized_titles_and_match_localized_queries() {
+        let targets = resolve_system_targets();
+        let i18n = LocaleService::new(&[]);
+        i18n.set_language("vi");
+        let items = score_system_commands(&normalize("khởi động lại", None), &targets, &i18n);
+        let restart = items.iter().find(|item| item.id == "sys:restart").unwrap();
+        assert!(!restart.title.starts_with("spotlight.system."));
+        assert_eq!(restart.title, i18n.get("spotlight.system.restart"));
     }
 }

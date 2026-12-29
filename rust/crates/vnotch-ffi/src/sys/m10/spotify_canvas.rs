@@ -19,7 +19,8 @@ use vnotch_core::media::spotify::{
 
 use super::http_shared::{
     MAX_TEXT_RESPONSE_BYTES, MediaEvent, decode_base64, http_client, next_job_id,
-    read_limited_bytes, resolve_media_queue, runtime, try_acquire_media_fetch_slot,
+    read_limited_bytes, resolve_media_queue, runtime, track_lookup_url,
+    try_acquire_media_fetch_slot,
 };
 use crate::events::EventQueue;
 
@@ -46,6 +47,18 @@ pub struct SpotifyCanvasFetchRequestJson {
     /// Artist name.
     #[serde(default)]
     pub artist: String,
+    /// Album and source disambiguate recordings with identical display names.
+    #[serde(default)]
+    pub album: String,
+    /// Originating player.
+    #[serde(default)]
+    pub media_source: String,
+    /// Video identity when supplied by the player.
+    #[serde(default)]
+    pub youtube_video_id: String,
+    /// Clip length for cache isolation only. The provider needs the full song duration.
+    #[serde(default)]
+    pub preview_ms: i64,
     /// Optional Spotify track ID or URI.
     #[serde(default)]
     pub track_id_or_uri: String,
@@ -84,9 +97,38 @@ struct InFlightCanvasJob {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum CanvasCacheKey {
+    Track(String),
+    Recording {
+        title: String,
+        artist: String,
+        album: String,
+        source: String,
+        video_id: String,
+        duration_ms: i64,
+        preview_ms: i64,
+    },
+}
+
+fn canvas_cache_key(req: &SpotifyCanvasFetchRequestJson) -> CanvasCacheKey {
+    if !req.track_id_or_uri.trim().is_empty() {
+        return CanvasCacheKey::Track(req.track_id_or_uri.trim().to_owned());
+    }
+    CanvasCacheKey::Recording {
+        title: req.title.trim().to_owned(),
+        artist: req.artist.trim().to_owned(),
+        album: req.album.trim().to_owned(),
+        source: req.media_source.trim().to_owned(),
+        video_id: req.youtube_video_id.trim().to_owned(),
+        duration_ms: req.duration_ms,
+        preview_ms: req.preview_ms,
+    }
+}
+
 /// Native Spotify Canvas resolver with a 128-entry in-memory URL cache.
 pub struct SpotifyCanvasHost {
-    lru: Mutex<BoundedLruCache<String, String>>,
+    lru: Mutex<BoundedLruCache<CanvasCacheKey, String>>,
     tokens: Arc<tokio::sync::Mutex<TokenState>>,
     queue: Arc<EventQueue<MediaEvent>>,
     in_flight: Mutex<Option<InFlightCanvasJob>>,
@@ -153,7 +195,7 @@ impl SpotifyCanvasHost {
         if !consent.can_fetch(req.feature_enabled) {
             return Ok(self.push_canvas_event(job_id, key, None));
         }
-        if let Some(hit) = self.lru.lock().get(&key).cloned() {
+        if let Some(hit) = self.lru.lock().get(&canvas_cache_key(&req)).cloned() {
             return Ok(self.push_canvas_event(job_id, key, Some(hit)));
         }
         self.spawn_canvas_lookup(job_id, key, req)?;
@@ -181,7 +223,7 @@ impl SpotifyCanvasHost {
                 .ok()
                 .flatten();
             if let Some(ref url) = resolved {
-                this.lru.lock().insert(task_key.clone(), url.clone());
+                this.lru.lock().insert(canvas_cache_key(&req), url.clone());
             }
             this.clear_in_flight_if_matches(job_id);
             this.push_canvas_event(job_id, task_key, resolved);
@@ -243,33 +285,39 @@ impl SpotifyCanvasHost {
         req: &SpotifyCanvasFetchRequestJson,
         token: &str,
     ) -> Option<String> {
-        let mut hash = self.tokens.lock().await.find_tracks_hash.clone();
-        let (bytes, rejected) = query_find_tracks(client, req, token, &hash).await;
-        let not_found = bytes
-            .as_deref()
-            .is_some_and(contains_persisted_query_not_found);
-        let bytes = if rejected || not_found {
-            if let Some(new_hash) = self.refresh_query_hash(client, &hash).await {
-                hash = new_hash;
-                query_find_tracks(client, req, token, &hash).await.0
-            } else {
-                bytes
-            }
-        } else {
-            bytes
-        }?;
+        let query = track_search_query(&req.title, &req.artist);
+        let bytes = self.find_tracks(client, &query, token).await?;
         let sel = catalog_select(
             &bytes,
             CatalogKind::SpotifyPathfinderId,
             &CatalogQuery {
                 title: req.title.trim(),
                 artist: req.artist.trim(),
+                album: req.album.trim(),
                 target_ms: req.duration_ms.max(0),
                 ..Default::default()
             },
         )
         .ok()?;
         (!sel.text.is_empty()).then_some(sel.text)
+    }
+
+    async fn find_tracks(&self, client: &Client, query: &str, token: &str) -> Option<Vec<u8>> {
+        let mut hash = self.tokens.lock().await.find_tracks_hash.clone();
+        let (bytes, rejected) = query_find_tracks(client, query, token, &hash).await;
+        let not_found = bytes
+            .as_deref()
+            .is_some_and(contains_persisted_query_not_found);
+        if rejected || not_found {
+            if let Some(new_hash) = self.refresh_query_hash(client, &hash).await {
+                hash = new_hash;
+                query_find_tracks(client, query, token, &hash).await.0
+            } else {
+                bytes
+            }
+        } else {
+            bytes
+        }
     }
 
     async fn refresh_query_hash(&self, client: &Client, failed_hash: &str) -> Option<String> {
@@ -293,9 +341,8 @@ impl SpotifyCanvasHost {
         req: &SpotifyCanvasFetchRequestJson,
     ) -> Option<String> {
         let mxm_tok = self.get_musixmatch_token(client).await?;
-        let dur = ((req.duration_ms.max(0) + 500) / 1000).max(1);
-        let dur_str = dur.to_string();
-        let url = reqwest::Url::parse_with_params(
+        let dur = req.duration_ms.max(0).saturating_add(500) / 1000;
+        let url = track_lookup_url(
             "https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get",
             &[
                 ("format", "json"),
@@ -306,11 +353,10 @@ impl SpotifyCanvasHost {
                 ("q_artist", req.artist.trim()),
                 ("q_artists", req.artist.trim()),
                 ("q_track", req.title.trim()),
-                ("q_duration", dur_str.as_str()),
-                ("f_subtitle_length", dur_str.as_str()),
             ],
-        )
-        .ok()?;
+            dur,
+            &["q_duration", "f_subtitle_length"],
+        )?;
         let body = send_mxm(client, url).await?;
         pick_mxm_spotify_uri(&body, req, dur)
     }
@@ -378,8 +424,8 @@ fn pick_mxm_spotify_uri(
     let q = CatalogQuery {
         title: req.title.trim(),
         artist: req.artist.trim(),
-        album: "",
-        target_ms: dur * 1000,
+        album: req.album.trim(),
+        target_ms: dur.saturating_mul(1000),
         context_bytes: &[],
         context_id: 0,
     };
@@ -485,15 +531,30 @@ fn add_spotify_headers(req: RequestBuilder) -> RequestBuilder {
         .header("Referer", "https://open.spotify.com/")
 }
 
+pub(super) async fn find_artwork_tracks(
+    client: &Client,
+    title: &str,
+    artist: &str,
+) -> Option<Vec<u8>> {
+    static LOOKUP: std::sync::LazyLock<SpotifyCanvasHost> =
+        std::sync::LazyLock::new(|| SpotifyCanvasHost::new(0, ""));
+    let token = LOOKUP.resolve_access_token(client).await?;
+    let query = track_search_query(title, artist);
+    LOOKUP.find_tracks(client, &query, &token).await
+}
+
+fn track_search_query(title: &str, artist: &str) -> String {
+    format!("{} {}", title.trim(), artist.trim())
+}
+
 async fn query_find_tracks(
     client: &Client,
-    req: &SpotifyCanvasFetchRequestJson,
+    query: &str,
     token: &str,
     hash: &str,
 ) -> (Option<Vec<u8>>, bool) {
-    let q = format!("{} {}", req.title.trim(), req.artist.trim());
     let payload = serde_json::json!({
-        "variables": { "query": q.trim(), "limit": 5, "offset": 0 },
+        "variables": { "query": query.trim(), "limit": 5, "offset": 0 },
         "operationName": "findTracks",
         "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } }
     });
@@ -677,6 +738,37 @@ fn current_unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_lookups_separate_recordings_and_sources() {
+        let req: SpotifyCanvasFetchRequestJson =
+            serde_json::from_str(r#"{"title":"Song","artist":"Artist"}"#).unwrap();
+        let key = canvas_cache_key(&req);
+        for variant in [
+            SpotifyCanvasFetchRequestJson {
+                album: "Live".into(),
+                ..req.clone()
+            },
+            SpotifyCanvasFetchRequestJson {
+                media_source: "TIDAL".into(),
+                ..req.clone()
+            },
+            SpotifyCanvasFetchRequestJson {
+                youtube_video_id: "abcdefghijk".into(),
+                ..req.clone()
+            },
+            SpotifyCanvasFetchRequestJson {
+                duration_ms: 180_000,
+                ..req.clone()
+            },
+            SpotifyCanvasFetchRequestJson {
+                preview_ms: 60_000,
+                ..req.clone()
+            },
+        ] {
+            assert_ne!(key, canvas_cache_key(&variant));
+        }
+    }
 
     #[test]
     fn download_page_extracts_only_the_requested_canvas_video() {

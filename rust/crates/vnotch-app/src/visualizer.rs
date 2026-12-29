@@ -1,15 +1,18 @@
 //! `MusicVisualizer` uses the same M07 spectrum, smoothing and DPI-snapped geometry as WPF.
 use crate::canvas::{Target, WHITE};
 use crate::media::report;
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use vnotch_core::audio::dsp::{BarFrameBuffers, BarFrameInput, bar_frame, compute_hashes_str};
 use vnotch_core::foundation::visualizer::{
     VisualizerMorphInput, VisualizerStepInput, check_bars_settled, visualizer_compute_morph_quads,
     visualizer_step_bars,
 };
-use vnotch_rust::sys::m07::{loopback, seqlock::AudioLevelsSnapshot};
+use vnotch_rust::events::{EventQueue, ShellEvent};
+use vnotch_rust::sys::m07::{loopback, mixer, seqlock::AudioLevelsSnapshot};
 use vnotch_rust::sys::m10::MediaSnapshot;
+
+const IDLE_STOP_MS: f64 = 2_000.0;
 
 #[cfg(test)]
 mod tests {
@@ -98,6 +101,69 @@ mod tests {
         assert_eq!(blend_linear_white(dark, 0.0), dark);
         assert_eq!(blend_linear_white(dark, 1.0), WHITE);
     }
+
+    #[test]
+    fn default_device_notification_marks_system_default_capture_stale() {
+        let queue = Arc::new(EventQueue::new(4, 0, 0));
+        let capture = Capture {
+            device: String::new(),
+            slot: Arc::new(Mutex::new(StartupSlot::Pending)),
+            handle: None,
+            volume_source: None,
+            endpoint_events: Some(Arc::clone(&queue)),
+        };
+        assert!(!capture.default_device_changed());
+        assert!(
+            queue
+                .push(ShellEvent::AudioVolumeEndpointsChanged { flow: 0 })
+                .is_ok()
+        );
+        assert!(capture.default_device_changed());
+    }
+
+    #[test]
+    fn spectrum_idle_grace_stops_capture_after_two_seconds_and_resets_when_active() {
+        let mut spectrum = Spectrum {
+            capture: Some(Capture {
+                device: String::new(),
+                slot: Arc::new(Mutex::new(StartupSlot::Pending)),
+                handle: None,
+                volume_source: None,
+                endpoint_events: None,
+            }),
+            retry: 0.0,
+            idle_since: None,
+        };
+        // Still settling bars -> keeps capture warm and no idle timer yet.
+        let _ = spectrum.sample_for_state(None, false, 1_000.0);
+        assert!(spectrum.capture.is_some());
+        assert_eq!(spectrum.idle_deadline(), None);
+
+        // Settled -> arms 2s deadline without tearing down immediately.
+        let _ = spectrum.sample_for_state(None, true, 1_500.0);
+        assert!(spectrum.capture.is_some());
+        assert_eq!(spectrum.idle_deadline(), Some(3_500.0));
+        assert!(!spectrum.poll_idle_stop(3_499.0));
+        assert!(spectrum.capture.is_some());
+
+        // Past 2s -> drops capture cleanly.
+        assert!(spectrum.poll_idle_stop(3_500.0));
+        assert!(spectrum.capture.is_none());
+        assert_eq!(spectrum.idle_deadline(), None);
+    }
+
+    #[test]
+    fn cancelled_startup_slot_prevents_publishing_late_capture() {
+        let slot = Arc::new(Mutex::new(StartupSlot::Cancelled));
+        let mut capture = Capture {
+            device: String::new(),
+            slot: Arc::clone(&slot),
+            handle: None,
+            volume_source: None,
+            endpoint_events: None,
+        };
+        assert!(capture.read().is_none());
+    }
 }
 
 fn fresh(snapshot: &AudioLevelsSnapshot, now: u64) -> bool {
@@ -106,51 +172,170 @@ fn fresh(snapshot: &AudioLevelsSnapshot, now: u64) -> bool {
         && now.saturating_sub(snapshot.timestamp_ms) <= 800
 }
 
+struct StartedCapture {
+    handle: i64,
+    volume_source: Option<i64>,
+}
+
+enum StartupSlot {
+    Pending,
+    Ready(StartedCapture),
+    Failed,
+    Taken,
+    Cancelled,
+}
+
+fn close_capture_resources(handle: Option<i64>, volume_source: Option<i64>) {
+    if let Some(handle) = handle
+        && !loopback::stop_loopback(handle)
+    {
+        report(format_args!("Spectrum endpoint was already closed"));
+    }
+    if let Some(source) = volume_source {
+        let _ = mixer::volume_source_destroy(source);
+    }
+}
+
 struct Capture {
     device: String,
-    ready: Receiver<i64>,
-    _lifetime: Sender<()>,
+    slot: Arc<Mutex<StartupSlot>>,
     handle: Option<i64>,
+    volume_source: Option<i64>,
+    endpoint_events: Option<Arc<EventQueue<ShellEvent>>>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let pending = {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *guard, StartupSlot::Cancelled)
+        };
+        if let StartupSlot::Ready(started) = pending {
+            if self.handle.is_none() {
+                self.handle = Some(started.handle);
+            }
+            if self.volume_source.is_none() {
+                self.volume_source = started.volume_source;
+            }
+        }
+        close_capture_resources(self.handle.take(), self.volume_source.take());
+    }
+}
+
+fn slot_cancelled(slot: &Mutex<StartupSlot>) -> bool {
+    matches!(
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        StartupSlot::Cancelled
+    )
+}
+
+fn finish_capture_start(
+    slot: &Mutex<StartupSlot>,
+    started: Result<StartedCapture, (vnotch_core::VnCoreError, i32)>,
+    fallback_source: Option<i64>,
+) {
+    match started {
+        Ok(capture) => {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, StartupSlot::Pending) {
+                *guard = StartupSlot::Ready(capture);
+            } else {
+                drop(guard);
+                close_capture_resources(Some(capture.handle), capture.volume_source);
+            }
+        }
+        Err((error, hr)) => {
+            report(format_args!("Spectrum startup: {error} ({hr})"));
+            close_capture_resources(None, fallback_source);
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, StartupSlot::Pending) {
+                *guard = StartupSlot::Failed;
+            }
+        }
+    }
+}
+
+fn run_capture_starter(
+    id: &[u16],
+    slot: &Mutex<StartupSlot>,
+    endpoint_events: Option<Arc<EventQueue<ShellEvent>>>,
+) {
+    if slot_cancelled(slot) {
+        return;
+    }
+    let device = (!id.is_empty()).then_some(id);
+    let volume_source = endpoint_events
+        .and_then(|queue| mixer::volume_source_create(false, Some(queue), None).ok());
+    if slot_cancelled(slot) {
+        close_capture_resources(None, volume_source);
+        return;
+    }
+    let started = loopback::start_loopback(device, None, loopback::LegacyCallbacks::default()).map(
+        |(handle, _, _)| StartedCapture {
+            handle,
+            volume_source,
+        },
+    );
+    finish_capture_start(slot, started, volume_source);
 }
 
 impl Capture {
     fn start(device: &str) -> std::io::Result<Self> {
-        let (send, ready) = bounded(1);
-        let (lifetime, stop) = bounded(0);
+        let slot = Arc::new(Mutex::new(StartupSlot::Pending));
+        let worker_slot = Arc::clone(&slot);
         let id: Vec<_> = device.encode_utf16().collect();
-        // The worker owns the lease. A device change drops the sender even if
-        // Windows is still activating the old endpoint on this thread.
+        let endpoint_events = device
+            .is_empty()
+            .then(|| Arc::new(EventQueue::new(4, 0, 0)));
+        let worker_events = endpoint_events.clone();
+        // Start WASAPI off the UI thread, hand the handle to `Capture`, and exit immediately
+        // instead of holding a persistent wrapper thread for the lifetime of the session.
         thread::Builder::new()
-            .name("preview-spectrum".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let device = (!id.is_empty()).then_some(id.as_slice());
-                match loopback::start_loopback(device, None, loopback::LegacyCallbacks::default()) {
-                    Ok((handle, _, _)) => {
-                        if send.send(handle).is_ok() {
-                            let _ = stop.recv();
-                        }
-                        if !loopback::stop_loopback(handle) {
-                            report(format_args!("Spectrum endpoint was already closed"));
-                        }
-                    }
-                    Err((error, hr)) => report(format_args!("Spectrum startup: {error} ({hr})")),
-                }
-            })?;
+            .name("preview-spectrum-init".into())
+            .stack_size(384 * 1024)
+            .spawn(move || run_capture_starter(&id, &worker_slot, worker_events))?;
         Ok(Self {
             device: device.into(),
-            ready,
-            _lifetime: lifetime,
+            slot,
             handle: None,
+            volume_source: None,
+            endpoint_events,
         })
+    }
+
+    fn default_device_changed(&self) -> bool {
+        self.endpoint_events
+            .as_ref()
+            .is_some_and(|queue| queue.drain_latest().is_some())
     }
 
     fn read(&mut self) -> Option<AudioLevelsSnapshot> {
         if self.handle.is_none() {
-            match self.ready.try_recv() {
-                Ok(handle) => self.handle = Some(handle),
-                Err(TryRecvError::Empty) => return Some(AudioLevelsSnapshot::default()),
-                Err(TryRecvError::Disconnected) => return None,
+            let state = {
+                let mut guard = self
+                    .slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match *guard {
+                    StartupSlot::Ready(_) => std::mem::replace(&mut *guard, StartupSlot::Taken),
+                    StartupSlot::Pending => return Some(AudioLevelsSnapshot::default()),
+                    StartupSlot::Failed | StartupSlot::Taken | StartupSlot::Cancelled => {
+                        return None;
+                    }
+                }
+            };
+            if let StartupSlot::Ready(started) = state {
+                self.handle = Some(started.handle);
+                self.volume_source = started.volume_source;
             }
         }
         loopback::poll_loopback_levels(self.handle?).filter(|levels| levels.is_active != 0)
@@ -161,19 +346,64 @@ impl Capture {
 pub struct Spectrum {
     capture: Option<Capture>,
     retry: f64,
+    idle_since: Option<f64>,
 }
 
 impl Spectrum {
-    pub fn sample(&mut self, device: Option<&str>, now: f64) -> AudioLevelsSnapshot {
+    pub fn stop(&mut self) {
+        self.capture = None;
+        self.retry = 0.0;
+        self.idle_since = None;
+    }
+
+    pub fn idle_deadline(&self) -> Option<f64> {
+        self.capture
+            .as_ref()
+            .and(self.idle_since)
+            .map(|since| since + IDLE_STOP_MS)
+    }
+
+    pub fn poll_idle_stop(&mut self, now: f64) -> bool {
+        if self.capture.is_some()
+            && self
+                .idle_since
+                .is_some_and(|since| now - since >= IDLE_STOP_MS)
+        {
+            self.stop();
+            return true;
+        }
+        false
+    }
+
+    pub fn sample_for_state(
+        &mut self,
+        device: Option<&str>,
+        idle_settled: bool,
+        now: f64,
+    ) -> AudioLevelsSnapshot {
         let Some(id) = device else {
-            self.capture = None;
-            self.retry = 0.0;
+            if self.capture.is_none() {
+                self.retry = 0.0;
+                self.idle_since = None;
+            } else if idle_settled {
+                let since = *self.idle_since.get_or_insert(now);
+                if now - since >= IDLE_STOP_MS {
+                    self.stop();
+                }
+            } else {
+                self.idle_since = None;
+            }
             return AudioLevelsSnapshot::default();
         };
+        self.sample_active(id, now)
+    }
+
+    fn sample_active(&mut self, id: &str, now: f64) -> AudioLevelsSnapshot {
+        self.idle_since = None;
         if self
             .capture
             .as_ref()
-            .is_some_and(|capture| capture.device != id)
+            .is_some_and(|capture| capture.device != id || capture.default_device_changed())
         {
             self.capture = None;
             self.retry = 0.0;

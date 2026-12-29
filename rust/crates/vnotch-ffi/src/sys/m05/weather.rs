@@ -31,6 +31,7 @@ const OPEN_METEO_FORECAST_URL: &str = "https://api.open-meteo.com/v1/forecast";
 struct WeatherStateTracker {
     is_running: bool,
     is_fetching: bool,
+    fetch_pending: bool,
 }
 
 struct FetchingGuard<'a>(&'a Mutex<WeatherStateTracker>);
@@ -194,6 +195,7 @@ impl WeatherEngineHost {
     fn apply_worker_action(&self, action: WeatherAction, spawn_actor: bool) {
         match action {
             WeatherAction::Start | WeatherAction::Refresh if spawn_actor => {
+                self.inner.tracker.lock().fetch_pending = true;
                 self.try_schedule_restart();
                 self.inner.wake.notify_one();
             }
@@ -210,7 +212,30 @@ impl WeatherEngineHost {
 
     /// Wake the existing actor so a widget retry respects its privacy and backoff checks.
     pub fn request_refresh(&self) {
+        let cfg = self.inner.settings.lock().clone();
+        if to_flags(&cfg).is_active() {
+            let now_ms = if cfg.now_ms > 0 {
+                cfg.now_ms
+            } else {
+                unix_now_ms()
+            };
+            if !self
+                .inner
+                .cooldowns
+                .lock()
+                .is_cooling_down(OPEN_METEO_FORECAST_HOST, now_ms)
+            {
+                self.inner.tracker.lock().fetch_pending = true;
+            }
+        }
         self.inner.wake.notify_one();
+    }
+
+    /// Returns whether a background weather fetch is currently queued or in flight.
+    #[must_use]
+    pub fn is_fetching(&self) -> bool {
+        let tracker = self.inner.tracker.lock();
+        tracker.is_fetching || tracker.fetch_pending
     }
 
     /// Schedules a cancel-safe background `15 min` weather refresh actor loop.
@@ -302,6 +327,7 @@ impl WeatherInner {
             WeatherAction::Disable => {
                 tracker.is_running = false;
                 tracker.is_fetching = false;
+                tracker.fetch_pending = false;
             }
             WeatherAction::None => {}
         }
@@ -321,9 +347,10 @@ impl WeatherInner {
         };
         let manual_city = clean_city(&cfg.city);
         if let Some(cached) = self.cached_forecast(manual_city.as_deref(), now_ms) {
+            self.tracker.lock().fetch_pending = false;
             return Ok(Some(cached));
         }
-        let Some(_fetching_guard) = self.acquire_fetch_guard(&cfg, now_ms, force) else {
+        let Some(fetching_guard) = self.acquire_fetch_guard(&cfg, now_ms, force) else {
             return Ok(self.latest.lock().clone());
         };
         let Some(client) = self.client.as_ref() else {
@@ -343,6 +370,7 @@ impl WeatherInner {
             now_ms,
         };
         let fetched = run_cancellable_weather_fetch(&ctx, cancel).await;
+        drop(fetching_guard);
         self.finish_refresh(manual_city.as_deref(), now_ms, fetched)
     }
 
@@ -363,6 +391,7 @@ impl WeatherInner {
         force: bool,
     ) -> Option<FetchingGuard<'_>> {
         let mut tracker = self.tracker.lock();
+        tracker.fetch_pending = false;
         if !force && !weather_can_refresh(to_flags(cfg), tracker.is_fetching) {
             return None;
         }
@@ -414,6 +443,9 @@ impl WeatherInner {
                         .lock()
                         .record_failure(fail.host, now_ms, fail.retry_after_ms);
                 }
+                let _ = self
+                    .events
+                    .push(M05Event::WeatherUpdated(self.latest.lock().clone()));
                 Err(fail.err)
             }
         }
@@ -723,5 +755,47 @@ mod tests {
 
         assert_eq!(host.apply_settings(enable), WeatherAction::Start);
         assert!(host.worker_abort.lock().is_some());
+    }
+
+    #[test]
+    fn is_fetching_tracks_pending_disable_and_cached_refresh() {
+        let host = WeatherEngineHost::new();
+        assert!(!host.is_fetching());
+
+        let cfg = WeatherHostSettings {
+            enable_weather: true,
+            allow_online: true,
+            city: "Hanoi".to_owned(),
+            now_ms: 1_000,
+            disable_background_actor: true,
+            ..WeatherHostSettings::default()
+        };
+        assert_eq!(host.apply_settings(cfg.clone()), WeatherAction::Start);
+        assert!(!host.is_fetching());
+
+        host.request_refresh();
+        assert!(host.is_fetching());
+
+        let forecast = WeatherForecast {
+            city: "Hanoi".to_owned(),
+            temperature: 25,
+            high: 29,
+            low: 21,
+            weather_code: 0,
+            condition: "Clear".to_owned(),
+            localization_key: "weather.condition.clear".to_owned(),
+            is_day: true,
+        };
+        host.seed_cached_forecast_for_test(Some("Hanoi"), forecast, 1_000);
+        assert!(host.refresh(false).is_ok() && !host.is_fetching());
+
+        host.request_refresh();
+        assert!(host.is_fetching());
+        let off = WeatherHostSettings {
+            enable_weather: false,
+            ..cfg
+        };
+        assert_eq!(host.apply_settings(off), WeatherAction::Disable);
+        assert!(!host.is_fetching());
     }
 }

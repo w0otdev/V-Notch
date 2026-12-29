@@ -94,7 +94,7 @@ function Get-WorkspaceVersion([string]$CargoTomlPath) {
             return $Matches[1]
         }
     }
-    return "2.7.0"
+    return "2.7.1"
 }
 
 $scriptDir = $PSScriptRoot

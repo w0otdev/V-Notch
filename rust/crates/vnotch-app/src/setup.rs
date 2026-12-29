@@ -961,6 +961,10 @@ impl Wizard {
         self.installation == Installation::Failed
     }
 
+    pub fn installing(&self) -> bool {
+        matches!(self.installation, Installation::Running(_))
+    }
+
     fn select_language(&mut self, index: usize) {
         if let Some(&(code, _, _, _)) = crate::onboarding::LANGUAGES.get(index)
             && self.options.language != code

@@ -5,7 +5,7 @@ use crate::tray::{
     CategoryPress, CategorySlotGeom, Hit, MenuNavKey, Modifiers, Overlay, TextMove, Tray,
 };
 use crate::tray_capture::{Attempt, Kind, Monitor, Policy};
-use crate::tray_store::{Command, DropPayload, Feedback, History, Payload};
+use crate::tray_store::{Command, DropPayload, Feedback, History, HistorySettings, Payload};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -47,7 +47,8 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1776,11 +1777,13 @@ struct DataObjectVtbl {
     _enum_d_advise: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
+type OleBytes = std::sync::Arc<Zeroizing<Vec<u8>>>;
+
 #[repr(C)]
 struct OleDataObject {
     _vtbl: &'static DataObjectVtbl,
     refs: AtomicU32,
-    formats: Vec<(u16, Vec<u8>)>,
+    formats: Vec<(u16, OleBytes)>,
 }
 
 static DATA_OBJECT_VTBL: DataObjectVtbl = DataObjectVtbl {
@@ -1808,10 +1811,13 @@ fn encode_u16_le(units: &[u16]) -> Vec<u8> {
     out
 }
 
-fn payload_formats(payload: &Payload) -> Vec<(u16, Vec<u8>)> {
+fn payload_formats(payload: &mut Payload) -> Vec<(u16, OleBytes)> {
     let mut out = Vec::new();
     if let Some(cf) = registered_u16(ENTRY_DRAG_FORMAT) {
-        out.push((cf, 1u32.to_le_bytes().to_vec()));
+        out.push((
+            cf,
+            OleBytes::new(Zeroizing::new(1u32.to_le_bytes().to_vec())),
+        ));
     }
     if payload.private {
         for (name, flag) in [
@@ -1820,28 +1826,36 @@ fn payload_formats(payload: &Payload) -> Vec<(u16, Vec<u8>)> {
             ("CanUploadToCloudClipboard", 0u32),
         ] {
             if let Some(cf) = registered_u16(name) {
-                out.push((cf, flag.to_le_bytes().to_vec()));
+                out.push((
+                    cf,
+                    OleBytes::new(Zeroizing::new(flag.to_le_bytes().to_vec())),
+                ));
             }
         }
     }
     if !payload.files.is_empty()
         && let Ok(units) = drop_units(&payload.files)
     {
-        out.push((CF_HDROP_U16, encode_u16_le(&units)));
+        out.push((
+            CF_HDROP_U16,
+            OleBytes::new(Zeroizing::new(encode_u16_le(&units))),
+        ));
     }
     append_image_and_text_formats(&mut out, payload);
     out
 }
 
-fn append_image_and_text_formats(out: &mut Vec<(u16, Vec<u8>)>, payload: &Payload) {
-    if let Some(bitmap) = &payload.image {
+fn append_image_and_text_formats(out: &mut Vec<(u16, OleBytes)>, payload: &mut Payload) {
+    if let Some(bitmap) = payload.image.take() {
+        let png = OleBytes::new(bitmap.png);
+        let dib = OleBytes::new(bitmap.dib);
         for name in ["PNG", "image/png"] {
             if let Some(cf) = registered_u16(name) {
-                out.push((cf, bitmap.png.to_vec()));
+                out.push((cf, OleBytes::clone(&png)));
             }
         }
-        out.push((CF_DIBV5_U16, bitmap.dib.to_vec()));
-        out.push((CF_DIB_U16, bitmap.dib.to_vec()));
+        out.push((CF_DIBV5_U16, OleBytes::clone(&dib)));
+        out.push((CF_DIB_U16, dib));
     }
     if payload.has_text() {
         for (name, value) in [(HTML, &payload.html), (RTF, &payload.rtf)] {
@@ -1851,18 +1865,21 @@ fn append_image_and_text_formats(out: &mut Vec<(u16, Vec<u8>)>, payload: &Payloa
             {
                 let mut bytes = value.as_bytes().to_vec();
                 bytes.push(0);
-                out.push((cf, bytes));
+                out.push((cf, OleBytes::new(Zeroizing::new(bytes))));
             }
         }
         if !payload.text.contains('\0') {
             let units: Vec<u16> = payload.text.encode_utf16().chain([0]).collect();
-            out.push((CF_UNICODETEXT_U16, encode_u16_le(&units)));
+            out.push((
+                CF_UNICODETEXT_U16,
+                OleBytes::new(Zeroizing::new(encode_u16_le(&units))),
+            ));
         }
     }
 }
 
 impl OleDataObject {
-    fn from_payload(payload: &Payload) -> ComPtr {
+    fn from_payload(payload: &mut Payload) -> ComPtr {
         let raw = Box::into_raw(Box::new(Self {
             _vtbl: &DATA_OBJECT_VTBL,
             refs: AtomicU32::new(1),
@@ -2137,10 +2154,16 @@ impl OleDropSession {
     }
 }
 
+struct PendingCardDrag {
+    fallback: EntryId,
+    entries: Vec<(EntryId, ClipboardKind)>,
+    reply: crossbeam_channel::Receiver<Option<Payload>>,
+}
+
 #[derive(Default)]
 pub(super) struct Session {
     pub(super) active: bool,
-    pub(super) auto_delete: bool,
+    pub(super) history_settings: HistorySettings,
     pub(super) shortcut: crate::tray_hotkey::Registration,
     focused: bool,
     history: Option<History>,
@@ -2151,6 +2174,7 @@ pub(super) struct Session {
     high: Option<u16>,
     ole_drop: OleDropSession,
     card_drag_start: Option<(EntryId, (f64, f64))>,
+    pending_drag: Option<PendingCardDrag>,
     cat_strip_drag: Option<(f64, f64)>,
     text_drag: u8,
     pending_import: u8,
@@ -2185,11 +2209,15 @@ impl Session {
                 }
             }
         }
-        let enabled = data.clipboard_auto_delete_sensitive;
-        if self.auto_delete != enabled {
-            self.auto_delete = enabled;
+        let settings = HistorySettings {
+            auto_delete_sensitive: data.clipboard_auto_delete_sensitive,
+            retention_days: data.clipboard_retention_days,
+            encrypt_files: data.clipboard_encrypt_history_files,
+        };
+        if self.history_settings != settings {
+            self.history_settings = settings;
             if let Some(worker) = &self.history {
-                worker.configure(enabled);
+                worker.configure(settings);
             }
         }
     }
@@ -2199,7 +2227,7 @@ impl Session {
             Some(ref mut worker) => Ok(worker),
             None => Ok(self
                 .history
-                .insert(History::start(self.auto_delete, hwnd as isize)?)),
+                .insert(History::start(self.history_settings, hwnd as isize)?)),
         }
     }
 
@@ -2223,19 +2251,17 @@ impl Session {
         if self.listener.is_none() {
             return false;
         }
-        if !self.monitor.enabled() {
-            return true;
-        }
         let sequence = sequence_number();
         let own = owner_pid(platform::get_clipboard_owner()) == std::process::id();
-        if let Some(notice) = self.monitor.notice(sequence, own)
+        let (changed, notice) = self.monitor.observe(sequence, own);
+        if let Some(notice) = notice
             && let Err(err) = self
                 .worker(hwnd)
                 .and_then(|worker| Ok(worker.capture(notice)?))
         {
             crate::media::report(format_args!("Starting clipboard reader: {err}"));
         }
-        true
+        changed
     }
 
     fn expired(&self) -> bool {
@@ -2267,7 +2293,8 @@ impl Preview {
         now: f64,
         ms: i64,
     ) -> crate::Result<bool> {
-        if !self.clipboard.shortcut.matches(msg.wParam, msg.lParam)
+        if self.panels.spotlight_owns_notch
+            || !self.clipboard.shortcut.matches(msg.wParam, msg.lParam)
             || !self.view.toggle_clipboard(now)
         {
             return Ok(false);
@@ -2519,6 +2546,7 @@ impl Preview {
         }
         let had_drag = has_active_tray_drag(&self.clipboard, &self.view.tray);
         self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
         if self.clipboard.cat_strip_drag.take().is_some() {
             let reduced = self.view.tray.reduced_motion();
             self.view.tray.categories.release_overscroll(now, reduced);
@@ -2565,6 +2593,17 @@ impl Preview {
         }
     }
 
+    fn poll_expired_history(&mut self, now: f64) -> bool {
+        if !self.clipboard.expired() {
+            return false;
+        }
+        self.view.tray.history_changed();
+        if self.view.tray.search_ready() {
+            self.submit(Command::Refresh, now);
+        }
+        true
+    }
+
     pub(super) fn refresh_clipboard(&mut self, now: f64) -> bool {
         let mut changed = self.drain_drop_actions(now);
         if let Some(icons) = &self.clipboard.icons {
@@ -2576,8 +2615,10 @@ impl Preview {
         let received = self.receive_tray(now);
         if self.clipboard.active {
             changed |= received;
+            changed |= self.poll_card_drag(now);
             changed |= self.view.tray.poll_icons(now);
             changed |= self.view.tray.poll_thumbnails_at(now);
+            changed |= self.poll_expired_history(now);
         }
         changed |= self.drain_history_events(now);
         changed
@@ -2596,6 +2637,10 @@ impl Preview {
         for event in updates {
             match event {
                 Feedback::None => history_dirty = true,
+                Feedback::PartialImport(saved, failed) => {
+                    history_dirty = true;
+                    self.view.tray.partial_import(saved, failed, now);
+                }
                 Feedback::Message(key) => self.view.tray.message(key, now),
                 Feedback::Approval(item) => self.view.tray.enqueue_approval(item, now),
                 Feedback::Copy(_)
@@ -2662,6 +2707,7 @@ impl Preview {
         self.clipboard.focused = active;
         self.clipboard.high = None;
         self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
         if !self.clipboard.ole_drop.registered() {
             accept_files(self.hwnd, active);
         }
@@ -2912,6 +2958,7 @@ impl Preview {
         }
         self.clipboard.focused = true;
         self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
         self.clipboard.cat_strip_drag = None;
         self.clipboard.text_drag = 0;
         let mods = modifiers();
@@ -3064,6 +3111,7 @@ impl Preview {
 
     pub(super) fn tray_release(&mut self, msg: &MSG, now: f64) -> bool {
         self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
         self.clipboard.text_drag = 0;
         if self.clipboard.cat_strip_drag.take().is_some() {
             let reduced = self.view.tray.reduced_motion();
@@ -3150,31 +3198,64 @@ impl Preview {
     fn start_card_drag(&mut self, fallback_id: EntryId, now: f64) {
         self.view.tray.clear_held();
         self.view.tray.end_press(now);
-        // SAFETY: Release mouse capture before OLE `DoDragDrop` takes its own drag capture.
-        unsafe {
-            if GetCapture() == self.hwnd {
-                ReleaseCapture();
-            }
-        }
         if self.view.tray.selected_has_personal() && !self.view.tray.data.unlocked {
+            self.release_tray_capture();
             return;
         }
         let entries = self.drag_card_entries(fallback_id);
-        let ids: Vec<EntryId> = entries.iter().map(|(id, _)| *id).collect();
-        let Some(payload) = self
+        let ids = entries.iter().map(|(id, _)| *id).collect();
+        let Some(reply) = self
             .clipboard
             .history
             .as_ref()
             .and_then(|worker| worker.export_selection(ids))
         else {
+            self.release_tray_capture();
+            self.view.tray.message("clipboard.error", now);
             return;
         };
-        self.run_ole_card_drag(&payload, entries, now);
+        self.clipboard.pending_drag = Some(PendingCardDrag {
+            fallback: fallback_id,
+            entries,
+            reply,
+        });
+    }
+
+    fn poll_card_drag(&mut self, now: f64) -> bool {
+        let Some(pending) = self.clipboard.pending_drag.take() else {
+            return false;
+        };
+        // SAFETY: Query the owning UI thread's capture and current mouse state before entering OLE.
+        let held = unsafe { GetCapture() == self.hwnd && GetKeyState(i32::from(VK_LBUTTON)) < 0 };
+        if !held
+            || !self.clipboard.focused
+            || !matches!(self.view.tray.overlay, Overlay::None)
+            || self.drag_card_entries(pending.fallback) != pending.entries
+            || (self.view.tray.selected_has_personal() && !self.view.tray.data.unlocked)
+        {
+            self.release_tray_capture();
+            return true;
+        }
+        match pending.reply.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                self.clipboard.pending_drag = Some(pending);
+                return false;
+            }
+            Ok(Some(mut payload)) => {
+                self.release_tray_capture();
+                self.run_ole_card_drag(&mut payload, pending.entries, now);
+            }
+            _ => {
+                self.release_tray_capture();
+                self.view.tray.message("clipboard.error", now);
+            }
+        }
+        true
     }
 
     fn run_ole_card_drag(
         &mut self,
-        payload: &Payload,
+        payload: &mut Payload,
         entries: Vec<(EntryId, ClipboardKind)>,
         now: f64,
     ) {
@@ -3557,6 +3638,13 @@ impl Preview {
     }
 
     fn step_card_ole_drag(&mut self, pressed: bool, point: (f64, f64), now: f64) -> bool {
+        if self.clipboard.pending_drag.is_some() {
+            if !pressed {
+                self.clipboard.pending_drag = None;
+                self.finish_aborted_drag(now);
+            }
+            return true;
+        }
         let Some((id, start)) = self.clipboard.card_drag_start else {
             return false;
         };
@@ -3573,7 +3661,7 @@ impl Preview {
         false
     }
 
-    fn wheel_point(&mut self, lparam: isize, now: f64) -> (f64, f64) {
+    pub(super) fn wheel_point(&mut self, lparam: isize, now: f64) -> (f64, f64) {
         let [x_lo, x_hi, y_lo, y_hi, ..] = lparam.to_le_bytes();
         let mut client = POINT {
             x: i32::from(i16::from_le_bytes([x_lo, x_hi])),
@@ -3652,6 +3740,7 @@ enum CharAction {
 
 fn has_active_tray_drag(session: &Session, tray: &Tray) -> bool {
     session.card_drag_start.is_some()
+        || session.pending_drag.is_some()
         || session.cat_strip_drag.is_some()
         || session.text_drag != 0
         || tray.reorder.active.is_some()
@@ -3666,6 +3755,7 @@ fn clear_session_drags(
     now: f64,
 ) {
     session.card_drag_start = None;
+    session.pending_drag = None;
     session.text_drag = 0;
     if session.cat_strip_drag.take().is_some() {
         let reduced = tray.reduced_motion();
@@ -3693,6 +3783,18 @@ fn press_sound_cue(hit: &Hit) -> Option<InteractionCue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ole_aliases_share_original_bitmap_allocations() -> crate::Result<()> {
+        let mut payload = sample_drag_payload()?;
+        let bitmap = payload.image.as_ref().unwrap();
+        let dib = bitmap.dib.as_ptr();
+        let png = bitmap.png.as_ptr();
+        let formats = payload_formats(&mut payload);
+        assert_eq!(formats.iter().filter(|(_, b)| b.as_ptr() == dib).count(), 2);
+        assert_eq!(formats.iter().filter(|(_, b)| b.as_ptr() == png).count(), 2);
+        Ok(())
+    }
 
     #[test]
     fn ansi_rtf_preserves_code_page_bytes_without_reencoding_html() {
@@ -3774,8 +3876,8 @@ mod tests {
 
     #[test]
     fn outbound_data_object_enumerates_formats_and_roundtrips_drop_reader() -> crate::Result<()> {
-        let payload = sample_drag_payload()?;
-        let obj = OleDataObject::from_payload(&payload);
+        let mut payload = sample_drag_payload()?;
+        let obj = OleDataObject::from_payload(&mut payload);
         // SAFETY: `obj.0` is a live `OleDataObject` COM pointer for this test scope.
         let data = unsafe { <IDataObject as Interface>::from_raw_borrowed(&obj.0).unwrap() };
         assert!(supports_drop_data(data) && data_has_named(data, ENTRY_DRAG_FORMAT));
@@ -3832,7 +3934,7 @@ mod tests {
         let bridge = sample_drop_bridge();
         let mut payload = Payload::default();
         payload.text.push_str("plain note");
-        let obj = OleDataObject::from_payload(&payload);
+        let obj = OleDataObject::from_payload(&mut payload);
         // SAFETY: Borrows live `OleDataObject` pointer synchronously.
         let data = unsafe { <IDataObject as Interface>::from_raw_borrowed(&obj.0).unwrap() };
         let origin_x = i32::try_from((crate::render::WIDTH - 920) / 2).unwrap();

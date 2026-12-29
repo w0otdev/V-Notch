@@ -380,6 +380,18 @@ mod tests {
     }
 
     #[test]
+    fn set_weather_loading_toggles_loading_flag() -> Result<()> {
+        let mut widgets = Widgets::new(96)?;
+        assert!(!widgets.weather_loading);
+        assert!(widgets.set_weather_loading(true));
+        assert!(!widgets.set_weather_loading(true));
+        assert!(widgets.weather_loading);
+        assert!(widgets.set_weather_loading(false));
+        assert!(!widgets.weather_loading);
+        Ok(())
+    }
+
+    #[test]
     fn calendar_reset_widget_hover_and_weather_skeleton_follow_wpf_rules() {
         let mut cal = Calendar::default();
         assert!(cal.scroll_at(-120, 100.0, false));
@@ -1631,6 +1643,12 @@ impl Widgets {
 
     pub fn set_now(&mut self, now: f64) {
         self.now_override = Some(now);
+    }
+
+    pub fn set_weather_loading(&mut self, loading: bool) -> bool {
+        let changed = self.weather_loading != loading;
+        self.weather_loading = loading;
+        changed
     }
 
     pub fn animating(&self, now: f64) -> bool {

@@ -166,7 +166,11 @@ impl AppSession {
                 flag.store(true, Ordering::Release);
             }
         }
-        APP_SESSIONS.remove(handle)
+        let removed = APP_SESSIONS.remove(handle);
+        if removed {
+            crate::sys::m05::release_m05_session(handle);
+        }
+        removed
     }
 
     /// Drains queued [`AppSessionEvent`] items into `out` (bounded by `max_items`).
@@ -199,14 +203,26 @@ impl AppSession {
         let app_version = self.app_version.clone();
 
         drop(rt.spawn_blocking(move || {
-            run_install_job_blocking(&InstallJobRun {
-                job_id,
-                options: &options,
-                cancel: &cancel,
-                stop_flag: &stop_flag,
-                app_version: &app_version,
-                queue: &queue,
-            });
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_install_job_blocking(&InstallJobRun {
+                    job_id,
+                    options: &options,
+                    cancel: &cancel,
+                    stop_flag: &stop_flag,
+                    app_version: &app_version,
+                    queue: &queue,
+                });
+            }))
+            .is_err();
+            if panicked {
+                push_install_outcome(
+                    job_id,
+                    Err(VnCoreError::Failure(
+                        "Installation task terminated unexpectedly.".to_owned(),
+                    )),
+                    &queue,
+                );
+            }
             let _ = jobs.lock().remove(&job_id);
         }));
         Ok(job_id)
@@ -291,7 +307,7 @@ fn forward_install_progress<'a>(
         if run.cancel.load(Ordering::Acquire) || run.stop_flag.load(Ordering::Acquire) {
             combined_cancel.store(true, Ordering::Release);
         }
-        let _ = run.queue.push(AppSessionEvent::InstallProgress {
+        let _ = run.queue.push_latest(AppSessionEvent::InstallProgress {
             job_id: run.job_id,
             stage_code: progress.stage as u8,
             status_key: progress.status_key,
@@ -325,6 +341,7 @@ fn run_install_job_blocking(run: &InstallJobRun<'_>) {
     );
     let mut host = Win32InstallHost {
         roaming_app_data: folders.roaming_app_data,
+        local_app_data: folders.local_app_data,
         app_version: run.app_version.to_owned(),
     };
     let req = InstallRequest {
@@ -356,11 +373,41 @@ fn push_install_outcome(
             error: Some(err.to_string()),
         },
     };
-    let _ = queue.push(event);
+    // Evict superseded progress events if bounded capacity is full so InstallFinished is never lost.
+    let _ = queue.push_latest(event);
+}
+
+/// Runs the detached `--cleanup-worker` executable flow for statically linked uninstalls.
+///
+/// # Errors
+/// Returns [`VnCoreError`] if environment/path validation or directory cleanup fails.
+pub fn run_detached_cleanup_worker() -> Result<(), VnCoreError> {
+    super::setup_cleanup_worker::run_exe_worker()
+}
+
+fn sync_settings_language(path: &Path, language: &str) -> Result<(), VnCoreError> {
+    if !path.exists() {
+        return initialize_settings_file(path, language);
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    if let Some(map) = doc.as_object_mut() {
+        map.insert(
+            "Language".to_owned(),
+            serde_json::Value::String(language.to_owned()),
+        );
+    }
+    let json =
+        serde_json::to_string_pretty(&doc).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json.as_bytes()).map_err(|e| VnCoreError::Failure(e.to_string()))?;
+    std::fs::rename(&tmp, path).map_err(|e| VnCoreError::Failure(e.to_string()))
 }
 
 struct Win32InstallHost {
     roaming_app_data: String,
+    local_app_data: String,
     app_version: String,
 }
 
@@ -410,10 +457,20 @@ impl SetupInstallHost for Win32InstallHost {
     }
 
     fn save_settings(&mut self, language: &str) -> Result<(), VnCoreError> {
-        let settings_path = Path::new(&self.roaming_app_data)
+        let roaming_path = Path::new(&self.roaming_app_data)
             .join(APP_NAME)
             .join("settings.json");
-        initialize_settings_file(&settings_path, language)
+        sync_settings_language(&roaming_path, language)?;
+        if !self.local_app_data.trim().is_empty() {
+            let preview_path = Path::new(&self.local_app_data)
+                .join(APP_NAME)
+                .join("NativePreview")
+                .join("settings.json");
+            if preview_path.is_file() {
+                sync_settings_language(&preview_path, language)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -436,5 +493,61 @@ mod tests {
             Some("recovery")
         );
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sync_settings_language_initializes_and_updates_existing_profile() {
+        let root = std::env::temp_dir().join(format!("vnotch-lang-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("settings.json");
+        sync_settings_language(&path, "vi").unwrap();
+        let initial: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(initial["Language"], "vi");
+
+        std::fs::write(&path, r#"{"Language":"en","Width":260,"CustomFlag":true}"#).unwrap();
+        sync_settings_language(&path, "ja").unwrap();
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(updated["Language"], "ja");
+        assert_eq!(updated["Width"], 260);
+        assert_eq!(updated["CustomFlag"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn push_install_outcome_never_drops_terminal_event_when_queue_is_full() {
+        let queue = EventQueue::new(4, 0, WM_VNOTCH_WAKE);
+        for step in 1..=8_u32 {
+            let _ = queue.push_latest(AppSessionEvent::InstallProgress {
+                job_id: 7,
+                stage_code: 2,
+                status_key: "setup.install.installingFile",
+                detail: Some(format!("file-{step}")),
+                current_step: step,
+                total_steps: 8,
+                is_indeterminate: false,
+            });
+        }
+        push_install_outcome(
+            7,
+            Ok(SetupInstallOutcome {
+                install_directory: "C:\\V-Notch".into(),
+                installed_file_count: 8,
+                preserved_recovery_dir: None,
+            }),
+            &queue,
+        );
+        let mut drained = Vec::new();
+        queue.drain_into(&mut drained, 16);
+        assert!(matches!(
+            drained.last(),
+            Some(AppSessionEvent::InstallFinished {
+                job_id: 7,
+                succeeded: true,
+                ..
+            })
+        ));
     }
 }

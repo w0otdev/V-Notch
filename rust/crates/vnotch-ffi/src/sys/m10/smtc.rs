@@ -82,8 +82,14 @@ pub struct SmtcRawSession {
     pub playback_rate: f64,
     /// Whether seek control is enabled.
     pub is_seek_enabled: bool,
+    /// Properties captured together with the title, including the exact session's thumbnail.
+    #[cfg(all(windows, not(miri)))]
+    pub properties:
+        Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties>,
     /// True when the OS SMTC session advertises album artwork/thumbnail.
     pub has_thumbnail: bool,
+    /// Per-session property revision used to refresh the correct artwork.
+    pub media_props_seq: u64,
     /// Timeline `LastUpdatedTime` converted to `.NET` UTC ticks.
     pub last_updated_utc_ticks: i64,
 }
@@ -154,6 +160,16 @@ const VK_MEDIA_PREV_TRACK: u8 = 0xB1;
 const VK_MEDIA_PLAY_PAUSE: u8 = 0xB3;
 /// `.NET` ticks per second (`10_000_000`).
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
+/// Lead before timeline end (`0.2s`) so HTML5 players play through and emit `ended`.
+const END_EDGE_LEAD_TICKS: i64 = 2_000_000;
+
+fn compute_end_edge_seek_target(start_ticks: i64, end_ticks: i64) -> Option<i64> {
+    (end_ticks > start_ticks).then(|| (end_ticks - END_EDGE_LEAD_TICKS).max(start_ticks))
+}
+
+fn should_try_skip(control_enabled: Option<bool>) -> bool {
+    control_enabled.unwrap_or(true)
+}
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RewindTracker {
@@ -241,9 +257,7 @@ fn title_matches_hint(session_title: &str, hint_track: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    let al = a.to_ascii_lowercase();
-    let bl = b.to_ascii_lowercase();
-    al.contains(&bl) || bl.contains(&al)
+    a.eq_ignore_ascii_case(b)
 }
 
 #[cfg(any(test, all(windows, not(miri))))]
@@ -263,37 +277,24 @@ fn select_session_candidate(
     let key = hint.session_key.filter(|s| !s.is_empty());
     let app = hint.app_id.filter(|s| !s.is_empty());
     let track = hint.track.filter(|s| !s.is_empty());
-    let exact_key = key.and_then(|k| candidates.iter().position(|c| c.session_key == k));
-    if let Some(idx) = exact_key {
-        let same_app_count = candidates
-            .iter()
-            .filter(|c| c.app_id.eq_ignore_ascii_case(candidates[idx].app_id))
-            .count();
-        if same_app_count <= 1 || track.is_none_or(|t| title_matches_hint(candidates[idx].title, t))
-        {
-            return Some(idx);
-        }
+    if let Some(key) = key {
+        return candidates.iter().position(|c| c.session_key == key);
     }
-    if let (Some(a), Some(t)) = (app, track)
-        && let Some(idx) = candidates
-            .iter()
-            .position(|c| c.app_id.eq_ignore_ascii_case(a) && title_matches_hint(c.title, t))
-    {
-        return Some(idx);
+    let app = app?;
+    let mut matches = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.app_id.eq_ignore_ascii_case(app));
+    let (first, _) = matches.next()?;
+    if matches.next().is_none() {
+        return Some(first);
     }
-    if exact_key.is_some() {
-        return exact_key;
-    }
-    app.and_then(|a| {
-        candidates
-            .iter()
-            .position(|c| c.app_id.eq_ignore_ascii_case(a) && c.is_playing)
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .position(|c| c.app_id.eq_ignore_ascii_case(a))
-            })
-    })
+    let mut preferred = candidates.iter().enumerate().filter(|(_, c)| {
+        c.app_id.eq_ignore_ascii_case(app)
+            && track.map_or(c.is_playing, |t| title_matches_hint(c.title, t))
+    });
+    let (index, _) = preferred.next()?;
+    preferred.next().is_none().then_some(index)
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -312,12 +313,14 @@ mod winrt_impl {
         DIRTY_CURRENT, DIRTY_MEDIA_PROPS, DIRTY_PLAYBACK, DIRTY_SESSIONS, DIRTY_TIMELINE,
         FILETIME_TO_DOTNET_TICKS, RewindTracker, SessionCandidate, SessionHint, SmtcDirtyFlags,
         SmtcRawSession, TransportAction, TransportOutcome, VK_MEDIA_NEXT_TRACK,
-        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, compute_seek_target, current_utc_dotnet_ticks,
-        extrapolate_live_position, select_session_candidate, stable_session_key,
+        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, compute_end_edge_seek_target,
+        compute_seek_target, current_utc_dotnet_ticks, extrapolate_live_position,
+        select_session_candidate, should_try_skip, stable_session_key,
     };
     use crate::sys::m04::win32_misc::send_extended_key_tap;
-    use std::collections::HashMap;
+    use crate::sys::webcam::devices::WinRtMtaGuard;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use vnotch_core::VnCoreError;
     use vnotch_core::media::platform::is_browser_app;
     use windows::Foundation::TypedEventHandler;
@@ -326,12 +329,25 @@ mod winrt_impl {
         GlobalSystemMediaTransportControlsSessionManager as SmtcManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     };
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+    // A delayed callback or failed revocation must not retain the old engine state.
+    pub(super) fn weak_marker(
+        dirty: &Arc<SmtcDirtyFlags>,
+        mask: u32,
+    ) -> impl Fn() + Send + Sync + use<> {
+        let weak = Arc::downgrade(dirty);
+        move || {
+            if let Some(flags) = weak.upgrade() {
+                flags.mark(mask);
+            }
+        }
+    }
 
     struct BoundSession {
         session: SmtcSession,
         source_app_id: String,
         session_key: String,
+        media_props_seq: Arc<AtomicU64>,
         media_tok: Option<i64>,
         playback_tok: Option<i64>,
         timeline_tok: Option<i64>,
@@ -344,24 +360,27 @@ mod winrt_impl {
             source_app_id: String,
             session_key: String,
         ) -> Self {
-            let d1 = Arc::clone(dirty);
+            let media_props_seq = Arc::new(AtomicU64::new(0));
+            let revision = Arc::clone(&media_props_seq);
+            let d1 = weak_marker(dirty, DIRTY_MEDIA_PROPS);
             let media_tok = session
                 .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                    d1.mark(DIRTY_MEDIA_PROPS);
+                    revision.fetch_add(1, Ordering::Relaxed);
+                    d1();
                     Ok(())
                 }))
                 .ok();
-            let d2 = Arc::clone(dirty);
+            let d2 = weak_marker(dirty, DIRTY_PLAYBACK);
             let playback_tok = session
                 .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                    d2.mark(DIRTY_PLAYBACK);
+                    d2();
                     Ok(())
                 }))
                 .ok();
-            let d3 = Arc::clone(dirty);
+            let d3 = weak_marker(dirty, DIRTY_TIMELINE);
             let timeline_tok = session
                 .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                    d3.mark(DIRTY_TIMELINE);
+                    d3();
                     Ok(())
                 }))
                 .ok();
@@ -369,6 +388,7 @@ mod winrt_impl {
                 session,
                 source_app_id,
                 session_key,
+                media_props_seq,
                 media_tok,
                 playback_tok,
                 timeline_tok,
@@ -393,8 +413,9 @@ mod winrt_impl {
         manager: SmtcManager,
         dirty: Arc<SmtcDirtyFlags>,
         sessions_tok: i64,
-        current_tok: i64,
+        current_tok: Option<i64>,
         bound: Vec<BoundSession>,
+        rebind_pending: bool,
         rewind: RewindTracker,
     }
 
@@ -404,10 +425,12 @@ mod winrt_impl {
         ///
         /// # Errors
         /// Returns [`VnCoreError::Failure`] if SMTC manager acquisition or handler binding fails.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "Bind handlers in the manager creation scope"
+        )]
         pub async fn connect(dirty: Arc<SmtcDirtyFlags>) -> Result<Self, VnCoreError> {
-            // SAFETY: Initializing MTA on this Tokio worker thread is idempotent; RPC_E_CHANGED_MODE
-            // is harmless because WinRT agile proxies marshal safely across apartments.
-            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            WinRtMtaGuard::ensure_thread()?;
             let manager = SmtcManager::RequestAsync()
                 .map_err(|e| VnCoreError::Failure(format!("SMTC RequestAsync failed: {e}")))?
                 .await
@@ -415,65 +438,94 @@ mod winrt_impl {
                     VnCoreError::Failure(format!("SMTC RequestAsync await failed: {e}"))
                 })?;
 
-            let d1 = Arc::clone(&dirty);
+            let d1 = weak_marker(&dirty, DIRTY_SESSIONS);
             let sessions_tok = manager
                 .SessionsChanged(&TypedEventHandler::new(move |_, _| {
-                    d1.mark(DIRTY_SESSIONS);
+                    d1();
                     Ok(())
                 }))
                 .map_err(|e| VnCoreError::Failure(format!("SMTC SessionsChanged failed: {e}")))?;
 
-            let d2 = Arc::clone(&dirty);
-            let current_tok = manager
+            let d2 = weak_marker(&dirty, DIRTY_CURRENT);
+            // Arm Drop immediately so a partial subscription is rolled back.
+            let mut adapter = Self {
+                manager,
+                dirty,
+                sessions_tok,
+                current_tok: None,
+                bound: Vec::new(),
+                rebind_pending: false,
+                rewind: RewindTracker::default(),
+            };
+            let current_tok = adapter
+                .manager
                 .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                    d2.mark(DIRTY_CURRENT);
+                    d2();
                     Ok(())
                 }))
                 .map_err(|e| {
                     VnCoreError::Failure(format!("SMTC CurrentSessionChanged failed: {e}"))
                 })?;
 
-            Ok(Self {
-                manager,
-                dirty,
-                sessions_tok,
-                current_tok,
-                bound: Vec::new(),
-                rewind: RewindTracker::default(),
-            })
+            adapter.current_tok = Some(current_tok);
+            Ok(adapter)
         }
 
         fn rebind_sessions(&mut self) -> Result<(), VnCoreError> {
-            for bound in self.bound.drain(..) {
-                bound.revoke();
-            }
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+            self.rebind_pending = true;
             let list = self
                 .manager
                 .GetSessions()
                 .map_err(|e| VnCoreError::Failure(format!("SMTC GetSessions failed: {e}")))?;
-            let count = list.Size().unwrap_or(0);
-            let mut ordinals: HashMap<String, usize> = HashMap::new();
+            let count = list
+                .Size()
+                .map_err(|e| VnCoreError::Failure(format!("SMTC session count: {e}")))?;
+            // Finish enumeration before changing subscriptions. A failed read is not a tab closure.
+            let mut live = Vec::new();
             for idx in 0..count {
-                let Ok(session) = list.GetAt(idx) else {
-                    continue;
-                };
-                let Ok(aumid_h) = session.SourceAppUserModelId() else {
-                    continue;
-                };
-                let source_app_id = aumid_h.to_string_lossy();
-                let entry = ordinals
-                    .entry(source_app_id.to_ascii_lowercase())
-                    .or_insert(0);
-                let session_key = stable_session_key(&source_app_id, *entry);
-                *entry += 1;
-                self.bound.push(BoundSession::bind(
-                    &self.dirty,
-                    session,
-                    source_app_id,
-                    session_key,
-                ));
+                let session = list
+                    .GetAt(idx)
+                    .map_err(|e| VnCoreError::Failure(format!("SMTC session {idx}: {e}")))?;
+                let app = session
+                    .SourceAppUserModelId()
+                    .map_err(|e| VnCoreError::Failure(format!("SMTC source {idx}: {e}")))?;
+                live.push((session, app.to_string_lossy()));
             }
+            let mut old = std::mem::take(&mut self.bound);
+            for (session, app) in live {
+                // windows-rs compares COM identity through IUnknown, independent of list order.
+                if let Some(index) = old.iter().position(|b| b.session == session) {
+                    self.bound.push(old.swap_remove(index));
+                } else {
+                    let key = stable_session_key(&app, NEXT_ID.fetch_add(1, Ordering::Relaxed));
+                    self.bound
+                        .push(BoundSession::bind(&self.dirty, session, app, key));
+                }
+            }
+            for obsolete in old {
+                obsolete.revoke();
+            }
+            self.rebind_pending = false;
             Ok(())
+        }
+
+        pub(crate) fn has_binding(&self, key: &str) -> bool {
+            self.bound.iter().any(|b| b.session_key == key)
+        }
+
+        fn current_key(&self) -> Option<&str> {
+            let current = self.manager.GetCurrentSession().ok()?;
+            if let Some(entry) = self.bound.iter().find(|b| b.session == current) {
+                return Some(&entry.session_key);
+            }
+            let app = current.SourceAppUserModelId().ok()?.to_string_lossy();
+            let mut matches = self.bound.iter().filter(|b| b.source_app_id == app);
+            let only = matches.next()?;
+            matches
+                .next()
+                .is_none()
+                .then_some(only.session_key.as_str())
         }
 
         /// Reads all active SMTC sessions asynchronously, rebinding handlers only when sessions change.
@@ -484,26 +536,23 @@ mod winrt_impl {
             &mut self,
             force_rebind: bool,
         ) -> Result<Vec<SmtcRawSession>, VnCoreError> {
-            if force_rebind || self.bound.is_empty() {
+            if force_rebind || self.rebind_pending || self.bound.is_empty() {
                 self.rebind_sessions()?;
             }
-            let current_aumid = self
-                .manager
-                .GetCurrentSession()
-                .ok()
-                .and_then(|s| s.SourceAppUserModelId().ok())
-                .map(|h| h.to_string_lossy());
-            let (out, stale) = read_bound_sessions(&self.bound, current_aumid.as_deref()).await;
+            let (out, stale) = read_bound_sessions(&self.bound, self.current_key()).await;
             if stale && !force_rebind {
                 self.rebind_sessions()?;
-                let (refreshed, _) =
-                    read_bound_sessions(&self.bound, current_aumid.as_deref()).await;
+                let (refreshed, _) = read_bound_sessions(&self.bound, self.current_key()).await;
                 return Ok(refreshed);
             }
             Ok(out)
         }
 
         /// Dispatches a transport command to the matching or current SMTC session with smart fallbacks.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "Keep transport fallback order explicit"
+        )]
         pub async fn dispatch_transport(
             &mut self,
             hint: SessionHint<'_>,
@@ -511,28 +560,58 @@ mod winrt_impl {
             position_ticks: i64,
         ) -> TransportOutcome {
             let target = self.pick_session(hint).await;
-            match action {
-                TransportAction::TogglePlayPause => Self::dispatch_toggle(target.as_ref()).await,
-                TransportAction::Next => self.dispatch_next(target.as_ref()).await,
-                TransportAction::Previous => self.dispatch_previous(target.as_ref()).await,
-                TransportAction::Seek => Self::dispatch_seek(target.as_ref(), position_ticks).await,
+            let targeted =
+                hint.session_key.is_some() || hint.app_id.is_some() || hint.track.is_some();
+            if targeted && target.is_none() {
+                return TransportOutcome::Handled(false);
             }
-        }
-
-        async fn dispatch_toggle(target: Option<&SmtcSession>) -> TransportOutcome {
-            if let Some(sess) = target
-                && try_toggle_session(sess).await
+            let session = target.as_ref();
+            let outcome = match action {
+                TransportAction::TogglePlayPause => TransportOutcome::Handled(match session {
+                    Some(sess) => try_toggle_session(sess).await,
+                    None => false,
+                }),
+                TransportAction::Next => self.dispatch_next(session).await,
+                TransportAction::Previous => {
+                    self.dispatch_previous(session, hint.session_key).await
+                }
+                TransportAction::Seek => return Self::dispatch_seek(session, position_ticks).await,
+            };
+            if !matches!(
+                outcome,
+                TransportOutcome::Handled(false) | TransportOutcome::BrowserNavigateBack
+            ) {
+                return outcome;
+            }
+            // Global keys and browser history cannot target a particular SMTC session.
+            if targeted
+                && (self.rebind_sessions().is_err()
+                    || self.bound.len() != 1
+                    || session != self.bound.first().map(|entry| &entry.session)
+                    || self.current_key()
+                        != self.bound.first().map(|entry| entry.session_key.as_str()))
             {
-                return TransportOutcome::Handled(true);
+                return TransportOutcome::Handled(false);
             }
-            send_extended_key_tap(VK_MEDIA_PLAY_PAUSE);
+            if outcome == TransportOutcome::BrowserNavigateBack {
+                return outcome;
+            }
+            send_extended_key_tap(match action {
+                TransportAction::TogglePlayPause => VK_MEDIA_PLAY_PAUSE,
+                TransportAction::Next => VK_MEDIA_NEXT_TRACK,
+                TransportAction::Previous => VK_MEDIA_PREV_TRACK,
+                TransportAction::Seek => return TransportOutcome::Handled(false),
+            });
             TransportOutcome::Handled(true)
         }
 
         async fn dispatch_next(&mut self, target: Option<&SmtcSession>) -> TransportOutcome {
             self.rewind.reset();
             if let Some(sess) = target {
-                if let Ok(op) = sess.TrySkipNextAsync()
+                let (can_next, _) = read_skip_controls(sess);
+                // Some browser sessions accept TrySkipNextAsync even when IsNextEnabled is false.
+                if should_try_skip(can_next)
+                    && let Ok(op) = sess.TrySkipNextAsync()
                     && op.await.is_ok_and(|ok| ok)
                 {
                     return TransportOutcome::Handled(true);
@@ -544,30 +623,38 @@ mod winrt_impl {
                     };
                 }
             }
-            send_extended_key_tap(VK_MEDIA_NEXT_TRACK);
-            TransportOutcome::Handled(true)
+            TransportOutcome::Handled(false)
         }
 
-        async fn dispatch_previous(&mut self, target: Option<&SmtcSession>) -> TransportOutcome {
+        async fn dispatch_previous(
+            &mut self,
+            target: Option<&SmtcSession>,
+            key: Option<&str>,
+        ) -> TransportOutcome {
             if let Some(sess) = target {
                 let aumid = sess
                     .SourceAppUserModelId()
                     .map_or_default(|s| s.to_string_lossy());
                 let live_tl = read_live_timeline(sess);
+                let (_, _, is_seek_enabled) = read_playback_info(sess);
                 let now = std::time::Instant::now();
-                if self.rewind.should_rewind(&aumid, live_tl, now) {
-                    self.rewind.record(&aumid, now);
-                    if try_change_position(sess, live_tl.2.max(0)).await
-                        || try_seek_timeline_edge(sess, false).await.is_some()
-                    {
-                        return TransportOutcome::SeekedToTimelineEdge {
-                            position_ticks: 0,
-                            to_end: false,
-                        };
-                    }
+                if is_seek_enabled
+                    && self
+                        .rewind
+                        .should_rewind(key.unwrap_or(&aumid), live_tl, now)
+                    && (try_change_position(sess, live_tl.2.max(0)).await
+                        || try_seek_timeline_edge(sess, false).await.is_some())
+                {
+                    self.rewind.record(key.unwrap_or(&aumid), now);
+                    return TransportOutcome::SeekedToTimelineEdge {
+                        position_ticks: 0,
+                        to_end: false,
+                    };
                 }
                 self.rewind.reset();
-                if let Ok(op) = sess.TrySkipPreviousAsync()
+                let (_, can_prev) = read_skip_controls(sess);
+                if should_try_skip(can_prev)
+                    && let Ok(op) = sess.TrySkipPreviousAsync()
                     && op.await.is_ok_and(|ok| ok)
                 {
                     return TransportOutcome::Handled(true);
@@ -576,8 +663,7 @@ mod winrt_impl {
                     return TransportOutcome::BrowserNavigateBack;
                 }
             }
-            send_extended_key_tap(VK_MEDIA_PREV_TRACK);
-            TransportOutcome::Handled(true)
+            TransportOutcome::Handled(false)
         }
 
         async fn dispatch_seek(
@@ -604,6 +690,9 @@ mod winrt_impl {
             {
                 return Some(sess);
             }
+            if hint.session_key.is_some() || hint.app_id.is_some() || hint.track.is_some() {
+                return None;
+            }
             self.manager.GetCurrentSession().ok()
         }
     }
@@ -614,13 +703,15 @@ mod winrt_impl {
                 bound.revoke();
             }
             let _ = self.manager.RemoveSessionsChanged(self.sessions_tok);
-            let _ = self.manager.RemoveCurrentSessionChanged(self.current_tok);
+            if let Some(token) = self.current_tok {
+                let _ = self.manager.RemoveCurrentSessionChanged(token);
+            }
         }
     }
 
     async fn read_bound_sessions(
         bound: &[BoundSession],
-        current_aumid: Option<&str>,
+        current_key: Option<&str>,
     ) -> (Vec<SmtcRawSession>, bool) {
         let mut out = Vec::with_capacity(bound.len());
         let mut stale = false;
@@ -631,7 +722,7 @@ mod winrt_impl {
             }
             if let Ok(Some(raw)) = tokio::time::timeout(
                 std::time::Duration::from_millis(500),
-                read_single_session(entry, current_aumid),
+                read_single_session(entry, current_key),
             )
             .await
             {
@@ -676,6 +767,12 @@ mod winrt_impl {
         if bound.is_empty() {
             return None;
         }
+        if let Some(key) = hint.session_key.filter(|key| !key.is_empty()) {
+            return bound
+                .iter()
+                .find(|b| b.session_key == key)
+                .map(|b| b.session.clone());
+        }
         let titles = collect_candidate_titles(bound, hint).await;
         let candidates: Vec<SessionCandidate<'_>> = bound
             .iter()
@@ -702,16 +799,32 @@ mod winrt_impl {
             .map_or_default(|s| s.to_string_lossy())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Read timing and metadata from one bound session"
+    )]
     async fn read_single_session(
         bound: &BoundSession,
-        current_aumid: Option<&str>,
+        current_key: Option<&str>,
     ) -> Option<SmtcRawSession> {
         let source_app_id = bound.source_app_id.clone();
-        let is_os_current = current_aumid.is_some_and(|cur| cur == source_app_id);
+        let is_os_current = current_key == Some(bound.session_key.as_str());
         let (is_playing, playback_rate, is_seek_enabled) = read_playback_info(&bound.session);
         let (position_ticks, duration_ticks, seek_start_ticks, last_updated_utc_ticks) =
             read_timeline_fields(&bound.session);
-        let (title, artist, album, has_thumbnail) = read_media_properties(&bound.session).await;
+        let media_props_seq = bound.media_props_seq.load(Ordering::Relaxed);
+        let properties = bound
+            .session
+            .TryGetMediaPropertiesAsync()
+            .ok()?
+            .await
+            .ok()?;
+        let title = properties.Title().map_or_default(|s| s.to_string_lossy());
+        let artist = properties.Artist().map_or_default(|s| s.to_string_lossy());
+        let album = properties
+            .AlbumTitle()
+            .map_or_default(|s| s.to_string_lossy());
+        let has_thumbnail = properties.Thumbnail().is_ok();
 
         Some(SmtcRawSession {
             session_key: bound.session_key.clone(),
@@ -727,6 +840,8 @@ mod winrt_impl {
             playback_rate,
             is_seek_enabled,
             has_thumbnail,
+            properties: has_thumbnail.then_some(properties),
+            media_props_seq,
             last_updated_utc_ticks,
         })
     }
@@ -814,24 +929,27 @@ mod winrt_impl {
         op.await.unwrap_or(false)
     }
 
+    fn read_skip_controls(session: &SmtcSession) -> (Option<bool>, Option<bool>) {
+        let controls = session
+            .GetPlaybackInfo()
+            .ok()
+            .and_then(|p| p.Controls().ok());
+        let can_next = controls.as_ref().and_then(|c| c.IsNextEnabled().ok());
+        let can_prev = controls.as_ref().and_then(|c| c.IsPreviousEnabled().ok());
+        (can_next, can_prev)
+    }
+
     async fn try_seek_timeline_edge(session: &SmtcSession, to_end: bool) -> Option<i64> {
         let (has_tl, _, start, end) = read_raw_timeline(session);
-        if !has_tl {
+        let (is_playing, _, is_seek_enabled) = read_playback_info(session);
+        if !has_tl || !is_seek_enabled {
             return None;
         }
         if to_end {
-            if end <= 0 {
-                return None;
-            }
-            let (is_playing, _, _) = read_playback_info(session);
-            // Paused HTML5 media stays frozen on the final frame unless playback resumes
-            // briefly so the `ended` event fires and triggers autoplay next.
-            let target = if is_playing {
-                end
-            } else {
-                (end - 2_000_000).max(start)
-            };
-            if !try_change_position(session, target).await {
+            let target = compute_end_edge_seek_target(start, end)?;
+            if !try_change_position(session, target).await
+                && (target == end || !try_change_position(session, end).await)
+            {
                 return None;
             }
             if !is_playing {
@@ -884,21 +1002,6 @@ mod winrt_impl {
         });
         ((pos - start).max(0), duration, seek_window_start, updated)
     }
-
-    async fn read_media_properties(session: &SmtcSession) -> (String, String, String, bool) {
-        let Ok(op) = session.TryGetMediaPropertiesAsync() else {
-            return (String::new(), String::new(), String::new(), false);
-        };
-        let Ok(props) = op.await else {
-            return (String::new(), String::new(), String::new(), false);
-        };
-        (
-            props.Title().map_or_default(|s| s.to_string_lossy()),
-            props.Artist().map_or_default(|s| s.to_string_lossy()),
-            props.AlbumTitle().map_or_default(|s| s.to_string_lossy()),
-            props.Thumbnail().is_ok(),
-        )
-    }
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -907,6 +1010,26 @@ pub use winrt_impl::WinRtSmtcAdapter;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, not(miri)))]
+    #[cfg(all(windows, not(miri)))]
+    #[test]
+    fn residual_smtc_callback_does_not_retain_dirty_state() {
+        let dirty = std::sync::Arc::new(SmtcDirtyFlags::new());
+        let callback = winrt_impl::weak_marker(&dirty, DIRTY_CURRENT);
+        callback();
+        assert_ne!(dirty.take_all() & DIRTY_CURRENT, 0);
+        assert_eq!(std::sync::Arc::strong_count(&dirty), 1);
+        drop(dirty);
+        callback();
+    }
+
+    #[test]
+    fn repeated_smtc_connects_share_one_thread_apartment() {
+        use crate::sys::webcam::devices::WinRtMtaGuard;
+        WinRtMtaGuard::ensure_thread().unwrap();
+        WinRtMtaGuard::ensure_thread().unwrap();
+    }
 
     #[test]
     fn dirty_flags_coalesce_and_clear_atomically() {
@@ -931,6 +1054,20 @@ mod tests {
 
         tracker.reset();
         assert!(tracker.should_rewind("msedge.exe", tl, t1));
+    }
+
+    #[test]
+    fn end_edge_seek_target_and_skip_control_gate_handle_boundaries() {
+        assert_eq!(compute_end_edge_seek_target(0, 0), None);
+        assert_eq!(compute_end_edge_seek_target(500, 500), None);
+        assert_eq!(
+            compute_end_edge_seek_target(0, 10 * 10_000_000),
+            Some(98_000_000)
+        );
+        assert_eq!(compute_end_edge_seek_target(1_000, 1_500), Some(1_000));
+        assert!(should_try_skip(Some(true)));
+        assert!(should_try_skip(None));
+        assert!(!should_try_skip(Some(false)));
     }
 
     #[test]
@@ -984,12 +1121,9 @@ mod tests {
         );
         assert_eq!(
             pick(Some("chrome.exe|0"), Some("chrome.exe"), song),
-            Some(1)
+            Some(0)
         );
-        assert_eq!(
-            pick(Some("chrome.exe|9"), Some("chrome.exe"), None),
-            Some(1)
-        );
+        assert_eq!(pick(Some("chrome.exe|9"), Some("chrome.exe"), None), None);
         assert_eq!(
             pick(Some("Spotify.exe|0"), Some("Spotify.exe"), Some("Other")),
             Some(2)

@@ -27,6 +27,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completed_timer_blocks_idle_auto_hide_under_reduced_motion() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.set_reduced(true);
+        assert!(view_allows_idle_hide(&view));
+        view.timer.press(crate::timer::Control::Edit, 0)?;
+        view.timer.insert_input("5s", 0.0);
+        view.timer.character('\r', 0);
+        view.timer.press(crate::timer::Control::Play, 0)?;
+        assert!(view.advance(6000.0, 60_000_000)?);
+        assert!(view.completing());
+        assert!(!view.needs_timer());
+        assert!(!view.timer.state().is_running);
+        assert!(!view_allows_idle_hide(&view));
+        Ok(())
+    }
+
+    #[test]
     fn outside_click_uses_the_snapshot_not_the_current_pointer() -> crate::Result<()> {
         let area = RECT {
             left: -520,
@@ -39,6 +59,7 @@ mod tests {
             widget: true,
         })?;
         let mut clicks = Clicks::default();
+        clicks.opened_at = Some(0);
         clicks.submenu = Some(RECT {
             left: 25,
             top: 100,
@@ -89,6 +110,87 @@ mod tests {
         view.frame(2100.0);
         assert!(!clicks.dismiss(&mut view, area, 2101.0));
         assert_eq!(view.target(), NotchView::Media);
+        Ok(())
+    }
+
+    #[test]
+    fn outside_click_can_interrupt_opening_but_the_opening_press_cannot() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.toggle(0.0);
+        let mut clicks = Clicks::default();
+        clicks.opened_at = Some(u32::MAX - 5);
+        let area = RECT {
+            left: 300,
+            top: 0,
+            right: 900,
+            bottom: 80,
+        };
+        for (msg_time, dismissed) in [(u32::MAX - 6, false), (20, true)] {
+            clicks.events.push(ShellEvent::RawLeftClick {
+                x: 100,
+                y: 300,
+                msg_time,
+            })?;
+            assert_eq!(clicks.dismiss(&mut view, area, 50.0), dismissed);
+        }
+        assert_eq!(view.target(), NotchView::Compact);
+        Ok(())
+    }
+
+    #[test]
+    fn tray_context_menu_does_not_block_an_outside_click() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.navigate(NotchView::Secondary, 0.0);
+        view.frame(800.0);
+        let id = crate::compare::sample_cards().page.cards[0].entry.id;
+        view.tray.overlay = crate::tray::Overlay::Menu(id, 40.0, 120.0);
+        let clicks = Clicks::default();
+        clicks.events.push(ShellEvent::RawLeftClick {
+            x: 100,
+            y: 500,
+            msg_time: 900,
+        })?;
+        assert!(clicks.dismiss(&mut view, RECT::default(), 900.0));
+        assert_eq!(view.target(), NotchView::Compact);
+        Ok(())
+    }
+
+    #[test]
+    fn outside_click_interrupts_a_wheel_page_transition() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.toggle(0.0);
+        view.frame(700.0);
+        assert!(view.wheel(-120, 700.0));
+        assert!(view.running());
+        let clicks = Clicks::default();
+        let area = RECT {
+            left: 300,
+            top: 0,
+            right: 900,
+            bottom: 280,
+        };
+        for (y, dismissed) in [(50, false), (300, true)] {
+            clicks.events.push(ShellEvent::RawLeftClick {
+                x: 450,
+                y,
+                msg_time: 750,
+            })?;
+            // A nested message loop can consume the wake before the main pump sees it.
+            assert!(clicks.pending());
+            assert_eq!(clicks.dismiss(&mut view, area, 750.0), dismissed);
+            assert!(!clicks.pending());
+        }
+        assert_eq!(view.target(), NotchView::Compact);
+        assert_eq!(view.frame(1400.0).page, NotchView::Compact);
         Ok(())
     }
 
@@ -247,6 +349,25 @@ mod tests {
         state.begin_hide(800.0, false);
         assert!(!state.animating(800.0) && !state.visible_on_screen());
     }
+
+    #[test]
+    fn blinking_privacy_indicator_and_shimmer_do_not_block_idle_auto_hide() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.enable_live_shimmer(true);
+        let state = vnotch_rust::sys::m05::PrivacyStateSnapshot {
+            is_enabled: true,
+            screen_recording_active: true,
+            screen_apps: vec!["OBS Studio".into()],
+            ..Default::default()
+        };
+        view.privacy.set(crate::privacy::color(&state, false), 0.0);
+        assert!(view.needs_timer());
+        assert!(view_allows_idle_hide(&view));
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +439,11 @@ impl Visibility {
 
     pub(super) fn animating(&self, now: f64) -> bool {
         self.slide.is_some_and(|anim| !anim.finished(now))
+    }
+
+    pub(super) fn needs_present(&self) -> bool {
+        // The last frame commits SW_HIDE even if the slide deadline has passed.
+        self.slide.is_some()
     }
 
     pub(super) fn pose(&self, now: f64) -> (f64, f64) {
@@ -471,19 +597,25 @@ pub(super) fn at_reveal_edge(rect: RECT, top: i32, margin: i32, point: POINT) ->
     })
 }
 
+fn view_allows_idle_hide(view: &MainView) -> bool {
+    view.target() == NotchView::Compact
+        && view.notification.is_none()
+        && view.device.is_none()
+        && !view.completing()
+        && !view.blocks_idle_hide()
+        && !view.timer.state().is_running
+        && !view.playback.snapshot.is_playing
+}
+
 impl Preview {
     fn idle_candidate(&self, now: f64) -> bool {
         if !self.view.settings.enable_idle_auto_hide
             || self.workers.session_unlock.active(now)
+            || self.panels.spotlight_owns_notch
             || self.panels.system_menu.is_some()
             || self.notch_drag.is_some()
             || self.panels.settings_window.is_some()
-            || self.view.target() != NotchView::Compact
-            || self.view.notification.is_some()
-            || self.view.device.is_some()
-            || self.view.needs_timer()
-            || self.view.timer.state().is_running
-            || self.view.playback.snapshot.is_playing
+            || !view_allows_idle_hide(&self.view)
         {
             return false;
         }
@@ -496,6 +628,7 @@ impl Preview {
                 self.view.settings.hover_zone_margin,
                 point,
             )
+            && !self.inspector_active_at(point)
     }
 
     pub(super) fn check_visibility(&mut self, now_ms: i64) -> io::Result<bool> {
@@ -551,39 +684,45 @@ impl Preview {
         changed
     }
 
+    fn pause_lyrics_for_hide(&mut self) {
+        if let Some(player) = &self.workers.player
+            && !self.probe
+        {
+            player.sync_lyrics(
+                &mut self.view.playback,
+                crate::lyrics::Presentation {
+                    expanded: false,
+                    reduced: self.reduced_motion,
+                },
+            );
+        }
+    }
+
     fn sync_visibility(&mut self, hidden: bool) -> bool {
-        if self.visibility.hidden() == hidden {
+        let is_hidden = self.visibility.hidden();
+        if is_hidden == hidden {
             return false;
         }
         self.hover_due = None;
         self.view.hovered = false;
+        self.set_inspector_hidden(is_hidden);
         let animate = !self.probe && !self.reduced_motion;
-        if self.visibility.hidden() {
+        if is_hidden {
             self.cancel_gesture();
-            if let Some(player) = &self.workers.player
-                && !self.probe
-            {
-                player.sync_lyrics(
-                    &mut self.view.playback,
-                    crate::lyrics::Presentation {
-                        expanded: false,
-                        reduced: self.reduced_motion,
-                    },
-                );
-            }
+            self.pause_lyrics_for_hide();
             if self.visibility.begin_hide(self.panels.last_now, animate) {
                 self.pause_glass();
                 // SAFETY: UI-thread popup; instant hide when probe or reduced motion.
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             }
         } else {
+            self.desktop_layer.cancel_demotion(self.hwnd);
             self.visibility.begin_show(self.panels.last_now, animate);
             // SAFETY: UI-thread popup revealed without taking foreground focus.
             unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         }
         if !self.probe {
-            self.desktop_layer
-                .sync_shell_timer(self.hwnd, !self.visibility.hidden());
+            self.desktop_layer.sync_shell_timer(self.hwnd, !is_hidden);
         }
         true
     }
@@ -597,6 +736,7 @@ pub(super) fn outside(area: RECT, x: i32, y: i32) -> bool {
 // window includes transparent margins, so excluding the entire HWND would
 // cause clicks on the desktop next to the notch to be lost.
 pub(super) struct Clicks {
+    pub(super) opened_at: Option<u32>,
     pub(super) popup: Option<RECT>,
     pub(super) submenu: Option<RECT>,
     events: Arc<EventQueue<ShellEvent>>,
@@ -607,6 +747,7 @@ impl Default for Clicks {
     fn default() -> Self {
         Self {
             events: Arc::new(EventQueue::new(16, 0, super::OUTSIDE_CLICK)),
+            opened_at: None,
             hook: None,
             popup: None,
             submenu: None,
@@ -626,6 +767,10 @@ impl Drop for Clicks {
 }
 
 impl Clicks {
+    pub(super) fn pending(&self) -> bool {
+        self.events.wait_non_empty(std::time::Duration::ZERO)
+    }
+
     pub(super) fn start(&mut self, hwnd: isize) {
         self.events.set_target_hwnd(hwnd);
         match install_raw_mouse_hook(Arc::clone(&self.events), 0) {
@@ -641,6 +786,17 @@ impl Clicks {
         self.route_clicks((view, area), (now, false), |_, _| {})
     }
 
+    fn dismissal_blocked(view: &MainView, locked: bool) -> bool {
+        locked
+            || view.target() == NotchView::Compact
+            || view.completing()
+            || view.controls.pressed()
+            || view.navigation.pressed()
+            || view.mixer.dragging()
+            || view.playback.held.is_some()
+            || view.timer.held != crate::timer::Control::None
+    }
+
     pub(super) fn route_clicks(
         &self,
         (view, area): (&mut MainView, RECT),
@@ -654,22 +810,26 @@ impl Clicks {
                 forward(x, y);
             }
         }
-        if locked
-            || view.target() == NotchView::Compact
-            || view.running()
-            || view.controls.pressed()
-            || view.navigation.pressed()
-            || view.mixer.dragging()
-            || view.playback.held.is_some()
-            || view.timer.held != crate::timer::Control::None
-            || matches!(view.tray.overlay, crate::tray::Overlay::Menu(..))
-        {
+        if Self::dismissal_blocked(view, locked) {
             return false;
         }
+        // Raw input can arrive after the press that opened the shell. Compare
+        // Win32 message ticks across wraparound, without blocking later clicks.
+        let opening = !view.can_click_nav();
         if !clicks.iter().any(|event| {
-            matches!(*event, ShellEvent::RawLeftClick {x, y, ..} if outside(area, x, y)
+            let ShellEvent::RawLeftClick { x, y, msg_time } = *event else {
+                return false;
+            };
+            if opening
+                && self
+                    .opened_at
+                    .is_some_and(|start| msg_time.wrapping_sub(start).cast_signed() <= 0)
+            {
+                return false;
+            }
+            outside(area, x, y)
                 && self.popup.is_none_or(|popup| outside(popup, x, y))
-                && self.submenu.is_none_or(|popup| outside(popup, x, y)))
+                && self.submenu.is_none_or(|popup| outside(popup, x, y))
         }) {
             return false;
         }

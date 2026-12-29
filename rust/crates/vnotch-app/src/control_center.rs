@@ -136,6 +136,38 @@ mod tests {
     }
 
     #[test]
+    fn moving_down_into_network_menu_keeps_it_open_until_release() -> crate::Result<()> {
+        let mut data = NotchSettings::default();
+        data.show_network_indicator = true;
+        let x = 480.0 - control_offsets(&data)[2].unwrap();
+        let mut controls = Controls::new()?;
+        assert!(controls.press(&data, &frame(), (x, 14.0)));
+        controls.track_menu_motion((x + 6.0, 30.0));
+        controls.move_to(x + 6.0, 5.0);
+        controls.track_menu_motion((x + 90.0, 70.0));
+        controls.move_to(x + 90.0, 10.0);
+        assert!(!controls.dragging());
+        assert_eq!(
+            controls.release(&data, 15.0, Some(x + 90.0)),
+            Release::Network
+        );
+
+        assert!(controls.press(&data, &frame(), (x, 14.0)));
+        controls.track_menu_motion((x - 30.0, 80.0));
+        assert_eq!(
+            controls.release(&data, 20.0, Some(x - 30.0)),
+            Release::Network
+        );
+
+        assert!(controls.press(&data, &frame(), (x, 14.0)));
+        controls.track_menu_motion((x + 12.0, 16.0));
+        controls.move_to(x + 12.0, 25.0);
+        controls.track_menu_motion((x + 12.0, 70.0));
+        assert!(controls.dragging());
+        Ok(())
+    }
+
+    #[test]
     fn network_click_requires_a_visible_slot_and_a_matching_release() -> crate::Result<()> {
         let mut data = NotchSettings::default();
         data.show_network_indicator = true;
@@ -847,10 +879,14 @@ pub enum Release {
     Cancel,
 }
 
+const DRAG_THRESHOLD: f64 = 4.0;
+
 struct Drag {
     update: Option<UpdatePose>,
     id: usize,
     anchor: f64,
+    anchor_y: f64,
+    entering_menu: bool,
     center: f64,
     start: f64,
     battery: crate::battery::Pose,
@@ -884,9 +920,16 @@ impl Drag {
         updated.join(",")
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Update constraints and anchor within one drag step"
+    )]
     fn drag_to(&mut self, x: f64) -> Option<[f64; 5]> {
         let delta = x - self.anchor;
-        if self.slots.len() < 2 || (self.shift.is_none() && delta.abs() < 4.0) {
+        if self.entering_menu
+            || self.slots.len() < 2
+            || (self.shift.is_none() && delta.abs() < DRAG_THRESHOLD)
+        {
             return None;
         }
         let half = self.width(self.id) * 0.5;
@@ -1128,6 +1171,8 @@ impl Controls {
             id,
             center,
             anchor: x,
+            anchor_y: y,
+            entering_menu: false,
             start: center + delta,
             battery: frame.battery,
             slots,
@@ -1152,6 +1197,22 @@ impl Controls {
             .collect();
         slots.sort_by(|a, b| a.1.total_cmp(&b.1));
         slots
+    }
+
+    pub fn track_menu_motion(&mut self, (x, y): (f64, f64)) {
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        // Network and Display open on mouse-down. Keep the first gesture direction
+        // even if the pointer later moves sideways across the open menu.
+        let down = y - drag.anchor_y;
+        if matches!(drag.id, 2 | 3)
+            && drag.shift.is_none()
+            && down >= DRAG_THRESHOLD
+            && down >= (x - drag.anchor).abs()
+        {
+            drag.entering_menu = true;
+        }
     }
 
     pub fn move_to(&mut self, x: f64, now: f64) {
@@ -1206,7 +1267,7 @@ impl Controls {
         let Some(x) = pointer else {
             return Release::Cancel;
         };
-        if (x - drag.start).abs() > hit_half_width(drag.id, drag.battery) {
+        if !drag.entering_menu && (x - drag.start).abs() > hit_half_width(drag.id, drag.battery) {
             return Release::Cancel;
         }
         match drag.id {

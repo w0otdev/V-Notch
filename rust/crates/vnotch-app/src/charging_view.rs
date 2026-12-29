@@ -14,7 +14,14 @@ const SIZE: f32 = 11.5;
 const RATE_SIZE: f32 = 10.5;
 const LEADING: f64 = 14.0;
 const TRAILING: f64 = 10.0;
-const ICON: f64 = 22.0;
+const ICON: f64 = 26.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BatteryPlacement {
+    pub center: (f64, f64),
+    pub scale: f64,
+    pub pose: crate::battery::Pose,
+}
 
 #[cfg(test)]
 mod tests {
@@ -60,6 +67,59 @@ mod tests {
         assert!(panel.percent_flow.animating(dt));
         assert!(panel.rate_flow.animating(dt));
         assert!(!panel.rate_flow.animating(500.0));
+        Ok(())
+    }
+
+    #[test]
+    fn draw_returns_in_notch_battery_placement_and_state() -> Result<()> {
+        let mut renderer = Renderer::new(96, false)?;
+        let charge = Charge::new(&vnotch_core::power::BatterySnapshot {
+            has_battery: true,
+            percentage: 92,
+            is_charging: true,
+            is_plugged_in: true,
+            has_power_rate: true,
+            power_watts: 19.0,
+            ..Default::default()
+        });
+        renderer.prepare_charge_panel(&charge)?;
+        let panel = renderer.charge_panel.as_mut().unwrap();
+        let mut image = image::RgbaImage::new(360, 48);
+        let pose = Pose {
+            alpha: 1.0,
+            y: 0.0,
+            icon_scale: 1.0,
+            sx: 1.08,
+            sy: 1.0,
+            roll_ms: 500.0,
+        };
+        let target = Target {
+            clip: crate::clock::Clip {
+                left: 0,
+                top: 0,
+                right: 360,
+                bottom: 48,
+            },
+            image: &mut image,
+            origin: (180.0, 20.0),
+            scale: 1.0,
+            opacity: 1.0,
+        };
+        let badge = panel.draw(target, 300.0, pose)?;
+        assert_eq!(
+            badge.center,
+            (180.0 + (150.0 - TRAILING - ICON / 2.0) * 1.08, 20.5)
+        );
+        assert_eq!(badge.scale, 1.0);
+        assert_eq!(
+            badge.pose,
+            crate::battery::Pose {
+                fill: 0.92,
+                bolt: 1.0,
+                mark: crate::battery::Mark::Empty,
+                ..Default::default()
+            }
+        );
         Ok(())
     }
 }
@@ -195,10 +255,16 @@ impl Panel {
         Ok(())
     }
 
-    pub fn draw(&mut self, target: Target<'_>, width: f64, pose: Pose) -> Result<()> {
+    pub(crate) fn draw(
+        &mut self,
+        target: Target<'_>,
+        width: f64,
+        pose: Pose,
+    ) -> Result<BatteryPlacement> {
         let available = (width - self.fixed_width()).max(0.0);
         let (status, title_width) = self.status.fit(available)?;
-        let ink = Self::accent(&self.charge);
+        let ink = self.charge.accent();
+        let origin = target.origin;
         let y = (pose.y + 1.0) * pose.sy;
         let [title_x, pct_x, rate_x, cx] = self.slots(available, title_width, (width, pose.sx));
         let mut canvas = Canvas {
@@ -222,39 +288,10 @@ impl Panel {
                 (rate_x, y, pose),
             )?;
         }
-        Self::battery(&mut canvas, (cx, y, pose), &self.charge, self.rtl);
-        Ok(())
-    }
-
-    fn accent(charge: &Charge) -> Color {
-        if charge.plugged {
-            [48, 209, 88]
-        } else {
-            [255, 149, 0]
-        }
-    }
-
-    fn battery(
-        canvas: &mut Canvas<'_>,
-        (cx, cy, pose): (f64, f64, Pose),
-        charge: &Charge,
-        rtl: bool,
-    ) {
-        let ink = Self::accent(charge);
-        let fill = charge.fill;
-        let sx = pose.sx * pose.icon_scale;
-        let sy = pose.sy * pose.icon_scale;
-        let rect = |x: f64, w: f64, h: f64| {
-            let left = if rtl { -x - w } else { x };
-            [cx + left * sx, cy - h * sy * 0.5, w * sx, h * sy]
-        };
-        let grey = [96; 3];
-        let r = pose.icon_scale;
-        canvas.fill(rect(-11.0, 20.0, 10.0), 2.5 * r, grey);
-        canvas.fill(rect(-10.0, 18.0, 8.0), 1.5 * r, [0; 3]);
-        canvas.fill(rect(9.5, 1.5, 5.0), r, grey);
-        if fill > 0.0 {
-            canvas.fill(rect(-9.5, 17.0 * fill, 7.0), 1.5 * fill * r, ink);
-        }
+        Ok(BatteryPlacement {
+            center: (origin.0 + cx, origin.1 + (pose.y + 0.5) * pose.sy),
+            scale: pose.icon_scale,
+            pose: self.charge.glyph_pose(),
+        })
     }
 }

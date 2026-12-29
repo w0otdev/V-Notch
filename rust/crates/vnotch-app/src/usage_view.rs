@@ -1453,7 +1453,7 @@ fn empty_pane_copy(
 fn draw_pane_empty(
     canvas: &mut Canvas<'_>,
     buttons: &mut ButtonList<'_>,
-    assets: &PaneAssets<'_>,
+    (assets, glass): (&PaneAssets<'_>, bool),
     (item, frame, state, action): (&PaneDraw<'_>, &Frame, AiUsageState, Action),
 ) -> Result<()> {
     let ease = |delay, duration| tween(frame.usage_time, item.strength, delay, duration);
@@ -1470,6 +1470,7 @@ fn draw_pane_empty(
         (&message, &caption),
         (item.delay, item.scale, frame.usage_alpha, item.strength),
         ease,
+        glass,
         (
             item.pane.width,
             frame.usage.hover[slot],
@@ -1557,7 +1558,12 @@ fn draw_pane(
     if let Some(account) = ready_account(item, shown, data) {
         return draw_pane_quotas(canvas, assets.locale, (account, flows), (item, frame, data));
     }
-    draw_pane_empty(canvas, buttons, assets, (item, frame, state, action))
+    draw_pane_empty(
+        canvas,
+        buttons,
+        (assets, data.notch_style.eq_ignore_ascii_case("liquidglass")),
+        (item, frame, state, action),
+    )
 }
 
 fn offscreen_target(
@@ -1713,6 +1719,7 @@ impl UsageView {
                 (&locale.get("aiUsage.chooseProviders"), &self.settings),
                 (0.0, 1.0, frame.usage_alpha, strength),
                 ease,
+                data.notch_style.eq_ignore_ascii_case("liquidglass"),
                 (432.0, frame.usage.hover[0], frame.usage.scale[0], 1.0, 1.0),
             )?;
             buttons.push([24.0, 28.0 + button_y, width, 30.0], Action::Settings, 0);
@@ -1722,10 +1729,13 @@ impl UsageView {
         if both {
             let height = frame.height.max(151.0) - 60.0;
             canvas.target.opacity = frame.usage_alpha * ease(100.0, 280.0);
-            canvas.fill(
+            canvas.control_fill(
                 [239.5, 32.0, 1.0, height * ease(100.0, 540.0)],
                 0.0,
-                [24; 3],
+                (
+                    [24; 3],
+                    data.notch_style.eq_ignore_ascii_case("liquidglass"),
+                ),
             );
         }
         let assets = PaneAssets {
@@ -1876,7 +1886,14 @@ impl UsageView {
                 pose.meter(bar_slot, pct)
             };
             let fill_color = blend_rgb(bar_color(data, &account.provider), WHITE, flash);
-            canvas.fill([0.0, bar, width, height], height * 0.5, [46; 3]);
+            canvas.control_fill(
+                [0.0, bar, width, height],
+                height * 0.5,
+                (
+                    [46; 3],
+                    data.notch_style.eq_ignore_ascii_case("liquidglass"),
+                ),
+            );
             let meter_delay = view_delay(section, strength) + view_delay(65.0, strength);
             let fill = width * shown.unwrap_or_default() / 100.0
                 * tween_at(usage_time, strength, meter_delay, 520.0);
@@ -1948,10 +1965,13 @@ impl UsageView {
             let dim = if busy { pose.busy_dim } else { 1.0 };
             if hover > 0.01 {
                 canvas.target.opacity = saved_all * hover * dim;
-                canvas.fill(
+                canvas.control_fill(
                     [(width - 28.0) * scale, 0.0, 28.0 * scale, 28.0 * scale],
                     8.0 * scale,
-                    [30; 3],
+                    (
+                        [30; 3],
+                        data.notch_style.eq_ignore_ascii_case("liquidglass"),
+                    ),
                 );
             }
             canvas.target.opacity = saved_all * dim;
@@ -1975,6 +1995,7 @@ impl UsageView {
         (disabled, settings): (&str, &str),
         (delay, scale, alpha, strength): (f64, f64, f64, f64),
         ease: impl Fn(f64, f64) -> f64,
+        glass: bool,
         (pane_width, hover, press, cta_pulse, dim): (f64, f64, f64, f64, f64),
     ) -> Result<(f64, f64)> {
         let section = |i: f64| 70.0 + delay + 55.0 * i;
@@ -1998,7 +2019,7 @@ impl UsageView {
             let bx = (width - w) * 0.5;
             let by = button_y + (30.0 - h) * 0.5;
             let bg = blend_rgb([30; 3], [46; 3], hover);
-            canvas.fill([bx, by, w, h], 8.0 * press, bg);
+            canvas.control_fill([bx, by, w, h], 8.0 * press, (bg, glass));
             let saved = canvas.target.opacity;
             canvas.target.opacity = saved * cta_pulse;
             canvas.left(
@@ -2113,7 +2134,7 @@ fn example_bar(
     canvas: &mut Canvas<'_>,
     allowance: &str,
     (y, size): (f64, f32),
-    (percent, height, ink, compact): (i32, f64, [u8; 3], bool),
+    (percent, height, ink, compact, glass): (i32, f64, [u8; 3], bool, bool),
 ) -> Result<f64> {
     let width = canvas.font.label(allowance, size - 2.0)?.advance / canvas.target.scale;
     canvas.left(
@@ -2122,7 +2143,7 @@ fn example_bar(
         (size - 2.0, WHITE),
     )?;
     let top = y + if compact { 8.0 } else { 10.0 };
-    canvas.fill([10.0, top, 130.0, height], height / 2.0, [46; 3]);
+    canvas.control_fill([10.0, top, 130.0, height], height / 2.0, ([46; 3], glass));
     canvas.fill(
         [10.0, top, f64::from(percent) * 1.3, height],
         height / 2.0,
@@ -2176,13 +2197,14 @@ fn example_rows(
         bar_color(data, name),
     );
     let size = if compact { 10.0 } else { 11.0 };
+    let glass = data.notch_style.eq_ignore_ascii_case("liquidglass");
     if !expanded {
         let (percent, allowance) = example_label(locale, data.ai_usage_show_used_percent, used[0]);
         y = example_bar(
             canvas,
             &allowance,
             (y, size),
-            (percent, height, ink, compact),
+            (percent, height, ink, compact, glass),
         )? + 9.0;
         example_summary(canvas, (data, locale), (plan, used[1]), (y, size))?;
         return Ok(y + if compact { 21.0 } else { 27.0 });
@@ -2197,7 +2219,7 @@ fn example_rows(
             canvas,
             &allowance,
             (y, size),
-            (percent, height, ink, compact),
+            (percent, height, ink, compact, glass),
         )? + 16.0;
     }
     Ok(y)
@@ -2346,7 +2368,14 @@ fn compact_non_ready(
         (size, WHITE),
     )?;
     let top = y + if data.ai_usage_compact { 8.0 } else { 10.0 };
-    canvas.fill([10.0, top, 130.0, h], h / 2.0, [46; 3]);
+    canvas.control_fill(
+        [10.0, top, 130.0, h],
+        h / 2.0,
+        (
+            [46; 3],
+            data.notch_style.eq_ignore_ascii_case("liquidglass"),
+        ),
+    );
     let msg = compact_status_key(state, bridge).map_or_else(
         || locale.get(&format!("aiUsage.state.{state:?}")),
         |key| locale.get(key),
@@ -2441,9 +2470,9 @@ fn draw_compact_bar(
     canvas: &mut Canvas<'_>,
     (top, height, bar_scale): (f64, f64, f64),
     (value, base_ink): (Option<f64>, [u8; 3]),
-    (pose, slot): (Option<&UsagePose>, usize),
+    (pose, slot, glass): (Option<&UsagePose>, usize, bool),
 ) {
-    canvas.fill([10.0, top, 130.0, height], height / 2.0, [46; 3]);
+    canvas.control_fill([10.0, top, 130.0, height], height / 2.0, ([46; 3], glass));
     let (shown, flash) = pose.map_or((value, 0.0), |p| p.meter(COMPACT_BARS + slot, value));
     let ink = blend_rgb(base_ink, WHITE, flash);
     if let Some(shown) = shown {
@@ -2525,7 +2554,16 @@ fn compact_quotas(
         let flow = compact_flow_ctx(flows.as_deref_mut(), slot, pose);
         draw_allowance_flow(canvas, (locale, data), (value, size), (140.0, center, flow))?;
         let top = center + if data.ai_usage_compact { 8.0 } else { 10.0 };
-        draw_compact_bar(canvas, (top, h, bar_scale), (value, base_ink), (pose, slot));
+        draw_compact_bar(
+            canvas,
+            (top, h, bar_scale),
+            (value, base_ink),
+            (
+                pose,
+                slot,
+                data.notch_style.eq_ignore_ascii_case("liquidglass"),
+            ),
+        );
         if !expanded {
             return compact_summary(
                 canvas,

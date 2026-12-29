@@ -10,12 +10,15 @@ use serde::Deserialize;
 use vnotch_core::VnCoreError;
 use vnotch_core::foundation::catalog_match::spotify_extract_track_id;
 use vnotch_core::lyrics::{
-    BoundedLruCache, LyricFormatKind, LyricsRaceArbiter, LyricsSyncTier, ParsedLyricLine,
-    ParsedLyrics, classify_sync_tier, normalize_provider_order, parse_lyrics, parse_provider_order,
+    BoundedLruCache, LyricFormatKind, LyricsProvider, LyricsRaceArbiter, LyricsSyncTier,
+    ParsedLyricLine, ParsedLyrics, classify_sync_tier, normalize_provider_order, parse_lyrics,
+    parse_provider_order,
 };
+use vnotch_core::media::platform::MediaPlatform;
+use vnotch_core::media::progress::TICKS_PER_SECOND;
 use vnotch_core::media::youtube::{
-    YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url, order_subtitle_tracks,
-    parse_youtube_payload,
+    YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url, is_valid_video_id,
+    order_subtitle_tracks_with_priority, parse_youtube_payload,
 };
 
 use super::http_shared::{
@@ -53,6 +56,9 @@ pub struct LyricsFetchRequestJson {
     /// Album title.
     #[serde(default)]
     pub album: String,
+    /// Player identity for cache and pending-request isolation.
+    #[serde(default)]
+    pub media_source: String,
     /// Duration in seconds.
     #[serde(default)]
     pub duration_seconds: i64,
@@ -76,6 +82,8 @@ pub struct LyricsFetchRequestJson {
 pub struct SubtitleConfigJson {
     /// Preferred BCP-47 subtitle language code.
     pub preferred_language: String,
+    /// Ordered CSV subtitle preference (`native,english,auto`).
+    pub subtitle_priority: String,
     /// Allow auto-generated (ASR) caption tracks as fallback.
     pub allow_auto_generated: bool,
 }
@@ -83,6 +91,8 @@ pub struct SubtitleConfigJson {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LyricsCacheKey {
     track: String,
+    album: String,
+    media_source: String,
     artist: String,
     duration_seconds: i64,
     providers: String,
@@ -255,8 +265,8 @@ impl LyricsSessionHost {
         let vid = trimmed.to_owned();
         let cfg = self.subtitle_cfg.lock().clone();
         let cache_key = format!(
-            "{}|{}|{}",
-            vid, cfg.preferred_language, cfg.allow_auto_generated
+            "{}|{}|{}|{}",
+            vid, cfg.preferred_language, cfg.subtitle_priority, cfg.allow_auto_generated
         );
         if self.try_serve_or_coalesce_subtitles((&cache_key, &vid), job_id, force) {
             return Ok(job_id);
@@ -318,7 +328,7 @@ impl LyricsSessionHost {
         key: LyricsCacheKey,
         req: LyricsFetchRequestJson,
     ) {
-        let order: Vec<u8> = parse_provider_order(
+        let mut order: Vec<u8> = parse_provider_order(
             (!req.provider_order.is_empty()).then_some(req.provider_order.as_str()),
         )
         .into_iter()
@@ -331,7 +341,13 @@ impl LyricsSessionHost {
             key.spotify_track_id.clone(),
             sub_cfg,
         ));
-        let resolved = run_parallel_lyrics_race(&self, &key, &order, &ctx).await;
+        let resolved = if needs_video_verification(&key).await {
+            fetch_verified_video_lyrics(&key, &mut order, &ctx).await
+        } else {
+            run_parallel_lyrics_race(&key, &order, &ctx, true)
+                .await
+                .map(|(_, entry)| entry)
+        };
         if let Some(ref hit) = resolved {
             self.cache.lock().insert(key.clone(), hit.clone());
         }
@@ -445,6 +461,7 @@ struct ParallelRaceCoordinator<'a> {
     arb: LyricsRaceArbiter<LyricsCacheEntry>,
     word_timing: bool,
     preview_tier: Option<LyricsSyncTier>,
+    allow_preview: bool,
     word_deadline: Option<tokio::time::Instant>,
 }
 
@@ -461,6 +478,7 @@ impl<'a> ParallelRaceCoordinator<'a> {
             arb: LyricsRaceArbiter::new(order),
             word_timing,
             preview_tier: None,
+            allow_preview: true,
             word_deadline: None,
         }
     }
@@ -498,7 +516,7 @@ impl<'a> ParallelRaceCoordinator<'a> {
     }
 
     fn maybe_emit_preview(&mut self, upgraded: bool) {
-        if !self.word_timing || !upgraded {
+        if !self.allow_preview || !self.word_timing || !upgraded {
             return;
         }
         if let Some((tier, entry)) = self.arb.best_ref()
@@ -512,16 +530,95 @@ impl<'a> ParallelRaceCoordinator<'a> {
     }
 }
 
+fn unique_cues(lyrics: &ParsedLyrics) -> HashMap<String, Option<i64>> {
+    let mut cues = HashMap::new();
+    for line in &lyrics.lines {
+        let text: String = lyrics
+            .line_text(line)
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        // Repeated chorus lines cannot identify a specific point in the video.
+        if text.chars().count() >= 6 {
+            cues.entry(text)
+                .and_modify(|time| *time = None)
+                .or_insert(Some(line.start_ticks));
+        }
+    }
+    cues
+}
+
+fn is_music_audio(player: &serde_json::Value, video_id: &str) -> bool {
+    let details = &player["videoDetails"];
+    details["videoId"].as_str() == Some(video_id)
+        && matches!(
+            details["musicVideoType"].as_str(),
+            Some("MUSIC_VIDEO_TYPE_ATV" | "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK")
+        )
+}
+
+fn video_cues_match(song: &ParsedLyrics, captions: &ParsedLyrics) -> bool {
+    let video = unique_cues(captions);
+    let lyrics = unique_cues(song);
+    let mut matched = 0;
+    for (text, time) in &lyrics {
+        if let (Some(start), Some(Some(cue))) = (time, video.get(text)) {
+            matched += 1;
+            if start.abs_diff(*cue) > TICKS_PER_SECOND.unsigned_abs() {
+                return false;
+            }
+        }
+    }
+    matched >= 3 && matched * 3 >= lyrics.len().max(video.len()) * 2
+}
+
+async fn needs_video_verification(key: &LyricsCacheKey) -> bool {
+    if MediaPlatform::parse(&key.media_source) != MediaPlatform::YouTubeMusic
+        || !is_valid_video_id(&key.youtube_video_id)
+    {
+        return false;
+    }
+    let player = super::lyrics_upstreams::music_player_details(&key.youtube_video_id).await;
+    !player
+        .as_ref()
+        .is_some_and(|data| is_music_audio(data, &key.youtube_video_id))
+}
+
+async fn fetch_verified_video_lyrics(
+    key: &LyricsCacheKey,
+    order: &mut Vec<u8>,
+    ctx: &Arc<SharedLookupContext>,
+) -> Option<LyricsCacheEntry> {
+    // Captions must be independent of the lyrics being checked.
+    let captions = LyricsProvider::YouTubeCaptions as u8;
+    order.retain(|&id| id != captions);
+    let (song, video) = tokio::join!(
+        run_parallel_lyrics_race(key, order, ctx, false),
+        tokio::time::timeout(TIMEOUT_YT_SUBTITLES, try_fetch_from_provider(captions, ctx))
+    );
+    match (song, video) {
+        (Some((tier, entry)), Ok(ProviderOutcome::Hit(hit)))
+            if tier >= LyricsSyncTier::Line
+                && video_cues_match(&entry.lyrics, &hit.entry.lyrics) =>
+        {
+            Some(entry)
+        }
+        _ => None,
+    }
+}
+
 async fn run_parallel_lyrics_race(
-    host: &LyricsSessionHost,
     key: &LyricsCacheKey,
     order: &[u8],
     ctx: &Arc<SharedLookupContext>,
-) -> Option<LyricsCacheEntry> {
+    allow_preview: bool,
+) -> Option<(LyricsSyncTier, LyricsCacheEntry)> {
     if order.is_empty() {
         return None;
     }
-    let mut coord = ParallelRaceCoordinator::new(host, key, order, ctx.req.find_word_timing);
+    let mut coord = ParallelRaceCoordinator::new(&ctx.host, key, order, ctx.req.find_word_timing);
+    coord.allow_preview = allow_preview;
     let mut set = tokio::task::JoinSet::new();
     let wave1_end = order.len().min(WAVE_1_CONCURRENCY);
     spawn_provider_range(&mut set, order, 0..wave1_end, ctx);
@@ -541,7 +638,7 @@ async fn run_parallel_lyrics_race(
             break;
         }
     }
-    coord.arb.into_best().map(|(_, entry)| entry)
+    coord.arb.into_best()
 }
 
 async fn step_parallel_race(
@@ -607,6 +704,8 @@ fn build_cache_key(req: &LyricsFetchRequestJson) -> LyricsCacheKey {
         .to_owned();
     LyricsCacheKey {
         track: req.title.trim().to_owned(),
+        album: req.album.trim().to_owned(),
+        media_source: req.media_source.trim().to_owned(),
         artist: req.artist.trim().to_owned(),
         duration_seconds: req.duration_seconds,
         providers: normalized,
@@ -717,7 +816,7 @@ fn filter_and_order_tracks(text: &str, cfg: &SubtitleConfigJson) -> Vec<YoutubeS
         .into_iter()
         .filter(|t| cfg.allow_auto_generated || !t.is_auto_generated)
         .collect();
-    order_subtitle_tracks(&eligible, &cfg.preferred_language)
+    order_subtitle_tracks_with_priority(&eligible, &cfg.preferred_language, &cfg.subtitle_priority)
         .into_iter()
         .cloned()
         .collect()
@@ -758,17 +857,61 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn youtube_music_audio_bypasses_video_timing_checks() {
+        for kind in [
+            "MUSIC_VIDEO_TYPE_ATV",
+            "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK",
+        ] {
+            let data =
+                serde_json::json!({"videoDetails":{"videoId":"abcdefghijk","musicVideoType":kind}});
+            assert!(is_music_audio(&data, "abcdefghijk"));
+            assert!(!is_music_audio(&data, "lmnopqrstuv"));
+        }
+        let mv = serde_json::json!({"videoDetails":{"videoId":"abcdefghijk","musicVideoType":"MUSIC_VIDEO_TYPE_OMV"}});
+        assert!(!is_music_audio(&mv, "abcdefghijk"));
+        assert!(!is_music_audio(&serde_json::Value::Null, "abcdefghijk"));
+    }
+
+    #[test]
+    fn music_video_requires_matching_cues_before_showing_lyrics() {
+        let song = parse_lyrics(
+            b"[00:05.00]First phrase\n[00:10.00]Second phrase\n[00:16.00]Third phrase",
+            false,
+            LyricFormatKind::Lrc,
+        )
+        .unwrap();
+        let mut video = song.clone();
+        video.lines[0].start_ticks += TICKS_PER_SECOND / 4;
+        assert!(video_cues_match(&song, &video));
+        video.lines[2].start_ticks += 8 * TICKS_PER_SECOND;
+        assert!(!video_cues_match(&song, &video));
+        assert!(!video_cues_match(&song, &ParsedLyrics::default()));
+    }
+
     fn test_race_request() -> LyricsFetchRequestJson {
         LyricsFetchRequestJson {
             title: "Song".to_owned(),
             artist: String::new(),
             album: String::new(),
+            media_source: String::new(),
             duration_seconds: 3,
             provider_order: String::new(),
             spotify_track_id: String::new(),
             youtube_video_id: String::new(),
             find_word_timing: true,
         }
+    }
+
+    #[test]
+    fn separate_albums_do_not_share_in_flight_lyrics() {
+        let mut req = test_race_request();
+        let original = build_cache_key(&req);
+        req.album = "Live".into();
+        assert_ne!(original, build_cache_key(&req));
+        req.album.clear();
+        req.media_source = "TIDAL".into();
+        assert_ne!(original, build_cache_key(&req));
     }
 
     #[test]
@@ -829,7 +972,7 @@ mod tests {
         coordinator: &mut ParallelRaceCoordinator<'_>,
         syllable: &ParsedLyrics,
     ) {
-        assert!(coordinator.word_deadline.is_some());
+        assert!(coordinator.word_deadline.is_none());
         assert!(coordinator.handle_task_done(1, 16, word_hit("syllable", syllable.clone())));
         assert_eq!(
             coordinator
@@ -865,7 +1008,7 @@ mod tests {
         assert!(!coord.handle_task_done(1, 6, word_hit("lyricsplus", word)));
         assert_eq!(
             (coord.preview_tier, coord.word_deadline.is_some()),
-            (Some(LyricsSyncTier::Word), true)
+            (Some(LyricsSyncTier::Word), false)
         );
         assert!(!coord.handle_task_done(3, 16, word_hit("qobuzify", syllable)));
         assert_eq!(coord.preview_tier, Some(LyricsSyncTier::Syllable));
@@ -938,5 +1081,36 @@ mod tests {
         assert!(host.try_serve_or_coalesce_subtitles(("v1|en|true", "v1"), 2, true));
         let waiters = host.sub_in_flight.lock().remove("v1|en|true");
         assert_eq!(waiters, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn filter_and_order_tracks_honors_subtitle_priority_and_language() {
+        let player = r#"{"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=en","languageCode":"en","vssId":".en","name":{"runs":[{"text":"English"}]}},{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=vi","languageCode":"vi","vssId":".vi","name":{"runs":[{"text":"Vietnamese"}]}},{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=vi&kind=asr","languageCode":"vi","vssId":"a.vi","kind":"asr","name":{"runs":[{"text":"Vietnamese (auto)"}]}}]}}}"#;
+        let native_cfg = SubtitleConfigJson {
+            preferred_language: "vi".into(),
+            subtitle_priority: "native,english,auto".into(),
+            allow_auto_generated: true,
+        };
+        let ordered = filter_and_order_tracks(player, &native_cfg);
+        assert_eq!(ordered[0].language_code, "vi");
+        assert!(!ordered[0].is_auto_generated);
+        assert_eq!(ordered[1].language_code, "en");
+
+        let english_cfg = SubtitleConfigJson {
+            preferred_language: "vi".into(),
+            subtitle_priority: "english,native,auto".into(),
+            allow_auto_generated: true,
+        };
+        let ordered = filter_and_order_tracks(player, &english_cfg);
+        assert_eq!(ordered[0].language_code, "en");
+        assert_eq!(ordered[1].language_code, "vi");
+
+        let auto_cfg = SubtitleConfigJson {
+            preferred_language: "vi".into(),
+            subtitle_priority: "auto,native,english".into(),
+            allow_auto_generated: true,
+        };
+        let ordered = filter_and_order_tracks(player, &auto_cfg);
+        assert!(ordered[0].is_auto_generated);
     }
 }

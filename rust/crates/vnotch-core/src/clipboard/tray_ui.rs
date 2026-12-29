@@ -4,6 +4,9 @@ use core::f64::consts::TAU;
 
 use crate::VnCoreError;
 
+use super::classifier::{is_screenshot_source_app, is_system_clipboard_host_name};
+use super::model::{ClipboardEntry, ClipboardKind};
+
 const TRAY_ICON_NOTES: i32 = 0;
 const TRAY_ICON_FINDER: i32 = 1;
 const TRAY_ICON_SAFARI: i32 = 2;
@@ -117,7 +120,7 @@ fn match_source_name(name: &str) -> Option<i32> {
         .map(|(_, kind)| *kind)
 }
 
-fn extract_executable_stem(path: &str) -> &str {
+pub(crate) fn extract_executable_stem(path: &str) -> &str {
     let base = match path.rfind(['/', '\\']) {
         Some(idx) => &path[idx + 1..],
         None => path,
@@ -128,6 +131,68 @@ fn extract_executable_stem(path: &str) -> &str {
     } else {
         base
     }
+}
+
+/// Footer source label classification for a clipboard card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntrySourceLabel<'a> {
+    /// Personal / Private vault card (`"clipboard.category.personal"`).
+    Personal,
+    /// Screenshot image card (`"clipboard.screenshot"`).
+    Screenshot,
+    /// Anonymous or OS service-owned card (`"clipboard.source"`).
+    Clipboard,
+    /// Concrete user-facing source application name.
+    App(&'a str),
+}
+
+/// Returns `true` when `app` or `exe` identifies an internal Windows clipboard/capture service host.
+#[must_use]
+pub fn is_system_clipboard_host(app: &str, exe: &str) -> bool {
+    is_system_clipboard_host_name(app)
+        || is_system_clipboard_host_name(extract_executable_stem(exe.trim()))
+}
+
+/// Returns `true` when `entry` represents a Windows screenshot image card.
+#[must_use]
+pub fn is_screenshot_entry(entry: &ClipboardEntry) -> bool {
+    if entry.kind != ClipboardKind::Image {
+        return false;
+    }
+    let app = entry.source_app.trim();
+    let exe_stem = extract_executable_stem(entry.source_executable.trim());
+    is_screenshot_source_app(app)
+        || is_screenshot_source_app(exe_stem)
+        || ((app.is_empty() || is_system_clipboard_host_name(app)) && entry.title == "Screenshot")
+}
+
+/// Resolves the footer source label classification for `entry`.
+#[must_use]
+pub fn resolve_entry_source_label(entry: &ClipboardEntry) -> EntrySourceLabel<'_> {
+    if entry.is_personal {
+        return EntrySourceLabel::Personal;
+    }
+    if is_screenshot_entry(entry) {
+        return EntrySourceLabel::Screenshot;
+    }
+    let app = entry.source_app.trim();
+    if app.is_empty() || is_system_clipboard_host(app, &entry.source_executable) {
+        EntrySourceLabel::Clipboard
+    } else {
+        EntrySourceLabel::App(&entry.source_app)
+    }
+}
+
+/// Resolves a bundled tray app icon kind for `entry`, skipping OS host executables.
+#[must_use]
+pub fn resolve_entry_source_icon(entry: &ClipboardEntry) -> Option<i32> {
+    if is_screenshot_entry(entry) {
+        return Some(TRAY_ICON_PHOTOS);
+    }
+    if is_system_clipboard_host(&entry.source_app, &entry.source_executable) {
+        return Some(tray_icon_for_clipboard_kind(entry.kind as i32));
+    }
+    match_tray_icon_source(&entry.source_app, &entry.source_executable)
 }
 
 /// Matches an app source name or executable path to a tray app icon kind (`vn_tray_icons_match_source`).
@@ -521,6 +586,53 @@ mod tests {
         assert_eq!(tray_icon_for_clipboard_kind(1), 7);
         assert_eq!(tray_icon_for_clipboard_kind(4), 5);
         assert_eq!(tray_icon_for_clipboard_kind(5), 1);
+    }
+
+    fn make_source_entry(kind: ClipboardKind, title: &str, app: &str, exe: &str) -> ClipboardEntry {
+        ClipboardEntry {
+            kind,
+            title: title.into(),
+            source_app: app.into(),
+            source_executable: exe.into(),
+            ..ClipboardEntry::default()
+        }
+    }
+
+    #[test]
+    fn source_label_and_icon_handle_screenshots_and_system_hosts() {
+        let svchost_exe = r"C:\Windows\System32\svchost.exe";
+        let legacy = make_source_entry(ClipboardKind::Image, "Image", "svchost", svchost_exe);
+        assert_eq!(
+            resolve_entry_source_label(&legacy),
+            EntrySourceLabel::Screenshot
+        );
+        assert_eq!(resolve_entry_source_icon(&legacy), Some(4));
+
+        let sanitized = make_source_entry(ClipboardKind::Image, "Screenshot", "", "");
+        assert_eq!(
+            resolve_entry_source_label(&sanitized),
+            EntrySourceLabel::Screenshot
+        );
+        assert_eq!(resolve_entry_source_icon(&sanitized), Some(4));
+
+        let text = make_source_entry(ClipboardKind::Text, "", "svchost", svchost_exe);
+        assert_eq!(
+            resolve_entry_source_label(&text),
+            EntrySourceLabel::Clipboard
+        );
+        assert_eq!(resolve_entry_source_icon(&text), Some(0));
+
+        let discord = make_source_entry(
+            ClipboardKind::Image,
+            "Image",
+            "Discord",
+            r"C:\Apps\Discord.exe",
+        );
+        assert_eq!(
+            resolve_entry_source_label(&discord),
+            EntrySourceLabel::App("Discord")
+        );
+        assert_eq!(resolve_entry_source_icon(&discord), None);
     }
 
     #[test]

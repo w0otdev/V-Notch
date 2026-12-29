@@ -51,6 +51,14 @@ mod tests {
         assert!((latest.snapshot.master - 0.9).abs() < f32::EPSILON);
         assert!(mailbox.latest.take().is_none());
     }
+
+    #[test]
+    fn positive_endpoint_writes_trigger_auto_unmute() {
+        assert!(!should_unmute_endpoint(0.0));
+        assert!(!should_unmute_endpoint(0.001));
+        assert!(should_unmute_endpoint(0.05));
+        assert!(should_unmute_endpoint(1.0));
+    }
 }
 
 fn enqueue(pending: &mut Vec<Write>, command: Write) {
@@ -69,11 +77,21 @@ fn enqueue(pending: &mut Vec<Write>, command: Write) {
     pending.push(command);
 }
 
+fn should_unmute_endpoint(level: f32) -> bool {
+    level.clamp(0.0, 1.0) > 0.001
+}
+
 fn execute(command: Write) -> Result<(), i32> {
     match command {
         Write::Volume(Row::Output, level) => {
             let handle = endpoints::volume_endpoint_open().map_err(|e| e.1)?;
-            let result = endpoints::volume_endpoint_set_volume(handle, level);
+            let mut result = endpoints::volume_endpoint_set_volume(handle, level);
+            if result.is_ok()
+                && should_unmute_endpoint(level)
+                && endpoints::volume_endpoint_get(handle).is_ok_and(|(_, muted)| muted)
+            {
+                result = endpoints::volume_endpoint_set_mute(handle, false);
+            }
             if !endpoints::volume_endpoint_close(handle) {
                 report(format_args!("Cannot release output volume endpoint"));
             }

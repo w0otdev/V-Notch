@@ -3,9 +3,11 @@
 
 use super::Result;
 use crossbeam_channel::{Receiver, SendError, Sender, bounded, unbounded};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use vnotch_core::VnCoreError;
+use vnotch_core::i18n::defaults::SETTINGS_BASELINE;
 use vnotch_core::log::runtime_log::{LogLevel, RuntimeLogEngine};
 use vnotch_core::perf::PERF_SELECTION_BACKUP;
 use vnotch_core::settings::{
@@ -82,23 +84,18 @@ mod tests {
     }
 
     #[test]
-    fn tray_badges_persist_individual_dismissals_in_seen_tray_settings() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("VNotch-TrayBadges-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    fn setting_badges_survive_reopening_and_are_scoped_to_the_release() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("VNotch-Badges-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
-        let path = root.join("settings.json");
-        let (store, _) = Preferences::open_at(&path)?;
-        assert_eq!(store.tray_badges_unseen(), 0b1_1111);
-        assert!(!store.discord_seen());
-        store.dismiss_tray_badge(0)?;
-        store.dismiss_tray_badge(4)?;
-        assert_eq!(store.tray_badges_unseen(), 0b0_1110);
-        drop(store);
-        let (reopened, _) = Preferences::open_at(&path)?;
-        assert_eq!(reopened.tray_badges_unseen(), 0b0_1110);
-        assert!(!reopened.discord_seen());
-        drop(reopened);
-        let _ = std::fs::remove_dir_all(&root);
+        let keys = ["settings.first", "settings.second"];
+        let fresh = unseen_badges(&root, "v1.0", &keys)?;
+        assert_eq!(fresh.len(), 2);
+        setting_notice(&root, &badge_id("v1.0", keys[0]), true)?;
+        let remaining = unseen_badges(&root, "v1.0", &keys)?;
+        assert_eq!(remaining, HashSet::from([keys[1]]));
+        assert_eq!(unseen_badges(&root, "v1.1", &keys)?, fresh);
+        assert!(!discord_notice(&root, false)?);
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -168,6 +165,8 @@ mod tests {
         editor.data.clipboard_capture_images = false;
         editor.data.clipboard_capture_text = false;
         editor.data.clipboard_capture_delay = 700;
+        editor.data.clipboard_retention_days = 60;
+        editor.data.clipboard_encrypt_history_files = true;
         editor.edit(Action::Page(Section::Behavior), 0.0);
         editor.edit(Action::Focus(Entry::ClipboardHotkey), 0.0);
         editor.insert_text("  Ctrl+Alt+V  ");
@@ -188,11 +187,15 @@ mod tests {
         assert!(!prior.valid());
         editor.data.clipboard_capture_text = true;
         editor.data.clipboard_capture_delay = 2000;
+        editor.data.clipboard_retention_days = 1;
+        editor.data.clipboard_encrypt_history_files = false;
         editor.data.clipboard_hotkey.clear();
         let reverted = editor.cancel();
         assert_eq!(reverted.clipboard_hotkey, "Ctrl+Alt+V");
         assert!(!reverted.clipboard_capture_text);
         assert_eq!(reverted.clipboard_capture_delay, 700);
+        assert_eq!(reverted.clipboard_retention_days, 60);
+        assert!(reverted.clipboard_encrypt_history_files);
         let mut editor = Editor::new(&reverted, Section::FileTray);
         editor.data.clipboard_capture_files = false;
         editor.data.clipboard_hotkey = "Alt+F9".into();
@@ -203,6 +206,8 @@ mod tests {
         monitor.configure(&restored);
         assert!(!monitor.enabled());
         assert_eq!(restored.clipboard_capture_delay, 700);
+        assert_eq!(restored.clipboard_retention_days, 60);
+        assert!(restored.clipboard_encrypt_history_files);
         assert_eq!(restored.clipboard_hotkey, "Alt+F9");
         assert!(restored.clipboard_auto_delete_sensitive);
         drop(writer);
@@ -670,6 +675,22 @@ mod tests {
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
+
+    #[test]
+    fn clear_crash_logs_in_removes_only_crash_reports() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("VNotch-CrashClear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("crash-100.log"), b"panic 1")?;
+        std::fs::write(root.join("crash-200.log"), b"panic 2")?;
+        std::fs::write(root.join("keep.log"), b"keep")?;
+        clear_crash_logs_in(&root)?;
+        assert!(!root.join("crash-100.log").exists());
+        assert!(!root.join("crash-200.log").exists());
+        assert!(root.join("keep.log").exists());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }
 
 fn context() -> StoreContext<'static> {
@@ -807,12 +828,16 @@ fn save_settings(
     }
     let failure = |e| VnCoreError::Failure(format!("Preview startup: {e}"));
     let startup = PreviewStartup::read().map_err(failure)?;
-    commit_startup(
+    let result = commit_startup(
         startup.enabled(),
         data.auto_start,
         |enabled| startup.set_enabled(enabled).map_err(failure),
         save,
-    )
+    );
+    if result.is_ok() && startup.has_legacy() {
+        let _ = startup.set_enabled(data.auto_start);
+    }
+    result
 }
 
 fn transfer_settings(
@@ -943,6 +968,35 @@ fn clear_cache(profile: &Path, operation: &str) -> Result<u32> {
     Ok(count?)
 }
 
+static EXTRA_LOG_CLEARER: std::sync::OnceLock<fn() -> Result<()>> = std::sync::OnceLock::new();
+
+pub(crate) fn register_log_clearer(clearer: fn() -> Result<()>) {
+    let _ = EXTRA_LOG_CLEARER.set(clearer);
+}
+
+pub(crate) fn clear_crash_logs_in(dir: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("crash-")
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 fn cleanup(profile: &Path, kind: Cleanup, logger: Option<&RuntimeLogEngine>) -> Result<u32> {
     if kind == Cleanup::Cache {
         return Ok(clear_cache(profile, "clearCacheDirectories")?
@@ -958,12 +1012,17 @@ fn cleanup(profile: &Path, kind: Cleanup, logger: Option<&RuntimeLogEngine>) -> 
         &offline
     };
     engine.clear(Some(&crash))?;
+    if manage_startup()
+        && let Some(clearer) = EXTRA_LOG_CLEARER.get()
+    {
+        clearer()?;
+    }
     Ok(0)
 }
 
 enum Write {
     DismissDiscord,
-    DismissTrayBadge(usize),
+    DismissSetting(&'static str),
     DismissAnnouncement(String),
     Cleanup(Cleanup, Sender<CleanupResult>),
     Transfer(
@@ -1017,13 +1076,9 @@ fn apply_preset(
     Ok(Some(Box::new(Profile { state, recommended })))
 }
 
-pub const TRAY_BADGE_KEYS: [&str; 5] = [
-    "file-tray-v1",
-    "capture-text-v1",
-    "capture-images-v1",
-    "capture-files-v1",
-    "capture-delay-v1",
-];
+fn badge_id(baseline: &str, key: &str) -> String {
+    format!("new:{baseline}:{key}")
+}
 
 fn notice_op(handle: i64, key: &str, op: u8) -> Result<bool> {
     let request = serde_json::to_vec(&serde_json::json!({ "op": op, "key": key }))?;
@@ -1066,35 +1121,38 @@ fn discord_notice(profile: &Path, mark: bool) -> Result<bool> {
     setting_notice(profile, "discord-invite-GqdpQNyHd", mark)
 }
 
-fn unseen_tray_badges(profile: &Path) -> Result<u8> {
+fn unseen_badges(
+    profile: &Path,
+    baseline: &str,
+    keys: &[&'static str],
+) -> Result<HashSet<&'static str>> {
+    if keys.is_empty() {
+        return Ok(HashSet::new());
+    }
     let handle = open_notices(profile)?;
-    let mut unseen = 0u8;
-    let mut first_err = None;
-    for (index, key) in TRAY_BADGE_KEYS.iter().enumerate() {
-        match notice_op(handle, key, 0) {
-            Ok(false) => unseen |= 1u8 << index,
-            Err(err) if first_err.is_none() => first_err = Some(err),
-            Ok(true) | Err(_) => {}
-        }
-    }
-    let close = notice_op(handle, TRAY_BADGE_KEYS[0], 2);
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    close?;
-    Ok(unseen)
+    let result = keys
+        .iter()
+        .try_fold(HashSet::new(), |mut unseen, &key| -> Result<_> {
+            if !notice_op(handle, &badge_id(baseline, key), 0)? {
+                unseen.insert(key);
+            }
+            Ok(unseen)
+        });
+    notice_op(handle, "", 2)?;
+    result
 }
 
-fn load_notices(profile: &Path) -> (bool, u8) {
+fn load_notices(profile: &Path) -> (bool, HashSet<&'static str>) {
     let discord_seen = discord_notice(profile, false).unwrap_or_else(|error| {
         super::media::report(format_args!("Loading Discord notice: {error}"));
         false
     });
-    let tray_unseen = unseen_tray_badges(profile).unwrap_or_else(|error| {
-        super::media::report(format_args!("Loading tray badges: {error}"));
-        0
+    let keys = crate::settings_view::new_setting_keys();
+    let unseen = unseen_badges(profile, SETTINGS_BASELINE, &keys).unwrap_or_else(|error| {
+        super::media::report(format_args!("Loading setting badges: {error}"));
+        HashSet::new()
     });
-    (discord_seen, tray_unseen)
+    (discord_seen, unseen)
 }
 
 pub type Announcements =
@@ -1143,7 +1201,7 @@ fn mark_discussion_seen(profile: &Path, id: String) -> Result<()> {
 
 pub struct Preferences {
     discord_seen: std::sync::atomic::AtomicBool,
-    tray_unseen: std::sync::atomic::AtomicU8,
+    unseen_settings: parking_lot::Mutex<HashSet<&'static str>>,
     sender: Option<Sender<Write>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -1234,7 +1292,7 @@ impl Preferences {
             .ok_or("Missing settings directory")?
             .to_owned();
         let logging = loaded.settings.enable_diagnostic_logging;
-        let (discord_seen, tray_unseen) = load_notices(&profile);
+        let (discord_seen, unseen_settings) = load_notices(&profile);
         let (sender, receiver) = unbounded::<Write>();
         let thread = thread::Builder::new()
             .name("preview-settings".into())
@@ -1243,7 +1301,7 @@ impl Preferences {
         Ok((
             Self {
                 discord_seen: std::sync::atomic::AtomicBool::new(discord_seen),
-                tray_unseen: std::sync::atomic::AtomicU8::new(tray_unseen),
+                unseen_settings: parking_lot::Mutex::new(unseen_settings),
                 sender: Some(sender),
                 thread: Some(thread),
             },
@@ -1267,6 +1325,10 @@ impl Preferences {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep write variants in one dispatch match"
+    )]
     fn handle_write(
         store: &mut SettingsStoreCore,
         profile: &Path,
@@ -1280,7 +1342,13 @@ impl Preferences {
             Write::DismissDiscord => {
                 Self::notice_result(discord_notice(profile, true).map(|_| ()), "Discord");
             }
-            Write::DismissTrayBadge(index) => Self::dismiss_tray_key(profile, index),
+            Write::DismissSetting(key) => {
+                let id = badge_id(SETTINGS_BASELINE, key);
+                Self::notice_result(
+                    setting_notice(profile, &id, true).map(|_| ()),
+                    "setting badge",
+                );
+            }
             Write::Cleanup(kind, reply) => {
                 let result = cleanup(profile, kind, logger).map_err(|e| e.to_string());
                 if let Err(SendError(Err(error))) = reply.send(result) {
@@ -1305,11 +1373,6 @@ impl Preferences {
             Write::Preset(data, id, reply) => {
                 Self::respond(&reply, apply_preset(store, &data, id));
             }
-        }
-    }
-    fn dismiss_tray_key(profile: &Path, index: usize) {
-        if let Some(key) = TRAY_BADGE_KEYS.get(index) {
-            Self::notice_result(setting_notice(profile, key, true).map(|_| ()), "tray badge");
         }
     }
     fn notice_result(result: Result<()>, name: &str) {
@@ -1362,23 +1425,19 @@ impl Preferences {
         self.discord_seen.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn tray_badges_unseen(&self) -> u8 {
-        self.tray_unseen.load(std::sync::atomic::Ordering::Relaxed)
+    pub fn unseen_settings(&self) -> HashSet<&'static str> {
+        self.unseen_settings.lock().clone()
     }
 
-    pub fn dismiss_tray_badge(&self, index: usize) -> Result<()> {
-        if index >= TRAY_BADGE_KEYS.len() {
-            return Ok(());
-        }
-        let bit = 1u8 << index;
-        if (self.tray_badges_unseen() & bit) != 0 {
+    pub fn dismiss_setting(&self, key: &'static str) -> Result<()> {
+        let mut unseen = self.unseen_settings.lock();
+        if unseen.contains(key) {
             self.sender
                 .as_ref()
                 .ok_or("Settings worker stopped")?
-                .send(Write::DismissTrayBadge(index))
+                .send(Write::DismissSetting(key))
                 .map_err(|_| "Settings worker stopped")?;
-            self.tray_unseen
-                .fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+            unseen.remove(key);
         }
         Ok(())
     }

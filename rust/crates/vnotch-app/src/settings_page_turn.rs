@@ -89,17 +89,22 @@ mod tests {
         view.draw(&editor)?;
         view.advance_page(&editor, 2.0)?;
         assert!(view.max_scroll > 0.0);
-        let delay = |view: &SettingsView| {
-            matches!(
-                view.hit((540.0, 523.0)),
-                Some((_, Action::Slider(Slider::Delay)))
-            )
-        };
-        assert!(!delay(&view));
+        let retention = |action| matches!(action, Action::Slider(Slider::RetentionDays));
+        assert!(view.find_hit(retention).is_none());
         editor.scroll = view.max_scroll;
         view.draw(&editor)?;
-        assert!(delay(&view));
-        // The slider's label was already visible. Only its track enters the viewport.
+        let (track, _) = view.find_hit(retention).ok_or("missing retention slider")?;
+        assert!(matches!(
+            view.hit((540.0, track[1] + track[3] / 2.0)),
+            Some((_, Action::Slider(Slider::RetentionDays)))
+        ));
+        assert!(
+            view.find_hit(|action| matches!(action, Action::Slider(Slider::Delay)))
+                .is_some()
+        );
+        // The newly visible results animate once, as on a regular settings page.
+        assert!(view.turning_page());
+        view.advance_page(&editor, 2.0)?;
         assert!(!view.turning_page());
         view.apply_search(&mut editor, "show".into())?;
         view.draw(&editor)?;

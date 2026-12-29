@@ -8,7 +8,7 @@ use image::RgbaImage;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vnotch_core::i18n::LocaleService;
 use vnotch_core::log::runtime_log::{DEFAULT_SHUTDOWN_TIMEOUT_MS, LogLevel, RuntimeLogEngine};
 use vnotch_core::perf::{
@@ -16,13 +16,17 @@ use vnotch_core::perf::{
 };
 use vnotch_core::platform::round_to_i32_ties_even as pixel;
 use vnotch_rust::sys::m03::perf::PerfMonitorHost;
-use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+use windows_sys::Win32::Foundation::{HWND, POINT, SIZE, WPARAM};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, HTCAPTION, MSG, SW_SHOWNOACTIVATE, SendMessageW, SetTimer,
-    ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_NCLBUTTONDOWN, WM_TIMER,
+    DestroyWindow, DispatchMessageW, HTCAPTION, KillTimer, MSG, PostMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SendMessageW, SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_TIMER,
 };
+
+// Distinct from `window::REPOSITION` (`WM_APP + 1`), `settings_win32::CANCEL` (`WM_APP + 10`),
+// and main-window messages (`WM_APP + 1..=24`).
+const INSPECTOR_PING: u32 = WM_APP + 25;
 
 #[cfg(test)]
 mod tests {
@@ -104,9 +108,11 @@ mod tests {
                 ..Default::default()
             };
             for logs in [false, true] {
-                let mut surface = Inspector::allocate(hwnd, logs, [false; 3], "en")?;
+                let mut surface = Inspector::allocate(hwnd, logs, [false; 4], "en")?;
+                let mut flags = Flags::default();
+                flags.set(Flags::LOGS, logs);
                 surface.renderer.draw(&State {
-                    logs,
+                    flags,
                     sample: state.sample,
                     ..Default::default()
                 })?;
@@ -122,11 +128,102 @@ mod tests {
     }
 
     #[test]
+    fn inspector_hides_and_restores_with_app_visibility() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        let owner = settings_win32::create_popup(std::ptr::null_mut(), POINT::default(), true)?;
+        let result = (|| -> Result<()> {
+            let mut inspector = Inspector::new(owner, &NotchSettings::default(), true)?;
+            // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
+            let initially_visible = unsafe { IsWindowVisible(inspector.hwnd) };
+            assert!(inspector.hidden && inspector.worker.is_none() && initially_visible == 0);
+            inspector.set_hidden(false);
+            // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
+            let shown_visible = unsafe { IsWindowVisible(inspector.hwnd) };
+            assert!(!inspector.hidden && inspector.worker.is_some() && shown_visible != 0);
+            inspector.pressed = Some(Action::Logs);
+            inspector.state.menu = Some(Menu::Filter);
+            inspector.set_hidden(true);
+            assert!(inspector.hidden && inspector.worker.is_none() && inspector.pressed.is_none());
+            assert!(inspector.state.menu.is_none() && !inspector.active_at(POINT { x: 20, y: 20 }));
+            // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
+            assert_eq!(unsafe { IsWindowVisible(inspector.hwnd) }, 0);
+            Ok(())
+        })();
+        // SAFETY: This test owns the temporary owner popup.
+        unsafe { DestroyWindow(owner) };
+        result
+    }
+
+    #[test]
+    fn inspector_surface_is_opaque_and_valid_premultiplied() -> Result<()> {
+        for dpi in [96, 120, 144] {
+            for logs in [false, true] {
+                let mut flags = Flags::default();
+                flags.set(Flags::LOGS, logs);
+                let state = State {
+                    flags,
+                    ..Default::default()
+                };
+                let mut panel = Panel::new(dpi, logs, state.collapsed, "en")?;
+                panel.draw(&state)?;
+                assert!(
+                    panel
+                        .image
+                        .pixels()
+                        .all(|p| p.0[..3].iter().all(|&c| c <= p[3])),
+                    "invalid premultiplied pixel at dpi={dpi} logs={logs}"
+                );
+                let main_px = panel
+                    .image
+                    .get_pixel(panel.image.width().min(100), panel.image.height() / 2);
+                assert_eq!(main_px[3], 255, "main inspector panel must be opaque");
+                if logs {
+                    let gap_x = pixel(354.0 * panel.scale).unsigned_abs();
+                    let logs_x = pixel(500.0 * panel.scale).unsigned_abs();
+                    let mid_y = panel.image.height() / 2;
+                    assert_eq!(panel.image.get_pixel(gap_x, mid_y)[3], 0);
+                    assert_eq!(panel.image.get_pixel(logs_x, mid_y)[3], 255);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dev_tools_views_and_buttons_expose_all_pages_and_actions() -> Result<()> {
+        let mut view = crate::motion::MainView::new(crate::Layout {
+            widget: true,
+            island: false,
+        })?;
+        select_view(&mut view, 7, 0.0);
+        assert_eq!(view.target(), NotchView::Camera);
+        select_view(&mut view, 8, 100.0);
+        assert_eq!(view.target(), NotchView::AiUsage);
+
+        let state = State::default();
+        let mut panel = Panel::new(96, false, state.collapsed, "en")?;
+        panel.draw(&state)?;
+        for expected in [
+            Action::TestToast,
+            Action::TestCopy,
+            Action::TestCharge,
+            Action::TestBluetooth,
+            Action::TrimMemory,
+            Action::OpenData,
+            Action::ToggleIsland,
+            Action::ToggleReducedMotion,
+        ] {
+            assert!(panel.hits.iter().any(|(_, a)| *a == expected));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn collapsed_sections_release_their_height_at_every_dpi() -> Result<()> {
         for dpi in [96, 120, 144] {
             let mut state = State::default();
             let mut previous = HEIGHT;
-            for section in 0..3 {
+            for section in 0..4 {
                 state.collapsed[section] = true;
                 let mut panel = Panel::new(dpi, false, state.collapsed, "en")?;
                 panel.draw(&state)?;
@@ -159,7 +256,7 @@ mod tests {
             );
             assert!(panel.hits.iter().any(|(_, a)| *a == Action::Copy(false)));
             state.collapsed[2] = true;
-            state.logs = true;
+            state.flags.set(Flags::LOGS, true);
             state.menu = Some(Menu::Filter);
             let mut panel = Panel::new(dpi, true, state.collapsed, "en")?;
             panel.draw(&state)?;
@@ -204,6 +301,17 @@ mod tests {
     }
 
     #[test]
+    fn closed_service_log_hub_caps_buffer_at_64_entries() {
+        let mut hub = ServiceLogHub::default();
+        for i in 0..120 {
+            hub.record(PerfHealthLevel::Nominal, "SYSTEM", &format!("event {i}"));
+        }
+        assert_eq!(hub.entries.len(), MAX_BUFFERED_SERVICE_LOGS_CLOSED);
+        assert!(hub.entries.front().unwrap().message.contains("event 56"));
+        assert!(hub.entries.back().unwrap().message.contains("event 119"));
+    }
+
+    #[test]
     fn format_entry_includes_utc_hms_and_select_view_auto_locks() {
         let entry = DiagnosticLogEntry {
             timestamp_utc_ticks: DOTNET_UNIX_EPOCH_TICKS + (3661 * 10_000_000),
@@ -220,14 +328,184 @@ mod tests {
         let mut state = State::default();
         state.select_menu(Menu::View, 2);
         assert_eq!(state.view, 2);
-        assert!(state.locked);
-        state.locked = false;
+        assert!(state.flags.has(Flags::LOCKED));
+        state.flags.set(Flags::LOCKED, false);
         state.select_menu(Menu::View, 0);
-        assert!(!state.locked);
+        assert!(!state.flags.has(Flags::LOCKED));
+    }
+
+    #[test]
+    fn select_view_index_zero_clears_preview_music() -> Result<()> {
+        let mut view = crate::motion::MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        select_view(&mut view, 5, 0.0);
+        assert!(view.preview_music);
+        select_view(&mut view, 0, 10.0);
+        assert!(!view.preview_music);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_meter_reports_true_render_duration_instead_of_inverse_fps() {
+        let mut meter = FrameMeter::default();
+        assert_eq!(meter.metrics(0.5), (0.0, 0.0, 0.0));
+        // 1 frame in 0.5 s = 2 FPS, with 0.8 ms actual render+present duration (NOT 500.0 ms).
+        meter.add(Duration::from_micros(800));
+        let (fps, frame_time_ms, max_ms) = meter.metrics(0.5);
+        assert!((fps - 2.0).abs() < 1e-6);
+        assert!((frame_time_ms - 0.8).abs() < 1e-6);
+        assert!((max_ms - 0.8).abs() < 1e-6);
+        // True low-FPS idle frame duration must not trigger false FPS-drop alerts.
+        let monitor = PerfMonitorHost::new(false);
+        let _ = monitor.tick(&PerfSampleInput {
+            fps,
+            hz: 144,
+            frame_time_ms,
+            ..Default::default()
+        });
+        assert!(
+            monitor
+                .get_logs(false)
+                .iter()
+                .all(|e| e.category != "BOTTLENECK-FPS")
+        );
+        // Second frame updates average and tracks peak duration.
+        meter.add(Duration::from_micros(1_200));
+        let (fps2, avg2, max2) = meter.metrics(0.5);
+        assert!((fps2 - 4.0).abs() < 1e-6);
+        assert!((avg2 - 1.0).abs() < 1e-6);
+        assert!((max2 - 1.2).abs() < 1e-6);
+        meter.reset();
+        assert_eq!(meter.metrics(0.5), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn ui_latency_meter_tracks_ping_turn_max_and_window_resets() {
+        let t0 = Instant::now();
+        let mut meter = UiLatencyMeter::default();
+        let seq = meter.begin_ping(t0).unwrap();
+        assert!(meter.begin_ping(t0).is_none());
+        assert!(meter.complete_ping(seq.wrapping_add(1), t0).is_none());
+        let ping_ms = meter
+            .complete_ping(seq, t0 + Duration::from_micros(400))
+            .unwrap();
+        assert!((ping_ms - 0.4).abs() < 1e-6);
+        assert!((meter.latency_ms(t0 + Duration::from_millis(5)) - 0.4).abs() < 1e-6);
+        meter.record_turn(Duration::from_micros(1_250));
+        assert!((meter.latency_ms(t0 + Duration::from_millis(5)) - 1.25).abs() < 1e-6);
+        meter.reset_window();
+        assert!((meter.latency_ms(t0 + Duration::from_millis(5)) - 0.4).abs() < 1e-6);
+        meter.reset_all();
+        assert_eq!(meter.latency_ms(t0 + Duration::from_millis(5)), 0.0);
+        assert_ne!(meter.begin_ping(t0), Some(seq));
+    }
+
+    #[test]
+    fn inspector_ping_roundtrips_through_win32_message_queue() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+        assert_ne!(INSPECTOR_PING, super::super::REPOSITION);
+        assert_ne!(INSPECTOR_PING, settings_win32::CANCEL);
+        let owner = settings_win32::create_popup(std::ptr::null_mut(), POINT::default(), true)?;
+        let res = (|| -> Result<()> {
+            let mut inspector = Inspector::new(owner, &NotchSettings::default(), true)?;
+            inspector.hidden = false;
+            inspector.post_ping();
+            inspector.post_ping();
+            let mut msg = MSG::default();
+            // SAFETY: Drains the synthetic INSPECTOR_PING posted to this thread-owned HWND.
+            let got = unsafe {
+                PeekMessageW(
+                    &raw mut msg,
+                    inspector.hwnd,
+                    INSPECTOR_PING,
+                    INSPECTOR_PING,
+                    PM_REMOVE,
+                )
+            };
+            assert_ne!(got, 0);
+            let mut extra = MSG::default();
+            // SAFETY: Confirms duplicate post_ping while in flight did not queue a second message.
+            let duplicate = unsafe {
+                PeekMessageW(
+                    &raw mut extra,
+                    inspector.hwnd,
+                    INSPECTOR_PING,
+                    INSPECTOR_PING,
+                    PM_REMOVE,
+                )
+            };
+            assert_eq!(duplicate, 0);
+            inspector.complete_ping(msg.wParam);
+            assert!(inspector.ui_latency.ping_sent.is_none());
+            let measured = inspector.ui_latency.latency_ms(Instant::now());
+            assert!(measured.is_finite() && (0.0..20.0).contains(&measured));
+            inspector.hidden = true;
+            Ok(())
+        })();
+        // SAFETY: This test owns the temporary owner popup.
+        unsafe { DestroyWindow(owner) };
+        res
+    }
+
+    #[test]
+    fn paint_card_fast_path_matches_scalar_bit_for_bit() {
+        for dpi in [96_u32, 120, 144, 192] {
+            let scale = f64::from(dpi) / 96.0;
+            let style = CardStyle {
+                radius: 6.0,
+                scale,
+                border: [51, 51, 60],
+                fill: [30, 30, 34],
+            };
+            for (rect, w_dip, h_dip) in [
+                ([0.0, 0.0, 350.0, 220.0], 350.0, 220.0),
+                ([358.0, 0.0, 460.0, 220.0], 818.0, 220.0),
+            ] {
+                let w = pixel(w_dip * scale).unsigned_abs();
+                let h = pixel(h_dip * scale).unsigned_abs();
+                let mut fast = RgbaImage::from_pixel(w, h, image::Rgba([9, 8, 7, 6]));
+                let mut scalar = RgbaImage::from_pixel(w, h, image::Rgba([9, 8, 7, 6]));
+                paint_card(&mut fast, rect, style);
+                paint_card_scalar_reference(&mut scalar, rect, style);
+                assert_eq!(fast.as_raw(), scalar.as_raw(), "dpi={dpi} w_dip={w_dip}");
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Reference scalar SDF test mirrors production pixel clamping"
+    )]
+    fn paint_card_scalar_reference(image: &mut RgbaImage, [x, y, w, h]: Rect, style: CardStyle) {
+        let scale = style.scale;
+        let left = (x * scale).floor().max(0.0) as u32;
+        let top = (y * scale).floor().max(0.0) as u32;
+        let right = ((x + w) * scale)
+            .ceil()
+            .max(0.0)
+            .min(f64::from(image.width())) as u32;
+        let bottom = ((y + h) * scale)
+            .ceil()
+            .max(0.0)
+            .min(f64::from(image.height())) as u32;
+        let (cx, cy) = ((x + w * 0.5) * scale, (y + h * 0.5) * scale);
+        let (half_w, half_h) = (w * 0.5 * scale, h * 0.5 * scale);
+        let rad = style.radius.min(w * 0.5).min(h * 0.5) * scale;
+        let stride = image.width() as usize;
+        let (pixels, _) = image.as_mut().as_chunks_mut::<4>();
+        for py in top..bottom {
+            let dy = (f64::from(py) + 0.5 - cy).abs() - (half_h - rad);
+            let row = &mut pixels[py as usize * stride..][..stride];
+            paint_card_row_scalar(row, (left, right), (cx, half_w, rad, dy), style);
+        }
     }
 }
 
-const MAX_BUFFERED_SERVICE_LOGS: usize = 500;
+const MAX_BUFFERED_SERVICE_LOGS_CLOSED: usize = 64;
+const MAX_BUFFERED_SERVICE_LOGS_OPEN: usize = 256;
 const DOTNET_UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
 
 static SERVICE_LOGS: OnceLock<Mutex<ServiceLogHub>> = OnceLock::new();
@@ -301,11 +579,27 @@ impl ServiceLogHub {
             category: category.to_owned(),
             message: scrubbed,
         };
-        if self.entries.len() >= MAX_BUFFERED_SERVICE_LOGS {
+        let monitor = self.monitor.upgrade();
+        let cap = if monitor.is_some() {
+            MAX_BUFFERED_SERVICE_LOGS_OPEN
+        } else {
+            MAX_BUFFERED_SERVICE_LOGS_CLOSED
+        };
+        while self.entries.len() >= cap {
             let _ = self.entries.pop_front();
         }
         self.entries.push_back(entry.clone());
-        self.monitor.upgrade().map(|host| (host, entry))
+        monitor.map(|host| (host, entry))
+    }
+
+    fn trim_closed(&mut self) {
+        if self.monitor.strong_count() > 0 {
+            return;
+        }
+        while self.entries.len() > MAX_BUFFERED_SERVICE_LOGS_CLOSED {
+            let _ = self.entries.pop_front();
+        }
+        self.entries.shrink_to_fit();
     }
 
     fn bind_monitor(&mut self, monitor: &Arc<PerfMonitorHost>) -> Vec<DiagnosticLogEntry> {
@@ -347,7 +641,15 @@ pub(super) fn log_service(severity: PerfHealthLevel, category: &str, message: &s
     }
 }
 
+pub(super) fn trim_service_logs() {
+    service_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .trim_closed();
+}
+
 pub(super) fn start_runtime_log(path: &Path, enabled: bool) {
+    crate::settings::register_log_clearer(clear_runtime_log);
     let level = if enabled {
         LogLevel::Debug
     } else {
@@ -366,6 +668,37 @@ pub(super) fn start_runtime_log(path: &Path, enabled: bool) {
         }
         Err(error) => crate::media::report(format_args!("Starting runtime log: {error}")),
     }
+}
+
+pub(super) fn clear_runtime_log() -> Result<()> {
+    let roaming = vnotch_rust::sys::setup_fs::query_known_setup_folders().roaming_app_data;
+    let logs_dir = (!roaming.trim().is_empty()).then(|| {
+        Path::new(&roaming)
+            .join(vnotch_core::security::paths::DIRECTORY_NAME)
+            .join("logs")
+    });
+    let had_active = {
+        let guard = service_logs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(log) = &guard.runtime_log {
+            log.clear(None)?;
+            true
+        } else {
+            false
+        }
+    };
+    if let Some(dir) = logs_dir {
+        if !had_active {
+            let path = dir.join("vnotch-debug.log");
+            if path.exists() {
+                let offline = RuntimeLogEngine::create(&path, LogLevel::None, false)?;
+                offline.clear(None)?;
+            }
+        }
+        crate::settings::clear_crash_logs_in(&dir)?;
+    }
+    Ok(())
 }
 
 pub(super) fn set_runtime_log_enabled(enabled: bool) {
@@ -394,7 +727,7 @@ pub(super) fn shutdown_runtime_log() {
     }
 }
 
-const VIEWS: [&str; 7] = [
+const VIEWS: [&str; 9] = [
     "debug.currentView",
     "debug.mediaPlayer",
     "nav.clipboard",
@@ -402,6 +735,8 @@ const VIEWS: [&str; 7] = [
     "debug.audioRouter",
     "debug.compactPill",
     "debug.collapsed",
+    "nav.camera",
+    "nav.aiUsage",
 ];
 const FILTERS: [&str; 11] = [
     "debug.allCategories",
@@ -429,16 +764,18 @@ const TAGS: [&[&str]; 11] = [
     &["LIQUIDGLASS", "GLASS"],
     &["MEMORY", "GC", "CROP"],
 ];
-const HEIGHT: f64 = 602.0;
+const HEIGHT: f64 = 709.0;
 const METRICS_HEIGHT: f64 = 96.0;
 const ALERTS_HEIGHT: f64 = 146.0;
+const DEV_TOOLS_HEIGHT: f64 = 82.0;
 
-fn panel_height(collapsed: [bool; 3]) -> f64 {
-    let [process, system, alerts] = collapsed;
+fn panel_height(collapsed: [bool; 4]) -> f64 {
+    let [process, system, alerts, dev_tools] = collapsed;
     HEIGHT
         - f64::from(process) * METRICS_HEIGHT
         - f64::from(system) * METRICS_HEIGHT
         - f64::from(alerts) * ALERTS_HEIGHT
+        - f64::from(dev_tools) * DEV_TOOLS_HEIGHT
 }
 const TEXT: [u8; 3] = [224, 224, 230];
 const BLUE: [u8; 3] = [100, 210, 255];
@@ -461,6 +798,44 @@ enum Action {
     Select(Menu, usize),
     Copy(bool),
     Clear(bool),
+    TestToast,
+    TestCopy,
+    TestCharge,
+    TestBluetooth,
+    TrimMemory,
+    OpenData,
+    ToggleIsland,
+    ToggleReducedMotion,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Flags(u8);
+
+impl Flags {
+    const LOGS: u8 = 1 << 0;
+    const LOCKED: u8 = 1 << 1;
+    const DRAGGABLE: u8 = 1 << 2;
+    const ISLAND_MODE: u8 = 1 << 4;
+    const REDUCED_MOTION: u8 = 1 << 5;
+    const TEST_BT_CONNECTED: u8 = 1 << 6;
+    const TEST_CHARGE_HIGH: u8 = 1 << 7;
+
+    fn has(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    fn set(&mut self, mask: u8, on: bool) {
+        if on {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
+
+    fn toggle(&mut self, mask: u8) -> bool {
+        self.0 ^= mask;
+        self.has(mask)
+    }
 }
 
 #[derive(Default)]
@@ -472,15 +847,22 @@ struct State {
     view: usize,
     filter: usize,
     menu: Option<Menu>,
-    collapsed: [bool; 3],
-    logs: bool,
-    locked: bool,
-    draggable: bool,
+    collapsed: [bool; 4],
+    flags: Flags,
+    test_toast_seq: u32,
     offsets: [usize; 2],
     copied: Option<(bool, Instant)>,
 }
 
 impl State {
+    fn from_settings(data: &NotchSettings) -> Self {
+        let mut state = Self::default();
+        state
+            .flags
+            .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
+        state
+    }
+
     fn entries(&self, service: bool) -> impl DoubleEndedIterator<Item = &DiagnosticLogEntry> {
         let items = if service { &self.service } else { &self.alerts };
         items.iter().filter(move |item| {
@@ -506,7 +888,7 @@ impl State {
             Menu::View => {
                 self.view = index;
                 if index != 0 {
-                    self.locked = true;
+                    self.flags.set(Flags::LOCKED, true);
                 }
             }
             Menu::Filter => {
@@ -523,16 +905,140 @@ fn process_ram_percent(snapshot: &PerfSnapshot) -> f64 {
 }
 
 fn select_view(view: &mut crate::motion::MainView, index: usize, now: f64) {
+    if index == 0 {
+        view.preview_music = false;
+        return;
+    }
     let page = match index {
         1 => NotchView::Media,
         2 => NotchView::Secondary,
         3 => NotchView::Timer,
         4 => NotchView::AudioMixer,
         5 | 6 => NotchView::Compact,
+        7 => NotchView::Camera,
+        8 => NotchView::AiUsage,
         _ => return,
     };
     view.navigate(page, now);
     view.preview_music = index == 5;
+}
+
+#[derive(Clone, Copy)]
+struct CardStyle {
+    radius: f64,
+    scale: f64,
+    border: [u8; 3],
+    fill: [u8; 3],
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Premultiplied channel bytes are clamped to valid u8 range"
+)]
+fn card_pixel(edge: f64, style: CardStyle) -> Option<[u8; 4]> {
+    let outer = edge.clamp(0.0, 1.0);
+    if outer <= 0.0 {
+        return None;
+    }
+    let inner = (edge - style.scale).clamp(0.0, 1.0);
+    let alpha = (outer * 255.0).round().clamp(0.0, 255.0) as u8;
+    let mix = |b: u8, f: u8| {
+        let straight = f64::from(b) * (1.0 - inner) + f64::from(f) * inner;
+        ((straight * outer).round().clamp(0.0, 255.0) as u8).min(alpha)
+    };
+    Some([
+        mix(style.border[0], style.fill[0]),
+        mix(style.border[1], style.fill[1]),
+        mix(style.border[2], style.fill[2]),
+        alpha,
+    ])
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Pixel bounds are clamped to image dimensions"
+)]
+fn paint_card_row_scalar(
+    row: &mut [[u8; 4]],
+    (left, right): (u32, u32),
+    (cx, half_w, rad, dy): (f64, f64, f64, f64),
+    style: CardStyle,
+) {
+    for px in left..right {
+        let dx = (f64::from(px) + 0.5 - cx).abs() - (half_w - rad);
+        let dist = if dx > 0.0 && dy > 0.0 {
+            (dx * dx + dy * dy).sqrt()
+        } else {
+            dx.max(dy)
+        };
+        row[px as usize] = card_pixel(rad + 0.5 - dist, style).unwrap_or([0; 4]);
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Pixel bounds are clamped to image dimensions"
+)]
+fn card_x_span((left, right): (u32, u32), cx: f64, inner_half_w: f64) -> (u32, u32) {
+    if inner_half_w <= 0.0 {
+        return (right, right);
+    }
+    let il = ((cx - inner_half_w - 0.5).ceil().max(f64::from(left)) as u32).min(right);
+    let ir = (((cx + inner_half_w - 0.5).floor() + 1.0)
+        .max(f64::from(il))
+        .min(f64::from(right))) as u32;
+    (il, ir)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Pixel bounds are clamped to image dimensions"
+)]
+fn card_bounds([x, y, width, height]: Rect, scale: f64, (img_w, img_h): (u32, u32)) -> [u32; 4] {
+    [
+        (x * scale).floor().max(0.0) as u32,
+        (y * scale).floor().max(0.0) as u32,
+        ((x + width) * scale).ceil().max(0.0).min(f64::from(img_w)) as u32,
+        ((y + height) * scale).ceil().max(0.0).min(f64::from(img_h)) as u32,
+    ]
+}
+
+fn paint_card(image: &mut RgbaImage, rect: Rect, style: CardStyle) {
+    let [x, y, width, height] = rect;
+    let scale = style.scale;
+    let [left, top, right, bottom] = card_bounds(rect, scale, (image.width(), image.height()));
+    let (cx, cy) = ((x + width * 0.5) * scale, (y + height * 0.5) * scale);
+    let (half_w, half_h) = (width * 0.5 * scale, height * 0.5 * scale);
+    let rad = style.radius.min(width * 0.5).min(height * 0.5) * scale;
+    let edge_limit = rad - 0.5 - scale - 1e-6;
+    let flat_limit = edge_limit.min(0.0);
+    let flat_span = card_x_span((left, right), cx, half_w - rad + edge_limit);
+    let corner_span = card_x_span((left, right), cx, half_w - rad - 1e-6);
+    let fill_px = [style.fill[0], style.fill[1], style.fill[2], 255];
+    let stride = image.width() as usize;
+    let (pixels, _) = image.as_mut().as_chunks_mut::<4>();
+    for py in top..bottom {
+        let dy = (f64::from(py) + 0.5 - cy).abs() - (half_h - rad);
+        let row = &mut pixels[py as usize * stride..][..stride];
+        let (il, ir) = if dy <= flat_limit {
+            flat_span
+        } else if dy <= edge_limit {
+            corner_span
+        } else {
+            (right, right)
+        };
+        if il < ir {
+            paint_card_row_scalar(row, (left, il), (cx, half_w, rad, dy), style);
+            row[il as usize..ir as usize].fill(fill_px);
+            paint_card_row_scalar(row, (ir, right), (cx, half_w, rad, dy), style);
+        } else {
+            paint_card_row_scalar(row, (left, right), (cx, half_w, rad, dy), style);
+        }
+    }
 }
 
 struct Panel {
@@ -545,7 +1051,7 @@ struct Panel {
 }
 
 impl Panel {
-    fn new(dpi: u32, logs: bool, collapsed: [bool; 3], language: &str) -> Result<Self> {
+    fn new(dpi: u32, logs: bool, collapsed: [bool; 4], language: &str) -> Result<Self> {
         let locale = LocaleService::new(&[]);
         locale.set_language(language);
         let scale = f64::from(dpi) / 96.0;
@@ -748,18 +1254,49 @@ impl Panel {
         Ok(())
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Card gap pixel bounds are clamped to image dimensions"
+    )]
+    fn clear_card_gaps(&mut self) {
+        let w = self.image.width() as usize;
+        let h = self.image.height() as usize;
+        let gap_left = ((350.0 * self.scale).ceil().max(0.0) as usize).min(w);
+        let gap_right = ((358.0 * self.scale).floor().max(0.0) as usize).min(w);
+        let left_bottom = ((self.height * self.scale).ceil().max(0.0) as usize).min(h);
+        let (pixels, _) = self.image.as_mut().as_chunks_mut::<4>();
+        for py in 0..h {
+            let row = &mut pixels[py * w..][..w];
+            let start = if py < left_bottom { gap_left } else { 0 };
+            if start < gap_right {
+                row[start..gap_right].fill([0; 4]);
+            }
+        }
+    }
+
     fn background(&mut self, state: &State) -> Result<()> {
-        self.image.as_mut().fill(0);
         self.hits.clear();
+        let logs = state.flags.has(Flags::LOGS);
+        if logs {
+            self.clear_card_gaps();
+        }
         for x in [0.0, 358.0] {
-            if x > 0.0 && !state.logs {
+            if x > 0.0 && !logs {
                 break;
             }
             let w = if x == 0.0 { 350.0 } else { 460.0 };
             let height = if x == 0.0 { self.height } else { HEIGHT };
-            self.canvas().fill([x, 0.0, w, height], 6.0, [51, 51, 60]);
-            self.canvas()
-                .fill([x + 1.0, 1.0, w - 2.0, height - 2.0], 5.0, [30, 30, 34]);
+            paint_card(
+                &mut self.image,
+                [x, 0.0, w, height],
+                CardStyle {
+                    radius: 6.0,
+                    scale: self.scale,
+                    border: [51, 51, 60],
+                    fill: [30, 30, 34],
+                },
+            );
         }
         let title = self.locale.get("debug.title");
         self.canvas()
@@ -789,6 +1326,28 @@ impl Panel {
         Ok(())
     }
 
+    fn checkbox(
+        &mut self,
+        (x, y, w): (f64, f64, f64),
+        (key, checked): (&str, bool),
+        action: Action,
+    ) -> Result<()> {
+        let label = self.locale.get(key);
+        self.canvas().fill(
+            [x, y + 4.0, 14.0, 14.0],
+            2.0,
+            if checked { BLUE } else { [70; 3] },
+        );
+        if checked {
+            self.canvas()
+                .label("✓", (x + 7.0, y + 11.0), (10.0, [12; 3]))?;
+        }
+        self.canvas()
+            .left(&label, (x + 18.0, y + 11.0, w - 18.0), (10.5, TEXT))?;
+        self.hits.push(([x, y, w, 22.0], action));
+        Ok(())
+    }
+
     fn view_settings(&mut self, state: &State) -> Result<()> {
         self.button(
             [10.0, 65.0, 160.0, 24.0],
@@ -798,41 +1357,83 @@ impl Panel {
         let title = self.locale.get("debug.viewState");
         self.canvas()
             .left(&title, (180.0, 77.0, 155.0), (11.0, TEXT))?;
-        for (x, w, key, checked, action) in [
+        for (x, w, key, flag, action) in [
             (
                 10.0,
                 133.0,
                 "debug.moveWithMouse",
-                state.draggable,
+                Flags::DRAGGABLE,
                 Action::Drag,
             ),
-            (147.0, 106.0, "debug.lockView", state.locked, Action::Lock),
+            (147.0, 106.0, "debug.lockView", Flags::LOCKED, Action::Lock),
         ] {
-            let label = self.locale.get(key);
-            self.canvas().fill(
-                [x, 98.0, 14.0, 14.0],
-                2.0,
-                if checked { BLUE } else { [70; 3] },
-            );
-            if checked {
-                self.canvas()
-                    .label("✓", (x + 7.0, 105.0), (10.0, [12; 3]))?;
-            }
-            self.canvas()
-                .left(&label, (x + 18.0, 105.0, w - 18.0), (10.5, TEXT))?;
-            self.hits.push(([x, 94.0, w, 22.0], action));
+            self.checkbox((x, 94.0, w), (key, state.flags.has(flag)), action)?;
         }
         self.button([257.0, 94.0, 83.0, 22.0], "tray.reset", Action::Reset)?;
         Ok(())
     }
 
+    fn dev_button_row(&mut self, y: f64, items: [(&str, Action); 3]) -> Result<()> {
+        for (col, (key, action)) in items.into_iter().enumerate() {
+            let x = 10.0 + f64::from(u32::try_from(col).unwrap_or_default()) * 112.0;
+            self.button([x, y, 106.0, 22.0], key, action)?;
+        }
+        Ok(())
+    }
+
+    fn dev_checkbox_row(&mut self, state: &State, y: f64) -> Result<()> {
+        const ITEMS: [(f64, f64, &str, u8, Action); 2] = [
+            (
+                10.0,
+                108.0,
+                "debug.toggleIsland",
+                Flags::ISLAND_MODE,
+                Action::ToggleIsland,
+            ),
+            (
+                122.0,
+                106.0,
+                "debug.toggleMotion",
+                Flags::REDUCED_MOTION,
+                Action::ToggleReducedMotion,
+            ),
+        ];
+        for (x, w, key, flag, action) in ITEMS {
+            self.checkbox((x, y, w), (key, state.flags.has(flag)), action)?;
+        }
+        Ok(())
+    }
+
+    fn dev_tools(&mut self, state: &State, y: f64) -> Result<f64> {
+        self.dev_button_row(
+            y,
+            [
+                ("debug.testToast", Action::TestToast),
+                ("debug.testCopy", Action::TestCopy),
+                ("debug.testCharge", Action::TestCharge),
+            ],
+        )?;
+        self.dev_button_row(
+            y + 26.0,
+            [
+                ("debug.testBluetooth", Action::TestBluetooth),
+                ("debug.trimMemory", Action::TrimMemory),
+                ("debug.openData", Action::OpenData),
+            ],
+        )?;
+        self.dev_checkbox_row(state, y + 52.0)?;
+        Ok(y + DEV_TOOLS_HEIGHT)
+    }
+
     fn sections(&mut self, state: &State) -> Result<()> {
         let s = &state.sample;
         let mut y = 122.0;
-        for (i, key) in ["debug.processUsage", "debug.globalUsage", "debug.alerts"]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, key) in [
+            (0, "debug.processUsage"),
+            (1, "debug.globalUsage"),
+            (3, "debug.devTools"),
+            (2, "debug.alerts"),
+        ] {
             let label = self.locale.get(key);
             let arrow = if state.collapsed[i] { "▸" } else { "▾" };
             let rect = [10.0, y, 330.0, 20.0];
@@ -847,11 +1448,13 @@ impl Panel {
             if state.collapsed[i] {
                 continue;
             }
-            if i == 2 {
-                self.button([10.0, y, 145.0, 20.0], "debug.serviceLogs", Action::Logs)?;
-                self.log_list(state, false, y)?;
-            } else {
-                y = self.metrics(s, i, y + 10.0)?;
+            match i {
+                0 | 1 => y = self.metrics(s, i, y + 10.0)?,
+                3 => y = self.dev_tools(state, y)?,
+                _ => {
+                    self.button([10.0, y, 145.0, 20.0], "debug.serviceLogs", Action::Logs)?;
+                    self.log_list(state, false, y)?;
+                }
             }
         }
         Ok(())
@@ -880,7 +1483,7 @@ impl Panel {
     }
 
     fn service_logs(&mut self, state: &State) -> Result<()> {
-        if state.logs {
+        if state.flags.has(Flags::LOGS) {
             let title = self.locale.get("debug.runtimeLogs");
             self.canvas()
                 .left(&title, (368.0, 17.0, 400.0), (12.0, TEXT))?;
@@ -901,6 +1504,37 @@ impl Panel {
         Ok(())
     }
 
+    fn draw_menu(&mut self, state: &State, menu: Menu) -> Result<()> {
+        let (x, mut top, w, items, selected) = match menu {
+            Menu::View => (10.0, 90.0, 160.0, &VIEWS[..], state.view),
+            Menu::Filter => (368.0, 56.0, 260.0, &FILTERS[..], state.filter),
+        };
+        let total_h = f64::from(u32::try_from(items.len()).unwrap_or_default()) * 22.0;
+        self.canvas().fill(
+            [x - 1.0, top - 1.0, w + 2.0, total_h + 2.0],
+            4.0,
+            [74, 74, 86],
+        );
+        for (i, item) in items.iter().enumerate() {
+            let rect = [x, top, w, 22.0];
+            self.hits.push((rect, Action::Select(menu, i)));
+            let label = match *item {
+                "×" | "Spotify" => (*item).to_owned(),
+                _ => self.locale.get(item),
+            };
+            let bg = if i == selected {
+                [44, 66, 86]
+            } else {
+                [38, 38, 44]
+            };
+            let mut surface = self.canvas();
+            surface.fill(rect, 2.0, bg);
+            surface.left(&label, (x + 6.0, top + 11.0, w - 10.0), (10.5, TEXT))?;
+            top += 22.0;
+        }
+        Ok(())
+    }
+
     fn draw(&mut self, state: &State) -> Result<()> {
         self.background(state)?;
         self.health(state)?;
@@ -909,14 +1543,7 @@ impl Panel {
         self.performance(state)?;
         self.service_logs(state)?;
         if let Some(menu) = state.menu {
-            let (x, mut top, w, items) = match menu {
-                Menu::View => (10.0, 90.0, 160.0, &VIEWS[..]),
-                Menu::Filter => (368.0, 56.0, 260.0, &FILTERS[..]),
-            };
-            for (i, item) in items.iter().enumerate() {
-                self.button([x, top, w, 22.0], item, Action::Select(menu, i))?;
-                top += 22.0;
-            }
+            self.draw_menu(state, menu)?;
         }
         Ok(())
     }
@@ -938,7 +1565,7 @@ impl Worker {
         let (reply, output) = bounded(1);
         std::thread::Builder::new()
             .name("performance-inspector".into())
-            .stack_size(512 * 1024)
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let monitor = Arc::new(PerfMonitorHost::new(false));
                 attach_monitor(&monitor);
@@ -985,14 +1612,113 @@ impl GlassMeter {
     }
 }
 
+#[derive(Default)]
+struct FrameMeter {
+    frames: u32,
+    total_ms: f64,
+    max_ms: f64,
+}
+
+impl FrameMeter {
+    fn add(&mut self, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1000.0;
+        self.frames = self.frames.saturating_add(1);
+        self.total_ms += ms;
+        self.max_ms = self.max_ms.max(ms);
+    }
+
+    fn metrics(&self, seconds: f64) -> (f64, f64, f64) {
+        if self.frames == 0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let frames = f64::from(self.frames);
+        (frames / seconds, self.total_ms / frames, self.max_ms)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Default)]
+struct UiLatencyMeter {
+    ping_seq: usize,
+    ping_sent: Option<(usize, Instant)>,
+    ping_max_ms: f64,
+    last_ping_ms: f64,
+    has_ping: bool,
+    turn_max_ms: f64,
+}
+
+impl UiLatencyMeter {
+    fn begin_ping(&mut self, now: Instant) -> Option<usize> {
+        if self.ping_sent.is_some() {
+            return None;
+        }
+        self.ping_seq = self.ping_seq.wrapping_add(1);
+        self.ping_sent = Some((self.ping_seq, now));
+        Some(self.ping_seq)
+    }
+
+    fn cancel_ping(&mut self) {
+        self.ping_sent = None;
+    }
+
+    fn complete_ping(&mut self, seq: usize, now: Instant) -> Option<f64> {
+        let (expected, sent) = self.ping_sent?;
+        if expected != seq {
+            return None;
+        }
+        self.ping_sent = None;
+        let ms = now.saturating_duration_since(sent).as_secs_f64() * 1000.0;
+        self.last_ping_ms = ms;
+        self.ping_max_ms = self.ping_max_ms.max(ms);
+        self.has_ping = true;
+        Some(ms)
+    }
+
+    fn record_turn(&mut self, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1000.0;
+        self.turn_max_ms = self.turn_max_ms.max(ms);
+    }
+
+    fn latency_ms(&self, now: Instant) -> f64 {
+        let inflight_ms = self.ping_sent.map_or(0.0, |(_, sent)| {
+            now.saturating_duration_since(sent).as_secs_f64() * 1000.0
+        });
+        let ping_ms = if self.has_ping {
+            self.ping_max_ms
+        } else {
+            self.last_ping_ms
+        };
+        ping_ms.max(inflight_ms).max(self.turn_max_ms)
+    }
+
+    fn reset_window(&mut self) {
+        self.ping_max_ms = 0.0;
+        self.has_ping = false;
+        self.turn_max_ms = 0.0;
+    }
+
+    fn reset_all(&mut self) {
+        self.ping_sent = None;
+        self.ping_max_ms = 0.0;
+        self.last_ping_ms = 0.0;
+        self.has_ping = false;
+        self.turn_max_ms = 0.0;
+    }
+}
+
 pub(super) struct Inspector {
     glass: GlassMeter,
     pub(super) hwnd: HWND,
+    hidden: bool,
     surface: Surface<Panel>,
     state: State,
     monitor: Option<Arc<PerfMonitorHost>>,
-    worker: Worker,
-    frames: u32,
+    worker: Option<Worker>,
+    frames: FrameMeter,
+    ui_latency: UiLatencyMeter,
     sampled: Instant,
     pressed: Option<Action>,
     wheel_remainder: [i32; 2],
@@ -1000,6 +1726,9 @@ pub(super) struct Inspector {
 
 impl Drop for Inspector {
     fn drop(&mut self) {
+        self.worker = None;
+        self.monitor = None;
+        trim_service_logs();
         // SAFETY: The window and its timer belong to this UI thread.
         unsafe { DestroyWindow(self.hwnd) };
     }
@@ -1010,59 +1739,171 @@ impl Inspector {
         self.glass.add(started.elapsed().as_secs_f64() * 1000.0);
     }
 
-    fn resources(hwnd: HWND, data: &NotchSettings) -> Result<(Surface<Panel>, Worker)> {
-        let surface = Self::allocate(hwnd, false, [false; 3], &data.language)?;
-        let worker = Worker::start()?;
-        // SAFETY: This freshly created popup owns the timer.
-        if unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+    fn resources(
+        hwnd: HWND,
+        data: &NotchSettings,
+        hidden: bool,
+    ) -> Result<(Surface<Panel>, Option<Worker>)> {
+        let surface = Self::allocate(hwnd, false, [false; 4], &data.language)?;
+        let worker = if hidden {
+            None
+        } else {
+            let worker = Worker::start()?;
+            // SAFETY: This freshly created popup owns the timer.
+            if unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Some(worker)
+        };
         Ok((surface, worker))
     }
 
-    fn new(owner: HWND, data: &NotchSettings) -> Result<Self> {
+    fn default_origin(owner: HWND) -> Result<POINT> {
         let work = settings_win32::monitor_work(settings_win32::bounds(owner)?)?;
-        let origin = POINT {
+        Ok(POINT {
             x: work.left + 12,
             y: work.top + 12,
-        };
+        })
+    }
+
+    fn initial_position(data: &NotchSettings, scale: f64, origin: POINT) -> POINT {
+        match (data.debug_window_x, data.debug_window_y) {
+            (Some(x), Some(y)) => POINT {
+                x: pixel(x * scale),
+                y: pixel(y * scale),
+            },
+            _ => origin,
+        }
+    }
+
+    fn new(owner: HWND, data: &NotchSettings, hidden: bool) -> Result<Self> {
+        let origin = Self::default_origin(owner)?;
         let hwnd = settings_win32::create_popup(owner, origin, true)?;
-        let setup = Self::resources(hwnd, data);
-        let (surface, worker) = setup.inspect_err(|_| {
+        let (surface, worker) = Self::resources(hwnd, data, hidden).inspect_err(|_| {
             // SAFETY: Ownership has not yet been transferred to Inspector.
             unsafe { DestroyWindow(hwnd) };
         })?;
         let mut inspector = Self {
             glass: GlassMeter::default(),
             hwnd,
+            hidden,
             surface,
             worker,
             monitor: None,
-            state: State::default(),
-            frames: 0,
+            state: State::from_settings(data),
+            frames: FrameMeter::default(),
+            ui_latency: UiLatencyMeter::default(),
             sampled: Instant::now(),
             pressed: None,
             wheel_remainder: [0; 2],
         };
-        let scale = inspector.surface.scale;
-        let position = match (data.debug_window_x, data.debug_window_y) {
-            (Some(x), Some(y)) => POINT {
-                x: pixel(x * scale),
-                y: pixel(y * scale),
-            },
-            _ => origin,
-        };
+        let position = Self::initial_position(data, inspector.surface.scale, origin);
         inspector.paint(position)?;
         super::apply_visibility(hwnd, data.invisible_mode);
-        // SAFETY: A visible, non-activating tool window is owned by the main popup.
-        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        if !hidden {
+            // SAFETY: A visible, non-activating tool window is owned by the main popup.
+            unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            inspector.post_ping();
+        }
         Ok(inspector)
+    }
+
+    fn post_ping(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let Some(seq) = self.ui_latency.begin_ping(Instant::now()) else {
+            return;
+        };
+        // SAFETY: `self.hwnd` is an inspector popup owned by this UI thread.
+        if unsafe { PostMessageW(self.hwnd, INSPECTOR_PING, seq, 0) } == 0 {
+            self.ui_latency.cancel_ping();
+        }
+    }
+
+    fn complete_ping(&mut self, seq: WPARAM) {
+        let _ = self.ui_latency.complete_ping(seq, Instant::now());
+    }
+
+    fn reset_meters(&mut self) {
+        self.glass = GlassMeter::default();
+        self.frames.reset();
+        self.ui_latency.reset_all();
+        self.sampled = Instant::now();
+    }
+
+    fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        self.pressed = None;
+        self.state.menu = None;
+        self.reset_meters();
+        if hidden {
+            self.worker = None;
+            self.monitor = None;
+            trim_service_logs();
+            // SAFETY: `self.hwnd` and timer ID 1 belong to this UI thread.
+            unsafe {
+                KillTimer(self.hwnd, 1);
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+            return;
+        }
+        if self.worker.is_none() {
+            match Worker::start() {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => crate::media::report(format_args!("Inspector worker: {error}")),
+            }
+        }
+        let _ = self.repaint();
+        // SAFETY: `self.hwnd` belongs to this UI thread; reveal without stealing focus.
+        unsafe {
+            let _ = SetTimer(self.hwnd, 1, 500, None);
+            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.post_ping();
+    }
+
+    fn sync_settings(&mut self, data: &NotchSettings, hidden: bool) {
+        self.surface.renderer.locale.set_language(&data.language);
+        self.state
+            .flags
+            .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
+        super::apply_visibility(self.hwnd, data.invisible_mode);
+        self.set_hidden(hidden);
+        if !self.hidden {
+            let _ = self.repaint();
+        }
+    }
+
+    fn active_at(&self, point: POINT) -> bool {
+        !self.hidden
+            && (self.pressed.is_some()
+                || self.state.menu.is_some()
+                || settings_win32::bounds(self.hwnd).is_ok_and(|r| {
+                    point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
+                }))
+    }
+
+    fn reposition(&mut self, language: &str) -> Result<()> {
+        self.surface = Self::allocate(
+            self.hwnd,
+            self.state.flags.has(Flags::LOGS),
+            self.state.collapsed,
+            language,
+        )?;
+        if !self.hidden {
+            self.repaint()?;
+        }
+        Ok(())
     }
 
     fn allocate(
         hwnd: HWND,
         logs: bool,
-        collapsed: [bool; 3],
+        collapsed: [bool; 4],
         language: &str,
     ) -> Result<Surface<Panel>> {
         let work = settings_win32::monitor_work(settings_win32::bounds(hwnd)?)?;
@@ -1102,30 +1943,48 @@ impl Inspector {
         self.surface.show_at(self.hwnd, origin, 255)
     }
 
-    fn refresh(&mut self, hz: i32) -> Result<()> {
-        let seconds = self.sampled.elapsed().as_secs_f64().max(0.001);
-        let fps = f64::from(self.frames) / seconds;
+    fn sample_input(&self, now: Instant, hz: i32) -> (f64, PerfSampleInput) {
+        let seconds = now
+            .saturating_duration_since(self.sampled)
+            .as_secs_f64()
+            .max(0.001);
+        let (fps, frame_time_ms, _max_frame_ms) = self.frames.metrics(seconds);
         let input = PerfSampleInput {
             fps,
             hz,
-            frame_time_ms: if fps > 0.0 { 1000.0 / fps } else { 0.0 },
-            dispatcher_latency_ms: (seconds * 1000.0 - 500.0).max(0.0),
+            frame_time_ms,
+            dispatcher_latency_ms: self.ui_latency.latency_ms(now),
             ..Default::default()
         };
-        if let Ok(sample) = self.worker.output.try_recv() {
+        (seconds, input)
+    }
+
+    fn refresh(&mut self, hz: i32) -> Result<()> {
+        if self.hidden {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let (seconds, input) = self.sample_input(now, hz);
+        let worker = match &self.worker {
+            Some(worker) => worker,
+            None => self.worker.insert(Worker::start()?),
+        };
+        if let Ok(sample) = worker.output.try_recv() {
             self.state.sample = sample.snapshot;
             self.state.alerts = sample.monitor.get_logs(false);
             self.state.service = sample.monitor.get_logs(true);
             self.monitor = Some(sample.monitor);
         }
-        match self.worker.input.try_send(input) {
+        match worker.input.try_send(input) {
             Ok(()) => {
                 self.state.glass = self.glass.sample(seconds);
-                self.frames = 0;
-                self.sampled = Instant::now();
+                self.frames.reset();
+                self.ui_latency.reset_window();
+                self.sampled = now;
             }
             Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
+                self.worker = None;
                 return Err("Inspector worker stopped".into());
             }
         }
@@ -1192,92 +2051,163 @@ impl Inspector {
             Action::Toggle(i) => {
                 let mut collapsed = self.state.collapsed;
                 collapsed[i] = !collapsed[i];
-                self.surface = Self::allocate(self.hwnd, self.state.logs, collapsed, language)?;
+                let logs = self.state.flags.has(Flags::LOGS);
+                self.surface = Self::allocate(self.hwnd, logs, collapsed, language)?;
                 self.state.collapsed = collapsed;
             }
-            Action::Drag => self.state.draggable = !self.state.draggable,
-            Action::Lock => self.state.locked = !self.state.locked,
+            Action::Drag => {
+                let _ = self.state.flags.toggle(Flags::DRAGGABLE);
+            }
+            Action::Lock => {
+                let _ = self.state.flags.toggle(Flags::LOCKED);
+            }
+            Action::ToggleReducedMotion => {
+                let _ = self.state.flags.toggle(Flags::REDUCED_MOTION);
+            }
             Action::Logs => {
-                let logs = !self.state.logs;
+                let logs = !self.state.flags.has(Flags::LOGS);
                 self.surface = Self::allocate(self.hwnd, logs, self.state.collapsed, language)?;
-                self.state.logs = logs;
+                self.state.flags.set(Flags::LOGS, logs);
             }
             Action::Menu(menu) => self.state.menu = Some(menu),
             Action::Select(menu, index) => self.state.select_menu(menu, index),
-            Action::Copy(service) => {
-                let text = self.state.log_text(service);
-                if !text.is_empty() {
-                    super::tray_win32::copy_text(self.hwnd, &text)?;
-                    self.state.copied = Some((service, Instant::now()));
-                }
-            }
-            Action::Clear(service) => {
-                self.clear_logs(service);
-            }
-            Action::Close | Action::Reset => {}
+            Action::Copy(service) => self.copy_logs(service)?,
+            Action::Clear(service) => self.clear_logs(service),
+            _ => {}
         }
         Ok(())
+    }
+
+    fn copy_logs(&mut self, service: bool) -> Result<()> {
+        let text = self.state.log_text(service);
+        if !text.is_empty() {
+            super::tray_win32::copy_text(self.hwnd, &text)?;
+            self.state.copied = Some((service, Instant::now()));
+        }
+        Ok(())
+    }
+}
+
+fn open_data_dir(owner: HWND) {
+    let Ok(path) = crate::settings::profile_path() else {
+        return;
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: `wide` is NUL-terminated and live for the synchronous ShellExecuteW call.
+    let status = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            owner,
+            windows_sys::core::w!("open"),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    if status as usize <= 32 {
+        crate::media::report(format_args!("Open data dir failed: {}", status as usize));
     }
 }
 
 impl Preview {
     pub(super) fn sync_inspector(&mut self) {
         let data = &self.view.settings;
+        let hidden = self.visibility.hidden();
         if !self.probe {
             set_runtime_log_enabled(data.enable_diagnostic_logging);
         }
         if self.probe || !data.enable_debug_mode {
             self.panels.inspector = None;
             self.view.preview_music = false;
+            let _ = self.refresh_motion();
         } else if let Some(inspector) = &mut self.panels.inspector {
-            inspector
-                .surface
-                .renderer
-                .locale
-                .set_language(&data.language);
-            super::apply_visibility(inspector.hwnd, data.invisible_mode);
+            inspector.sync_settings(data, hidden);
         } else {
-            match Inspector::new(self.hwnd, data) {
+            match Inspector::new(self.hwnd, data, hidden) {
                 Ok(inspector) => self.panels.inspector = Some(inspector),
                 Err(error) => crate::media::report(format_args!("Opening inspector: {error}")),
             }
         }
     }
 
+    pub(super) fn set_inspector_hidden(&mut self, hidden: bool) {
+        if let Some(inspector) = &mut self.panels.inspector {
+            inspector.set_hidden(hidden);
+        }
+    }
+
+    pub(super) fn inspector_active_at(&self, point: POINT) -> bool {
+        self.panels
+            .inspector
+            .as_ref()
+            .is_some_and(|i| i.active_at(point))
+    }
+
     pub(super) fn inspector_locked(&self) -> bool {
         self.panels
             .inspector
             .as_ref()
-            .is_some_and(|i| i.state.locked)
+            .is_some_and(|i| !i.hidden && i.state.flags.has(Flags::LOCKED))
     }
 
     pub(super) fn inspector_drag(&self) -> bool {
         self.panels
             .inspector
             .as_ref()
-            .is_some_and(|i| i.state.draggable)
+            .is_some_and(|i| !i.hidden && i.state.flags.has(Flags::DRAGGABLE))
     }
 
-    pub(super) fn inspector_frame(&mut self) {
+    pub(super) fn inspector_reduced_motion(&self) -> bool {
+        self.panels
+            .inspector
+            .as_ref()
+            .is_some_and(|i| i.state.flags.has(Flags::REDUCED_MOTION))
+    }
+
+    pub(super) fn inspector_visible(&self) -> bool {
+        self.panels.inspector.as_ref().is_some_and(|i| !i.hidden)
+    }
+
+    pub(super) fn inspector_frame(&mut self, duration: Duration) {
+        if let Some(inspector) = &mut self.panels.inspector
+            && !inspector.hidden
+        {
+            inspector.frames.add(duration);
+        }
+    }
+
+    pub(super) fn inspector_turn(&mut self, duration: Duration) {
+        if let Some(inspector) = &mut self.panels.inspector
+            && !inspector.hidden
+        {
+            inspector.ui_latency.record_turn(duration);
+        }
+    }
+
+    pub(super) fn reset_inspector_turn_after_modal(&mut self) {
+        self.frame_start = Instant::now();
         if let Some(inspector) = &mut self.panels.inspector {
-            inspector.frames = inspector.frames.saturating_add(1);
+            inspector.ui_latency.cancel_ping();
+            inspector.post_ping();
         }
     }
 
     fn inspector_change(&mut self, position: Option<(f64, f64)>, close: bool) -> Result<()> {
+        self.preferences.save_inspector(position, close)?;
         if let Some(dialog) = &mut self.panels.settings_window {
-            if dialog.editor.input.pending.is_some() {
-                return Ok(());
-            }
             dialog.editor.update_inspector(position, close);
             dialog.paint(false)?;
-        } else {
-            self.preferences.save_inspector(position, close)?;
         }
         crate::settings::apply_inspector(&mut self.view.settings, position, close);
         if close {
             self.panels.inspector = None;
             self.view.preview_music = false;
+            let _ = self.refresh_motion();
         }
         Ok(())
     }
@@ -1285,6 +2215,7 @@ impl Preview {
     fn move_inspector(&mut self, hwnd: HWND, fallback_scale: f64) -> Result<Option<bool>> {
         // SAFETY: The system moves this owned popup in a synchronous move loop.
         unsafe { SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0) };
+        self.reset_inspector_turn_after_modal();
         // SAFETY: The owned inspector HWND remains valid during its move handler.
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let scale = if dpi > 0 {
@@ -1298,6 +2229,157 @@ impl Preview {
             false,
         )?;
         Ok(Some(false))
+    }
+
+    fn preview_test_toast(&mut self, now: f64, ms: i64) -> Result<bool> {
+        let seq = self.panels.inspector.as_mut().map_or(1, |i| {
+            i.state.test_toast_seq = i.state.test_toast_seq.wrapping_add(1);
+            i.state.test_toast_seq
+        });
+        let item = vnotch_rust::sys::m05::AppNotificationEventPayload {
+            notification_id: seq,
+            creation_unix_ms: 0,
+            app_id: "VNotch.Debug".into(),
+            normalized_app: "V-Notch Debug".into(),
+            normalized_title: format!("Debug Notification #{seq}"),
+            normalized_body: "Live preview triggered from Performance Inspector.".into(),
+        };
+        let prev = self.view.settings.show_system_notifications;
+        self.view.settings.show_system_notifications = true;
+        let shown = self.present_notification(&item, now, ms)?;
+        self.view.settings.show_system_notifications = prev;
+        if !shown {
+            log_service(
+                PerfHealthLevel::Nominal,
+                "SYSTEM",
+                "Switch view to Collapsed/Compact to preview toast banner",
+            );
+        }
+        Ok(shown)
+    }
+
+    fn preview_test_charge(&mut self, now: f64) -> Result<bool> {
+        let high = self
+            .panels
+            .inspector
+            .as_mut()
+            .is_some_and(|i| i.state.flags.toggle(Flags::TEST_CHARGE_HIGH));
+        let charge = crate::battery::Charge::new(&vnotch_core::power::BatterySnapshot {
+            has_battery: true,
+            is_charging: true,
+            percentage: if high { 92 } else { 85 },
+            has_power_rate: true,
+            power_watts: if high { 18.5 } else { 45.0 },
+            ..Default::default()
+        });
+        let shown = self
+            .surface
+            .renderer
+            .show_charge(&mut self.view, charge, now)?;
+        if !shown {
+            log_service(
+                PerfHealthLevel::Nominal,
+                "BATTERY",
+                "Switch view to Collapsed/Compact to preview charging pill",
+            );
+        }
+        Ok(shown)
+    }
+
+    fn preview_test_bluetooth(&mut self, now: f64) -> Result<bool> {
+        let connected = self
+            .panels
+            .inspector
+            .as_mut()
+            .is_none_or(|i| i.state.flags.toggle(Flags::TEST_BT_CONNECTED));
+        let shown = self.surface.renderer.show_device(
+            &mut self.view,
+            crate::device_notice::Connection {
+                name: "AirPods Pro".into(),
+                icon: 0,
+                connected,
+            },
+            now,
+        )?;
+        if !shown {
+            log_service(
+                PerfHealthLevel::Nominal,
+                "BLUETOOTH",
+                "Switch view to Collapsed/Compact to preview Bluetooth pill",
+            );
+        }
+        Ok(shown)
+    }
+
+    fn preview_inspector_overlay(&mut self, action: Action, now: f64) -> Result<bool> {
+        let ms = super::desktop_layer::millis_i64(now);
+        match action {
+            Action::TestToast => self.preview_test_toast(now, ms),
+            Action::TestCopy => {
+                let peeked = self.view.clipboard_peek(now);
+                if !peeked {
+                    log_service(
+                        PerfHealthLevel::Nominal,
+                        "SYSTEM",
+                        "Switch view to Collapsed/Compact to preview Copied animation",
+                    );
+                }
+                Ok(peeked)
+            }
+            Action::TestCharge => self.preview_test_charge(now),
+            Action::TestBluetooth => self.preview_test_bluetooth(now),
+            _ => Ok(false),
+        }
+    }
+
+    fn toggle_inspector_island(&mut self, now: f64) {
+        let next_island = !self.view.settings.enable_dynamic_island_mode;
+        self.view.settings.enable_dynamic_island_mode = next_island;
+        if let Some(inspector) = &mut self.panels.inspector {
+            inspector.state.flags.set(Flags::ISLAND_MODE, next_island);
+        }
+        self.debug_apply_view_settings(now);
+    }
+
+    fn apply_inspector_dev_action(&mut self, action: Action, now: f64) -> Result<bool> {
+        match action {
+            Action::TestToast | Action::TestCopy | Action::TestCharge | Action::TestBluetooth => {
+                self.preview_inspector_overlay(action, now)
+            }
+            Action::TrimMemory => {
+                self.debug_trim_memory();
+                log_service(
+                    PerfHealthLevel::Nominal,
+                    "MEMORY",
+                    "Manual working-set & cache trim triggered",
+                );
+                Ok(false)
+            }
+            Action::OpenData => {
+                open_data_dir(self.hwnd);
+                log_service(
+                    PerfHealthLevel::Nominal,
+                    "SYSTEM",
+                    "Opened V-Notch data folder",
+                );
+                Ok(false)
+            }
+            Action::ToggleIsland | Action::ToggleReducedMotion => {
+                self.toggle_inspector_flag(action, now);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn toggle_inspector_flag(&mut self, action: Action, now: f64) {
+        match action {
+            Action::ToggleIsland => self.toggle_inspector_island(now),
+            Action::ToggleReducedMotion => {
+                let _ = self.refresh_motion();
+            }
+            _ => {}
+        }
     }
 
     fn release_inspector(&mut self, hit: Option<Action>, now: f64) -> Result<Option<bool>> {
@@ -1323,12 +2405,16 @@ impl Preview {
             select_view(&mut self.view, index, now);
             self.hover_due = None;
             redraw = true;
+        } else {
+            redraw |= self.apply_inspector_dev_action(action, now)?;
         }
-        let rect = settings_win32::bounds(hwnd)?;
-        inspector.paint(POINT {
-            x: rect.left,
-            y: rect.top,
-        })?;
+        if let Some(inspector) = &mut self.panels.inspector {
+            let rect = settings_win32::bounds(hwnd)?;
+            inspector.paint(POINT {
+                x: rect.left,
+                y: rect.top,
+            })?;
+        }
         Ok(Some(redraw))
     }
 
@@ -1336,6 +2422,10 @@ impl Preview {
         let Some(inspector) = &mut self.panels.inspector else {
             return Ok(None);
         };
+        if msg.message == INSPECTOR_PING {
+            inspector.complete_ping(msg.wParam);
+            return Ok(Some(false));
+        }
         let hwnd = inspector.hwnd;
         let hit = inspector.hit(msg);
         let scale = inspector.surface.scale;
@@ -1369,11 +2459,18 @@ impl Preview {
         let Some(inspector) = &mut self.panels.inspector else {
             return Ok(None);
         };
-        let hwnd = inspector.hwnd;
-        if hwnd != msg.hwnd {
+        if inspector.hwnd != msg.hwnd {
             return Ok(None);
         }
-        let language = &self.view.settings.language;
+        if msg.message == super::REPOSITION {
+            inspector.reposition(&self.view.settings.language)?;
+            return Ok(Some(false));
+        }
+        if inspector.hidden {
+            // SAFETY: Only non-interactive messages targeting the hidden owned HWND reach here.
+            unsafe { DispatchMessageW(msg) };
+            return Ok(Some(false));
+        }
         match msg.message {
             WM_CLOSE | settings_win32::CANCEL => {
                 self.inspector_change(None, true)?;
@@ -1385,14 +2482,11 @@ impl Preview {
                     return Ok(Some(true));
                 }
             }
-            WM_TIMER if msg.wParam == 1 => inspector.refresh(self.clock.refresh.cast_signed())?,
-            super::REPOSITION => {
-                inspector.surface = Inspector::allocate(
-                    hwnd,
-                    inspector.state.logs,
-                    inspector.state.collapsed,
-                    language,
-                )?;
+            WM_TIMER if msg.wParam == 1 => {
+                inspector.refresh(self.clock.refresh.cast_signed())?;
+                inspector.repaint()?;
+                inspector.post_ping();
+                return Ok(Some(false));
             }
             _ => return self.route_inspector(msg, now),
         }

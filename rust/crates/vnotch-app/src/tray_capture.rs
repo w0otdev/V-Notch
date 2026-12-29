@@ -104,6 +104,35 @@ mod tests {
         assert_eq!(retry_delay(9), Some(Duration::from_millis(240)));
         assert_eq!(retry_delay(10), None);
     }
+
+    #[test]
+    fn observe_deduplicates_sequences_and_skips_own_copies_even_when_capture_disabled() {
+        let mut monitor = Monitor::default();
+        let mut data = NotchSettings::default();
+        monitor.configure(&data);
+
+        assert!(!monitor.observe(0, false).0);
+        assert!(!monitor.observe(10, true).0);
+        assert!(!monitor.observe(10, false).0);
+
+        let (changed, notice) = monitor.observe(11, false);
+        assert!(changed);
+        assert!(notice.is_some());
+        let (dup_changed, dup_notice) = monitor.observe(11, false);
+        assert!(!dup_changed);
+        assert!(dup_notice.is_none());
+
+        data.clipboard_capture_text = false;
+        data.clipboard_capture_images = false;
+        data.clipboard_capture_files = false;
+        monitor.configure(&data);
+
+        let (changed, notice) = monitor.observe(12, false);
+        assert!(changed);
+        assert!(notice.is_none());
+        assert!(!monitor.observe(12, false).0);
+        assert!(!monitor.observe(13, true).0);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -180,16 +209,25 @@ impl Monitor {
         self.policy.enabled()
     }
 
-    pub fn notice(&mut self, sequence: u32, own: bool) -> Option<Notice> {
+    pub fn observe(&mut self, sequence: u32, own: bool) -> (bool, Option<Notice>) {
         if sequence == 0 || sequence == self.last {
-            return None;
+            return (false, None);
         }
         self.last = sequence;
-        (!own && self.enabled()).then(|| Notice {
+        if own {
+            return (false, None);
+        }
+        let notice = self.enabled().then(|| Notice {
             sequence,
             due: Instant::now() + self.policy.delay,
             policy: Arc::downgrade(&self.policy),
-        })
+        });
+        (true, notice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notice(&mut self, sequence: u32, own: bool) -> Option<Notice> {
+        self.observe(sequence, own).1
     }
 }
 

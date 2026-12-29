@@ -19,7 +19,8 @@ use crate::sys::m03::{Win32FileReplacer, Win32SecretProtector};
 
 use super::events::SpotlightEvent;
 
-const ACTOR_CHANNEL_CAP: usize = 128;
+const ACTOR_CHANNEL_CAP: usize = 64;
+const ACTOR_STACK_BYTES: usize = 320 * 1024;
 const SHUTDOWN_WAIT_SECS: u64 = 5;
 
 enum ActorCmd {
@@ -51,20 +52,29 @@ enum ActorCmd {
     Flush {
         reply: oneshot::Sender<Result<(), VnCoreError>>,
     },
-    Shutdown {
-        reply: oneshot::Sender<()>,
-    },
 }
 
-/// Persistent single-writer encrypted chat repository handle.
+enum LazyChatActor {
+    Idle {
+        store: Option<EncryptedChatStore<Win32SecretProtector, Win32FileReplacer>>,
+        events: Arc<EventQueue<SpotlightEvent>>,
+    },
+    Running {
+        tx: mpsc::Sender<ActorCmd>,
+        handle: Option<JoinHandle<()>>,
+    },
+    Closed,
+}
+
+/// Persistent single-writer encrypted chat repository handle (actor thread spawned lazily on first command).
 pub struct ChatRepoActor {
     save_queue: Arc<Mutex<ChatSaveQueue>>,
-    tx: mpsc::Sender<ActorCmd>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    actor: Mutex<LazyChatActor>,
 }
 
 impl ChatRepoActor {
-    /// Initializes an [`EncryptedChatStore`] at `store_dir` (migrating optional `legacy_path`) and spawns its serial actor.
+    /// Initializes an [`EncryptedChatStore`] at `store_dir` (migrating optional `legacy_path`),
+    /// deferring the serial actor thread until the first chat command arrives.
     ///
     /// # Errors
     /// Returns [`VnCoreError::InvalidArg`] or [`VnCoreError::Failure`] if initialization fails.
@@ -81,21 +91,12 @@ impl ChatRepoActor {
         let mut store = EncryptedChatStore::new(root, Win32SecretProtector, Win32FileReplacer);
         store.ensure_initialized(&legacy_chats)?;
 
-        let save_queue = Arc::new(Mutex::new(ChatSaveQueue::new()));
-        let (tx, rx) = mpsc::channel(ACTOR_CHANNEL_CAP);
-        let worker_queue = Arc::clone(&save_queue);
-        let worker_events = Arc::clone(queue);
-
-        let handle = thread::Builder::new()
-            .name("vn-chat-actor".to_owned())
-            .stack_size(512 * 1024)
-            .spawn(move || actor_loop(store, &worker_queue, worker_events.as_ref(), rx))
-            .map_err(|e| VnCoreError::Failure(format!("chat actor spawn failed: {e}")))?;
-
         Ok(Self {
-            save_queue,
-            tx,
-            thread: Mutex::new(Some(handle)),
+            save_queue: Arc::new(Mutex::new(ChatSaveQueue::new())),
+            actor: Mutex::new(LazyChatActor::Idle {
+                store: Some(store),
+                events: Arc::clone(queue),
+            }),
         })
     }
 
@@ -198,9 +199,18 @@ impl ChatRepoActor {
     pub fn enqueue_save_json(&self, chat_json: &str) -> Result<bool, VnCoreError> {
         let chat: SpotlightSavedChat = serde_json::from_str(chat_json)
             .map_err(|_| VnCoreError::InvalidArg("malformed SpotlightSavedChat JSON"))?;
+        self.enqueue_save(chat)
+    }
+
+    /// Moves an already decoded native snapshot into the serial save queue.
+    ///
+    /// # Errors
+    /// Returns a validation, queue capacity or actor startup error.
+    pub fn enqueue_save(&self, chat: SpotlightSavedChat) -> Result<bool, VnCoreError> {
         validate_guid_n(&chat.id)?;
+        let tx = self.ensure_actor_tx()?;
         self.save_queue.lock().enqueue(chat)?;
-        let _ = self.tx.try_send(ActorCmd::DrainSaves);
+        let _ = tx.try_send(ActorCmd::DrainSaves);
         Ok(true)
     }
 
@@ -223,53 +233,90 @@ impl ChatRepoActor {
     /// # Errors
     /// Returns [`VnCoreError::Failure`] if any save or catalog flush fails.
     pub fn flush(&self) -> Result<(), VnCoreError> {
+        if matches!(&*self.actor.lock(), LazyChatActor::Idle { .. }) {
+            return Ok(());
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_cmd(ActorCmd::Flush { reply: reply_tx })?;
         await_reply(reply_rx)?
     }
 
+    fn ensure_actor_tx(&self) -> Result<mpsc::Sender<ActorCmd>, VnCoreError> {
+        let mut guard = self.actor.lock();
+        match &mut *guard {
+            LazyChatActor::Running { tx, .. } => Ok(tx.clone()),
+            LazyChatActor::Closed => Err(VnCoreError::Failure("chat actor closed".to_owned())),
+            LazyChatActor::Idle { store, events } => {
+                let Some(store_owned) = store.take() else {
+                    return Err(VnCoreError::Failure("chat actor closed".to_owned()));
+                };
+                let (tx, rx) = mpsc::channel(ACTOR_CHANNEL_CAP);
+                let worker_queue = Arc::clone(&self.save_queue);
+                let worker_events = Arc::clone(events);
+                let handle = match thread::Builder::new()
+                    .name("vn-chat-actor".to_owned())
+                    .stack_size(ACTOR_STACK_BYTES)
+                    .spawn(move || {
+                        actor_loop(store_owned, &worker_queue, worker_events.as_ref(), rx);
+                    }) {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        *guard = LazyChatActor::Closed;
+                        return Err(VnCoreError::Failure(format!(
+                            "chat actor spawn failed: {e}"
+                        )));
+                    }
+                };
+                let sender = tx.clone();
+                *guard = LazyChatActor::Running {
+                    tx,
+                    handle: Some(handle),
+                };
+                Ok(sender)
+            }
+        }
+    }
+
     fn send_cmd(&self, cmd: ActorCmd) -> Result<(), VnCoreError> {
-        self.tx
-            .blocking_send(cmd)
+        let tx = self.ensure_actor_tx()?;
+        tx.blocking_send(cmd)
             .map_err(|_| VnCoreError::Failure("chat actor closed".to_owned()))
     }
 }
 
 impl Drop for ChatRepoActor {
     fn drop(&mut self) {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .try_send(ActorCmd::Shutdown { reply: reply_tx })
-            .is_ok()
-        {
-            let _ = wait_shutdown(reply_rx);
-        }
-        if let Some(handle) = self.thread.lock().take() {
-            let _ = handle.join();
+        let prev = std::mem::replace(&mut *self.actor.lock(), LazyChatActor::Closed);
+        if let LazyChatActor::Running { tx, handle } = prev {
+            // Closing the mailbox cannot fail when all command slots are occupied.
+            drop(tx);
+            if let Some(worker) = handle
+                && !finish_actor(worker, Duration::from_secs(SHUTDOWN_WAIT_SECS))
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Chat writer did not finish cleanly"
+                );
+            }
         }
     }
+}
+
+fn finish_actor(worker: JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while !worker.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().is_ok()
 }
 
 fn await_reply<T>(rx: oneshot::Receiver<T>) -> Result<T, VnCoreError> {
     rx.blocking_recv()
         .map_err(|_| VnCoreError::Failure("chat actor dropped reply".to_owned()))
-}
-
-fn wait_shutdown(mut rx: oneshot::Receiver<()>) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(SHUTDOWN_WAIT_SECS);
-    loop {
-        match rx.try_recv() {
-            Ok(()) => return true,
-            Err(oneshot::error::TryRecvError::Closed) => return false,
-            Err(oneshot::error::TryRecvError::Empty) => {
-                if std::time::Instant::now() >= deadline {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-    }
 }
 
 fn load_legacy_chats(
@@ -323,9 +370,18 @@ fn actor_loop(
     mut rx: mpsc::Receiver<ActorCmd>,
 ) {
     while let Some(cmd) = rx.blocking_recv() {
-        if !handle_actor_cmd(&mut store, save_queue, events, cmd) {
-            break;
+        handle_actor_cmd(&mut store, save_queue, events, cmd);
+        // A full mailbox may have prevented enqueue_save_json from posting DrainSaves.
+        if rx.is_empty() {
+            drain_save_queue(&mut store, save_queue, events);
         }
+    }
+    if flush_actor_store(&mut store, save_queue, events).is_err() {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "Failed to flush chat history on shutdown"
+        );
     }
 }
 
@@ -334,7 +390,7 @@ fn handle_actor_cmd(
     save_queue: &Mutex<ChatSaveQueue>,
     events: &EventQueue<SpotlightEvent>,
     cmd: ActorCmd,
-) -> bool {
+) {
     match cmd {
         ActorCmd::Save { chat, reply } => {
             let _ = reply.send(store.save_chat(&chat));
@@ -346,14 +402,8 @@ fn handle_actor_cmd(
         ActorCmd::Flush { reply } => {
             let _ = reply.send(flush_actor_store(store, save_queue, events));
         }
-        ActorCmd::Shutdown { reply } => {
-            let _ = flush_actor_store(store, save_queue, events);
-            let _ = reply.send(());
-            return false;
-        }
         other => handle_query_cmd(store, other),
     }
-    true
 }
 
 fn handle_query_cmd(
@@ -429,5 +479,58 @@ fn drain_save_queue(
                 });
             }
         }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod lazy_actor_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_disconnects_a_saturated_mailbox() {
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(tx.try_send(ActorCmd::DrainSaves).is_ok());
+        let (drained, done) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            // Wait for Drop to disconnect the full channel before consuming any slot.
+            let start = std::time::Instant::now();
+            while !rx.is_closed() && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(rx.is_closed());
+            assert!(matches!(rx.blocking_recv(), Some(ActorCmd::DrainSaves)));
+            assert!(rx.blocking_recv().is_none());
+            drained.send(()).unwrap();
+        });
+        let repo = ChatRepoActor {
+            save_queue: Arc::new(Mutex::new(ChatSaveQueue::new())),
+            actor: Mutex::new(LazyChatActor::Running {
+                tx,
+                handle: Some(worker),
+            }),
+        };
+        drop(repo);
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn chat_repo_defers_actor_thread_until_first_command() {
+        let root = std::env::temp_dir().join(format!("vn_chat_lazy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let events = Arc::new(EventQueue::new(16, 0, 0));
+        let repo = ChatRepoActor::open(&events, &root.to_string_lossy(), None).unwrap();
+        assert!(matches!(&*repo.actor.lock(), LazyChatActor::Idle { .. }));
+
+        // Flushing an untouched repository does not spawn the actor thread.
+        repo.flush().unwrap();
+        assert!(matches!(&*repo.actor.lock(), LazyChatActor::Idle { .. }));
+
+        // First real command spawns the serial actor cleanly.
+        let page = repo.list_postcard(0, 10).unwrap();
+        assert_ne!(page, [] as [u8; 0]);
+        assert!(matches!(&*repo.actor.lock(), LazyChatActor::Running { .. }));
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

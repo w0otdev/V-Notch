@@ -80,6 +80,7 @@ struct Panel {
     hint: Vec<String>,
     title: String,
     badge: String,
+    app_title: String,
     app_kind: String,
     cancel: String,
     save: String,
@@ -88,6 +89,19 @@ struct Panel {
     height: f64,
     scale: f64,
     app_icon: Option<RgbaImage>,
+}
+
+fn localized_app_title(item: &Item, loc: &LocaleService) -> String {
+    if item.title.starts_with("spotlight.system.") {
+        let localized = loc.get(&item.title);
+        if !vnotch_core::spotlight::should_use_fallback(&localized, &item.title) {
+            return localized;
+        }
+        if let Some(entry) = vnotch_core::spotlight::find_system_entry_by_target(&item.target) {
+            return entry.fallback_title().to_owned();
+        }
+    }
+    item.title.clone()
 }
 struct PrefMotion {
     hover: Option<usize>,
@@ -264,6 +278,7 @@ impl Panel {
                 scale,
                 app_icon: None,
                 accent,
+                app_title: String::new(),
                 app_kind: loc.get("spotlight.kind.application"),
                 badge: loc.get("settings.nav.spotlight").to_uppercase(),
                 cancel: loc.get("dialog.cancel"),
@@ -347,7 +362,12 @@ impl Panel {
                 .with_font(&mut self.icons)
                 .label("\u{e71d}", (70., 132.), (22., [160; 3]))?;
         }
-        surface.left(&app.title, (96., 123., 353.), (14., [234, 236, 239]))?;
+        let title = if self.app_title.is_empty() {
+            app.title.as_str()
+        } else {
+            self.app_title.as_str()
+        };
+        surface.left(title, (96., 123., 353.), (14., [234, 236, 239]))?;
         surface
             .with_font(&mut self.font)
             .left(&self.app_kind, (96., 142., 353.), (12., [144; 3]))
@@ -583,6 +603,9 @@ impl Dialog {
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
         let mut panel = Panel::new(dpi, item.is_some(), loc, accent)?;
         panel.renderer.app_icon = icon;
+        if let Some(row) = &item {
+            panel.renderer.app_title = localized_app_title(row, loc);
+        }
         Self::configure(&host, &prefs, item.as_ref());
         let mut dialog = Self {
             host,
@@ -1449,5 +1472,28 @@ mod tests {
         // Full mouse detents still move ±3 lines immediately.
         assert_eq!(accumulate_wheel_lines(&mut remainder, 120), -3);
         assert_eq!(accumulate_wheel_lines(&mut remainder, -120), 3);
+    }
+
+    #[test]
+    fn app_card_title_resolves_legacy_system_localization_keys() {
+        let loc = LocaleService::new(&[]);
+        loc.set_language("vi");
+        let sys = Item::new(
+            "sys:taskManager",
+            vnotch_core::spotlight::SpotlightResultKind::Settings,
+            "spotlight.system.taskManager",
+            r"C:\Windows\System32\Taskmgr.exe",
+        );
+        let resolved = localized_app_title(&sys, &loc);
+        assert!(!resolved.starts_with("spotlight.system."));
+        assert_eq!(resolved, loc.get("spotlight.system.taskManager"));
+
+        let app = Item::new(
+            "app:notepad",
+            vnotch_core::spotlight::SpotlightResultKind::Application,
+            "Notepad",
+            r"C:\Windows\notepad.exe",
+        );
+        assert_eq!(localized_app_title(&app, &loc), "Notepad");
     }
 }

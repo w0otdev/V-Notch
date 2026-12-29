@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use vnotch_core::spotlight::{
-    CachedDirectoryEntry, DIR_CHANGE_RECONCILE_MS, DirChangeProbe, DirectoryCache,
-    LOCAL_WALK_ENTRIES_PER_TURN, LOCAL_WALK_MAX_RESULTS, RankerInput, ScanDirContext,
-    SpotlightSearchItem, classify_local_entry_kind, get_file_name, is_explicit_path,
+    CachedDirectoryEntry, DirChangeProbe, DirectoryCache, LOCAL_WALK_ENTRIES_PER_TURN,
+    LOCAL_WALK_MAX_RESULTS, MAX_SINGLE_DIR_BYTES, RankerInput, ScanDirContext, SpotlightSearchItem,
+    classify_local_entry_kind, estimate_entries_bytes, get_file_name, is_explicit_path,
     is_under_any_hidden_root, scan_cached_entries, score_search_item, should_include, trim_quotes,
 };
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
@@ -361,6 +361,10 @@ fn run_round_robin(
     LocalWalkOutcome { items, partial }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Check deadlines alongside volume queue mutations"
+)]
 fn step_volume_queue(
     queue: &mut VecDeque<(String, usize)>,
     ctx: &WalkTurnCtx<'_>,
@@ -372,44 +376,81 @@ fn step_volume_queue(
         let Some((dir, depth)) = queue.pop_front() else {
             break;
         };
-        let entries = load_cached_or_enum(&dir);
-        processed += entries.len().max(1);
-        let mut subdirs = Vec::new();
-        if !scan_cached_entries(
-            ScanDirContext {
-                directory: &dir,
-                entries: &entries,
-                query: ctx.query,
-                hidden_roots: &ctx.req.hidden_roots,
-                cancelled: Some(ctx.cancelled),
-                deadline: Some(deadline),
-            },
-            &mut subdirs,
-            items,
-        ) {
+        let mut scan = |entries: &[CachedDirectoryEntry]| {
+            processed += entries.len().max(1);
+            let mut subdirs = Vec::new();
+            if !scan_cached_entries(
+                ScanDirContext {
+                    directory: &dir,
+                    entries,
+                    query: ctx.query,
+                    hidden_roots: &ctx.req.hidden_roots,
+                    cancelled: Some(ctx.cancelled),
+                    deadline: Some(deadline),
+                },
+                &mut subdirs,
+                items,
+            ) {
+                return false;
+            }
+            if depth < MAX_LOCAL_WALK_DEPTH {
+                if queue.len() + subdirs.len() > 8192 {
+                    return false;
+                }
+                queue.extend(subdirs.into_iter().map(|sub| (sub, depth + 1)));
+            }
+            // Keep ranking the entire directory, even if a later batch has the best hit.
+            if items.len() > ctx.cap + LOCAL_WALK_ENTRIES_PER_TURN {
+                dedup_and_sort_items(items, ctx.cap);
+            }
+            true
+        };
+        let ticket = SHARED_DIR_CACHE.lock().read(&dir);
+        if let Some(entries) = &ticket.entries {
+            if !entries.chunks(LOCAL_WALK_ENTRIES_PER_TURN).all(&mut scan) {
+                return false;
+            }
+            if entries.is_empty() {
+                processed += 1;
+            }
+            if items.len() >= ctx.cap {
+                break;
+            }
+            continue;
+        }
+        let mut cached = Some(Vec::new());
+        let mut bytes = 0;
+        let Some(complete) = enumerate_directory(&dir, ctx.cancelled, deadline, |batch| {
+            if !scan(&batch) {
+                return false;
+            }
+            bytes += estimate_entries_bytes(&batch);
+            if bytes > MAX_SINGLE_DIR_BYTES {
+                cached = None;
+            } else if let Some(entries) = &mut cached {
+                entries.extend(batch);
+            }
+            true
+        }) else {
+            processed += 1;
+            continue;
+        };
+        if !complete {
             return false;
         }
-        if depth < MAX_LOCAL_WALK_DEPTH {
-            for sub in subdirs {
-                queue.push_back((sub, depth + 1));
+        if let Some(entries) = cached {
+            if entries.is_empty() {
+                processed += 1;
             }
+            SHARED_DIR_CACHE
+                .lock()
+                .publish_arc(&ticket, Arc::new(entries));
+        }
+        if items.len() >= ctx.cap {
+            break;
         }
     }
     true
-}
-
-fn load_cached_or_enum(dir: &str) -> Arc<Vec<CachedDirectoryEntry>> {
-    let ticket = { SHARED_DIR_CACHE.lock().read(dir) };
-    if let Some(entries) = ticket.entries {
-        return entries;
-    }
-    let _ = DIR_CHANGE_RECONCILE_MS;
-    let enumerated = enumerate_directory(dir);
-    let arc = Arc::new(enumerated);
-    SHARED_DIR_CACHE
-        .lock()
-        .publish_arc(&ticket, Arc::clone(&arc));
-    arc
 }
 
 struct FindGuard(HANDLE);
@@ -425,10 +466,23 @@ impl Drop for FindGuard {
     }
 }
 
-fn enumerate_directory(dir: &str) -> Vec<CachedDirectoryEntry> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the search handle and callback in one enumeration"
+)]
+fn enumerate_directory(
+    dir: &str,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    mut scan: impl FnMut(Vec<CachedDirectoryEntry>) -> bool,
+) -> Option<bool> {
+    let stopped = || cancelled.load(Ordering::Acquire) || Instant::now() >= deadline;
+    if stopped() {
+        return Some(false);
+    }
     let clean = dir.trim_end_matches(['\\', '/']);
     let Ok(pattern) = to_wide_null(&format!("{clean}\\*")) else {
-        return Vec::new();
+        return None;
     };
     let mut fd = WIN32_FIND_DATAW::default();
     // SAFETY: `pattern` is NUL-terminated UTF-16; `fd` is stack-allocated.
@@ -443,11 +497,14 @@ fn enumerate_directory(dir: &str) -> Vec<CachedDirectoryEntry> {
         )
     };
     if raw == INVALID_HANDLE_VALUE {
-        return Vec::new();
+        return None;
     }
     let guard = FindGuard(raw);
-    let mut entries = Vec::with_capacity(64);
+    let mut entries = Vec::with_capacity(LOCAL_WALK_ENTRIES_PER_TURN);
     loop {
+        if stopped() {
+            return Some(false);
+        }
         let len = fd
             .cFileName
             .iter()
@@ -457,12 +514,22 @@ fn enumerate_directory(dir: &str) -> Vec<CachedDirectoryEntry> {
         if !name.is_empty() && name != "." && name != ".." {
             entries.push(CachedDirectoryEntry::new(name, fd.dwFileAttributes));
         }
+        if entries.len() == LOCAL_WALK_ENTRIES_PER_TURN {
+            if !scan(entries) {
+                return Some(false);
+            }
+            entries = Vec::with_capacity(LOCAL_WALK_ENTRIES_PER_TURN);
+        }
         // SAFETY: `guard.0` is an active find handle; `fd` is writable.
         if unsafe { FindNextFileW(guard.0, &raw mut fd) } == 0 {
-            break;
+            // SAFETY: Read the calling thread’s error before any other Win32 call.
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            return Some(
+                (entries.is_empty() || scan(entries))
+                    && error == windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES,
+            );
         }
     }
-    entries
 }
 
 fn cmp_target_icase(a: &str, b: &str) -> std::cmp::Ordering {
@@ -576,4 +643,22 @@ fn is_ready_local_root(root: &str) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES
         && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
         && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_enumeration_never_yields_a_publishable_directory() {
+        let stopped = AtomicBool::new(true);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut called = false;
+        let result = enumerate_directory(".", &stopped, deadline, |_| {
+            called = true;
+            false
+        });
+        assert_eq!(result, Some(false));
+        assert!(!called);
+    }
 }

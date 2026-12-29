@@ -269,6 +269,8 @@ struct BlurredCoverKey {
     fingerprint: u64,
     width: u32,
     height: u32,
+    dst_width: u32,
+    dst_height: u32,
     display_bucket: i32,
     radius: i32,
 }
@@ -352,6 +354,7 @@ pub struct Renderer {
     previous: Option<StaticScene>,
     blur_scratch: Vec<u8>,
     panel_scratch: RgbaImage,
+    panel_scratch_dirty: Option<Clip>,
     patch_scratch: RgbaImage,
     mask_scratch: Vec<u8>,
     scaled_columns: Vec<Option<ArtworkSample>>,
@@ -372,6 +375,7 @@ pub struct Renderer {
     enable_shadow: bool,
     pub dirty: Clip,
     last_bounds: Option<Clip>,
+    active_clip: Option<Clip>,
     sample_columns: Vec<[usize; 4]>,
     artwork_columns: Vec<(f64, Option<ArtworkSample>)>,
     timer: Option<TimerView>,
@@ -1177,6 +1181,8 @@ mod shadow_tests {
             view.toggle(0.0);
             for elapsed in [0., 18., 75., 185., 360., 600.] {
                 let frame = view.frame(elapsed);
+                // Direct surface mutation invalidates cached dirty bounds before shell() runs.
+                renderer.last_bounds = None;
                 for (i, pixel) in renderer.surface.pixels_mut().enumerate() {
                     *pixel = if i % 247 < 100 {
                         Rgba([26, 26, 26, 0])
@@ -2502,6 +2508,7 @@ impl Renderer {
             previous: None,
             blur_scratch: Vec::new(),
             panel_scratch: RgbaImage::new(0, 0),
+            panel_scratch_dirty: None,
             patch_scratch: RgbaImage::new(0, 0),
             mask_scratch: Vec::new(),
             scaled_columns: Vec::new(),
@@ -2524,6 +2531,7 @@ impl Renderer {
             border: None,
             enable_shadow: true,
             last_bounds: None,
+            active_clip: None,
             dirty: Clip::default(),
             sample_columns: Vec::new(),
             artwork_columns: Vec::new(),
@@ -2588,7 +2596,13 @@ impl Renderer {
             self.set_glass(None);
         }
         self.previous = None;
-        self.last_bounds = None;
+        if self.liquid_glass
+            || self.last_bounds.is_some_and(|old| {
+                old.right > self.surface.width() || old.bottom > self.surface.height()
+            })
+        {
+            self.last_bounds = None;
+        }
         self.privacy_base = None;
         self.tray_shell = None;
         self.spectrum = None;
@@ -2621,41 +2635,86 @@ impl Renderer {
         self.mixer = None;
     }
 
-    fn trim_idle_scratch(&mut self) {
+    fn trim_idle_scratch(&mut self, view: &MainView) {
+        let music_active = view.playback.active() || view.music.active() || view.preview_music;
+        let col_limit = if music_active { 128 } else { 0 };
         if self.panel_scratch.as_raw().capacity() > 0 {
             self.panel_scratch = RgbaImage::new(0, 0);
+            self.panel_scratch_dirty = None;
         }
-        if self.blur_scratch.capacity() > 65_536 {
-            self.blur_scratch = Vec::new();
-        }
-        if self.patch_scratch.as_raw().capacity() > 65_536 {
+        if self.patch_scratch.as_raw().capacity() > 0 {
             self.patch_scratch = RgbaImage::new(0, 0);
         }
-        if self.mask_scratch.capacity() > 65_536 {
+        if self.blur_scratch.capacity() > 0 {
+            self.blur_scratch = Vec::new();
+        }
+        if self.mask_scratch.capacity() > 0 {
             self.mask_scratch = Vec::new();
         }
-        if self.scaled_columns.capacity() > 512 {
+        if self.sample_columns.capacity() > col_limit {
+            self.sample_columns = Vec::new();
+        }
+        if self.artwork_columns.capacity() > col_limit {
+            self.artwork_columns = Vec::new();
+        }
+        if self.scaled_columns.capacity() > 0 {
             self.scaled_columns = Vec::new();
         }
-        if self.dial.raw.is_empty() && self.dial.raw.capacity() > 0 {
-            self.dial.raw = Vec::new();
-            self.dial.shaded = Vec::new();
+        self.trim_idle_caches();
+    }
+
+    fn trim_idle_caches(&mut self) {
+        if self.dial.raw.capacity() > 0 || self.dial.shaded.capacity() > 0 {
+            self.dial = Dial::default();
         }
-        if self.text_strip.raw.is_empty() && self.text_strip.raw.capacity() > 0 {
-            self.text_strip.raw = Vec::new();
+        if self.text_strip.raw.capacity() > 0 {
+            self.text_strip = TextStrip::default();
         }
         if !self.glass_enabled() && self.content_shadow.ink.capacity() > 0 {
             self.content_shadow = ContentShadow::default();
         }
         if let Some(font) = &mut self.media_font {
-            font.trim_scratch();
+            font.trim_idle();
         }
         if let Some(font) = &mut self.copied_font {
-            font.trim_scratch();
+            font.trim_idle();
         }
         if let Some((_, font)) = &mut self.compact_title_font {
-            font.trim_scratch();
+            font.trim_idle();
         }
+    }
+
+    /// Drops off-screen page renderers, inactive transient overlays, and scratch
+    /// buffers once the notch settles back into compact mode.
+    pub fn trim_settled_compact(&mut self, view: &MainView) {
+        if view.target() != NotchView::Compact || view.running() || view.completing() {
+            return;
+        }
+        self.timer = None;
+        self.camera = None;
+        self.usage = None;
+        self.mixer = None;
+        self.tray = None;
+        self.tray_shell = None;
+        self.lyrics = None;
+        if !view.volume.dragging() && view.volume.active_ticks().is_none() {
+            self.volume = None;
+        }
+        if !view.privacy.animating() {
+            self.privacy_base = None;
+        }
+        if view.notification.is_none() {
+            self.notice = None;
+            self.quota = None;
+        }
+        if view.device.is_none() {
+            self.device_panel = None;
+            self.charge_panel = None;
+        }
+        if !view.playback.active() {
+            self.blurred_covers = [None, None];
+        }
+        self.trim_idle_scratch(view);
     }
 
     fn sync_device_panel(&mut self, view: &MainView) -> super::Result<()> {
@@ -2733,9 +2792,28 @@ impl Renderer {
         8.0 * self.island_t(frame)
     }
 
-    pub fn draw(&mut self, frame: &Frame, time: &SYSTEMTIME, view: &MainView) -> super::Result<()> {
-        self.sync_device_panel(view)?;
-        let top = self.shell_top(frame);
+    fn is_settled_compact(frame: &Frame, view: &MainView) -> bool {
+        view.target() == NotchView::Compact
+            && !view.running()
+            && !view.completing()
+            && frame.page == NotchView::Compact
+            && !frame.morphing
+            && frame.completion_ms.is_none()
+            && frame.content_alpha <= 0.0
+            && frame.timer_alpha <= 0.0
+            && frame.mixer_alpha <= 0.0
+            && frame.tray_alpha <= 0.0
+            && frame.camera_alpha <= 0.0
+            && frame.usage_alpha <= 0.0
+            && frame.aux_collapse_delta.abs() <= 1e-6
+            && frame.aux_collapse_y.abs() <= 1e-6
+    }
+
+    fn draw_body(
+        &mut self,
+        (frame, top, time): (&Frame, f64, &SYSTEMTIME),
+        view: &MainView,
+    ) -> super::Result<()> {
         if !self.glass_enabled() && self.redraw_spectrum(frame, view)? {
             return Ok(());
         }
@@ -2763,6 +2841,25 @@ impl Renderer {
         self.draw_full((frame, top, time), view, scene)
     }
 
+    pub fn draw(&mut self, frame: &Frame, time: &SYSTEMTIME, view: &MainView) -> super::Result<()> {
+        self.sync_device_panel(view)?;
+        let top = self.shell_top(frame);
+        self.draw_body((frame, top, time), view)?;
+        if Self::is_settled_compact(frame, view) {
+            if frame.privacy.is_none() {
+                self.privacy_base = None;
+            }
+            if frame.volume.is_none()
+                && !view.volume.dragging()
+                && view.volume.active_ticks().is_none()
+            {
+                self.volume = None;
+            }
+            self.trim_settled_compact(view);
+        }
+        Ok(())
+    }
+
     fn draw_full(
         &mut self,
         (frame, top, time): (&Frame, f64, &SYSTEMTIME),
@@ -2771,7 +2868,10 @@ impl Renderer {
     ) -> super::Result<()> {
         self.tray_shell = None;
         self.clear_previous_shell();
-        self.draw_layers(frame, time, view)?;
+        self.active_clip = (!self.glass_enabled()).then(|| self.shell_clip_bounds(frame, top));
+        let result = self.draw_layers(frame, time, view);
+        self.active_clip = None;
+        result?;
         self.shell(frame, top);
         if frame.idle_alpha > 0.0 && view.settings.idle_widget != "none" {
             self.idle_widgets(frame, time, view)?;
@@ -2786,19 +2886,6 @@ impl Renderer {
             && !self.widgets_active(frame.now)
         {
             self.previous = scene;
-        }
-        if frame.page == NotchView::Compact
-            && !frame.morphing
-            && frame.content_alpha <= 0.0
-            && frame.timer_alpha <= 0.0
-            && frame.mixer_alpha <= 0.0
-            && frame.tray_alpha <= 0.0
-            && frame.camera_alpha <= 0.0
-            && frame.usage_alpha <= 0.0
-            && frame.aux_collapse_delta.abs() <= 1e-6
-            && frame.aux_collapse_y.abs() <= 1e-6
-        {
-            self.trim_idle_scratch();
         }
         Ok(())
     }
@@ -2992,11 +3079,29 @@ impl Renderer {
         }
         let left = (f64::from(WIDTH) - frame.width) * 0.5;
         let clip = self.clip(left, top, (frame.width, frame.height));
+        // Keep the shell readable until the first capture or after a display reset.
+        self.paint_plain_base(clip);
+    }
+
+    fn paint_plain_base(&mut self, clip: Clip) {
         let stride = self.surface.width() as usize;
         let (pixels, _) = self.surface.as_mut().as_chunks_mut::<4>();
         for row in clip.top..clip.bottom {
             let start = row as usize * stride;
-            pixels[start + clip.left as usize..start + clip.right as usize].fill([2, 2, 3, 24]);
+            pixels[start + clip.left as usize..start + clip.right as usize].fill([0, 0, 0, 255]);
+        }
+    }
+
+    fn shell_clip_bounds(&self, frame: &Frame, top: f64) -> Clip {
+        let center = f64::from(WIDTH) * 0.5;
+        let (half, bottom_pad) = (frame.width * 0.5 + 31.0, 24.0);
+        let columns = self.columns(center - half, center + half);
+        let rows = self.rows(0.0, top + frame.height + bottom_pad);
+        Clip {
+            left: columns.start,
+            top: rows.start,
+            right: columns.end,
+            bottom: rows.end,
         }
     }
 
@@ -3245,41 +3350,52 @@ impl Renderer {
         }
     }
 
-    fn draw_device(&mut self, frame: &Frame, top: f64, view: &MainView) -> super::Result<()> {
-        if let Some(pose) = frame.device.filter(|pose| pose.alpha > 0.0)
-            && let Some(device) = &view.device
-        {
-            let left = (f64::from(WIDTH) - frame.width) / 2.0;
-            let clip = self.clip(left, top, (frame.width, frame.height));
-            let inset = device.content.inset(self.island);
-            let origin = (
-                f64::from(WIDTH) / 2.0,
-                top + frame.height / 2.0 - inset * pose.sy,
-            );
-            let width = frame.width / pose.sx;
-            let target = Target {
-                image: &mut self.surface,
-                origin,
-                clip,
-                opacity: pose.alpha,
-                scale: self.scale,
-            };
-            match (
-                &device.content,
-                &mut self.device_panel,
-                &mut self.charge_panel,
-            ) {
-                (crate::device_notice::Content::Bluetooth(connection), Some(panel), _) => {
-                    panel.draw(target, (width, pose), connection)?;
-                }
-                (crate::device_notice::Content::Charging(_), _, Some(panel)) => {
-                    panel.draw(target, width, pose)?;
-                }
-                _ => return Err("Missing compact notification panel".into()),
-            }
-        }
+    fn draw_charge_battery(
+        &mut self,
+        badge: crate::charging_view::BatteryPlacement,
+        (min_x, max_x): (f64, f64),
+        opacity: f64,
+    ) -> super::Result<()> {
+        self.tile(
+            Tile::icon(12)
+                .transform(badge.scale, 0.0)
+                .clipped_x(min_x, max_x),
+            badge.center,
+            opacity * FULL_BRIGHT_ICON,
+        );
+        self.battery_glyph(badge.pose, badge.center, (opacity, badge.scale))
+    }
 
-        Ok(())
+    fn draw_device(&mut self, frame: &Frame, top: f64, view: &MainView) -> super::Result<()> {
+        let (Some(pose), Some(device)) = (frame.device.filter(|p| p.alpha > 0.0), &view.device)
+        else {
+            return Ok(());
+        };
+        let left = (f64::from(WIDTH) - frame.width) / 2.0;
+        let clip = self.clip(left, top, (frame.width, frame.height));
+        let y = top + frame.height / 2.0 - device.content.inset(self.island) * pose.sy;
+        let width = frame.width / pose.sx;
+        let target = Target {
+            image: &mut self.surface,
+            origin: (f64::from(WIDTH) / 2.0, y),
+            clip,
+            opacity: pose.alpha,
+            scale: self.scale,
+        };
+        match (
+            &device.content,
+            &mut self.device_panel,
+            &mut self.charge_panel,
+        ) {
+            (crate::device_notice::Content::Bluetooth(conn), Some(panel), _) => {
+                panel.draw(target, (width, pose), conn)
+            }
+            (crate::device_notice::Content::Charging(_), _, Some(panel)) => {
+                let badge = panel.draw(target, width, pose)?;
+                self.draw_charge_battery(badge, (left, left + frame.width), pose.alpha)
+            }
+            _ => Err("Missing compact notification panel".into()),
+        }
     }
 
     fn clear_previous_shell(&mut self) {
@@ -3533,21 +3649,66 @@ impl Renderer {
         Ok(())
     }
 
+    fn scaled_panels_clip(&self, frame: &Frame, top: f64) -> Clip {
+        let mut min_dx = 0.0_f64;
+        let mut max_dx = 0.0_f64;
+        for (active, dx) in [
+            (
+                frame.timer_alpha > 0.0 || frame.completion_ms.is_some(),
+                frame.timer_x,
+            ),
+            (frame.mixer_alpha > 0.0, frame.mixer_x),
+            (frame.tray_alpha > 0.0, frame.tray_x),
+            (frame.camera_alpha > 0.0, frame.camera_x),
+            (frame.usage_alpha > 0.0, frame.usage_x),
+        ] {
+            if active {
+                min_dx = min_dx.min(dx);
+                max_dx = max_dx.max(dx);
+            }
+        }
+        let max_w = frame.width.max(488.0);
+        let half = max_w * 0.5 + 2.0;
+        let center = f64::from(WIDTH) * 0.5;
+        let cols = self.columns(center - half + min_dx, center + half + max_dx);
+        let rows = self.rows(0.0, top.max(8.0) + frame.height + 2.0);
+        Clip {
+            left: cols.start,
+            top: rows.start,
+            right: cols.end,
+            bottom: rows.end,
+        }
+    }
+
+    fn prepare_panel_scratch(&mut self) {
+        let (width, height) = (self.surface.width(), self.surface.height());
+        if self.panel_scratch.dimensions() == (width, height) {
+            if let Some(old) = self.panel_scratch_dirty.take() {
+                clear_rgba_clip(&mut self.panel_scratch, old);
+            } else {
+                self.panel_scratch.as_mut().fill(0);
+            }
+        } else {
+            self.panel_scratch = RgbaImage::new(width, height);
+            self.panel_scratch_dirty = None;
+        }
+    }
+
     fn draw_scaled_panels(
         &mut self,
         frame: &Frame,
         (top, time): (f64, &SYSTEMTIME),
         view: &MainView,
     ) -> super::Result<()> {
-        let (w, h) = (self.surface.width(), self.surface.height());
-        if self.panel_scratch.dimensions() == (w, h) {
-            self.panel_scratch.as_mut().fill(0);
-        } else {
-            self.panel_scratch = RgbaImage::new(w, h);
-        }
+        self.prepare_panel_scratch();
+        let saved_clip = self.active_clip.take();
+        let panel_clip = self.scaled_panels_clip(frame, top);
+        self.active_clip = Some(panel_clip);
         std::mem::swap(&mut self.surface, &mut self.panel_scratch);
         let result = self.draw_panels_direct(frame, (top, time), view);
         std::mem::swap(&mut self.surface, &mut self.panel_scratch);
+        self.active_clip = saved_clip;
+        self.panel_scratch_dirty = Some(panel_clip);
         result?;
         let zoom = (1.0 + frame.aux_collapse_delta).clamp(0.5, 1.5);
         let pivot = (
@@ -3975,6 +4136,7 @@ impl Renderer {
             y - f64::from(clip.top) / self.scale,
         );
         let mut layer = self.take_patch_scratch((width, height));
+        let saved_clip = self.active_clip.take();
         std::mem::swap(&mut self.surface, &mut layer);
         let source = if index == 0 { 1.0 } else { 0.45 };
         self.tile(
@@ -3983,6 +4145,7 @@ impl Renderer {
             alpha / source,
         );
         std::mem::swap(&mut self.surface, &mut layer);
+        self.active_clip = saved_clip;
         for px in layer.as_mut().as_chunks_mut::<4>().0 {
             *px = [0, 0, 0, px[0].max(px[1]).max(px[2]).max(px[3])];
         }
@@ -4337,7 +4500,9 @@ impl Renderer {
         (left, y): (f64, f64),
         (zoom, opacity): (f64, f64),
     ) -> super::Result<()> {
+        let saved_clip = self.active_clip.take();
         let clip = self.clip(left + 323.0, y - 64.0, (134.0, 126.0));
+        self.active_clip = saved_clip;
         let w = clip.right.saturating_sub(clip.left);
         let h = clip.bottom.saturating_sub(clip.top);
         if w == 0 || h == 0 || zoom <= 0.01 {
@@ -4565,7 +4730,7 @@ impl Renderer {
         (left, base_y): (f64, f64),
         (base_scale, opacity): (f64, f64),
     ) -> super::Result<()> {
-        let lyrics = &view.playback.lyrics;
+        let lyrics = view.playback.lyrics.display();
         let reveal = lyrics.container_alpha(frame.now);
         if opacity <= 0.001 || !lyrics.active() || reveal <= 0.001 {
             return Ok(());
@@ -4651,7 +4816,7 @@ impl Renderer {
             self.scale *= zoom;
         }
         self.media_background(&layer, (top, clip), view);
-        if view.playback.lyrics.active() && layer.lyrics_blend > 0.001 {
+        if layer.lyrics_blend > 0.001 {
             self.lyrics_background(&layer, (top, clip), view);
         }
         let result = self.media(&layer, top, view).and_then(|()| {
@@ -4679,39 +4844,6 @@ impl Renderer {
             top: rows.start,
             right: columns.end,
             bottom: rows.end,
-        }
-    }
-
-    fn widget_line(
-        &mut self,
-        (row, start): (u32, usize),
-        line: &ArtworkRow<'_>,
-        (dy, opacity, style): (f64, f64, WidgetBackground),
-    ) {
-        let limit2 = match style {
-            WidgetBackground::Lyrics => 0.9025,
-            WidgetBackground::Canvas(_) => 0.9604,
-        };
-        let dy2 = dy * dy;
-        if dy2 >= limit2 {
-            return;
-        }
-        let offset = row as usize * self.surface.width() as usize + start;
-        let pixels = &mut self.surface.as_mut().as_chunks_mut::<4>().0[offset..];
-        for (pixel, &(dx2, sample)) in pixels.iter_mut().zip(&self.artwork_columns) {
-            let Some(sample) = sample else { continue };
-            let d2 = dx2 + dy2;
-            if d2 >= limit2 {
-                continue;
-            }
-            let (mask, brightness) = widget_mask(d2.sqrt(), style);
-            let color = line.sample(sample);
-            let alpha = opacity * mask / 255.0 * (f64::from(color[3]) / 255.);
-            for (value, sample) in pixel[..3].iter_mut().zip(color.0) {
-                *value = byte(
-                    f64::from(*value) * (1.0 - alpha) + f64::from(sample) * brightness * alpha,
-                );
-            }
         }
     }
 
@@ -4749,6 +4881,45 @@ impl Renderer {
         }
     }
 
+    fn fill_widget_columns(
+        &mut self,
+        cols: std::ops::Range<u32>,
+        (x, width, iw_zoom): (f64, f64, f64),
+        image_w: u32,
+    ) {
+        self.artwork_columns.clear();
+        for col in cols {
+            let u = ((f64::from(col) + 0.5) / self.scale - x) / width;
+            let dx = (u - 0.75) / 0.55;
+            let sample = ArtworkSample::new(0.5 + (u - 0.5) * width / iw_zoom, image_w);
+            self.artwork_columns.push((dx * dx, sample));
+        }
+    }
+
+    fn paint_widget_rows(
+        &mut self,
+        (left, right, row0, row1): (u32, u32, u32, u32),
+        (y, height, ih_zoom): (f64, f64, f64),
+        (image, eff_opacity, style): (&RgbaImage, f64, WidgetBackground),
+    ) {
+        let (scale, stride) = (self.scale, self.surface.width() as usize);
+        let (x0, x1) = (left as usize, right as usize);
+        let samples = &self.artwork_columns;
+        let pixels = self.surface.as_mut().as_chunks_mut::<4>().0;
+        for_each_shell_row(pixels, stride, row0..row1, |row, line| {
+            let v = ((f64::from(row) + 0.5) / scale - y) / height;
+            let dy = (v - 0.60) / 0.60;
+            if let Some(src_row) = ArtworkRow::new(image, 0.5 + (v - 0.5) * height / ih_zoom) {
+                widget_row_paint(
+                    &mut line[x0..x1],
+                    samples,
+                    &src_row,
+                    (dy, eff_opacity, style),
+                );
+            }
+        });
+    }
+
     fn widget_background(
         &mut self,
         frame: &Frame,
@@ -4761,35 +4932,27 @@ impl Renderer {
         };
         let x = (f64::from(WIDTH) - content_width) * 0.5 + frame.media_x + 260.0 + inset;
         let y = top + frame.content_y + if self.island { -14.5 } else { -18.0 };
-        let width = content_width - 248.0 - inset;
-        if width <= 0. || opacity <= 0. || frame.content_alpha <= 0. {
+        let (width, height) = (content_width - 248.0 - inset, 191.0);
+        let bounds = self.clip(x, y, (width, height));
+        let (left, right) = (bounds.left.max(clip.left), bounds.right.min(clip.right));
+        let (row0, row1) = (bounds.top.max(clip.top), bounds.bottom.min(clip.bottom));
+        if width <= 0.
+            || opacity <= 0.
+            || frame.content_alpha <= 0.
+            || left >= right
+            || row0 >= row1
+        {
             return;
         }
-        let height = 191.0;
         let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
         let zoom = (width / iw).max(height / ih);
-        let bounds = self.clip(x, y, (width, height));
-        self.artwork_columns.clear();
-        for col in bounds.left.max(clip.left)..bounds.right.min(clip.right) {
-            let u = ((f64::from(col) + 0.5) / self.scale - x) / width;
-            let dx = (u - 0.75) / 0.55;
-            let sample = ArtworkSample::new(0.5 + (u - 0.5) * width / (iw * zoom), image.width());
-            self.artwork_columns.push((dx * dx, sample));
-        }
-        let start = bounds.left.max(clip.left) as usize;
-        for row in bounds.top.max(clip.top)..bounds.bottom.min(clip.bottom) {
-            let v = ((f64::from(row) + 0.5) / self.scale - y) / height;
-            let dy = (v - 0.60) / 0.60;
-            let Some(line) = ArtworkRow::new(image, 0.5 + (v - 0.5) * height / (ih * zoom)) else {
-                continue;
-            };
-            let bg_w = frame.collapse_waves.map_or(1.0, |(_, _, bg)| bg);
-            self.widget_line(
-                (row, start),
-                &line,
-                (dy, opacity * frame.content_alpha * bg_w, style),
-            );
-        }
+        self.fill_widget_columns(left..right, (x, width, iw * zoom), image.width());
+        let bg_w = frame.collapse_waves.map_or(1.0, |(_, _, bg)| bg);
+        self.paint_widget_rows(
+            (left, right, row0, row1),
+            (y, height, ih * zoom),
+            (image, opacity * frame.content_alpha * bg_w, style),
+        );
     }
 
     fn backdrop_fade(elapsed: f64, crossfade: bool) -> f64 {
@@ -4889,49 +5052,75 @@ fn blend_backdrop_px(dst: &mut [u8; 4], color: Rgba<u8>, (opacity, gain): (f64, 
     dst[3] = 255 - (((u32::from(255 - dst[3]) * inv + 32_768) >> 16) as u8);
 }
 
-impl Renderer {
-    fn backdrop_line(
-        &mut self,
-        mask: &BackdropMask,
-        layers: &BackdropLayers<'_>,
-        (clip, row, sample_y): (Clip, u32, f64),
-    ) {
-        let (image, opacity, gain) = layers.current;
-        let dy = (sample_y - mask.center.1) / mask.radius;
-        if dy.abs() >= 0.95 {
-            return;
-        }
-        let Some(line) = ArtworkRow::new(image, sample_y) else {
-            return;
+fn widget_row_paint(
+    scanline: &mut [[u8; 4]],
+    artwork_columns: &[(f64, Option<ArtworkSample>)],
+    line: &ArtworkRow<'_>,
+    (dy, opacity, style): (f64, f64, WidgetBackground),
+) {
+    let limit2 = match style {
+        WidgetBackground::Lyrics => 0.9025,
+        WidgetBackground::Canvas(_) => 0.9604,
+    };
+    let dy2 = dy * dy;
+    if dy2 >= limit2 {
+        return;
+    }
+    let limit = limit2 - dy2;
+    for (pixel, &(dx2, sample)) in scanline.iter_mut().zip(artwork_columns) {
+        let Some(sample) = sample.filter(|_| dx2 < limit) else {
+            continue;
         };
-        let prior = layers
-            .outgoing
-            .and_then(|(old, a, g)| Some((ArtworkRow::new(old, sample_y)?, a, g)));
-        let start = row as usize * self.surface.width() as usize;
-        let pixels = self.surface.as_mut().as_chunks_mut::<4>().0;
-        let dy2 = dy * dy;
-        let scanline = &mut pixels[start + clip.left as usize..start + clip.right as usize];
-        for (channels, &(dx2, sample)) in scanline.iter_mut().zip(&self.artwork_columns) {
-            let d2 = dx2 + dy2;
-            let Some(sample) = sample.filter(|_| d2 < 0.9025) else {
-                continue;
-            };
-            let alpha = layers.alpha * mask.opacity(d2.sqrt()) / 255.0;
-            if let Some((previous, old_opacity, old_gain)) = &prior {
-                blend_backdrop_px(
-                    channels,
-                    previous.sample(sample),
-                    (alpha * old_opacity * (1.0 - layers.fade), *old_gain),
-                );
-            }
-            blend_backdrop_px(
-                channels,
-                line.sample(sample),
-                (alpha * opacity * layers.fade, gain),
-            );
+        let (mask, brightness) = widget_mask((dx2 + dy2).sqrt(), style);
+        let color = line.sample(sample);
+        let alpha = opacity * mask / 255.0 * (f64::from(color[3]) / 255.);
+        for (value, sample) in pixel[..3].iter_mut().zip(color.0) {
+            *value =
+                byte(f64::from(*value) * (1.0 - alpha) + f64::from(sample) * brightness * alpha);
         }
     }
+}
 
+fn backdrop_row_paint(
+    scanline: &mut [[u8; 4]],
+    artwork_columns: &[(f64, Option<ArtworkSample>)],
+    mask: &BackdropMask,
+    (layers, sample_y): (&BackdropLayers<'_>, f64),
+) {
+    let (image, opacity, gain) = layers.current;
+    let dy = (sample_y - mask.center.1) / mask.radius;
+    if dy.abs() >= 0.95 {
+        return;
+    }
+    let Some(line) = ArtworkRow::new(image, sample_y) else {
+        return;
+    };
+    let prior = layers
+        .outgoing
+        .and_then(|(old, a, g)| Some((ArtworkRow::new(old, sample_y)?, a, g)));
+    let dy2 = dy * dy;
+    let limit = 0.9025 - dy2;
+    for (channels, &(dx2, sample)) in scanline.iter_mut().zip(artwork_columns) {
+        let Some(sample) = sample.filter(|_| dx2 < limit) else {
+            continue;
+        };
+        let alpha = layers.alpha * mask.opacity((dx2 + dy2).sqrt()) / 255.0;
+        if let Some((previous, old_opacity, old_gain)) = &prior {
+            blend_backdrop_px(
+                channels,
+                previous.sample(sample),
+                (alpha * old_opacity * (1.0 - layers.fade), *old_gain),
+            );
+        }
+        blend_backdrop_px(
+            channels,
+            line.sample(sample),
+            (alpha * opacity * layers.fade, gain),
+        );
+    }
+}
+
+impl Renderer {
     fn backdrop_mask(&mut self, mask: &BackdropMask, layers: &BackdropLayers<'_>) {
         let [x, mid, w, h] = mask.rect;
         let image = layers.current.0;
@@ -4944,17 +5133,23 @@ impl Renderer {
         if clip.left >= clip.right || clip.top >= clip.bottom {
             return;
         }
+        self.extend_last_bounds(clip);
+        let scale = self.scale;
         self.artwork_columns.clear();
         for col in clip.left..clip.right {
-            let sample_x = ((f64::from(col) + 0.5) / self.scale - x) / w;
+            let sample_x = ((f64::from(col) + 0.5) / scale - x) / w;
             let dx = (sample_x - mask.center.0) / mask.radius;
             self.artwork_columns
                 .push((dx * dx, ArtworkSample::new(sample_x, image.width())));
         }
-        for row in clip.top..clip.bottom {
-            let sample_y = ((f64::from(row) + 0.5) / self.scale - y) / h;
-            self.backdrop_line(mask, layers, (clip, row, sample_y));
-        }
+        let stride = self.surface.width() as usize;
+        let (left, right) = (clip.left as usize, clip.right as usize);
+        let cols = &self.artwork_columns;
+        let pixels = self.surface.as_mut().as_chunks_mut::<4>().0;
+        for_each_shell_row(pixels, stride, clip.top..clip.bottom, |row, full_line| {
+            let sample_y = ((f64::from(row) + 0.5) / scale - y) / h;
+            backdrop_row_paint(&mut full_line[left..right], cols, mask, (layers, sample_y));
+        });
     }
 
     fn media(&mut self, frame: &Frame, top: f64, view: &MainView) -> super::Result<()> {
@@ -5039,12 +5234,7 @@ impl Renderer {
         }
         let clip = region.clip;
         // Only the default opaque black interior is eligible for this fast path.
-        let stride = self.surface.width() as usize;
-        let (pixels, _) = self.surface.as_mut().as_chunks_mut::<4>();
-        for row in clip.top..clip.bottom {
-            let start = row as usize * stride;
-            pixels[start + clip.left as usize..start + clip.right as usize].fill([0, 0, 0, 255]);
-        }
+        self.paint_plain_base(clip);
         self.dirty = clip;
         view.music.bars.draw(
             Target {
@@ -5182,9 +5372,11 @@ impl Renderer {
         };
         let mut patch = std::mem::replace(&mut self.patch_scratch, RgbaImage::new(0, 0));
         reuse_rgba_scratch(&mut patch, (cw, ch));
+        let saved_clip = self.active_clip.take();
         std::mem::swap(&mut self.surface, &mut patch);
         self.compact_cover((frame, view), local, 0.0);
         std::mem::swap(&mut self.surface, &mut patch);
+        self.active_clip = saved_clip;
         blur_rgba_layer(&mut patch, &mut self.blur_scratch, radii);
         composite_over(&mut self.surface, &patch, (clip.left, clip.top), true);
         self.patch_scratch = patch;
@@ -5303,7 +5495,7 @@ impl Renderer {
         dip_radius: f64,
         display_size: f64,
     ) -> Option<usize> {
-        let key = blur_cover_key(image, dip_radius, display_size)?;
+        let key = blur_cover_key(image, dip_radius, display_size, self.scale)?;
         if self.blurred_covers[0]
             .as_ref()
             .is_some_and(|c| c.key == key)
@@ -5317,15 +5509,11 @@ impl Renderer {
             self.blurred_covers.swap(0, 1);
             return Some(0);
         }
-        let mut copy = match self.blurred_covers[1].take() {
-            Some(mut old)
-                if old.image.width() == image.width() && old.image.height() == image.height() =>
-            {
-                old.image.as_mut().copy_from_slice(image.as_raw());
-                old.image
-            }
-            _ => image.clone(),
-        };
+        let mut copy = prepare_blurred_cover_source(
+            self.blurred_covers[1].take().map(|old| old.image),
+            image,
+            (key.dst_width, key.dst_height),
+        )?;
         blur_cover_into(&mut copy, &mut self.blur_scratch, key.radius)?;
         self.blurred_covers[1] = Some(BlurredCover { key, image: copy });
         self.blurred_covers.swap(0, 1);
@@ -5644,11 +5832,17 @@ impl Renderer {
         (cx, sx, width): (f64, f64, f64),
         (y2, img_y, radius, opacity): (f64, f64, f64, f64),
     ) {
+        let interior_clip = (0.5 + radius * self.scale).clamp(0.0, 1.0);
         for (col, &(x2, sample)) in columns.zip(&self.artwork_columns) {
             let Some(sample) = sample else { continue };
             let dx_abs = (((f64::from(col) + 0.5) / self.scale - cx) / sx).abs();
             let img_x = (0.5 + (width * 0.5 - dx_abs) * sx * self.scale).clamp(0.0, 1.0);
-            let clip = (0.5 + (radius - (x2 + y2).sqrt()) * self.scale).clamp(0.0, 1.0);
+            let r2 = x2 + y2;
+            let clip = if r2 == 0.0 {
+                interior_clip
+            } else {
+                (0.5 + (radius - r2.sqrt()) * self.scale).clamp(0.0, 1.0)
+            };
             blend_artwork(
                 self.surface.get_pixel_mut(col, row),
                 line.sample(sample),
@@ -5888,18 +6082,25 @@ impl Renderer {
         (alpha, playing, radii): (f64, bool, [i32; 3]),
         pose: &crate::media::TransportPose,
     ) {
-        let dst_x = crate::canvas::pixel_bound(((start - 12.0) * self.scale).floor());
-        let dst_y = crate::canvas::pixel_bound(((y - 17.0) * self.scale).floor());
-        let right = crate::canvas::pixel_bound(((start + 192.0) * self.scale).ceil())
+        let mut dst_x = crate::canvas::pixel_bound(((start - 12.0) * self.scale).floor());
+        let mut dst_y = crate::canvas::pixel_bound(((y - 17.0) * self.scale).floor());
+        let mut right = crate::canvas::pixel_bound(((start + 192.0) * self.scale).ceil())
             .min(self.surface.width());
-        let bottom =
+        let mut bottom =
             crate::canvas::pixel_bound(((y + 17.0) * self.scale).ceil()).min(self.surface.height());
+        if let Some(clip) = self.active_clip {
+            dst_x = dst_x.max(clip.left);
+            dst_y = dst_y.max(clip.top);
+            right = right.min(clip.right);
+            bottom = bottom.min(clip.bottom);
+        }
         let (width, height) = (right.saturating_sub(dst_x), bottom.saturating_sub(dst_y));
         if width == 0 || height == 0 {
             return;
         }
         let mut layer = std::mem::replace(&mut self.patch_scratch, RgbaImage::new(0, 0));
         reuse_rgba_scratch(&mut layer, (width, height));
+        let saved_clip = self.active_clip.take();
         std::mem::swap(&mut self.surface, &mut layer);
         let origin = (
             start - f64::from(dst_x) / self.scale,
@@ -5907,6 +6108,7 @@ impl Renderer {
         );
         self.draw_transport_icons(origin, (alpha, playing, false), pose);
         std::mem::swap(&mut self.surface, &mut layer);
+        self.active_clip = saved_clip;
         fill_layer_alpha(&mut layer, pose.palette.title_ink);
         blur_rgba_layer(&mut layer, &mut self.blur_scratch, radii);
         let glass = self.glass_enabled();
@@ -6042,7 +6244,13 @@ impl Renderer {
         reason = "Float-to-u32 saturates negative bounds and the upper bound is clipped to the bitmap"
     )]
     fn rows(&self, from: f64, to: f64) -> std::ops::Range<u32> {
-        (from * self.scale) as u32..((to * self.scale).ceil() as u32).min(self.surface.height())
+        let mut start = (from * self.scale) as u32;
+        let mut end = ((to * self.scale).ceil() as u32).min(self.surface.height());
+        if let Some(clip) = self.active_clip {
+            start = start.max(clip.top);
+            end = end.min(clip.bottom);
+        }
+        start.min(end)..end
     }
 
     #[allow(
@@ -6051,7 +6259,13 @@ impl Renderer {
         reason = "Float-to-u32 saturates negative bounds and the upper bound is clipped to the bitmap"
     )]
     fn columns(&self, from: f64, to: f64) -> std::ops::Range<u32> {
-        (from * self.scale) as u32..((to * self.scale).ceil() as u32).min(self.surface.width())
+        let mut start = (from * self.scale) as u32;
+        let mut end = ((to * self.scale).ceil() as u32).min(self.surface.width());
+        if let Some(clip) = self.active_clip {
+            start = start.max(clip.left);
+            end = end.min(clip.right);
+        }
+        start.min(end)..end
     }
 
     fn tile(&mut self, tile: Tile, center: (f64, f64), opacity: f64) {
@@ -6073,39 +6287,59 @@ impl Renderer {
         clippy::cast_sign_loss,
         reason = "Only nonnegative coordinates inside the embedded 4x atlas reach get_pixel"
     )]
+    fn rotated_tile_sum(
+        (glyphs, tile): (&MainAtlas, Tile),
+        (x, y, step): (f64, f64, f64),
+        (sin, cos): (f64, f64),
+        (max_x, max_y): (u32, u32),
+    ) -> f64 {
+        let (half_w, half_h) = (tile.width / 2.0, tile.height / 2.0);
+        let mut sum = 0.0;
+        for sy in [0.125, 0.375, 0.625, 0.875] {
+            for sx in [0.125, 0.375, 0.625, 0.875] {
+                let (dx, dy) = (x + sx * step, y + sy * step);
+                let (u, v) = (cos * dx + sin * dy + half_w, cos * dy - sin * dx + half_h);
+                if (0.0..tile.width).contains(&u) && (0.0..tile.height).contains(&v) {
+                    let ax = (((tile.source_x + u) * ATLAS_SCALE) as u32).min(max_x);
+                    let ay = (((tile.source_y + v) * ATLAS_SCALE) as u32).min(max_y);
+                    sum += f64::from(glyphs.atlas.get_pixel(ax, ay)[0]);
+                }
+            }
+        }
+        sum
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Only nonnegative coordinates inside the embedded 4x atlas reach get_pixel"
+    )]
     fn rotated_tile(
         &mut self,
         (glyphs, tile): (&MainAtlas, Tile),
         (cx, cy): (f64, f64),
         opacity: f64,
     ) {
-        let size = tile.scale;
-        let (sin, cos) = tile.angle.sin_cos();
-        let half_w = tile.width / 2.0;
-        let half_h = tile.height / 2.0;
+        let (size, trig) = (tile.scale, tile.angle.sin_cos());
+        let (half_w, half_h) = (tile.width / 2.0, tile.height / 2.0);
         let step = 1.0 / (self.scale * size);
+        let limits = (
+            (((tile.source_x + tile.width) * ATLAS_SCALE) as u32)
+                .min(glyphs.atlas.width())
+                .saturating_sub(1),
+            (((tile.source_y + tile.height) * ATLAS_SCALE) as u32)
+                .min(glyphs.atlas.height())
+                .saturating_sub(1),
+        );
         for row in self.rows(cy - half_h, cy + half_h) {
             let y = (f64::from(row) / self.scale - cy) / size;
             for col in self.columns(cx - half_w, cx + half_w) {
                 let x = (f64::from(col) / self.scale - cx) / size;
-                let mut sum = 0.0;
-                for sy in [0.125, 0.375, 0.625, 0.875] {
-                    for sx in [0.125, 0.375, 0.625, 0.875] {
-                        let dx = x + sx * step;
-                        let dy = y + sy * step;
-                        let u = cos * dx + sin * dy + half_w;
-                        let v = cos * dy - sin * dx + half_h;
-                        if (0.0..tile.width).contains(&u) && (0.0..tile.height).contains(&v) {
-                            let ax = ((tile.source_x + u) * ATLAS_SCALE) as u32;
-                            let ay = ((tile.source_y + v) * ATLAS_SCALE) as u32;
-                            sum += f64::from(glyphs.atlas.get_pixel(ax, ay)[0]);
-                        }
-                    }
-                }
+                let sum = Self::rotated_tile_sum((glyphs, tile), (x, y, step), trig, limits);
                 if sum > 0.0 {
+                    let coverage = sum * opacity / (16.0 * 255.0);
                     let glass = self.glass_enabled();
                     let pixel = self.surface.get_pixel_mut(col, row);
-                    let coverage = sum * opacity / (16.0 * 255.0);
                     tile.paint(pixel, coverage, glass.then_some((coverage, true)));
                 }
             }
@@ -6189,6 +6423,52 @@ impl Renderer {
         for row in rows.chunks_exact_mut(stride) {
             row[..columns.start as usize * 4].fill(0);
             row[columns.end as usize * 4..].fill(0);
+        }
+    }
+
+    fn clear_outside_dirty(&mut self, columns: &std::ops::Range<u32>, bottom: u32) {
+        // `mark_damage` runs immediately before this and sets `self.dirty` to
+        // `old_bounds ∪ new_bounds` (or the full surface when `last_bounds` was `None`),
+        // so pixels outside `self.dirty` are already transparent and stay untouched.
+        let (width, height) = self.surface.dimensions();
+        let (dl, dr) = (self.dirty.left.min(width), self.dirty.right.min(width));
+        let (dt, db) = (self.dirty.top.min(height), self.dirty.bottom.min(height));
+        if dl >= dr || dt >= db {
+            return;
+        }
+        let col_start = columns.start.clamp(dl, dr);
+        let col_end = columns.end.clamp(col_start, dr);
+        let active_bottom = bottom.clamp(dt, db);
+        let stride = width as usize * 4;
+        let data = self.surface.as_mut();
+        if dl < col_start || col_end < dr {
+            let (ls, le) = (dl as usize * 4, col_start as usize * 4);
+            let (rs, re) = (col_end as usize * 4, dr as usize * 4);
+            for row in dt..active_bottom {
+                let off = row as usize * stride;
+                if ls < le {
+                    data[off + ls..off + le].fill(0);
+                }
+                if rs < re {
+                    data[off + rs..off + re].fill(0);
+                }
+            }
+        }
+        if active_bottom < db {
+            let (s, e) = (dl as usize * 4, dr as usize * 4);
+            for row in active_bottom..db {
+                let off = row as usize * stride;
+                data[off + s..off + e].fill(0);
+            }
+        }
+    }
+
+    fn extend_last_bounds(&mut self, clip: Clip) {
+        if let Some(bounds) = &mut self.last_bounds {
+            bounds.left = bounds.left.min(clip.left);
+            bounds.right = bounds.right.max(clip.right);
+            bounds.top = bounds.top.min(clip.top);
+            bounds.bottom = bounds.bottom.max(clip.bottom);
         }
     }
 
@@ -6624,7 +6904,7 @@ impl Renderer {
         let columns = self.columns(center - half, center + half);
         let rows = self.rows(0.0, top + frame.height + 24.0);
         self.mark_damage(&columns, rows.end);
-        self.clear_outside(&columns, rows.end);
+        self.clear_outside_dirty(&columns, rows.end);
         let paired = plain_shell_paired(self.surface.width(), &columns, scale, customized);
         let (island_t, shadow_offset) = (self.island_t(frame), frame.shadow_offset(scale));
         let (stride, enable_shadow, border) = (
@@ -6935,15 +7215,72 @@ fn cover_fingerprint(image: &RgbaImage) -> u64 {
     hash
 }
 
+fn blurred_cover_target_dims(
+    (src_w, src_h): (u32, u32),
+    display_size: f64,
+    scale: f64,
+) -> (u32, u32) {
+    let max_edge = src_w.max(src_h);
+    let target = vnotch_core::platform::round_to_i32_ties_even(
+        (display_size * scale * 1.5).ceil().clamp(64.0, 256.0),
+    )
+    .max(64)
+    .cast_unsigned();
+    if max_edge <= target {
+        return (src_w, src_h);
+    }
+    let ratio = f64::from(target) / f64::from(max_edge);
+    let dst_w = vnotch_core::platform::round_to_i32_ties_even(f64::from(src_w) * ratio)
+        .clamp(1, i32::try_from(target).unwrap_or(256))
+        .cast_unsigned();
+    let dst_h = vnotch_core::platform::round_to_i32_ties_even(f64::from(src_h) * ratio)
+        .clamp(1, i32::try_from(target).unwrap_or(256))
+        .cast_unsigned();
+    (dst_w, dst_h)
+}
+
+fn prepare_blurred_cover_source(
+    old: Option<RgbaImage>,
+    image: &RgbaImage,
+    (dst_w, dst_h): (u32, u32),
+) -> Option<RgbaImage> {
+    let needed = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(4)?;
+    let mut raw = old.map_or_else(Vec::new, RgbaImage::into_raw);
+    if dst_w == image.width() && dst_h == image.height() {
+        raw.clear();
+        raw.extend_from_slice(image.as_raw());
+    } else {
+        raw.clear();
+        raw.resize(needed, 0);
+        let sw = i32::try_from(image.width()).ok()?;
+        let sh = i32::try_from(image.height()).ok()?;
+        let dw = i32::try_from(dst_w).ok()?;
+        let dh = i32::try_from(dst_h).ok()?;
+        vnotch_core::imaging::pipeline::downscale_bgra32_box(
+            image.as_raw(),
+            [sw, sh, sw * 4],
+            &mut raw[..needed],
+            [dw, dh],
+        )
+        .ok()?;
+    }
+    RgbaImage::from_raw(dst_w, dst_h, raw)
+}
+
 fn blur_cover_key(
     image: &RgbaImage,
     dip_radius: f64,
     display_size: f64,
+    scale: f64,
 ) -> Option<BlurredCoverKey> {
     if dip_radius <= 0.25 || image.width() == 0 || image.height() == 0 {
         return None;
     }
-    let edge = f64::from(image.width().max(image.height()));
+    let (dst_width, dst_height) =
+        blurred_cover_target_dims(image.dimensions(), display_size, scale);
+    let edge = f64::from(dst_width.max(dst_height));
     let radius = vnotch_core::platform::round_to_i32_ties_even(
         dip_radius * edge / (display_size.max(1.0) * 3.0),
     )
@@ -6952,6 +7289,8 @@ fn blur_cover_key(
         fingerprint: cover_fingerprint(image),
         width: image.width(),
         height: image.height(),
+        dst_width,
+        dst_height,
         display_bucket: vnotch_core::platform::round_to_i32_ties_even(display_size),
         radius,
     })
@@ -7006,6 +7345,24 @@ fn patch_target(image: &mut RgbaImage, origin: (f64, f64), scale: f64, opacity: 
         origin,
         scale,
         opacity,
+    }
+}
+
+fn clear_rgba_clip(image: &mut RgbaImage, clip: Clip) {
+    let (width, height) = image.dimensions();
+    let (left, right) = (
+        clip.left.min(width) as usize,
+        clip.right.min(width) as usize,
+    );
+    let (top, bottom) = (clip.top.min(height), clip.bottom.min(height));
+    if left >= right || top >= bottom {
+        return;
+    }
+    let stride = width as usize * 4;
+    let data = image.as_mut();
+    for row in top..bottom {
+        let off = row as usize * stride;
+        data[off + left * 4..off + right * 4].fill(0);
     }
 }
 
@@ -7204,22 +7561,21 @@ fn composite_scaled_layer(
     if clip.left >= clip.right || clip.top >= clip.bottom {
         return;
     }
-    let (w, h) = (f64::from(src.width()), f64::from(src.height()));
+    let (width, height) = (f64::from(src.width()), f64::from(src.height()));
     cols.clear();
     cols.extend((clip.left..clip.right).map(|col| {
-        let sx = ((f64::from(col) + 0.5 - pivot.0) / zoom + pivot.0) / w;
+        let sx = ((f64::from(col) + 0.5 - pivot.0) / zoom + pivot.0) / width;
         ArtworkSample::new(sx, src.width())
     }));
     let stride = dst.width() as usize;
+    let (left, span) = (clip.left as usize, cols.len());
     let dst_px = dst.as_mut().as_chunks_mut::<4>().0;
-    for row in clip.top..clip.bottom {
-        let sy = ((f64::from(row) + 0.5 - dy - pivot.1) / zoom + pivot.1) / h;
+    for_each_shell_row(dst_px, stride, clip.top..clip.bottom, |row, full_line| {
+        let sy = ((f64::from(row) + 0.5 - dy - pivot.1) / zoom + pivot.1) / height;
         let Some(line) = ArtworkRow::new(src, sy) else {
-            continue;
+            return;
         };
-        let start = row as usize * stride + clip.left as usize;
-        let out_row = &mut dst_px[start..start + cols.len()];
-        for (out, &sample) in out_row.iter_mut().zip(cols.iter()) {
+        for (out, &sample) in full_line[left..left + span].iter_mut().zip(cols.iter()) {
             let Some(sample) = sample else { continue };
             let px = line.sample(sample);
             if px.0 != [0; 4] {
@@ -7228,7 +7584,7 @@ fn composite_scaled_layer(
                 out[2] = out[2].saturating_add(px[2]);
             }
         }
-    }
+    });
 }
 
 fn composite_scaled_patch(
@@ -7360,10 +7716,12 @@ fn composite(pixel: &mut Rgba<u8>, coverage: f64, alpha: f64, glow: f64) {
     reason = "Atlas coordinates are bounded by the resources embedded at compile time"
 )]
 fn atlas_samples(coord: f64, step: f64, size: f64, source: f64) -> [usize; 4] {
+    let max_idx = ((source + size) * ATLAS_SCALE) as usize;
+    let limit = max_idx.saturating_sub(1);
     [0.125, 0.375, 0.625, 0.875].map(|fraction| {
         let offset = coord + fraction * step + size / 2.0;
-        if (0.0..size).contains(&offset) {
-            ((source + offset) * ATLAS_SCALE) as usize
+        if (0.0..size).contains(&offset) && max_idx > 0 {
+            (((source + offset) * ATLAS_SCALE) as usize).min(limit)
         } else {
             // The atlas reserves the first row and column as empty padding.
             0
@@ -7374,6 +7732,13 @@ fn atlas_samples(coord: f64, step: f64, size: f64, source: f64) -> [usize; 4] {
 #[cfg(test)]
 mod text_strip_tests {
     use super::*;
+
+    #[test]
+    fn atlas_samples_clamps_ulp_boundary_inside_last_icon_tile() {
+        let near_end = f64::from_bits(36.0_f64.to_bits() - 1);
+        let samples = atlas_samples(near_end - 18.0, 0.0, 36.0, 540.0);
+        assert_eq!(samples, [2303; 4]);
+    }
 
     #[test]
     fn marquee_static_fast_path_matches_full_redraw() -> super::super::Result<()> {
@@ -8047,6 +8412,196 @@ mod text_strip_tests {
                 assert_eq!(px.0, [0; 4], "stale pixel at ({x},{y})");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_backdrop_mask_matches_scalar_row_paint_bit_for_bit() -> super::super::Result<()> {
+        let bg = RgbaImage::from_fn(128, 128, |x, y| {
+            Rgba([
+                u8::try_from((x * 5 + y) % 256).unwrap_or(0),
+                u8::try_from((y * 7) % 256).unwrap_or(0),
+                200,
+                255,
+            ])
+        });
+        let mask = BackdropMask {
+            rect: [40.0, 100.0, 320.0, 180.0],
+            center: (0.30, 0.56),
+            radius: 0.52,
+            stops: [255.0, 153.0, 68.0],
+        };
+        let mut ui = Renderer::new(144, false)?;
+        let layers = BackdropLayers {
+            clip: Clip {
+                left: 0,
+                top: 0,
+                right: ui.surface.width(),
+                bottom: ui.surface.height(),
+            },
+            current: (&bg, 0.85, 1.1),
+            outgoing: Some((&bg, 0.5, 1.0)),
+            fade: 0.65,
+            alpha: 0.9,
+        };
+        ui.backdrop_mask(&mask, &layers);
+        let mut reference = RgbaImage::new(ui.surface.width(), ui.surface.height());
+        let [x, mid, w, h] = mask.rect;
+        let y = mid - h * 0.5;
+        let clip = ui.clip(x, y, (w, h));
+        let stride = reference.width() as usize;
+        let ref_px = reference.as_mut().as_chunks_mut::<4>().0;
+        for row in clip.top..clip.bottom {
+            let sample_y = ((f64::from(row) + 0.5) / ui.scale - y) / h;
+            let start = row as usize * stride;
+            backdrop_row_paint(
+                &mut ref_px[start + clip.left as usize..start + clip.right as usize],
+                &ui.artwork_columns,
+                &mask,
+                (&layers, sample_y),
+            );
+        }
+        assert_eq!(ui.surface, reference);
+        assert!(ui.surface.pixels().any(|p| p.0[3] > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn blurred_cover_reuses_buffer_across_aspect_ratios_and_caps_blur_work()
+    -> super::super::Result<()> {
+        let square = RgbaImage::from_fn(256, 256, |x, y| {
+            Rgba([
+                u8::try_from((x * 3) % 256).unwrap_or(0),
+                u8::try_from((y * 5) % 256).unwrap_or(0),
+                180,
+                255,
+            ])
+        });
+        let wide = RgbaImage::from_fn(256, 144, |x, y| {
+            Rgba([
+                180,
+                u8::try_from((x * 7) % 256).unwrap_or(0),
+                u8::try_from((y * 9) % 256).unwrap_or(0),
+                255,
+            ])
+        });
+        let mut ui = Renderer::new(144, false)?;
+        let slot_sq = ui
+            .ensure_blurred_cover(&square, 6.0, 22.0)
+            .ok_or("missing compact blur")?;
+        let dims_sq = ui.blurred_covers[slot_sq]
+            .as_ref()
+            .ok_or("missing slot")?
+            .image
+            .dimensions();
+        assert!(
+            dims_sq.0 <= 64 && dims_sq.1 <= 64,
+            "compact blur should downscale: {dims_sq:?}"
+        );
+        let slot_wide = ui
+            .ensure_blurred_cover(&wide, 6.0, 102.0)
+            .ok_or("missing wide blur")?;
+        let cap_wide = ui.blurred_covers[slot_wide]
+            .as_ref()
+            .ok_or("missing slot")?
+            .image
+            .as_raw()
+            .capacity();
+        let slot_next = ui
+            .ensure_blurred_cover(&wide, 10.0, 102.0)
+            .ok_or("missing next blur")?;
+        let cap_next = ui.blurred_covers[slot_next]
+            .as_ref()
+            .ok_or("missing slot")?
+            .image
+            .as_raw()
+            .capacity();
+        assert!(cap_next >= cap_wide && ui.blur_scratch.capacity() >= cap_next);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_outside_and_configure_never_touch_rows_below_dirty_bounds() -> super::super::Result<()>
+    {
+        let mut ui = Renderer::new(96, false)?;
+        let compact = Frame {
+            width: 220.0,
+            height: 36.0,
+            radius: 16.0,
+            ..Frame::default()
+        };
+        ui.shell(&compact, 0.0);
+        let bounds = ui.last_bounds.unwrap();
+        assert!(bounds.bottom < ui.surface.height());
+
+        // Plant a sentinel pixel strictly outside `bounds` to verify steady-state
+        // compact repaints and `configure` tweaks never touch untouched bottom rows.
+        let sentinel_row = ui.surface.height() - 1;
+        let sentinel = image::Rgba([11, 22, 33, 44]);
+        ui.surface.put_pixel(0, sentinel_row, sentinel);
+
+        ui.configure(&vnotch_core::settings::NotchSettings::default());
+        assert!(ui.last_bounds.is_some());
+        ui.shell(&compact, 0.0);
+        assert_eq!(ui.dirty.bottom, bounds.bottom);
+        assert_eq!(ui.dirty.left, bounds.left);
+        assert_eq!(ui.dirty.right, bounds.right);
+        assert_eq!(*ui.surface.get_pixel(0, sentinel_row), sentinel);
+        Ok(())
+    }
+
+    #[test]
+    fn settled_compact_draw_releases_offscreen_views_and_scratch() -> super::super::Result<()> {
+        let mut ui = Renderer::new(96, false)?;
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.set_reduced(true);
+        view.navigate(NotchView::Secondary, 100.0);
+        ui.draw(&view.frame(100.0), &SYSTEMTIME::default(), &view)?;
+        view.navigate(NotchView::Timer, 200.0);
+        ui.draw(&view.frame(200.0), &SYSTEMTIME::default(), &view)?;
+        assert!(ui.tray.is_some() && ui.timer.is_some());
+
+        ui.panel_scratch = RgbaImage::new(64, 64);
+        ui.patch_scratch = RgbaImage::new(64, 64);
+        ui.blur_scratch = vec![1; 1024];
+        ui.mask_scratch = vec![2; 1024];
+        ui.sample_columns = vec![[0; 4]; 64];
+        ui.artwork_columns = vec![(0.0, None); 64];
+        ui.scaled_columns = vec![None; 64];
+        ui.dial.raw = vec![[0; 4]; 64];
+        ui.text_strip.raw = vec![[0; 4]; 64];
+
+        view.navigate(NotchView::Compact, 300.0);
+        ui.draw(&view.frame(300.0), &SYSTEMTIME::default(), &view)?;
+        assert!(
+            ui.tray.is_none()
+                && ui.timer.is_none()
+                && ui.camera.is_none()
+                && ui.usage.is_none()
+                && ui.mixer.is_none()
+                && ui.lyrics.is_none()
+                && ui.volume.is_none()
+                && ui.privacy_base.is_none()
+                && ui.notice.is_none()
+                && ui.quota.is_none()
+                && ui.device_panel.is_none()
+                && ui.charge_panel.is_none()
+        );
+        assert_eq!(
+            ui.panel_scratch.as_raw().capacity()
+                + ui.patch_scratch.as_raw().capacity()
+                + ui.blur_scratch.capacity()
+                + ui.mask_scratch.capacity()
+                + ui.sample_columns.capacity()
+                + ui.artwork_columns.capacity()
+                + ui.scaled_columns.capacity()
+                + ui.dial.raw.capacity()
+                + ui.text_strip.raw.capacity(),
+            0
+        );
         Ok(())
     }
 
@@ -8855,6 +9410,29 @@ mod view_switch_perf_tests {
         })
     }
 
+    #[test]
+    fn glass_fallback_is_only_opaque_while_waiting_for_capture() -> crate::Result<()> {
+        let mut view = make_test_view(true)?;
+        view.settings.liquid_glass.opacity = 0.0;
+        let frame = view.frame(0.0);
+        let mut ui = Renderer::new(96, false)?;
+        ui.configure(&view.settings);
+        let center = (WIDTH / 2, crate::canvas::pixel_bound(frame.height * 0.5));
+        let alpha = |ui: &Renderer| ui.surface.get_pixel(center.0, center.1)[3];
+        ui.paint_glass_backdrop(&frame, 0.0);
+        assert_eq!(alpha(&ui), 255);
+        let req = make_glass_request(&frame, &view.settings.liquid_glass, ui.scale)?;
+        let plate = crate::glass::Plate::synthetic_for_test(&req.plan, &req.config, true)?;
+        ui.set_glass(Some(plate));
+        ui.paint_glass_backdrop(&frame, 0.0);
+        assert!(alpha(&ui) < 255);
+        ui.set_glass(None);
+        ui.paint_glass_backdrop(&frame, 0.0);
+        assert_eq!(alpha(&ui), 255);
+        assert_eq!(ui.surface.get_pixel(0, 0)[3], 0);
+        Ok(())
+    }
+
     fn make_test_view(glass: bool) -> super::super::Result<MainView> {
         let mut view = MainView::new(crate::Layout {
             island: false,
@@ -8962,6 +9540,150 @@ mod view_switch_perf_tests {
             "[perf] {skin:5} {label:22} avg_draw={avg_draw:6.2}ms max_draw={max_draw_ms:6.2}ms avg_align={avg_align:6.2}ms total={:6.2}ms",
             avg_draw + avg_align
         );
+        Ok(())
+    }
+
+    fn measure_samples(label: &str, dpi: u32, samples: &mut [f64]) {
+        samples.sort_by(f64::total_cmp);
+        let p50 = samples[samples.len() / 2];
+        let p99 = samples[(samples.len() * 99) / 100];
+        let max = samples.last().copied().unwrap_or(0.0);
+        let _ = writeln!(
+            std::io::stderr(),
+            "[latency] dpi={dpi:3} {label:32} p50={p50:5.2}ms p99={p99:5.2}ms max={max:5.2}ms"
+        );
+    }
+
+    fn make_256_cover(phase: u32) -> RgbaImage {
+        RgbaImage::from_fn(256, 256, |x, y| {
+            let c = ((x + phase) / 8 + y / 8) % 2;
+            if c == 0 {
+                Rgba([220, 70, 140, 255])
+            } else {
+                Rgba([30, 50, 190, 255])
+            }
+        })
+    }
+
+    fn probe_dpi_worst_case(dpi: u32, glass: bool) -> super::super::Result<()> {
+        let mut view = make_test_view(glass)?;
+        view.settings.show_media_art_background = true;
+        view.tray.data = crate::compare::sample_cards();
+        view.tray.width = 624.0;
+        view.playback
+            .artwork
+            .load_with_backdrop(make_256_cover(0), 0.0)?;
+        let mut ui = Renderer::new(dpi, false)?;
+        ui.configure(&view.settings);
+        let mut config = view.settings.liquid_glass.clone();
+        config.use_gpu_refraction = true;
+        if glass {
+            let base = view.frame(0.0);
+            let req = make_glass_request(&base, &config, ui.scale)?;
+            ui.set_glass(Some(crate::glass::Plate::synthetic_for_test(
+                &req.plan, &config, true,
+            )?));
+        }
+        let time = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 27,
+            wHour: 16,
+            wMinute: 21,
+            wSecond: 30,
+            ..Default::default()
+        };
+        for tab in [
+            NotchView::Media,
+            NotchView::Secondary,
+            NotchView::Timer,
+            NotchView::AudioMixer,
+            NotchView::Camera,
+            NotchView::AiUsage,
+            NotchView::Compact,
+        ] {
+            view.navigate(tab, 0.0);
+            let frame = view.frame(1000.0);
+            if glass {
+                ui.align_glass(&make_glass_request(&frame, &config, ui.scale)?);
+            }
+            ui.draw(&frame, &time, &view)?;
+        }
+        let skin = if glass { "glass" } else { "plain" };
+        probe_post_trim_expands(&mut ui, &mut view, (&time, &config, dpi, skin))?;
+        probe_cover_blur_transition(&mut ui, &mut view, (&time, &config, dpi, skin))
+    }
+
+    fn probe_post_trim_expands(
+        ui: &mut Renderer,
+        view: &mut MainView,
+        (time, config, dpi, skin): (&SYSTEMTIME, &LiquidGlassConfig, u32, &str),
+    ) -> super::super::Result<()> {
+        let mut all_ms = Vec::with_capacity(180);
+        for tab in [
+            NotchView::Media,
+            NotchView::Secondary,
+            NotchView::Timer,
+            NotchView::AudioMixer,
+            NotchView::Camera,
+            NotchView::AiUsage,
+        ] {
+            view.navigate(NotchView::Compact, 0.0);
+            let compact = view.frame(2000.0);
+            ui.draw(&compact, time, view)?;
+            view.navigate(tab, 2100.0);
+            let mut samples = Vec::with_capacity(24);
+            for step in 0..24_u32 {
+                let frame = view.frame(2110.0 + f64::from(step) * 16.0);
+                if ui.glass_enabled() {
+                    ui.align_glass(&make_glass_request(&frame, config, ui.scale)?);
+                }
+                let start = Instant::now();
+                ui.draw(&frame, time, view)?;
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                samples.push(ms);
+                all_ms.push(ms);
+            }
+            measure_samples(&format!("{skin} trim->expand {tab:?}"), dpi, &mut samples);
+        }
+        measure_samples(&format!("{skin} ALL trim->expand"), dpi, &mut all_ms);
+        Ok(())
+    }
+
+    fn probe_cover_blur_transition(
+        ui: &mut Renderer,
+        view: &mut MainView,
+        (time, config, dpi, skin): (&SYSTEMTIME, &LiquidGlassConfig, u32, &str),
+    ) -> super::super::Result<()> {
+        view.navigate(NotchView::Media, 0.0);
+        let settled = view.frame(1000.0);
+        ui.draw(&settled, time, view)?;
+        view.playback.artwork.start_pending_out_blur(1100.0, false);
+        view.playback
+            .artwork
+            .load_with_backdrop(make_256_cover(16), 1200.0)?;
+        let mut samples = Vec::with_capacity(30);
+        for step in 0..30_u32 {
+            let frame = view.frame(1200.0 + f64::from(step) * 16.0);
+            if ui.glass_enabled() {
+                ui.align_glass(&make_glass_request(&frame, config, ui.scale)?);
+            }
+            let start = Instant::now();
+            ui.draw(&frame, time, view)?;
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        measure_samples(&format!("{skin} cover blur 256x256"), dpi, &mut samples);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Manual latency probe across all views and 96-192 DPI"]
+    fn worst_case_frame_latency_probe() -> super::super::Result<()> {
+        for dpi in [96_u32, 120, 144, 192] {
+            for glass in [false, true] {
+                probe_dpi_worst_case(dpi, glass)?;
+            }
+        }
         Ok(())
     }
 

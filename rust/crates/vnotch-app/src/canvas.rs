@@ -60,6 +60,42 @@ mod tests {
     }
 
     #[test]
+    fn glass_control_keeps_backdrop_and_parent_opacity_during_hover() -> Result<()> {
+        let mut font = Font::new(120)?;
+        for opacity in [0.0, 0.43, 1.0] {
+            for fill in [[34, 34, 40], [58, 62, 72]] {
+                let base = image::Rgba([18, 32, 90, 255]);
+                let mut image = RgbaImage::from_pixel(80, 40, base);
+                let mut canvas = Canvas {
+                    target: Target {
+                        clip: Clip {
+                            left: 0,
+                            top: 0,
+                            right: 80,
+                            bottom: 40,
+                        },
+                        image: &mut image,
+                        origin: (0., 0.),
+                        scale: 1.25,
+                        opacity,
+                    },
+                    font: &mut font,
+                };
+                canvas.control_fill([4., 4., 52., 24.], 6., (fill, true));
+                assert_eq!(canvas.target.opacity.to_bits(), opacity.to_bits());
+                let center = image.get_pixel(40, 20);
+                assert_eq!(image.get_pixel(0, 0), &base);
+                if opacity == 0.0 {
+                    assert_eq!(center, &base);
+                } else {
+                    assert!(center[2] > base[2] && center[2] > fill[2]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn filled_spans_preserve_rounded_edges_opacity_and_clipping() -> Result<()> {
         let mut font = Font::new(120)?;
         for opacity in [0.0, 0.43, 1.0] {
@@ -714,6 +750,30 @@ mod tests {
         return_group_scratch(reused_again);
         Ok(())
     }
+
+    fn noisy_rgba(width: u32, height: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let r = u8::try_from((x * 17 + y * 31) % 256).unwrap_or(0);
+            let g = u8::try_from((x * 43 + y * 13 + 7) % 256).unwrap_or(0);
+            let b = u8::try_from((x * 29 + y * 53 + 19) % 256).unwrap_or(0);
+            let a = u8::try_from(128 + ((x * 7 + y * 11) % 128)).unwrap_or(255);
+            image::Rgba([r, g, b, a])
+        })
+    }
+
+    #[test]
+    fn lut_fill_matches_scalar_bit_for_bit() {
+        let base = noisy_rgba(320, 48);
+        for (color, weight) in [([255, 255, 255], 0.37), ([40, 140, 230], 0.62)] {
+            let mut fast = base.clone();
+            let mut scalar = base.clone();
+            BlendLut::new(color, weight).apply(fast.as_mut().as_chunks_mut::<4>().0);
+            for px in scalar.as_mut().as_chunks_mut::<4>().0 {
+                blend_pixel_unchecked(px, color, weight);
+            }
+            assert_eq!(fast, scalar, "BlendLut mismatch for {color:?} @ {weight}");
+        }
+    }
 }
 
 const ICON_SUBPIXELS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
@@ -767,6 +827,31 @@ fn sum_icon_samples(
     sum
 }
 
+type IconAxisSample = ([usize; 4], usize);
+
+fn icon_unrotated_row(
+    line: &mut [[u8; 4]],
+    (raw, stride, atlas_x): (&[u8], usize, usize),
+    (bounds_x, v_coords, col_cache): ((u32, u32), &[usize], Option<&[IconAxisSample]>),
+    (cx, inv_unit, ink, opacity): (f64, f64, Color, f64),
+) {
+    for (i, col) in (bounds_x.0..bounds_x.1).enumerate() {
+        let (u_coords, u_count) =
+            col_cache.map_or_else(|| icon_axis_samples(col, cx, inv_unit), |c| c[i]);
+        if u_count == 0 {
+            continue;
+        }
+        let sum = sum_icon_samples(raw, (stride, atlas_x), v_coords, &u_coords[..u_count]);
+        if sum > 0 {
+            blend_pixel_unchecked(
+                &mut line[col as usize],
+                ink,
+                f64::from(sum) / (16.0 * 255.0) * opacity,
+            );
+        }
+    }
+}
+
 fn icon_unrotated(
     target: &mut Target<'_>,
     (icons, index): (&image::GrayImage, u32),
@@ -779,28 +864,26 @@ fn icon_unrotated(
     let opacity = target.opacity;
     let dst_stride = target.image.width() as usize;
     let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
+    let span = (bounds.right - bounds.left) as usize;
+    let mut col_buf = [([0usize; 4], 0usize); 64];
+    let col_cache = (span <= col_buf.len()).then(|| {
+        for (i, col) in (bounds.left..bounds.right).enumerate() {
+            col_buf[i] = icon_axis_samples(col, cx, inv_unit);
+        }
+        &col_buf[..span]
+    });
     for row in bounds.top..bounds.bottom {
         let (v_coords, v_count) = icon_axis_samples(row, cy, inv_unit);
         if v_count == 0 {
             continue;
         }
         let line = &mut pixels[row as usize * dst_stride..][..dst_stride];
-        for col in bounds.left..bounds.right {
-            let (u_coords, u_count) = icon_axis_samples(col, cx, inv_unit);
-            let sum = sum_icon_samples(
-                raw,
-                (stride, atlas_x),
-                &v_coords[..v_count],
-                &u_coords[..u_count],
-            );
-            if sum > 0 {
-                blend_pixel_unchecked(
-                    &mut line[col as usize],
-                    ink,
-                    f64::from(sum) / (16.0 * 255.0) * opacity,
-                );
-            }
-        }
+        icon_unrotated_row(
+            line,
+            (raw, stride, atlas_x),
+            ((bounds.left, bounds.right), &v_coords[..v_count], col_cache),
+            (cx, inv_unit, ink, opacity),
+        );
     }
 }
 
@@ -1002,6 +1085,9 @@ impl Canvas<'_> {
                 .min(target.image.height());
         let solid = colors.0 == colors.1 && colors.1 == colors.2;
         let opacity = target.opacity;
+        let area = (last - first) as usize * rows.len();
+        let solid_lut =
+            (solid && opacity < 1.0 && area >= 256).then(|| BlendLut::new(colors.0, opacity));
         let stride = target.image.width() as usize;
         for row in rows {
             let py = f64::from(row) + 0.5;
@@ -1020,7 +1106,16 @@ impl Canvas<'_> {
             let inset = if dy <= 0.0 { 0.5 } else { r.max(0.5) };
             let start = ((left + inset).ceil() as u32).clamp(first, last);
             let end = ((right - inset) as u32).clamp(start, last);
-            target.fill_span(row, start..end, (color, (r + 0.5 - dy).clamp(0.0, 1.0)));
+            let span_cov = (r + 0.5 - dy).clamp(0.0, 1.0);
+            if span_cov >= 1.0
+                && let Some(lut) = &solid_lut
+            {
+                let offset = row as usize * stride;
+                let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
+                lut.apply(&mut pixels[offset + start as usize..offset + end as usize]);
+            } else {
+                target.fill_span(row, start..end, (color, span_cov));
+            }
             let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
             let line = &mut pixels[row as usize * stride..][..stride];
             for col in (first..start).chain(end..last) {
@@ -1049,6 +1144,51 @@ impl Canvas<'_> {
         let rim = rim_opacity.clamp(0.0, 1.0);
         for row in y0..y1 {
             paint_glass_row(target, row, (edges, [first, last], r), (base, rim));
+        }
+    }
+
+    pub fn control_fill(&mut self, rect: Rect, radius: f64, (color, glass): (Color, bool)) {
+        if !glass {
+            self.fill(rect, radius, color);
+            return;
+        }
+        // Recover an overlay from the control's appearance on the default black shell.
+        let peak = color[0].max(color[1]).max(color[2]);
+        if peak == 0 {
+            return;
+        }
+        let alpha = f64::from(peak) / 255.0;
+        let ink = color.map(|channel| byte(f64::from(channel) / alpha));
+        let saved = self.target.opacity;
+        self.target.opacity *= alpha;
+        self.fill(rect, radius, ink);
+        self.target.opacity = saved;
+    }
+
+    pub fn neutral_fill(&mut self, rect: Rect, radius: f64, (gray, glass): (u8, bool)) {
+        if glass {
+            // Match the original gray on black while letting the backdrop show through.
+            let saved = self.target.opacity;
+            self.target.opacity *= f64::from(gray) / 255.0;
+            self.fill(rect, radius, WHITE);
+            self.target.opacity = saved;
+        } else {
+            self.fill(rect, radius, [gray; 3]);
+        }
+    }
+
+    pub fn glass_control(&mut self, rect: Rect, radius: f64, (fill, border): (Color, Color)) {
+        self.control_fill(rect, radius, (fill, true));
+        let rim = border[0].max(border[1]).max(border[2]);
+        self.glass_box(rect, radius, (0., f64::from(rim) / 255.));
+    }
+
+    pub fn glass_outline(&mut self, rect: Rect, radius: f64, border: Color) {
+        if border[0] == border[1] && border[1] == border[2] {
+            self.glass_box(rect, radius, (0.0, f64::from(border[0]) / 255.0));
+        } else {
+            // Preserve the timer's edit and error accents without filling the field.
+            self.rounded_ring(rect, radius, (1.0, border));
         }
     }
 
@@ -1371,6 +1511,18 @@ fn paint_glass_box_interior(line: &mut [[u8; 4]], keep: f64, rim_ink: f64) {
     }
 }
 
+fn paint_glass_span(line: &mut [[u8; 4]], span_sdf: f64, scale: f64, (shade, rim): (f64, f64)) {
+    let span_outer = (0.5 - span_sdf).clamp(0.0, 1.0);
+    if span_outer > 0.0 {
+        let span_inner = (0.5 - (span_sdf + scale)).clamp(0.0, 1.0);
+        let dark = (span_outer * shade).clamp(0.0, 1.0);
+        let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
+        if dark > 0.0 || ring > 0.0 {
+            paint_glass_box_interior(line, (1.0 - dark) * (1.0 - ring), 255.0 * ring);
+        }
+    }
+}
+
 fn paint_glass_box_row(
     target: &mut Target<'_>,
     row: u32,
@@ -1391,18 +1543,12 @@ fn paint_glass_box_row(
     let stride = target.image.width() as usize;
     let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
     let line = &mut pixels[row as usize * stride..][..stride];
-    let span_sdf = dy - r;
-    let span_outer = (0.5 - span_sdf).clamp(0.0, 1.0);
-    if span_outer > 0.0 {
-        let span_inner = (0.5 - (span_sdf + scale)).clamp(0.0, 1.0);
-        let dark = (span_outer * shade).clamp(0.0, 1.0);
-        let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
-        paint_glass_box_interior(
-            &mut line[start as usize..end as usize],
-            (1.0 - dark) * (1.0 - ring),
-            255.0 * ring,
-        );
-    }
+    paint_glass_span(
+        &mut line[start as usize..end as usize],
+        dy - r,
+        scale,
+        (shade, rim),
+    );
     for col in (first..start).chain(end..last) {
         let sdf = rounded_sdf((f64::from(col) + 0.5, py), edges, r);
         let outer = (0.5 - sdf).clamp(0.0, 1.0);
@@ -2016,7 +2162,60 @@ fn blit_suby_dispatch(
     }
 }
 
+struct BlendLut {
+    channels: [[u8; 256]; 3],
+    mono: bool,
+}
+
+impl BlendLut {
+    fn channel_table(target: u8, weight: f64) -> [u8; 256] {
+        let c = f64::from(target);
+        std::array::from_fn(|v| {
+            let base = f64::from(u8::try_from(v).unwrap_or(255));
+            byte(base + (c - base) * weight)
+        })
+    }
+
+    fn new(color: Color, weight: f64) -> Self {
+        let mono = color[0] == color[1] && color[1] == color[2];
+        let red = Self::channel_table(color[0], weight);
+        let channels = if mono {
+            [red, [0; 256], [0; 256]]
+        } else {
+            [
+                red,
+                Self::channel_table(color[1], weight),
+                Self::channel_table(color[2], weight),
+            ]
+        };
+        Self { channels, mono }
+    }
+
+    fn apply(&self, line: &mut [[u8; 4]]) {
+        if self.mono {
+            let lut = &self.channels[0];
+            for pixel in line {
+                pixel[0] = lut[usize::from(pixel[0])];
+                pixel[1] = lut[usize::from(pixel[1])];
+                pixel[2] = lut[usize::from(pixel[2])];
+            }
+        } else {
+            let [r, g, b] = &self.channels;
+            for pixel in line {
+                pixel[0] = r[usize::from(pixel[0])];
+                pixel[1] = g[usize::from(pixel[1])];
+                pixel[2] = b[usize::from(pixel[2])];
+            }
+        }
+    }
+}
+
 fn fill_span_blended(line: &mut [[u8; 4]], color: Color, weight: f64) {
+    let mono = color[0] == color[1] && color[1] == color[2];
+    if (mono && line.len() >= 128) || (!mono && line.len() >= 256) {
+        BlendLut::new(color, weight).apply(line);
+        return;
+    }
     let flat = color.map(|v| byte(f64::from(v) * weight));
     let [c0, c1, c2] = color.map(f64::from);
     let mut last_in = [0_u8; 3];

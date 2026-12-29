@@ -4,6 +4,7 @@ use crate::Result;
 use crate::canvas::layout_count;
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -301,7 +302,7 @@ impl ChatPanel<'_> {
 
     fn paging(&mut self, chat: &Chat, y: f64) -> (f64, Option<f64>) {
         use Style::Paging;
-        let start = chat.offset + chat.visible_range().start;
+        let start = chat.display_offset() + chat.visible_range().start;
         let older = start > 0 && (chat.enabled || start > chat.offset);
         let latest = chat.page_end.is_some();
         if !older && !latest {
@@ -353,8 +354,8 @@ impl ChatPanel<'_> {
         let (mut y, top) = self.paging(chat, start);
         let last_idx = chat.messages.len().saturating_sub(1);
         for index in chat.visible_range() {
-            let message = &chat.messages[index];
-            let global = chat.offset + index;
+            let message = &chat.display_messages()[index];
+            let global = chat.display_offset() + index;
             if message.role == "user" {
                 y = self.prompt(&message.content, (font, scale), (global, y))?;
                 continue;
@@ -538,8 +539,11 @@ impl ChatPanel<'_> {
         end: f64,
     ) -> Result<(f64, Option<f64>)> {
         let (usage, quota) = self.usage(chat)?;
-        let refresh = (chat.provider == "DeepSeek" && !usage.is_empty())
-            .then_some(chat.balance_request.is_none());
+        let show_refresh = chat.provider == "DeepSeek"
+            && (!usage.is_empty()
+                || chat.deepseek_key == DeepSeekKeyState::Configured
+                || chat.status == "spotlight.ai.usage.failed");
+        let refresh = show_refresh.then_some(chat.balance_request.is_none());
         let (style, status) = self.footer_status(chat);
         // AiBottomActionRow reserves the stop button's space even while idle.
         let right = 639.;
@@ -1442,9 +1446,266 @@ pub enum Button {
     None,
 }
 enum HistoryReply {
-    Loaded(std::result::Result<Option<SpotlightSavedChat>, ()>),
-    Flushed(bool),
-    Page(std::result::Result<(usize, ChatPage), ()>),
+    Restored(Box<SpotlightSavedChat>),
+    Selected(Box<SpotlightSavedChat>, usize),
+    Copied(String),
+    Flushed,
+    Page(usize, ChatPage),
+    Failed,
+}
+
+enum HistoryCommand {
+    Restore(String, String),
+    Load(String, usize),
+    Copy(String, usize, String, std::sync::Weak<()>),
+    Save(Box<SpotlightSavedChat>, bool),
+    List(usize),
+    Delete(String, usize),
+    Release,
+}
+
+impl HistoryCommand {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep replies alongside history command variants"
+    )]
+    fn run(self, store: &ChatRepoActor) -> Result<Option<HistoryReply>> {
+        let result = match self {
+            Self::Restore(provider, model) => return restore_chat(store, &provider, &model),
+            Self::Load(id, before) => {
+                store.flush()?;
+                let end = if before == 0 {
+                    i32::MAX
+                } else {
+                    i32::try_from(before)?
+                };
+                let chat = store.load(&id, end, 32)?.ok_or("Missing chat page")?;
+                HistoryReply::Selected(Box::new(chat), before)
+            }
+            Self::Copy(id, before, tail, ticket) => {
+                return conversation_text(store, &id, (before, &tail), &ticket)
+                    .map(|text| text.map(HistoryReply::Copied));
+            }
+            Self::Save(chat, trim) => {
+                store.enqueue_save(*chat)?;
+                if !trim {
+                    return Ok(None);
+                }
+                store.flush()?;
+                HistoryReply::Flushed
+            }
+            Self::Delete(id, start) => {
+                store.flush()?;
+                store.delete(&id)?;
+                return Self::List(start).run(store);
+            }
+            Self::List(start) => {
+                let (offset, page) = load_history_page(store, start)?;
+                HistoryReply::Page(offset, page)
+            }
+            Self::Release => return Ok(None),
+        };
+        Ok(Some(result))
+    }
+}
+
+fn restore_chat(
+    store: &ChatRepoActor,
+    provider: &str,
+    model: &str,
+) -> Result<Option<HistoryReply>> {
+    let json = store.latest_json(provider, model)?;
+    if json.is_empty() {
+        return Ok(None);
+    }
+    let summary: ChatSummary = serde_json::from_str(&json)?;
+    let chat = store
+        .load(&summary.id, i32::MAX, 32)?
+        .ok_or("Missing recent chat")?;
+    Ok(Some(HistoryReply::Restored(Box::new(chat))))
+}
+
+fn conversation_text(
+    store: &ChatRepoActor,
+    id: &str,
+    (before, tail): (usize, &str),
+    ticket: &std::sync::Weak<()>,
+) -> Result<Option<String>> {
+    if ticket.strong_count() == 0 {
+        return Ok(None);
+    }
+    store.flush()?;
+    let mut text = String::new();
+    // The repository accepts an exclusive end, so read forward into one buffer.
+    for start in (0..before).step_by(100) {
+        if ticket.strong_count() == 0 {
+            return Ok(None);
+        }
+        let end = (start + 100).min(before);
+        let page = store
+            .load(id, i32::try_from(end)?, i32::try_from(end - start)?)?
+            .filter(|p| p.message_offset == start && p.messages.len() == end - start)
+            .ok_or("Spotlight conversation page unavailable")?;
+        if start > 0 {
+            text.push_str("\n\n");
+        }
+        append_messages(&mut text, &page.messages);
+    }
+    if ticket.strong_count() == 0 {
+        return Ok(None);
+    }
+    if before > 0 {
+        text.push_str("\n\n");
+    }
+    text.push_str(tail);
+    Ok(Some(text))
+}
+
+fn append_messages(out: &mut String, messages: &[SpotlightAiMessage]) {
+    for (index, message) in messages.iter().enumerate() {
+        if index != 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&message.content);
+    }
+}
+
+fn message_text(messages: &[SpotlightAiMessage]) -> String {
+    let mut text = String::new();
+    append_messages(&mut text, messages);
+    text
+}
+
+type HistoryInbox = VecDeque<(u64, HistoryCommand)>;
+
+fn queue_history(
+    inbox: &mut HistoryInbox,
+    revision: u64,
+    mut command: HistoryCommand,
+) -> Result<()> {
+    inbox.retain(|(_, cmd)| !matches!(cmd, HistoryCommand::Copy(_, _, _, ticket) if ticket.strong_count() == 0));
+    // A load, a delete, or a privacy transition is a write barrier.
+    if let HistoryCommand::Save(new, trim) = &mut command
+        && let Some((_, HistoryCommand::Save(old, old_trim))) = inbox.back()
+        && old.id == new.id
+        && old.message_offset == new.message_offset
+    {
+        *trim |= *old_trim;
+        inbox.pop_back();
+    }
+    if inbox.len() >= 32 {
+        return Err("Spotlight history queue full".into());
+    }
+    inbox.push_back((revision, command));
+    Ok(())
+}
+
+// Keep initialization and multi-page transactions ordered with saves. Only this
+// thread calls the blocking repository API, including during a privacy transition.
+struct HistoryWorker {
+    sender: crossbeam_channel::Sender<()>,
+    inbox: Arc<parking_lot::Mutex<HistoryInbox>>,
+    finished: crossbeam_channel::Receiver<bool>,
+}
+
+impl HistoryWorker {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep history channel setup with thread startup"
+    )]
+    fn start(
+        profile: PathBuf,
+        events: Arc<EventQueue<SpotlightEvent>>,
+        replies: Arc<EventQueue<(u64, HistoryReply)>>,
+    ) -> Result<Self> {
+        let (sender, wakes) = crossbeam_channel::bounded(1);
+        let inbox = Arc::new(parking_lot::Mutex::new(HistoryInbox::new()));
+        let commands = inbox.clone();
+        let (done, finished) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("Spotlight history".into())
+            .spawn(move || {
+                let mut store: Option<ChatRepoActor> = None;
+                let mut clean = true;
+                while wakes.recv().is_ok() {
+                    loop {
+                        let Some((revision, command)) = commands.lock().pop_front() else {
+                            break;
+                        };
+                        if matches!(command, HistoryCommand::Release) {
+                            clean &= finish_history(store.take());
+                            continue;
+                        }
+                        let saving = matches!(command, HistoryCommand::Save(..));
+                        let result = open_history(&mut store, &profile, &events)
+                            .and_then(|active| command.run(active));
+                        let reply = match result {
+                            Ok(Some(reply)) => reply,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                clean &= !saving;
+                                crate::media::report(format_args!(
+                                    "Spotlight history operation failed"
+                                ));
+                                HistoryReply::Failed
+                            }
+                        };
+                        if replies.push_latest((revision, reply)).is_err() {
+                            crate::media::report(format_args!(
+                                "Spotlight history reply unavailable"
+                            ));
+                        }
+                    }
+                }
+                clean &= finish_history(store);
+                let _ = done.send(clean);
+            })?;
+        Ok(Self {
+            sender,
+            inbox,
+            finished,
+        })
+    }
+
+    fn enqueue(&self, revision: u64, command: HistoryCommand) -> Result<()> {
+        let mut inbox = self.inbox.lock();
+        queue_history(&mut inbox, revision, command)?;
+        if let Err(crossbeam_channel::TrySendError::Disconnected(())) = self.sender.try_send(()) {
+            inbox.clear();
+            return Err("Spotlight history worker unavailable".into());
+        }
+        Ok(())
+    }
+
+    fn shutdown(self) -> Result<()> {
+        drop(self.sender);
+        if !self
+            .finished
+            .recv_timeout(std::time::Duration::from_secs(5))?
+        {
+            return Err("Spotlight history flush failed".into());
+        }
+        Ok(())
+    }
+}
+
+fn open_history<'a>(
+    store: &'a mut Option<ChatRepoActor>,
+    profile: &std::path::Path,
+    events: &Arc<EventQueue<SpotlightEvent>>,
+) -> Result<&'a ChatRepoActor> {
+    if let Some(active) = store {
+        return Ok(active);
+    }
+    Ok(store.insert(ChatRepoActor::open(
+        events,
+        &profile.join("spotlight-chats.enc.store").to_string_lossy(),
+        Some(&profile.join("spotlight-chats.enc").to_string_lossy()),
+    )?))
+}
+
+fn finish_history(store: Option<ChatRepoActor>) -> bool {
+    store.is_none_or(|store| store.flush().is_ok())
 }
 
 #[derive(Default)]
@@ -1529,26 +1790,63 @@ impl Drop for BalanceRequest {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeepSeekKeyState {
+    Missing,
+    Configured,
+}
+
+impl DeepSeekKeyState {
+    fn from_settings(settings: &NotchSettings) -> Self {
+        if config(settings, "DeepSeek").0.is_empty() {
+            Self::Missing
+        } else {
+            Self::Configured
+        }
+    }
+}
+
+const PRIVATE_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const PRIVATE_MESSAGE_LIMIT: usize = 512;
+
+fn json_storage(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::String(text) => text.capacity(),
+            Value::Array(values) => values.iter().map(json_storage).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| key.capacity() + json_storage(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
 pub struct Chat {
     queue: Arc<EventQueue<SpotlightEvent>>,
     event_buf: Vec<SpotlightEvent>,
     client: Option<Arc<SpotlightAiClient>>,
     balance_request: Option<BalanceRequest>,
     balance: Option<SharedStr>,
-    repo: Option<Arc<ChatRepoActor>>,
+    repo: Option<HistoryWorker>,
+    conversation_copy: Option<String>,
+    copy_ticket: Option<Arc<()>>,
+    older_page: Option<(usize, Vec<SpotlightAiMessage>)>,
     restored: Arc<EventQueue<(u64, HistoryReply)>>,
     initialized: bool,
     revision: u64,
     epoch: u64,
     laid_out_epoch: Option<u64>,
     preferred_provider: String,
+    deepseek_key: DeepSeekKeyState,
     profile: PathBuf,
     enabled: bool,
     current: Option<u64>,
     reveal: ReplyReveal,
     provider: String,
     model: String,
-    id: String,
+    pub(super) id: String,
     offset: usize,
     // Exclusive global end of the displayed 32-message page. None follows the tail.
     page_end: Option<usize>,
@@ -1564,6 +1862,10 @@ pub struct Chat {
     pending_error_fade: bool,
 }
 impl Chat {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Initialize the chat state in one struct literal"
+    )]
     pub fn new(hwnd: isize, wake: u32, profile: PathBuf, s: &NotchSettings) -> Self {
         Self {
             queue: Arc::new(EventQueue::new(512, hwnd, wake)),
@@ -1572,12 +1874,16 @@ impl Chat {
             balance_request: None,
             balance: None,
             repo: None,
-            restored: Arc::new(EventQueue::new(4, hwnd, wake)),
+            conversation_copy: None,
+            copy_ticket: None,
+            older_page: None,
+            restored: Arc::new(EventQueue::new(64, hwnd, wake)),
             initialized: false,
             revision: 0,
             epoch: 0,
             laid_out_epoch: None,
             preferred_provider: s.spotlight_ai_provider.clone(),
+            deepseek_key: DeepSeekKeyState::from_settings(s),
             profile,
             enabled: s.save_ai_chat_history,
             current: None,
@@ -1601,6 +1907,7 @@ impl Chat {
     }
     pub fn configure(&mut self, previous: &NotchSettings, s: &NotchSettings) -> Result<bool> {
         self.transcript = None;
+        self.deepseek_key = DeepSeekKeyState::from_settings(s);
         let history_changed = self.enabled != s.save_ai_chat_history;
         let default = &s.spotlight_ai_provider;
         let selection_changed = previous.spotlight_ai_provider != *default
@@ -1618,7 +1925,7 @@ impl Chat {
             self.use_preference(s);
             self.enabled = s.save_ai_chat_history;
             self.initialized = false;
-            self.repo = None;
+            self.release_private_history()?;
             return Ok(true);
         }
         let account_changed = config(previous, &self.provider) != config(s, &self.provider);
@@ -1635,6 +1942,16 @@ impl Chat {
         }
         Ok(false)
     }
+    fn release_private_history(&mut self) -> Result<()> {
+        self.conversation_copy = None;
+        if !self.enabled
+            && let Some(worker) = &self.repo
+        {
+            worker.enqueue(self.revision, HistoryCommand::Release)?;
+        }
+        Ok(())
+    }
+
     pub fn running(&self) -> bool {
         self.current.is_some()
     }
@@ -1670,14 +1987,39 @@ impl Chat {
         self.buttons.shrink_to_fit();
         self.event_buf.clear();
         self.event_buf.shrink_to_fit();
+        self.pending_arrivals.clear();
+        self.pending_arrivals.shrink_to_fit();
+        if !self.running() {
+            self.reveal.stamps.clear();
+            self.reveal.stamps.shrink_to_fit();
+            self.reveal.chunks.clear();
+            self.reveal.chunks.shrink_to_fit();
+            if self.balance_request.is_none() {
+                self.client = None;
+            }
+        }
         self.transcript = None;
         self.page = None;
+        if self.older_page.take().is_some() {
+            self.page_end = None;
+        }
         super::chat_view::clear_label_cache();
     }
 
     pub fn shrink_scratch(&mut self) {
         self.event_buf.clear();
         self.event_buf.shrink_to_fit();
+        self.pending_arrivals.clear();
+        self.pending_arrivals.shrink_to_fit();
+        if !self.running() {
+            self.reveal.stamps.clear();
+            self.reveal.stamps.shrink_to_fit();
+            self.reveal.chunks.clear();
+            self.reveal.chunks.shrink_to_fit();
+            if self.balance_request.is_none() {
+                self.client = None;
+            }
+        }
     }
 
     fn clear_meta(&mut self) {
@@ -1746,7 +2088,7 @@ impl Chat {
     // Keep the entire response available to history and Copy while the panel
     // reveals only the visible prefix. Offsets come from the core UTF-8 parser.
     fn display_content(&self, index: usize) -> &str {
-        let content = &self.messages[index].content;
+        let content = &self.display_messages()[index].content;
         if self.running() && index + 1 == self.messages.len() {
             content.get(..self.reveal.visible_bytes).unwrap_or(content)
         } else {
@@ -1888,7 +2230,7 @@ impl Chat {
         Ok(())
     }
     fn reset(&mut self) -> Result<()> {
-        self.revision = self.revision.wrapping_add(1);
+        self.invalidate_history_requests();
         self.epoch = self.epoch.wrapping_add(1);
         self.cancel_balance();
         self.balance = None;
@@ -1905,49 +2247,32 @@ impl Chat {
         super::chat_view::clear_label_cache();
         Ok(())
     }
-    fn store(&mut self) -> Result<&Arc<ChatRepoActor>> {
+    fn schedule(&mut self, command: HistoryCommand) -> Result<()> {
         if !self.enabled {
             return Err("Spotlight history disabled".into());
         }
-        if self.repo.is_none() {
-            self.repo = Some(Arc::new(ChatRepoActor::open(
-                &self.queue,
-                &self
-                    .profile
-                    .join("spotlight-chats.enc.store")
-                    .to_string_lossy(),
-                Some(&self.profile.join("spotlight-chats.enc").to_string_lossy()),
-            )?));
-        }
-        self.repo
-            .as_ref()
-            .ok_or_else(|| "Spotlight history unavailable".into())
+        let worker = match &self.repo {
+            Some(worker) => worker,
+            None => self.repo.insert(HistoryWorker::start(
+                self.profile.clone(),
+                self.queue.clone(),
+                self.restored.clone(),
+            )?),
+        };
+        worker.enqueue(self.revision, command)
     }
+
     pub fn restore_latest(&mut self) -> Result<()> {
-        if !self.enabled || self.initialized || !self.messages.is_empty() {
-            return Ok(());
+        if self.enabled && !self.initialized && self.messages.is_empty() {
+            self.schedule(HistoryCommand::Restore(
+                self.provider.clone(),
+                self.model.clone(),
+            ))?;
+            self.initialized = true;
         }
-        let store = Arc::clone(self.store()?);
-        let (provider, model) = (self.provider.clone(), self.model.clone());
-        let queue = self.restored.clone();
-        let revision = self.revision;
-        std::thread::Builder::new()
-            .name("Spotlight chat restore".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let load = || -> Result<Option<SpotlightSavedChat>> {
-                    let json = store.latest_json(&provider, &model)?;
-                    if json.is_empty() {
-                        return Ok(None);
-                    }
-                    let summary: ChatSummary = serde_json::from_str(&json)?;
-                    Ok(store.load(&summary.id, i32::MAX, 32)?)
-                };
-                let _ = queue.push((revision, HistoryReply::Loaded(load().map_err(|_| ()))));
-            })?;
-        self.initialized = true;
         Ok(())
     }
+
     fn can_restore(&self, revision: u64) -> bool {
         revision == self.revision
             && self.enabled
@@ -1958,32 +2283,37 @@ impl Chat {
 
     pub fn accept_restore(&mut self) -> bool {
         let mut events = Vec::new();
-        self.restored.drain_into(&mut events, 4);
+        self.restored.drain_into(&mut events, 64);
         let mut changed = false;
         for (revision, result) in events {
+            if revision != self.revision || !self.enabled {
+                continue;
+            }
             match result {
-                HistoryReply::Flushed(saved) => self.trim_persisted(revision, saved),
-                HistoryReply::Page(page_res) => {
-                    if revision == self.revision && self.enabled {
-                        match page_res {
-                            Ok(page) => self.page = Some(page),
-                            Err(()) => self.status = "spotlight.ai.saveError".into(),
-                        }
-                        self.transcript = None;
+                HistoryReply::Flushed => self.trim_persisted(revision, true),
+                HistoryReply::Page(start, page) => {
+                    self.page = Some((start, page));
+                    self.transcript = None;
+                    changed = true;
+                }
+                HistoryReply::Restored(chat) => {
+                    if self.can_restore(revision)
+                        && self.provider == chat.provider
+                        && self.model == chat.model
+                    {
+                        self.restore_messages(*chat);
                         changed = true;
                     }
                 }
-                HistoryReply::Loaded(loaded) if self.can_restore(revision) => match loaded {
-                    Ok(Some(chat))
-                        if self.provider == chat.provider && self.model == chat.model =>
-                    {
-                        self.restore_messages(chat);
-                        return true;
+                HistoryReply::Selected(chat, before) => {
+                    if self.apply_loaded(*chat, before).is_ok() {
+                        changed = true;
+                    } else {
+                        self.status = "spotlight.ai.saveError".into();
                     }
-                    Ok(_) => {}
-                    Err(()) => self.status = "spotlight.ai.saveError".into(),
-                },
-                HistoryReply::Loaded(_) => {}
+                }
+                HistoryReply::Copied(text) => self.conversation_copy = Some(text),
+                HistoryReply::Failed => self.status = "spotlight.ai.saveError".into(),
             }
         }
         changed
@@ -2018,34 +2348,44 @@ impl Chat {
         }
     }
 
-    fn persist_turn(&mut self) {
-        if self.save().is_err() {
-            self.status = "spotlight.ai.saveError".into();
-            return;
-        }
-        if self.messages.len() <= 64 || !self.enabled {
-            return;
-        }
-        // Wait for the encrypted writer off the UI thread. A newer turn or
-        // navigation invalidates this acknowledgement before it can trim a page.
-        let Some(store) = self.repo.clone() else {
-            return;
-        };
-        let queue = self.restored.clone();
-        let revision = self.revision;
-        if let Err(error) = std::thread::Builder::new()
-            .name("Spotlight chat flush".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let _ = queue.push((revision, HistoryReply::Flushed(store.flush().is_ok())));
+    fn private_bytes(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|msg| {
+                msg.content.capacity()
+                    + msg.role.capacity()
+                    + msg
+                        .gemini_parts
+                        .iter()
+                        .flatten()
+                        .map(json_storage)
+                        .sum::<usize>()
             })
-        {
-            crate::media::report(format_args!("Scheduling history flush: {error}"));
+            .sum()
+    }
+
+    fn private_full(&self, additional: usize) -> bool {
+        !self.enabled
+            && (self.messages.len() >= PRIVATE_MESSAGE_LIMIT
+                || self.private_bytes().saturating_add(additional) >= PRIVATE_BYTE_LIMIT)
+    }
+
+    fn persist_turn(&mut self) {
+        if self.private_full(0) {
+            self.status = static_text("spotlight.ai.privateLimitError");
+            self.reveal = ReplyReveal::default();
+            return;
+        }
+        if self.save_snapshot(self.messages.len() > 64).is_err() {
             self.status = "spotlight.ai.saveError".into();
         }
     }
 
     pub fn save(&mut self) -> Result<()> {
+        self.save_snapshot(false)
+    }
+
+    fn save_snapshot(&mut self, trim: bool) -> Result<()> {
         if !self.enabled || self.messages.is_empty() {
             return Ok(());
         }
@@ -2066,30 +2406,17 @@ impl Chat {
             message_offset: self.offset,
             total_messages: self.offset + self.messages.len(),
         };
-        let data = serde_json::to_string(&chat)?;
-        if !self.store()?.enqueue_save_json(&data)? {
-            self.store()?.save_json(&data)?;
-        }
-        Ok(())
+        self.schedule(HistoryCommand::Save(Box::new(chat), trim))
     }
+
     pub fn request_history(&mut self, start: usize) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.invalidate_history_requests();
         self.cancel()?;
         self.save()?;
-        let store = Arc::clone(self.store()?);
-        let queue = self.restored.clone();
-        let revision = self.revision;
-        std::thread::Builder::new()
-            .name("Spotlight history page".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let res = load_history_page(&store, start).map_err(|_| ());
-                let _ = queue.push((revision, HistoryReply::Page(res)));
-            })?;
-        Ok(())
+        self.schedule(HistoryCommand::List(start))
     }
 
     pub fn request_delete(&mut self, id: &str) -> Result<()> {
@@ -2098,50 +2425,49 @@ impl Chat {
         }
         let start = self.page.as_ref().map_or(0, |(offset, _)| *offset);
         if self.id == id {
-            self.epoch = self.epoch.wrapping_add(1);
             self.cancel()?;
+        }
+        self.invalidate_history_requests();
+        self.schedule(HistoryCommand::Delete(id.to_owned(), start))?;
+        if self.id == id {
+            self.epoch = self.epoch.wrapping_add(1);
             self.messages.clear();
             self.id.clear();
             self.draft.clear();
             self.latest();
             self.offset = 0;
         }
-        self.revision = self.revision.wrapping_add(1);
-        let store = Arc::clone(self.store()?);
-        let queue = self.restored.clone();
-        let revision = self.revision;
-        let target_id = id.to_owned();
-        std::thread::Builder::new()
-            .name("Spotlight history delete".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let work = || -> Result<(usize, ChatPage)> {
-                    store.flush()?;
-                    store.delete(&target_id)?;
-                    load_history_page(&store, start)
-                };
-                let _ = queue.push((revision, HistoryReply::Page(work().map_err(|_| ()))));
-            })?;
         Ok(())
     }
 
-    #[cfg(test)]
-    pub fn history(&mut self, start: usize) -> Result<()> {
-        if self.enabled {
-            self.revision = self.revision.wrapping_add(1);
-            self.cancel()?;
-            self.save()?;
-            let store = Arc::clone(self.store()?);
-            self.page = Some(load_history_page(&store, start)?);
-        }
-        Ok(())
+    pub fn invalidate_history_requests(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.copy_ticket = None;
+        self.conversation_copy = None;
     }
+
     pub fn close_history(&mut self) {
+        self.invalidate_history_requests();
         self.page = None;
         self.latest();
     }
 
+    fn display_offset(&self) -> usize {
+        self.older_page
+            .as_ref()
+            .map_or(self.offset, |(offset, _)| *offset)
+    }
+
+    fn display_messages(&self) -> &[SpotlightAiMessage] {
+        self.older_page
+            .as_ref()
+            .map_or(&self.messages, |(_, page)| page)
+    }
+
     fn visible_range(&self) -> std::ops::Range<usize> {
+        if let Some((_, page)) = &self.older_page {
+            return 0..page.len();
+        }
         let count = self.messages.len();
         let end = self.page_end.map_or(count, |global| {
             global.saturating_sub(self.offset).min(count)
@@ -2150,114 +2476,101 @@ impl Chat {
     }
 
     pub fn latest(&mut self) {
+        if self.older_page.is_some() {
+            self.invalidate_history_requests();
+        }
+        self.older_page = None;
         self.page_end = None;
         self.transcript = None;
     }
 
     pub fn older(&mut self, before: usize) -> Result<()> {
-        if self.running() || before == 0 || before != self.offset + self.visible_range().start {
+        if self.running()
+            || before == 0
+            || before != self.display_offset() + self.visible_range().start
+        {
             return Ok(());
         }
-        if before == self.offset {
+        if before == self.display_offset() {
             if !self.enabled {
                 return Ok(());
             }
-            let id = self.id.clone();
-            self.store()?.flush()?;
-            self.load(&id, i32::try_from(before)?)?;
-            if before == self.offset {
-                return Err("Spotlight conversation page unavailable".into());
-            }
+            return self.request_load(&self.id.clone(), before);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.invalidate_history_requests();
         self.page_end = Some(before);
         Ok(())
     }
     pub fn message_content(&self, global: usize) -> Option<&str> {
-        let message = self.messages.get(global.checked_sub(self.offset)?)?;
+        let message = if global < self.offset {
+            let (offset, page) = self.older_page.as_ref()?;
+            page.get(global.checked_sub(*offset)?)?
+        } else {
+            self.messages.get(global - self.offset)?
+        };
         (message.role == "assistant" && !message.content.is_empty()).then_some(&message.content)
     }
 
-    pub fn conversation(&mut self) -> Result<String> {
-        let mut before = self.offset;
-        let mut parts = vec![
-            self.messages
-                .iter()
-                .map(|m| m.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        ];
-        if before > 0 {
-            let id = self.id.clone();
-            let store = self.store()?;
-            store.flush()?;
-            while before > 0 {
-                let page = store
-                    .load(&id, i32::try_from(before)?, 100)?
-                    .filter(|p| {
-                        p.message_offset < before && p.message_offset + p.messages.len() == before
-                    })
-                    .ok_or("Spotlight conversation page unavailable")?;
-                before = page.message_offset;
-                parts.push(
-                    page.messages
-                        .iter()
-                        .map(|m| m.content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                );
-            }
+    pub fn request_conversation(&mut self) -> Result<Option<String>> {
+        let tail = message_text(&self.messages);
+        if self.offset == 0 {
+            return Ok(Some(tail));
         }
-        parts.reverse();
-        Ok(parts.join("\n\n"))
+        self.invalidate_history_requests();
+        let ticket = Arc::new(());
+        self.copy_ticket = Some(ticket.clone());
+        self.schedule(HistoryCommand::Copy(
+            self.id.clone(),
+            self.offset,
+            tail,
+            Arc::downgrade(&ticket),
+        ))?;
+        Ok(None)
     }
-    pub fn load(&mut self, id: &str, before: i32) -> Result<()> {
-        self.revision = self.revision.wrapping_add(1);
+
+    pub fn viewing_history(&self) -> bool {
+        self.page.is_some()
+    }
+
+    pub fn take_conversation(&mut self) -> Option<String> {
+        self.conversation_copy.take()
+    }
+
+    pub fn request_load(&mut self, id: &str, before: usize) -> Result<()> {
         self.cancel()?;
-        let end = if before == 0 { i32::MAX } else { before };
-        if let Some(mut chat) = self.store()?.load(id, end, 32)? {
-            // The repository replaces the tail starting at message_offset. Keep
-            // newer messages when expanding history so a later save is lossless.
-            if before > 0 {
-                if self.id != id || self.offset != chat.message_offset + chat.messages.len() {
-                    return Err("Spotlight conversation changed during paging".into());
-                }
-                chat.messages.append(&mut self.messages);
-                self.messages = chat.messages;
-                self.offset = chat.message_offset;
-                return Ok(());
+        self.invalidate_history_requests();
+        self.schedule(HistoryCommand::Load(id.to_owned(), before))
+    }
+
+    fn apply_loaded(&mut self, chat: SpotlightSavedChat, before: usize) -> Result<()> {
+        if before > 0 {
+            if self.id != chat.id
+                || self.display_offset() != before
+                || chat.messages.is_empty()
+                || chat.message_offset + chat.messages.len() != before
+            {
+                return Err("Spotlight conversation changed during paging".into());
             }
-            if self.provider != chat.provider || self.model != chat.model {
-                self.cancel_balance();
-                self.balance = None;
-                self.usage = None;
-            }
-            self.provider.clone_from(&chat.provider);
-            self.model.clone_from(&chat.model);
-            self.draft.clear();
-            self.restore_messages(chat);
-            self.page = None;
-            self.status = static_text("");
-            self.clear_meta();
+            self.older_page = Some((chat.message_offset, chat.messages));
+            self.page_end = Some(before);
+            self.transcript = None;
+            return Ok(());
         }
+        if self.provider != chat.provider || self.model != chat.model {
+            self.cancel_balance();
+            self.balance = None;
+            self.usage = None;
+        }
+        self.provider.clone_from(&chat.provider);
+        self.model.clone_from(&chat.model);
+        self.draft.clear();
+        self.restore_messages(chat);
+        self.page = None;
+        self.status = static_text("");
+        self.clear_meta();
         Ok(())
     }
-    #[cfg(test)]
-    pub fn delete(&mut self, id: &str) -> Result<()> {
-        let start = self.page.as_ref().map_or(0, |(offset, _)| *offset);
-        if self.id == id {
-            self.epoch = self.epoch.wrapping_add(1);
-            self.cancel()?;
-            self.messages.clear();
-            self.id.clear();
-            self.draft.clear();
-            self.latest();
-            self.offset = 0;
-        }
-        self.store()?.flush()?;
-        self.store()?.delete(id)?;
-        self.history(start)
-    }
+
     pub fn cancel(&mut self) -> Result<()> {
         if self.reveal.completed.is_some() {
             return self.advance_reply(0., 0, true);
@@ -2289,7 +2602,7 @@ impl Chat {
     }
 
     fn start_reply(&mut self, id: u64, prompt: SpotlightAiMessage) {
-        self.revision = self.revision.wrapping_add(1);
+        self.invalidate_history_requests();
         self.current = Some(id);
         self.reveal = ReplyReveal::default();
         self.meta = TurnMeta {
@@ -2344,6 +2657,12 @@ impl Chat {
         if self.running() || text.trim().is_empty() {
             return Ok(false);
         }
+        if !self.enabled
+            && (self.messages.len() + 2 > PRIVATE_MESSAGE_LIMIT
+                || self.private_full(text.trim().len()))
+        {
+            return Ok(self.reject_send("spotlight.ai.privateLimitError", true));
+        }
         if !online(s) {
             return Ok(self.reject_send("spotlight.ai.privacyBlocked", false));
         }
@@ -2360,8 +2679,12 @@ impl Chat {
         }
         let prompt = SpotlightAiMessage::new("user", text.trim());
         let json = self.request(key, &prompt);
-        let Ok(id) = self.client()?.start_stream(&json) else {
-            return Ok(self.reject_send("spotlight.ai.requestError", true));
+        let id = match self.client()?.start_stream(&json) {
+            Ok(id) => id,
+            Err(vnotch_core::VnCoreError::Unauthorized(_)) => {
+                return Ok(self.reject_send("spotlight.ai.authError", true));
+            }
+            Err(_) => return Ok(self.reject_send("spotlight.ai.requestError", true)),
         };
         self.start_reply(id, prompt);
         Ok(true)
@@ -2399,7 +2722,7 @@ impl Chat {
                 self.status = static_text("spotlight.ai.streaming");
             }
             AiStreamGeminiParts { request_id, parts } if request_id == id => {
-                last.gemini_parts = Some(parts);
+                append_gemini_parts(&mut last.gemini_parts, parts);
             }
             AiStreamCompleted { request_id, usage } if request_id == id => {
                 self.reveal.completed = Some(usage);
@@ -2428,16 +2751,23 @@ impl Chat {
             }
         }
         self.event_buf = batch;
+        // Keep the received text and stop further growth, including a single long stream.
+        if !self.enabled && self.running() && self.private_bytes() >= PRIVATE_BYTE_LIMIT {
+            if let Err(error) = self.cancel() {
+                crate::media::report(format_args!("Stopping private stream: {error}"));
+            }
+            self.status = static_text("spotlight.ai.privateLimitError");
+        }
     }
 
     fn transcript_key(&self, loc: &LocaleService, scale: f64) -> Option<TranscriptKey> {
         (self.page.is_some() || !self.messages.is_empty()).then(|| TranscriptKey {
             revision: self.revision,
             history: self.page.is_some(),
-            offset: self.offset,
-            count: self.messages.len(),
+            offset: self.display_offset(),
+            count: self.display_messages().len(),
             visible: self
-                .messages
+                .display_messages()
                 .len()
                 .checked_sub(1)
                 .map_or(0, |last| self.display_content(last).len()),
@@ -2574,11 +2904,12 @@ impl Chat {
         self.cancel_balance();
         self.restored.set_target_hwnd(0);
         self.queue.set_target_hwnd(0);
-        self.cancel()?;
-        self.save()?;
-        if let Some(store) = &self.repo {
-            store.flush()?;
+        self.copy_ticket = None;
+        let saved = self.cancel().and_then(|()| self.save());
+        if let Some(worker) = self.repo.take() {
+            worker.shutdown()?;
         }
+        saved?;
         Ok(())
     }
 }
@@ -2598,6 +2929,92 @@ fn load_history_page(store: &ChatRepoActor, start: usize) -> Result<(usize, Chat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_stream_keeps_received_text_and_releases_stream_chunks_at_limit() {
+        let settings = NotchSettings {
+            save_ai_chat_history: false,
+            ..Default::default()
+        };
+        let mut chat = Chat::new(0, 0, PathBuf::new(), &settings);
+        chat.start_reply(7, SpotlightAiMessage::new("user", "question"));
+        chat.messages.last_mut().unwrap().content = "x".repeat(PRIVATE_BYTE_LIMIT);
+        chat.drain();
+        assert!(!chat.running());
+        assert_eq!(
+            chat.messages.last().unwrap().content.len(),
+            PRIVATE_BYTE_LIMIT
+        );
+        assert!(chat.reveal.chunks.is_empty());
+        assert_eq!(chat.status, "spotlight.ai.privateLimitError");
+    }
+
+    #[test]
+    fn private_limit_preserves_messages_and_draft_until_new_chat() -> Result<()> {
+        let settings = NotchSettings {
+            save_ai_chat_history: false,
+            ..Default::default()
+        };
+        let mut chat = Chat::new(0, 0, PathBuf::new(), &settings);
+        chat.messages = vec![SpotlightAiMessage::new("assistant", "kept"); PRIVATE_MESSAGE_LIMIT];
+        chat.draft = "next".into();
+        assert!(!chat.send(&settings, "next")?);
+        assert_eq!(chat.status, "spotlight.ai.privateLimitError");
+        assert_eq!(chat.messages.len(), PRIVATE_MESSAGE_LIMIT);
+        assert_eq!(chat.draft, "next");
+        assert!(chat.repo.is_none());
+        chat.messages = vec![SpotlightAiMessage::new(
+            "assistant",
+            "x".repeat(PRIVATE_BYTE_LIMIT),
+        )];
+        assert!(chat.private_full(0));
+        chat.new_chat(&settings)?;
+        assert!(!chat.private_full(0));
+        Ok(())
+    }
+
+    #[test]
+    fn history_saves_coalesce_without_skipping_flush_or_crossing_reads() -> Result<()> {
+        let mut pending = std::collections::VecDeque::new();
+        let save = |trim| {
+            HistoryCommand::Save(
+                Box::new(SpotlightSavedChat {
+                    id: "a".into(),
+                    provider: String::new(),
+                    model: String::new(),
+                    draft: String::new(),
+                    updated_utc_ticks: 0,
+                    messages: Vec::new(),
+                    message_offset: 0,
+                    total_messages: 0,
+                }),
+                trim,
+            )
+        };
+        queue_history(&mut pending, 1, save(true))?;
+        queue_history(&mut pending, 2, save(false))?;
+        assert!(matches!(
+            pending.front(),
+            Some((2, HistoryCommand::Save(_, true)))
+        ));
+        queue_history(&mut pending, 3, HistoryCommand::List(0))?;
+        queue_history(&mut pending, 4, save(false))?;
+        assert_eq!(pending.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn copied_pages_preserve_unicode_and_empty_messages() {
+        let mut text = String::new();
+        append_messages(
+            &mut text,
+            &[
+                SpotlightAiMessage::new("user", "🌱"),
+                SpotlightAiMessage::new("assistant", ""),
+            ],
+        );
+        assert_eq!(text, "🌱\n\n");
+    }
 
     #[test]
     fn stop_remains_interactive_when_scrolled_away_from_the_stream() -> Result<()> {
@@ -3233,6 +3650,27 @@ mod tests {
         Ok(())
     }
 
+    fn wait_history(chat: &mut Chat) {
+        assert!(
+            chat.restored
+                .wait_non_empty(std::time::Duration::from_secs(5))
+        );
+        chat.accept_restore();
+        assert_ne!(chat.status, "spotlight.ai.saveError");
+    }
+
+    #[test]
+    fn stale_conversation_copy_is_discarded_after_navigation() -> Result<()> {
+        let mut chat = Chat::new(0, 0, PathBuf::new(), &NotchSettings::default());
+        chat.enabled = true;
+        chat.restored
+            .push((chat.revision, HistoryReply::Copied("old chat".into())))?;
+        chat.close_history();
+        chat.accept_restore();
+        assert!(chat.take_conversation().is_none());
+        Ok(())
+    }
+
     #[test]
     fn encrypted_history_keeps_tail_when_loading_older_messages() -> Result<()> {
         let profile = std::env::temp_dir().join(format!(
@@ -3273,7 +3711,8 @@ mod tests {
         assert_eq!(chat.id, id);
         assert_eq!(chat.messages.len(), 32);
         assert_eq!(chat.draft, "thử nghiệm");
-        chat.history(0)?;
+        chat.request_history(0)?;
+        wait_history(&mut chat);
         assert_eq!(chat.page.as_ref().unwrap().1.total_count, 1);
         let mut view = super::super::view::View::new(120, "vi")?;
         let mut panel = Model {
@@ -3297,34 +3736,48 @@ mod tests {
             },
             0.,
         )?;
-        chat.load(&id, 0)?;
+        chat.request_load(&id, 0)?;
+        wait_history(&mut chat);
         assert_eq!((chat.offset, chat.messages.len()), (38, 32));
-        let text = chat.conversation()?;
+        assert!(chat.request_conversation()?.is_none());
+        wait_history(&mut chat);
+        let text = chat.take_conversation().ok_or("no copy result")?;
         assert_eq!(text.split("\n\n").count(), 70);
         assert!(text.starts_with("fixture 0\n\n"));
         assert!(text.ends_with("fixture 69"));
         assert_eq!(chat.draft, "thử nghiệm");
         chat.older(38)?;
-        assert_eq!((chat.offset, chat.messages.len()), (6, 64));
+        wait_history(&mut chat);
+        assert_eq!((chat.offset, chat.messages.len()), (38, 32));
+        assert_eq!(chat.display_offset(), 6);
         assert_eq!(chat.visible_range(), 0..32);
         chat.older(6)?;
-        assert_eq!(chat.messages.len(), 70);
+        wait_history(&mut chat);
+        assert_eq!(chat.messages.len(), 32);
         assert_eq!(chat.visible_range(), 0..6);
+        assert_eq!(chat.message_content(1), Some("fixture 1"));
+        assert_eq!(chat.message_content(69), Some("fixture 69"));
         chat.latest();
-        assert_eq!(chat.visible_range(), 38..70);
+        assert!(chat.older_page.is_none());
+        assert_eq!(chat.visible_range(), 0..32);
         chat.save()?;
-        chat.store()?.flush()?;
-        chat.load(&id, 0)?;
+
+        chat.request_load(&id, 0)?;
+        wait_history(&mut chat);
         assert_eq!(chat.messages.last().unwrap().content, "fixture 69");
-        assert_eq!(chat.conversation()?, text);
+        assert!(chat.request_conversation()?.is_none());
+        wait_history(&mut chat);
+        assert_eq!(chat.take_conversation().as_ref(), Some(&text));
         chat.messages
             .push(SpotlightAiMessage::new("user", "pending 🌱"));
         chat.save()?;
-        chat.store()?.flush()?;
-        chat.load(&id, 0)?;
+
+        chat.request_load(&id, 0)?;
+        wait_history(&mut chat);
         assert_eq!(chat.draft, "pending 🌱");
         assert_eq!(chat.messages.last().unwrap().content, "fixture 69");
-        chat.delete(&id)?;
+        chat.request_delete(&id)?;
+        wait_history(&mut chat);
         assert_eq!(chat.page.as_ref().unwrap().1.total_count, 0);
         chat.shutdown()?;
         drop(chat);
@@ -3665,5 +4118,107 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].as_ptr(), chat.reveal.chunks[0].as_ptr());
         assert_eq!(chunks[1].as_ptr(), chat.reveal.chunks[1].as_ptr());
+    }
+
+    #[test]
+    fn gemini_sse_parts_accumulate_and_preserve_thought_signatures() {
+        let s = NotchSettings {
+            spotlight_ai_provider: "Gemini".into(),
+            save_ai_chat_history: false,
+            ..Default::default()
+        };
+        let mut chat = Chat::new(0, 0, PathBuf::new(), &s);
+        chat.start_reply(5, SpotlightAiMessage::new("user", "hi"));
+        chat.stream(SpotlightEvent::AiStreamGeminiParts {
+            request_id: 5,
+            parts: vec![serde_json::json!({"text": "plan ", "thought": true})],
+        });
+        chat.stream(SpotlightEvent::AiStreamGeminiParts {
+            request_id: 5,
+            parts: vec![
+                serde_json::json!({"text": "done", "thought": true}),
+                serde_json::json!({"text": "sig", "thought": true, "thoughtSignature": "abc123"}),
+            ],
+        });
+        chat.stream(SpotlightEvent::AiStreamGeminiParts {
+            request_id: 5,
+            parts: vec![serde_json::json!({"text": "Hello "})],
+        });
+        chat.stream(SpotlightEvent::AiStreamGeminiParts {
+            request_id: 5,
+            parts: vec![serde_json::json!({"text": "world!"})],
+        });
+        let parts = chat.messages.last().unwrap().gemini_parts.as_ref().unwrap();
+        assert_eq!(
+            parts,
+            &vec![
+                serde_json::json!({"text": "plan done", "thought": true}),
+                serde_json::json!({"text": "sig", "thought": true, "thoughtSignature": "abc123"}),
+                serde_json::json!({"text": "Hello world!"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn deepseek_refresh_button_visible_when_configured_or_after_failure_and_bad_key_reports_auth()
+    -> Result<()> {
+        let s = NotchSettings {
+            spotlight_ai_provider: "DeepSeek".into(),
+            spotlight_deep_seek_api_key: Some("bad key with space".into()),
+            spotlight_deep_seek_model: "deepseek-chat".into(),
+            enable_local_only_mode: false,
+            allow_online_ai: true,
+            save_ai_chat_history: false,
+            ..Default::default()
+        };
+        let mut chat = Chat::new(0, 0, PathBuf::new(), &s);
+        let mut view = super::super::view::View::new(120, "en")?;
+        let mut model = Model::default();
+        chat.panel(&mut model, &view.loc, (&mut view.font, view.scale))?;
+        assert!(chat.buttons.contains(&Button::RefreshBalance));
+
+        assert!(!chat.send(&s, "hello")?);
+        assert_eq!(chat.status, "spotlight.ai.authError");
+
+        let empty_key = NotchSettings {
+            spotlight_ai_provider: "DeepSeek".into(),
+            save_ai_chat_history: false,
+            ..Default::default()
+        };
+        let mut failed_chat = Chat::new(0, 0, PathBuf::new(), &empty_key);
+        failed_chat.status = static_text("spotlight.ai.usage.failed");
+        failed_chat.panel(&mut model, &view.loc, (&mut view.font, view.scale))?;
+        assert!(failed_chat.buttons.contains(&Button::RefreshBalance));
+        Ok(())
+    }
+}
+
+fn plain_text_part(part: &serde_json::Value) -> Option<(bool, &str)> {
+    let obj = part.as_object()?;
+    let text = obj.get("text")?.as_str()?;
+    if obj.len() == 1 {
+        Some((false, text))
+    } else if obj.len() == 2 && obj.get("thought") == Some(&serde_json::Value::Bool(true)) {
+        Some((true, text))
+    } else {
+        None
+    }
+}
+
+fn append_gemini_parts(
+    target: &mut Option<Vec<serde_json::Value>>,
+    incoming: Vec<serde_json::Value>,
+) {
+    let dest = target.get_or_insert_with(Vec::new);
+    for part in incoming {
+        if let Some((thought, text)) = plain_text_part(&part)
+            && let Some(prev) = dest.last_mut()
+            && plain_text_part(prev).is_some_and(|(prev_thought, _)| prev_thought == thought)
+            && let Some(serde_json::Value::String(prev_text)) = prev.get_mut("text")
+        {
+            prev_text.push_str(text);
+            continue;
+        }
+        dest.push(part);
     }
 }

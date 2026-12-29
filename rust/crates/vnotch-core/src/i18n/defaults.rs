@@ -27,6 +27,11 @@ pub(crate) struct EmbeddedLocaleEntry {
 include!(concat!(env!("OUT_DIR"), "/embedded_locales.rs"));
 
 #[inline]
+pub(crate) const fn embedded_key_count() -> usize {
+    EMBEDDED_KEY_ENDS.len()
+}
+
+#[inline]
 pub(crate) fn embedded_key(index: usize) -> Option<&'static str> {
     let end = *EMBEDDED_KEY_ENDS.get(index)? as usize;
     let start = if index == 0 {

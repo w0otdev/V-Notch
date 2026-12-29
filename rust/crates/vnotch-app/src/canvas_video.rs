@@ -28,6 +28,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn large_seam_heads_stay_within_budget_and_match_playback_size() {
+        let mut seam = LoopSeam::default();
+        let frame = RgbaImage::new(1024, 1024);
+        for _ in 0..LOOP_CACHE_LIMIT {
+            seam.record_head(Duration::ZERO, &frame);
+        }
+        assert!(
+            seam.head
+                .iter()
+                .map(|(_, img)| img.as_raw().len())
+                .sum::<usize>()
+                <= LOOP_CACHE_BYTES
+        );
+        seam.duration = Some(Duration::from_secs(1));
+        assert_eq!(
+            seam.apply(Duration::from_millis(950), frame).dimensions(),
+            (1024, 1024)
+        );
+    }
+
+    #[test]
     fn canvas_rejects_untrusted_sources_before_spawning_a_worker() {
         assert!(Stream::start("https://example.org/cover.mp4", 0).is_err());
     }
@@ -122,6 +143,7 @@ mod tests {
 
 const LOOP_SEAM_MS: u64 = 220;
 const LOOP_CACHE_LIMIT: usize = 16;
+const LOOP_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 fn cubic_in_out(t: f64) -> f64 {
     let u = t.clamp(0.0, 1.0);
@@ -554,7 +576,13 @@ impl LoopSeam {
             && delay <= Duration::from_millis(LOOP_SEAM_MS)
             && self.head.len() < LOOP_CACHE_LIMIT
         {
-            self.head.push((delay, frame.clone()));
+            let cached = if frame.as_raw().len() <= LOOP_CACHE_BYTES / LOOP_CACHE_LIMIT {
+                frame.clone()
+            } else {
+                // The decoder crops the Canvas video to a square before caching.
+                image::imageops::thumbnail(frame, 512, 512)
+            };
+            self.head.push((delay, cached));
         }
     }
 
@@ -577,6 +605,15 @@ impl LoopSeam {
             .min_by_key(|(at, _)| at.abs_diff(elapsed))
             .map(|(_, img)| img);
         match head {
+            Some(target) if target.dimensions() != frame.dimensions() => {
+                let scaled = image::imageops::resize(
+                    target,
+                    frame.width(),
+                    frame.height(),
+                    image::imageops::FilterType::Triangle,
+                );
+                crossfade_frames(&frame, &scaled, t)
+            }
             Some(target) => crossfade_frames(&frame, target, t),
             None => frame,
         }
