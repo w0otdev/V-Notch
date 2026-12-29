@@ -38,7 +38,7 @@ jobs:
         id: reuse-cache
         if: steps.reuse-key.outputs.enabled == 'true'
         continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.reuse-key.outputs.paths }}
           key: ${{ steps.reuse-key.outputs.key }}
@@ -71,7 +71,7 @@ jobs:
       - name: Restore Rust build cache
         if: steps.reuse.outputs.hit != 'true'
         id: rust-build-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index

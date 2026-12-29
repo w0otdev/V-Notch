@@ -94,7 +94,7 @@ jobs:
         id: reuse-cache
         if: steps.reuse-key.outputs.enabled == 'true'
         continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.reuse-key.outputs.paths }}
           key: ${{ steps.reuse-key.outputs.key }}
@@ -147,7 +147,7 @@ jobs:
       - name: Restore C++ chunk build cache
         if: steps.reuse.outputs.hit != 'true'
         id: cpp-build-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             artifacts/chunk-tests
@@ -196,7 +196,7 @@ jobs:
       - name: Restore Rust build cache
         if: steps.reuse.outputs.hit != 'true'
         id: rust-build-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry/index
@@ -212,7 +212,7 @@ jobs:
       - name: Restore cargo-audit and cargo-deny archives
         if: steps.reuse.outputs.hit != 'true'
         id: cargo-audit-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/cargo-tools-cache
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ env.CARGO_AUDIT_SHA256 }}-deny-${{ env.CARGO_DENY_VERSION }}-${{ env.CARGO_DENY_SHA256 }}-v1
@@ -385,7 +385,7 @@ jobs:
         id: reuse-cache
         if: steps.reuse-key.outputs.enabled == 'true'
         continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.reuse-key.outputs.paths }}
           key: ${{ steps.reuse-key.outputs.key }}
@@ -415,7 +415,7 @@ jobs:
 
       - name: Restore cargo-audit and cargo-deny archives
         if: steps.reuse.outputs.hit != 'true'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/cargo-tools-cache
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ env.CARGO_AUDIT_SHA256 }}-deny-${{ env.CARGO_DENY_VERSION }}-${{ env.CARGO_DENY_SHA256 }}-v1
@@ -464,7 +464,7 @@ jobs:
       - name: Restore ML runtime, translation runtime & NSIS cache
         if: steps.reuse.outputs.hit != 'true'
         id: packaging-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             .cache/ml-runtime
