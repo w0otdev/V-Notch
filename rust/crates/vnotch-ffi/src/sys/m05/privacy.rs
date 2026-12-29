@@ -976,7 +976,11 @@ impl PrivacyPollScratch {
         self.seen_ffmpeg_pids.clear();
     }
 
-    fn eval_ffmpeg_pid(&mut self, pid: u32, probe: impl FnOnce(&mut Vec<u8>, &mut Vec<u16>) -> bool) -> bool {
+    fn eval_ffmpeg_pid(
+        &mut self,
+        pid: u32,
+        probe: impl FnOnce(&mut Vec<u8>, &mut Vec<u16>) -> bool,
+    ) -> bool {
         if let Some(&cached) = self.ffmpeg_pid_cache.get(&pid) {
             return cached;
         }
@@ -1564,10 +1568,7 @@ impl PrivacyInner {
     }
 }
 
-fn merge_screen_slots(
-    prog: &[CapabilityUsage],
-    borderless: &[CapabilityUsage],
-) -> Vec<String> {
+fn merge_screen_slots(prog: &[CapabilityUsage], borderless: &[CapabilityUsage]) -> Vec<String> {
     match (prog.is_empty(), borderless.is_empty()) {
         (true, true) => Vec::new(),
         (false, true) => merge_capability_names(prog),
