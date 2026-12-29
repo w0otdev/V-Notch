@@ -396,10 +396,16 @@ impl Panel<'_> {
         let left = 588.0 - w * 0.5;
         let top = y - h * 0.5;
         let border = blend_rgb([38; 3], [64; 3], hover);
-        let fill = blend_rgb([0; 3], [31; 3], hover);
-        self.canvas.fill([left, top, w, h], 6.0, border);
-        self.canvas
-            .fill([left + 1.0, top + 1.0, w - 2.0, h - 2.0], 5.0, fill);
+        if matches!(row, Row::App(_)) {
+            let rim_alpha = f64::from(border[0]) / 255.0;
+            self.canvas
+                .glass_box([left, top, w, h], 6.0, (0.0, rim_alpha));
+        } else {
+            let fill = blend_rgb([0; 3], [31; 3], hover);
+            self.canvas.fill([left, top, w, h], 6.0, border);
+            self.canvas
+                .fill([left + 1.0, top + 1.0, w - 2.0, h - 2.0], 5.0, fill);
+        }
         let (icon, fallback) = match row {
             Row::Output => (0, &self.labels.speakers),
             Row::Input => (1, &self.labels.microphone),
@@ -538,6 +544,34 @@ fn apply_scroll_fade(target: &mut Target<'_>, strip: &StripBackup, strength: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_preserves_backdrop_during_and_after_transition() -> Result<()> {
+        let mut mixer = Mixer::default();
+        mixer.update(crate::compare::sample_mixer(), -1000.0);
+        let locale = vnotch_core::i18n::LocaleService::new(&[]);
+        let mut view = MixerView::new(96, &locale)?;
+        let backdrop = image::Rgba([40, 60, 80, 255]);
+        for opacity in [0.5, 1.0] {
+            let mut image = image::RgbaImage::from_pixel(720, 380, backdrop);
+            let target = Target {
+                clip: super::super::clock::Clip {
+                    left: 0,
+                    top: 0,
+                    right: 720,
+                    bottom: 380,
+                },
+                image: &mut image,
+                origin: (0.0, 0.0),
+                scale: 1.0,
+                opacity,
+            };
+            view.draw(target, &mixer, 500.0)?;
+            assert_ne!(*image.get_pixel(488, 207), backdrop);
+            assert_eq!(*image.get_pixel(493, 207), backdrop);
+        }
+        Ok(())
+    }
 
     #[test]
     fn scroll_fade_strips_preserve_backdrop_near_clipped_edges() {
