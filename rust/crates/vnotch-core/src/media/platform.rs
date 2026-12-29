@@ -77,6 +77,15 @@ impl MediaPlatform {
         matches!(self, Self::YouTube | Self::YouTubeMusic)
     }
 
+    /// Music players share selection priority and switch hysteresis on desktop and web.
+    #[must_use]
+    pub const fn is_dedicated_music(self) -> bool {
+        matches!(
+            self,
+            Self::Spotify | Self::AppleMusic | Self::Tidal | Self::YouTubeMusic
+        )
+    }
+
     /// Returns `true` for web/browser video & audio streaming platforms with sparse SMTC position updates.
     #[must_use]
     pub const fn uses_web_timeline(self) -> bool {

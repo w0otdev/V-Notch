@@ -468,6 +468,28 @@ mod tests {
     }
 
     #[test]
+    fn switching_players_releases_the_previous_canvas_with_a_fade() {
+        let mut player = Playback::default();
+        player.snapshot.session_key = "first".into();
+        player.lyrics.canvas_url = Some("https://canvaz.scdn.co/first.mp4".into());
+        player.video.frame = Some(image::RgbaImage::new(2, 2));
+        player.video.started = 0.0;
+        player.update_animated(
+            MediaSnapshot {
+                session_key: "second".into(),
+                track: "Another".into(),
+                ..Default::default()
+            },
+            600.0,
+            false,
+        );
+        assert!(player.video.frame.is_none());
+        assert!(player.lyrics.canvas_url.is_none());
+        assert!((player.video.canvas_opacity(720.0, false) - 0.75).abs() < 1e-6);
+        assert!(player.video.visible_frame(850.0, false).is_none());
+    }
+
+    #[test]
     fn sync_video_preserves_fade_out_across_hidden_frames_and_keeps_canvas_url() {
         let mut player = Playback::default();
         let url = "https://canvaz.scdn.co/a.mp4";
@@ -1102,8 +1124,8 @@ const USER_SEEK_GUARD_MS: f64 = 1500.0;
 type Command = (TransportAction, i64);
 
 enum Work {
-    Transport(Command),
-    Activate,
+    Transport(Command, String),
+    Activate(String),
 }
 
 pub fn thumbnail_hit(frame: &crate::motion::Frame, island: bool, (x, y): (f64, f64)) -> bool {
@@ -2315,6 +2337,9 @@ impl Playback {
         self.snapshot.session_key != snapshot.session_key
             || self.snapshot.track != snapshot.track
             || self.snapshot.artist != snapshot.artist
+            || self
+                .snapshot
+                .recording_changed(&snapshot.album, &snapshot.youtube_video_id)
     }
 
     fn apply_snapshot(&mut self, snapshot: MediaSnapshot) {
@@ -2323,6 +2348,7 @@ impl Playback {
         }
         let track_changed = self.is_track_change(&snapshot);
         if track_changed {
+            self.video.hide_at(self.last_now, self.reduced);
             self.reset_track_state();
         }
         if self.held != Some(TransportAction::Seek)
@@ -2331,6 +2357,7 @@ impl Playback {
         {
             self.apply_progress_tick(snapshot.position_ticks);
         }
+        self.lyrics.now = self.last_now;
         self.lyrics.new_track(&self.snapshot, &snapshot);
         self.pin.set(snapshot.is_pinned, 0.0, (0.0, 3));
         self.play_morph = ValueTween::snap(f64::from(snapshot.is_playing), Curve::QuadInOut);
@@ -2879,13 +2906,18 @@ impl Player {
             if !transport.is_running() {
                 break;
             }
-            let Work::Transport((action, ticks)) = work else {
-                if !transport.browser_tab_action(BrowserTabAction::Activate) {
-                    report(format_args!("Media source window unavailable"));
+            let ((action, ticks), key) = match work {
+                Work::Activate(key) => {
+                    if transport.is_current_session(&key)
+                        && !transport.browser_tab_action(BrowserTabAction::Activate)
+                    {
+                        report(format_args!("Media source window unavailable"));
+                    }
+                    continue;
                 }
-                continue;
+                Work::Transport(command, key) => (command, key),
             };
-            match transport.transport(action, ticks) {
+            match transport.transport_for(&key, action, ticks) {
                 Ok(true) => {}
                 Ok(false) => report(format_args!("Media session declined {action:?}")),
                 Err(error) => {
@@ -2921,12 +2953,12 @@ impl Player {
         self.host.toggle_pin(key, keep)
     }
 
-    pub fn activate(&self) {
-        self.enqueue(Work::Activate);
+    pub fn activate(&self, key: &str) {
+        self.enqueue(Work::Activate(key.to_owned()));
     }
 
-    pub fn send(&self, command: Command) {
-        self.enqueue(Work::Transport(command));
+    pub fn send(&self, command: Command, key: &str) {
+        self.enqueue(Work::Transport(command, key.to_owned()));
     }
 
     fn enqueue(&self, command: Work) {
@@ -2978,6 +3010,9 @@ impl Player {
 
     fn sync_host_progress(&self, playback: &mut Playback) -> ProgressState {
         let frame = self.host.progress_tick(0);
+        if !self.host.is_current_session(&playback.snapshot.session_key) {
+            return ProgressState::Idle;
+        }
         if frame.duration_ticks == playback.snapshot.duration_ticks {
             playback.apply_progress_tick(frame.position_ticks);
         }
@@ -3028,7 +3063,9 @@ impl Player {
     }
 
     pub fn tick(&self, playback: &mut Playback) {
-        if let Some(target) = playback.pending_seek_notify.take() {
+        if let Some(target) = playback.pending_seek_notify.take()
+            && self.host.is_current_session(&playback.snapshot.session_key)
+        {
             self.host.seek_notify(target, current_utc_dotnet_ticks());
         }
         if playback.active()

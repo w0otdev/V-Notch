@@ -6285,7 +6285,7 @@ impl Preview {
                     &self.view.settings,
                     vnotch_core::audio::InteractionCue::Transport,
                 );
-                player.send(cmd);
+                player.send(cmd, &self.view.playback.snapshot.session_key);
             }
         } else {
             self.view.playback.cancel_press(now);
@@ -7403,7 +7403,7 @@ impl Preview {
                 .activate_button(action, now, self.reduced_motion)
         {
             self.play_cue(vnotch_core::audio::InteractionCue::Transport);
-            player.send(cmd);
+            player.send(cmd, &self.view.playback.snapshot.session_key);
             return true;
         }
         false
@@ -8076,7 +8076,7 @@ impl Preview {
             && self.view.playback.active()
             && let Some(player) = &self.workers.player
         {
-            player.activate();
+            player.activate(&self.view.playback.snapshot.session_key);
         }
     }
 

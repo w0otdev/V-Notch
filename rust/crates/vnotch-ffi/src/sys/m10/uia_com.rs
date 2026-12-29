@@ -1,11 +1,12 @@
 //! Win32 UI Automation for selecting the playing media tab and browser back navigation.
 
+use super::window_scan::{caption_matches_platform, caption_rank};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use vnotch_core::media::heuristics::{
     is_track_compatible_with_window_title, media_tab_match_rank, unique_media_tab,
 };
-use vnotch_core::media::platform::is_known_browser_process;
+use vnotch_core::media::platform::{MediaPlatform, is_known_browser_process};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
@@ -75,12 +76,20 @@ fn browser_tab_walker(api: &IUIAutomation) -> windows::core::Result<IUIAutomatio
 }
 
 fn tab_rank(snapshot: &MediaSnapshot, tab: &IUIAutomationElement) -> u8 {
-    media_tab_match_rank(
+    let name = current_prop_str(tab, UIA_NamePropertyId);
+    if !caption_matches_platform(MediaPlatform::parse(&snapshot.media_source), &name) {
+        return 0;
+    }
+    let rank = media_tab_match_rank(
         (&snapshot.track, &snapshot.artist),
-        &current_prop_str(tab, UIA_NamePropertyId),
+        &name,
         &current_prop_str(tab, UIA_ItemStatusPropertyId),
         snapshot.is_playing,
-    )
+    );
+    if rank > 0 {
+        return rank + 1;
+    }
+    caption_rank(&snapshot.track, &snapshot.artist, &name)
 }
 
 fn find_matching_tab(
@@ -148,13 +157,17 @@ pub(super) fn navigate_media_source_back(
         && let Ok(cond) = (unsafe { uia.api.CreateTrueCondition() })
         && let Ok(Some((hwnd, tab))) = find_matching_tab(&uia.api, snapshot, &windows)
     {
-        let _ = select_tab(&tab);
-        return navigate_tab_back(&uia.api, &cond, hwnd);
+        return select_tab(&tab).is_ok() && navigate_tab_back(&uia.api, &cond, hwnd);
     }
-    if windows
-        .iter()
-        .any(|w| is_track_compatible_with_window_title(&snapshot.track, &w.title))
-    {
+    let platform = MediaPlatform::parse(&snapshot.media_source);
+    let index = unique_media_tab(windows.iter().map(|w| {
+        if caption_matches_platform(platform, &w.title) {
+            caption_rank(&snapshot.track, &snapshot.artist, &w.title)
+        } else {
+            0
+        }
+    }));
+    if index.is_some_and(|i| windows[i].hwnd == uia_worker.last_media_hwnd()) {
         return uia_worker.perform_browser_action(BrowserTabAction::NavigateBack);
     }
     false

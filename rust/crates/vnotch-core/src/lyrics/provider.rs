@@ -253,10 +253,10 @@ impl<T> LyricsRaceArbiter<T> {
             .is_some_and(|&(_, tier, _)| tier == LyricsSyncTier::Syllable)
     }
 
-    /// Returns `true` when a word or syllable hit awaits remaining karaoke providers.
+    /// Only break ties on a timer once the highest timing tier has arrived.
     #[must_use]
     pub fn should_arm_word_grace(&self) -> bool {
-        self.has_word_hit() && !self.can_finalize_now(false)
+        self.has_syllable_hit() && !self.can_finalize_now(false)
     }
 
     /// Returns `true` when the optimal winner is settled and remaining in-flight tasks can be aborted.
@@ -274,10 +274,7 @@ impl<T> LyricsRaceArbiter<T> {
                 word_grace_elapsed
                     || !self.any_pending_in(0..best_pos, LyricsProvider::is_word_capable)
             }
-            LyricsSyncTier::Word => {
-                word_grace_elapsed
-                    || !self.any_pending_in(0..total, LyricsProvider::is_word_capable)
-            }
+            LyricsSyncTier::Word => !self.any_pending_in(0..total, LyricsProvider::is_word_capable),
             LyricsSyncTier::Line => {
                 !self.any_pending_in(0..total, LyricsProvider::is_word_capable)
                     && !self.any_pending_in(0..best_pos, LyricsProvider::is_synced_capable)
@@ -520,9 +517,9 @@ mod tests {
         assert!(arb.record_outcome(13, Some((LyricsSyncTier::Line, "lrclib-line"))));
         assert!(!arb.can_finalize_now(false));
         assert!(arb.record_outcome(6, Some((LyricsSyncTier::Word, "lyricsplus-word"))));
-        assert!(arb.should_arm_word_grace());
+        assert!(!arb.should_arm_word_grace());
         assert!(!arb.can_finalize_now(false));
-        assert!(arb.can_finalize_now(true));
+        assert!(!arb.can_finalize_now(true));
         assert!(arb.record_outcome(1, Some((LyricsSyncTier::Word, "betterlyrics-word"))));
         assert!(!arb.record_outcome(0, None));
         for pos in 2..order.len() {
@@ -556,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn race_arbiter_arms_grace_for_word_and_upgrades_to_syllable_before_grace_elapses() {
+    fn race_arbiter_waits_for_syllables_even_after_word_grace() {
         let mut arb = LyricsRaceArbiter::new(&[
             LyricsProvider::BetterLyrics as u8,
             LyricsProvider::Qobuzify as u8,
@@ -564,9 +561,9 @@ mod tests {
         assert!(arb.record_outcome(0, Some((LyricsSyncTier::Word, "word"))));
         assert!(arb.has_word_hit());
         assert!(!arb.has_syllable_hit());
-        assert!(arb.should_arm_word_grace());
+        assert!(!arb.should_arm_word_grace());
         assert!(!arb.can_finalize_now(false));
-        assert!(arb.can_finalize_now(true));
+        assert!(!arb.can_finalize_now(true));
         assert!(arb.record_outcome(1, Some((LyricsSyncTier::Syllable, "syllable"))));
         assert!(arb.has_syllable_hit());
         assert!(arb.can_finalize_now(false));

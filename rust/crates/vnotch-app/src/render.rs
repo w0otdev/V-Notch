@@ -5841,7 +5841,7 @@ impl Renderer {
         (left, base_y): (f64, f64),
         (base_scale, opacity): (f64, f64),
     ) -> super::Result<()> {
-        let lyrics = &view.playback.lyrics;
+        let lyrics = view.playback.lyrics.display();
         let reveal = lyrics.container_alpha(frame.now);
         if opacity <= 0.001 || !lyrics.active() || reveal <= 0.001 {
             return Ok(());
@@ -5935,7 +5935,7 @@ impl Renderer {
             self.scale *= zoom;
         }
         self.media_background(&layer, (top, clip), view);
-        if view.playback.lyrics.active() && layer.lyrics_blend > 0.001 {
+        if layer.lyrics_blend > 0.001 {
             self.lyrics_background(&layer, (top, clip), view);
         }
         let result = self.media(&layer, top, view).and_then(|()| {

@@ -1000,7 +1000,7 @@ impl Preview {
                 &self.view.settings,
                 vnotch_core::audio::InteractionCue::Transport,
             );
-            player.send(command);
+            player.send(command, &self.view.playback.snapshot.session_key);
         }
     }
 

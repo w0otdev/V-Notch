@@ -53,6 +53,9 @@ pub struct LyricsFetchRequestJson {
     /// Album title.
     #[serde(default)]
     pub album: String,
+    /// Player identity for cache and pending-request isolation.
+    #[serde(default)]
+    pub media_source: String,
     /// Duration in seconds.
     #[serde(default)]
     pub duration_seconds: i64,
@@ -85,6 +88,8 @@ pub struct SubtitleConfigJson {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LyricsCacheKey {
     track: String,
+    album: String,
+    media_source: String,
     artist: String,
     duration_seconds: i64,
     providers: String,
@@ -609,6 +614,8 @@ fn build_cache_key(req: &LyricsFetchRequestJson) -> LyricsCacheKey {
         .to_owned();
     LyricsCacheKey {
         track: req.title.trim().to_owned(),
+        album: req.album.trim().to_owned(),
+        media_source: req.media_source.trim().to_owned(),
         artist: req.artist.trim().to_owned(),
         duration_seconds: req.duration_seconds,
         providers: normalized,
@@ -765,12 +772,24 @@ mod tests {
             title: "Song".to_owned(),
             artist: String::new(),
             album: String::new(),
+            media_source: String::new(),
             duration_seconds: 3,
             provider_order: String::new(),
             spotify_track_id: String::new(),
             youtube_video_id: String::new(),
             find_word_timing: true,
         }
+    }
+
+    #[test]
+    fn separate_albums_do_not_share_in_flight_lyrics() {
+        let mut req = test_race_request();
+        let original = build_cache_key(&req);
+        req.album = "Live".into();
+        assert_ne!(original, build_cache_key(&req));
+        req.album.clear();
+        req.media_source = "TIDAL".into();
+        assert_ne!(original, build_cache_key(&req));
     }
 
     #[test]
@@ -831,7 +850,7 @@ mod tests {
         coordinator: &mut ParallelRaceCoordinator<'_>,
         syllable: &ParsedLyrics,
     ) {
-        assert!(coordinator.word_deadline.is_some());
+        assert!(coordinator.word_deadline.is_none());
         assert!(coordinator.handle_task_done(1, 16, word_hit("syllable", syllable.clone())));
         assert_eq!(
             coordinator
@@ -867,7 +886,7 @@ mod tests {
         assert!(!coord.handle_task_done(1, 6, word_hit("lyricsplus", word)));
         assert_eq!(
             (coord.preview_tier, coord.word_deadline.is_some()),
-            (Some(LyricsSyncTier::Word), true)
+            (Some(LyricsSyncTier::Word), false)
         );
         assert!(!coord.handle_task_done(3, 16, word_hit("qobuzify", syllable)));
         assert_eq!(coord.preview_tier, Some(LyricsSyncTier::Syllable));

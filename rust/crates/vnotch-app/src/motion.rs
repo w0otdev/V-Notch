@@ -2156,7 +2156,7 @@ impl MainView {
     }
 
     fn effective_media_widget(&self) -> bool {
-        self.compact.widget || self.playback.lyrics.active()
+        self.compact.widget || self.playback.lyrics.display().active()
     }
 
     fn live_compact_bounds(&self) -> (f64, f64, f64) {

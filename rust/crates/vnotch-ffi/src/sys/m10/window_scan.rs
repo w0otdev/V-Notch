@@ -1,6 +1,9 @@
 //! Win32 browser-URL UIA seam for media snapshot pipelines.
 
-use vnotch_core::media::heuristics::is_track_compatible_with_window_title;
+use vnotch_core::media::heuristics::{is_track_compatible_with_window_title, media_tab_match_rank};
+use vnotch_core::media::platform::{
+    MediaPlatform, WindowTitleDetectInput, detect_from_window_title, extract_title_from_window,
+};
 use vnotch_core::media::session::extract_process_name_candidates;
 use vnotch_core::media::youtube::{extract_youtube_video_id_with_mode, is_youtube_music_url};
 
@@ -19,10 +22,66 @@ pub(super) fn youtube_video_link(url: &str) -> Option<(String, bool)> {
     youtube_url_id(url).map(|id| (id, is_youtube_music_url(url)))
 }
 
+pub(super) fn youtube_link_for(platform: MediaPlatform, url: &str) -> Option<(String, bool)> {
+    youtube_video_link(url).filter(|(_, music)| match platform {
+        MediaPlatform::YouTubeMusic => *music,
+        MediaPlatform::YouTube => !music,
+        MediaPlatform::Browser | MediaPlatform::Unknown => true,
+        _ => false,
+    })
+}
+
+#[cfg(any(test, all(windows, not(miri))))]
+pub(super) fn caption_matches_platform(platform: MediaPlatform, caption: &str) -> bool {
+    if matches!(platform, MediaPlatform::Browser | MediaPlatform::Unknown) {
+        return true;
+    }
+    let detected = detect_from_window_title(&WindowTitleDetectInput {
+        win_title: caption,
+        track_lower: "",
+        track_norm: "",
+        has_track: false,
+        cur_track: "",
+    });
+    detected.is_none_or(|(candidate, _)| candidate == platform)
+}
+
+pub(super) fn caption_rank(track: &str, artist: &str, caption: &str) -> u8 {
+    let rank = media_tab_match_rank((track, artist), caption, "", false);
+    if rank > 0 {
+        return rank + 1;
+    }
+    // The web player adds localized guest credits after the actual SMTC title.
+    let title = extract_title_from_window(caption, "");
+    if !track.trim().is_empty()
+        && title.strip_prefix(track.trim()).is_some_and(|suffix| {
+            let suffix = suffix.to_lowercase();
+            [" (feat.", " (ft.", " (with ", " (cùng với "]
+                .iter()
+                .any(|prefix| suffix.starts_with(*prefix))
+        })
+    {
+        return 1;
+    }
+    0
+}
+
+pub(super) fn find_youtube_link(
+    windows: &[super::VisibleWindowInfo],
+    track: &str,
+    artist: &str,
+    platform: MediaPlatform,
+) -> Option<(String, bool)> {
+    find_browser_url(windows, track, Some(artist), |url| {
+        youtube_link_for(platform, url)
+    })
+}
+
 pub(super) fn find_browser_url<T: PartialEq>(
     windows: &[super::VisibleWindowInfo],
     track: &str,
-    extract: fn(&str) -> Option<T>,
+    artist: Option<&str>,
+    extract: impl Fn(&str) -> Option<T> + Copy,
 ) -> Option<T> {
     let matches = windows
         .iter()
@@ -31,7 +90,7 @@ pub(super) fn find_browser_url<T: PartialEq>(
             let firefox = w.process_name.eq_ignore_ascii_case("firefox");
             scan_browser_chrome(w.hwnd, firefox).map(|chrome| (w, chrome))
         })
-        .flat_map(|(window, chrome)| chrome.matching_urls(track, &window.title, extract));
+        .flat_map(|(window, chrome)| chrome.matching_urls(track, &window.title, artist, extract));
     unique_url(matches)
 }
 
@@ -71,15 +130,20 @@ impl BrowserChromeResult {
         self,
         track: &str,
         window_title: &str,
-        extract: fn(&str) -> Option<T>,
+        artist: Option<&str>,
+        extract: impl Fn(&str) -> Option<T> + Copy,
     ) -> impl Iterator<Item = T> {
         // The address belongs to the selected tab. Other tabs need their own title match.
-        let address = is_track_compatible_with_window_title(track, window_title)
+        let matches = move |caption: &str| match artist {
+            Some(artist) => caption_rank(track, artist, caption) > 0,
+            None => is_track_compatible_with_window_title(track, caption),
+        };
+        let address = matches(window_title)
             .then(|| extract(&self.address))
             .flatten();
         self.tabs
             .into_iter()
-            .filter(move |tab| is_track_compatible_with_window_title(track, &tab.title))
+            .filter(move |tab| matches(&tab.title))
             .filter_map(move |tab| extract(&tab.url))
             .chain(address)
     }
@@ -329,6 +393,38 @@ mod tests {
     }
 
     #[test]
+    fn tab_actions_reject_same_title_on_other_youtube_player() {
+        assert!(!caption_matches_platform(
+            MediaPlatform::YouTubeMusic,
+            "Song - YouTube"
+        ));
+        assert!(!caption_matches_platform(
+            MediaPlatform::YouTube,
+            "Song | YouTube Music"
+        ));
+        assert!(caption_matches_platform(
+            MediaPlatform::YouTubeMusic,
+            "Song | YouTube Music"
+        ));
+        assert!(caption_matches_platform(
+            MediaPlatform::YouTubeMusic,
+            "Song"
+        ));
+    }
+
+    #[test]
+    fn youtube_links_must_match_the_selected_platform() {
+        let music = "https://music.youtube.com/watch?v=bbbbbbbbbbb";
+        let video = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
+        assert!(youtube_link_for(MediaPlatform::YouTube, music).is_none());
+        assert!(youtube_link_for(MediaPlatform::YouTubeMusic, video).is_none());
+        assert_eq!(
+            youtube_link_for(MediaPlatform::YouTubeMusic, music),
+            youtube_video_link(music)
+        );
+    }
+
+    #[test]
     fn matching_tab_preserves_the_youtube_music_host() {
         let result = BrowserChromeResult {
             address: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
@@ -340,7 +436,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            unique_url(result.matching_urls("Wanted", "Other", youtube_video_link)),
+            unique_url(result.matching_urls("Wanted", "Other", Some(""), youtube_video_link)),
             Some(("bbbbbbbbbbb".into(), true))
         );
         assert!(
@@ -371,7 +467,7 @@ mod tests {
             unique_url(
                 result
                     .clone()
-                    .matching_urls("Wanted", "Other", youtube_url_id)
+                    .matching_urls("Wanted", "Other", Some(""), youtube_url_id)
             )
             .as_deref(),
             Some("bbbbbbbbbbb")
@@ -380,10 +476,13 @@ mod tests {
             unique_url(
                 result
                     .clone()
-                    .matching_urls("Absent", "Other", youtube_url_id)
+                    .matching_urls("Absent", "Other", Some(""), youtube_url_id)
             )
             .is_none()
         );
-        assert!(unique_url(result.matching_urls("Wanted", "Wanted", youtube_url_id)).is_none());
+        assert!(
+            unique_url(result.matching_urls("Wanted", "Wanted", Some(""), youtube_url_id))
+                .is_none()
+        );
     }
 }

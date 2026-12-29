@@ -17,7 +17,7 @@ use vnotch_core::media::youtube::{
 };
 
 use super::lyrics_upstreams::search_ytm_video_id;
-use super::window_scan::{find_browser_url, matches_source_process, youtube_url_id};
+use super::window_scan::{find_browser_url, find_youtube_link, matches_source_process};
 
 use super::http_shared::{MAX_TEXT_RESPONSE_BYTES, http_client, read_limited_bytes, runtime};
 use super::uia_winevent::StaUiaWorker;
@@ -33,6 +33,7 @@ pub(crate) struct ArtworkResolveRequest {
     pub youtube_video_id: String,
     pub source_app_id: String,
     pub media_source: String,
+    pub browser_lookup_done: bool,
     pub enable_youtube_api: bool,
     pub youtube_api_key: String,
 }
@@ -71,13 +72,13 @@ pub(crate) fn resolve_fallback_url_blocking(
         return thumbnail_url(&id);
     }
     let mut windows = Vec::new();
-    if inspect_browser_urls {
+    if inspect_browser_urls && !req.browser_lookup_done {
         windows = uia.scan_visible_windows();
         windows.retain(|w| matches_source_process(&req.source_app_id, &w.process_name));
     }
     if (platform.is_youtube()
         || matches!(platform, MediaPlatform::Browser | MediaPlatform::Unknown))
-        && let Some(id) = find_browser_url(&windows, title, youtube_url_id)
+        && let Some((id, _)) = find_youtube_link(&windows, title, &req.artist, platform)
     {
         return thumbnail_url(&id);
     }
@@ -112,7 +113,7 @@ fn resolve_online_artwork(
             .and_then(|key| rt.block_on(search_youtube(client, title, &req.artist, key)))
             .map_or_else(String::new, |id| thumbnail_url(&id));
     }
-    let browser_sc = find_browser_url(windows, title, extract_track_url);
+    let browser_sc = find_browser_url(windows, title, None, extract_track_url);
     let primary_artist = strip_playlist_artist_suffix(req.artist.trim());
     rt.block_on(resolve_soundcloud_artwork(
         client,

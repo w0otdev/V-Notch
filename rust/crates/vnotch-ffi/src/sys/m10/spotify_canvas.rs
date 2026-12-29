@@ -47,6 +47,18 @@ pub struct SpotifyCanvasFetchRequestJson {
     /// Artist name.
     #[serde(default)]
     pub artist: String,
+    /// Album and source disambiguate recordings with identical display names.
+    #[serde(default)]
+    pub album: String,
+    /// Originating player.
+    #[serde(default)]
+    pub media_source: String,
+    /// Video identity when supplied by the player.
+    #[serde(default)]
+    pub youtube_video_id: String,
+    /// Clip length for cache isolation only. The provider needs the full song duration.
+    #[serde(default)]
+    pub preview_ms: i64,
     /// Optional Spotify track ID or URI.
     #[serde(default)]
     pub track_id_or_uri: String,
@@ -85,9 +97,38 @@ struct InFlightCanvasJob {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum CanvasCacheKey {
+    Track(String),
+    Recording {
+        title: String,
+        artist: String,
+        album: String,
+        source: String,
+        video_id: String,
+        duration_ms: i64,
+        preview_ms: i64,
+    },
+}
+
+fn canvas_cache_key(req: &SpotifyCanvasFetchRequestJson) -> CanvasCacheKey {
+    if !req.track_id_or_uri.trim().is_empty() {
+        return CanvasCacheKey::Track(req.track_id_or_uri.trim().to_owned());
+    }
+    CanvasCacheKey::Recording {
+        title: req.title.trim().to_owned(),
+        artist: req.artist.trim().to_owned(),
+        album: req.album.trim().to_owned(),
+        source: req.media_source.trim().to_owned(),
+        video_id: req.youtube_video_id.trim().to_owned(),
+        duration_ms: req.duration_ms,
+        preview_ms: req.preview_ms,
+    }
+}
+
 /// Native Spotify Canvas resolver with a 128-entry in-memory URL cache.
 pub struct SpotifyCanvasHost {
-    lru: Mutex<BoundedLruCache<String, String>>,
+    lru: Mutex<BoundedLruCache<CanvasCacheKey, String>>,
     tokens: Arc<tokio::sync::Mutex<TokenState>>,
     queue: Arc<EventQueue<MediaEvent>>,
     in_flight: Mutex<Option<InFlightCanvasJob>>,
@@ -154,7 +195,7 @@ impl SpotifyCanvasHost {
         if !consent.can_fetch(req.feature_enabled) {
             return Ok(self.push_canvas_event(job_id, key, None));
         }
-        if let Some(hit) = self.lru.lock().get(&key).cloned() {
+        if let Some(hit) = self.lru.lock().get(&canvas_cache_key(&req)).cloned() {
             return Ok(self.push_canvas_event(job_id, key, Some(hit)));
         }
         self.spawn_canvas_lookup(job_id, key, req)?;
@@ -182,7 +223,7 @@ impl SpotifyCanvasHost {
                 .ok()
                 .flatten();
             if let Some(ref url) = resolved {
-                this.lru.lock().insert(task_key.clone(), url.clone());
+                this.lru.lock().insert(canvas_cache_key(&req), url.clone());
             }
             this.clear_in_flight_if_matches(job_id);
             this.push_canvas_event(job_id, task_key, resolved);
@@ -265,6 +306,7 @@ impl SpotifyCanvasHost {
             &CatalogQuery {
                 title: req.title.trim(),
                 artist: req.artist.trim(),
+                album: req.album.trim(),
                 target_ms: req.duration_ms.max(0),
                 ..Default::default()
             },
@@ -377,7 +419,7 @@ fn pick_mxm_spotify_uri(
     let q = CatalogQuery {
         title: req.title.trim(),
         artist: req.artist.trim(),
-        album: "",
+        album: req.album.trim(),
         target_ms: dur.saturating_mul(1000),
         context_bytes: &[],
         context_id: 0,
@@ -676,6 +718,37 @@ fn current_unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_lookups_separate_recordings_and_sources() {
+        let req: SpotifyCanvasFetchRequestJson =
+            serde_json::from_str(r#"{"title":"Song","artist":"Artist"}"#).unwrap();
+        let key = canvas_cache_key(&req);
+        for variant in [
+            SpotifyCanvasFetchRequestJson {
+                album: "Live".into(),
+                ..req.clone()
+            },
+            SpotifyCanvasFetchRequestJson {
+                media_source: "TIDAL".into(),
+                ..req.clone()
+            },
+            SpotifyCanvasFetchRequestJson {
+                youtube_video_id: "abcdefghijk".into(),
+                ..req.clone()
+            },
+            SpotifyCanvasFetchRequestJson {
+                duration_ms: 180_000,
+                ..req.clone()
+            },
+            SpotifyCanvasFetchRequestJson {
+                preview_ms: 60_000,
+                ..req.clone()
+            },
+        ] {
+            assert_ne!(key, canvas_cache_key(&variant));
+        }
+    }
 
     #[test]
     fn download_page_extracts_only_the_requested_canvas_video() {

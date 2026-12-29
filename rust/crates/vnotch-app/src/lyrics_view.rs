@@ -1,7 +1,7 @@
 //! The right-hand synchronized text layer in MainWindow.xaml.
 use crate::Result;
 use crate::canvas::Target;
-use crate::lyrics::{Cue, Lyrics};
+use crate::lyrics::{Cue, LINE_HEIGHT, Lyrics};
 use crate::media::{MediaPalette, Playback};
 use crate::text::{Font, Label, TextBox, Weight};
 use vnotch_core::foundation::arena::{FrameArena, SliceSpan, StrSpan, TypedArena};
@@ -13,12 +13,20 @@ use vnotch_core::platform::round_to_i32_ties_even;
 
 const WIDTH: f64 = 130.85;
 const SIZE: f32 = 12.5;
-const LINE_HEIGHT: f64 = 18.5;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use vnotch_core::lyrics::{LyricFormatKind, parse_lyrics};
+
+    #[test]
+    fn sung_spans_stay_lifted_while_upcoming_spans_wait() {
+        assert_eq!(sung_lift(-1.0), 0.0);
+        assert_eq!(sung_lift(0.0), 0.0);
+        assert_eq!(sung_lift(0.5), 1.0);
+        assert_eq!(sung_lift(1.0), 2.0);
+        assert_eq!(sung_lift(-2.0), 2.0);
+    }
 
     #[test]
     fn unicode_karaoke_reuses_glyphs_and_brightens_sung_words_at_each_dpi() -> Result<()> {
@@ -186,7 +194,7 @@ mod tests {
         player.lyrics.sample(10_000_000, 600.0);
         assert!((player.lyrics.container_alpha(600.0) - 1.0).abs() < 1e-9);
         let settled_peak = paint_lyrics_peak(&mut view, &player)?;
-        assert!(settled_peak > 150);
+        assert!(settled_peak > 191);
 
         player.lyrics.hide_at(1000.0);
         player.lyrics.advance_hide(1220.0);
@@ -936,25 +944,27 @@ impl Line {
     fn paint(
         &mut self,
         target: &mut Target<'_>,
-        (y, ink): (f64, [u8; 3]),
+        ink: [u8; 3],
+        row_pose: impl Fn(f64) -> (f64, f64),
         (position, font_scale): (i64, f64),
     ) -> Result<()> {
         let refresh = !self.words.is_empty() && self.painted_position != Some(position);
         if refresh {
             karaoke_progress(seconds(position), &self.starts, &self.ends, &mut self.sung)?;
         }
-        let first = y - (f64::from(u32::try_from(self.rows.len())?) - 1.0) * LINE_HEIGHT * 0.5;
+        let center = (f64::from(u32::try_from(self.rows.len())?) - 1.0) * 0.5;
+        let opacity = target.opacity;
         for (index, row) in self.rows.iter().enumerate() {
-            let y = first + f64::from(u32::try_from(index)?) * LINE_HEIGHT;
+            let index = f64::from(u32::try_from(index)?);
+            let (alpha, offset) = row_pose(index);
+            let y = offset + (index - center) * LINE_HEIGHT;
+            target.opacity = opacity * alpha;
             if self.words.is_empty() {
-                let opacity = target.opacity;
-                target.opacity *= 191.0 / 255.0;
                 target.draw_label(
                     &row.label,
                     (-row.label.advance / (2.0 * target.scale), y),
                     ink,
                 )?;
-                target.opacity = opacity;
                 continue;
             }
             if refresh {
@@ -965,6 +975,7 @@ impl Line {
             let opacities = self.opacities.slice(row.opacity);
             gradient(target, &row.label, (y, ink), opacities)?;
         }
+        target.opacity = opacity;
         self.painted_position = Some(position);
         Ok(())
     }
@@ -981,16 +992,30 @@ fn gradient(
     }
     let left =
         round_to_i32_ties_even(target.origin.0 * target.scale + label.left - label.advance * 0.5);
-    let top = round_to_i32_ties_even((target.origin.1 + y) * target.scale + label.top);
-    for (row, pixels) in label.alpha.chunks_exact(label.width).enumerate() {
+    let top_px = (target.origin.1 + y) * target.scale + label.top;
+    let top = round_to_i32_ties_even(top_px.floor());
+    let fraction = top_px - top_px.floor();
+    // Interpolate coverage before blending so every glyph follows the same fractional lift.
+    let mut previous: &[u8] = &[];
+    for (row, pixels) in label
+        .alpha
+        .chunks_exact(label.width)
+        .chain([&[][..]])
+        .enumerate()
+    {
+        let above = previous;
+        previous = pixels;
         let Ok(y) = u32::try_from(top + i32::try_from(row)?) else {
             continue;
         };
-        for (col, (&a, &alpha)) in pixels.iter().zip(opacity).enumerate() {
-            if a > 0
+        for (col, &alpha) in opacity.iter().take(label.width).enumerate() {
+            let current = f64::from(pixels.get(col).copied().unwrap_or(0));
+            let prior = f64::from(above.get(col).copied().unwrap_or(0));
+            let coverage = current + fraction * (prior - current);
+            if coverage > 0.0
                 && let Ok(x) = u32::try_from(left + i32::try_from(col)?)
             {
-                target.blend((x, y), ink, alpha * f64::from(a) / 255.0);
+                target.blend((x, y), ink, alpha * coverage / 255.0);
             }
         }
     }
@@ -1096,7 +1121,7 @@ impl View {
         &mut self,
         target: &mut Target<'_>,
         (lyrics, ink): (&Lyrics, [u8; 3]),
-        (i, y, outgoing): (usize, f64, bool),
+        (i, distance, outgoing): (usize, f64, bool),
     ) -> Result<()> {
         if lyrics.lines.lines.get(i).is_none() {
             return Ok(());
@@ -1113,7 +1138,17 @@ impl View {
         } else {
             live_pos
         };
-        cache.paint(target, (y, ink), (pos, self.bold.scale()))
+        let first = if outgoing {
+            -f64::from(u32::try_from(cache.rows.len())?)
+        } else {
+            0.0
+        };
+        cache.paint(
+            target,
+            ink,
+            |index| lyrics.row_pose(outgoing, distance, first + index),
+            (pos, self.bold.scale()),
+        )
     }
 
     fn cue_height(&self, cue: Cue, outgoing: bool) -> f64 {
@@ -1144,18 +1179,26 @@ impl View {
         &mut self,
         target: &mut Target<'_>,
         (player, ink): (&Playback, [u8; 3]),
-        (y, outgoing): (f64, bool),
+        (distance, outgoing): (f64, bool),
     ) -> Result<()> {
-        let lyrics = &player.lyrics;
-        match if outgoing {
+        let lyrics = player.lyrics.display();
+        let (alpha, y) = lyrics.pose(outgoing);
+        if alpha <= 0.0 {
+            return Ok(());
+        }
+        let cue = if outgoing {
             lyrics.previous
         } else {
             lyrics.current
-        } {
+        };
+        if !matches!(cue, Cue::Line(_)) {
+            target.opacity *= alpha;
+        }
+        match cue {
             Cue::Hidden => Ok(()),
             Cue::Info => self.placeholder(target, player, (y, ink)),
             Cue::Search(key) => self.search(target, lyrics, (key, y, ink)),
-            Cue::Line(i) => self.paint_line(target, (lyrics, ink), (i, y, outgoing)),
+            Cue::Line(i) => self.paint_line(target, (lyrics, ink), (i, distance, outgoing)),
         }
     }
 
@@ -1166,25 +1209,35 @@ impl View {
         palette: MediaPalette,
     ) -> Result<()> {
         self.scratch.reset_frame();
-        let lyrics = &player.lyrics;
+        let lyrics = player.lyrics.display();
         let opacity = target.opacity * lyrics.container_alpha(lyrics.now);
         if opacity <= 0.001 {
             return Ok(());
         }
         self.sync_outgoing(lyrics);
         self.prepare_cues(lyrics)?;
-        let fade = lyrics
-            .edge_fade_slide()
-            .is_some_and(|slide| self.needs_edge_fade(&target, lyrics, slide));
+        let distance = f64::midpoint(
+            self.cue_height(lyrics.previous, true),
+            self.cue_height(lyrics.current, false),
+        );
+        let fade = lyrics.edge_fade_slide().is_some_and(|slide| {
+            let travel = if matches!(lyrics.previous, Cue::Line(_)) {
+                distance
+            } else {
+                slide
+            };
+            self.needs_edge_fade(&target, lyrics, travel)
+        });
         if fade {
             capture_edge_rows(&target, &mut self.edge_bg);
         }
         for outgoing in [true, false] {
-            let (alpha, y) = lyrics.pose(outgoing);
-            if alpha > 0.0 {
-                target.opacity = opacity * alpha;
-                self.paint_cue(&mut target, (player, palette.title_ink), (y, outgoing))?;
-            }
+            target.opacity = opacity;
+            self.paint_cue(
+                &mut target,
+                (player, palette.title_ink),
+                (distance, outgoing),
+            )?;
         }
         if fade {
             apply_vertical_edge_fade(&mut target, &self.edge_bg);
@@ -1231,7 +1284,7 @@ impl View {
     }
 
     fn artist(player: &Playback) -> &str {
-        let track = &player.snapshot;
+        let track = player.lyrics.display_track(&player.snapshot);
         if matches!(
             MediaPlatform::parse(&track.artist),
             MediaPlatform::YouTube | MediaPlatform::YouTubeMusic | MediaPlatform::Browser
@@ -1248,14 +1301,14 @@ impl View {
         player: &Playback,
         (y, ink): (f64, [u8; 3]),
     ) -> Result<()> {
-        let track = &player.snapshot;
+        let track = player.lyrics.display_track(&player.snapshot);
         let artist = Self::artist(player);
         let base = target.opacity;
         for (text, font, size, offset, strength) in [
             (track.track.as_str(), &mut self.bold, SIZE, -13.0, 1.0),
             (artist, &mut self.semibold, 10.5, 2.0, 0.75),
             (
-                player.lyrics.provider.as_str(),
+                player.lyrics.display().provider.as_str(),
                 &mut self.medium,
                 9.0,
                 15.0,

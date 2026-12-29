@@ -1,13 +1,15 @@
 //! M10 request ownership and the timeline behind MainWindow.Lyrics.
 use crate::Result;
-use crate::motion::{exponential, mix, progress};
+use crate::motion::{exponential, mix, progress, spline};
 use std::sync::Arc;
-use vnotch_core::lyrics::{ParsedLyrics, find_active_lyric_index};
+use vnotch_core::lyrics::{ParsedLyrics, classify_sync_tier, find_active_lyric_index};
 use vnotch_core::media::platform::{MediaPlatform, is_tidal_preview_duration};
 use vnotch_core::media::progress::{TICKS_PER_MILLISECOND, TICKS_PER_SECOND};
 use vnotch_core::media::youtube::is_valid_video_id;
 use vnotch_core::settings::{NotchSettings, has_accepted_spotify_canvas_consent};
 use vnotch_rust::sys::m10::{LyricsSessionHost, MediaEvent, MediaSnapshot, SpotifyCanvasHost};
+
+pub(super) const LINE_HEIGHT: f64 = 18.5;
 
 #[cfg(test)]
 mod tests {
@@ -119,6 +121,8 @@ mod tests {
         state.serialize_canvas_request(&song)?;
         let canvas: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
         assert_eq!(canvas["durationMs"], 0);
+        assert_eq!(canvas["previewMs"], 59_989);
+        assert_eq!(canvas["mediaSource"], "TIDAL");
         assert_eq!(canvas["artist"], song.artist);
         state.sample(song.position_ticks, 0.0);
         assert_eq!(state.position, 9 * TICKS_PER_SECOND);
@@ -284,6 +288,31 @@ mod tests {
     }
 
     #[test]
+    fn syllable_preview_replaces_words_and_survives_a_late_line_result() -> Result<()> {
+        let mut state = Lyrics::default();
+        state.job = Some(42);
+        for (provider, text) in [
+            ("word", "[00:01.00]<00:01.00>sun <00:01.50>shine"),
+            ("syllable", "[00:01.00]<00:01.00>sun<00:01.50>shine"),
+        ] {
+            assert!(state.receive(MediaEvent::LyricsPreview {
+                job_id: 42,
+                provider: provider.into(),
+                lyrics: parse_lyrics(text.as_bytes(), false, LyricFormatKind::Lrc)?,
+            }));
+            assert_eq!(state.provider, provider);
+        }
+        let line = parse_lyrics(b"[00:01.00]sunshine", false, LyricFormatKind::Lrc)?;
+        assert!(state.receive(MediaEvent::LyricsCompleted {
+            job_id: 42,
+            provider: "line".into(),
+            lyrics: Some(line),
+        }));
+        assert_eq!(state.provider, "syllable");
+        Ok(())
+    }
+
+    #[test]
     fn late_previews_cannot_replace_the_active_word_timeline() -> Result<()> {
         let mut state = Lyrics::default();
         state.job = Some(32);
@@ -399,6 +428,7 @@ mod tests {
         );
         assert!(!state.active());
         assert_eq!(state.current, Cue::Hidden);
+        assert!(matches!(state.display().current, Cue::Search(_)));
         assert_eq!(state.widget_reveal_alpha(600.0), 0.0);
         assert!(state.widget_reveal_alpha(750.0) > 0.5);
         assert_eq!(state.widget_reveal_alpha(1000.0), 1.0);
@@ -620,6 +650,51 @@ mod tests {
     }
 
     #[test]
+    fn track_change_fades_old_cue_without_reusing_jobs_or_flashing_widget() -> Result<()> {
+        let mut state = Lyrics::default();
+        state.expanded = true;
+        state.kind = Some(Source::Lyrics);
+        state.apply_lines(
+            Some(parse_lyrics(
+                b"[00:00.00]First",
+                false,
+                LyricFormatKind::Lrc,
+            )?),
+            "lrclib",
+        );
+        state.sample(0, 0.0);
+        state.sample(0, 600.0);
+        let first = MediaSnapshot {
+            album: "Original".into(),
+            ..track()
+        };
+        let second = MediaSnapshot {
+            album: "Live".into(),
+            ..first.clone()
+        };
+        state.new_track(&first, &second);
+        assert!(state.lines.lines.is_empty() && !state.active());
+        assert_eq!(state.display().current, Cue::Line(0));
+        assert_eq!(state.widget_reveal_alpha(600.0), 0.0);
+        state.advance_hide(800.0);
+        assert!((0.0..1.0).contains(&state.display().container_alpha(800.0)));
+        let mid = state.widget_reveal_alpha(800.0);
+        assert!(mid > 0.0 && mid < 1.0);
+        state.job = Some(2);
+        state.sample(0, 800.0);
+        assert_eq!(state.widget_reveal_alpha(800.0), mid);
+        state.advance_hide(1100.0);
+        state.sample(0, 1100.0);
+        assert!(matches!(state.display().current, Cue::Search(_)));
+        assert_eq!(state.widget_reveal_alpha(1100.0), 0.0);
+        state.reduced = true;
+        state.new_track(&second, &first);
+        assert_eq!(state.display().current, Cue::Hidden);
+        assert_eq!(state.widget_reveal_alpha(1100.0), 1.0);
+        Ok(())
+    }
+
+    #[test]
     fn track_switch_ignores_stale_lyrics_and_canvas_responses_from_previous_track() -> Result<()> {
         let mut state = Lyrics::default();
         state.policy.lyrics = Some(String::new());
@@ -766,6 +841,58 @@ mod tests {
     }
 
     #[test]
+    fn lyric_lines_scroll_together_and_settle_slightly_raised() {
+        let mut state = Lyrics::default();
+        state.current = Cue::Line(0);
+        state.now = 1000.0;
+        state.outgoing = state.pose(false);
+        assert_eq!(state.outgoing, (1.0, -1.25));
+        state.previous = state.current;
+        state.current = Cue::Line(1);
+        state.changed = state.now;
+        let distance = 55.5;
+        state.now += 140.0;
+        let (old_alpha, old_y) = state.row_pose(true, distance, 0.0);
+        let (new_alpha, new_y) = state.row_pose(false, distance, 0.0);
+        assert!(old_y < -1.25 && new_y > -1.25);
+        assert!(new_alpha > old_alpha);
+        assert!((new_y - old_y - distance).abs() < 1e-6);
+        assert!(state.row_pose(true, distance, -1.0).1 < old_y);
+        assert!(state.row_pose(false, distance, 1.0).1 > new_y);
+        state.now += 280.0;
+        assert_eq!(state.pose(false), (1.0, -1.25));
+        assert_eq!(state.row_pose(false, distance, 4.0), (1.0, -1.25));
+        assert_eq!(state.pose(true).0, 0.0);
+        state.reduced = true;
+        assert_eq!(state.pose(false), (1.0, 0.0));
+    }
+
+    #[test]
+    fn karaoke_baseline_stays_fixed_after_scrolling() -> Result<()> {
+        let mut state = Lyrics::default();
+        state.lines = parse_lyrics(
+            b"[00:01.00]<00:01.00>First <00:02.00>line<00:03.00>",
+            false,
+            LyricFormatKind::Lrc,
+        )?;
+        state.current = Cue::Line(0);
+        state.previous = Cue::Line(1);
+        for (now, position) in [
+            (420.0, 14_200_000),
+            (650.0, 16_500_000),
+            (1000.0, 20_000_000),
+        ] {
+            state.now = now;
+            state.position = position;
+            assert_eq!(state.pose(false), (1.0, 0.0));
+            assert_eq!(state.row_pose(false, 55.5, 3.0), (1.0, 0.0));
+        }
+        state.reduced = true;
+        assert_eq!(state.pose(false).1, 0.0);
+        Ok(())
+    }
+
+    #[test]
     fn reduced_motion_quantizes_karaoke_position_to_100ms_steps() {
         let mut state = Lyrics::default();
         state.position = 15_450_000;
@@ -861,6 +988,10 @@ struct OnlineConsent {
 #[serde(rename_all = "camelCase")]
 struct CanvasRequest<'a> {
     title: &'a str,
+    album: &'a str,
+    media_source: &'a str,
+    youtube_video_id: &'a str,
+    preview_ms: i64,
     artist: &'a str,
     duration_ms: i64,
     consent_granted: bool,
@@ -881,6 +1012,7 @@ struct LyricsFetchRequest<'a> {
     title: &'a str,
     artist: &'a str,
     album: &'a str,
+    media_source: &'a str,
     duration_seconds: i64,
     provider_order: Option<&'a str>,
     youtube_video_id: &'a str,
@@ -916,6 +1048,10 @@ pub struct Lyrics {
     outgoing: (f64, f64),
     hiding_at: Option<f64>,
     companion_start: Option<f64>,
+    companion_from: f64,
+    widget_exit: Option<(f64, f64)>,
+    // Only the outgoing presentation survives a track switch, never its jobs or video URL.
+    fading: Option<Box<(Lyrics, MediaSnapshot)>>,
     hide_from: f64,
     reveal_from: f64,
 }
@@ -1013,11 +1149,18 @@ impl Lyrics {
             || old.track != new.track
             || old.artist != new.artist
             || old.media_source != new.media_source
+            || old.recording_changed(&new.album, &new.youtube_video_id)
             || (old.duration_ticks != new.duration_ticks
                 && is_tidal_preview(old) != is_tidal_preview(new))
-            || (!new.youtube_video_id.is_empty() && old.youtube_video_id != new.youtube_video_id)
+            || (!new.youtube_video_id.is_empty()
+                && self.effective_video_id(old) != new.youtube_video_id)
         {
+            self.begin_exit(old);
+            let fading = self.fading.take();
+            let companion = self.companion_start;
             self.reset();
+            self.fading = fading;
+            self.companion_start = companion;
             self.last_video_id = if is_valid_video_id(&new.youtube_video_id) {
                 new.youtube_video_id.clone()
             } else {
@@ -1033,7 +1176,50 @@ impl Lyrics {
         }
     }
 
+    fn begin_exit(&mut self, track: &MediaSnapshot) {
+        if self.reduced {
+            self.fading = None;
+            self.companion_start = None;
+            return;
+        }
+        if !self.expanded || self.current == Cue::Hidden {
+            return;
+        }
+        self.companion_from = self.widget_exit_alpha(self.now);
+        self.companion_start = Some(self.now);
+        if self.fading.is_some() {
+            return;
+        }
+        let alpha = self.container_alpha(self.now);
+        if alpha <= 0.001 {
+            return;
+        }
+        let mut exit = Self::default();
+        exit.hide_from = alpha;
+        exit.hiding_at = Some(self.now);
+        exit.now = self.now;
+        exit.started = self.started;
+        exit.changed = self.changed;
+        exit.outgoing = self.outgoing;
+        exit.current = self.current;
+        exit.previous = self.previous;
+        exit.position = self.position;
+        exit.lines = std::mem::take(&mut self.lines);
+        exit.provider = std::mem::take(&mut self.provider);
+        self.fading = Some(Box::new((exit, track.clone())));
+    }
+
+    pub fn display(&self) -> &Self {
+        self.fading.as_ref().map_or(self, |exit| &exit.0)
+    }
+
+    pub fn display_track<'a>(&'a self, current: &'a MediaSnapshot) -> &'a MediaSnapshot {
+        self.fading.as_ref().map_or(current, |exit| &exit.1)
+    }
+
     fn reset(&mut self) {
+        self.fading = None;
+        self.widget_exit = None;
         if self.job.take().is_some()
             && let Some(host) = self.host.take()
         {
@@ -1064,6 +1250,7 @@ impl Lyrics {
             return;
         }
         self.hide_from = self.container_alpha(now);
+        self.companion_from = self.widget_reveal_alpha(now);
         self.expanded = false;
         // Reuse the pending lyrics lookup when the notch expands again.
         if self.kind != Some(Source::Lyrics)
@@ -1083,6 +1270,12 @@ impl Lyrics {
 
     pub fn advance_hide(&mut self, now: f64) {
         self.now = now;
+        if let Some(exit) = &mut self.fading {
+            exit.0.now = now;
+            if self.reduced || exit.0.hiding_at.is_some_and(|start| now - start >= 300.0) {
+                self.fading = None;
+            }
+        }
         if self.reduced
             || self
                 .companion_start
@@ -1124,15 +1317,24 @@ impl Lyrics {
         )
     }
 
+    fn widget_exit_alpha(&self, now: f64) -> f64 {
+        let (start, from) = self.widget_exit.unwrap_or((self.started, 1.0));
+        from * (1.0 - exp_in(progress(now - start, 250.0), 4.0))
+    }
+
     pub fn widget_reveal_alpha(&self, now: f64) -> f64 {
         if let Some(start) = self.companion_start {
             if self.reduced {
                 return 1.0;
             }
-            return exponential(progress(now - start - 150.0, 350.0), 6.0);
+            return mix(
+                self.companion_from,
+                1.0,
+                exponential(progress(now - start - 150.0, 350.0), 6.0),
+            );
         }
         if self.active() && !self.reduced {
-            return 1.0 - exp_in(progress(now - self.started, 250.0), 4.0);
+            return self.widget_exit_alpha(now);
         }
         f64::from(!self.active())
     }
@@ -1227,6 +1429,14 @@ impl Lyrics {
         self.request_buf.clear();
         let request = CanvasRequest {
             title: &track.track,
+            album: &track.album,
+            media_source: &track.media_source,
+            youtube_video_id: resolve_video_id(&track.youtube_video_id, &self.last_video_id),
+            preview_ms: if is_tidal_preview(track) {
+                track.duration_ticks / TICKS_PER_MILLISECOND
+            } else {
+                0
+            },
             artist: &track.artist,
             duration_ms: lookup_duration_ticks(track) / TICKS_PER_MILLISECOND,
             consent_granted: true,
@@ -1258,6 +1468,7 @@ impl Lyrics {
                 title: &track.track,
                 artist: &track.artist,
                 album: &track.album,
+                media_source: &track.media_source,
                 duration_seconds: lookup_duration_ticks(track) / TICKS_PER_SECOND,
                 provider_order: self.policy.lyrics.as_deref(),
                 youtube_video_id: video_id,
@@ -1320,9 +1531,7 @@ impl Lyrics {
                 job_id,
                 lyrics,
                 provider,
-            } if self.job == Some(job_id) && self.lines.words.is_empty() => {
-                (Some(lyrics), provider)
-            }
+            } if self.job == Some(job_id) => (Some(lyrics), provider),
             MediaEvent::LyricsCompleted {
                 job_id,
                 lyrics,
@@ -1354,7 +1563,7 @@ impl Lyrics {
         if lines.lines.is_empty() {
             return false;
         }
-        if !self.lines.words.is_empty() && lines.words.is_empty() {
+        if classify_sync_tier(lines, false) < classify_sync_tier(&self.lines, false) {
             return false;
         }
         !(lines.words.is_empty()
@@ -1380,9 +1589,9 @@ impl Lyrics {
             }
         } else if self.job.is_none() && self.timeline.is_empty() {
             if self.expanded && matches!(self.current, Cue::Search(_)) {
+                self.begin_exit(&MediaSnapshot::default());
                 self.current = Cue::Hidden;
                 self.previous = Cue::Hidden;
-                self.companion_start = (!self.reduced).then_some(self.now);
             }
             self.canvas_url = None;
             self.canvas_job = None;
@@ -1424,7 +1633,7 @@ impl Lyrics {
             && (matches!(self.current, Cue::Search(_))
                 || self.now - self.changed < 560.0
                 || self.now - self.started < 420.0);
-        hiding || active
+        self.fading.is_some() || hiding || active
     }
 
     pub fn sample(&mut self, position: i64, now: f64) {
@@ -1452,7 +1661,20 @@ impl Lyrics {
             self.current = next;
             self.changed = now;
             if self.previous == Cue::Hidden {
-                self.started = now;
+                let from = if self.companion_start.is_some() {
+                    self.widget_reveal_alpha(now)
+                } else {
+                    1.0
+                };
+                self.companion_start = None;
+                self.widget_exit = Some((now, from));
+                // A fast cache hit can arrive while the previous line is still fading.
+                self.started = self
+                    .fading
+                    .as_ref()
+                    .and_then(|exit| exit.0.hiding_at)
+                    .map_or(now, |start| now.max(start + 300.0));
+                self.changed = self.started;
             }
         }
     }
@@ -1465,6 +1687,9 @@ impl Lyrics {
     }
 
     fn line_entrance(&self) -> (f64, f64, f64) {
+        if matches!(self.previous, Cue::Line(_)) {
+            return (0.0, 420.0, LINE_HEIGHT);
+        }
         let karaoke = self.word_timed();
         let (delay, y) = match self.previous {
             Cue::Search(_) => (75.0, 10.0),
@@ -1488,10 +1713,28 @@ impl Lyrics {
     }
 
     pub fn pose(&self, outgoing: bool) -> (f64, f64) {
+        self.row_pose(outgoing, LINE_HEIGHT, 0.0)
+    }
+
+    pub(super) fn row_pose(&self, outgoing: bool, distance: f64, row: f64) -> (f64, f64) {
         if self.reduced {
             return (f64::from(!outgoing), 0.0);
         }
         let elapsed = self.now - self.changed;
+        let active_y = if self.word_timed() { 0.0 } else { -1.25 };
+        if matches!((self.previous, self.current), (Cue::Line(_), Cue::Line(_))) {
+            let (_, duration, _) = self.line_entrance();
+            let p = progress(elapsed, duration);
+            // Stagger around the cue boundary, keeping both endpoints fixed.
+            let p = p - 0.2 * row * p * (1.0 - p);
+            let t = spline(p, (0.25, 0.05), (0.22, 1.0));
+            let y = mix(self.outgoing.1 + distance, active_y, t);
+            return if outgoing {
+                (self.outgoing.0 * (1.0 - t).powi(2), y - distance)
+            } else {
+                (1.0 - (1.0 - t).powi(2), y)
+            };
+        }
         if outgoing {
             return self.outgoing_pose(elapsed, self.word_timed());
         }
@@ -1510,7 +1753,7 @@ impl Lyrics {
         }
         let (delay, duration, y) = self.line_entrance();
         let t = exponential(progress(elapsed - delay, duration), 5.0);
-        (t, (1.0 - t) * y)
+        (t, mix(y, active_y, t))
     }
 
     fn outgoing_pose(&self, elapsed: f64, karaoke: bool) -> (f64, f64) {

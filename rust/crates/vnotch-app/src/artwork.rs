@@ -10,7 +10,7 @@ use vnotch_core::media::artwork::{
     ArtworkBoundsInput, compute_square_crop_metrics, detect_content_bounds_checked,
     detect_spotify_smtc_cover_bounds,
 };
-use vnotch_core::media::platform::{MediaPlatform, contains_icase};
+use vnotch_core::media::platform::MediaPlatform;
 use vnotch_core::settings::NotchSettings;
 use vnotch_rust::events::{EventQueue, WM_VNOTCH_WAKE};
 use vnotch_rust::ml::ort_dml::{SmartCropEngine, SmartCropEngineConfig};
@@ -20,7 +20,7 @@ use windows::Graphics::Imaging::{
     BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
     ColorManagementMode, ExifOrientationMode,
 };
-use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
 use super::Result;
@@ -71,6 +71,20 @@ mod tests {
         assert_eq!(request["youtubeVideoId"], "abcdefghijk");
         assert_eq!(request["mediaSource"], "YouTube Music");
         Ok(())
+    }
+
+    #[test]
+    fn same_title_from_another_session_rejects_the_old_thumbnail() {
+        let mut art = Artwork::default();
+        let first = song("Same");
+        let second = MediaSnapshot {
+            session_key: "other".into(),
+            ..first.clone()
+        };
+        let old = art.changed(&MediaSnapshot::default(), &first).unwrap();
+        let new = art.changed(&first, &second).unwrap();
+        assert_ne!(old.generation, new.generation);
+        assert!(new.properties.is_none());
     }
 
     #[test]
@@ -1095,11 +1109,7 @@ impl Artwork {
     }
 
     fn same_track(old: &MediaSnapshot, new: &MediaSnapshot) -> bool {
-        if new.track.trim().is_empty()
-            || (!new.youtube_video_id.is_empty()
-                && !old.youtube_video_id.is_empty()
-                && old.youtube_video_id != new.youtube_video_id)
-        {
+        if new.track.trim().is_empty() || old.recording_changed(&new.album, &new.youtube_video_id) {
             return false;
         }
         let identity = |song: &MediaSnapshot| {
@@ -1303,6 +1313,7 @@ impl Artwork {
             serde_json::json!({
                 "track": new.track, "artist": new.artist, "sourceAppId": new.source_app_id,
                 "youtubeVideoId": new.youtube_video_id, "mediaSource": new.media_source,
+                "browserLookupDone": request.platform.is_youtube() || request.platform == MediaPlatform::Browser,
                 "enableYoutubeApi": key.is_some(), "youtubeApiKey": key.unwrap_or_default()
             })
             .to_string()
@@ -1569,8 +1580,7 @@ pub struct Request {
     local: bool,
     fallback: Option<Vec<u8>>,
     generation: u64,
-    app: String,
-    title: String,
+    properties: Option<GlobalSystemMediaTransportControlsSessionMediaProperties>,
     platform: MediaPlatform,
     browser: bool,
     topic: bool,
@@ -1583,8 +1593,7 @@ impl Request {
             local: snapshot.has_thumbnail && !snapshot.source_app_id.is_empty(),
             fallback: None,
             generation,
-            app: snapshot.source_app_id.clone(),
-            title: snapshot.track.clone(),
+            properties: snapshot.properties.clone(),
             platform: MediaPlatform::parse(&snapshot.media_source),
             browser: snapshot.is_browser_session,
             topic: snapshot.artist.to_ascii_lowercase().ends_with(" - topic"),
@@ -1937,27 +1946,12 @@ async fn load(request: &Request) -> Result<Option<RgbaImage>> {
     if !request.local {
         return Ok(None);
     }
-    let manager = Manager::RequestAsync()?.await?;
-    let sessions = manager.GetSessions()?;
-    for index in 0..sessions.Size()? {
-        let session = sessions.GetAt(index)?;
-        if !session
-            .SourceAppUserModelId()?
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&request.app)
-        {
-            continue;
-        }
-        let props = session.TryGetMediaPropertiesAsync()?.await?;
-        let title = props.Title()?.to_string_lossy();
-        if !request.title.is_empty() && !contains_icase(&title, &request.title) {
-            continue;
-        }
-        let stream = props.Thumbnail()?.OpenReadAsync()?.await?;
-        let decoder = BitmapDecoder::CreateAsync(&stream)?.await?;
-        return decode(&decoder, request).await;
-    }
-    Ok(None)
+    let Some(props) = &request.properties else {
+        return Ok(None);
+    };
+    let stream = props.Thumbnail()?.OpenReadAsync()?.await?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.await?;
+    decode(&decoder, request).await
 }
 
 async fn decode(decoder: &BitmapDecoder, request: &Request) -> Result<Option<RgbaImage>> {
