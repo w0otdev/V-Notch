@@ -6927,9 +6927,10 @@ impl Preview {
 
     fn controls_event(&mut self, msg: &MSG, now: f64) -> Result<Option<bool>> {
         if msg.message == WM_MOUSEMOVE {
-            let (x, _) = self.point(msg.lParam, now);
+            let point = self.point(msg.lParam, now);
             let was_dragging = self.view.controls.dragging();
-            self.view.controls.move_to(x, now);
+            self.view.controls.track_menu_motion(point);
+            self.view.controls.move_to(point.0, now);
             if !was_dragging && self.view.controls.dragging() {
                 self.dismiss_status_menus(now);
             }
@@ -6948,7 +6949,11 @@ impl Preview {
                 ReleaseCapture();
             }
         }
-        let pointer = clicked.then(|| self.point(msg.lParam, now).0);
+        let pointer = clicked.then(|| {
+            let point = self.point(msg.lParam, now);
+            self.view.controls.track_menu_motion(point);
+            point.0
+        });
         let release = self
             .view
             .controls
