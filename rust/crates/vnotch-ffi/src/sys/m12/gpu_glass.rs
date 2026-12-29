@@ -262,6 +262,65 @@ impl TextureInput<'_> {
     }
 }
 
+const FAST_POLL_BUDGET: Duration = Duration::from_micros(250);
+const FAST_POLL_MAX_ITERS: u32 = 32;
+const FAST_SPIN_ITERS: u32 = 8;
+
+#[inline]
+const fn f32_4_bit_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+        && a[3].to_bits() == b[3].to_bits()
+}
+
+fn shader_constants_eq(a: &ShaderConstants, b: &ShaderConstants) -> bool {
+    f32_4_bit_eq(a.crop, b.crop)
+        && f32_4_bit_eq(a.desktop, b.desktop)
+        && f32_4_bit_eq(a.pass, b.pass)
+        && f32_4_bit_eq(a.source_region, b.source_region)
+        && f32_4_bit_eq(a.detail_region, b.detail_region)
+        && a.lens
+            .iter()
+            .zip(b.lens.iter())
+            .all(|(&x, &y)| f32_4_bit_eq(x, y))
+}
+
+#[derive(Default)]
+struct DeviceBindCache {
+    common_bound: bool,
+    scissor_enabled: bool,
+    scissor_size: (i32, i32),
+    bound_cb: usize,
+    bound_ps: usize,
+    bound_rtv: usize,
+    bound_vp: Option<(u32, u32, u32, u32)>,
+    last_cb_upload: Option<(usize, ShaderConstants)>,
+}
+
+impl DeviceBindCache {
+    fn invalidate_all(&mut self) {
+        *self = Self::default();
+    }
+
+    fn clear_io(&mut self) {
+        self.bound_rtv = 0;
+    }
+
+    fn release_cb(&mut self, cb_raw: usize) {
+        if self.bound_cb == cb_raw {
+            self.bound_cb = 0;
+        }
+        if self
+            .last_cb_upload
+            .as_ref()
+            .is_some_and(|(id, _)| *id == cb_raw)
+        {
+            self.last_cb_upload = None;
+        }
+    }
+}
+
 /// Shared D3D11 device + precompiled shaders + sampler/rasterizer cached weakly per adapter LUID.
 pub struct GlassDevice {
     /// D3D11 device bound to the selected adapter.
@@ -294,6 +353,7 @@ pub struct GlassDevice {
     pub scissor_rasterizer: ID3D11RasterizerState,
     /// Reentrant lock serializing immediate-context command chains across pipelines.
     pub commands: ReentrantMutex<()>,
+    bind_cache: Mutex<DeviceBindCache>,
 }
 
 // SAFETY: D3D11 immediate context has `SetMultithreadProtected(TRUE)` and `commands` serializes draw chains.
@@ -355,6 +415,7 @@ impl GlassDevice {
             device,
             context,
             commands: ReentrantMutex::new(()),
+            bind_cache: Mutex::new(DeviceBindCache::default()),
         })
     }
 
@@ -573,8 +634,15 @@ unsafe fn copy_mapped_rows(
     row_bytes: usize,
     rows: usize,
 ) -> HRESULT {
+    let Some(total) = row_bytes.checked_mul(rows) else {
+        return E_FAIL;
+    };
+    if total == 0 {
+        return S_OK;
+    }
     let pitch = mapped.RowPitch as usize;
     if mapped.pData.is_null()
+        || pixels.len() < total
         || pitch < row_bytes
         || pitch
             .checked_mul(rows)
@@ -582,18 +650,16 @@ unsafe fn copy_mapped_rows(
     {
         return E_FAIL;
     }
-    if pitch == row_bytes {
-        let total = row_bytes * rows;
-        // SAFETY: pitch equals row_bytes, so all `rows` form one contiguous `total`-byte block.
-        let source = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total) };
+    let src_base = mapped.pData.cast::<u8>();
+    if pitch == row_bytes || rows == 1 {
+        // SAFETY: `total <= pixels.len()` and `pitch == row_bytes` (or single row) forms one contiguous block.
+        let source = unsafe { std::slice::from_raw_parts(src_base, total) };
         pixels[..total].copy_from_slice(source);
         return S_OK;
     }
     for (index, row) in pixels.chunks_exact_mut(row_bytes).take(rows).enumerate() {
         // SAFETY: each read lies within one mapped row and excludes pitch padding.
-        let source = unsafe {
-            std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(index * pitch), row_bytes)
-        };
+        let source = unsafe { std::slice::from_raw_parts(src_base.add(index * pitch), row_bytes) };
         row.copy_from_slice(source);
     }
     S_OK
@@ -1068,6 +1134,11 @@ unsafe impl Send for GpuGlass {}
 
 impl Drop for GpuGlass {
     fn drop(&mut self) {
+        let cb_raw = self.constants.as_raw() as usize;
+        {
+            let _guard = self.shared_device.commands.lock();
+            self.shared_device.bind_cache.lock().release_cb(cb_raw);
+        }
         self.reset_capture();
     }
 }
@@ -1301,6 +1372,7 @@ impl GpuGlass {
     pub fn reset(&mut self) {
         let cmds = Arc::clone(&self.shared_device);
         let _guard = cmds.commands.lock();
+        self.shared_device.bind_cache.lock().invalidate_all();
         self.state.set(FrameRenderState::PENDING, false);
         self.reset_capture();
         self.track.pyramid.clear();
@@ -1603,7 +1675,7 @@ impl GpuGlass {
         }
     }
 
-    /// Waits up to `timeout_ms` for pending GPU completion via `ID3D11Fence` event.
+    /// Waits up to `timeout_ms` for pending GPU completion via short bounded poll then `ID3D11Fence` event.
     #[must_use]
     pub fn wait_ready(&self, timeout_ms: u32) -> i32 {
         let Some(ref fence) = self.completion_fence else {
@@ -1612,8 +1684,14 @@ impl GpuGlass {
         if !self.state.has(FrameRenderState::PENDING) || self.completion_event.is_null() {
             return S_FALSE.0;
         }
-        if self.completion_ready() == S_OK.0 {
-            return S_OK.0;
+        let cur = self.completion_ready();
+        if cur != S_FALSE.0 || timeout_ms == 0 {
+            return cur;
+        }
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let fast = poll_ready_briefly(deadline, || self.completion_ready());
+        if fast != S_FALSE.0 || Instant::now() >= deadline {
+            return fast;
         }
         // SAFETY: resets completion event and binds it to `fence_value`.
         unsafe {
@@ -1622,13 +1700,13 @@ impl GpuGlass {
                 return e.code().0;
             }
         }
-        self.poll_fence_until(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+        self.poll_fence_until(deadline)
     }
 
     fn poll_fence_until(&self, deadline: Instant) -> i32 {
         loop {
             let cur = self.completion_ready();
-            if cur == S_OK.0 || cur < 0 {
+            if cur != S_FALSE.0 {
                 return cur;
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -1945,22 +2023,65 @@ impl GpuGlass {
     }
 
     fn bind_common_fullscreen_state(&self) {
-        let cbs = [Some(self.constants.clone())];
-        let smps = [Some(self.shared_device.sampler.clone())];
-        // SAFETY: binds invariant D3D11 pipeline state once for all fullscreen passes in this frame.
-        unsafe {
-            self.context.PSSetConstantBuffers(0, Some(&cbs));
-            self.context.PSSetSamplers(0, Some(&smps));
-            self.context.OMSetBlendState(None, None, u32::MAX);
-            self.context.OMSetDepthStencilState(None, 0);
-            self.context.GSSetShader(None, None);
-            self.context.HSSetShader(None, None);
-            self.context.DSSetShader(None, None);
-            self.context.RSSetState(&self.shared_device.rasterizer);
-            self.context.IASetInputLayout(None);
-            self.context
-                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.shared_device.vertex, None);
+        let cb_raw = self.constants.as_raw() as usize;
+        let mut cache = self.shared_device.bind_cache.lock();
+        if !cache.common_bound {
+            let smps = [Some(self.shared_device.sampler.clone())];
+            // SAFETY: binds invariant D3D11 pipeline state once under `commands`.
+            unsafe {
+                self.context.PSSetSamplers(0, Some(&smps));
+                self.context.OMSetBlendState(None, None, u32::MAX);
+                self.context.OMSetDepthStencilState(None, 0);
+                self.context.GSSetShader(None, None);
+                self.context.HSSetShader(None, None);
+                self.context.DSSetShader(None, None);
+                self.context.RSSetState(&self.shared_device.rasterizer);
+                self.context.IASetInputLayout(None);
+                self.context
+                    .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.VSSetShader(&self.shared_device.vertex, None);
+            }
+            cache.common_bound = true;
+            cache.scissor_enabled = false;
+        }
+        if cache.bound_cb != cb_raw {
+            let cbs = [Some(self.constants.clone())];
+            // SAFETY: binds this pipeline's constant buffer at slot `b0` under `commands`.
+            unsafe { self.context.PSSetConstantBuffers(0, Some(&cbs)) };
+            cache.bound_cb = cb_raw;
+        }
+    }
+
+    fn set_rasterizer_state(&self, scissor: Option<(i32, i32)>) {
+        let mut cache = self.shared_device.bind_cache.lock();
+        match scissor {
+            Some((w, h)) => {
+                if !cache.scissor_enabled {
+                    // SAFETY: enables scissor rasterizer state under `commands`.
+                    unsafe {
+                        self.context
+                            .RSSetState(&self.shared_device.scissor_rasterizer);
+                    }
+                    cache.scissor_enabled = true;
+                }
+                if cache.scissor_size != (w, h) {
+                    let rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    };
+                    // SAFETY: updates scissor rect `[0..w, 0..h]` under `commands`.
+                    unsafe { self.context.RSSetScissorRects(Some(&[rect])) };
+                    cache.scissor_size = (w, h);
+                }
+            }
+            None if cache.scissor_enabled => {
+                // SAFETY: restores non-scissored rasterizer state under `commands`.
+                unsafe { self.context.RSSetState(&self.shared_device.rasterizer) };
+                cache.scissor_enabled = false;
+            }
+            None => {}
         }
     }
 
@@ -1973,30 +2094,82 @@ impl GpuGlass {
         let (src, detail) = inputs;
         set_region(&mut data.source_region, src);
         set_region(&mut data.detail_region, detail);
-        let vp = D3D11_VIEWPORT {
-            TopLeftX: viewport.0,
-            TopLeftY: viewport.1,
-            Width: u32_f32(viewport.2),
-            Height: u32_f32(viewport.3),
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        let rtv_slice = [dest.cloned()];
+        self.apply_pass_bindings_and_draw((src, detail), (dest, viewport), (shader, data));
+    }
+
+    fn sync_pass_cb_and_rtv(
+        &self,
+        cache: &mut DeviceBindCache,
+        dest: Option<&ID3D11RenderTargetView>,
+        data: &ShaderConstants,
+    ) {
+        let cb_raw = self.constants.as_raw() as usize;
+        let cb_same = cache
+            .last_cb_upload
+            .as_ref()
+            .is_some_and(|(id, prev)| *id == cb_raw && shader_constants_eq(prev, data));
+        if !cb_same {
+            // SAFETY: updates `self.constants` with current pass constants under `commands`.
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.constants,
+                    0,
+                    None,
+                    (&raw const *data).cast(),
+                    0,
+                    0,
+                );
+            }
+            cache.last_cb_upload = Some((cb_raw, *data));
+        }
+        let rtv_raw = dest.map_or(0, |r| r.as_raw() as usize);
+        if cache.bound_rtv != rtv_raw {
+            let rtv_slice = [dest.cloned()];
+            // SAFETY: binds pass render target under `commands`.
+            unsafe { self.context.OMSetRenderTargets(Some(&rtv_slice), None) };
+            cache.bound_rtv = rtv_raw;
+        }
+    }
+
+    fn apply_pass_bindings_and_draw(
+        &self,
+        (src, detail): (&TextureInput<'_>, &TextureInput<'_>),
+        (dest, viewport): (Option<&ID3D11RenderTargetView>, (f32, f32, u32, u32)),
+        (shader, data): (&ID3D11PixelShader, &ShaderConstants),
+    ) {
+        let mut cache = self.shared_device.bind_cache.lock();
+        self.sync_pass_cb_and_rtv(&mut cache, dest, data);
+        let vp_key = (
+            viewport.0.to_bits(),
+            viewport.1.to_bits(),
+            viewport.2,
+            viewport.3,
+        );
+        if cache.bound_vp != Some(vp_key) {
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: viewport.0,
+                TopLeftY: viewport.1,
+                Width: u32_f32(viewport.2),
+                Height: u32_f32(viewport.3),
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            // SAFETY: binds viewport matching pass dimensions under `commands`.
+            unsafe {
+                self.context
+                    .RSSetViewports(Some(core::slice::from_ref(&vp)));
+            }
+            cache.bound_vp = Some(vp_key);
+        }
+        let ps_raw = shader.as_raw() as usize;
+        if cache.bound_ps != ps_raw {
+            // SAFETY: binds pixel shader owned by `shared_device` under `commands`.
+            unsafe { self.context.PSSetShader(shader, None) };
+            cache.bound_ps = ps_raw;
+        }
         let srvs = [src.view.cloned(), detail.view.cloned()];
-        // SAFETY: `bind_common_fullscreen_state` already bound invariant pipeline state under `commands`.
+        // SAFETY: invariant pipeline state is bound and SRVs/RTV are non-aliasing.
         unsafe {
-            self.context.UpdateSubresource(
-                &self.constants,
-                0,
-                None,
-                (&raw const *data).cast(),
-                0,
-                0,
-            );
-            self.context.OMSetRenderTargets(Some(&rtv_slice), None);
-            self.context
-                .RSSetViewports(Some(core::slice::from_ref(&vp)));
-            self.context.PSSetShader(shader, None);
             self.context.PSSetShaderResources(0, Some(&srvs));
             self.context.Draw(3, 0);
         }
@@ -2009,6 +2182,7 @@ impl GpuGlass {
             self.context.PSSetShaderResources(0, Some(&empty));
             self.context.OMSetRenderTargets(None, None);
         }
+        self.shared_device.bind_cache.lock().clear_io();
     }
 
     fn ensure_output(&mut self, frame: &GpuFrame) -> bool {
@@ -2619,6 +2793,7 @@ impl GpuGlass {
         ctx: ((&[u32; 6], &[u32; 6]), &mut ShaderConstants),
     ) {
         let ((active_w, active_h), data) = ctx;
+        self.set_rasterizer_state(None);
         self.run_crop_pass(f_wh, data);
         self.run_downsample_chain((levels, effective_blur), (active_w, active_h), data);
         self.run_upsample_chain(f_wh, (levels, effective_blur), ((active_w, active_h), data));
@@ -2733,20 +2908,7 @@ impl GpuGlass {
         (out_w, out_h, scissored): (i32, i32, bool),
         (sh, data): (&ID3D11PixelShader, &mut ShaderConstants),
     ) {
-        if scissored {
-            let scissor = RECT {
-                left: 0,
-                top: 0,
-                right: out_w,
-                bottom: out_h,
-            };
-            // SAFETY: restricts pixel shader output to `[0..out_w, 0..out_h]` without altering viewport/UVs.
-            unsafe {
-                self.context
-                    .RSSetState(&self.shared_device.scissor_rasterizer);
-                self.context.RSSetScissorRects(Some(&[scissor]));
-            }
-        }
+        self.set_rasterizer_state(scissored.then_some((out_w, out_h)));
         let rtv_cloned = self.output[self.track.next_output].rtv.clone();
         let res_in = self.track.resolved.input(fw, fh);
         let empty = TextureInput::empty();
@@ -2755,10 +2917,6 @@ impl GpuGlass {
             (rtv_cloned.as_ref(), (0.0, 0.0, fw, fh)),
             (sh, data),
         );
-        if scissored {
-            // SAFETY: restores default non-scissored rasterizer state.
-            unsafe { self.context.RSSetState(&self.shared_device.rasterizer) };
-        }
     }
 
     fn run_final_refract_or_copy(
@@ -2822,15 +2980,16 @@ impl GpuGlass {
             self.cross_adapter
                 .queue_copy(&self.context, tex, self.present_region());
         }
-        // SAFETY: marks D3D11 event query and optional `ID3D11Fence` signal, then flushes.
+        // SAFETY: signals active `ID3D11Fence` (or fallback `D3D11_QUERY_EVENT`) and flushes.
         unsafe {
-            self.context.End(&self.completed);
             if let (Some(fc), Some(fn_obj)) =
                 (self.fence_context.as_ref(), self.completion_fence.as_ref())
                 && !self.completion_event.is_null()
             {
                 self.fence_value += 1;
                 fc.Signal(fn_obj, self.fence_value)?;
+            } else {
+                self.context.End(&self.completed);
             }
             self.context.Flush();
             self.state.set(FrameRenderState::PENDING, true);
@@ -2965,6 +3124,7 @@ impl GpuGlass {
         let _guard = self.shared_device.commands.lock();
         wb.expected_samples = 0;
         self.bind_common_fullscreen_state();
+        self.set_rasterizer_state(None);
         // SAFETY: brackets opaque window draws in `D3D11_QUERY_OCCLUSION`.
         unsafe {
             self.context.Begin(&wb.query);
@@ -3672,6 +3832,27 @@ fn compute_present_region(
     }
 }
 
+fn poll_ready_briefly(deadline: Instant, mut check: impl FnMut() -> i32) -> i32 {
+    let fast_deadline = deadline.min(Instant::now() + FAST_POLL_BUDGET);
+    for iter in 0..FAST_POLL_MAX_ITERS {
+        let cur = check();
+        if cur != S_FALSE.0 {
+            return cur;
+        }
+        if Instant::now() >= fast_deadline {
+            break;
+        }
+        if iter < FAST_SPIN_ITERS {
+            for _ in 0..16 {
+                core::hint::spin_loop();
+            }
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    check()
+}
+
 fn now_ms() -> u64 {
     if cfg!(miri) {
         0
@@ -3685,9 +3866,11 @@ fn now_ms() -> u64 {
 mod tests {
     use super::{
         D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, DXGI_FORMAT_B8G8R8A8_UNORM,
-        DXGI_FORMAT_R16G16B16A16_FLOAT, E_FAIL, S_OK, compute_present_region, copy_mapped_rows,
-        desktop_desc_matches, valid_bgra_layout,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DeviceBindCache, E_FAIL, S_FALSE, S_OK, ShaderConstants,
+        compute_present_region, copy_mapped_rows, desktop_desc_matches, poll_ready_briefly,
+        shader_constants_eq, valid_bgra_layout,
     };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn desktop_desc_matches_checks_width_height_and_format() {
@@ -3775,5 +3958,102 @@ mod tests {
             (clamped.left, clamped.top, clamped.right, clamped.bottom),
             (0, 0, 384, 128)
         );
+    }
+
+    #[test]
+    fn readback_contiguous_fast_path_copies_all_rows_and_rejects_short_dest() {
+        let mut source = [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: source.as_mut_ptr().cast(),
+            RowPitch: 4,
+            DepthPitch: 12,
+        };
+        let mut output = [0_u8; 16];
+        assert_eq!(
+            // SAFETY: `source` owns 3 tight 4-byte rows for this call.
+            unsafe { copy_mapped_rows(&mapped, &mut output, 4, 3) },
+            S_OK
+        );
+        assert_eq!(&output[..12], &source);
+        assert_eq!(&output[12..], &[0, 0, 0, 0]);
+
+        let mut short_out = [0_u8; 8];
+        assert_eq!(
+            // SAFETY: `short_out` is too small for 3 rows and must fail before writing.
+            unsafe { copy_mapped_rows(&mapped, &mut short_out, 4, 3) },
+            E_FAIL
+        );
+
+        let single_row_padded = D3D11_MAPPED_SUBRESOURCE {
+            pData: source.as_mut_ptr().cast(),
+            RowPitch: 12,
+            DepthPitch: 12,
+        };
+        let mut one_row = [0_u8; 4];
+        assert_eq!(
+            // SAFETY: single row with padded pitch copies `row_bytes` contiguously.
+            unsafe { copy_mapped_rows(&single_row_padded, &mut one_row, 4, 1) },
+            S_OK
+        );
+        assert_eq!(one_row, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn poll_ready_briefly_handles_fast_completion_errors_and_bounds_pending() {
+        let mut calls = 0u32;
+        let ok = poll_ready_briefly(Instant::now() + Duration::from_millis(5), || {
+            calls += 1;
+            if calls >= 4 { S_OK.0 } else { S_FALSE.0 }
+        });
+        assert_eq!(ok, S_OK.0);
+        assert_eq!(calls, 4);
+
+        let mut err_calls = 0u32;
+        let err = poll_ready_briefly(Instant::now() + Duration::from_millis(5), || {
+            err_calls += 1;
+            E_FAIL.0
+        });
+        assert_eq!(err, E_FAIL.0);
+        assert_eq!(err_calls, 1);
+
+        let mut pend_calls = 0u32;
+        let pend = poll_ready_briefly(Instant::now() + Duration::from_millis(5), || {
+            pend_calls += 1;
+            S_FALSE.0
+        });
+        assert_eq!(pend, S_FALSE.0);
+        assert!(pend_calls <= 33);
+    }
+
+    #[test]
+    fn shader_constants_eq_and_bind_cache_track_changes_cleanly() {
+        let a = ShaderConstants::default();
+        let mut b = a;
+        assert!(shader_constants_eq(&a, &b));
+        b.pass[2] = 1.0;
+        assert!(!shader_constants_eq(&a, &b));
+        b.pass[2] = 0.0;
+        b.lens[17][0] = -0.0;
+        assert!(!shader_constants_eq(&a, &b));
+
+        let mut cache = DeviceBindCache {
+            common_bound: true,
+            scissor_enabled: true,
+            scissor_size: (320, 96),
+            bound_cb: 0x1000,
+            bound_ps: 0x2000,
+            bound_rtv: 0x3000,
+            bound_vp: Some((0, 0, 320, 96)),
+            last_cb_upload: Some((0x1000, a)),
+        };
+        cache.clear_io();
+        assert_eq!(cache.bound_rtv, 0);
+        assert_eq!(cache.bound_cb, 0x1000);
+        cache.release_cb(0x1000);
+        assert_eq!(cache.bound_cb, 0);
+        assert!(cache.last_cb_upload.is_none());
+        cache.invalidate_all();
+        assert!(!cache.common_bound);
+        assert!(cache.bound_vp.is_none());
     }
 }

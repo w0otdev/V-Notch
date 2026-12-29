@@ -3,11 +3,15 @@
 use super::interaction::LensInput;
 use super::{Plan, blur_sigma};
 use crate::Result;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 use vnotch_core::glass::{UiBatchBuilder, UiBatchStats, compute_rim_width};
 use vnotch_core::settings::LiquidGlassConfig;
+use vnotch_rust::sys::m04::win32_misc::{create_high_res_timer, set_waitable_timer};
 use vnotch_rust::sys::m12::gpu_glass::{GpuFrame, GpuGlass};
 use vnotch_rust::sys::m12::gpu_ui_batch::{GpuDriverKind, GpuUiBatchRenderer, GpuUiDrawReport};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 #[allow(
     clippy::cast_possible_truncation,
@@ -67,6 +71,55 @@ pub(super) fn source_as_le_bytes(source: &[u32]) -> &[u8] {
 }
 
 const E_PENDING_HR: i32 = -2_147_483_638;
+const FAST_READBACK_WAIT: Duration = Duration::from_micros(400);
+const READBACK_RETRY_WAIT: Duration = Duration::from_micros(300);
+
+enum RetryTimer {
+    Uninit,
+    Ready(OwnedHandle),
+    Unavailable,
+}
+
+impl RetryTimer {
+    fn ensure_handle(&mut self) -> Option<HANDLE> {
+        if matches!(self, Self::Uninit) {
+            *self = match create_high_res_timer() {
+                Ok(raw) => {
+                    // SAFETY: M04 returns a newly created, valid waitable timer handle with
+                    // ownership transferred to this `OwnedHandle`.
+                    Self::Ready(unsafe { OwnedHandle::from_raw_handle(raw as _) })
+                }
+                Err(_) => Self::Unavailable,
+            };
+        }
+        match self {
+            Self::Ready(handle) => Some(handle.as_raw_handle()),
+            Self::Uninit | Self::Unavailable => None,
+        }
+    }
+
+    fn wait(&mut self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        if let Some(raw) = self.ensure_handle() {
+            let ticks = i64::try_from(duration.as_nanos().div_ceil(100))
+                .unwrap_or(1)
+                .max(1);
+            if set_waitable_timer(raw as isize, -ticks) {
+                let guard_ms = u32::try_from(duration.as_millis().saturating_add(5)).unwrap_or(5);
+                // SAFETY: `raw` is owned by `self` for the entire wait and was just armed above.
+                let _ = unsafe { WaitForSingleObject(raw, guard_ms) };
+                return;
+            }
+        }
+        if duration <= Duration::from_millis(2) {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(duration.min(Duration::from_millis(1)));
+        }
+    }
+}
 
 pub(super) enum WindowGpuOutcome {
     Ready(Vec<u8>),
@@ -87,6 +140,7 @@ fn validate_glass_readback(bgra: &[u8]) -> Result<()> {
 pub(super) struct GpuLens {
     device: GpuGlass,
     uploaded_len: usize,
+    retry_timer: RetryTimer,
 }
 
 impl GpuLens {
@@ -95,6 +149,7 @@ impl GpuLens {
         Ok(Self {
             device,
             uploaded_len: 0,
+            retry_timer: RetryTimer::Uninit,
         })
     }
 
@@ -176,24 +231,50 @@ impl GpuLens {
     }
 
     fn read_frame(&mut self, w: i32, h: i32) -> Result<Vec<u8>> {
-        let mut output = vec![0; usize::try_from(w)? * usize::try_from(h)? * 4];
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let needed = usize::try_from(w)?
+            .checked_mul(usize::try_from(h)?)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("D3D11 glass output buffer overflow")?;
+        let mut output = vec![0; needed];
+        self.read_frame_into((w, h), &mut output)?;
+        Ok(output)
+    }
+
+    fn wait_readback_retry(&mut self, started: Instant, deadline: Instant) -> Result<()> {
+        let now = Instant::now();
+        if now >= deadline {
+            self.device.reset();
+            self.uploaded_len = 0;
+            return Err("D3D11 glass readback timed out".into());
+        }
+        if now.saturating_duration_since(started) < FAST_READBACK_WAIT {
+            std::hint::spin_loop();
+            std::thread::yield_now();
+        } else {
+            let rem = deadline.saturating_duration_since(now);
+            self.retry_timer.wait(rem.min(READBACK_RETRY_WAIT));
+        }
+        Ok(())
+    }
+
+    fn read_frame_into(&mut self, (w, h): (i32, i32), output: &mut Vec<u8>) -> Result<()> {
+        let needed = usize::try_from(w)?
+            .checked_mul(usize::try_from(h)?)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("D3D11 glass output buffer overflow")?;
+        if output.len() != needed {
+            output.resize(needed, 0);
+        }
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(100);
         loop {
-            let wait = self.device.wait_ready(4);
+            let wait = self.device.wait_ready(2);
             if wait < 0 {
                 return Err(format!("D3D11 glass fence failed ({wait:#010x})").into());
             }
-            match self.device.read_bgra(w, h, &mut output) {
-                0 => {
-                    validate_glass_readback(&output)?;
-                    return Ok(output);
-                }
-                1 if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
-                1 => {
-                    self.device.reset();
-                    self.uploaded_len = 0;
-                    return Err("D3D11 glass readback timed out".into());
-                }
+            match self.device.read_bgra(w, h, output) {
+                0 => return validate_glass_readback(output),
+                1 => self.wait_readback_retry(started, deadline)?,
                 hr => return Err(format!("D3D11 glass readback failed ({hr:#010x})").into()),
             }
         }
@@ -419,5 +500,21 @@ mod tests {
         // Atlas textured quad renders solid white on top.
         assert_eq!(px(176, 64), [255, 255, 255, 255]);
         Ok(())
+    }
+
+    #[test]
+    fn retry_timer_waits_sub_millisecond_without_quantum_stall() {
+        let mut timer = RetryTimer::Uninit;
+        // Warm up once, then verify 3 consecutive sub-ms waits stay far below 15.6 ms quantum.
+        timer.wait(READBACK_RETRY_WAIT);
+        let started = Instant::now();
+        for _ in 0..3 {
+            timer.wait(READBACK_RETRY_WAIT);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(12),
+            "3x 300us retry waits took {:?} (expected sub-12ms)",
+            started.elapsed()
+        );
     }
 }
