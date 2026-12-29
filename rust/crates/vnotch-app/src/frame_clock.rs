@@ -199,6 +199,11 @@ impl FrameClock {
         self.due.is_some() && self.period <= Duration::from_millis(34)
     }
 
+    #[cfg(test)]
+    pub(super) const fn scheduled_period(&self) -> Duration {
+        self.period
+    }
+
     pub fn schedule(&mut self, start: Instant, period: Duration) {
         self.schedule_deadline(start, period, true);
     }

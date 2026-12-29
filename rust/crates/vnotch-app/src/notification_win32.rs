@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_S
 
 const MAX_CACHED_LOGOS: usize = 32;
 const MAX_LOGO_CACHE_BYTES: usize = 2 * 1024 * 1024;
-const IDLE_LOGO_CACHE_KEEP: usize = 8;
+const IDLE_LOGO_CACHE_KEEP: usize = 4;
 const MAX_LOGO_EDGE: u32 = 160;
 const MAX_START_MENU_LINKS: usize = 2048;
 const MAX_START_MENU_DEPTH: u8 = 4;

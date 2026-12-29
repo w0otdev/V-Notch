@@ -6,23 +6,22 @@
     reason = "windows::core::implement generates the COM vtable"
 )]
 
-use super::{Font, Label, Result, TextBox};
+use super::{Font, Label, Result, SharedCollection, TextBox};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use vnotch_core::foundation::arena::{FrameArena, SliceSpan, StrSpan, TypedArena};
 use windows::Win32::Foundation::{E_NOTIMPL, ERROR_INSUFFICIENT_BUFFER, RECT};
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_CLUSTER_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_HIT_TEST_METRICS,
-    DWRITE_LINE_METRICS, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-    DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
-    DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_UNDERLINE, DWRITE_UNICODE_RANGE,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteFactory2,
-    IDWriteFactory5, IDWriteFontCollection, IDWriteFontFace3, IDWriteFontFallback,
-    IDWriteGlyphRunAnalysis, IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteTextLayout,
-    IDWriteTextLayout2, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+    DWRITE_CLUSTER_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_GLYPH_RUN,
+    DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_METRICS, DWRITE_MATRIX,
+    DWRITE_MEASURING_MODE, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_UNDERLINE,
+    DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
+    IDWriteFactory2, IDWriteFontCollection, IDWriteFontFallback, IDWriteGlyphRunAnalysis,
+    IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteTextLayout, IDWriteTextLayout2,
+    IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
 use windows::core::{
     BOOL, ComObject, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result as WinResult, implement, w,
@@ -175,37 +174,30 @@ pub(super) struct FlatBoxSink<'a> {
 
 pub(super) struct Family {
     fallback: OnceLock<IDWriteFontFallback>,
-    collection: IDWriteFontCollection,
-    name: Vec<u16>,
-    weight: DWRITE_FONT_WEIGHT,
+    collection: &'static SharedCollection,
     scratch: RefCell<FallbackScratch>,
 }
 
 impl Family {
     pub(super) fn new(font: &Font) -> Result<Self> {
-        let factory: IDWriteFactory5 = font.shared.factory.cast()?;
-        let face: IDWriteFontFace3 = font.shared.face.cast()?;
-        // SAFETY: The embedded face has one backing file. The returned COM
-        // collection retains it and the family name buffer includes the NUL.
-        unsafe {
-            let mut file = None;
-            let mut count = 1;
-            face.GetFiles(&raw mut count, Some(&raw mut file))?;
-            let builder = factory.CreateFontSetBuilder()?;
-            builder.AddFontFile(file.as_ref().ok_or("Missing embedded font file")?)?;
-            let collection = factory
-                .CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?
-                .cast()?;
-            let names = face.GetFamilyNames()?;
-            let mut name = vec![0; usize::try_from(names.GetStringLength(0)?)? + 1];
-            names.GetString(0, &mut name)?;
-            Ok(Self {
-                fallback: OnceLock::new(),
-                collection,
-                name,
-                weight: face.GetWeight(),
-                scratch: RefCell::new(FallbackScratch::default()),
-            })
+        let collection = font.shared.dwrite.collection(font.shared.kind)?;
+        Ok(Self {
+            fallback: OnceLock::new(),
+            collection,
+            scratch: RefCell::new(FallbackScratch::default()),
+        })
+    }
+
+    pub(super) fn trim_idle(&self) {
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut()
+            && (scratch.utf16.capacity() > 512
+                || scratch.clusters.capacity() > 512
+                || scratch.line_metrics.capacity() > 64
+                || scratch.hit_metrics.capacity() > 64
+                || scratch.mask_samples.capacity() > 16_384
+                || scratch.blend_columns.capacity() > 512)
+        {
+            *scratch = FallbackScratch::default();
         }
     }
 
@@ -214,11 +206,11 @@ impl Family {
         self.fallback.get().is_some()
     }
 
-    fn resolve_fallback(&self, factory: &IDWriteFactory2) -> WinResult<&IDWriteFontFallback> {
+    fn resolve_fallback(&self, font: &Font) -> WinResult<&IDWriteFontFallback> {
         if let Some(existing) = self.fallback.get() {
             return Ok(existing);
         }
-        let built = Self::build_fallback(factory)?;
+        let built = font.shared.dwrite.shared_fallback(Self::build_fallback)?;
         let _ = self.fallback.set(built);
         self.fallback
             .get()
@@ -258,13 +250,13 @@ impl Family {
     }
 
     fn layout(&self, font: &Font, units: &[u16], em: f32) -> Result<IDWriteTextLayout2> {
-        let fallback = self.resolve_fallback(&font.shared.factory)?;
+        let fallback = self.resolve_fallback(font)?;
         // SAFETY: The embedded family name stays valid through CreateTextFormat.
         unsafe {
             let format = font.shared.factory.CreateTextFormat(
-                PCWSTR(self.name.as_ptr()),
-                &self.collection,
-                self.weight,
+                PCWSTR(self.collection.name().as_ptr()),
+                self.collection.collection(),
+                self.collection.weight(),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 em,

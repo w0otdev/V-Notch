@@ -8,7 +8,7 @@ use image::RgbaImage;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vnotch_core::i18n::LocaleService;
 use vnotch_core::log::runtime_log::{DEFAULT_SHUTDOWN_TIMEOUT_MS, LogLevel, RuntimeLogEngine};
 use vnotch_core::perf::{
@@ -16,13 +16,17 @@ use vnotch_core::perf::{
 };
 use vnotch_core::platform::round_to_i32_ties_even as pixel;
 use vnotch_rust::sys::m03::perf::PerfMonitorHost;
-use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+use windows_sys::Win32::Foundation::{HWND, POINT, SIZE, WPARAM};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, HTCAPTION, KillTimer, MSG, SW_HIDE, SW_SHOWNOACTIVATE,
-    SendMessageW, SetTimer, ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_TIMER,
+    DestroyWindow, DispatchMessageW, HTCAPTION, KillTimer, MSG, PostMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SendMessageW, SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_TIMER,
 };
+
+// Distinct from `window::REPOSITION` (`WM_APP + 1`), `settings_win32::CANCEL` (`WM_APP + 10`),
+// and main-window messages (`WM_APP + 1..=24`).
+const INSPECTOR_PING: u32 = WM_APP + 25;
 
 #[cfg(test)]
 mod tests {
@@ -130,14 +134,16 @@ mod tests {
         let result = (|| -> Result<()> {
             let mut inspector = Inspector::new(owner, &NotchSettings::default(), true)?;
             // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
-            assert!(inspector.hidden && unsafe { IsWindowVisible(inspector.hwnd) == 0 });
+            let initially_visible = unsafe { IsWindowVisible(inspector.hwnd) };
+            assert!(inspector.hidden && inspector.worker.is_none() && initially_visible == 0);
             inspector.set_hidden(false);
             // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
-            assert!(!inspector.hidden && unsafe { IsWindowVisible(inspector.hwnd) != 0 });
+            let shown_visible = unsafe { IsWindowVisible(inspector.hwnd) };
+            assert!(!inspector.hidden && inspector.worker.is_some() && shown_visible != 0);
             inspector.pressed = Some(Action::Logs);
             inspector.state.menu = Some(Menu::Filter);
             inspector.set_hidden(true);
-            assert!(inspector.hidden && inspector.pressed.is_none());
+            assert!(inspector.hidden && inspector.worker.is_none() && inspector.pressed.is_none());
             assert!(inspector.state.menu.is_none() && !inspector.active_at(POINT { x: 20, y: 20 }));
             // SAFETY: `inspector.hwnd` is owned by this test on the current thread.
             assert_eq!(unsafe { IsWindowVisible(inspector.hwnd) }, 0);
@@ -296,6 +302,17 @@ mod tests {
     }
 
     #[test]
+    fn closed_service_log_hub_caps_buffer_at_64_entries() {
+        let mut hub = ServiceLogHub::default();
+        for i in 0..120 {
+            hub.record(PerfHealthLevel::Nominal, "SYSTEM", &format!("event {i}"));
+        }
+        assert_eq!(hub.entries.len(), MAX_BUFFERED_SERVICE_LOGS_CLOSED);
+        assert!(hub.entries.front().unwrap().message.contains("event 56"));
+        assert!(hub.entries.back().unwrap().message.contains("event 119"));
+    }
+
+    #[test]
     fn format_entry_includes_utc_hms_and_select_view_auto_locks() {
         let entry = DiagnosticLogEntry {
             timestamp_utc_ticks: DOTNET_UNIX_EPOCH_TICKS + (3661 * 10_000_000),
@@ -330,9 +347,166 @@ mod tests {
         assert!(!view.preview_music);
         Ok(())
     }
+
+    #[test]
+    fn frame_meter_reports_true_render_duration_instead_of_inverse_fps() {
+        let mut meter = FrameMeter::default();
+        assert_eq!(meter.metrics(0.5), (0.0, 0.0, 0.0));
+        // 1 frame in 0.5 s = 2 FPS, with 0.8 ms actual render+present duration (NOT 500.0 ms).
+        meter.add(Duration::from_micros(800));
+        let (fps, frame_time_ms, max_ms) = meter.metrics(0.5);
+        assert!((fps - 2.0).abs() < 1e-6);
+        assert!((frame_time_ms - 0.8).abs() < 1e-6);
+        assert!((max_ms - 0.8).abs() < 1e-6);
+        // True low-FPS idle frame duration must not trigger false FPS-drop alerts.
+        let monitor = PerfMonitorHost::new(false);
+        let _ = monitor.tick(&PerfSampleInput {
+            fps,
+            hz: 144,
+            frame_time_ms,
+            ..Default::default()
+        });
+        assert!(
+            monitor
+                .get_logs(false)
+                .iter()
+                .all(|e| e.category != "BOTTLENECK-FPS")
+        );
+        // Second frame updates average and tracks peak duration.
+        meter.add(Duration::from_micros(1_200));
+        let (fps2, avg2, max2) = meter.metrics(0.5);
+        assert!((fps2 - 4.0).abs() < 1e-6);
+        assert!((avg2 - 1.0).abs() < 1e-6);
+        assert!((max2 - 1.2).abs() < 1e-6);
+        meter.reset();
+        assert_eq!(meter.metrics(0.5), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn ui_latency_meter_tracks_ping_turn_max_and_window_resets() {
+        let t0 = Instant::now();
+        let mut meter = UiLatencyMeter::default();
+        let seq = meter.begin_ping(t0).unwrap();
+        assert!(meter.begin_ping(t0).is_none());
+        assert!(meter.complete_ping(seq.wrapping_add(1), t0).is_none());
+        let ping_ms = meter
+            .complete_ping(seq, t0 + Duration::from_micros(400))
+            .unwrap();
+        assert!((ping_ms - 0.4).abs() < 1e-6);
+        assert!((meter.latency_ms(t0 + Duration::from_millis(5)) - 0.4).abs() < 1e-6);
+        meter.record_turn(Duration::from_micros(1_250));
+        assert!((meter.latency_ms(t0 + Duration::from_millis(5)) - 1.25).abs() < 1e-6);
+        meter.reset_window();
+        assert!((meter.latency_ms(t0 + Duration::from_millis(5)) - 0.4).abs() < 1e-6);
+        meter.reset_all();
+        assert_eq!(meter.latency_ms(t0 + Duration::from_millis(5)), 0.0);
+        assert_ne!(meter.begin_ping(t0), Some(seq));
+    }
+
+    #[test]
+    fn inspector_ping_roundtrips_through_win32_message_queue() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+        assert_ne!(INSPECTOR_PING, super::super::REPOSITION);
+        assert_ne!(INSPECTOR_PING, settings_win32::CANCEL);
+        let owner = settings_win32::create_popup(std::ptr::null_mut(), POINT::default(), true)?;
+        let res = (|| -> Result<()> {
+            let mut inspector = Inspector::new(owner, &NotchSettings::default(), true)?;
+            inspector.hidden = false;
+            inspector.post_ping();
+            inspector.post_ping();
+            let mut msg = MSG::default();
+            // SAFETY: Drains the synthetic INSPECTOR_PING posted to this thread-owned HWND.
+            let got = unsafe {
+                PeekMessageW(
+                    &raw mut msg,
+                    inspector.hwnd,
+                    INSPECTOR_PING,
+                    INSPECTOR_PING,
+                    PM_REMOVE,
+                )
+            };
+            assert_ne!(got, 0);
+            let mut extra = MSG::default();
+            // SAFETY: Confirms duplicate post_ping while in flight did not queue a second message.
+            let duplicate = unsafe {
+                PeekMessageW(
+                    &raw mut extra,
+                    inspector.hwnd,
+                    INSPECTOR_PING,
+                    INSPECTOR_PING,
+                    PM_REMOVE,
+                )
+            };
+            assert_eq!(duplicate, 0);
+            inspector.complete_ping(msg.wParam);
+            assert!(inspector.ui_latency.ping_sent.is_none());
+            let measured = inspector.ui_latency.latency_ms(Instant::now());
+            assert!(measured.is_finite() && (0.0..20.0).contains(&measured));
+            inspector.hidden = true;
+            Ok(())
+        })();
+        // SAFETY: This test owns the temporary owner popup.
+        unsafe { DestroyWindow(owner) };
+        res
+    }
+
+    #[test]
+    fn paint_card_fast_path_matches_scalar_bit_for_bit() {
+        for dpi in [96_u32, 120, 144, 192] {
+            let scale = f64::from(dpi) / 96.0;
+            let style = CardStyle {
+                radius: 6.0,
+                scale,
+                border: [51, 51, 60],
+                fill: [30, 30, 34],
+            };
+            for (rect, w_dip, h_dip) in [
+                ([0.0, 0.0, 350.0, 220.0], 350.0, 220.0),
+                ([358.0, 0.0, 460.0, 220.0], 818.0, 220.0),
+            ] {
+                let w = pixel(w_dip * scale).unsigned_abs();
+                let h = pixel(h_dip * scale).unsigned_abs();
+                let mut fast = RgbaImage::from_pixel(w, h, image::Rgba([9, 8, 7, 6]));
+                let mut scalar = RgbaImage::from_pixel(w, h, image::Rgba([9, 8, 7, 6]));
+                paint_card(&mut fast, rect, style);
+                paint_card_scalar_reference(&mut scalar, rect, style);
+                assert_eq!(fast.as_raw(), scalar.as_raw(), "dpi={dpi} w_dip={w_dip}");
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Reference scalar SDF test mirrors production pixel clamping"
+    )]
+    fn paint_card_scalar_reference(image: &mut RgbaImage, [x, y, w, h]: Rect, style: CardStyle) {
+        let scale = style.scale;
+        let left = (x * scale).floor().max(0.0) as u32;
+        let top = (y * scale).floor().max(0.0) as u32;
+        let right = ((x + w) * scale)
+            .ceil()
+            .max(0.0)
+            .min(f64::from(image.width())) as u32;
+        let bottom = ((y + h) * scale)
+            .ceil()
+            .max(0.0)
+            .min(f64::from(image.height())) as u32;
+        let (cx, cy) = ((x + w * 0.5) * scale, (y + h * 0.5) * scale);
+        let (half_w, half_h) = (w * 0.5 * scale, h * 0.5 * scale);
+        let rad = style.radius.min(w * 0.5).min(h * 0.5) * scale;
+        let stride = image.width() as usize;
+        let (pixels, _) = image.as_mut().as_chunks_mut::<4>();
+        for py in top..bottom {
+            let dy = (f64::from(py) + 0.5 - cy).abs() - (half_h - rad);
+            let row = &mut pixels[py as usize * stride..][..stride];
+            paint_card_row_scalar(row, (left, right), (cx, half_w, rad, dy), style);
+        }
+    }
 }
 
-const MAX_BUFFERED_SERVICE_LOGS: usize = 500;
+const MAX_BUFFERED_SERVICE_LOGS_CLOSED: usize = 64;
+const MAX_BUFFERED_SERVICE_LOGS_OPEN: usize = 256;
 const DOTNET_UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
 
 static SERVICE_LOGS: OnceLock<Mutex<ServiceLogHub>> = OnceLock::new();
@@ -406,11 +580,27 @@ impl ServiceLogHub {
             category: category.to_owned(),
             message: scrubbed,
         };
-        if self.entries.len() >= MAX_BUFFERED_SERVICE_LOGS {
+        let monitor = self.monitor.upgrade();
+        let cap = if monitor.is_some() {
+            MAX_BUFFERED_SERVICE_LOGS_OPEN
+        } else {
+            MAX_BUFFERED_SERVICE_LOGS_CLOSED
+        };
+        while self.entries.len() >= cap {
             let _ = self.entries.pop_front();
         }
         self.entries.push_back(entry.clone());
-        self.monitor.upgrade().map(|host| (host, entry))
+        monitor.map(|host| (host, entry))
+    }
+
+    fn trim_closed(&mut self) {
+        if self.monitor.strong_count() > 0 {
+            return;
+        }
+        while self.entries.len() > MAX_BUFFERED_SERVICE_LOGS_CLOSED {
+            let _ = self.entries.pop_front();
+        }
+        self.entries.shrink_to_fit();
     }
 
     fn bind_monitor(&mut self, monitor: &Arc<PerfMonitorHost>) -> Vec<DiagnosticLogEntry> {
@@ -450,6 +640,13 @@ pub(super) fn log_service(severity: PerfHealthLevel, category: &str, message: &s
     if let Some((host, entry)) = forward {
         let _ = host.push_log(entry.severity, &entry.category, &entry.message);
     }
+}
+
+pub(super) fn trim_service_logs() {
+    service_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .trim_closed();
 }
 
 pub(super) fn start_runtime_log(path: &Path, enabled: bool) {
@@ -770,36 +967,83 @@ fn card_pixel(edge: f64, style: CardStyle) -> Option<[u8; 4]> {
     clippy::cast_sign_loss,
     reason = "Pixel bounds are clamped to image dimensions"
 )]
-fn paint_card(image: &mut RgbaImage, [x, y, width, height]: Rect, style: CardStyle) {
+fn paint_card_row_scalar(
+    row: &mut [[u8; 4]],
+    (left, right): (u32, u32),
+    (cx, half_w, rad, dy): (f64, f64, f64, f64),
+    style: CardStyle,
+) {
+    for px in left..right {
+        let dx = (f64::from(px) + 0.5 - cx).abs() - (half_w - rad);
+        let dist = if dx > 0.0 && dy > 0.0 {
+            (dx * dx + dy * dy).sqrt()
+        } else {
+            dx.max(dy)
+        };
+        row[px as usize] = card_pixel(rad + 0.5 - dist, style).unwrap_or([0; 4]);
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Pixel bounds are clamped to image dimensions"
+)]
+fn card_x_span((left, right): (u32, u32), cx: f64, inner_half_w: f64) -> (u32, u32) {
+    if inner_half_w <= 0.0 {
+        return (right, right);
+    }
+    let il = ((cx - inner_half_w - 0.5).ceil().max(f64::from(left)) as u32).min(right);
+    let ir = (((cx + inner_half_w - 0.5).floor() + 1.0)
+        .max(f64::from(il))
+        .min(f64::from(right))) as u32;
+    (il, ir)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Pixel bounds are clamped to image dimensions"
+)]
+fn card_bounds([x, y, width, height]: Rect, scale: f64, (img_w, img_h): (u32, u32)) -> [u32; 4] {
+    [
+        (x * scale).floor().max(0.0) as u32,
+        (y * scale).floor().max(0.0) as u32,
+        ((x + width) * scale).ceil().max(0.0).min(f64::from(img_w)) as u32,
+        ((y + height) * scale).ceil().max(0.0).min(f64::from(img_h)) as u32,
+    ]
+}
+
+fn paint_card(image: &mut RgbaImage, rect: Rect, style: CardStyle) {
+    let [x, y, width, height] = rect;
     let scale = style.scale;
-    let left = (x * scale).floor().max(0.0) as u32;
-    let top = (y * scale).floor().max(0.0) as u32;
-    let right = ((x + width) * scale)
-        .ceil()
-        .max(0.0)
-        .min(f64::from(image.width())) as u32;
-    let bottom = ((y + height) * scale)
-        .ceil()
-        .max(0.0)
-        .min(f64::from(image.height())) as u32;
+    let [left, top, right, bottom] = card_bounds(rect, scale, (image.width(), image.height()));
     let (cx, cy) = ((x + width * 0.5) * scale, (y + height * 0.5) * scale);
     let (half_w, half_h) = (width * 0.5 * scale, height * 0.5 * scale);
     let rad = style.radius.min(width * 0.5).min(height * 0.5) * scale;
+    let edge_limit = rad - 0.5 - scale - 1e-6;
+    let flat_limit = edge_limit.min(0.0);
+    let flat_span = card_x_span((left, right), cx, half_w - rad + edge_limit);
+    let corner_span = card_x_span((left, right), cx, half_w - rad - 1e-6);
+    let fill_px = [style.fill[0], style.fill[1], style.fill[2], 255];
     let stride = image.width() as usize;
     let (pixels, _) = image.as_mut().as_chunks_mut::<4>();
     for py in top..bottom {
         let dy = (f64::from(py) + 0.5 - cy).abs() - (half_h - rad);
         let row = &mut pixels[py as usize * stride..][..stride];
-        for px in left..right {
-            let dx = (f64::from(px) + 0.5 - cx).abs() - (half_w - rad);
-            let dist = if dx > 0.0 && dy > 0.0 {
-                (dx * dx + dy * dy).sqrt()
-            } else {
-                dx.max(dy)
-            };
-            if let Some(pixel) = card_pixel(rad + 0.5 - dist, style) {
-                row[px as usize] = pixel;
-            }
+        let (il, ir) = if dy <= flat_limit {
+            flat_span
+        } else if dy <= edge_limit {
+            corner_span
+        } else {
+            (right, right)
+        };
+        if il < ir {
+            paint_card_row_scalar(row, (left, il), (cx, half_w, rad, dy), style);
+            row[il as usize..ir as usize].fill(fill_px);
+            paint_card_row_scalar(row, (ir, right), (cx, half_w, rad, dy), style);
+        } else {
+            paint_card_row_scalar(row, (left, right), (cx, half_w, rad, dy), style);
         }
     }
 }
@@ -1017,11 +1261,35 @@ impl Panel {
         Ok(())
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Card gap pixel bounds are clamped to image dimensions"
+    )]
+    fn clear_card_gaps(&mut self) {
+        let w = self.image.width() as usize;
+        let h = self.image.height() as usize;
+        let gap_left = ((350.0 * self.scale).ceil().max(0.0) as usize).min(w);
+        let gap_right = ((358.0 * self.scale).floor().max(0.0) as usize).min(w);
+        let left_bottom = ((self.height * self.scale).ceil().max(0.0) as usize).min(h);
+        let (pixels, _) = self.image.as_mut().as_chunks_mut::<4>();
+        for py in 0..h {
+            let row = &mut pixels[py * w..][..w];
+            let start = if py < left_bottom { gap_left } else { 0 };
+            if start < gap_right {
+                row[start..gap_right].fill([0; 4]);
+            }
+        }
+    }
+
     fn background(&mut self, state: &State) -> Result<()> {
-        self.image.as_mut().fill(0);
         self.hits.clear();
+        let logs = state.flags.has(Flags::LOGS);
+        if logs {
+            self.clear_card_gaps();
+        }
         for x in [0.0, 358.0] {
-            if x > 0.0 && !state.flags.has(Flags::LOGS) {
+            if x > 0.0 && !logs {
                 break;
             }
             let w = if x == 0.0 { 350.0 } else { 460.0 };
@@ -1311,7 +1579,7 @@ impl Worker {
         let (reply, output) = bounded(1);
         std::thread::Builder::new()
             .name("performance-inspector".into())
-            .stack_size(512 * 1024)
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let monitor = Arc::new(PerfMonitorHost::new(false));
                 attach_monitor(&monitor);
@@ -1358,6 +1626,103 @@ impl GlassMeter {
     }
 }
 
+#[derive(Default)]
+struct FrameMeter {
+    frames: u32,
+    total_ms: f64,
+    max_ms: f64,
+}
+
+impl FrameMeter {
+    fn add(&mut self, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1000.0;
+        self.frames = self.frames.saturating_add(1);
+        self.total_ms += ms;
+        self.max_ms = self.max_ms.max(ms);
+    }
+
+    fn metrics(&self, seconds: f64) -> (f64, f64, f64) {
+        if self.frames == 0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let frames = f64::from(self.frames);
+        (frames / seconds, self.total_ms / frames, self.max_ms)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Default)]
+struct UiLatencyMeter {
+    ping_seq: usize,
+    ping_sent: Option<(usize, Instant)>,
+    ping_max_ms: f64,
+    last_ping_ms: f64,
+    has_ping: bool,
+    turn_max_ms: f64,
+}
+
+impl UiLatencyMeter {
+    fn begin_ping(&mut self, now: Instant) -> Option<usize> {
+        if self.ping_sent.is_some() {
+            return None;
+        }
+        self.ping_seq = self.ping_seq.wrapping_add(1);
+        self.ping_sent = Some((self.ping_seq, now));
+        Some(self.ping_seq)
+    }
+
+    fn cancel_ping(&mut self) {
+        self.ping_sent = None;
+    }
+
+    fn complete_ping(&mut self, seq: usize, now: Instant) -> Option<f64> {
+        let (expected, sent) = self.ping_sent?;
+        if expected != seq {
+            return None;
+        }
+        self.ping_sent = None;
+        let ms = now.saturating_duration_since(sent).as_secs_f64() * 1000.0;
+        self.last_ping_ms = ms;
+        self.ping_max_ms = self.ping_max_ms.max(ms);
+        self.has_ping = true;
+        Some(ms)
+    }
+
+    fn record_turn(&mut self, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1000.0;
+        self.turn_max_ms = self.turn_max_ms.max(ms);
+    }
+
+    fn latency_ms(&self, now: Instant) -> f64 {
+        let inflight_ms = self.ping_sent.map_or(0.0, |(_, sent)| {
+            now.saturating_duration_since(sent).as_secs_f64() * 1000.0
+        });
+        let ping_ms = if self.has_ping {
+            self.ping_max_ms
+        } else {
+            self.last_ping_ms
+        };
+        ping_ms.max(inflight_ms).max(self.turn_max_ms)
+    }
+
+    fn reset_window(&mut self) {
+        self.ping_max_ms = 0.0;
+        self.has_ping = false;
+        self.turn_max_ms = 0.0;
+    }
+
+    fn reset_all(&mut self) {
+        self.ping_sent = None;
+        self.ping_max_ms = 0.0;
+        self.last_ping_ms = 0.0;
+        self.has_ping = false;
+        self.turn_max_ms = 0.0;
+    }
+}
+
 pub(super) struct Inspector {
     glass: GlassMeter,
     pub(super) hwnd: HWND,
@@ -1365,8 +1730,9 @@ pub(super) struct Inspector {
     surface: Surface<Panel>,
     state: State,
     monitor: Option<Arc<PerfMonitorHost>>,
-    worker: Worker,
-    frames: u32,
+    worker: Option<Worker>,
+    frames: FrameMeter,
+    ui_latency: UiLatencyMeter,
     sampled: Instant,
     pressed: Option<Action>,
     wheel_remainder: [i32; 2],
@@ -1374,6 +1740,9 @@ pub(super) struct Inspector {
 
 impl Drop for Inspector {
     fn drop(&mut self) {
+        self.worker = None;
+        self.monitor = None;
+        trim_service_logs();
         // SAFETY: The window and its timer belong to this UI thread.
         unsafe { DestroyWindow(self.hwnd) };
     }
@@ -1388,13 +1757,18 @@ impl Inspector {
         hwnd: HWND,
         data: &NotchSettings,
         hidden: bool,
-    ) -> Result<(Surface<Panel>, Worker)> {
+    ) -> Result<(Surface<Panel>, Option<Worker>)> {
         let surface = Self::allocate(hwnd, false, [false; 4], &data.language)?;
-        let worker = Worker::start()?;
-        // SAFETY: This freshly created popup owns the timer.
-        if !hidden && unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let worker = if hidden {
+            None
+        } else {
+            let worker = Worker::start()?;
+            // SAFETY: This freshly created popup owns the timer.
+            if unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Some(worker)
+        };
         Ok((surface, worker))
     }
 
@@ -1431,7 +1805,8 @@ impl Inspector {
             worker,
             monitor: None,
             state: State::from_settings(data),
-            frames: 0,
+            frames: FrameMeter::default(),
+            ui_latency: UiLatencyMeter::default(),
             sampled: Instant::now(),
             pressed: None,
             wheel_remainder: [0; 2],
@@ -1442,8 +1817,33 @@ impl Inspector {
         if !hidden {
             // SAFETY: A visible, non-activating tool window is owned by the main popup.
             unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            inspector.post_ping();
         }
         Ok(inspector)
+    }
+
+    fn post_ping(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let Some(seq) = self.ui_latency.begin_ping(Instant::now()) else {
+            return;
+        };
+        // SAFETY: `self.hwnd` is an inspector popup owned by this UI thread.
+        if unsafe { PostMessageW(self.hwnd, INSPECTOR_PING, seq, 0) } == 0 {
+            self.ui_latency.cancel_ping();
+        }
+    }
+
+    fn complete_ping(&mut self, seq: WPARAM) {
+        let _ = self.ui_latency.complete_ping(seq, Instant::now());
+    }
+
+    fn reset_meters(&mut self) {
+        self.glass = GlassMeter::default();
+        self.frames.reset();
+        self.ui_latency.reset_all();
+        self.sampled = Instant::now();
     }
 
     fn set_hidden(&mut self, hidden: bool) {
@@ -1453,7 +1853,11 @@ impl Inspector {
         self.hidden = hidden;
         self.pressed = None;
         self.state.menu = None;
+        self.reset_meters();
         if hidden {
+            self.worker = None;
+            self.monitor = None;
+            trim_service_logs();
             // SAFETY: `self.hwnd` and timer ID 1 belong to this UI thread.
             unsafe {
                 KillTimer(self.hwnd, 1);
@@ -1461,15 +1865,19 @@ impl Inspector {
             }
             return;
         }
-        self.glass = GlassMeter::default();
-        self.frames = 0;
-        self.sampled = Instant::now();
+        if self.worker.is_none() {
+            match Worker::start() {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => crate::media::report(format_args!("Inspector worker: {error}")),
+            }
+        }
         let _ = self.repaint();
         // SAFETY: `self.hwnd` belongs to this UI thread; reveal without stealing focus.
         unsafe {
             let _ = SetTimer(self.hwnd, 1, 500, None);
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
+        self.post_ping();
     }
 
     fn sync_settings(&mut self, data: &NotchSettings, hidden: bool) {
@@ -1553,30 +1961,48 @@ impl Inspector {
         self.surface.show_at(self.hwnd, origin, 255)
     }
 
-    fn refresh(&mut self, hz: i32) -> Result<()> {
-        let seconds = self.sampled.elapsed().as_secs_f64().max(0.001);
-        let fps = f64::from(self.frames) / seconds;
+    fn sample_input(&self, now: Instant, hz: i32) -> (f64, PerfSampleInput) {
+        let seconds = now
+            .saturating_duration_since(self.sampled)
+            .as_secs_f64()
+            .max(0.001);
+        let (fps, frame_time_ms, _max_frame_ms) = self.frames.metrics(seconds);
         let input = PerfSampleInput {
             fps,
             hz,
-            frame_time_ms: if fps > 0.0 { 1000.0 / fps } else { 0.0 },
-            dispatcher_latency_ms: (seconds * 1000.0 - 500.0).max(0.0),
+            frame_time_ms,
+            dispatcher_latency_ms: self.ui_latency.latency_ms(now),
             ..Default::default()
         };
-        if let Ok(sample) = self.worker.output.try_recv() {
+        (seconds, input)
+    }
+
+    fn refresh(&mut self, hz: i32) -> Result<()> {
+        if self.hidden {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let (seconds, input) = self.sample_input(now, hz);
+        let worker = match &self.worker {
+            Some(worker) => worker,
+            None => self.worker.insert(Worker::start()?),
+        };
+        if let Ok(sample) = worker.output.try_recv() {
             self.state.sample = sample.snapshot;
             self.state.alerts = sample.monitor.get_logs(false);
             self.state.service = sample.monitor.get_logs(true);
             self.monitor = Some(sample.monitor);
         }
-        match self.worker.input.try_send(input) {
+        match worker.input.try_send(input) {
             Ok(()) => {
                 self.state.glass = self.glass.sample(seconds);
-                self.frames = 0;
-                self.sampled = Instant::now();
+                self.frames.reset();
+                self.ui_latency.reset_window();
+                self.sampled = now;
             }
             Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
+                self.worker = None;
                 return Err("Inspector worker stopped".into());
             }
         }
@@ -1761,11 +2187,31 @@ impl Preview {
             .is_some_and(|i| i.state.flags.has(Flags::REDUCED_MOTION))
     }
 
-    pub(super) fn inspector_frame(&mut self) {
+    pub(super) fn inspector_visible(&self) -> bool {
+        self.panels.inspector.as_ref().is_some_and(|i| !i.hidden)
+    }
+
+    pub(super) fn inspector_frame(&mut self, duration: Duration) {
         if let Some(inspector) = &mut self.panels.inspector
             && !inspector.hidden
         {
-            inspector.frames = inspector.frames.saturating_add(1);
+            inspector.frames.add(duration);
+        }
+    }
+
+    pub(super) fn inspector_turn(&mut self, duration: Duration) {
+        if let Some(inspector) = &mut self.panels.inspector
+            && !inspector.hidden
+        {
+            inspector.ui_latency.record_turn(duration);
+        }
+    }
+
+    pub(super) fn reset_inspector_turn_after_modal(&mut self) {
+        self.frame_start = Instant::now();
+        if let Some(inspector) = &mut self.panels.inspector {
+            inspector.ui_latency.cancel_ping();
+            inspector.post_ping();
         }
     }
 
@@ -1787,6 +2233,7 @@ impl Preview {
     fn move_inspector(&mut self, hwnd: HWND, fallback_scale: f64) -> Result<Option<bool>> {
         // SAFETY: The system moves this owned popup in a synchronous move loop.
         unsafe { SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0) };
+        self.reset_inspector_turn_after_modal();
         // SAFETY: The owned inspector HWND remains valid during its move handler.
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let scale = if dpi > 0 {
@@ -2011,6 +2458,10 @@ impl Preview {
         let Some(inspector) = &mut self.panels.inspector else {
             return Ok(None);
         };
+        if msg.message == INSPECTOR_PING {
+            inspector.complete_ping(msg.wParam);
+            return Ok(Some(false));
+        }
         let hwnd = inspector.hwnd;
         let hit = inspector.hit(msg);
         let scale = inspector.surface.scale;
@@ -2067,7 +2518,12 @@ impl Preview {
                     return Ok(Some(true));
                 }
             }
-            WM_TIMER if msg.wParam == 1 => inspector.refresh(self.clock.refresh.cast_signed())?,
+            WM_TIMER if msg.wParam == 1 => {
+                inspector.refresh(self.clock.refresh.cast_signed())?;
+                inspector.repaint()?;
+                inspector.post_ping();
+                return Ok(Some(false));
+            }
             _ => return self.route_inspector(msg, now),
         }
         inspector.repaint()?;

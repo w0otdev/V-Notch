@@ -379,7 +379,59 @@ mod tests {
         assert!(!config.idle_timeout.is_zero());
         assert!(config.idle_timeout <= Duration::from_secs(2));
         assert!(!config.prefer_dml);
-        assert_eq!(config.max_cache_entries, 24);
+        assert_eq!(config.max_cache_entries, 12);
+    }
+
+    #[test]
+    fn trim_idle_keeps_active_track_cover_instant_while_clearing_settled_buffers() -> Result<()> {
+        let mut art = Artwork::default();
+        let cover = RgbaImage::from_pixel(32, 32, Rgba([40, 120, 220, 255]));
+        art.load_with_backdrop(cover.clone(), 0.0)?;
+        art.load_with_backdrop(
+            RgbaImage::from_pixel(32, 32, Rgba([90, 20, 180, 255])),
+            10.0,
+        )?;
+        assert!(art.animating());
+        art.advance(900.0);
+        assert!(!art.animating());
+        art.trim_idle();
+        assert!(art.current.is_some());
+        assert!(art.has_backdrop());
+        assert!(art.previous.is_none() && art.outgoing.is_none() && art.exit_cover.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn next_worker_request_timeout_runs_on_non_tokio_thread_without_panic() -> Result<()> {
+        let (wake_tx, mut wake_rx) = watch::channel(0u64);
+        let state = Arc::new(Mutex::new(LoaderState {
+            pending: None,
+            worker_active: true,
+            closed: false,
+        }));
+        let worker_state = Arc::clone(&state);
+        let timed_out = std::thread::spawn(move || -> std::result::Result<bool, String> {
+            let runtime =
+                vnotch_rust::sys::runtime::shared_tokio_runtime().map_err(|e| e.to_string())?;
+            let mut active_guard = ActiveWorkerGuard {
+                state: &worker_state,
+                armed: true,
+            };
+            let req = next_worker_request_with_timeout(
+                (runtime, Duration::from_millis(25)),
+                &mut wake_rx,
+                &worker_state,
+                &mut active_guard,
+            );
+            Ok(req.is_none())
+        })
+        .join()
+        .map_err(|_| "Artwork timeout test thread panicked")?
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        drop(wake_tx);
+        assert!(timed_out);
+        assert!(!state.lock().unwrap().worker_active);
+        Ok(())
     }
 
     #[test]
@@ -962,7 +1014,7 @@ impl Artwork {
             // Metadata and thumbnail changes arrive in bursts. Only the ONNX
             // session needs to expire after a burst. Cached crops remain usable.
             idle_timeout: Duration::from_millis(1500),
-            max_cache_entries: 24,
+            max_cache_entries: 12,
             // Match SmartThumbnailCropService. DirectML pins ORT beyond the idle timeout.
             prefer_dml: false,
         }
@@ -1431,6 +1483,16 @@ impl Artwork {
         elapsed.min(820.0)
     }
 
+    pub fn trim_idle(&mut self) {
+        if self.animating() {
+            return;
+        }
+        self.previous = None;
+        self.outgoing = None;
+        self.exit_cover = None;
+        self.pending_reply = None;
+    }
+
     pub fn advance(&mut self, now: f64) -> f64 {
         if self
             .exit_cover
@@ -1500,31 +1562,116 @@ impl Request {
 
 type Reply = (u64, Option<RgbaImage>, Option<Backdrop>);
 
+const IDLE_WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct LoaderState {
+    pending: Option<Request>,
+    worker_active: bool,
+    closed: bool,
+}
+
+struct ActiveWorkerGuard<'a> {
+    state: &'a Mutex<LoaderState>,
+    armed: bool,
+}
+
+impl ActiveWorkerGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.worker_active = false;
+        }
+    }
+}
+
+struct RoMtaGuard;
+
+impl RoMtaGuard {
+    fn enter() -> Result<Self> {
+        // SAFETY: Balanced with `RoUninitialize` in `Drop` on the same worker thread.
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
+        Ok(Self)
+    }
+}
+
+impl Drop for RoMtaGuard {
+    fn drop(&mut self) {
+        // SAFETY: Matches the successful `RoInitialize` call in `RoMtaGuard::enter`.
+        unsafe { RoUninitialize() };
+    }
+}
+
 pub struct Loader {
     download: Arc<Mutex<Option<Arc<DownloadRequest>>>>,
-    input: watch::Sender<Option<Request>>,
+    state: Arc<Mutex<LoaderState>>,
+    wake: watch::Sender<u64>,
     output: Arc<EventQueue<Reply>>,
+    engine: Arc<MediaEngineHost>,
+}
+
+struct WorkerContext {
+    state: Arc<Mutex<LoaderState>>,
+    replies: Arc<EventQueue<Reply>>,
+    engine: Arc<MediaEngineHost>,
+    download: Arc<Mutex<Option<Arc<DownloadRequest>>>>,
 }
 
 impl Loader {
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Preserves Loader::start Result signature while spawning the worker lazily on first artwork request"
+    )]
     pub fn start(hwnd: isize, engine: Arc<MediaEngineHost>) -> Result<Self> {
-        let (input, requests) = watch::channel(None);
+        let (wake, _) = watch::channel(0u64);
         let output = Arc::new(EventQueue::new(4, hwnd, WM_VNOTCH_WAKE));
-        let replies = Arc::clone(&output);
         let download = Arc::new(Mutex::new(None));
-        let active = Arc::clone(&download);
-        std::thread::Builder::new()
-            .name("preview-artwork".into())
-            .spawn(move || {
-                if let Err(err) = worker(requests, &replies, &engine, &active) {
-                    super::media::report(format_args!("Artwork worker stopped: {err}"));
-                }
-            })?;
+        let state = Arc::new(Mutex::new(LoaderState {
+            pending: None,
+            worker_active: false,
+            closed: false,
+        }));
         Ok(Self {
             download,
-            input,
+            state,
+            wake,
             output,
+            engine,
         })
+    }
+
+    fn spawn_worker(&self) {
+        let wake_rx = self.wake.subscribe();
+        let ctx = WorkerContext {
+            state: Arc::clone(&self.state),
+            replies: Arc::clone(&self.output),
+            engine: Arc::clone(&self.engine),
+            download: Arc::clone(&self.download),
+        };
+        if let Err(err) = std::thread::Builder::new()
+            .name("preview-artwork".into())
+            .stack_size(384 * 1024)
+            .spawn(move || {
+                if let Err(err) = worker(wake_rx, &ctx) {
+                    super::media::report(format_args!("Artwork worker stopped: {err}"));
+                }
+            })
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.worker_active = false;
+            super::media::report(format_args!("Artwork worker spawn: {err}"));
+        }
     }
 
     pub fn send(&self, request: Option<Request>) {
@@ -1535,7 +1682,24 @@ impl Loader {
         if let Some(job) = active.take() {
             job.cancel();
         }
-        self.input.send_replace(request);
+        drop(active);
+        let should_spawn = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending = request;
+            self.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
+            if guard.pending.is_some() && !guard.worker_active && !guard.closed {
+                guard.worker_active = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            self.spawn_worker();
+        }
     }
 
     pub fn drain(&self, cover: &mut Artwork, now: f64) {
@@ -1550,7 +1714,21 @@ impl Loader {
 impl Drop for Loader {
     fn drop(&mut self) {
         self.output.set_target_hwnd(0);
-        self.send(None);
+        let mut active = self
+            .download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(job) = active.take() {
+            job.cancel();
+        }
+        drop(active);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        guard.pending = None;
+        self.wake.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 }
 
@@ -1578,49 +1756,97 @@ fn prepare_background(cover: &RgbaImage) -> Option<Backdrop> {
     }
 }
 
-fn worker(
-    mut requests: watch::Receiver<Option<Request>>,
-    replies: &EventQueue<Reply>,
-    engine: &MediaEngineHost,
-    download: &Mutex<Option<Arc<DownloadRequest>>>,
-) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    // SAFETY: This dedicated thread owns a balanced WinRT initialization.
-    // All COM objects are confined to the runtime and dropped before uninitializing.
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-    while runtime.block_on(requests.changed()).is_ok() {
-        let Some(request) = requests.borrow_and_update().clone() else {
-            continue;
-        };
-        let mut image = runtime.block_on(local_image(&request));
-        if requests.has_changed().unwrap_or(true) {
-            continue;
+fn next_worker_request_with_timeout(
+    (runtime, timeout): (&tokio::runtime::Runtime, Duration),
+    wake: &mut watch::Receiver<u64>,
+    state: &Mutex<LoaderState>,
+    active_guard: &mut ActiveWorkerGuard<'_>,
+) -> Option<Request> {
+    loop {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = wake.borrow_and_update();
+        if guard.closed {
+            guard.worker_active = false;
+            active_guard.disarm();
+            return None;
         }
-        if image.is_none() && request.fallback.is_some() {
-            match fallback(engine, &requests, &request, download) {
-                Ok(remote) => image = remote,
-                Err(_) if requests.has_changed().unwrap_or(true) => continue,
-                Err(_) => super::media::report(format_args!("Remote artwork unavailable")),
-            }
+        if let Some(request) = guard.pending.take() {
+            return Some(request);
         }
-        let background = image.as_ref().and_then(prepare_background);
-        if requests.has_changed().unwrap_or(true) {
+        drop(guard);
+        // Construct `tokio::time::timeout` inside the async block so `Sleep` sees
+        // the shared Tokio reactor instead of panicking on a non-Tokio OS thread.
+        let woken = runtime
+            .block_on(async { tokio::time::timeout(timeout, wake.changed()).await })
+            .is_ok_and(|res| res.is_ok());
+        if woken {
             continue;
         }
-        if let Err(err) = replies.push((request.generation, image, background)) {
-            super::media::report(format_args!("Artwork queue: {err}"));
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.pending.is_none() || guard.closed {
+            guard.worker_active = false;
+            active_guard.disarm();
+            return None;
         }
     }
-    // SAFETY: RoInitialize succeeded on this worker.
-    unsafe { RoUninitialize() };
+}
+
+fn next_worker_request(
+    runtime: &tokio::runtime::Runtime,
+    wake: &mut watch::Receiver<u64>,
+    state: &Mutex<LoaderState>,
+    active_guard: &mut ActiveWorkerGuard<'_>,
+) -> Option<Request> {
+    next_worker_request_with_timeout((runtime, IDLE_WORKER_TIMEOUT), wake, state, active_guard)
+}
+
+fn process_worker_request(
+    runtime: &tokio::runtime::Runtime,
+    wake: &watch::Receiver<u64>,
+    ctx: &WorkerContext,
+    request: &Request,
+) {
+    let mut image = runtime.block_on(local_image(request));
+    if wake.has_changed().unwrap_or(true) {
+        return;
+    }
+    if image.is_none() && request.fallback.is_some() {
+        match fallback(&ctx.engine, wake, request, &ctx.download) {
+            Ok(remote) => image = remote,
+            Err(_) if wake.has_changed().unwrap_or(true) => return,
+            Err(_) => super::media::report(format_args!("Remote artwork unavailable")),
+        }
+    }
+    let background = image.as_ref().and_then(prepare_background);
+    if wake.has_changed().unwrap_or(true) {
+        return;
+    }
+    if let Err(err) = ctx.replies.push((request.generation, image, background)) {
+        super::media::report(format_args!("Artwork queue: {err}"));
+    }
+}
+
+fn worker(mut wake: watch::Receiver<u64>, ctx: &WorkerContext) -> Result<()> {
+    let mut active_guard = ActiveWorkerGuard {
+        state: &ctx.state,
+        armed: true,
+    };
+    let runtime = vnotch_rust::sys::runtime::shared_tokio_runtime()?;
+    let _ro = RoMtaGuard::enter()?;
+    while let Some(request) = next_worker_request(runtime, &mut wake, &ctx.state, &mut active_guard)
+    {
+        process_worker_request(runtime, &wake, ctx, &request);
+    }
     Ok(())
 }
 
 fn fallback(
     engine: &MediaEngineHost,
-    requests: &watch::Receiver<Option<Request>>,
+    wake: &watch::Receiver<u64>,
     request: &Request,
     active: &Mutex<Option<Arc<DownloadRequest>>>,
 ) -> Result<Option<RgbaImage>> {
@@ -1642,7 +1868,7 @@ fn fallback(
         let mut slot = active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if requests.has_changed().unwrap_or(true) {
+        if wake.has_changed().unwrap_or(true) {
             return Ok(None);
         }
         *slot = Some(Arc::clone(&job));
@@ -1652,7 +1878,7 @@ fn fallback(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if requests.has_changed().unwrap_or(true) {
+    if wake.has_changed().unwrap_or(true) {
         return Ok(None);
     }
     decode_remote(response?, request)
@@ -1668,6 +1894,7 @@ fn decode_remote(bytes: Vec<u8>, request: &Request) -> Result<Option<RgbaImage>>
     let image = reader.decode()?;
     let original = (image.width().try_into()?, image.height().try_into()?);
     let mut bgra = image.thumbnail(256, 256).into_rgba8();
+    drop(image);
     for pixel in bgra.pixels_mut() {
         pixel.0.swap(0, 2);
     }
@@ -1725,6 +1952,7 @@ async fn decode(decoder: &BitmapDecoder, request: &Request) -> Result<Option<Rgb
         .DetachPixelData()?;
     let image = RgbaImage::from_raw(dims(w), dims(h), pixels.to_vec())
         .ok_or("Invalid SMTC image buffer")?;
+    drop(pixels);
     crop(image, request, (i32::try_from(w)?, i32::try_from(h)?))
 }
 

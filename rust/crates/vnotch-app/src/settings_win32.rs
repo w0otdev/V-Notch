@@ -6,7 +6,7 @@ use crate::settings_editor::{
     Action, Choice, ChoiceKey, Editor, List, ModelStage, QueryMove, Section,
 };
 use crate::settings_view::SettingsView;
-use crate::translation_models::{self, Custom, CustomList, Job, Operation};
+use crate::translation_models::{self, Custom, CustomList, Job, Operation, backend::Unload};
 use std::{cell::Cell, io, ptr};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -214,7 +214,14 @@ mod tests {
         dialog.jobs.watched_model = "other-model".into();
         dialog.watch_model();
         assert!(dialog.editor.model.status.is_none());
-        assert!(dialog.editor.model.installed);
+        assert!(!dialog.editor.model.installed);
+        assert!(
+            dialog
+                .jobs
+                .model
+                .as_ref()
+                .is_some_and(|job| job.operation == Operation::Check && job.id == "custom-test")
+        );
 
         dialog.editor.committed(false);
         let reset = dialog.finish_custom(
@@ -2547,7 +2554,7 @@ struct DialogJobs {
     model: Option<Job>,
     model_tick: Option<(std::time::Instant, u64)>,
     custom_job: Option<CustomJob>,
-    inspected: Option<&'static str>,
+    inspected: Option<String>,
     watched_model: String,
     hardware: Option<crossbeam_channel::Receiver<(f64, f64, usize)>>,
     devices: Option<DeviceDiscovery>,
@@ -3017,7 +3024,7 @@ impl Dialog {
         ))
     }
 
-    fn start_custom(&mut self, operation: Custom) -> Result<()> {
+    fn start_custom(&mut self, operation: Custom, unload: Option<Unload>) -> Result<()> {
         if self.jobs.model.is_some() || self.jobs.custom_job.is_some() {
             return Ok(());
         }
@@ -3030,7 +3037,7 @@ impl Dialog {
         if unsafe { SetTimer(self.hwnd, MODEL, 100, None) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let reply = translation_models::custom_models(operation).inspect_err(|_| {
+        let reply = translation_models::custom_models(operation, unload).inspect_err(|_| {
             // SAFETY: No operation owns this timer if the worker failed to start.
             unsafe { KillTimer(self.hwnd, MODEL) };
         })?;
@@ -3059,7 +3066,7 @@ impl Dialog {
             _ => PromptKind::General,
         };
         if let Some(path) = self.pick_file(Transfer::Import, Some("GGUF\0*.gguf\0"))? {
-            self.start_custom(Custom::Import(path.into(), kind))?;
+            self.start_custom(Custom::Import(path.into(), kind), None)?;
         }
         Ok(())
     }
@@ -3165,13 +3172,13 @@ impl Dialog {
         Ok(())
     }
 
-    fn handle_model(&mut self, operation: Operation) -> Result<()> {
+    fn handle_model(&mut self, operation: Operation, unload: Option<Unload>) -> Result<()> {
         if self.jobs.custom_job.is_some() || (self.probe && operation != Operation::Check) {
             return Ok(());
         }
         let id = &self.editor.data.translation_model_id;
         if operation == Operation::Remove && self.editor.model.custom.contains_key(id) {
-            return self.start_custom(Custom::Remove(id.clone()));
+            return self.start_custom(Custom::Remove(id.clone()), unload);
         }
         if let Some(job) = &self.jobs.model {
             if job.operation == Operation::Download && operation == Operation::Download {
@@ -3191,7 +3198,7 @@ impl Dialog {
         } else {
             None
         };
-        let job = Job::start(&self.editor.data, operation, source)?;
+        let job = Job::start(&self.editor.data, operation, source, unload)?;
         self.begin_model_job(operation, job)
     }
 
@@ -3204,7 +3211,7 @@ impl Dialog {
             && self.jobs.model.is_none()
         {
             self.jobs.loaded.custom = true;
-            if let Err(error) = self.start_custom(Custom::List) {
+            if let Err(error) = self.start_custom(Custom::List, None) {
                 self.editor.model.status = Some("translation.modelIoFailed");
                 crate::media::report(format_args!("Custom model discovery: {error}"));
             } else {
@@ -3219,49 +3226,50 @@ impl Dialog {
             self.jobs
                 .watched_model
                 .clone_from(&self.editor.data.translation_model_id);
+            self.editor.model.installed = false;
+            self.jobs.inspected = None;
             self.editor.model.status = None;
         }
         if self.loading_custom_models() {
             return;
         }
         let data = &self.editor.data;
-        let id = translation_models::selected(data).map(|p| p.id);
+        let id = translation_models::selected(data)
+            .map(|p| p.id)
+            .or_else(|| {
+                self.editor
+                    .model
+                    .custom
+                    .contains_key(&data.translation_model_id)
+                    .then_some(data.translation_model_id.as_str())
+            });
         if let Some(job) = &self.jobs.model {
             if Self::should_cancel_model_job(job, id, data) {
                 job.cancel();
+                self.jobs.inspected = None;
             }
             return;
         }
-        if self
-            .editor
-            .model
-            .custom
-            .contains_key(&data.translation_model_id)
-        {
-            self.jobs.inspected = None;
-            self.editor.model.installed = true;
-            return;
-        }
         if (self.editor.section != Section::Translation && !self.editor.searching())
-            || self.jobs.inspected == id
+            || self.jobs.inspected.as_deref() == id
         {
             return;
         }
-        self.inspect_model(id);
+        self.inspect_model(id.map(str::to_owned));
     }
 
     fn should_cancel_model_job(job: &Job, id: Option<&str>, data: &NotchSettings) -> bool {
-        Some(job.id) != id
+        Some(job.id.as_str()) != id
             || (job.operation == Operation::Download
                 && (data.enable_local_only_mode || !data.enable_live_translation))
     }
 
-    fn inspect_model(&mut self, id: Option<&'static str>) {
+    fn inspect_model(&mut self, id: Option<String>) {
         self.jobs.inspected = id;
         self.editor.model.installed = false;
-        if id.is_none() {
+        if self.jobs.inspected.is_none() {
             self.editor.model.status = Some("translation.modelInvalid");
-        } else if let Err(error) = self.handle_model(Operation::Check) {
+        } else if let Err(error) = self.handle_model(Operation::Check, None) {
             self.editor.model.status = Some("translation.modelIoFailed");
             crate::media::report(format_args!("Translation model discovery: {error}"));
         }
@@ -5039,7 +5047,7 @@ impl Dialog {
             }
             Action::Model(Operation::Remove) => return Ok(Effect::RemoveModel),
             Action::Model(op) => {
-                if let Err(error) = self.handle_model(op) {
+                if let Err(error) = self.handle_model(op, None) {
                     crate::media::report(format_args!("Translation model: {error}"));
                     self.editor.model.status = Some("translation.installUnexpected");
                 }
@@ -6954,12 +6962,13 @@ impl Preview {
                 return Ok(false);
             }
             Effect::RemoveModel => {
-                if let Some(host) = &mut self.panels.translation
-                    && !self.probe
-                {
-                    host.unload_model();
-                }
-                if let Err(error) = dialog.handle_model(Operation::Remove) {
+                let unload = self
+                    .panels
+                    .translation
+                    .as_mut()
+                    .filter(|_| !self.probe)
+                    .map(super::translation_window::Translation::unload_model);
+                if let Err(error) = dialog.handle_model(Operation::Remove, unload) {
                     crate::media::report(format_args!("Translation model: {error}"));
                     dialog.editor.model.status = Some("translation.installUnexpected");
                 }

@@ -14,13 +14,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_ISOLATED, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FACE_TYPE_CFF,
     DWRITE_FONT_FACE_TYPE_TRUETYPE, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_KERNING,
     DWRITE_FONT_METRICS, DWRITE_FONT_SIMULATIONS_NONE, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_GLYPH_METRICS,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_GLYPH_METRICS,
     DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_DISABLED,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_SCRIPT_ANALYSIS,
     DWRITE_SHAPING_GLYPH_PROPERTIES, DWRITE_SHAPING_TEXT_PROPERTIES,
     DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TYPOGRAPHIC_FEATURES,
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFactory5, IDWriteFontCollection,
-    IDWriteFontFace, IDWriteGlyphRunAnalysis, IDWriteTextAnalyzer,
+    IDWriteFontFace, IDWriteFontFace3, IDWriteFontFallback, IDWriteGlyphRunAnalysis,
+    IDWriteInMemoryFontFileLoader, IDWriteTextAnalyzer,
 };
 use windows::core::{BOOL, Interface, PCWSTR, w};
 
@@ -475,6 +476,53 @@ mod tests {
         label.filter_menu();
         assert_eq!(label.alpha, expected_menu);
     }
+
+    #[test]
+    fn directwrite_factory_and_faces_share_across_kinds_and_threads() -> Result<()> {
+        let text = Font::display(96, Weight::Bold)?;
+        let icons = Font::icons(96)?;
+        assert_eq!(text.shared.factory.as_raw(), icons.shared.factory.as_raw());
+        let expected_factory = text.shared.factory.as_raw().addr();
+        let expected_face = text.shared.face.as_raw().addr();
+        let handle = std::thread::spawn(move || -> std::result::Result<(usize, usize), String> {
+            let other = Font::new(120).map_err(|e| e.to_string())?;
+            Ok((
+                other.shared.factory.as_raw().addr(),
+                other.shared.face.as_raw().addr(),
+            ))
+        });
+        let (other_factory, other_face) = handle
+            .join()
+            .map_err(|_| "DirectWrite sharing worker panicked")??;
+        assert_eq!(other_factory, expected_factory);
+        assert_eq!(other_face, expected_face);
+        Ok(())
+    }
+
+    #[test]
+    fn trim_idle_releases_wrap_and_projected_caches_while_preserving_compact_widths() -> Result<()>
+    {
+        let mut font = Font::display(96, Weight::Bold)?;
+        let width = font.word_advance("Compact", 12.0)?;
+        let _ = font.label("Compact", 12.0)?;
+        let _ = font.wrap_lines("Long subtitle line to wrap cleanly", 64.0, 12.0)?;
+        let _ = font.projected("02:35", 10.5, (0.0, 1.15, 1.15))?;
+        assert!(!font.word_widths.is_empty());
+        assert_eq!(font.wrap_cache.len(), 1);
+        assert_eq!(font.projected_cache.len(), 1);
+
+        font.trim_idle();
+        assert_eq!(font.wrap_cache.len(), 0);
+        assert_eq!(font.projected_cache.len(), 0);
+        assert_eq!(font.projected_cache.capacity(), 0);
+        assert!(font.word_widths.get("Compact").is_some());
+        assert_eq!(
+            font.word_advance("Compact", 12.0)?.to_bits(),
+            width.to_bits()
+        );
+        assert!(font.has_cached_label("Compact", 12.0));
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -572,7 +620,260 @@ struct ShapingScratch {
     offsets: Vec<DWRITE_GLYPH_OFFSET>,
 }
 
+struct SyncCom<T>(T);
+
+// SAFETY: DirectWrite's `IDWriteFactory5`, `IDWriteFactory2`,
+// `IDWriteInMemoryFontFileLoader`, `IDWriteTextAnalyzer`, `IDWriteFontFace`,
+// `IDWriteFontCollection`, and `IDWriteFontFallback` are documented by
+// Microsoft as free-threaded (agile, no STA apartment affinity) and immutable
+// once constructed.
+unsafe impl<T> Send for SyncCom<T> {}
+// SAFETY: Concurrent read/query calls on these immutable DirectWrite COM
+// interfaces are thread-safe across worker and UI threads.
+unsafe impl<T> Sync for SyncCom<T> {}
+
+pub(super) struct SharedCollection {
+    collection: SyncCom<IDWriteFontCollection>,
+    name: Vec<u16>,
+    weight: DWRITE_FONT_WEIGHT,
+}
+
+impl SharedCollection {
+    pub(super) fn collection(&self) -> &IDWriteFontCollection {
+        &self.collection.0
+    }
+
+    pub(super) fn name(&self) -> &[u16] {
+        &self.name
+    }
+
+    pub(super) const fn weight(&self) -> DWRITE_FONT_WEIGHT {
+        self.weight
+    }
+}
+
+struct EmbeddedFaceData {
+    face: SyncCom<IDWriteFontFace>,
+    metrics: DWRITE_FONT_METRICS,
+    collection: OnceLock<std::result::Result<SharedCollection, String>>,
+}
+
+pub(super) struct SharedDWrite {
+    factory5: SyncCom<IDWriteFactory5>,
+    factory2: SyncCom<IDWriteFactory2>,
+    loader: SyncCom<IDWriteInMemoryFontFileLoader>,
+    analyzer: SyncCom<IDWriteTextAnalyzer>,
+    text_face: OnceLock<std::result::Result<EmbeddedFaceData, String>>,
+    icons_face: OnceLock<std::result::Result<EmbeddedFaceData, String>>,
+    fallback: OnceLock<windows::core::Result<SyncCom<IDWriteFontFallback>>>,
+}
+
+static DWRITE: OnceLock<std::result::Result<SharedDWrite, String>> = OnceLock::new();
+
+impl SharedDWrite {
+    fn get() -> Result<&'static Self> {
+        let entry = DWRITE.get_or_init(|| Self::new().map_err(|err| err.to_string()));
+        entry.as_ref().map_err(|msg| msg.clone().into())
+    }
+
+    fn new() -> Result<Self> {
+        // SAFETY: DirectWrite's shared factory and in-memory font file loader live
+        // in a `'static` OnceLock (never dropped at process exit), so the loader
+        // stays registered once for all embedded faces without per-thread factory duplication.
+        unsafe {
+            let factory5: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .or_else(|_| DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED))?;
+            let loader = factory5.CreateInMemoryFontFileLoader()?;
+            factory5.RegisterFontFileLoader(&loader)?;
+            let factory2: IDWriteFactory2 = factory5.cast()?;
+            let analyzer = factory2.CreateTextAnalyzer()?;
+            Ok(Self {
+                factory5: SyncCom(factory5),
+                factory2: SyncCom(factory2),
+                loader: SyncCom(loader),
+                analyzer: SyncCom(analyzer),
+                text_face: OnceLock::new(),
+                icons_face: OnceLock::new(),
+                fallback: OnceLock::new(),
+            })
+        }
+    }
+
+    fn face_data(&self, kind: FaceKind) -> Result<&EmbeddedFaceData> {
+        let entry = match kind {
+            FaceKind::Text => self.text_face.get_or_init(|| {
+                self.create_embedded_face(ROUNDED_HEAVY)
+                    .map_err(|err| err.to_string())
+            }),
+            FaceKind::Icons => self
+                .icons_face
+                .get_or_init(|| self.create_icons_face().map_err(|err| err.to_string())),
+        };
+        entry.as_ref().map_err(|msg| msg.clone().into())
+    }
+
+    fn create_icons_face(&self) -> Result<EmbeddedFaceData> {
+        if let Some(system_face) = self.try_system_icon_face() {
+            return Ok(system_face);
+        }
+        self.create_embedded_face(ICONS)
+    }
+
+    fn try_system_icon_face(&self) -> Option<EmbeddedFaceData> {
+        // SAFETY: DirectWrite queries the immutable system font collection and
+        // constructs an agile `IDWriteFontFace` backed by the OS font file.
+        unsafe {
+            let mut sys: Option<IDWriteFontCollection> = None;
+            IDWriteFactory::GetSystemFontCollection(&self.factory2.0, &raw mut sys, false).ok()?;
+            let sys = sys?;
+            for family_name in [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")] {
+                let mut index = 0;
+                let mut exists = BOOL(0);
+                if sys
+                    .FindFamilyName(family_name, &raw mut index, &raw mut exists)
+                    .is_ok()
+                    && exists.as_bool()
+                    && let Ok(family) = sys.GetFontFamily(index)
+                    && let Ok(font) = family.GetFirstMatchingFont(
+                        DWRITE_FONT_WEIGHT_REGULAR,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                    )
+                    && let Ok(face) = font.CreateFontFace()
+                {
+                    let mut metrics = DWRITE_FONT_METRICS::default();
+                    face.GetMetrics(&raw mut metrics);
+                    return Some(EmbeddedFaceData {
+                        face: SyncCom(face),
+                        metrics,
+                        collection: OnceLock::new(),
+                    });
+                }
+            }
+            None
+        }
+    }
+
+    fn create_embedded_face(&self, bytes: &'static [u8]) -> Result<EmbeddedFaceData> {
+        let mut metrics = DWRITE_FONT_METRICS::default();
+        // SAFETY: `bytes` has `'static` lifetime and `self.loader` stays registered
+        // on `self.factory5` for the lifetime of the process.
+        unsafe {
+            let file = self.loader.0.CreateInMemoryFontFileReference(
+                &self.factory5.0,
+                bytes.as_ptr().cast(),
+                u32::try_from(bytes.len())?,
+                None,
+            )?;
+            let face = self.factory5.0.CreateFontFace(
+                match bytes.get(..4) {
+                    Some(b"OTTO") => DWRITE_FONT_FACE_TYPE_CFF,
+                    _ => DWRITE_FONT_FACE_TYPE_TRUETYPE,
+                },
+                &[Some(file)],
+                0,
+                DWRITE_FONT_SIMULATIONS_NONE,
+            )?;
+            face.GetMetrics(&raw mut metrics);
+            Ok(EmbeddedFaceData {
+                face: SyncCom(face),
+                metrics,
+                collection: OnceLock::new(),
+            })
+        }
+    }
+
+    pub(super) fn collection(&self, kind: FaceKind) -> Result<&SharedCollection> {
+        let data = self.face_data(kind)?;
+        let entry = data.collection.get_or_init(|| {
+            Self::create_collection(&self.factory5.0, &data.face.0, kind)
+                .map_err(|err| err.to_string())
+        });
+        entry.as_ref().map_err(|msg| msg.clone().into())
+    }
+
+    fn system_icon_collection(factory: &IDWriteFactory5) -> Option<SharedCollection> {
+        const FAMILIES: &[&str] = &["Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol"];
+        let mut sys: Option<IDWriteFontCollection> = None;
+        // SAFETY: `sys` is a valid output slot for the system font collection.
+        unsafe {
+            IDWriteFactory::GetSystemFontCollection(factory, &raw mut sys, false).ok()?;
+        }
+        let collection = sys?;
+        for family in FAMILIES {
+            let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
+            let mut index = 0_u32;
+            let mut exists = BOOL::default();
+            // SAFETY: `name` is NUL-terminated UTF-16 and output slots are stack locals.
+            let ok = unsafe {
+                collection
+                    .FindFamilyName(PCWSTR(name.as_ptr()), &raw mut index, &raw mut exists)
+                    .is_ok()
+            };
+            if ok && exists.as_bool() {
+                return Some(SharedCollection {
+                    collection: SyncCom(collection),
+                    name,
+                    weight: DWRITE_FONT_WEIGHT_REGULAR,
+                });
+            }
+        }
+        None
+    }
+
+    fn create_collection(
+        factory: &IDWriteFactory5,
+        face: &IDWriteFontFace,
+        kind: FaceKind,
+    ) -> Result<SharedCollection> {
+        // DirectWrite skips font fallback for PUA codepoints when the base collection
+        // only has our 12 KB subset segmdl2.ttf, so bind Icons fallback to the full
+        // system Segoe icon family while embedded glyphs still take the fast face path.
+        if matches!(kind, FaceKind::Icons)
+            && let Some(sys) = Self::system_icon_collection(factory)
+        {
+            return Ok(sys);
+        }
+        let face3: IDWriteFontFace3 = face.cast()?;
+        // SAFETY: The embedded face has one backing file. The returned COM
+        // collection retains it and the family name buffer includes the NUL.
+        unsafe {
+            let mut file = None;
+            let mut count = 1;
+            face3.GetFiles(&raw mut count, Some(&raw mut file))?;
+            let builder = factory.CreateFontSetBuilder()?;
+            builder.AddFontFile(file.as_ref().ok_or("Missing embedded font file")?)?;
+            let collection: IDWriteFontCollection = factory
+                .CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?
+                .cast()?;
+            let names = face3.GetFamilyNames()?;
+            let mut name = vec![0; usize::try_from(names.GetStringLength(0)?)? + 1];
+            names.GetString(0, &mut name)?;
+            Ok(SharedCollection {
+                collection: SyncCom(collection),
+                name,
+                weight: face3.GetWeight(),
+            })
+        }
+    }
+
+    pub(super) fn shared_fallback(
+        &self,
+        build: impl FnOnce(&IDWriteFactory2) -> windows::core::Result<IDWriteFontFallback>,
+    ) -> windows::core::Result<IDWriteFontFallback> {
+        let entry = self
+            .fallback
+            .get_or_init(|| build(&self.factory2.0).map(SyncCom));
+        match entry {
+            Ok(fb) => Ok(fb.0.clone()),
+            Err(err) => Err(err.clone()),
+        }
+    }
+}
+
 pub(super) struct SharedFace {
+    pub(super) dwrite: &'static SharedDWrite,
+    pub(super) kind: FaceKind,
     pub(super) factory: IDWriteFactory2,
     pub(super) face: IDWriteFontFace,
     analyzer: IDWriteTextAnalyzer,
@@ -595,16 +896,17 @@ thread_local! {
 }
 
 #[derive(Clone, Copy)]
-enum FaceKind {
+pub(super) enum FaceKind {
     Text,
     Icons,
 }
 
-const WORD_WIDTH_CACHE_CAP: usize = 1024;
-const WRAP_LINES_CACHE_CAP: usize = 256;
+const WORD_WIDTH_CACHE_CAP: usize = 384;
+const WRAP_LINES_CACHE_CAP: usize = 64;
 const LABEL_SIZE_BUCKETS_CAP: usize = 96;
 const LABELS_PER_BUCKET_CAP: usize = 384;
-const PROJECTED_CACHE_CAP: usize = 32;
+const PROJECTED_CACHE_CAP: usize = 12;
+const IDLE_LABEL_BUCKETS_KEEP: usize = 8;
 
 struct BoundedMap<K, V> {
     entries: HashMap<K, usize>,
@@ -699,6 +1001,51 @@ where
         self.values.clear();
         self.free.clear();
         self.order.clear();
+    }
+
+    fn compact(&mut self) {
+        let mut new_entries = HashMap::with_capacity(self.entries.len());
+        let mut new_values = Vec::with_capacity(self.entries.len());
+        let mut new_order = VecDeque::with_capacity(self.entries.len());
+        for key in self.order.drain(..) {
+            if let Some(old_idx) = self.entries.remove(&key)
+                && let Some(val) = self.values.get_mut(old_idx).and_then(Option::take)
+            {
+                let idx = new_values.len();
+                new_values.push(Some(val));
+                new_order.push_back(key.clone());
+                new_entries.insert(key, idx);
+            }
+        }
+        self.entries = new_entries;
+        self.values = new_values;
+        self.free = Vec::new();
+        self.order = new_order;
+    }
+
+    fn trim_to_recent(&mut self, max_keep: usize) {
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 || self.values.capacity() > 0 {
+                *self = Self::new(self.limit);
+            }
+            return;
+        }
+        let mut evicted = false;
+        while self.entries.len() > max_keep {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old_idx) = self.entries.remove(&oldest) {
+                if let Some(slot) = self.values.get_mut(old_idx) {
+                    *slot = None;
+                }
+                self.free.push(old_idx);
+                evicted = true;
+            }
+        }
+        if evicted || !self.free.is_empty() {
+            self.compact();
+        }
     }
 
     #[cfg(test)]
@@ -796,6 +1143,17 @@ impl WrapCache {
     fn clear(&mut self) {
         self.buckets.clear();
         self.order.clear();
+    }
+
+    fn clear_and_shrink(&mut self) {
+        if !self.buckets.is_empty()
+            || self.buckets.capacity() > 0
+            || !self.order.is_empty()
+            || self.order.capacity() > 0
+        {
+            self.buckets = HashMap::new();
+            self.order = VecDeque::new();
+        }
     }
 
     #[cfg(test)]
@@ -917,82 +1275,18 @@ impl Font {
         Ok(font)
     }
 
-    fn embedded_face(bytes: &'static [u8]) -> Result<Rc<SharedFace>> {
-        let mut metrics = DWRITE_FONT_METRICS::default();
-        // SAFETY: The isolated factory owns the loader. The embedded font data
-        // has static lifetime, and no application-wide fonts are registered.
-        unsafe {
-            let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED)?;
-            let loader = factory.CreateInMemoryFontFileLoader()?;
-            factory.RegisterFontFileLoader(&loader)?;
-            let file = loader.CreateInMemoryFontFileReference(
-                &factory,
-                bytes.as_ptr().cast(),
-                u32::try_from(bytes.len())?,
-                None,
-            )?;
-            let face = factory.CreateFontFace(
-                match bytes.get(..4) {
-                    Some(b"OTTO") => DWRITE_FONT_FACE_TYPE_CFF,
-                    _ => DWRITE_FONT_FACE_TYPE_TRUETYPE,
-                },
-                &[Some(file)],
-                0,
-                DWRITE_FONT_SIMULATIONS_NONE,
-            )?;
-            face.GetMetrics(&raw mut metrics);
-            let factory: IDWriteFactory2 = factory.cast()?;
-            let analyzer = factory.CreateTextAnalyzer()?;
-            Ok(Rc::new(SharedFace {
-                factory,
-                face,
-                analyzer,
-                metrics,
-                fallback: OnceLock::new(),
-            }))
-        }
-    }
-
-    fn system_icons_face() -> Option<Rc<SharedFace>> {
-        // SAFETY: DirectWrite queries the immutable system font collection and
-        // constructs an agile `IDWriteFontFace` backed by the OS font file.
-        unsafe {
-            let factory5: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-                .or_else(|_| DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED))
-                .ok()?;
-            let factory: IDWriteFactory2 = factory5.cast().ok()?;
-            let mut sys: Option<IDWriteFontCollection> = None;
-            IDWriteFactory::GetSystemFontCollection(&factory, &raw mut sys, false).ok()?;
-            let sys = sys?;
-            for family_name in [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")] {
-                let mut index = 0;
-                let mut exists = BOOL(0);
-                if sys
-                    .FindFamilyName(family_name, &raw mut index, &raw mut exists)
-                    .is_ok()
-                    && exists.as_bool()
-                    && let Ok(family) = sys.GetFontFamily(index)
-                    && let Ok(font) = family.GetFirstMatchingFont(
-                        DWRITE_FONT_WEIGHT_REGULAR,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                    )
-                    && let Ok(face) = font.CreateFontFace()
-                {
-                    let mut metrics = DWRITE_FONT_METRICS::default();
-                    face.GetMetrics(&raw mut metrics);
-                    let analyzer = factory.CreateTextAnalyzer().ok()?;
-                    return Some(Rc::new(SharedFace {
-                        factory,
-                        face,
-                        analyzer,
-                        metrics,
-                        fallback: OnceLock::new(),
-                    }));
-                }
-            }
-            None
-        }
+    fn embedded_face(kind: FaceKind) -> Result<Rc<SharedFace>> {
+        let dwrite = SharedDWrite::get()?;
+        let data = dwrite.face_data(kind)?;
+        Ok(Rc::new(SharedFace {
+            dwrite,
+            kind,
+            factory: dwrite.factory2.0.clone(),
+            face: data.face.0.clone(),
+            analyzer: dwrite.analyzer.0.clone(),
+            metrics: data.metrics,
+            fallback: OnceLock::new(),
+        }))
     }
 
     fn shared_face(kind: FaceKind) -> Result<Rc<SharedFace>> {
@@ -1004,13 +1298,7 @@ impl Font {
             if let Some(existing) = slot.borrow().as_ref() {
                 return Ok(Rc::clone(existing));
             }
-            let created = match kind {
-                FaceKind::Text => Self::embedded_face(ROUNDED_HEAVY)?,
-                FaceKind::Icons => match Self::system_icons_face() {
-                    Some(face) => face,
-                    None => Self::embedded_face(ICONS)?,
-                },
-            };
+            let created = Self::embedded_face(kind)?;
             *slot.borrow_mut() = Some(Rc::clone(&created));
             Ok(created)
         })
@@ -1046,8 +1334,25 @@ impl Font {
         if self.trim_buf.capacity() > 512 {
             self.trim_buf = String::new();
         }
-        if self.scratch.glyph_indices.capacity() > 512 {
+        if self.scratch.glyph_indices.capacity() > 512
+            || self.scratch.clusters.capacity() > 512
+            || self.scratch.glyph_metrics.capacity() > 512
+        {
             self.scratch = ShapingScratch::default();
+        }
+    }
+
+    /// Drops stale wrap/projected caches and oversized shaping scratch while keeping
+    /// hot compact glyph widths and recent label size buckets warm.
+    pub fn trim_idle(&mut self) {
+        self.trim_scratch();
+        self.wrap_cache.clear_and_shrink();
+        if !self.projected_cache.is_empty() || self.projected_cache.capacity() > 0 {
+            self.projected_cache = VecDeque::new();
+        }
+        self.cache.trim_to_recent(IDLE_LABEL_BUCKETS_KEEP);
+        if let Some(family) = self.shared.fallback.get() {
+            family.trim_idle();
         }
     }
 

@@ -37,6 +37,7 @@ const CACHE_KIND_EXT_LARGE: u32 = 4;
 const ICON_CROP_ALPHA_THRESHOLD: u8 = 8;
 const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const IDLE_MAX_ICON_EDGE: u32 = 64;
+const IDLE_MAX_ENTRIES: usize = 12;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -123,7 +124,24 @@ impl SlotStore {
         }
     }
 
+    fn evict_excess(&mut self, cap: usize) {
+        let mut live: Vec<(u64, usize)> = self
+            .images
+            .iter()
+            .enumerate()
+            .filter_map(|(i, img)| img.is_some().then_some((self.stamps[i], i)))
+            .collect();
+        if live.len() <= cap {
+            return;
+        }
+        live.sort_unstable_by_key(|&(stamp, _)| stamp);
+        for &(_, idx) in &live[..live.len() - cap] {
+            self.clear_slot(idx);
+        }
+    }
+
     fn trim_idle(&mut self, max_keep: usize) {
+        let cap = max_keep.min(IDLE_MAX_ENTRIES);
         for idx in 0..self.images.len() {
             if let Some(img) = &self.images[idx]
                 && (img.width() > IDLE_MAX_ICON_EDGE || img.height() > IDLE_MAX_ICON_EDGE)
@@ -131,20 +149,22 @@ impl SlotStore {
                 self.clear_slot(idx);
             }
         }
-        let mut live: Vec<(u64, usize)> = self
-            .images
-            .iter()
-            .enumerate()
-            .filter_map(|(i, img)| img.is_some().then_some((self.stamps[i], i)))
-            .collect();
-        if live.len() <= max_keep {
-            return;
+        self.evict_excess(cap);
+        let live_mask = self.index.trim(cap, now_ms());
+        if live_mask != [0; 4] {
+            for idx in 0..self.images.len() {
+                if self.images[idx].is_some() && (live_mask[idx / 64] & (1_u64 << (idx % 64))) == 0
+                {
+                    self.clear_slot(idx);
+                }
+            }
         }
-        live.sort_unstable_by_key(|&(stamp, _)| stamp);
-        let evict_count = live.len() - max_keep;
-        for &(_, idx) in &live[..evict_count] {
-            self.clear_slot(idx);
-        }
+        self.images.shrink_to_fit();
+        self.stamps.shrink_to_fit();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total_bytes == 0 && self.images.iter().all(Option::is_none)
     }
 }
 
@@ -250,11 +270,14 @@ fn cache_store(kind: u32, key: &str, value: Option<Arc<RgbaImage>>) -> Option<Ar
     None
 }
 
-/// Drops oversized thumbnails (`>64 px`) and trims idle shell icon entries to at most `max_keep` hot icons.
+/// Drops oversized thumbnails (`>64 px`) and trims idle shell icon entries to at most `min(max_keep, 12)` hot icons.
 pub(crate) fn trim_idle(max_keep: usize) {
     let mut guard = CACHE.lock();
     if let Some(store) = guard.as_mut() {
         store.trim_idle(max_keep);
+        if store.is_empty() {
+            *guard = None;
+        }
     }
 }
 
@@ -703,5 +726,26 @@ mod tests {
         assert_eq!(remaining, 4);
         assert!(store.images[19].is_some());
         assert!(store.images[10].is_none());
+    }
+
+    #[test]
+    fn trim_idle_caps_entries_at_twelve_and_releases_empty_store() {
+        let mut store = SlotStore::new();
+        for idx in 0_u32..24 {
+            let slot = store.index.store_positive(
+                CACHE_KIND_APP_SMALL,
+                &format!("app-{idx}"),
+                i64::from(idx),
+            );
+            store.set_slot(
+                usize::try_from(slot).unwrap(),
+                Some(Arc::new(RgbaImage::new(32, 32))),
+            );
+        }
+        store.trim_idle(24);
+        let capped = store.images.iter().filter(|slot| slot.is_some()).count();
+        assert_eq!(capped, IDLE_MAX_ENTRIES);
+        store.trim_idle(0);
+        assert!(store.is_empty());
     }
 }
