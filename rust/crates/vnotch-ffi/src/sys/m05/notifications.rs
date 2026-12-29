@@ -218,7 +218,7 @@ impl NotificationMonitorHost {
                 access_requested: AtomicBool::new(false),
                 ring: Mutex::new(SeenNotificationRing::new()),
                 scratch: Mutex::new(NotificationEvalScratch::default()),
-                recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+                recent: Mutex::new(VecDeque::new()),
                 events: acquire_m05_session_queue(session),
                 wake: Arc::new(Notify::new()),
             }),
@@ -260,7 +260,9 @@ impl NotificationMonitorHost {
     pub fn reset_state(&self) {
         self.inner.seeded.store(false, Ordering::Release);
         self.inner.ring.lock().reset();
-        self.inner.recent.lock().clear();
+        let mut recent = self.inner.recent.lock();
+        recent.clear();
+        recent.shrink_to_fit();
     }
 
     /// Seeds an already-seen OS toast notification ID.
@@ -569,21 +571,24 @@ fn query_process_exe_basename(pid: u32) -> String {
         .to_owned()
 }
 
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn matches_app_window(title: &str, exe: &str, app_id: &str, app_name: &str) -> bool {
     if !app_name.is_empty()
         && ((!exe.is_empty() && exe.eq_ignore_ascii_case(app_name))
-            || (!title.is_empty()
-                && title
-                    .to_ascii_lowercase()
-                    .contains(&app_name.to_ascii_lowercase())))
+            || (!title.is_empty() && contains_ascii_icase(title, app_name)))
     {
         return true;
     }
-    !app_id.is_empty()
-        && !exe.is_empty()
-        && app_id
-            .to_ascii_lowercase()
-            .contains(&exe.to_ascii_lowercase())
+    !app_id.is_empty() && !exe.is_empty() && contains_ascii_icase(app_id, exe)
 }
 
 fn foreground_window(hwnd: HWND) -> bool {

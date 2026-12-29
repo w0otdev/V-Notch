@@ -515,12 +515,12 @@ pub struct NotchSettings {
     /// `DeepSeek` model override.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub spotlight_deep_seek_model: String,
-    /// Spotify lyrics overlay toggle.
+    /// Shared lyrics overlay toggle for Spotify and TIDAL.
     pub enable_spotify_lyrics: bool,
     /// Comma-separated lyrics provider priority order.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub lyrics_provider_priority: String,
-    /// Spotify Canvas video background toggle.
+    /// Spotify Canvas video background toggle for Spotify and TIDAL.
     pub enable_spotify_canvas: bool,
     /// Spotify Canvas consent acknowledgement version.
     pub spotify_canvas_consent_version: i32,

@@ -990,10 +990,14 @@ pub async fn download_builtin_model_with_progress(
 ) -> Result<PathBuf, VnCoreError> {
     let (revision, verified_marker, plans) = plan_builtin_assets(req.models_root, req.model_id)?;
     if let Some(parent) = verified_marker.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| map_fs_write_err(&e))?;
     }
     let total_bytes: u64 = plans.iter().map(|p| p.size_bytes).sum();
-    let _ = fs::remove_file(&verified_marker);
+    if let Err(error) = fs::remove_file(&verified_marker)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(map_fs_write_err(&error));
+    }
 
     let mut completed = 0_u64;
     for plan in &plans {
@@ -1010,7 +1014,7 @@ pub async fn download_builtin_model_with_progress(
         .await?;
         completed = completed.saturating_add(plan.size_bytes);
     }
-    let _ = fs::write(&verified_marker, revision);
+    fs::write(&verified_marker, revision).map_err(|e| map_fs_write_err(&e))?;
     Ok(plans[0].dest.clone())
 }
 

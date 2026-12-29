@@ -324,7 +324,7 @@ struct HttpTransport {
 /// Stateful host for `UpdaterHandle`, sharing the process Tokio runtime, lazy `reqwest 0.13` clients, and [`ChangelogMergeState`].
 pub struct UpdaterHost {
     runtime: &'static Runtime,
-    probe_client: Client,
+    probe_client: OnceLock<Client>,
     download_client: OnceLock<Client>,
     #[cfg(any(test, feature = "test-hooks"))]
     http_hook: Arc<HookSlot<HttpTestHook>>,
@@ -377,11 +377,10 @@ impl UpdaterHost {
     /// Returns `VnCoreError::Failure` if runtime or TLS client initialization fails.
     pub fn with_config(cfg: UpdaterHostConfig) -> Result<Self, VnCoreError> {
         let runtime = crate::sys::runtime::shared_tokio_runtime()?;
-        let probe_client = build_http_client(CHECK_TIMEOUT_SECS)?;
         let cache_state = load_feed_cache_state(cfg.cache_path.as_deref());
         Ok(Self {
             runtime,
-            probe_client,
+            probe_client: OnceLock::new(),
             download_client: OnceLock::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             http_hook: Arc::new(HookSlot::empty()),
@@ -479,9 +478,14 @@ impl UpdaterHost {
         out
     }
 
+    fn probe_client(&self) -> &Client {
+        self.probe_client
+            .get_or_init(|| build_http_client(CHECK_TIMEOUT_SECS).unwrap_or_else(|_| Client::new()))
+    }
+
     fn probe_transport(&self) -> HttpTransport {
         HttpTransport {
-            client: self.probe_client.clone(),
+            client: self.probe_client().clone(),
             #[cfg(any(test, feature = "test-hooks"))]
             hook: Arc::clone(&self.http_hook),
             timeout_secs: CHECK_TIMEOUT_SECS,
@@ -491,7 +495,7 @@ impl UpdaterHost {
     fn download_transport(&self) -> HttpTransport {
         let client = self
             .download_client
-            .get_or_init(|| build_http_client(600).unwrap_or_else(|_| self.probe_client.clone()))
+            .get_or_init(|| build_http_client(600).unwrap_or_else(|_| self.probe_client().clone()))
             .clone();
         HttpTransport {
             client,
@@ -740,6 +744,8 @@ fn build_http_client(timeout_secs: u64) -> Result<Client, VnCoreError> {
         .no_proxy()
         .redirect(Policy::none())
         .user_agent(USER_AGENT)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| VnCoreError::Failure(format!("reqwest client init failed: {e}")))
@@ -2880,6 +2886,7 @@ mod tests {
         let Ok(host) = UpdaterHost::new(0) else {
             return;
         };
+        assert!(host.probe_client.get().is_none());
         assert!(host.download_client.get().is_none());
         let (tx, rx) = watch::channel(false);
         host.cancels.lock().insert(777, tx);
@@ -2905,7 +2912,7 @@ mod tests {
         };
         let ev = host
             .runtime
-            .block_on(run_check_task(55, &host.probe_client, &req, rx));
+            .block_on(run_check_task(55, host.probe_client(), &req, rx));
         assert!(matches!(
             ev,
             UpdaterEvent::CheckCompleted {
@@ -3049,7 +3056,7 @@ mod tests {
         };
         let (_tx, rx) = watch::channel(false);
         let transport = HttpTransport {
-            client: host.probe_client.clone(),
+            client: host.probe_client().clone(),
             hook: Arc::new(HookSlot::new(Some(HttpTestHook::new(
                 test_404_hook_fetch,
                 test_hook_free,
@@ -3082,7 +3089,7 @@ mod tests {
         };
         let (_tx, rx) = watch::channel(false);
         let transport = HttpTransport {
-            client: host.probe_client.clone(),
+            client: host.probe_client().clone(),
             hook: Arc::new(HookSlot::empty()),
             timeout_secs: 5,
         };

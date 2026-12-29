@@ -506,8 +506,11 @@ impl PdhGpuSampler {
             return None;
         }
         let result = sum_gpu_items(&self.buffer, count as usize);
-        if self.buffer.capacity() * size_of::<u64>() > 512 * 1024 {
-            self.buffer.clear();
+        let cap_bytes = self.buffer.capacity().saturating_mul(size_of::<u64>());
+        let used_bytes = usize::try_from(bytes).unwrap_or(0);
+        if cap_bytes > 512 * 1024 && used_bytes.saturating_mul(2) < cap_bytes {
+            let keep_words = used_bytes.div_ceil(size_of::<u64>());
+            self.buffer.truncate(keep_words);
             self.buffer.shrink_to_fit();
         }
         Some(result)
@@ -696,7 +699,7 @@ pub struct PerfMonitorHost {
     gpu_stop: Arc<AtomicBool>,
     gpu_paused: Arc<AtomicBool>,
     gpu_thread: Mutex<Option<JoinHandle<()>>>,
-    best_gpu: (String, u64),
+    best_gpu_vram: u64,
 }
 
 fn pack_gpu_usage(proc_gpu: f64, global_gpu: f64) -> u64 {
@@ -738,7 +741,7 @@ impl PerfMonitorHost {
     pub fn new(start_paused: bool) -> Self {
         let mono_ms = Win32Clock.monotonic_ms();
         let utc_ticks = Win32Clock.utc_ticks();
-        let best_gpu = find_best_gpu_adapter().unwrap_or_default();
+        let best_gpu_vram = find_best_gpu_adapter().map_or(0, |(_, vram)| vram);
         let gpu_packed = Arc::new(AtomicU64::new(0));
         let gpu_wake = Arc::new((StdMutex::new(()), Condvar::new()));
         let gpu_stop = Arc::new(AtomicBool::new(false));
@@ -767,7 +770,7 @@ impl PerfMonitorHost {
             gpu_stop,
             gpu_paused,
             gpu_thread: Mutex::new(handle),
-            best_gpu,
+            best_gpu_vram,
         }
     }
 
@@ -806,7 +809,7 @@ impl PerfMonitorHost {
             refresh_rate_hz: input.hz,
             frame_time_ms: input.frame_time_ms,
             dispatcher_latency_ms: input.dispatcher_latency_ms,
-            dedicated_vram_bytes: self.best_gpu.1,
+            dedicated_vram_bytes: self.best_gpu_vram,
             managed_heap_bytes: input.managed_heap_bytes,
             gc_gen0_count: input.gc_gen0,
             gc_gen1_count: input.gc_gen1,
@@ -835,7 +838,7 @@ impl PerfMonitorHost {
         mut snap: PerfSnapshot,
         ts: PerfTimestamp,
     ) -> PerfSnapshot {
-        snap.dedicated_vram_bytes = self.best_gpu.1;
+        snap.dedicated_vram_bytes = self.best_gpu_vram;
         let effective_ts = PerfTimestamp {
             mono_ms: self.start_mono_ms.saturating_add(ts.mono_ms),
             utc_ticks: if ts.utc_ticks != 0 {
@@ -954,7 +957,7 @@ fn spawn_gpu_sampler_thread(
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("vnotch-pdh-gpu".to_owned())
-        .stack_size(512 * 1024)
+        .stack_size(256 * 1024)
         .spawn(move || {
             let mut sampler = PdhGpuSampler::new();
             while !stop.load(Ordering::Acquire) {

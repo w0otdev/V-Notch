@@ -318,7 +318,6 @@ fn activate_capture_client(
 }
 
 struct WorkerArgs {
-    device_id_utf16: Vec<u16>,
     format: LoopbackFormat,
     block_align: usize,
     use_event: bool,
@@ -331,7 +330,7 @@ struct WorkerArgs {
 }
 
 fn spawn_capture_worker(
-    mut args: WorkerArgs,
+    args: WorkerArgs,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     resolved_id: String,
@@ -342,10 +341,9 @@ fn spawn_capture_worker(
     // agile references or transfer ownership via `SendWrapper` since WASAPI MTA objects are agile!
     let agile_client = SendCom(client);
     let agile_capture = SendCom(capture);
-    let _ = &mut args.device_id_utf16;
     thread::Builder::new()
         .name("vnotch-loopback".to_owned())
-        .stack_size(512 * 1024)
+        .stack_size(256 * 1024)
         .spawn(move || {
             run_capture_loop(&agile_client, &agile_capture, &args, &resolved_id);
         })
@@ -553,7 +551,7 @@ fn run_capture_loop(
         unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &raw mut task_index) }.ok(),
     );
     let mut stream = VisualizerStream::new(args.format.sample_rate);
-    let mut silence = vec![0u8; 480 * args.block_align];
+    let mut silence = Vec::new();
     let events = [args.stop_event.0, args.data_event.0];
     let wait_handles = if args.use_event {
         &events[..]
@@ -610,7 +608,6 @@ fn open_activated_capture(
 }
 
 struct LoopbackLaunch {
-    device_id_utf16: Vec<u16>,
     resolved_id: String,
     activated: ActivatedClient,
     queue: Option<Arc<EventQueue<ShellEvent>>>,
@@ -634,7 +631,6 @@ fn launch_loopback(
     let (seqlock, stop_flag) = (active_seqlock(), Arc::new(AtomicBool::new(false)));
     let format = launch.activated.format;
     let args = WorkerArgs {
-        device_id_utf16: launch.device_id_utf16,
         format,
         block_align: launch.activated.block_align,
         use_event: launch.activated.use_event,
@@ -649,7 +645,7 @@ fn launch_loopback(
         args,
         launch.activated.client,
         launch.activated.capture,
-        launch.resolved_id.clone(),
+        launch.resolved_id,
     )
     .map_err(|hr| (VnCoreError::Failure("worker spawn failed".to_owned()), hr))?;
     let id = LOOPBACKS
@@ -681,7 +677,6 @@ pub fn start_loopback(
         .map_err(|hr| (VnCoreError::Failure("CreateEventW failed".to_owned()), hr))?;
     let (resolved_id, _device, activated) = open_activated_capture(device_id_utf16, &data_event)?;
     let launch = LoopbackLaunch {
-        device_id_utf16: device_id_utf16.unwrap_or(&[]).to_vec(),
         resolved_id,
         activated,
         queue,

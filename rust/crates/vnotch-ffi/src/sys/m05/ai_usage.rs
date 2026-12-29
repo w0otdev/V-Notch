@@ -774,7 +774,12 @@ fn read_claude_bridge_sample_at(
     let Ok(file) = open_file_non_reparse_checked(path, false) else {
         return unavailable_usage("Claude", AiUsageState::Waiting, now_unix_sec);
     };
-    let mut bytes = Vec::with_capacity(MAX_CLAUDE_SAMPLE_BYTES);
+    let initial_cap = file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .map_or(512, |len| len.min(MAX_CLAUDE_SAMPLE_BYTES));
+    let mut bytes = Vec::with_capacity(initial_cap);
     if file
         .take(u64::try_from(MAX_CLAUDE_SAMPLE_BYTES + 1).unwrap_or(8193))
         .read_to_end(&mut bytes)

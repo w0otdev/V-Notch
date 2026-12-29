@@ -19,7 +19,10 @@ use vnotch_core::privacy::{
     normalize_app_name_slice_utf8,
 };
 
-const MAX_PACKAGE_CACHE_ENTRIES: usize = 512;
+const MAX_PACKAGE_CACHE_ENTRIES: usize = 128;
+const MAX_FFMPEG_PID_CACHE: usize = 64;
+const MAX_SCRATCH_PID_CAP: usize = 64;
+const MAX_CMD_RAW_CAP: usize = 8 * 1024;
 const PACKAGE_HIT_TTL_SEC: i64 = 600;
 const PACKAGE_MISS_TTL_SEC: i64 = 60;
 const DRIVE_REMOVABLE: u32 = 2;
@@ -237,6 +240,16 @@ struct UnicodeStringHeader {
 /// Reads process command line via `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`.
 #[must_use]
 pub fn read_process_command_line(pid: u32) -> Option<String> {
+    let mut raw_buf = Vec::new();
+    let mut utf16_buf = Vec::new();
+    read_process_command_line_with_scratch(pid, &mut raw_buf, &mut utf16_buf)
+}
+
+fn read_process_command_line_with_scratch(
+    pid: u32,
+    raw_buf: &mut Vec<u8>,
+    utf16_buf: &mut Vec<u16>,
+) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -246,15 +259,20 @@ pub fn read_process_command_line(pid: u32) -> Option<String> {
         return None;
     }
     let proc_handle = OwnedWinHandle(raw);
-    let buf = query_command_line_buffer(proc_handle.0)?;
-    decode_unicode_string_buffer(&buf)
+    if !query_command_line_buffer_into(proc_handle.0, raw_buf) {
+        return None;
+    }
+    decode_unicode_string_buffer_into(raw_buf, utf16_buf)
 }
 
-fn query_command_line_buffer(
+fn query_command_line_buffer_into(
     proc_handle: windows_sys::Win32::Foundation::HANDLE,
-) -> Option<Vec<u8>> {
+    buf: &mut Vec<u8>,
+) -> bool {
     let mut needed = 0u32;
-    let mut buf = vec![0u8; 4096];
+    if buf.len() < 4096 {
+        buf.resize(4096, 0);
+    }
     let buf_len = u32::try_from(buf.len()).unwrap_or(4096);
     // SAFETY: `buf` provides `buf_len` writable bytes for `NtQueryInformationProcess`.
     let mut status = unsafe {
@@ -279,10 +297,10 @@ fn query_command_line_buffer(
             )
         };
     }
-    (status >= 0 && buf.len() >= size_of::<UnicodeStringHeader>()).then_some(buf)
+    status >= 0 && buf.len() >= size_of::<UnicodeStringHeader>()
 }
 
-fn decode_unicode_string_buffer(buf: &[u8]) -> Option<String> {
+fn decode_unicode_string_buffer_into(buf: &[u8], units: &mut Vec<u16>) -> Option<String> {
     // SAFETY: Kernel filled `UNICODE_STRING` header followed by UTF-16 code units inside `buf`.
     let hdr = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<UnicodeStringHeader>()) };
     if hdr.length == 0 || hdr.buffer.is_null() {
@@ -296,11 +314,14 @@ fn decode_unicode_string_buffer(buf: &[u8]) -> Option<String> {
     }
     let offset = str_addr - base_addr;
     let u16_count = byte_len / 2;
-    let mut units = Vec::with_capacity(u16_count);
+    units.clear();
+    if units.capacity() < u16_count {
+        units.reserve(u16_count - units.len());
+    }
     for chunk in buf[offset..offset + u16_count * 2].as_chunks::<2>().0 {
         units.push(u16::from_le_bytes(*chunk));
     }
-    Some(String::from_utf16_lossy(&units))
+    Some(String::from_utf16_lossy(units))
 }
 
 fn open_reg_key(root: HKEY, subkey: &str, access: u32) -> Option<OwnedRegKey> {
@@ -408,6 +429,7 @@ pub fn cached_service_image_paths() -> &'static [String] {
                 out.push(img);
             }
         }
+        out.shrink_to_fit();
         out
     })
 }
@@ -918,63 +940,137 @@ fn wide_z_to_utf8_stack<'a>(wide: &[u16], out: &'a mut [u8; 512]) -> &'a str {
     std::str::from_utf8(&out[..pos]).unwrap_or("")
 }
 
-fn build_mic_needles(raw_names: &[String], display_names: &[String]) -> Vec<String> {
+fn build_mic_needles_into(raw_names: &[String], display_names: &[String], out: &mut Vec<String>) {
+    out.clear();
     if raw_names.is_empty() && display_names.is_empty() {
-        return Vec::new();
+        return;
     }
-    raw_names
-        .iter()
-        .map(|raw| {
-            decode_non_packaged_path(raw)
-                .as_deref()
-                .map_or_else(|| strip_exe_suffix(raw).to_owned(), extract_file_stem)
-        })
-        .chain(display_names.iter().cloned())
-        .collect()
+    for raw in raw_names {
+        let needle = decode_non_packaged_path(raw)
+            .as_deref()
+            .map_or_else(|| strip_exe_suffix(raw).to_owned(), extract_file_stem);
+        out.push(needle);
+    }
+    out.extend(display_names.iter().cloned());
 }
 
 #[derive(Default)]
-struct ProcessScanAcc {
-    recorders: [bool; 3],
+struct PrivacyPollScratch {
+    mic_needles: Vec<String>,
     mic_pids: Vec<u32>,
     clipping_host_pids: Vec<u32>,
     capture_tool_pids: Vec<u32>,
+    seen_ffmpeg_pids: Vec<u32>,
+    ffmpeg_pid_cache: HashMap<u32, bool>,
+    cmd_raw_buf: Vec<u8>,
+    cmd_utf16_buf: Vec<u16>,
+    obs_chunk_buf: Vec<u8>,
 }
 
-fn inspect_process_entry(exe: &str, pid: u32, mic_needles: &[String], acc: &mut ProcessScanAcc) {
+impl PrivacyPollScratch {
+    fn begin_tick(&mut self) {
+        self.mic_needles.clear();
+        self.mic_pids.clear();
+        self.clipping_host_pids.clear();
+        self.capture_tool_pids.clear();
+        self.seen_ffmpeg_pids.clear();
+    }
+
+    fn eval_ffmpeg_pid(&mut self, pid: u32, probe: impl FnOnce(&mut Vec<u8>, &mut Vec<u16>) -> bool) -> bool {
+        if let Some(&cached) = self.ffmpeg_pid_cache.get(&pid) {
+            return cached;
+        }
+        let is_capture = probe(&mut self.cmd_raw_buf, &mut self.cmd_utf16_buf);
+        if self.ffmpeg_pid_cache.len() >= MAX_FFMPEG_PID_CACHE {
+            self.ffmpeg_pid_cache
+                .retain(|k, _| self.seen_ffmpeg_pids.contains(k));
+        }
+        if self.ffmpeg_pid_cache.len() < MAX_FFMPEG_PID_CACHE {
+            self.ffmpeg_pid_cache.insert(pid, is_capture);
+        }
+        is_capture
+    }
+
+    fn finish_tick(&mut self, has_obs: bool) {
+        self.ffmpeg_pid_cache
+            .retain(|pid, _| self.seen_ffmpeg_pids.contains(pid));
+        if self.ffmpeg_pid_cache.is_empty() {
+            if self.ffmpeg_pid_cache.capacity() > 16 {
+                self.ffmpeg_pid_cache.shrink_to_fit();
+            }
+            if self.cmd_raw_buf.capacity() > 0 {
+                self.cmd_raw_buf = Vec::new();
+            }
+            if self.cmd_utf16_buf.capacity() > 0 {
+                self.cmd_utf16_buf = Vec::new();
+            }
+        } else if self.cmd_raw_buf.capacity() > MAX_CMD_RAW_CAP {
+            self.cmd_raw_buf.clear();
+            self.cmd_raw_buf.shrink_to_fit();
+        }
+        if !has_obs && self.obs_chunk_buf.capacity() > 0 {
+            self.obs_chunk_buf = Vec::new();
+        }
+        shrink_vec_if_excess(&mut self.mic_pids, MAX_SCRATCH_PID_CAP);
+        shrink_vec_if_excess(&mut self.clipping_host_pids, MAX_SCRATCH_PID_CAP);
+        shrink_vec_if_excess(&mut self.capture_tool_pids, MAX_SCRATCH_PID_CAP);
+        shrink_vec_if_excess(&mut self.seen_ffmpeg_pids, MAX_SCRATCH_PID_CAP);
+        shrink_vec_if_excess(&mut self.mic_needles, MAX_SCRATCH_PID_CAP);
+    }
+
+    fn release_idle(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn shrink_vec_if_excess<T>(buf: &mut Vec<T>, max_cap: usize) {
+    if buf.capacity() > max_cap && buf.len() <= max_cap {
+        buf.shrink_to_fit();
+    }
+}
+
+fn inspect_process_entry(
+    exe: &str,
+    pid: u32,
+    recorders: &mut [bool; 3],
+    scratch: &mut PrivacyPollScratch,
+) {
     if exe.eq_ignore_ascii_case("obs64.exe") || exe.eq_ignore_ascii_case("obs32.exe") {
-        acc.recorders[0] = true;
+        recorders[0] = true;
     } else if exe.eq_ignore_ascii_case("bdcam.exe") {
-        acc.recorders[1] = true;
-    } else if exe.eq_ignore_ascii_case("ffmpeg.exe")
-        && !acc.recorders[2]
-        && let Some(cmd) = read_process_command_line(pid)
-        && ffmpeg_is_screen_capture_command(&cmd)
-    {
-        acc.recorders[2] = true;
+        recorders[1] = true;
+    } else if exe.eq_ignore_ascii_case("ffmpeg.exe") {
+        scratch.seen_ffmpeg_pids.push(pid);
+        if !recorders[2] {
+            recorders[2] = scratch.eval_ffmpeg_pid(pid, |raw_buf, utf16_buf| {
+                read_process_command_line_with_scratch(pid, raw_buf, utf16_buf)
+                    .is_some_and(|cmd| ffmpeg_is_screen_capture_command(&cmd))
+            });
+        }
     }
     let stem = strip_exe_suffix(exe);
     if stem.eq_ignore_ascii_case("screenclippinghost") {
-        acc.clipping_host_pids.push(pid);
+        scratch.clipping_host_pids.push(pid);
     } else if is_capture_process_name(stem) {
-        acc.capture_tool_pids.push(pid);
+        scratch.capture_tool_pids.push(pid);
     }
-    if !mic_needles.is_empty()
-        && mic_needles
+    if !scratch.mic_needles.is_empty()
+        && scratch
+            .mic_needles
             .iter()
             .any(|n| stem.eq_ignore_ascii_case(n) || contains_consumer_icase(stem, n))
     {
-        acc.mic_pids.push(pid);
+        scratch.mic_pids.push(pid);
     }
 }
 
-fn scan_recorders_and_mic_fast(mic_needles: &[String]) -> ProcessScanAcc {
-    let mut acc = ProcessScanAcc::default();
+fn scan_recorders_and_mic_fast(scratch: &mut PrivacyPollScratch) -> [bool; 3] {
+    let mut recorders = [false; 3];
     // SAFETY: `TH32CS_SNAPPROCESS` with pid `0` snapshots active process entries cleanly.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     let handle = OwnedWinHandle(raw);
     if handle.0.is_null() || handle.0 == INVALID_HANDLE_VALUE {
-        return acc;
+        return recorders;
     }
     let mut entry = PROCESSENTRY32W {
         dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0),
@@ -990,35 +1086,36 @@ fn scan_recorders_and_mic_fast(mic_needles: &[String]) -> ProcessScanAcc {
     };
     // SAFETY: `entry.dwSize` equals `size_of::<PROCESSENTRY32W>()`.
     if unsafe { Process32FirstW(handle.0, &raw mut entry) } == 0 {
-        return acc;
+        return recorders;
     }
     let mut utf8_buf = [0u8; 512];
     loop {
         let exe = wide_z_to_utf8_stack(&entry.szExeFile, &mut utf8_buf);
         if !exe.is_empty() {
-            inspect_process_entry(exe, entry.th32ProcessID, mic_needles, &mut acc);
+            inspect_process_entry(exe, entry.th32ProcessID, &mut recorders, scratch);
         }
         // SAFETY: `entry` remains valid for subsequent Toolhelp iterations.
         if unsafe { Process32NextW(handle.0, &raw mut entry) } == 0 {
             break;
         }
     }
-    acc
+    recorders
 }
 
 fn poll_recorders_and_mic_fast(
     raw_names: &[String],
     display_names: &[String],
     obs_log: &Mutex<ObsIncrementalLog>,
-) -> (RecorderPollResult, Vec<u32>) {
-    let needles = build_mic_needles(raw_names, display_names);
-    let scan = scan_recorders_and_mic_fast(&needles);
-    let [has_obs, has_bandicam, ffmpeg_recording] = scan.recorders;
+    scratch: &mut PrivacyPollScratch,
+) -> RecorderPollResult {
+    scratch.begin_tick();
+    build_mic_needles_into(raw_names, display_names, &mut scratch.mic_needles);
+    let [has_obs, has_bandicam, ffmpeg_recording] = scan_recorders_and_mic_fast(scratch);
     let bandicam_recording = has_bandicam && is_bandicam_recording_locked();
     let capture_overlay_visible =
-        detect_capture_overlay_window_fast(&scan.clipping_host_pids, &scan.capture_tool_pids);
+        detect_capture_overlay_window_fast(&scratch.clipping_host_pids, &scratch.capture_tool_pids);
     let obs_recording = if has_obs {
-        poll_obs_latest_log(obs_log)
+        poll_obs_latest_log(obs_log, &mut scratch.obs_chunk_buf)
     } else {
         let mut guard = obs_log.lock();
         if !guard.path.as_os_str().is_empty() || guard.position != 0 || guard.is_active() {
@@ -1026,6 +1123,7 @@ fn poll_recorders_and_mic_fast(
         }
         false
     };
+    scratch.finish_tick(has_obs);
     let mut mask = 0u8;
     if obs_recording {
         mask |= RecorderPollResult::BIT_OBS;
@@ -1039,7 +1137,7 @@ fn poll_recorders_and_mic_fast(
     if capture_overlay_visible {
         mask |= RecorderPollResult::BIT_OVERLAY;
     }
-    (RecorderPollResult { active_mask: mask }, scan.mic_pids)
+    RecorderPollResult { active_mask: mask }
 }
 
 fn find_latest_obs_log_path() -> Option<PathBuf> {
@@ -1062,7 +1160,7 @@ fn find_latest_obs_log_path() -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-fn poll_obs_latest_log(obs_log: &Mutex<ObsIncrementalLog>) -> bool {
+fn poll_obs_latest_log(obs_log: &Mutex<ObsIncrementalLog>, chunk_buf: &mut Vec<u8>) -> bool {
     let Some(path) = find_latest_obs_log_path() else {
         obs_log.lock().reset();
         return false;
@@ -1095,7 +1193,7 @@ fn poll_obs_latest_log(obs_log: &Mutex<ObsIncrementalLog>) -> bool {
         guard.path = path;
     }
     if guard.position < length {
-        read_obs_log_chunks(file.0, &mut guard, length);
+        read_obs_log_chunks(file.0, &mut guard, length, chunk_buf);
     }
     guard.is_active()
 }
@@ -1121,6 +1219,7 @@ fn read_obs_log_chunks(
     handle: windows_sys::Win32::Foundation::HANDLE,
     obs_log: &mut ObsIncrementalLog,
     length: u64,
+    buf: &mut Vec<u8>,
 ) {
     let Ok(seek_pos) = i64::try_from(obs_log.position) else {
         return;
@@ -1129,7 +1228,9 @@ fn read_obs_log_chunks(
     if unsafe { SetFilePointerEx(handle, seek_pos, ptr::null_mut(), FILE_BEGIN) } == 0 {
         return;
     }
-    let mut buf = vec![0u8; OBS_READ_CHUNK_BYTES].into_boxed_slice();
+    if buf.len() < OBS_READ_CHUNK_BYTES {
+        buf.resize(OBS_READ_CHUNK_BYTES, 0);
+    }
     while obs_log.position < length {
         let remaining = usize::try_from(length - obs_log.position).unwrap_or(buf.len());
         let to_read = u32::try_from(remaining.min(buf.len())).unwrap_or(u32::MAX);
@@ -1361,6 +1462,7 @@ struct PrivacyInner {
     usage_cache: Mutex<CapabilityUsageCache>,
     mic_probe: MicProbeHost,
     obs_log: Mutex<ObsIncrementalLog>,
+    poll_scratch: Mutex<PrivacyPollScratch>,
     last_snapshot: Mutex<PrivacyStateSnapshot>,
     events: Arc<EventQueue<M05Event>>,
     wake: Arc<Notify>,
@@ -1385,16 +1487,21 @@ impl PrivacyInner {
         let reg_changed = self.consent_cache.check_and_rearm();
 
         let mut collected = self.collect_capability_apps(reg_changed, now_ms, now_ticks);
-        let (rec, mic_pids) = poll_recorders_and_mic_fast(
+        let mut scratch = self.poll_scratch.lock();
+        let rec = poll_recorders_and_mic_fast(
             &collected.mic_raw_names,
             &collected.mic_apps,
             &self.obs_log,
+            &mut scratch,
         );
         append_recorder_names(&mut collected.screen_apps, rec);
 
-        let (mic_signal_active, _) =
-            self.mic_probe
-                .rebuild_and_sample(&mic_pids, now_ticks, !collected.mic_apps.is_empty());
+        let (mic_signal_active, _) = self.mic_probe.rebuild_and_sample(
+            &scratch.mic_pids,
+            now_ticks,
+            !collected.mic_apps.is_empty(),
+        );
+        drop(scratch);
         let screen_recording_active = !collected.screen_apps.is_empty() || rec.any_active();
         let location_in_use = !collected.location_apps.is_empty();
 
@@ -1439,12 +1546,13 @@ impl PrivacyInner {
             return CollectedCapabilities::default();
         };
         let mic_apps = merge_capability_names(&slots[0]);
-        let mic_raw_names = slots[0].iter().map(|u| u.raw_name.clone()).collect();
+        let mic_raw_names = if slots[0].is_empty() {
+            Vec::new()
+        } else {
+            slots[0].iter().map(|u| u.raw_name.clone()).collect()
+        };
         let camera_apps = merge_capability_names(&slots[1]);
-        let mut screen_combined = Vec::with_capacity(slots[2].len() + slots[3].len());
-        screen_combined.extend_from_slice(&slots[2]);
-        screen_combined.extend_from_slice(&slots[3]);
-        let screen_apps = merge_capability_names(&screen_combined);
+        let screen_apps = merge_screen_slots(&slots[2], &slots[3]);
         let location_apps = merge_capability_names(&slots[4]);
         CollectedCapabilities {
             mic_apps,
@@ -1452,6 +1560,23 @@ impl PrivacyInner {
             camera_apps,
             screen_apps,
             location_apps,
+        }
+    }
+}
+
+fn merge_screen_slots(
+    prog: &[CapabilityUsage],
+    borderless: &[CapabilityUsage],
+) -> Vec<String> {
+    match (prog.is_empty(), borderless.is_empty()) {
+        (true, true) => Vec::new(),
+        (false, true) => merge_capability_names(prog),
+        (true, false) => merge_capability_names(borderless),
+        (false, false) => {
+            let mut combined = Vec::with_capacity(prog.len() + borderless.len());
+            combined.extend_from_slice(prog);
+            combined.extend_from_slice(borderless);
+            merge_capability_names(&combined)
         }
     }
 }
@@ -1502,6 +1627,7 @@ impl PrivacyMonitorHost {
                 usage_cache: Mutex::new(CapabilityUsageCache::default()),
                 mic_probe: MicProbeHost::new(),
                 obs_log: Mutex::new(ObsIncrementalLog::default()),
+                poll_scratch: Mutex::new(PrivacyPollScratch::default()),
                 last_snapshot: Mutex::new(PrivacyStateSnapshot::default()),
                 events: acquire_m05_session_queue(session),
                 wake: Arc::new(Notify::new()),
@@ -1526,6 +1652,8 @@ impl PrivacyMonitorHost {
             self.inner.wake.notify_one();
         } else {
             self.inner.mic_probe.clear();
+            self.inner.obs_log.lock().reset();
+            self.inner.poll_scratch.lock().release_idle();
             let mut last = self.inner.last_snapshot.lock();
             if *last != PrivacyStateSnapshot::default() {
                 *last = PrivacyStateSnapshot::default();
@@ -1703,11 +1831,13 @@ pub fn decode_non_packaged_path(raw_consumer: &str) -> Option<String> {
 fn cached_normalized_service_paths() -> &'static [String] {
     static NORMALIZED: OnceLock<Vec<String>> = OnceLock::new();
     NORMALIZED.get_or_init(|| {
-        cached_service_image_paths()
+        let mut out: Vec<String> = cached_service_image_paths()
             .iter()
             .map(|raw| normalize_win_executable_path(extract_service_exe_token(raw)))
             .filter(|s| !s.is_empty())
-            .collect()
+            .collect();
+        out.shrink_to_fit();
+        out
     })
 }
 
@@ -1789,6 +1919,9 @@ fn strip_exe_suffix(name: &str) -> &str {
 }
 
 fn merge_capability_names(items: &[CapabilityUsage]) -> Vec<String> {
+    if items.is_empty() {
+        return Vec::new();
+    }
     let active_refs: Vec<ActiveAppItem<'_>> = items
         .iter()
         .map(|c| ActiveAppItem {
@@ -1825,7 +1958,7 @@ pub fn utc_now_dotnet_ticks() -> i64 {
 
 #[cfg(test)]
 mod self_capture_tests {
-    use super::is_self_consumer_with_exe;
+    use super::{MAX_FFMPEG_PID_CACHE, PrivacyPollScratch, is_self_consumer_with_exe};
 
     #[test]
     fn self_consumer_excludes_current_vnotch_executable_only() {
@@ -1846,5 +1979,47 @@ mod self_capture_tests {
             "Microsoft.ScreenSketch_8wekyb3d8bbwe",
             exe
         ));
+    }
+
+    #[test]
+    fn privacy_poll_scratch_caches_ffmpeg_pids_prunes_exited_and_bounds_growth() {
+        let mut scratch = PrivacyPollScratch::default();
+        let mut probes = 0usize;
+
+        scratch.begin_tick();
+        scratch.seen_ffmpeg_pids.push(4242);
+        assert!(scratch.eval_ffmpeg_pid(4242, |raw, utf16| {
+            probes += 1;
+            raw.resize(4096, 1);
+            utf16.resize(32, 1);
+            true
+        }));
+        scratch.finish_tick(false);
+        assert_eq!(probes, 1);
+
+        // Second tick for the same live PID reuses cache with zero probe calls.
+        scratch.begin_tick();
+        scratch.seen_ffmpeg_pids.push(4242);
+        assert!(scratch.eval_ffmpeg_pid(4242, |_, _| {
+            probes += 1;
+            false
+        }));
+        scratch.finish_tick(false);
+        assert_eq!(probes, 1);
+
+        // Once the PID exits, cache and command-line scratch buffers release promptly.
+        scratch.begin_tick();
+        scratch.finish_tick(false);
+        assert!(scratch.ffmpeg_pid_cache.is_empty());
+        assert_eq!(scratch.cmd_raw_buf.capacity(), 0);
+        assert_eq!(scratch.cmd_utf16_buf.capacity(), 0);
+
+        // Cache stays bounded at MAX_FFMPEG_PID_CACHE.
+        scratch.begin_tick();
+        for pid in 1..=(u32::try_from(MAX_FFMPEG_PID_CACHE).unwrap_or(64) + 16) {
+            scratch.seen_ffmpeg_pids.push(pid);
+            let _ = scratch.eval_ffmpeg_pid(pid, |_, _| false);
+        }
+        assert!(scratch.ffmpeg_pid_cache.len() <= MAX_FFMPEG_PID_CACHE);
     }
 }
