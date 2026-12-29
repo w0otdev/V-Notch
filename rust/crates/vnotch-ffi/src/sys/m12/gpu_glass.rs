@@ -265,6 +265,10 @@ impl TextureInput<'_> {
 const FAST_POLL_BUDGET: Duration = Duration::from_micros(250);
 const FAST_POLL_MAX_ITERS: u32 = 32;
 const FAST_SPIN_ITERS: u32 = 8;
+const QUERY_WAIT_STEP: Duration = Duration::from_micros(300);
+const WB_WARMUP_RETRY_MS: u64 = 12;
+const WB_FAILURE_RETRY_MS: u64 = 1000;
+const WB_MAX_WARMUP_RETRIES: u8 = 12;
 
 #[inline]
 const fn f32_4_bit_eq(a: [f32; 4], b: [f32; 4]) -> bool {
@@ -642,8 +646,8 @@ unsafe fn copy_mapped_rows(
     }
     let pitch = mapped.RowPitch as usize;
     if mapped.pData.is_null()
-        || pixels.len() < total
         || pitch < row_bytes
+        || pixels.len() < total
         || pitch
             .checked_mul(rows)
             .is_none_or(|bytes| isize::try_from(bytes).is_err())
@@ -734,6 +738,61 @@ fn copy_mapped_to_d3d9(
     }
 }
 
+#[derive(Default)]
+struct WbRetryState {
+    retry_at_ms: u64,
+    wait_for_frame: bool,
+    frame_version: u64,
+    hwnd: isize,
+    warmup_retries: u8,
+}
+
+impl WbRetryState {
+    fn is_ready(
+        &self,
+        snap_has_hwnd: impl FnOnce(isize) -> bool,
+        current_frame_version: u64,
+        now: u64,
+    ) -> bool {
+        if self.retry_at_ms == 0 || now >= self.retry_at_ms {
+            return true;
+        }
+        if self.wait_for_frame && current_frame_version != self.frame_version {
+            return true;
+        }
+        self.hwnd != 0 && !snap_has_hwnd(self.hwnd)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn schedule_warmup(&mut self, hwnd: isize, current_frame_version: u64, now: u64) {
+        if self.hwnd == hwnd && self.wait_for_frame && self.frame_version == current_frame_version {
+            self.warmup_retries = self.warmup_retries.saturating_add(1);
+        } else {
+            self.warmup_retries = 1;
+        }
+        let delay = if self.warmup_retries <= WB_MAX_WARMUP_RETRIES {
+            WB_WARMUP_RETRY_MS
+        } else {
+            WB_FAILURE_RETRY_MS
+        };
+        self.retry_at_ms = now.saturating_add(delay);
+        self.wait_for_frame = true;
+        self.frame_version = current_frame_version;
+        self.hwnd = hwnd;
+    }
+
+    fn schedule_failure(&mut self, hwnd: isize, now: u64) {
+        self.retry_at_ms = now.saturating_add(WB_FAILURE_RETRY_MS);
+        self.wait_for_frame = false;
+        self.frame_version = 0;
+        self.hwnd = hwnd;
+        self.warmup_retries = 0;
+    }
+}
+
 struct WindowBackdropGpu {
     #[allow(
         dead_code,
@@ -757,7 +816,8 @@ struct WindowBackdropGpu {
     valid: bool,
     expected_samples: u64,
     after_pixel_upload: i64,
-    retry_at_ms: u64,
+    retry: WbRetryState,
+    warming: Vec<isize>,
     ineligible_since_ms: u64,
     enum_state: Option<LayerEnumState>,
     snap_scratch: Vec<LayerSnapshot>,
@@ -805,7 +865,8 @@ impl WindowBackdropGpu {
             valid: false,
             expected_samples: 0,
             after_pixel_upload: 0,
-            retry_at_ms: 0,
+            retry: WbRetryState::default(),
+            warming: Vec::with_capacity(4),
             ineligible_since_ms: 0,
             enum_state: None,
             snap_scratch: Vec::with_capacity(4),
@@ -817,15 +878,9 @@ impl WindowBackdropGpu {
     fn supersede(&mut self) {
         self.valid = false;
         self.pending_current = false;
-        let (mut freq, mut now) = (0i64, 0i64);
-        // SAFETY: `QueryPerformanceFrequency` and `QueryPerformanceCounter` always succeed.
-        unsafe {
-            let _ = QueryPerformanceFrequency(&raw mut freq);
-            let _ = QueryPerformanceCounter(&raw mut now);
-        }
-        if freq > 0 {
-            const UNITS: i64 = 10_000_000;
-            self.after_pixel_upload = (now / freq) * UNITS + (now % freq) * UNITS / freq;
+        let qpc = current_qpc_100ns();
+        if qpc > 0 {
+            self.after_pixel_upload = qpc;
         }
     }
 
@@ -864,7 +919,12 @@ impl WindowBackdropGpu {
         }
         if samples != self.expected_samples {
             self.valid = false;
-            self.retry_at_ms = now_ms() + 1000;
+            let failed_hwnd = if self.pending_layers.len() == 1 {
+                self.pending_layers[0].0
+            } else {
+                0
+            };
+            self.retry.schedule_failure(failed_hwnd, now_ms());
             return E_PENDING_HR;
         }
         core::mem::swap(&mut self.front, &mut self.back);
@@ -894,11 +954,61 @@ impl OwnedWinHandle {
 impl Drop for OwnedWinHandle {
     fn drop(&mut self) {
         if !self.is_null() && !cfg!(miri) {
-            // SAFETY: owns a Win32 event handle created by `CreateEventW`.
+            // SAFETY: owns a Win32 event or waitable timer handle closed via `CloseHandle`.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
         }
+    }
+}
+
+fn create_high_res_wait_timer() -> OwnedWinHandle {
+    if cfg!(miri) {
+        return OwnedWinHandle::null();
+    }
+    match crate::sys::m04::win32_misc::create_high_res_timer() {
+        Ok(raw) => OwnedWinHandle(HANDLE(raw as *mut core::ffi::c_void)),
+        Err(_) => OwnedWinHandle::null(),
+    }
+}
+
+fn wait_high_res_slice(timer: &OwnedWinHandle, step: Duration) {
+    if step.is_zero() {
+        return;
+    }
+    if !cfg!(miri) && !timer.is_null() {
+        let ticks = i64::try_from(step.as_nanos().div_ceil(100))
+            .unwrap_or(1)
+            .max(1);
+        if crate::sys::m04::win32_misc::set_waitable_timer(timer.0.0 as isize, -ticks) {
+            let guard_ms = u32::try_from(step.as_millis().saturating_add(5)).unwrap_or(5);
+            // SAFETY: `timer.0` is an owned Win32 waitable timer handle just armed for `step`.
+            let _ = unsafe { WaitForSingleObject(timer.0, guard_ms) };
+            return;
+        }
+    }
+    if step <= Duration::from_millis(2) {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(step.min(Duration::from_millis(1)));
+    }
+}
+
+fn current_qpc_100ns() -> i64 {
+    if cfg!(miri) {
+        return 0;
+    }
+    let (mut freq, mut now) = (0i64, 0i64);
+    // SAFETY: `QueryPerformanceFrequency` and `QueryPerformanceCounter` always succeed.
+    unsafe {
+        let _ = QueryPerformanceFrequency(&raw mut freq);
+        let _ = QueryPerformanceCounter(&raw mut now);
+    }
+    if freq > 0 {
+        const UNITS: i64 = 10_000_000;
+        (now / freq) * UNITS + (now % freq) * UNITS / freq
+    } else {
+        0
     }
 }
 
@@ -1085,6 +1195,7 @@ struct GpuTrack {
     capture_frames: u64,
     consumer_stalls: u64,
     small_since_ms: u64,
+    staging_small_since_ms: u64,
 }
 
 impl GpuTrack {
@@ -1112,6 +1223,7 @@ pub struct GpuGlass {
     fence_context: Option<ID3D11DeviceContext4>,
     completion_fence: Option<ID3D11Fence>,
     completion_event: OwnedWinHandle,
+    query_wait_timer: OnceLock<OwnedWinHandle>,
     fence_value: u64,
     fence_result: i32,
     output: [SharedTarget; 3],
@@ -1285,6 +1397,7 @@ impl GpuGlass {
             fence_context: None,
             completion_fence: None,
             completion_event: OwnedWinHandle::null(),
+            query_wait_timer: OnceLock::new(),
             fence_value: 0,
             fence_result: E_NOINTERFACE.0,
             output,
@@ -1380,10 +1493,16 @@ impl GpuGlass {
         self.track.resolved = Target::default();
         if self.cross_adapter.readback.is_none() {
             self.output = Default::default();
+        } else if should_shrink_staging_target(
+            (self.output[0].cap_w, self.output[0].cap_h),
+            (64, 64),
+        ) {
+            self.recreate_compact_staging(64, 64);
         }
         self.track.work_width = 0;
         self.track.work_height = 0;
         self.track.small_since_ms = 0;
+        self.track.staging_small_since_ms = 0;
         self.cap.capture_wait_started_ms = 0;
         self.track.retry_at_ms = 0;
         self.track.capture_result = S_FALSE.0;
@@ -1675,13 +1794,10 @@ impl GpuGlass {
         }
     }
 
-    /// Waits up to `timeout_ms` for pending GPU completion via short bounded poll then `ID3D11Fence` event.
+    /// Waits up to `timeout_ms` for pending GPU completion via short bounded poll then fence/query wait.
     #[must_use]
     pub fn wait_ready(&self, timeout_ms: u32) -> i32 {
-        let Some(ref fence) = self.completion_fence else {
-            return S_FALSE.0;
-        };
-        if !self.state.has(FrameRenderState::PENDING) || self.completion_event.is_null() {
+        if !self.state.has(FrameRenderState::PENDING) {
             return S_FALSE.0;
         }
         let cur = self.completion_ready();
@@ -1693,6 +1809,15 @@ impl GpuGlass {
         if fast != S_FALSE.0 || Instant::now() >= deadline {
             return fast;
         }
+        if let Some(ref fence) = self.completion_fence
+            && !self.completion_event.is_null()
+        {
+            return self.wait_fence_event_until(fence, deadline);
+        }
+        self.wait_query_until(deadline)
+    }
+
+    fn wait_fence_event_until(&self, fence: &ID3D11Fence, deadline: Instant) -> i32 {
         // SAFETY: resets completion event and binds it to `fence_value`.
         unsafe {
             let _ = ResetEvent(self.completion_event.0);
@@ -1701,6 +1826,22 @@ impl GpuGlass {
             }
         }
         self.poll_fence_until(deadline)
+    }
+
+    fn wait_query_until(&self, deadline: Instant) -> i32 {
+        let timer = self
+            .query_wait_timer
+            .get_or_init(create_high_res_wait_timer);
+        loop {
+            let cur = self.completion_ready();
+            if cur != S_FALSE.0 {
+                return cur;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return S_FALSE.0;
+            };
+            wait_high_res_slice(timer, rem.min(QUERY_WAIT_STEP));
+        }
     }
 
     fn poll_fence_until(&self, deadline: Instant) -> i32 {
@@ -1938,6 +2079,38 @@ impl GpuGlass {
         )
     }
 
+    /// Returns whether the cross-adapter staging texture is oversized relative to `(width, height)`.
+    #[must_use]
+    pub fn has_oversized_staging(&self, width: i32, height: i32) -> bool {
+        if self.cross_adapter.readback.is_none() {
+            return false;
+        }
+        let (req_w, req_h) = self.required_output_dims(
+            u32::try_from(width.max(1)).unwrap_or(1),
+            u32::try_from(height.max(1)).unwrap_or(1),
+        );
+        should_shrink_staging_target((self.output[0].cap_w, self.output[0].cap_h), (req_w, req_h))
+    }
+
+    /// Recreates an oversized cross-adapter staging texture to match the compact output crop.
+    pub fn trim_staging_for_crop(&mut self, width: i32, height: i32) {
+        let cmds = Arc::clone(&self.shared_device);
+        let _guard = cmds.commands.lock();
+        if self.cross_adapter.readback.is_none() || self.state.has(FrameRenderState::PENDING) {
+            return;
+        }
+        let (req_w, req_h) = self.required_output_dims(
+            u32::try_from(width.max(1)).unwrap_or(1),
+            u32::try_from(height.max(1)).unwrap_or(1),
+        );
+        if should_shrink_staging_target(
+            (self.output[0].cap_w, self.output[0].cap_h),
+            (req_w, req_h),
+        ) {
+            self.recreate_compact_staging(req_w, req_h);
+        }
+    }
+
     fn maybe_shrink_work_targets(&mut self, frame: &GpuFrame) {
         let cur_px =
             u64::try_from(frame.width).unwrap_or(0) * u64::try_from(frame.height).unwrap_or(0) * 2;
@@ -1952,6 +2125,46 @@ impl GpuGlass {
             }
         } else {
             self.track.small_since_ms = 0;
+        }
+        self.maybe_shrink_staging_target(frame);
+    }
+
+    fn maybe_shrink_staging_target(&mut self, frame: &GpuFrame) {
+        if self.cross_adapter.readback.is_none() || self.state.has(FrameRenderState::PENDING) {
+            return;
+        }
+        let (out_w, out_h) = self.effective_output_size(frame);
+        let (req_w, req_h) = self.required_output_dims(
+            u32::try_from(out_w).unwrap_or(1),
+            u32::try_from(out_h).unwrap_or(1),
+        );
+        if should_shrink_staging_target(
+            (self.output[0].cap_w, self.output[0].cap_h),
+            (req_w, req_h),
+        ) {
+            let now = now_ms();
+            if self.track.staging_small_since_ms == 0 {
+                self.track.staging_small_since_ms = now;
+            }
+            if now.saturating_sub(self.track.staging_small_since_ms) >= STAGING_SHRINK_DELAY_MS {
+                self.recreate_compact_staging(req_w, req_h);
+            }
+        } else {
+            self.track.staging_small_since_ms = 0;
+        }
+    }
+
+    fn recreate_compact_staging(&mut self, req_w: u32, req_h: u32) {
+        if let Ok((out, cross)) = create_cross_adapter_output(
+            &self.device,
+            self.presentation_device.as_ref(),
+            req_w,
+            req_h,
+        ) {
+            self.output = out;
+            self.cross_adapter = cross;
+            self.track.staging_small_since_ms = 0;
+            crate::sys::memory::trim_working_set_debounced();
         }
     }
 
@@ -2998,15 +3211,17 @@ impl GpuGlass {
         Ok(())
     }
 
+    fn take_or_init_window_backdrop(&mut self) -> Option<WindowBackdropGpu> {
+        if let Some(wb) = self.window_backdrop.take() {
+            return Some(wb);
+        }
+        let wake = self.window_frame_wake.0.0 as isize;
+        WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake).ok()
+    }
+
     fn capture_windows_into_target(&mut self, frame: &GpuFrame) -> WindowCaptureOutcome {
-        let mut wb = if let Some(wb) = self.window_backdrop.take() {
-            wb
-        } else {
-            let wake = self.window_frame_wake.0.0 as isize;
-            let Ok(wb) = WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake) else {
-                return WindowCaptureOutcome::Pending;
-            };
-            wb
+        let Some(mut wb) = self.take_or_init_window_backdrop() else {
+            return WindowCaptureOutcome::Pending;
         };
         let area = RECT {
             left: frame.x,
@@ -3018,7 +3233,12 @@ impl GpuGlass {
             enumerate_window_snapshot_into(area, &mut wb.enum_state, &mut wb.snap_scratch);
         let now = now_ms();
         let snap = core::mem::take(&mut wb.snap_scratch);
-        let outcome = if let Some((ready, mut changed)) = (now >= wb.retry_at_ms)
+        let retry_ready = wb.retry.is_ready(
+            |h| snap.iter().any(|&(layer_hwnd, ..)| layer_hwnd == h),
+            wb.cache.frame_version(),
+            now,
+        );
+        let outcome = if let Some((ready, mut changed)) = retry_ready
             .then(|| update_wb_validation(&mut wb, eligible, (area, &snap), now))
             .flatten()
             && (!ready
@@ -3309,6 +3529,7 @@ fn update_wb_validation(
         wb.valid = false;
         if ready {
             wb.cache.expire_unused();
+            wb.warming.retain(|&h| wb.cache.has_window(h));
             if wb.ineligible_since_ms == 0 {
                 wb.ineligible_since_ms = now;
             }
@@ -3321,6 +3542,74 @@ fn update_wb_validation(
     }
     wb.ineligible_since_ms = 0;
     Some((ready, changed))
+}
+
+#[derive(Clone, Copy)]
+enum WbAcquireMiss {
+    NewlyRegistered,
+    AwaitingFrame,
+    Permanent,
+}
+
+fn record_wb_acquire_miss(wb: &mut WindowBackdropGpu, hwnd: isize, miss: WbAcquireMiss) {
+    wb.regions_scratch.clear();
+    wb.valid = false;
+    match miss {
+        WbAcquireMiss::NewlyRegistered => {
+            if !wb.warming.contains(&hwnd) && wb.warming.len() < 4 {
+                wb.warming.push(hwnd);
+            }
+            wb.retry
+                .schedule_warmup(hwnd, wb.cache.frame_version(), now_ms());
+        }
+        WbAcquireMiss::AwaitingFrame => {
+            wb.retry
+                .schedule_warmup(hwnd, wb.cache.frame_version(), now_ms());
+        }
+        WbAcquireMiss::Permanent => {
+            wb.warming.retain(|&h| h != hwnd);
+            wb.retry.schedule_failure(hwnd, now_ms());
+        }
+    }
+}
+
+fn acquire_layer_region(
+    wb: &mut WindowBackdropGpu,
+    hwnd: isize,
+    rects: (RECT, RECT, RECT),
+) -> Option<TextureRegion> {
+    let had_window = wb.cache.has_window(hwnd);
+    let min_ts = if wb.warming.contains(&hwnd) {
+        0
+    } else {
+        wb.after_pixel_upload
+    };
+    match wb.cache.acquire_texture(hwnd, rects, min_ts) {
+        Ok(Some(reg)) => {
+            wb.warming.retain(|&h| h != hwnd);
+            Some(reg)
+        }
+        Ok(None) => {
+            let miss = if !wb.cache.has_window(hwnd) {
+                WbAcquireMiss::Permanent
+            } else if had_window {
+                WbAcquireMiss::AwaitingFrame
+            } else {
+                WbAcquireMiss::NewlyRegistered
+            };
+            record_wb_acquire_miss(wb, hwnd, miss);
+            None
+        }
+        Err(err) => {
+            let miss = if err.code() == E_PENDING_HR && wb.cache.has_window(hwnd) {
+                WbAcquireMiss::AwaitingFrame
+            } else {
+                WbAcquireMiss::Permanent
+            };
+            record_wb_acquire_miss(wb, hwnd, miss);
+            None
+        }
+    }
 }
 
 fn acquire_snapshot_regions_into(
@@ -3337,19 +3626,12 @@ fn acquire_snapshot_regions_into(
         unsafe {
             let _ = IntersectRect(&raw mut hit, &raw const vis_rc, &raw const area);
         }
-        let Ok(Some(reg)) =
-            wb.cache
-                .acquire_texture(hwnd, (hit, vis_rc, win_rc), wb.after_pixel_upload)
-        else {
-            wb.regions_scratch.clear();
-            wb.valid = false;
-            wb.retry_at_ms = now_ms() + if wb.cache.has_window(hwnd) { 0 } else { 1000 };
-            return None;
-        };
+        let reg = acquire_layer_region(wb, hwnd, (hit, vis_rc, win_rc))?;
         fresh |= reg.fresh;
         wb.regions_scratch.push(reg);
         wb.hits_scratch.push(hit);
     }
+    wb.retry.clear();
     Some(fresh)
 }
 
@@ -3862,13 +4144,30 @@ fn now_ms() -> u64 {
     }
 }
 
+/// Floor of 128 KiB in BGRA32 pixels (`131_072 / 4`).
+const STAGING_SHRINK_FLOOR_PIXELS: u64 = 32_768;
+const STAGING_SHRINK_DELAY_MS: u64 = 2_000;
+
+const fn should_shrink_staging_target(cap: (u32, u32), req: (u32, u32)) -> bool {
+    let cap_px = (cap.0 as u64).saturating_mul(cap.1 as u64);
+    let req_px = (req.0 as u64).saturating_mul(req.1 as u64);
+    let floor_px = if req_px > STAGING_SHRINK_FLOOR_PIXELS {
+        req_px
+    } else {
+        STAGING_SHRINK_FLOOR_PIXELS
+    };
+    cap_px > floor_px.saturating_mul(4)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, DXGI_FORMAT_B8G8R8A8_UNORM,
-        DXGI_FORMAT_R16G16B16A16_FLOAT, DeviceBindCache, E_FAIL, S_FALSE, S_OK, ShaderConstants,
-        compute_present_region, copy_mapped_rows, desktop_desc_matches, poll_ready_briefly,
-        shader_constants_eq, valid_bgra_layout,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DeviceBindCache, E_FAIL, QUERY_WAIT_STEP, S_FALSE, S_OK,
+        ShaderConstants, WB_FAILURE_RETRY_MS, WB_MAX_WARMUP_RETRIES, WB_WARMUP_RETRY_MS,
+        WbRetryState, compute_present_region, copy_mapped_rows, create_high_res_wait_timer,
+        desktop_desc_matches, poll_ready_briefly, shader_constants_eq,
+        should_shrink_staging_target, valid_bgra_layout, wait_high_res_slice,
     };
     use std::time::{Duration, Instant};
 
@@ -3958,6 +4257,21 @@ mod tests {
             (clamped.left, clamped.top, clamped.right, clamped.bottom),
             (0, 0, 384, 128)
         );
+    }
+
+    #[test]
+    fn staging_target_shrink_respects_floor_and_4x_hysteresis() {
+        // Compact 384x64 (24_576 px < 32_768 floor): 4x floor = 131_072 px (512 KiB).
+        assert!(!should_shrink_staging_target((384, 64), (384, 64)));
+        assert!(!should_shrink_staging_target((512, 256), (384, 64)));
+        // Expanded 1024x512 (524_288 px) > 131_072 px shrinks when cropped back to compact.
+        assert!(should_shrink_staging_target((1024, 512), (384, 64)));
+        assert!(should_shrink_staging_target((640, 320), (256, 64)));
+        // Staying expanded never shrinks against itself.
+        assert!(!should_shrink_staging_target((1024, 512), (1024, 512)));
+        // High-DPI compact 512x128 (65_536 px > floor): 4x = 262_144 px.
+        assert!(!should_shrink_staging_target((512, 512), (512, 128)));
+        assert!(should_shrink_staging_target((1280, 640), (512, 128)));
     }
 
     #[test]
@@ -4055,5 +4369,61 @@ mod tests {
         cache.invalidate_all();
         assert!(!cache.common_bound);
         assert!(cache.bound_vp.is_none());
+    }
+
+    #[test]
+    fn wait_high_res_slice_avoids_timer_quantum_stall() {
+        let timer = create_high_res_wait_timer();
+        assert!(!timer.is_null());
+        // Warm up once, then verify 3 consecutive sub-ms waits finish well below a 15.6 ms quantum.
+        wait_high_res_slice(&timer, QUERY_WAIT_STEP);
+        let started = Instant::now();
+        for _ in 0..3 {
+            wait_high_res_slice(&timer, QUERY_WAIT_STEP);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(12),
+            "3x 300us high-res timer waits took {:?} (expected sub-12ms)",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wb_retry_state_distinguishes_warmup_frame_arrival_and_permanent_failure() {
+        let mut retry = WbRetryState::default();
+        assert!(retry.is_ready(|_| true, 0, 100));
+
+        // Newly registered valid WGC window awaiting its first async frame uses short 12 ms retry.
+        retry.schedule_warmup(101, 5, 1_000);
+        assert_eq!(retry.retry_at_ms, 1_000 + WB_WARMUP_RETRY_MS);
+        assert!(!retry.is_ready(|h| h == 101, 5, 1_004));
+        // Once WGC frame arrives (frame_version advances), retry engages immediately (0 ms wait).
+        assert!(retry.is_ready(|h| h == 101, 6, 1_004));
+        // Cooldown expires after WB_WARMUP_RETRY_MS even before a frame arrives.
+        assert!(retry.is_ready(|h| h == 101, 5, 1_000 + WB_WARMUP_RETRY_MS));
+
+        // Repeated warmups without any frame eventually escalate to 1000 ms backoff.
+        for i in 1..WB_MAX_WARMUP_RETRIES {
+            retry.schedule_warmup(101, 5, 1_000 + u64::from(i) * WB_WARMUP_RETRY_MS);
+            assert_eq!(
+                retry.retry_at_ms,
+                1_000 + (u64::from(i) + 1) * WB_WARMUP_RETRY_MS
+            );
+        }
+        retry.schedule_warmup(101, 5, 2_000);
+        assert_eq!(retry.retry_at_ms, 2_000 + WB_FAILURE_RETRY_MS);
+        // Still wakes immediately if a frame finally arrives.
+        assert!(retry.is_ready(|h| h == 101, 6, 2_050));
+
+        // Permanent WGC capture failure on an HWND holds 1000 ms cooldown regardless of frame version.
+        retry.schedule_failure(202, 3_000);
+        assert_eq!(retry.retry_at_ms, 3_000 + WB_FAILURE_RETRY_MS);
+        assert!(!retry.is_ready(|h| h == 202, 99, 3_500));
+        assert!(retry.is_ready(|h| h == 202, 99, 3_000 + WB_FAILURE_RETRY_MS));
+        // Switching away from the failing HWND engages GPU direct immediately.
+        assert!(retry.is_ready(|h| h == 303, 99, 3_010));
+
+        retry.clear();
+        assert!(retry.is_ready(|_| true, 0, 3_010));
     }
 }

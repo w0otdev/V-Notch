@@ -1,6 +1,8 @@
 //! Liquid Glass capture geometry and optics shared with the WPF controller.
 use crate::Result;
 use crate::motion::Frame;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use vnotch_core::glass::{
     GlassMapOpticsExt, GlassMapParams, HorizontalBlurRegion, RefractGatherConfig,
     RefractionLutParams, SamplingMarginParams, VerticalBlurRegion, build_refraction_lut,
@@ -328,8 +330,176 @@ impl Plan {
     }
 }
 
+pub(crate) const BUFFER_SHRINK_FLOOR_BYTES: usize = 128 * 1024;
+const BUFFER_POOL_MAX_SLOTS: usize = 2;
+const COLUMNS_SHRINK_FLOOR_LEN: usize = 512;
 const PARALLEL_PRESENTED_MIN_HEIGHT: u32 = 64;
 const PARALLEL_PRESENTED_MIN_PIXELS: usize = 48_000;
+
+pub(crate) const fn is_capacity_oversized<T>(
+    capacity: usize,
+    needed_elems: usize,
+    floor_bytes: usize,
+) -> bool {
+    let elem_size = std::mem::size_of::<T>();
+    let elem_size = if elem_size == 0 { 1 } else { elem_size };
+    let floor_elems = floor_bytes.div_ceil(elem_size);
+    let target = if needed_elems > floor_elems {
+        needed_elems
+    } else {
+        floor_elems
+    };
+    capacity > target.saturating_mul(4)
+}
+
+pub(crate) fn trim_oversized_vec<T>(buf: &mut Vec<T>, floor_bytes: usize) {
+    let elem_size = std::mem::size_of::<T>().max(1);
+    let floor_elems = floor_bytes.div_ceil(elem_size);
+    let target = buf.len().max(floor_elems);
+    if buf.capacity() > target.saturating_mul(4) {
+        buf.shrink_to(target.saturating_mul(2));
+    }
+}
+
+pub(crate) fn trim_oversized_vec_tight<T>(buf: &mut Vec<T>, floor_bytes: usize) {
+    let elem_size = std::mem::size_of::<T>().max(1);
+    let floor_elems = floor_bytes.div_ceil(elem_size);
+    let target = buf.len().max(floor_elems);
+    if buf.capacity() > target.saturating_mul(4) {
+        buf.shrink_to(target);
+    }
+}
+
+#[derive(Default)]
+struct PlatePoolInner {
+    pixels: Vec<Vec<u8>>,
+    columns: Vec<Vec<(u32, u32, u32)>>,
+}
+
+/// Bounded 2-slot buffer recycle pool shared between `Plate` replacement/drop and `worker::Pipeline`.
+#[derive(Default)]
+pub(crate) struct PlateBufferPool {
+    inner: Mutex<PlatePoolInner>,
+}
+
+impl PlateBufferPool {
+    pub(crate) fn take_pixels(&self, needed: usize) -> Vec<u8> {
+        let reused = {
+            let mut inner = self.inner.lock();
+            best_fit_slot(&inner.pixels, needed).map(|idx| inner.pixels.swap_remove(idx))
+        };
+        let Some(mut buf) = reused else {
+            return vec![0; needed];
+        };
+        buf.resize(needed, 0);
+        trim_oversized_vec(&mut buf, BUFFER_SHRINK_FLOOR_BYTES);
+        buf
+    }
+
+    pub(crate) fn recycle_pixels(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        if inner.pixels.len() < BUFFER_POOL_MAX_SLOTS {
+            inner.pixels.push(buf);
+        } else {
+            drop(inner);
+            drop(buf);
+        }
+    }
+
+    pub(crate) fn take_columns(&self) -> Vec<(u32, u32, u32)> {
+        let mut cols = self.inner.lock().columns.pop().unwrap_or_default();
+        cols.clear();
+        cols
+    }
+
+    pub(crate) fn recycle_columns(&self, mut cols: Vec<(u32, u32, u32)>) {
+        if cols.capacity() == 0 {
+            return;
+        }
+        cols.clear();
+        if cols.capacity() > COLUMNS_SHRINK_FLOOR_LEN.saturating_mul(4) {
+            cols.shrink_to(COLUMNS_SHRINK_FLOOR_LEN.saturating_mul(2));
+        }
+        let mut inner = self.inner.lock();
+        if inner.columns.len() < BUFFER_POOL_MAX_SLOTS {
+            inner.columns.push(cols);
+        } else {
+            drop(inner);
+            drop(cols);
+        }
+    }
+
+    pub(crate) fn has_oversized_buffers(&self, needed_pixel_bytes: usize) -> bool {
+        let inner = self.inner.lock();
+        inner.pixels.iter().any(|buf| {
+            is_capacity_oversized::<u8>(
+                buf.capacity(),
+                needed_pixel_bytes,
+                BUFFER_SHRINK_FLOOR_BYTES,
+            )
+        }) || inner
+            .columns
+            .iter()
+            .any(|cols| cols.capacity() > COLUMNS_SHRINK_FLOOR_LEN.saturating_mul(4))
+    }
+
+    pub(crate) fn shrink_oversized(&self, needed_pixel_bytes: usize) {
+        let floor = needed_pixel_bytes.max(BUFFER_SHRINK_FLOOR_BYTES);
+        let mut inner = self.inner.lock();
+        for buf in &mut inner.pixels {
+            if buf.capacity() > floor.saturating_mul(4) {
+                buf.truncate(needed_pixel_bytes);
+                buf.shrink_to(floor);
+            }
+        }
+        for cols in &mut inner.columns {
+            if cols.capacity() > COLUMNS_SHRINK_FLOOR_LEN.saturating_mul(4) {
+                cols.clear();
+                cols.shrink_to(COLUMNS_SHRINK_FLOOR_LEN);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let (pixels, columns) = {
+            let mut inner = self.inner.lock();
+            (
+                std::mem::take(&mut inner.pixels),
+                std::mem::take(&mut inner.columns),
+            )
+        };
+        drop(pixels);
+        drop(columns);
+    }
+
+    #[cfg(test)]
+    fn slot_counts(&self) -> (usize, usize) {
+        let inner = self.inner.lock();
+        (inner.pixels.len(), inner.columns.len())
+    }
+}
+
+fn best_fit_slot(slots: &[Vec<u8>], needed: usize) -> Option<usize> {
+    if slots.is_empty() {
+        return None;
+    }
+    let fit = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, buf)| buf.capacity() >= needed)
+        .min_by_key(|(_, buf)| buf.capacity())
+        .map(|(idx, _)| idx);
+    fit.or_else(|| {
+        slots
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, buf)| buf.capacity())
+            .map(|(idx, _)| idx)
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SampleBounds {
@@ -807,6 +977,38 @@ impl CpuLens {
         Ok(&self.output)
     }
 
+    pub(crate) fn has_oversized_buffers(&self) -> bool {
+        is_capacity_oversized::<i32>(
+            self.map.capacity(),
+            self.map.len(),
+            BUFFER_SHRINK_FLOOR_BYTES,
+        ) || is_capacity_oversized::<u8>(
+            self.pixels.capacity(),
+            self.pixels.len(),
+            BUFFER_SHRINK_FLOOR_BYTES,
+        ) || is_capacity_oversized::<u8>(
+            self.scratch.capacity(),
+            self.scratch.len(),
+            BUFFER_SHRINK_FLOOR_BYTES,
+        ) || is_capacity_oversized::<u8>(
+            self.blur_crop.capacity(),
+            self.blur_crop.len(),
+            BUFFER_SHRINK_FLOOR_BYTES,
+        ) || is_capacity_oversized::<u8>(
+            self.output.capacity(),
+            self.output.len(),
+            BUFFER_SHRINK_FLOOR_BYTES,
+        )
+    }
+
+    pub(crate) fn shrink_oversized(&mut self) {
+        trim_oversized_vec_tight(&mut self.map, BUFFER_SHRINK_FLOOR_BYTES);
+        trim_oversized_vec_tight(&mut self.pixels, BUFFER_SHRINK_FLOOR_BYTES);
+        trim_oversized_vec_tight(&mut self.scratch, BUFFER_SHRINK_FLOOR_BYTES);
+        trim_oversized_vec_tight(&mut self.blur_crop, BUFFER_SHRINK_FLOOR_BYTES);
+        trim_oversized_vec_tight(&mut self.output, BUFFER_SHRINK_FLOOR_BYTES);
+    }
+
     #[cfg(test)]
     pub fn render(
         &mut self,
@@ -873,9 +1075,24 @@ struct GpuBackdrop {
 pub struct Plate {
     pixels: image::RgbaImage,
     gpu: Option<GpuBackdrop>,
+    pool: Option<Arc<PlateBufferPool>>,
     pub power: f64,
     pub shadow: f64,
     pub spread: f64,
+}
+
+impl Drop for Plate {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool.take() else {
+            return;
+        };
+        let pixels = std::mem::replace(&mut self.pixels, image::RgbaImage::new(0, 0)).into_raw();
+        pool.recycle_pixels(pixels);
+        if let Some(gpu) = self.gpu.take() {
+            pool.recycle_pixels(gpu.source.into_raw());
+            pool.recycle_columns(gpu.align_columns);
+        }
+    }
 }
 
 fn pixel_bounds((width, height): (f64, f64)) -> (u32, u32) {
@@ -886,27 +1103,45 @@ fn pixel_bounds((width, height): (f64, f64)) -> (u32, u32) {
 
 // WPF centers the logical lens at fractional coordinates, then translates
 // the D3D surface back by the shader's whole-pixel animation bleed.
+fn aligned_image_into(
+    source: &image::RgbaImage,
+    (extent, bleed): ((f64, f64), u32),
+    material: Option<&material::RowMaterial<'_>>,
+    (pool, columns): (Option<&PlateBufferPool>, &mut Vec<(u32, u32, u32)>),
+) -> image::RgbaImage {
+    let (width, height) = pixel_bounds(extent);
+    let needed = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    let raw = match pool {
+        Some(pool) => pool.take_pixels(needed),
+        None => vec![0; needed],
+    };
+    let mut pixels = image::RgbaImage::from_raw(width, height, raw)
+        .unwrap_or_else(|| image::RgbaImage::new(width, height));
+    let offset = (f64::from(width) - extent.0) * 0.5;
+    let axis = Span {
+        scale: 1.0,
+        offset: -f64::from(bleed),
+    };
+    sample_presented(
+        (source, &mut pixels),
+        ([axis; 2], offset),
+        columns,
+        material,
+    );
+    pixels
+}
+
+#[cfg(test)]
 fn aligned_image(
     source: &image::RgbaImage,
     extent: (f64, f64),
     bleed: u32,
     material: Option<&material::RowMaterial<'_>>,
 ) -> image::RgbaImage {
-    let (width, height) = pixel_bounds(extent);
-    let mut pixels = image::RgbaImage::new(width, height);
-    let offset = (f64::from(width) - extent.0) * 0.5;
-    let axis = Span {
-        scale: 1.0,
-        offset: -f64::from(bleed),
-    };
     let mut columns = Vec::new();
-    sample_presented(
-        (source, &mut pixels),
-        ([axis; 2], offset),
-        &mut columns,
-        material,
-    );
-    pixels
+    aligned_image_into(source, (extent, bleed), material, (None, &mut columns))
 }
 
 #[allow(
@@ -1450,11 +1685,44 @@ fn restore_unclipped_gpu_rgba(rgba: &mut [u8], width: usize) {
 }
 
 impl Plate {
-    fn from_rgba(
-        plan: &Plan,
-        config: &LiquidGlassConfig,
+    fn align_with_backdrop(
+        (plan, config): (&Plan, &LiquidGlassConfig),
         source: image::RgbaImage,
         gpu: bool,
+        pool: Option<&PlateBufferPool>,
+    ) -> Result<(image::RgbaImage, Option<GpuBackdrop>)> {
+        let (pw, _) = pixel_bounds(plan.extent);
+        let row_mat = material::RowMaterial::new(pw, plan, config, gpu);
+        let mut columns = pool.map_or_else(Vec::new, PlateBufferPool::take_columns);
+        let pixels = aligned_image_into(
+            &source,
+            (plan.extent, u32::try_from(plan.bleed)?),
+            Some(&row_mat),
+            (pool, &mut columns),
+        );
+        let backdrop = if gpu {
+            Some(GpuBackdrop {
+                source,
+                submitted: *plan,
+                fitted: *plan,
+                lighting: config.clone(),
+                align_columns: columns,
+            })
+        } else {
+            if let Some(p) = pool {
+                p.recycle_pixels(source.into_raw());
+                p.recycle_columns(columns);
+            }
+            None
+        };
+        Ok((pixels, backdrop))
+    }
+
+    fn from_rgba_pooled(
+        (plan, config): (&Plan, &LiquidGlassConfig),
+        source: image::RgbaImage,
+        gpu: bool,
+        pool: Option<Arc<PlateBufferPool>>,
     ) -> Result<Self> {
         let w = source.width();
         let (pixels, backdrop) = if !gpu
@@ -1465,39 +1733,36 @@ impl Plate {
             material::apply(&mut pixels, plan, config, gpu);
             (pixels, None)
         } else {
-            let (pw, _) = pixel_bounds(plan.extent);
-            let row_mat = material::RowMaterial::new(pw, plan, config, gpu);
-            let pixels = aligned_image(
-                &source,
-                plan.extent,
-                u32::try_from(plan.bleed)?,
-                Some(&row_mat),
-            );
-            let backdrop = gpu.then_some(GpuBackdrop {
-                source,
-                submitted: *plan,
-                fitted: *plan,
-                lighting: config.clone(),
-                align_columns: Vec::new(),
-            });
-            (pixels, backdrop)
+            Self::align_with_backdrop((plan, config), source, gpu, pool.as_deref())?
         };
         Ok(Self {
             pixels,
             gpu: backdrop,
+            pool,
             power: config.power_factor,
             shadow: config.shadow_opacity.clamp(0.0, 1.0),
             spread: f64::from(config.shadow_spread.clamp(0, 60)),
         })
     }
 
+    #[cfg(test)]
+    fn from_rgba(
+        plan: &Plan,
+        config: &LiquidGlassConfig,
+        source: image::RgbaImage,
+        gpu: bool,
+    ) -> Result<Self> {
+        Self::from_rgba_pooled((plan, config), source, gpu, None)
+    }
+
     fn build_cpu_bgra_pixels(
         (plan, config): (&Plan, &LiquidGlassConfig),
         (bgra, w, h): (&[u8], u32, u32),
+        pool: Option<&PlateBufferPool>,
     ) -> Result<image::RgbaImage> {
         let (pw, ph) = pixel_bounds(plan.extent);
         let needed = usize::try_from(u64::from(pw) * u64::from(ph) * 4)?;
-        let mut raw = vec![0; needed];
+        let mut raw = pool.map_or_else(|| vec![0; needed], |p| p.take_pixels(needed));
         let row_mat = material::RowMaterial::new(pw, plan, config, false);
         let exact = (w, h) == (pw, ph) && (f64::from(w) - plan.extent.0).abs() < f64::EPSILON;
         if exact {
@@ -1518,32 +1783,40 @@ impl Plate {
         image::RgbaImage::from_raw(pw, ph, raw).ok_or_else(|| "invalid glass bitmap".into())
     }
 
-    fn from_bgra_slice(plan: &Plan, config: &LiquidGlassConfig, bgra: &[u8]) -> Result<Self> {
+    pub(crate) fn from_bgra_slice_pooled(
+        (plan, config): (&Plan, &LiquidGlassConfig),
+        bgra: &[u8],
+        pool: Option<Arc<PlateBufferPool>>,
+    ) -> Result<Self> {
         let (w, h) = plan.output_size();
         let (w, h) = (u32::try_from(w)?, u32::try_from(h)?);
         let expected = usize::try_from(u64::from(w) * u64::from(h) * 4)?;
         if bgra.len() != expected {
             return Err("invalid glass output buffer".into());
         }
-        let pixels = Self::build_cpu_bgra_pixels((plan, config), (bgra, w, h))?;
+        let pixels = Self::build_cpu_bgra_pixels((plan, config), (bgra, w, h), pool.as_deref())?;
         Ok(Self {
             pixels,
             gpu: None,
+            pool,
             power: config.power_factor,
             shadow: config.shadow_opacity.clamp(0.0, 1.0),
             spread: f64::from(config.shadow_spread.clamp(0, 60)),
         })
     }
 
-    fn from_bgra(
-        plan: &Plan,
-        config: &LiquidGlassConfig,
+    pub(crate) fn from_bgra_pooled(
+        (plan, config): (&Plan, &LiquidGlassConfig),
         mut bgra: Vec<u8>,
         gpu: bool,
+        pool: Option<Arc<PlateBufferPool>>,
     ) -> Result<Self> {
         let (w, h) = plan.output_size();
         let (w, h) = (u32::try_from(w)?, u32::try_from(h)?);
         if bgra.len() != usize::try_from(u64::from(w) * u64::from(h) * 4)? {
+            if let Some(ref p) = pool {
+                p.recycle_pixels(bgra);
+            }
             return Err("invalid glass output buffer".into());
         }
         swizzle_bgra_rgba_in_place_fast(&mut bgra);
@@ -1551,7 +1824,17 @@ impl Plate {
             restore_unclipped_gpu_rgba(&mut bgra, usize::try_from(w)?);
         }
         let source = image::RgbaImage::from_raw(w, h, bgra).ok_or("invalid glass bitmap")?;
-        Self::from_rgba(plan, config, source, gpu)
+        Self::from_rgba_pooled((plan, config), source, gpu, pool)
+    }
+
+    #[cfg(test)]
+    fn from_bgra(
+        plan: &Plan,
+        config: &LiquidGlassConfig,
+        bgra: Vec<u8>,
+        gpu: bool,
+    ) -> Result<Self> {
+        Self::from_bgra_pooled((plan, config), bgra, gpu, None)
     }
 
     #[cfg(test)]
@@ -1585,9 +1868,7 @@ impl Plate {
             let mut raw =
                 std::mem::replace(&mut self.pixels, image::RgbaImage::new(0, 0)).into_raw();
             raw.resize(needed, 0);
-            if raw.capacity() > needed.max(131_072) * 4 {
-                raw.shrink_to(needed.max(131_072) * 2);
-            }
+            trim_oversized_vec(&mut raw, BUFFER_SHRINK_FLOOR_BYTES);
             self.pixels = image::RgbaImage::from_raw(width, height, raw)
                 .unwrap_or_else(|| image::RgbaImage::new(width, height));
         }
@@ -2408,6 +2689,134 @@ mod tests {
         assert!(should_parallel_presented(960, 500));
     }
 
+    #[test]
+    fn plate_buffer_pool_reuses_two_slots_and_align_columns() -> Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        let config = LiquidGlassConfig {
+            use_gpu_refraction: true,
+            ..Default::default()
+        };
+        let mut frame = view.frame(0.0);
+        frame.morphing = true;
+        let placement = Placement {
+            scale: 1.5,
+            center: (960, 0),
+            desktop: (0, 0, 2560, 1440),
+            island: false,
+        };
+        let compact_plan = Plan::new(&frame, &config, placement)?;
+        let (cw, ch) = compact_plan.output_size();
+        let bytes = usize::try_from(cw * ch * 4)?;
+        let pool = Arc::new(PlateBufferPool::default());
+
+        let mut src_a = pool.take_pixels(bytes);
+        src_a.fill(0x9A);
+        let expected = Plate::from_bgra(&compact_plan, &config, src_a.clone(), true)?
+            .pixels
+            .as_raw()
+            .clone();
+        let mut plate_a = Plate::from_bgra_pooled(
+            (&compact_plan, &config),
+            src_a,
+            true,
+            Some(Arc::clone(&pool)),
+        )?;
+        assert_eq!(plate_a.pixels.as_raw(), &expected);
+        let ptr_source_a = plate_a.gpu.as_ref().ok_or("gpu")?.source.as_raw().as_ptr();
+        let mut live_frame = frame;
+        live_frame.width += 180.0;
+        plate_a.align(&worker::Request {
+            plan: Plan::new(&live_frame, &config, placement)?,
+            config: config.clone(),
+            interval_ms: 1000.0 / 60.0,
+            expansion: 0.25,
+            input: interaction::LensInput::SHADER_DEFAULTS,
+            invisible_mode: false,
+        });
+        let ptr_cols_a = plate_a.gpu.as_ref().ok_or("gpu")?.align_columns.as_ptr();
+        drop(plate_a);
+        assert_eq!(pool.slot_counts(), (2, 1));
+
+        let mut src_b = pool.take_pixels(bytes);
+        assert_eq!(src_b.as_ptr(), ptr_source_a);
+        src_b.fill(0x9A);
+        let plate_b = Plate::from_bgra_pooled(
+            (&compact_plan, &config),
+            src_b,
+            true,
+            Some(Arc::clone(&pool)),
+        )?;
+        assert_eq!(
+            plate_b.gpu.as_ref().ok_or("gpu")?.align_columns.as_ptr(),
+            ptr_cols_a
+        );
+        assert_eq!(plate_b.pixels.as_raw(), &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn plate_buffer_pool_bounds_slots_and_shrinks_oversized_buffers() {
+        let pool = PlateBufferPool::default();
+        pool.recycle_pixels(vec![0; 1024]);
+        pool.recycle_pixels(vec![0; 2048]);
+        pool.recycle_pixels(vec![0; 4096]);
+        assert_eq!(pool.slot_counts().0, 2);
+
+        let compact_bytes = 70_584;
+        pool.clear();
+        pool.recycle_pixels(vec![0; 2 * 1024 * 1024]);
+        assert!(pool.has_oversized_buffers(compact_bytes));
+        pool.shrink_oversized(compact_bytes);
+        assert!(!pool.has_oversized_buffers(compact_bytes));
+        let shrunk = pool.take_pixels(compact_bytes);
+        assert!(shrunk.capacity() <= compact_bytes.max(BUFFER_SHRINK_FLOOR_BYTES) * 2);
+    }
+
+    #[test]
+    fn cpu_lens_shrinks_oversized_buffers_without_changing_pixels() -> Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        let config = LiquidGlassConfig {
+            use_gpu_refraction: false,
+            ..Default::default()
+        };
+        let placement = Placement {
+            scale: 1.5,
+            center: (960, 0),
+            desktop: (0, 0, 2560, 1440),
+            island: false,
+        };
+        let mut expanded_frame = view.frame(0.0);
+        (expanded_frame.width, expanded_frame.height) = (640.0, 360.0);
+        let expanded_plan = Plan::new(&expanded_frame, &config, placement)?;
+        let compact_plan = Plan::new(&view.frame(0.0), &config, placement)?;
+
+        let mut lens = CpuLens::default();
+        let expanded_src = vec![0xFF55_7799; expanded_plan.source_pixels()?];
+        let _ = lens.render_bgra(&expanded_plan, &config, &expanded_src)?;
+        let peak_map_cap = lens.map.capacity();
+
+        let compact_src = vec![0xFF33_66AA; compact_plan.source_pixels()?];
+        let before_shrink = lens
+            .render_bgra(&compact_plan, &config, &compact_src)?
+            .to_vec();
+        assert!(lens.has_oversized_buffers());
+        lens.shrink_oversized();
+        assert!(!lens.has_oversized_buffers());
+        assert!(lens.map.capacity() < peak_map_cap / 2);
+
+        let after_shrink = lens
+            .render_bgra(&compact_plan, &config, &compact_src)?
+            .to_vec();
+        assert_eq!(before_shrink, after_shrink);
+        Ok(())
+    }
+
     fn synthetic_bgra_source(count: usize, seed: u32) -> Vec<u32> {
         (0..count)
             .map(|i| {
@@ -2610,7 +3019,7 @@ mod tests {
     }
 
     #[test]
-    fn fused_from_bgra_slice_matches_from_bgra_bit_for_bit() -> Result<()> {
+    fn fused_from_bgra_slice_pooled_matches_from_bgra_bit_for_bit() -> Result<()> {
         let mut view = MainView::new(crate::Layout {
             island: false,
             widget: true,
@@ -2629,13 +3038,15 @@ mod tests {
             desktop: (0, 0, 1920, 1080),
             island: false,
         };
+        let pool = Arc::new(PlateBufferPool::default());
         for (idx, frame) in [&exact_frame, &shifted_frame].into_iter().enumerate() {
             let plan = Plan::new(frame, &config, placement)?;
             let (ow, oh) = plan.output_size();
             let bgra_u32 =
                 synthetic_bgra_source(usize::try_from(ow * oh)?, u32::try_from(idx).unwrap_or(0));
             let bgra = gpu::source_as_le_bytes(&bgra_u32);
-            let fused = Plate::from_bgra_slice(&plan, &config, bgra)?;
+            let fused =
+                Plate::from_bgra_slice_pooled((&plan, &config), bgra, Some(Arc::clone(&pool)))?;
             let reference = Plate::from_bgra(&plan, &config, bgra.to_vec(), false)?;
             assert_eq!(
                 fused.pixels.as_raw(),

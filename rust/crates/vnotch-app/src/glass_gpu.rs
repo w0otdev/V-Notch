@@ -1,7 +1,7 @@
 //! Native D3D11 lens. The same shader registers are packed in
 //! LiquidGlassController.ProcessDesktopGpuFrame for the WPF presenter.
 use super::interaction::LensInput;
-use super::{Plan, blur_sigma};
+use super::{BUFFER_SHRINK_FLOOR_BYTES, Plan, PlateBufferPool, blur_sigma, trim_oversized_vec};
 use crate::Result;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
@@ -157,6 +157,7 @@ impl GpuLens {
         &mut self,
         request: &super::worker::Request,
         force: bool,
+        pool: &PlateBufferPool,
     ) -> Result<Option<Vec<u8>>> {
         let plan = &request.plan;
         let mut frame = shader_frame(plan, &request.config, request.input);
@@ -168,7 +169,7 @@ impl GpuLens {
         self.device.set_output_crop(Some((w, h)));
         self.uploaded_len = 0;
         match self.device.render_desktop(&frame) {
-            0 => self.read_frame(w, h).map(Some),
+            0 => self.read_frame_pooled((w, h), pool).map(Some),
             1 => Ok(None),
             result => Err(format!("D3D11 desktop glass failed ({result:#010x})").into()),
         }
@@ -178,6 +179,7 @@ impl GpuLens {
         &mut self,
         request: &super::worker::Request,
         force: bool,
+        pool: &PlateBufferPool,
     ) -> Result<WindowGpuOutcome> {
         let plan = &request.plan;
         let mut frame = shader_frame(plan, &request.config, request.input);
@@ -189,7 +191,9 @@ impl GpuLens {
         self.device.set_output_crop(Some((w, h)));
         self.uploaded_len = 0;
         match self.device.render_windows(&frame) {
-            0 => self.read_frame(w, h).map(WindowGpuOutcome::Ready),
+            0 => self
+                .read_frame_pooled((w, h), pool)
+                .map(WindowGpuOutcome::Ready),
             1 => Ok(WindowGpuOutcome::Unchanged),
             E_PENDING_HR => Ok(WindowGpuOutcome::Unsupported),
             result => Err(format!("D3D11 window glass failed ({result:#010x})").into()),
@@ -199,8 +203,8 @@ impl GpuLens {
     pub(super) fn render(
         &mut self,
         request: &super::worker::Request,
-        source: &[u32],
-        same_pixels: bool,
+        (source, same_pixels): (&[u32], bool),
+        pool: &PlateBufferPool,
     ) -> Result<Option<Vec<u8>>> {
         let plan = &request.plan;
         if source.len() != plan.source_pixels()? {
@@ -227,17 +231,30 @@ impl GpuLens {
             }
         }
         self.uploaded_len = source.len();
-        self.read_frame(w, h).map(Some)
+        self.read_frame_pooled((w, h), pool).map(Some)
     }
 
-    fn read_frame(&mut self, w: i32, h: i32) -> Result<Vec<u8>> {
+    pub(super) fn has_oversized_staging(&self, w: i32, h: i32) -> bool {
+        self.device.has_oversized_staging(w, h)
+    }
+
+    pub(super) fn trim_staging_for_crop(&mut self, w: i32, h: i32) {
+        self.device.trim_staging_for_crop(w, h);
+    }
+
+    fn read_frame_pooled(&mut self, (w, h): (i32, i32), pool: &PlateBufferPool) -> Result<Vec<u8>> {
         let needed = usize::try_from(w)?
             .checked_mul(usize::try_from(h)?)
             .and_then(|n| n.checked_mul(4))
             .ok_or("D3D11 glass output buffer overflow")?;
-        let mut output = vec![0; needed];
-        self.read_frame_into((w, h), &mut output)?;
-        Ok(output)
+        let mut output = pool.take_pixels(needed);
+        match self.read_frame_into((w, h), &mut output) {
+            Ok(()) => Ok(output),
+            Err(err) => {
+                pool.recycle_pixels(output);
+                Err(err)
+            }
+        }
     }
 
     fn wait_readback_retry(&mut self, started: Instant, deadline: Instant) -> Result<()> {
@@ -257,13 +274,18 @@ impl GpuLens {
         Ok(())
     }
 
-    fn read_frame_into(&mut self, (w, h): (i32, i32), output: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn read_frame_into(
+        &mut self,
+        (w, h): (i32, i32),
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
         let needed = usize::try_from(w)?
             .checked_mul(usize::try_from(h)?)
             .and_then(|n| n.checked_mul(4))
             .ok_or("D3D11 glass output buffer overflow")?;
         if output.len() != needed {
             output.resize(needed, 0);
+            trim_oversized_vec(output, BUFFER_SHRINK_FLOOR_BYTES);
         }
         let started = Instant::now();
         let deadline = started + Duration::from_millis(100);
@@ -513,7 +535,7 @@ mod tests {
         }
         assert!(
             started.elapsed() < Duration::from_millis(12),
-            "3x 300us retry waits took {:?} (expected sub-12ms)",
+            "3x 300us readback retry waits took {:?} (expected sub-12ms)",
             started.elapsed()
         );
     }

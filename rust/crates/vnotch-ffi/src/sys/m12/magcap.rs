@@ -37,6 +37,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::handles::ImmortalRegistry;
+use crate::sys::m04::win32_misc::{
+    cancel_waitable_timer, create_high_res_timer, set_waitable_timer, wait_for_any_of_two,
+};
 
 const INIT_TIMEOUT_MS: u32 = 2000;
 const JOIN_TIMEOUT_MS: u32 = 500;
@@ -342,6 +345,7 @@ pub struct MagnifierSource {
     init_done: OwnedHandle,
     request_ev: OwnedHandle,
     frame_received_ev: OwnedHandle,
+    wait_timer: Mutex<Option<OwnedHandle>>,
     running: AtomicBool,
     ready: AtomicBool,
     capture_enabled: AtomicBool,
@@ -380,6 +384,7 @@ impl MagnifierSource {
             init_done: OwnedHandle(create_event(true)),
             request_ev: OwnedHandle(create_event(false)),
             frame_received_ev: OwnedHandle(create_event(true)),
+            wait_timer: Mutex::new(None),
             running: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             capture_enabled: AtomicBool::new(true),
@@ -668,6 +673,36 @@ impl MagnifierSource {
         st.frame_counter
     }
 
+    fn wait_frame_event(&self, timeout_ms: u32) {
+        if let Some(mut slot) = self.wait_timer.try_lock() {
+            if slot.is_none()
+                && let Ok(raw) = create_high_res_timer()
+            {
+                *slot = Some(OwnedHandle(raw as HANDLE));
+            }
+            if let Some(timer) = slot.as_ref()
+                && !timer.0.is_null()
+            {
+                let ticks = i64::from(timeout_ms).saturating_mul(10_000).max(1);
+                if set_waitable_timer(timer.0 as isize, -ticks) {
+                    let res = wait_for_any_of_two(
+                        self.frame_received_ev.0 as isize,
+                        timer.0 as isize,
+                        timeout_ms.saturating_add(5),
+                    );
+                    if matches!(res, Ok(0)) {
+                        let _ = cancel_waitable_timer(timer.0 as isize);
+                    }
+                    return;
+                }
+            }
+        }
+        // SAFETY: `self.frame_received_ev.0` is an owned Win32 event handle.
+        unsafe {
+            let _ = WaitForSingleObject(self.frame_received_ev.0, timeout_ms);
+        }
+    }
+
     fn wait_for_fresh_frame_if_needed(&self, previous: u64) {
         if cfg!(miri) || self.frame_received_ev.0.is_null() {
             return;
@@ -676,16 +711,16 @@ impl MagnifierSource {
         unsafe {
             let _ = ResetEvent(self.frame_received_ev.0);
             let _ = SetEvent(self.request_ev.0);
-            let ready = {
-                let st = self.frame.lock();
-                st.has_completed
-                    && st.completed_filter_version == self.filter_version.load(Ordering::Acquire)
-            };
-            if !ready {
-                let _ = WaitForSingleObject(self.frame_received_ev.0, 12);
-            } else if self.frame.lock().frame_counter == previous {
-                let _ = WaitForSingleObject(self.frame_received_ev.0, 2);
-            }
+        }
+        let ready = {
+            let st = self.frame.lock();
+            st.has_completed
+                && st.completed_filter_version == self.filter_version.load(Ordering::Acquire)
+        };
+        if !ready {
+            self.wait_frame_event(6);
+        } else if self.frame.lock().frame_counter == previous {
+            self.wait_frame_event(2);
         }
     }
 

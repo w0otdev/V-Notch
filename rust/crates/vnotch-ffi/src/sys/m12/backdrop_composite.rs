@@ -2,10 +2,11 @@
 
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::OnceCell;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use vnotch_core::glass::{
     BlendRectRequest, StripTtlInput, blend_premultiplied_hit, choose_strip_ttl_ms,
     inspect_layer_hit,
@@ -20,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
@@ -33,6 +34,9 @@ use super::backdrop_layers::{
     is_unredirected_tool_overlay,
 };
 use super::window_backdrop::{DEBUG_INFO, WindowCaptureCache};
+use crate::sys::m04::win32_misc::{
+    cancel_waitable_timer, create_high_res_timer, set_waitable_timer, wait_for_any_of_two,
+};
 
 const PW_RENDERFULLCONTENT: u32 = 2;
 const MISMATCH_THRESHOLD: i32 = 40;
@@ -308,6 +312,59 @@ impl StripSlot {
     }
 }
 
+struct SlotWaiter {
+    event: isize,
+    timer: isize,
+}
+
+impl SlotWaiter {
+    fn create() -> Option<Self> {
+        if cfg!(miri) {
+            return None;
+        }
+        // SAFETY: creates unnamed auto-reset Win32 event owned by this thread-local waiter.
+        let event = unsafe { CreateEventW(core::ptr::null(), FALSE, FALSE, core::ptr::null()) };
+        if event.is_null() {
+            return None;
+        }
+        let Ok(timer) = create_high_res_timer() else {
+            // SAFETY: closes event handle allocated above on timer failure.
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            return None;
+        };
+        Some(Self {
+            event: event as isize,
+            timer,
+        })
+    }
+}
+
+impl Drop for SlotWaiter {
+    fn drop(&mut self) {
+        if cfg!(miri) {
+            return;
+        }
+        if self.timer != 0 {
+            // SAFETY: closes owned high-res waitable timer on thread exit.
+            unsafe {
+                let _ = CloseHandle(self.timer as HANDLE);
+            }
+        }
+        if self.event != 0 {
+            // SAFETY: closes owned Win32 event handle on thread exit.
+            unsafe {
+                let _ = CloseHandle(self.event as HANDLE);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SLOT_WAITER: OnceCell<Option<SlotWaiter>> = const { OnceCell::new() };
+}
+
 struct SharedState {
     slots: [StripSlot; MAX_STRIPS],
     wake: isize,
@@ -315,6 +372,7 @@ struct SharedState {
     stopping: bool,
     global_seq: u64,
     worker: Option<std::thread::JoinHandle<()>>,
+    done_waiters: Vec<isize>,
 }
 
 impl Default for SharedState {
@@ -326,6 +384,90 @@ impl Default for SharedState {
             stopping: false,
             global_seq: 0,
             worker: None,
+            done_waiters: Vec::new(),
+        }
+    }
+}
+
+fn notify_done_waiters(eng: &CompositorEngine, shared: &SharedState) {
+    if !cfg!(miri) {
+        for &ev in &shared.done_waiters {
+            if ev != 0 {
+                // SAFETY: each waiter registers its live event while waiting and unregisters
+                // under `eng.lock` before returning.
+                unsafe {
+                    let _ = SetEvent(ev as HANDLE);
+                }
+            }
+        }
+    }
+    eng.done.notify_all();
+}
+
+fn wait_for_slot_done(
+    eng: &CompositorEngine,
+    shared: &mut MutexGuard<'_, SharedState>,
+    (idx, req_gen): (usize, u64),
+    timeout: Duration,
+) {
+    if shared.stopping || shared.slots[idx].completed_gen >= req_gen || timeout.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    let handled = SLOT_WAITER.with(|cell| {
+        let Some(waiter) = cell.get_or_init(SlotWaiter::create).as_ref() else {
+            return false;
+        };
+        wait_slot_high_res(shared, waiter, (idx, req_gen), deadline);
+        true
+    });
+    if !handled {
+        let _ = eng.done.wait_while_for(
+            shared,
+            |s| !s.stopping && s.slots[idx].completed_gen < req_gen,
+            timeout,
+        );
+    }
+}
+
+fn wait_slot_high_res(
+    shared: &mut MutexGuard<'_, SharedState>,
+    waiter: &SlotWaiter,
+    (idx, req_gen): (usize, u64),
+    deadline: Instant,
+) {
+    loop {
+        if shared.stopping || shared.slots[idx].completed_gen >= req_gen {
+            return;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        let ticks = i64::try_from(rem.as_nanos().div_ceil(100))
+            .unwrap_or(1)
+            .max(1);
+        // SAFETY: `waiter.event` is owned by this thread and cleared before releasing `eng.lock`.
+        unsafe {
+            let _ = ResetEvent(waiter.event as HANDLE);
+        }
+        shared.done_waiters.push(waiter.event);
+        let armed = set_waitable_timer(waiter.timer, -ticks);
+        let guard_ms = u32::try_from(rem.as_millis().saturating_add(5)).unwrap_or(5);
+        let wait_res = MutexGuard::unlocked(shared, || {
+            if armed {
+                wait_for_any_of_two(waiter.event, waiter.timer, guard_ms)
+            } else {
+                Ok(258)
+            }
+        });
+        if let Some(pos) = shared.done_waiters.iter().position(|&e| e == waiter.event) {
+            shared.done_waiters.swap_remove(pos);
+        }
+        if armed && matches!(wait_res, Ok(0)) {
+            let _ = cancel_waitable_timer(waiter.timer);
+        }
+        if !armed || matches!(wait_res, Ok(1 | 258) | Err(_)) {
+            return;
         }
     }
 }
@@ -422,11 +564,7 @@ fn wait_and_read_slot(
     } else {
         Duration::from_millis(15)
     };
-    let _ = eng.done.wait_while_for(
-        shared,
-        |s| !s.stopping && s.slots[idx].completed_gen < req_gen,
-        timeout,
-    );
+    wait_for_slot_done(eng, shared, (idx, req_gen), timeout);
     if let Some(slot_idx) = newest_covering_slot(&shared.slots, mon, area, minimum) {
         copy_slot_crop(&shared.slots[slot_idx], area, dest);
         if let Some(pub_ref) = publication {
@@ -453,7 +591,7 @@ pub fn shutdown() {
                 let _ = SetEvent(wake as HANDLE);
             }
         }
-        eng.done.notify_all();
+        notify_done_waiters(eng, &shared);
         (shared.worker.take(), wake)
     };
     if let Some(join) = worker {
@@ -526,9 +664,10 @@ fn serve_cached_slot(
     let (stale, live_queued, req_gen) = queue_stale_slot(shared, slot_idx, tight, now_ms);
     if wait_ms > 0 && (stale || live_queued) {
         let cap_ms = if live { wait_ms.min(8) } else { wait_ms.min(2) };
-        let _ = eng.done.wait_while_for(
+        wait_for_slot_done(
+            eng,
             shared,
-            |s| !s.stopping && s.slots[slot_idx].completed_gen < req_gen,
+            (slot_idx, req_gen),
             Duration::from_millis(u64::try_from(cap_ms).unwrap_or(0)),
         );
     }
@@ -777,7 +916,7 @@ fn finish_work_item(
         s.completed_gen = req_gen;
     }
     s.set(StripSlot::IN_FLIGHT, false);
-    eng.done.notify_all();
+    notify_done_waiters(eng, &shared);
 }
 
 fn compose(
@@ -2036,5 +2175,31 @@ mod tests {
         // Sub-chunk narrow region (< 8 pixels) and empty region.
         assert_opaque_blit_matches((9, 2), (12, 4), (2, 1, 5, 2));
         assert_opaque_blit_matches((8, 2), (8, 2), (0, 0, 0, 2));
+    }
+
+    #[test]
+    fn wait_for_slot_done_respects_short_timeout_and_wakes_on_signal() {
+        let eng = CompositorEngine {
+            lock: Mutex::new(SharedState::default()),
+            done: Condvar::new(),
+            epoch: Instant::now(),
+        };
+        // Short 2 ms timeout should never stall for a 15.6 ms Windows timer quantum.
+        let mut guard = eng.lock.lock();
+        let started = Instant::now();
+        wait_for_slot_done(&eng, &mut guard, (0, 1), Duration::from_millis(2));
+        let elapsed = started.elapsed();
+        drop(guard);
+        assert!(
+            elapsed < Duration::from_millis(12),
+            "2ms high-res slot wait took {elapsed:?} (expected sub-12ms)"
+        );
+
+        // Already-completed slot returns immediately without waiting.
+        let mut guard = eng.lock.lock();
+        guard.slots[0].completed_gen = 5;
+        let instant = Instant::now();
+        wait_for_slot_done(&eng, &mut guard, (0, 5), Duration::from_millis(50));
+        assert!(instant.elapsed() < Duration::from_millis(5));
     }
 }

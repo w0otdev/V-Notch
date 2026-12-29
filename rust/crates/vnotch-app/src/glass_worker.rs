@@ -1,7 +1,10 @@
 //! At most one pending request and one rendered backdrop. All capture and lens work stays off the UI thread.
 use crate::Result;
 use crate::glass::gpu::{GpuLens, WindowGpuOutcome};
-use crate::glass::{CpuLens, Plan, Plate};
+use crate::glass::{
+    BUFFER_SHRINK_FLOOR_BYTES, CpuLens, Plan, Plate, PlateBufferPool, is_capacity_oversized,
+    trim_oversized_vec_tight,
+};
 use crate::media::report;
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
@@ -63,19 +66,38 @@ impl Request {
     }
 }
 
-#[derive(Default)]
+const GLASS_WORKER_STACK_BYTES: usize = 384 * 1024;
+const COMPACT_SHRINK_DELAY: Duration = Duration::from_secs(2);
+const BACKDROP_FIRST_FRAME_WAIT_MS: i32 = 3;
+const BACKDROP_SUBSEQUENT_WAIT_MS: i32 = 1;
+
+const fn backdrop_composite_wait_ms(publication: u64) -> i32 {
+    if publication == 0 {
+        BACKDROP_FIRST_FRAME_WAIT_MS
+    } else {
+        BACKDROP_SUBSEQUENT_WAIT_MS
+    }
+}
+
 pub(crate) struct Pipeline {
     cpu: CpuLens,
     gpu: Option<Box<GpuLens>>,
+    pool: Arc<PlateBufferPool>,
     hwnd: isize,
     last: Option<Request>,
     previous_fingerprint: Option<(usize, (u64, u64))>,
 }
 
-fn trim_oversized_vec<T>(buf: &mut Vec<T>, min_elements: usize) {
-    let target = buf.len().max(min_elements);
-    if buf.capacity() > target.saturating_mul(4) {
-        buf.shrink_to(target.saturating_mul(2));
+impl Default for Pipeline {
+    fn default() -> Self {
+        Self {
+            cpu: CpuLens::default(),
+            gpu: None,
+            pool: Arc::new(PlateBufferPool::default()),
+            hwnd: 0,
+            last: None,
+            previous_fingerprint: None,
+        }
     }
 }
 
@@ -94,32 +116,35 @@ impl Pipeline {
             self.gpu = Some(Box::new(GpuLens::new(self.hwnd)?));
             self.cpu = CpuLens::default();
         }
+        let pool = Arc::clone(&self.pool);
         let Some(pixels) = self.gpu.as_mut().ok_or("missing GPU renderer")?.render(
             request,
-            source,
-            same_pixels,
+            (source, same_pixels),
+            &pool,
         )?
         else {
             return Ok(None);
         };
-        Ok(Some(Plate::from_bgra(
-            &request.plan,
-            &request.lighting(),
+        Ok(Some(Plate::from_bgra_pooled(
+            (&request.plan, &request.lighting()),
             pixels,
             true,
+            Some(pool),
         )?))
     }
 
     fn render_cpu_plate(&mut self, request: &Request, source: &[u32]) -> Result<Plate> {
         self.gpu = None;
         let lighting = request.lighting();
+        let pool = Arc::clone(&self.pool);
         let cpu = &mut self.cpu;
         let plate = vnotch_rust::sys::runtime::with_glass_pool(
             || -> std::result::Result<Plate, String> {
                 let bgra = cpu
                     .render_bgra(&request.plan, &request.config, source)
                     .map_err(|e| e.to_string())?;
-                Plate::from_bgra_slice(&request.plan, &lighting, bgra).map_err(|e| e.to_string())
+                Plate::from_bgra_slice_pooled((&request.plan, &lighting), bgra, Some(pool))
+                    .map_err(|e| e.to_string())
             },
         )?;
         Ok(plate)
@@ -216,6 +241,7 @@ impl Worker {
         let thread = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("preview-glass".into())
+            .stack_size(GLASS_WORKER_STACK_BYTES)
             .spawn(move || run(&thread, hwnd))?;
         Ok(Self(shared))
     }
@@ -356,7 +382,6 @@ impl MagnifierCapture {
             return false;
         };
         out.resize(pixel_count, 0);
-        trim_oversized_vec(out, 65_536);
         let captured = self.source.as_ref().is_some_and(|mag| {
             mag.capture_into(rect, u32_slice_as_le_bytes_mut(&mut out[..pixel_count]))
         });
@@ -379,6 +404,8 @@ struct Capture {
     publication: u64,
     retry_gpu: Option<Instant>,
     retry_gpu_secs: u64,
+    cpu_source_active: bool,
+    compact_shrink_since: Option<Instant>,
 }
 
 fn next_gpu_retry_secs(current: u64) -> u64 {
@@ -399,6 +426,8 @@ impl Capture {
             publication: 0,
             retry_gpu: None,
             retry_gpu_secs: 5,
+            cpu_source_active: false,
+            compact_shrink_since: None,
         }
     }
 
@@ -438,9 +467,16 @@ impl Capture {
         &mut self,
         request: &Request,
         pixels: Vec<u8>,
+        pool: Arc<PlateBufferPool>,
     ) -> Result<Option<Plate>> {
-        let plate = Plate::from_bgra(&request.plan, &request.lighting(), pixels, true)?;
+        let plate = Plate::from_bgra_pooled(
+            (&request.plan, &request.lighting()),
+            pixels,
+            true,
+            Some(pool),
+        )?;
         self.note_gpu_success();
+        self.cpu_source_active = false;
         self.publication = 0;
         self.pipeline.previous_fingerprint = None;
         self.pipeline.last = Some(request.clone());
@@ -452,6 +488,7 @@ impl Capture {
         // Without a plate to reuse, fall through to the backdrop compositor.
         self.pipeline.last.as_ref()?;
         self.note_gpu_success();
+        self.cpu_source_active = false;
         self.publication = 0;
         Some(Ok(None))
     }
@@ -465,11 +502,12 @@ impl Capture {
             .last
             .as_ref()
             .is_some_and(|prev| prev.same_render_inputs(request));
+        let pool = Arc::clone(&self.pipeline.pool);
         match self
             .ensure_gpu()
-            .and_then(|gpu| gpu.render_desktop(request, force))
+            .and_then(|gpu| gpu.render_desktop(request, force, &pool))
         {
-            Ok(Some(pixels)) => Some(self.finish_gpu_direct_plate(request, pixels)),
+            Ok(Some(pixels)) => Some(self.finish_gpu_direct_plate(request, pixels, pool)),
             Ok(None) => self.unchanged_gpu_frame(),
             Err(error) => {
                 self.note_gpu_failure(&error);
@@ -487,12 +525,13 @@ impl Capture {
             .last
             .as_ref()
             .is_some_and(|prev| prev.same_render_inputs(request));
+        let pool = Arc::clone(&self.pipeline.pool);
         match self
             .ensure_gpu()
-            .and_then(|gpu| gpu.render_windows(request, force))
+            .and_then(|gpu| gpu.render_windows(request, force, &pool))
         {
             Ok(WindowGpuOutcome::Ready(pixels)) => {
-                Some(self.finish_gpu_direct_plate(request, pixels))
+                Some(self.finish_gpu_direct_plate(request, pixels, pool))
             }
             Ok(WindowGpuOutcome::Unchanged) => self.unchanged_gpu_frame(),
             Ok(WindowGpuOutcome::Unsupported) => None,
@@ -560,12 +599,88 @@ impl Capture {
         }
     }
 
+    fn has_oversized_buffers(&self, request: &Request) -> bool {
+        let (out_w, out_h) = request.plan.output_size();
+        let out_bytes = usize::try_from(out_w.max(0))
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(out_h.max(0)).unwrap_or(0))
+            .saturating_mul(4);
+        let src_pixels = if self.cpu_source_active {
+            request.plan.source_pixels().unwrap_or(0)
+        } else {
+            0
+        };
+        let capture_oversized = if self.cpu_source_active {
+            is_capacity_oversized::<u32>(
+                self.pixels.capacity(),
+                src_pixels,
+                BUFFER_SHRINK_FLOOR_BYTES,
+            )
+        } else {
+            self.pixels.capacity() > 0
+        };
+        capture_oversized
+            || self.pipeline.cpu.has_oversized_buffers()
+            || self.pipeline.pool.has_oversized_buffers(out_bytes)
+            || self
+                .pipeline
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.has_oversized_staging(out_w, out_h))
+    }
+
+    fn shrink_oversized_buffers(&mut self, request: &Request) {
+        let (out_w, out_h) = request.plan.output_size();
+        let out_bytes = usize::try_from(out_w.max(0))
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(out_h.max(0)).unwrap_or(0))
+            .saturating_mul(4);
+        if self.cpu_source_active {
+            if let Ok(src_pixels) = request.plan.source_pixels() {
+                self.pixels.truncate(src_pixels);
+            }
+            trim_oversized_vec_tight(&mut self.pixels, BUFFER_SHRINK_FLOOR_BYTES);
+        } else if self.pixels.capacity() > 0 {
+            self.pixels.clear();
+            self.pixels.shrink_to_fit();
+            self.captured_source = None;
+        }
+        self.pipeline.cpu.shrink_oversized();
+        self.pipeline.pool.shrink_oversized(out_bytes);
+        if let Some(gpu) = self.pipeline.gpu.as_deref_mut() {
+            gpu.trim_staging_for_crop(out_w, out_h);
+        }
+    }
+
+    fn maybe_shrink_compact(&mut self, request: &Request, now: Instant) {
+        if self.has_oversized_buffers(request) {
+            let since = *self.compact_shrink_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= COMPACT_SHRINK_DELAY {
+                self.shrink_oversized_buffers(request);
+                self.compact_shrink_since = None;
+            }
+        } else {
+            self.compact_shrink_since = None;
+        }
+    }
+
     fn render(&mut self, request: &Request) -> Result<Option<Plate>> {
+        let result = self.render_inner(request);
+        self.maybe_shrink_compact(request, Instant::now());
+        result
+    }
+
+    fn allow_magnifier_capture(&self, request: &Request) -> bool {
+        !request.invisible_mode && (!request.config.use_gpu_refraction || self.gpu_backed_off())
+    }
+
+    fn render_inner(&mut self, request: &Request) -> Result<Option<Plate>> {
         if let Some(result) = self.try_gpu_direct(request) {
             return result;
         }
         let expected = request.plan.source_pixels()?;
-        if !request.invisible_mode
+        self.cpu_source_active = true;
+        if self.allow_magnifier_capture(request)
             && self
                 .mag
                 .capture_into(self.pipeline.hwnd, request.plan.source, &mut self.pixels)
@@ -575,8 +690,7 @@ impl Capture {
             return self.process(request);
         }
         self.pixels.resize(expected, 0);
-        trim_oversized_vec(&mut self.pixels, 65_536);
-        let wait_ms = if self.publication == 0 { 16 } else { 2 };
+        let wait_ms = backdrop_composite_wait_ms(self.publication);
         match backdrop_composite::composite_frame(
             request.plan.source,
             &mut self.pixels,
@@ -596,6 +710,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.pipeline.pool.clear();
         self.mag.stop();
         let mut users = CAPTURE_USERS.lock();
         *users -= 1;
@@ -974,6 +1089,110 @@ mod tests {
         let mut invisible = base.clone();
         invisible.invisible_mode = true;
         assert!(!base.same_render_inputs(&invisible));
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_recycles_plate_buffers_and_capture_shrinks_after_sustained_compact() -> Result<()> {
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: false,
+        })?;
+        let config = LiquidGlassConfig {
+            use_gpu_refraction: false,
+            ..Default::default()
+        };
+        let placement = crate::glass::Placement {
+            scale: 1.5,
+            center: (960, 0),
+            desktop: (0, 0, 2560, 1440),
+            island: false,
+        };
+        let mut expanded_frame = view.frame(0.0);
+        (expanded_frame.width, expanded_frame.height) = (640.0, 360.0);
+        let expanded_req = Request {
+            plan: Plan::new(&expanded_frame, &config, placement)?,
+            config: config.clone(),
+            interval_ms: 1000.0 / 60.0,
+            expansion: 1.0,
+            input: super::super::interaction::LensInput::SHADER_DEFAULTS,
+            invisible_mode: false,
+        };
+        let compact_req = Request {
+            plan: Plan::new(&view.frame(0.0), &config, placement)?,
+            config,
+            interval_ms: 1000.0 / 60.0,
+            expansion: 0.0,
+            input: super::super::interaction::LensInput::SHADER_DEFAULTS,
+            invisible_mode: false,
+        };
+
+        let mut capture = Capture::new(0);
+        capture.cpu_source_active = true;
+        capture.pixels = vec![0xFF55_7799; expanded_req.plan.source_pixels()?];
+        let expanded_plate = capture
+            .pipeline
+            .process(&expanded_req, &capture.pixels)?
+            .ok_or("missing expanded plate")?;
+        drop(expanded_plate);
+
+        let peak_capture_cap = capture.pixels.capacity();
+        capture
+            .pixels
+            .resize(compact_req.plan.source_pixels()?, 0xFF33_4455);
+        let compact_plate = capture
+            .pipeline
+            .process(&compact_req, &capture.pixels)?
+            .ok_or("missing compact plate")?;
+        drop(compact_plate);
+
+        assert!(capture.has_oversized_buffers(&compact_req));
+        let t0 = Instant::now();
+        capture.maybe_shrink_compact(&compact_req, t0);
+        assert_eq!(capture.pixels.capacity(), peak_capture_cap);
+        capture.maybe_shrink_compact(&compact_req, t0 + Duration::from_millis(1900));
+        assert_eq!(capture.pixels.capacity(), peak_capture_cap);
+
+        // Sustained >2s compact triggers shrink across Capture::pixels, CpuLens, and Plate pool.
+        capture.maybe_shrink_compact(&compact_req, t0 + Duration::from_millis(2050));
+        assert!(!capture.has_oversized_buffers(&compact_req));
+        assert!(capture.pixels.capacity() < peak_capture_cap / 2);
+
+        // Pause clears the recycle pool cleanly.
+        let pool = Arc::clone(&capture.pipeline.pool);
+        let mut opt = Some(capture);
+        reset_capture(&mut opt, true);
+        assert!(opt.is_none());
+        assert!(!pool.has_oversized_buffers(0));
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_active_mode_skips_magnifier_and_uses_short_composite_wait() -> Result<()> {
+        assert_eq!(backdrop_composite_wait_ms(0), 3);
+        assert_eq!(backdrop_composite_wait_ms(1), 1);
+        assert_eq!(backdrop_composite_wait_ms(42), 1);
+
+        let mut req = request()?;
+        let mut capture = Capture::new(0);
+
+        // CPU refraction allows Magnifier fallback when visible.
+        req.config.use_gpu_refraction = false;
+        req.invisible_mode = false;
+        assert!(capture.allow_magnifier_capture(&req));
+
+        // Active GPU refraction skips deprecated Magnifier capture to avoid 12 ms stalls.
+        req.config.use_gpu_refraction = true;
+        assert!(!capture.allow_magnifier_capture(&req));
+
+        // Invisible mode always skips Magnifier capture.
+        req.invisible_mode = true;
+        assert!(!capture.allow_magnifier_capture(&req));
+
+        // When GPU is backed off in visible mode, Magnifier fallback is permitted again.
+        req.invisible_mode = false;
+        capture.retry_gpu = Some(Instant::now() + Duration::from_secs(5));
+        assert!(capture.allow_magnifier_capture(&req));
         Ok(())
     }
 }
