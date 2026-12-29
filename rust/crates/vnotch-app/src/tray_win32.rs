@@ -3661,7 +3661,7 @@ impl Preview {
         false
     }
 
-    fn wheel_point(&mut self, lparam: isize, now: f64) -> (f64, f64) {
+    pub(super) fn wheel_point(&mut self, lparam: isize, now: f64) -> (f64, f64) {
         let [x_lo, x_hi, y_lo, y_hi, ..] = lparam.to_le_bytes();
         let mut client = POINT {
             x: i32::from(i16::from_le_bytes([x_lo, x_hi])),

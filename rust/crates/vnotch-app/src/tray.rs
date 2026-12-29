@@ -6321,15 +6321,6 @@ impl Tray {
         }
     }
 
-    pub fn can_scroll_at(&self, y: f64, wheel: i16, category_width: f64) -> bool {
-        let (axis, limit) = self.wheel_axis(y, category_width);
-        let scroll = match axis {
-            ScrollAxis::Category => &self.categories,
-            ScrollAxis::Cards => &self.cards,
-        };
-        scroll.running || (wheel > 0 && scroll.offset > 0.0) || (wheel < 0 && scroll.offset < limit)
-    }
-
     pub fn scroll_clamped(&mut self, (y, delta): (f64, f64), category_width: f64, now: f64) {
         if let Overlay::Details(_) = self.overlay {
             self.scroll_details(delta);

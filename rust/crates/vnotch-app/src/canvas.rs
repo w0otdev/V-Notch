@@ -60,6 +60,42 @@ mod tests {
     }
 
     #[test]
+    fn glass_control_keeps_backdrop_and_parent_opacity_during_hover() -> Result<()> {
+        let mut font = Font::new(120)?;
+        for opacity in [0.0, 0.43, 1.0] {
+            for fill in [[34, 34, 40], [58, 62, 72]] {
+                let base = image::Rgba([18, 32, 90, 255]);
+                let mut image = RgbaImage::from_pixel(80, 40, base);
+                let mut canvas = Canvas {
+                    target: Target {
+                        clip: Clip {
+                            left: 0,
+                            top: 0,
+                            right: 80,
+                            bottom: 40,
+                        },
+                        image: &mut image,
+                        origin: (0., 0.),
+                        scale: 1.25,
+                        opacity,
+                    },
+                    font: &mut font,
+                };
+                canvas.control_fill([4., 4., 52., 24.], 6., fill, true);
+                assert_eq!(canvas.target.opacity.to_bits(), opacity.to_bits());
+                let center = image.get_pixel(40, 20);
+                assert_eq!(image.get_pixel(0, 0), &base);
+                if opacity == 0.0 {
+                    assert_eq!(center, &base);
+                } else {
+                    assert!(center[2] > base[2] && center[2] > fill[2]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn filled_spans_preserve_rounded_edges_opacity_and_clipping() -> Result<()> {
         let mut font = Font::new(120)?;
         for opacity in [0.0, 0.43, 1.0] {
@@ -1111,6 +1147,51 @@ impl Canvas<'_> {
         }
     }
 
+    pub fn control_fill(&mut self, rect: Rect, radius: f64, color: Color, glass: bool) {
+        if !glass {
+            self.fill(rect, radius, color);
+            return;
+        }
+        // Recover an overlay from the control's appearance on the default black shell.
+        let peak = color[0].max(color[1]).max(color[2]);
+        if peak == 0 {
+            return;
+        }
+        let alpha = f64::from(peak) / 255.0;
+        let ink = color.map(|channel| byte(f64::from(channel) / alpha));
+        let saved = self.target.opacity;
+        self.target.opacity *= alpha;
+        self.fill(rect, radius, ink);
+        self.target.opacity = saved;
+    }
+
+    pub fn neutral_fill(&mut self, rect: Rect, radius: f64, gray: u8, glass: bool) {
+        if glass {
+            // Match the original gray on black while letting the backdrop show through.
+            let saved = self.target.opacity;
+            self.target.opacity *= f64::from(gray) / 255.0;
+            self.fill(rect, radius, WHITE);
+            self.target.opacity = saved;
+        } else {
+            self.fill(rect, radius, [gray; 3]);
+        }
+    }
+
+    pub fn glass_control(&mut self, rect: Rect, radius: f64, fill: Color, border: Color) {
+        self.control_fill(rect, radius, fill, true);
+        let rim = border[0].max(border[1]).max(border[2]);
+        self.glass_box(rect, radius, (0., f64::from(rim) / 255.));
+    }
+
+    pub fn glass_outline(&mut self, rect: Rect, radius: f64, border: Color) {
+        if border[0] == border[1] && border[1] == border[2] {
+            self.glass_box(rect, radius, (0.0, f64::from(border[0]) / 255.0));
+        } else {
+            // Preserve the timer's edit and error accents without filling the field.
+            self.rounded_ring(rect, radius, (1.0, border));
+        }
+    }
+
     pub fn glass_box(&mut self, rect: Rect, radius: f64, (shade_alpha, rim_alpha): (f64, f64)) {
         let target = &mut self.target;
         let (edges, [first, y0, last, y1]) = pixel_edges(target, rect);
@@ -1456,11 +1537,13 @@ fn paint_glass_box_row(
         let span_inner = (0.5 - (span_sdf + scale)).clamp(0.0, 1.0);
         let dark = (span_outer * shade).clamp(0.0, 1.0);
         let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
-        paint_glass_box_interior(
-            &mut line[start as usize..end as usize],
-            (1.0 - dark) * (1.0 - ring),
-            255.0 * ring,
-        );
+        if dark > 0.0 || ring > 0.0 {
+            paint_glass_box_interior(
+                &mut line[start as usize..end as usize],
+                (1.0 - dark) * (1.0 - ring),
+                255.0 * ring,
+            );
+        }
     }
     for col in (first..start).chain(end..last) {
         let sdf = rounded_sdf((f64::from(col) + 0.5, py), edges, r);

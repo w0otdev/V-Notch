@@ -198,7 +198,8 @@ fn calendar_wheel_hit((x, y): (f64, f64), island: bool) -> bool {
 enum WheelScrollOwner {
     None,
     Mixer,
-    Tray { category_width: f64 },
+    TraySearch,
+    TrayContent,
 }
 
 fn allow_wheel_page_flip(
@@ -216,13 +217,11 @@ fn allow_wheel_page_flip(
                 && (y < 44.0
                     || (view.mixer.menu.is_none() && !view.mixer.can_scroll_list(delta, now)))
         }
-        WheelScrollOwner::Tray { category_width } => match view.tray.overlay {
-            crate::tray::Overlay::None => {
-                y < 38.0 || !view.tray.can_scroll_at(y, delta, category_width)
-            }
-            crate::tray::Overlay::Menu(..) => y < 38.0,
-            _ => false,
-        },
+        WheelScrollOwner::TraySearch => matches!(
+            view.tray.overlay,
+            crate::tray::Overlay::None | crate::tray::Overlay::Menu(..)
+        ),
+        WheelScrollOwner::TrayContent => false,
     }
 }
 
@@ -1593,18 +1592,15 @@ mod tests {
         assert!(view.mixer.menu.is_some());
         let id = crate::compare::sample_cards().page.cards[0].entry.id;
         view.tray.overlay = crate::tray::Overlay::Menu(id, 40.0, 120.0);
-        for owner in [
-            WheelScrollOwner::Mixer,
-            WheelScrollOwner::Tray {
-                category_width: 0.0,
-            },
-        ] {
+        for owner in [WheelScrollOwner::Mixer, WheelScrollOwner::TraySearch] {
             assert!(allow_wheel_page_flip(
                 &view,
                 (0.0, 28.0),
                 owner,
                 (-120, 500.0)
             ));
+        }
+        for owner in [WheelScrollOwner::Mixer, WheelScrollOwner::TrayContent] {
             assert!(!allow_wheel_page_flip(
                 &view,
                 (0.0, 120.0),
@@ -1629,11 +1625,13 @@ mod tests {
         let flip = |view: &MainView, y, owner, delta| {
             allow_wheel_page_flip(view, (0.0, y), owner, (delta, 1000.0))
         };
-        let tray = WheelScrollOwner::Tray {
-            category_width: 1500.0,
-        };
+        let tray = WheelScrollOwner::TrayContent;
         assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, -120));
-        assert!(flip(&notch, 110.0, tray, -120));
+        assert!(!flip(&notch, 110.0, tray, -120));
+        notch.tray.data.page.cards.resize(1, Default::default());
+        assert!(!flip(&notch, 110.0, tray, 120));
+        assert!(!flip(&notch, 20.0, tray, -120));
+        assert!(flip(&notch, 20.0, WheelScrollOwner::TraySearch, -120));
         let mut snapshot = crate::compare::sample_mixer();
         for pid in 3..=12 {
             let mut app = snapshot.sessions[0].clone();
@@ -1647,17 +1645,17 @@ mod tests {
         for (view, y, owner, expected) in [
             (&notch, 20.0, WheelScrollOwner::Mixer, true),
             (&notch, 60.0, WheelScrollOwner::Mixer, false),
-            (&notch, 20.0, tray, true),
+            (&notch, 20.0, WheelScrollOwner::TraySearch, true),
             (&notch, 56.0, tray, false),
             (&notch, 110.0, tray, false),
-            (&island, 28.0, tray, true),
+            (&island, 28.0, WheelScrollOwner::TraySearch, true),
             (&island, 74.0, tray, false),
             (&island, 82.0, tray, false),
         ] {
             assert_eq!(flip(view, y, owner, -120), expected);
         }
         assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, 120));
-        assert!(flip(&island, 110.0, tray, 120));
+        assert!(!flip(&island, 110.0, tray, 120));
         notch.mixer.set_reduced(true);
         assert!(notch.mixer.scroll_by(5000.0, 1000.0));
         assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, -120));
@@ -1666,7 +1664,7 @@ mod tests {
         notch.tray.scroll_clamped((56.0, 150.0), 1500.0, 1000.0);
         assert!(!flip(&notch, 56.0, tray, 120));
         notch.tray.scroll_clamped((110.0, 5000.0), 0.0, 1000.0);
-        assert!(flip(&notch, 110.0, tray, -120));
+        assert!(!flip(&notch, 110.0, tray, -120));
         assert!(!flip(&notch, 110.0, tray, 120));
         Ok(())
     }
@@ -7789,13 +7787,10 @@ impl Preview {
             f64::from(cursor.y - self.monitor_center.y) / self.surface.scale,
         );
         let owner = if self.clipboard.active {
-            WheelScrollOwner::Tray {
-                category_width: self
-                    .surface
-                    .renderer
-                    .tray
-                    .as_ref()
-                    .map_or(0.0, |p| p.category_width),
+            let local = self.wheel_point(msg.lParam, now);
+            match self.tray_hit(local) {
+                crate::tray::Hit::Search | crate::tray::Hit::Clear => WheelScrollOwner::TraySearch,
+                _ => WheelScrollOwner::TrayContent,
             }
         } else if self.workers.mixer.is_some() {
             WheelScrollOwner::Mixer

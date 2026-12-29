@@ -2702,10 +2702,14 @@ impl Panel<'_> {
         let rim = tint([44; 3], self.accent, glow);
         let fill = tint([19; 3], [30, 31, 36], glow * 0.65);
         let field = [x, y, available, 28.0];
-        self.canvas.group(field, |canvas| {
-            canvas.fill(field, 14.0, rim);
-            canvas.fill([x + 1.0, y + 1.0, available - 2.0, 26.0], 13.0, fill);
-        });
+        if self.liquid_glass {
+            self.canvas.glass_outline(field, 14., rim);
+        } else {
+            self.canvas.group(field, |canvas| {
+                canvas.fill(field, 14.0, rim);
+                canvas.fill([x + 1.0, y + 1.0, available - 2.0, 26.0], 13.0, fill);
+            });
+        }
         self.hits.push(([x, y, available, 28.0], Hit::Search));
         self.symbol(
             16,
@@ -3215,13 +3219,18 @@ impl Panel<'_> {
             self.canvas.fill(pill, 13.0, bg);
             (ink, sym, cnt)
         } else {
-            self.canvas
-                .fill(pill, 13.0, tint([41, 41, 45], WHITE, 96.0 / 255.0));
-            self.canvas.fill(
-                [pill[0] + 1.0, pill[1] + 1.0, pill[2] - 2.0, pill[3] - 2.0],
-                12.0,
-                [41, 41, 45],
-            );
+            if self.liquid_glass {
+                self.canvas.control_fill(pill, 13., [41, 41, 45], true);
+                self.canvas.glass_box(pill, 13., (0., 96. / 255.));
+            } else {
+                self.canvas
+                    .fill(pill, 13.0, tint([41, 41, 45], WHITE, 96.0 / 255.0));
+                self.canvas.fill(
+                    [pill[0] + 1.0, pill[1] + 1.0, pill[2] - 2.0, pill[3] - 2.0],
+                    12.0,
+                    [41, 41, 45],
+                );
+            }
             (WHITE, WHITE, [190; 3])
         };
         self.symbol(icon, (x + 18.5, y), (13.0 * scale, sym));
@@ -3269,6 +3278,13 @@ impl Panel<'_> {
     }
 
     fn chip_surface(&mut self, pill: Rect, fill: Color, hover: f64) {
+        if self.liquid_glass {
+            self.canvas.control_fill(pill, 13., fill, true);
+            if hover > 0.001 {
+                self.canvas.glass_box(pill, 13., (0., 24. / 255. * hover));
+            }
+            return;
+        }
         if hover > 0.001 {
             let rim = tint(fill, WHITE, 24.0 / 255.0 * hover);
             self.canvas.fill(pill, 13.0, rim);
@@ -4567,9 +4583,13 @@ impl Panel<'_> {
         (text, hint_key): (&str, &str),
         hit: Option<Hit>,
     ) -> Result<()> {
-        self.canvas.fill(rect, 8.0, [76; 3]);
-        let fill_box = [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 2.0, rect[3] - 2.0];
-        self.canvas.fill(fill_box, 7.0, [42; 3]);
+        if self.liquid_glass {
+            self.canvas.glass_outline(rect, 8., [76; 3]);
+        } else {
+            self.canvas.fill(rect, 8.0, [76; 3]);
+            let fill_box = [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 2.0, rect[3] - 2.0];
+            self.canvas.fill(fill_box, 7.0, [42; 3]);
+        }
         let inner = [rect[0] + 10.0, rect[1], rect[2] - 20.0, rect[3]];
         let show_hint =
             text.is_empty() && (hit.is_none() || self.tray.modal_field.preedit.is_empty());
@@ -5080,8 +5100,12 @@ impl Panel<'_> {
             } else {
                 [66; 3]
             };
-            self.canvas
-                .fill([area[0], area[1] + drift_y, area[2], area[3]], 7.0, fill);
+            self.canvas.control_fill(
+                [area[0], area[1] + drift_y, area[2], area[3]],
+                7.0,
+                fill,
+                self.liquid_glass,
+            );
         }
         let pose = self.tray.control_pose(hit);
         let ink = menu_row_ink(hit, hovered, pose.hover);
@@ -5176,7 +5200,7 @@ impl Panel<'_> {
     ) -> Result<()> {
         let hit = Hit::Assign(id.to_owned());
         if interactive && fallback_hover && hit == self.tray.hover {
-            self.canvas.fill(area, 6.0, [66; 3]);
+            self.canvas.neutral_fill(area, 6.0, 66, self.liquid_glass);
         }
         let pose = self.tray.control_pose(&hit);
         let saved = self.canvas.target.opacity;

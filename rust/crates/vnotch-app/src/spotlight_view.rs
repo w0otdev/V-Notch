@@ -763,7 +763,13 @@ impl Frame<'_> {
             let hover = model.header_hover.value(self.now);
             let press = model.header_press.value(self.now);
             let style = (11., [208, 208, 216], hover, press);
-            right -= draw_badge_state(&mut self.surface, &badge, (right, 33.), style)?;
+            right -= draw_badge_state(
+                &mut self.surface,
+                &badge,
+                (right, 33.),
+                style,
+                model.liquid_glass(),
+            )?;
             self.surface.target.opacity = pose.content;
         }
         self.draw_mode_icon((720. - 30.5, 33.), self.mode_icon_size())?;
@@ -1012,7 +1018,8 @@ impl Frame<'_> {
             self.surface.target.opacity *= reveal(progress(t, 220.));
             self.surface.target.origin.1 -= 8. * (1. - reveal(progress(t, 250.)));
         }
-        self.surface.fill([1., 65., 718., 1.], 0., [20; 3]);
+        self.surface
+            .control_fill([1., 65., 718., 1.], 0., [20; 3], model.liquid_glass());
         self.surface.target.clip.top = pixel_bound(((SHELL_TOP + 72.) * scale).round());
         if model.ai {
             self.draw_chat()?;
@@ -1153,8 +1160,9 @@ fn draw_badge(
     text: &str,
     (right, cy): (f64, f64),
     (size, color): (f32, Color),
+    glass: bool,
 ) -> Result<f64> {
-    draw_badge_state(c, text, (right, cy), (size, color, 0., 0.))
+    draw_badge_state(c, text, (right, cy), (size, color, 0., 0.), glass)
 }
 
 fn draw_badge_state(
@@ -1162,6 +1170,7 @@ fn draw_badge_state(
     text: &str,
     (right, cy): (f64, f64),
     (size, color, hover, press): (f32, Color, f64, f64),
+    glass: bool,
 ) -> Result<f64> {
     let width = canvas.font.label(text, size)?.advance / canvas.target.scale + 20.;
     let height = 9. + f64::from(size) * 1.2;
@@ -1172,8 +1181,12 @@ fn draw_badge_state(
     let [x, y, w, bh] = rect;
     let border = tint([60, 60, 70], [98, 102, 114], hover.max(press).clamp(0., 1.));
     let fill = tint(tint([34, 34, 40], [48, 51, 60], hover), [58, 62, 72], press);
-    canvas.fill(rect, 6., border);
-    canvas.fill([x + 1., y + 1., w - 2., bh - 2.], 5., fill);
+    if glass {
+        canvas.glass_control(rect, 6., fill, border);
+    } else {
+        canvas.fill(rect, 6., border);
+        canvas.fill([x + 1., y + 1., w - 2., bh - 2.], 5., fill);
+    }
     if hover > 0.001 || press > 0.001 {
         draw_rim(canvas, rect, 6., (WHITE, 0.55 * hover.max(press)));
     }
@@ -1186,7 +1199,8 @@ impl Frame<'_> {
     fn scrollbar(&mut self, viewport: f64, extent: f64) {
         let track = [705.5, 74., 4., (viewport - 4.).max(0.)];
         let thumb = scrollbar_thumb(track, self.model.search.scroll, viewport, extent);
-        self.surface.fill(thumb, 2., [58; 3]);
+        self.surface
+            .control_fill(thumb, 2., [58; 3], self.model.liquid_glass());
     }
 
     fn draw_snapshot_rows(&mut self, snap: &CollapseSnapshot, viewport: f64) -> Result<()> {
@@ -1209,6 +1223,7 @@ impl Frame<'_> {
                     &text,
                     (row_width - 6., y),
                     (10., [153; 3]),
+                    self.model.liquid_glass(),
                 )?;
             }
         }
@@ -1245,6 +1260,7 @@ impl Frame<'_> {
                     &text,
                     (row_width - 6., y),
                     (10., [153; 3]),
+                    self.model.liquid_glass(),
                 )?;
             }
         }
@@ -1260,11 +1276,18 @@ impl Frame<'_> {
         let old = surface.target.opacity;
         surface.target.opacity = old * opacity;
         let pill = [8., top, row_width, 54.];
-        surface.fill(
-            pill,
-            8.,
-            accent.map(|v| u8::try_from((u16::from(v) * 30 + 127) / 255).unwrap_or_default()),
-        );
+        if self.model.liquid_glass() {
+            let opacity = surface.target.opacity;
+            surface.target.opacity *= 30. / 255.;
+            surface.fill(pill, 8., accent);
+            surface.target.opacity = opacity;
+        } else {
+            surface.fill(
+                pill,
+                8.,
+                accent.map(|v| u8::try_from((u16::from(v) * 30 + 127) / 255).unwrap_or_default()),
+            );
+        }
         draw_clipped_bar(surface, (pill, 8.), ([8., top + 4., 3., 46.], 1.5), accent);
         surface.target.opacity = old;
     }
@@ -1538,7 +1561,7 @@ impl Frame<'_> {
             let old = surface.target.opacity;
             let bg = tint([41, 44, 51], [54, 58, 67], bp);
             surface.target.opacity = old * bh.max(bp);
-            surface.fill(rect, 8., bg);
+            surface.control_fill(rect, 8., bg, self.model.liquid_glass());
             surface.target.opacity = old;
             draw_rim(surface, rect, 8., (WHITE, 0.45 * bh.max(bp)));
         }
@@ -1570,7 +1593,12 @@ impl Frame<'_> {
             surface.menu_text(&sub, (91., 103., 550.), (11., [153; 3]))?;
         }
         surface.label("← Esc", (686., 94.), (11., [153; 3]))?;
-        surface.fill([15., 118., 690., 1.], 0., [20; 3]);
+        surface.control_fill(
+            [15., 118., 690., 1.],
+            0.,
+            [20; 3],
+            self.model.liquid_glass(),
+        );
         Ok(())
     }
 
@@ -1579,11 +1607,18 @@ impl Frame<'_> {
         let accent = self.accent;
         let top = ACTION_TOP + 1. + self.model.action_position(self.now);
         let pill = [10., top, 700., ACTION_ROW - 2.];
-        surface.fill(
-            pill,
-            8.,
-            accent.map(|v| u8::try_from((u16::from(v) * 30 + 127) / 255).unwrap_or_default()),
-        );
+        if self.model.liquid_glass() {
+            let opacity = surface.target.opacity;
+            surface.target.opacity *= 30. / 255.;
+            surface.fill(pill, 8., accent);
+            surface.target.opacity = opacity;
+        } else {
+            surface.fill(
+                pill,
+                8.,
+                accent.map(|v| u8::try_from((u16::from(v) * 30 + 127) / 255).unwrap_or_default()),
+            );
+        }
         draw_clipped_bar(
             surface,
             (pill, 8.),

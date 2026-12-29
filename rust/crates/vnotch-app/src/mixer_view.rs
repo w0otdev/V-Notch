@@ -348,8 +348,12 @@ impl Panel<'_> {
         let width = SLIDER_WIDTH * sx;
         let fill_w = fill * sx;
         self.mute_button(row, y);
-        self.canvas
-            .fill([left, y - radius, width, radius * 2.0], radius, TRACK);
+        self.canvas.neutral_fill(
+            [left, y - radius, width, radius * 2.0],
+            radius,
+            TRACK[0],
+            self.mixer.is_liquid_glass(),
+        );
         let accent = self.mixer.accent_color();
         self.canvas
             .fill([left, y - radius, fill_w, radius * 2.0], radius, accent);
@@ -396,16 +400,7 @@ impl Panel<'_> {
         let left = 588.0 - w * 0.5;
         let top = y - h * 0.5;
         let border = blend_rgb([38; 3], [64; 3], hover);
-        if matches!(row, Row::App(_)) {
-            let rim_alpha = f64::from(border[0]) / 255.0;
-            self.canvas
-                .glass_box([left, top, w, h], 6.0, (0.0, rim_alpha));
-        } else {
-            let fill = blend_rgb([0; 3], [31; 3], hover);
-            self.canvas.fill([left, top, w, h], 6.0, border);
-            self.canvas
-                .fill([left + 1.0, top + 1.0, w - 2.0, h - 2.0], 5.0, fill);
-        }
+        self.canvas.glass_outline([left, top, w, h], 6.0, border);
         let (icon, fallback) = match row {
             Row::Output => (0, &self.labels.speakers),
             Row::Input => (1, &self.labels.microphone),
@@ -432,16 +427,26 @@ impl Panel<'_> {
     fn menu(&mut self, menu: Menu) -> Result<()> {
         let top = menu.top(self.now);
         self.canvas.target.opacity *= menu.fade(self.now);
-        self.canvas
-            .fill([488.0, top, 200.0, menu.height], 9.0, [60; 3]);
-        self.canvas
-            .fill([489.0, top + 1.0, 198.0, menu.height - 2.0], 8.0, [28; 3]);
+        let glass = self.mixer.is_liquid_glass();
+        if glass {
+            self.canvas.glass_box(
+                [488., top, 200., menu.height],
+                9.,
+                (1. - 28. / 255., 60. / 255.),
+            );
+        } else {
+            self.canvas
+                .fill([488.0, top, 200.0, menu.height], 9.0, [60; 3]);
+            self.canvas
+                .fill([489.0, top + 1.0, 198.0, menu.height - 2.0], 8.0, [28; 3]);
+        }
         self.clip_y(top + 5.0, top + menu.height - 5.0);
         if let Some(hy) = self.mixer.menu_highlight_y(self.now) {
-            self.canvas.fill(
+            self.canvas.neutral_fill(
                 [493.0, hy - MENU_ITEM / 2.0, 190.0, MENU_ITEM],
                 5.0,
-                [54; 3],
+                54,
+                glass,
             );
         }
         for (index, device) in self.mixer.devices(menu.row).iter().enumerate() {
@@ -450,8 +455,12 @@ impl Panel<'_> {
                 continue;
             }
             if device.is_default {
-                self.canvas
-                    .fill([493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM], 5.0, [54; 3]);
+                self.canvas.neutral_fill(
+                    [493.0, y - MENU_ITEM / 2.0, 190.0, MENU_ITEM],
+                    5.0,
+                    54,
+                    glass,
+                );
                 self.canvas.label("✓", (506.0, y), (12.0, WHITE))?;
             }
             self.canvas
@@ -567,8 +576,10 @@ mod tests {
                 opacity,
             };
             view.draw(target, &mixer, 500.0)?;
-            assert_ne!(*image.get_pixel(488, 207), backdrop);
-            assert_eq!(*image.get_pixel(493, 207), backdrop);
+            for y in [85, 127, 207] {
+                assert_ne!(*image.get_pixel(488, y), backdrop);
+                assert_eq!(*image.get_pixel(493, y), backdrop);
+            }
         }
         Ok(())
     }

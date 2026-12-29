@@ -285,9 +285,8 @@ impl SpotifyCanvasHost {
         req: &SpotifyCanvasFetchRequestJson,
         token: &str,
     ) -> Option<String> {
-        let bytes = self
-            .find_tracks(client, &req.title, &req.artist, token)
-            .await?;
+        let query = track_search_query(&req.title, &req.artist);
+        let bytes = self.find_tracks(client, &query, token).await?;
         let sel = catalog_select(
             &bytes,
             CatalogKind::SpotifyPathfinderId,
@@ -303,24 +302,16 @@ impl SpotifyCanvasHost {
         (!sel.text.is_empty()).then_some(sel.text)
     }
 
-    async fn find_tracks(
-        &self,
-        client: &Client,
-        title: &str,
-        artist: &str,
-        token: &str,
-    ) -> Option<Vec<u8>> {
+    async fn find_tracks(&self, client: &Client, query: &str, token: &str) -> Option<Vec<u8>> {
         let mut hash = self.tokens.lock().await.find_tracks_hash.clone();
-        let (bytes, rejected) = query_find_tracks(client, title, artist, token, &hash).await;
+        let (bytes, rejected) = query_find_tracks(client, query, token, &hash).await;
         let not_found = bytes
             .as_deref()
             .is_some_and(contains_persisted_query_not_found);
         if rejected || not_found {
             if let Some(new_hash) = self.refresh_query_hash(client, &hash).await {
                 hash = new_hash;
-                query_find_tracks(client, title, artist, token, &hash)
-                    .await
-                    .0
+                query_find_tracks(client, query, token, &hash).await.0
             } else {
                 bytes
             }
@@ -548,19 +539,22 @@ pub(super) async fn find_artwork_tracks(
     static LOOKUP: std::sync::LazyLock<SpotifyCanvasHost> =
         std::sync::LazyLock::new(|| SpotifyCanvasHost::new(0, ""));
     let token = LOOKUP.resolve_access_token(client).await?;
-    LOOKUP.find_tracks(client, title, artist, &token).await
+    let query = track_search_query(title, artist);
+    LOOKUP.find_tracks(client, &query, &token).await
+}
+
+fn track_search_query(title: &str, artist: &str) -> String {
+    format!("{} {}", title.trim(), artist.trim())
 }
 
 async fn query_find_tracks(
     client: &Client,
-    title: &str,
-    artist: &str,
+    query: &str,
     token: &str,
     hash: &str,
 ) -> (Option<Vec<u8>>, bool) {
-    let q = format!("{} {}", title.trim(), artist.trim());
     let payload = serde_json::json!({
-        "variables": { "query": q.trim(), "limit": 5, "offset": 0 },
+        "variables": { "query": query.trim(), "limit": 5, "offset": 0 },
         "operationName": "findTracks",
         "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } }
     });

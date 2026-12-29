@@ -104,21 +104,8 @@ fn resolve_online_artwork(
         return String::new();
     };
     if platform == MediaPlatform::Spotify {
-        let artist = req.artist.trim();
-        if artist.is_empty() {
-            return String::new();
-        }
-        return rt.block_on(async {
-            tokio::time::timeout(
-                OEMBED_TIMEOUT,
-                super::spotify_canvas::find_artwork_tracks(client, title, artist),
-            )
-            .await
-            .ok()
-            .flatten()
-            .and_then(|bytes| spotify_cover(&bytes, req))
-            .unwrap_or_default()
-        });
+        let artwork = rt.block_on(resolve_spotify_artwork(client, title, req));
+        return artwork.unwrap_or_default();
     }
     if platform == MediaPlatform::YouTubeMusic && !req.artist.trim().is_empty() {
         let meta = LyricsLookupMeta {
@@ -145,6 +132,24 @@ fn resolve_online_artwork(
         browser_sc.as_deref(),
     ))
     .unwrap_or_default()
+}
+
+async fn resolve_spotify_artwork(
+    client: &Client,
+    title: &str,
+    req: &ArtworkResolveRequest,
+) -> Option<String> {
+    let artist = req.artist.trim();
+    if artist.is_empty() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(
+        OEMBED_TIMEOUT,
+        super::spotify_canvas::find_artwork_tracks(client, title, artist),
+    )
+    .await
+    .ok()??;
+    spotify_cover(&bytes, req)
 }
 
 fn spotify_cover(bytes: &[u8], req: &ArtworkResolveRequest) -> Option<String> {
