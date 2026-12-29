@@ -1184,7 +1184,7 @@ impl Ui<'_> {
 
     fn model_actions(&mut self, mut y: f64, custom: bool) -> Result<f64> {
         let job = self.editor.model.operation;
-        let installed = custom || self.editor.model.installed;
+        let installed = self.editor.model.installed;
         let active_job = job.is_some_and(|op| op != Operation::Check);
         let downloading = job == Some(Operation::Download);
         if active_job {
@@ -1200,6 +1200,9 @@ impl Ui<'_> {
             };
             let caption = self.locale.get(cap_key);
             y += self.draw_model_progress_card(y, &caption)?;
+        } else if job == Some(Operation::Check) {
+            let status = self.locale.get("translation.verifying");
+            y += self.wrap_value(&status, 282.0, y, 523.2, 12.0, 18.0)? + 18.0;
         } else if installed && self.editor.model.status.is_none() {
             y += self.draw_model_ready_card(y)?;
         } else {
@@ -1241,12 +1244,12 @@ impl Ui<'_> {
             (
                 "translation.remove",
                 Action::Model(Operation::Remove),
-                job.is_none() && installed,
+                job.is_none() && (installed || custom),
                 123.0,
             ),
         ] {
             let primary = matches!(action, Action::Model(Operation::Download));
-            if primary && installed || custom && matches!(action, Action::ModelSource) {
+            if primary && (installed || custom) || custom && matches!(action, Action::ModelSource) {
                 continue;
             }
             let label = self.locale.get(key);

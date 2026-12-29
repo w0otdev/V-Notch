@@ -3,7 +3,7 @@ use super::{Surface, tray_win32};
 use crate::{
     Result,
     translation_models::{
-        backend::{Answer, Backend, Input, Update, options},
+        backend::{Answer, Backend, Input, Unload, Update, options},
         view::{Hit, Mode, Panel, Pose, View, choices, dropdown_rows},
     },
 };
@@ -396,11 +396,11 @@ impl Translation {
         super::apply_visibility(self.hwnd, enabled);
     }
 
-    pub(super) fn unload_model(&mut self) {
+    pub(super) fn unload_model(&mut self) -> Unload {
         self.active = None;
-        self.backend.unload_and_wait(Duration::from_millis(500));
         self.idle.used = false;
         self.stop_idle_release();
+        self.backend.request_unload()
     }
     #[expect(
         clippy::too_many_lines,
@@ -969,6 +969,9 @@ impl Translation {
         self.exit = None;
         self.track.reset();
         apply_cursor(0);
+        // Release the dispatch worker immediately when no model is pinned, while keeping
+        // any active LLM engine warm until its configured idle timeout expires.
+        self.backend.release_idle();
         vnotch_rust::sys::memory::trim_working_set_debounced();
     }
 
@@ -1599,6 +1602,7 @@ impl Translation {
             let (tx, rx) = crossbeam_channel::bounded(1);
             std::thread::Builder::new()
                 .name("translation-replace".into())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     let _ = tx.send(reader.request_replace(id, output).unwrap_or(false));
                 })?;

@@ -1357,12 +1357,7 @@ impl TranslationCards {
     fn sync(&mut self, editor: &Editor, reduced: bool) {
         let job = editor.model.operation;
         let prog_on = job.is_some_and(|op| op != crate::translation_models::Operation::Check);
-        let ready_on = !prog_on
-            && (editor.model.installed
-                || editor
-                    .model
-                    .custom
-                    .contains_key(&editor.data.translation_model_id));
+        let ready_on = !prog_on && editor.model.installed;
         let pct = f64::from(editor.model.percent);
         self.set(
             Self::PULSING,

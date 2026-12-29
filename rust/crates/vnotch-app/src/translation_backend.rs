@@ -82,7 +82,7 @@ mod tests {
         assert!(
             matches!(terminal(Input::text("15 USD"),&data)?, Update::Done(a) if a.conversion.as_ref().is_some_and(|p|p.target=="USD" && p.rate.is_none()))
         );
-        worker.unload_and_wait(Duration::from_secs(1));
+        worker.request_unload().wait(Duration::from_secs(1))?;
         data.enable_currency_conversion = false;
         assert!(worker.prepare(&data, true).is_err());
         assert!(
@@ -138,10 +138,16 @@ mod tests {
         assert_eq!(result.0, id);
         worker.release_idle();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !worker.take_idle_released() {
+        while !worker.take_idle_released() || worker.is_worker_started() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(!worker.is_worker_started());
+        // A subsequent submit transparently restarts the lazy dispatch worker.
+        let id2 = worker.submit(&NotchSettings::default(), Input::text("🌍"))?;
+        assert!(worker.is_worker_started());
+        let result2 = worker.events.recv_timeout(Duration::from_secs(3))?;
+        assert_eq!(result2.0, id2);
         Ok(())
     }
 
@@ -183,6 +189,21 @@ mod tests {
     }
 
     #[test]
+    fn removal_requires_acknowledgement_and_excludes_new_work() -> Result<()> {
+        let worker = Backend::new(std::env::temp_dir())?;
+        // Simulate a dispatch thread still inside a native call.
+        worker.worker_started.store(true, Ordering::Release);
+        let pending = worker.request_unload();
+        assert!(pending.wait(Duration::ZERO).is_err());
+        worker.unload_completed.store(1, Ordering::Release);
+        pending.wait(Duration::ZERO)?;
+        assert!(worker.prepare(&NotchSettings::default(), false).is_err());
+        drop(pending);
+        worker.worker_started.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    #[test]
     fn vulkan_runtime_dir_targets_writable_profile_subdir_and_unload_waits() -> Result<()> {
         let profile = std::env::temp_dir().join(format!("VNotch-VkDir-{}", std::process::id()));
         assert_eq!(
@@ -190,11 +211,11 @@ mod tests {
             profile.join("runtime").join("vulkan")
         );
         let worker = Backend::new(profile)?;
-        worker.unload_and_wait(Duration::from_millis(100));
+        worker.request_unload().wait(Duration::from_millis(100))?;
         let id = worker.submit(&NotchSettings::default(), Input::text("🌍"))?;
         let (job, _) = worker.events.recv_timeout(Duration::from_secs(3))?;
         assert_eq!(job, id);
-        worker.unload_and_wait(Duration::from_secs(2));
+        worker.request_unload().wait(Duration::from_secs(2))?;
         assert!(worker.take_idle_released());
         Ok(())
     }
@@ -355,6 +376,28 @@ impl Work {
     }
 }
 
+const IDLE_WORKER_EXIT: Duration = Duration::from_secs(2);
+
+/// Held through the filesystem operation so a new inference cannot reopen the model.
+pub struct Unload {
+    target: u64,
+    completed: Arc<AtomicU64>,
+    _reservation: Arc<()>,
+}
+
+impl Unload {
+    pub(super) fn wait(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while self.completed.load(Ordering::Acquire) < self.target {
+            if Instant::now() >= deadline {
+                return Err(vnotch_core::VnCoreError::TimedOut("model unload").into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
 pub struct Backend {
     profile: PathBuf,
     queue: Sender<Option<Work>>,
@@ -362,10 +405,11 @@ pub struct Backend {
     current: Arc<AtomicU64>,
     unload_requested: Arc<AtomicU64>,
     unload_completed: Arc<AtomicU64>,
+    unload_reservation: Arc<()>,
     idle_requested: Arc<std::sync::atomic::AtomicBool>,
     idle_released: Arc<std::sync::atomic::AtomicBool>,
-    worker_started: std::sync::atomic::AtomicBool,
-    worker_lock: parking_lot::Mutex<()>,
+    worker_started: Arc<std::sync::atomic::AtomicBool>,
+    worker_lock: Arc<parking_lot::Mutex<()>>,
     tx: Sender<(u64, Update)>,
     pub events: Receiver<(u64, Update)>,
 }
@@ -375,27 +419,101 @@ struct DispatchFlags {
     reset_done: Arc<AtomicU64>,
     idle: Arc<std::sync::atomic::AtomicBool>,
     released: Arc<std::sync::atomic::AtomicBool>,
+    started: Arc<std::sync::atomic::AtomicBool>,
+    lock: Arc<parking_lot::Mutex<()>>,
+}
+
+enum DispatchCommand {
+    Control,
+    Work(Box<Work>),
 }
 
 impl Backend {
+    fn try_exit_idle(
+        rx: &Receiver<Option<Work>>,
+        session: &Session,
+        flags: &DispatchFlags,
+        reset_seen: u64,
+    ) -> bool {
+        if session.engine.is_some() {
+            return false;
+        }
+        let _guard = flags.lock.lock();
+        if rx.is_empty()
+            && !flags.idle.load(Ordering::Acquire)
+            && flags.reset.load(Ordering::Acquire) == reset_seen
+        {
+            flags.started.store(false, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    fn recv_command(
+        rx: &Receiver<Option<Work>>,
+        session: &Session,
+        flags: &DispatchFlags,
+        reset_seen: u64,
+    ) -> Option<DispatchCommand> {
+        let wrap = |cmd: Option<Work>| {
+            cmd.map_or(DispatchCommand::Control, |work| {
+                DispatchCommand::Work(Box::new(work))
+            })
+        };
+        if session.engine.is_some() {
+            return rx.recv().ok().map(wrap);
+        }
+        loop {
+            match rx.recv_timeout(IDLE_WORKER_EXIT) {
+                Ok(cmd) => return Some(wrap(cmd)),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    if Self::try_exit_idle(rx, session, flags, reset_seen) {
+                        return None;
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
+    fn apply_control_flags(
+        session: &mut Session,
+        flags: &DispatchFlags,
+        reset_seen: &mut u64,
+    ) -> bool {
+        let mut released_now = false;
+        let target_reset = flags.reset.load(Ordering::Acquire);
+        if target_reset != *reset_seen {
+            *session = Session::default();
+            *reset_seen = target_reset;
+            flags.reset_done.store(target_reset, Ordering::Release);
+            flags.released.store(true, Ordering::Release);
+            released_now = true;
+        }
+        if flags.idle.swap(false, Ordering::AcqRel) && session.release_idle() {
+            flags.released.store(true, Ordering::Release);
+            released_now = true;
+        }
+        released_now
+    }
+
     fn run_dispatch(rx: &Receiver<Option<Work>>, profile: &Path, flags: &DispatchFlags) {
         let mut session = Session::default();
-        let mut reset_seen = 0_u64;
-        while let Ok(command) = rx.recv() {
+        let mut reset_seen = flags.reset_done.load(Ordering::Acquire);
+        while let Some(command) = Self::recv_command(rx, &session, flags, reset_seen) {
             // A newer submit may replace the wake-up in the single pending slot.
-            let target_reset = flags.reset.load(Ordering::Acquire);
-            if target_reset != reset_seen {
-                session = Session::default();
-                reset_seen = target_reset;
-                flags.reset_done.store(target_reset, Ordering::Release);
-                flags.released.store(true, Ordering::Release);
+            let released_now = Self::apply_control_flags(&mut session, flags, &mut reset_seen);
+            match command {
+                DispatchCommand::Work(work) => Self::process(&mut session, profile, &work),
+                DispatchCommand::Control
+                    if released_now && Self::try_exit_idle(rx, &session, flags, reset_seen) =>
+                {
+                    return;
+                }
+                DispatchCommand::Control => {}
             }
-            if flags.idle.swap(false, Ordering::AcqRel) && session.release_idle() {
-                flags.released.store(true, Ordering::Release);
-            }
-            let Some(work) = command else { continue };
-            Self::process(&mut session, profile, &work);
         }
+        // try_exit_idle already handed ownership to a possible new dispatcher.
     }
 
     fn process(session: &mut Session, profile: &Path, work: &Work) {
@@ -442,10 +560,11 @@ impl Backend {
             current: Arc::new(AtomicU64::new(0)),
             unload_requested: Arc::new(AtomicU64::new(0)),
             unload_completed: Arc::new(AtomicU64::new(0)),
+            unload_reservation: Arc::new(()),
             idle_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             idle_released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            worker_started: std::sync::atomic::AtomicBool::new(false),
-            worker_lock: parking_lot::Mutex::new(()),
+            worker_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            worker_lock: Arc::new(parking_lot::Mutex::new(())),
             tx,
             events,
         })
@@ -456,11 +575,7 @@ impl Backend {
         self.worker_started.load(Ordering::Acquire)
     }
 
-    fn ensure_worker(&self) -> Result<()> {
-        if self.worker_started.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _guard = self.worker_lock.lock();
+    fn ensure_worker_locked(&self) -> Result<()> {
         if self.worker_started.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -471,10 +586,12 @@ impl Backend {
             reset_done: self.unload_completed.clone(),
             idle: self.idle_requested.clone(),
             released: self.idle_released.clone(),
+            started: self.worker_started.clone(),
+            lock: self.worker_lock.clone(),
         };
         std::thread::Builder::new()
             .name("translation-dispatch".into())
-            .stack_size(1024 * 1024)
+            .stack_size(384 * 1024)
             .spawn(move || Self::run_dispatch(&rx, &profile, &flags))?;
         self.worker_started.store(true, Ordering::Release);
         Ok(())
@@ -482,33 +599,31 @@ impl Backend {
 
     pub fn cancel(&self) {
         self.current.fetch_add(1, Ordering::AcqRel);
-        let _ = self.pending.try_recv();
+        // A queued control wake must survive ordinary UI cancellation.
         while self.events.try_recv().is_ok() {}
     }
 
-    fn request_unload(&self) -> Option<u64> {
+    pub fn request_unload(&self) -> Unload {
+        let _guard = self.worker_lock.lock();
         self.cancel();
-        if !self.worker_started.load(Ordering::Acquire) {
-            self.idle_released.store(true, Ordering::Release);
-            return None;
-        }
-        let target = self.unload_requested.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.queue.try_send(None);
-        Some(target)
-    }
-
-    pub fn unload_and_wait(&self, timeout: Duration) {
-        let Some(target) = self.request_unload() else {
-            return;
-        };
-        let deadline = Instant::now() + timeout;
-        while self.unload_completed.load(Ordering::Acquire) < target && Instant::now() < deadline {
+        let target = if self.worker_started.load(Ordering::Acquire) {
+            let target = self.unload_requested.fetch_add(1, Ordering::AcqRel) + 1;
+            // An existing queued work item also wakes the dispatcher and observes reset.
             let _ = self.queue.try_send(None);
-            std::thread::sleep(Duration::from_millis(5));
+            target
+        } else {
+            self.idle_released.store(true, Ordering::Release);
+            self.unload_completed.load(Ordering::Acquire)
+        };
+        Unload {
+            target,
+            completed: self.unload_completed.clone(),
+            _reservation: self.unload_reservation.clone(),
         }
     }
 
     pub fn release_idle(&self) {
+        let _guard = self.worker_lock.lock();
         if !self.worker_started.load(Ordering::Acquire) {
             self.idle_released.store(true, Ordering::Release);
             return;
@@ -539,8 +654,13 @@ impl Backend {
         input: Input,
         preparation: Option<bool>,
     ) -> Result<u64> {
-        self.ensure_worker()?;
+        let _guard = self.worker_lock.lock();
+        if Arc::strong_count(&self.unload_reservation) > 1 {
+            return Err("translation.modelBusy".into());
+        }
+        self.ensure_worker_locked()?;
         self.cancel();
+        let _ = self.pending.try_recv();
         let id = self.current.load(Ordering::Acquire);
         let timeout = Duration::from_secs(u64::from(
             data.translation_timeout_seconds
