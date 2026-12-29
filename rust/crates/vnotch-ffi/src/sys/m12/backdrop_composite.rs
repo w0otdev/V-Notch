@@ -1,12 +1,11 @@
 //! Desktop wallpaper + per-window WGC/PrintWindow strip compositor (`BackdropComposite.cpp`).
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::cell::OnceCell;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex};
 use vnotch_core::glass::{
     BlendRectRequest, StripTtlInput, blend_premultiplied_hit, choose_strip_ttl_ms,
     inspect_layer_hit,
@@ -21,7 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
+    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
@@ -34,9 +33,6 @@ use super::backdrop_layers::{
     is_unredirected_tool_overlay,
 };
 use super::window_backdrop::{DEBUG_INFO, WindowCaptureCache};
-use crate::sys::m04::win32_misc::{
-    cancel_waitable_timer, create_high_res_timer, set_waitable_timer, wait_for_any_of_two,
-};
 
 const PW_RENDERFULLCONTENT: u32 = 2;
 const MISMATCH_THRESHOLD: i32 = 40;
@@ -201,31 +197,10 @@ struct AsyncRefreshResult {
 
 struct AsyncRefresh {
     done: AtomicBool,
-    completed: Condvar,
     result: Mutex<Option<AsyncRefreshResult>>,
 }
 
-// One request per HWND, including work whose cache entry was evicted.
-static PRINTING: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-
-struct PrintReservation(isize);
-
-impl PrintReservation {
-    fn take(hwnd: isize) -> Option<Self> {
-        let mut busy = PRINTING.lock();
-        if busy.len() >= MAX_WINDOWS || busy.contains(&hwnd) {
-            return None;
-        }
-        busy.push(hwnd);
-        Some(Self(hwnd))
-    }
-}
-
-impl Drop for PrintReservation {
-    fn drop(&mut self) {
-        PRINTING.lock().retain(|hwnd| *hwnd != self.0);
-    }
-}
+static PENDING_LEGACY_REFRESHES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Default)]
 enum PrintedOutcome {
@@ -287,7 +262,7 @@ struct Scratch {
     printed_layers: Vec<PrintedLayer>,
     live_windows: Vec<LiveWindow>,
     enum_state: Option<LayerEnumState>,
-    print_deadline: Option<Instant>,
+    async_legacy_refresh: bool,
 }
 
 #[derive(Default)]
@@ -312,7 +287,6 @@ impl StripSlot {
     const QUEUED: u8 = 1 << 2;
     const IN_FLIGHT: u8 = 1 << 3;
     const LIVE: u8 = 1 << 4;
-    const REFRESH_FAILED: u8 = 1 << 5;
 
     const fn has(&self, flag: u8) -> bool {
         (self.flags & flag) != 0
@@ -334,59 +308,6 @@ impl StripSlot {
     }
 }
 
-struct SlotWaiter {
-    event: isize,
-    timer: isize,
-}
-
-impl SlotWaiter {
-    fn create() -> Option<Self> {
-        if cfg!(miri) {
-            return None;
-        }
-        // SAFETY: creates unnamed auto-reset Win32 event owned by this thread-local waiter.
-        let event = unsafe { CreateEventW(core::ptr::null(), FALSE, FALSE, core::ptr::null()) };
-        if event.is_null() {
-            return None;
-        }
-        let Ok(timer) = create_high_res_timer() else {
-            // SAFETY: closes event handle allocated above on timer failure.
-            unsafe {
-                let _ = CloseHandle(event);
-            }
-            return None;
-        };
-        Some(Self {
-            event: event as isize,
-            timer,
-        })
-    }
-}
-
-impl Drop for SlotWaiter {
-    fn drop(&mut self) {
-        if cfg!(miri) {
-            return;
-        }
-        if self.timer != 0 {
-            // SAFETY: closes owned high-res waitable timer on thread exit.
-            unsafe {
-                let _ = CloseHandle(self.timer as HANDLE);
-            }
-        }
-        if self.event != 0 {
-            // SAFETY: closes owned Win32 event handle on thread exit.
-            unsafe {
-                let _ = CloseHandle(self.event as HANDLE);
-            }
-        }
-    }
-}
-
-thread_local! {
-    static SLOT_WAITER: OnceCell<Option<SlotWaiter>> = const { OnceCell::new() };
-}
-
 struct SharedState {
     slots: [StripSlot; MAX_STRIPS],
     wake: isize,
@@ -394,7 +315,6 @@ struct SharedState {
     stopping: bool,
     global_seq: u64,
     worker: Option<std::thread::JoinHandle<()>>,
-    done_waiters: Vec<isize>,
 }
 
 impl Default for SharedState {
@@ -406,90 +326,6 @@ impl Default for SharedState {
             stopping: false,
             global_seq: 0,
             worker: None,
-            done_waiters: Vec::new(),
-        }
-    }
-}
-
-fn notify_done_waiters(eng: &CompositorEngine, shared: &SharedState) {
-    if !cfg!(miri) {
-        for &ev in &shared.done_waiters {
-            if ev != 0 {
-                // SAFETY: each waiter registers its live event while waiting and unregisters
-                // under `eng.lock` before returning.
-                unsafe {
-                    let _ = SetEvent(ev as HANDLE);
-                }
-            }
-        }
-    }
-    eng.done.notify_all();
-}
-
-fn wait_for_slot_done(
-    eng: &CompositorEngine,
-    shared: &mut MutexGuard<'_, SharedState>,
-    (idx, req_gen): (usize, u64),
-    timeout: Duration,
-) {
-    if shared.stopping || shared.slots[idx].completed_gen >= req_gen || timeout.is_zero() {
-        return;
-    }
-    let deadline = Instant::now() + timeout;
-    let handled = SLOT_WAITER.with(|cell| {
-        let Some(waiter) = cell.get_or_init(SlotWaiter::create).as_ref() else {
-            return false;
-        };
-        wait_slot_high_res(shared, waiter, (idx, req_gen), deadline);
-        true
-    });
-    if !handled {
-        let _ = eng.done.wait_while_for(
-            shared,
-            |s| !s.stopping && s.slots[idx].completed_gen < req_gen,
-            timeout,
-        );
-    }
-}
-
-fn wait_slot_high_res(
-    shared: &mut MutexGuard<'_, SharedState>,
-    waiter: &SlotWaiter,
-    (idx, req_gen): (usize, u64),
-    deadline: Instant,
-) {
-    loop {
-        if shared.stopping || shared.slots[idx].completed_gen >= req_gen {
-            return;
-        }
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            return;
-        };
-        let ticks = i64::try_from(rem.as_nanos().div_ceil(100))
-            .unwrap_or(1)
-            .max(1);
-        // SAFETY: `waiter.event` is owned by this thread and cleared before releasing `eng.lock`.
-        unsafe {
-            let _ = ResetEvent(waiter.event as HANDLE);
-        }
-        shared.done_waiters.push(waiter.event);
-        let armed = set_waitable_timer(waiter.timer, -ticks);
-        let guard_ms = u32::try_from(rem.as_millis().saturating_add(5)).unwrap_or(5);
-        let wait_res = MutexGuard::unlocked(shared, || {
-            if armed {
-                wait_for_any_of_two(waiter.event, waiter.timer, guard_ms)
-            } else {
-                Ok(258)
-            }
-        });
-        if let Some(pos) = shared.done_waiters.iter().position(|&e| e == waiter.event) {
-            shared.done_waiters.swap_remove(pos);
-        }
-        if armed && matches!(wait_res, Ok(0)) {
-            let _ = cancel_waitable_timer(waiter.timer);
-        }
-        if !armed || matches!(wait_res, Ok(1 | 258) | Err(_)) {
-            return;
         }
     }
 }
@@ -519,36 +355,8 @@ fn engine() -> &'static CompositorEngine {
 pub fn composite_frame(
     rect_xywh: (i32, i32, i32, i32),
     dest: &mut [u32],
-    publication: Option<&mut u64>,
-    wait_ms: i32,
-) -> Option<bool> {
-    request_frame(rect_xywh, dest, publication, wait_ms, None)
-}
-
-/// Poll at the native worker cadence. Pass `reuse_crop` only when `dest` still
-/// contains the same rectangle and publication as the previous successful read.
-pub fn refresh_frame(
-    rect_xywh: (i32, i32, i32, i32),
-    dest: &mut [u32],
-    publication: &mut u64,
-    wait_ms: i32,
-    reuse_crop: bool,
-) -> Option<bool> {
-    request_frame(
-        rect_xywh,
-        dest,
-        Some(publication),
-        wait_ms,
-        Some(reuse_crop),
-    )
-}
-
-fn request_frame(
-    rect_xywh: (i32, i32, i32, i32),
-    dest: &mut [u32],
     mut publication: Option<&mut u64>,
     wait_ms: i32,
-    reuse_crop: Option<bool>,
 ) -> Option<bool> {
     if cfg!(miri) {
         return Some(false);
@@ -570,22 +378,6 @@ fn request_frame(
     let now_ms = eng.now_steady_ms();
     let minimum = allocate_min_publication(&mut shared, publication.as_deref_mut());
     if let Some(slot_idx) = newest_covering_slot(&shared.slots, mon, area, minimum) {
-        if let Some(reuse) = reuse_crop {
-            // Window motion can change the crop without a WGC FrameArrived event.
-            // Queue the next composition while consuming the latest completed one.
-            queue_stale_slot(&mut shared, slot_idx, tight, now_ms, true);
-            let slot = &shared.slots[slot_idx];
-            if slot.has(StripSlot::REFRESH_FAILED) {
-                return Some(false);
-            }
-            if !reuse || slot.publication != minimum {
-                copy_slot_crop(slot, area, dest);
-                if let Some(id) = publication {
-                    *id = slot.publication;
-                }
-            }
-            return Some(true);
-        }
         return Some(serve_cached_slot(
             (eng, &mut shared),
             slot_idx,
@@ -630,7 +422,11 @@ fn wait_and_read_slot(
     } else {
         Duration::from_millis(15)
     };
-    wait_for_slot_done(eng, shared, (idx, req_gen), timeout);
+    let _ = eng.done.wait_while_for(
+        shared,
+        |s| !s.stopping && s.slots[idx].completed_gen < req_gen,
+        timeout,
+    );
     if let Some(slot_idx) = newest_covering_slot(&shared.slots, mon, area, minimum) {
         copy_slot_crop(&shared.slots[slot_idx], area, dest);
         if let Some(pub_ref) = publication {
@@ -641,52 +437,44 @@ fn wait_and_read_slot(
     false
 }
 
-/// Stops the worker. Its own exit guard releases the event after WGC shuts down.
+/// Signals and joins the compositor background worker cleanly (`vn_backdrop_shutdown`).
 pub fn shutdown() {
-    shutdown_if(|| true);
-}
-
-/// Recheck ownership under the same lock that admits new frames.
-pub fn shutdown_if(unused: impl FnOnce() -> bool) {
     let eng = engine();
-    let mut shared = eng.lock.lock();
-    if !shared.worker_started || shared.stopping || !unused() {
-        return;
-    }
-    shared.stopping = true;
-    // SAFETY: the worker owns this event until it reacquires the engine lock on exit.
-    unsafe { SetEvent(shared.wake as HANDLE) };
-    notify_done_waiters(eng, &shared);
-    let _ = eng
-        .done
-        .wait_while_for(&mut shared, |s| s.stopping, Duration::from_millis(500));
-}
-
-struct WorkerExit;
-
-impl Drop for WorkerExit {
-    fn drop(&mut self) {
-        let eng = engine();
+    let (worker, wake) = {
         let mut shared = eng.lock.lock();
+        if !shared.worker_started {
+            return;
+        }
+        shared.stopping = true;
         let wake = shared.wake;
-        drop(shared.worker.take());
-        shared.worker_started = false;
-        shared.stopping = false;
-        for slot in &mut shared.slots {
-            slot.pixels = Vec::new();
-            slot.flags = 0;
-        }
         if wake != 0 {
-            // SAFETY: The worker has dropped its capture cache before this guard runs.
+            // SAFETY: `wake` is our owned Win32 event handle.
             unsafe {
-                let _ = CloseHandle(wake as HANDLE);
+                let _ = SetEvent(wake as HANDLE);
             }
-            shared.wake = 0;
         }
-        notify_done_waiters(eng, &shared);
-        drop(shared);
-        crate::sys::memory::trim_working_set_debounced();
+        eng.done.notify_all();
+        (shared.worker.take(), wake)
+    };
+    if let Some(join) = worker {
+        let _ = join.join();
     }
+    let mut shared = eng.lock.lock();
+    shared.worker_started = false;
+    shared.stopping = false;
+    for slot in &mut shared.slots {
+        slot.pixels = Vec::new();
+        slot.flags = 0;
+    }
+    if wake != 0 {
+        // SAFETY: `wake` handle is no longer referenced by the joined worker.
+        unsafe {
+            let _ = CloseHandle(wake as HANDLE);
+        }
+        shared.wake = 0;
+    }
+    drop(shared);
+    crate::sys::memory::trim_working_set_debounced();
 }
 
 fn queue_stale_slot(
@@ -694,18 +482,17 @@ fn queue_stale_slot(
     slot_idx: usize,
     tight: RECT,
     now_ms: i64,
-    refresh: bool,
 ) -> (bool, bool, u64) {
     let wake = shared.wake;
     let (stale, live, need_queue) = {
         let slot = &mut shared.slots[slot_idx];
         slot.last_access_ms = now_ms;
         merge_next_wanted(slot, tight);
-        let stale = refresh || now_ms.saturating_sub(slot.updated_ms) >= slot.ttl_ms;
+        let stale = now_ms.saturating_sub(slot.updated_ms) >= slot.ttl_ms;
         (
             stale,
             slot.has(StripSlot::LIVE),
-            stale && !slot.has(StripSlot::QUEUED) && !(refresh && slot.has(StripSlot::IN_FLIGHT)),
+            stale && !slot.has(StripSlot::QUEUED),
         )
     };
     if need_queue {
@@ -736,13 +523,12 @@ fn serve_cached_slot(
 ) -> bool {
     let (mon, area, tight, minimum, wait_ms, now_ms) = params;
     let live = shared.slots[slot_idx].has(StripSlot::LIVE);
-    let (stale, live_queued, req_gen) = queue_stale_slot(shared, slot_idx, tight, now_ms, false);
+    let (stale, live_queued, req_gen) = queue_stale_slot(shared, slot_idx, tight, now_ms);
     if wait_ms > 0 && (stale || live_queued) {
         let cap_ms = if live { wait_ms.min(8) } else { wait_ms.min(2) };
-        wait_for_slot_done(
-            eng,
+        let _ = eng.done.wait_while_for(
             shared,
-            (slot_idx, req_gen),
+            |s| !s.stopping && s.slots[slot_idx].completed_gen < req_gen,
             Duration::from_millis(u64::try_from(cap_ms).unwrap_or(0)),
         );
     }
@@ -846,11 +632,11 @@ fn enqueue_slot(shared: &mut SharedState, target: (usize, isize, i64), tight: RE
 }
 
 fn ensure_worker(shared: &mut SharedState) -> bool {
-    if shared.stopping {
-        return false;
-    }
     if shared.worker_started {
         return true;
+    }
+    if shared.stopping {
+        return false;
     }
     // SAFETY: creates auto-reset event used to wake the background compositor worker.
     let wake = unsafe { CreateEventW(core::ptr::null(), FALSE, FALSE, core::ptr::null()) };
@@ -877,8 +663,10 @@ fn ensure_worker(shared: &mut SharedState) -> bool {
 
 fn worker_main(wake_raw: isize) {
     let eng = engine();
-    let _exit = WorkerExit;
-    let mut scratch = Scratch::default();
+    let mut scratch = Scratch {
+        async_legacy_refresh: true,
+        ..Default::default()
+    };
     scratch.window_capture.set_frame_wake_event(wake_raw);
     let (mut pixels, mut next_cleanup) = (Vec::new(), 0i64);
     loop {
@@ -971,7 +759,6 @@ fn finish_work_item(
     let (ok, metrics) = outcome;
     let mut shared = eng.lock.lock();
     let s = &mut shared.slots[pick];
-    s.set(StripSlot::REFRESH_FAILED, !ok);
     if ok {
         core::mem::swap(&mut s.pixels, pixels);
         s.publication = pub_id;
@@ -990,7 +777,7 @@ fn finish_work_item(
         s.completed_gen = req_gen;
     }
     s.set(StripSlot::IN_FLIGHT, false);
-    notify_done_waiters(eng, &shared);
+    eng.done.notify_all();
 }
 
 fn compose(
@@ -1023,8 +810,6 @@ fn compose_with_screen(
         return false;
     }
     prune_compose_caches(scratch);
-    // Share the initial capture budget across all layers and mismatch retries.
-    scratch.print_deadline = Some(Instant::now() + Duration::from_millis(8));
     let mut state = scratch
         .enum_state
         .take()
@@ -1297,7 +1082,7 @@ fn composite_printed_fallback(
         return false;
     };
     if !scratch.window.ensure(screen, hit_w, hit_h)
-        || !copy_printed_layer(scratch, (layer, hit, needs_full), metrics)
+        || !copy_printed_layer(scratch, screen, (layer, hit, needs_full), metrics)
     {
         return false;
     }
@@ -1321,62 +1106,25 @@ fn composite_printed_fallback(
     true
 }
 
-#[inline]
-fn blit_opaque_span(dst: &mut [u32], src: &[u32]) {
-    const OPAQUE_ALPHA: u32 = 0xFF00_0000;
-    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
-    let (src_chunks, src_tail) = src.as_chunks::<8>();
-    for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks) {
-        *dc = [
-            sc[0] | OPAQUE_ALPHA,
-            sc[1] | OPAQUE_ALPHA,
-            sc[2] | OPAQUE_ALPHA,
-            sc[3] | OPAQUE_ALPHA,
-            sc[4] | OPAQUE_ALPHA,
-            sc[5] | OPAQUE_ALPHA,
-            sc[6] | OPAQUE_ALPHA,
-            sc[7] | OPAQUE_ALPHA,
-        ];
-    }
-    for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
-        *d = s | OPAQUE_ALPHA;
-    }
-}
-
-fn blit_opaque_region(
-    (src, src_stride): (&[u32], usize),
-    (dst, dst_stride): (&mut [u32], usize),
-    (dx, dy, hw, hh): (usize, usize, usize, usize),
-) {
-    if hw == 0 || hh == 0 {
-        return;
-    }
-    if src_stride == dst_stride && dx == 0 && hw == dst_stride {
-        let total = hw * hh;
-        let d0 = dy * dst_stride;
-        blit_opaque_span(&mut dst[d0..d0 + total], &src[..total]);
-        return;
-    }
-    for row in 0..hh {
-        let s0 = row * src_stride;
-        let d0 = (dy + row) * dst_stride + dx;
-        blit_opaque_span(&mut dst[d0..d0 + hw], &src[s0..s0 + hw]);
-    }
-}
-
 fn blit_or_blend_region(
     src_buf: (&[u32], usize),
     dst_buf: (&mut [u32], usize),
     rect: (usize, usize, usize, usize),
     needs_blend: bool,
 ) {
-    if !needs_blend {
-        blit_opaque_region(src_buf, dst_buf, rect);
-        return;
-    }
     let (src, src_stride) = src_buf;
     let (dst, dst_stride) = dst_buf;
     let (dx, dy, hw, hh) = rect;
+    if !needs_blend {
+        for row in 0..hh {
+            let s0 = row * src_stride;
+            let d0 = (dy + row) * dst_stride + dx;
+            for (d, s) in dst[d0..d0 + hw].iter_mut().zip(&src[s0..s0 + hw]) {
+                *d = *s | 0xFF00_0000;
+            }
+        }
+        return;
+    }
     blend_premultiplied_hit(
         src,
         dst,
@@ -1391,12 +1139,9 @@ fn blit_or_blend_region(
     );
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep the scratch surface borrowed throughout the copy"
-)]
 fn copy_printed_layer(
     scratch: &mut Scratch,
+    screen: HDC,
     req: (&WindowLayer, RECT, bool),
     metrics: &mut ComposeMetrics,
 ) -> bool {
@@ -1420,26 +1165,34 @@ fn copy_printed_layer(
         return cached;
     }
     let idx = acquire_printed_slot(&mut scratch.printed_layers, req, (pid, thread, now));
+    let ok = perform_print_capture(scratch, screen, req, metrics);
+    let full = needs_full || ok;
+    let outcome = if ok {
+        PrintedOutcome::Ok { full }
+    } else {
+        PrintedOutcome::Failed { full }
+    };
+    store_printed_layer_result(scratch, idx, hit, outcome);
+    ok
+}
+
+fn store_printed_layer_result(
+    scratch: &mut Scratch,
+    idx: usize,
+    hit: RECT,
+    outcome: PrintedOutcome,
+) {
+    let ok = matches!(outcome, PrintedOutcome::Ok { .. });
+    let len = usize::try_from((hit.right - hit.left) * (hit.bottom - hit.top)).unwrap_or(0);
     let entry = &mut scratch.printed_layers[idx];
-    entry.outcome = PrintedOutcome::Pending;
-    entry.updated_ms = now;
-    entry.pixels = Vec::new();
-    spawn_async_print_refresh(entry, *layer, hit, needs_full);
-    if let (Some(job), Some(deadline)) = (&entry.refresh, scratch.print_deadline) {
-        let mut result = job.result.lock();
-        let _ = job.completed.wait_while_until(
-            &mut result,
-            |_| !job.done.load(Ordering::Acquire),
-            deadline,
-        );
+    entry.updated_ms = now_u64();
+    entry.outcome = outcome;
+    entry.pixels.clear();
+    if ok {
+        entry
+            .pixels
+            .extend_from_slice(&scratch.window.as_slice()[..len]);
     }
-    try_serve_printed_cache(
-        scratch,
-        idx,
-        (layer, hit, needs_full, pid, thread, now),
-        metrics,
-    )
-    .unwrap_or(false)
 }
 
 fn poll_async_refresh(entry: &mut PrintedLayer) {
@@ -1481,30 +1234,31 @@ fn try_serve_printed_cache(
         return None;
     }
     poll_async_refresh(entry);
-    let interval = if matches!(entry.outcome, PrintedOutcome::Failed { .. }) {
-        500
-    } else if entry.outcome.is_full() {
+    let interval = if entry.outcome.is_full() {
         FULL_PRINT_INTERVAL_MS
     } else {
         16
     };
-    if entry.refresh.is_none() && now.saturating_sub(entry.updated_ms) >= interval {
+    if scratch.async_legacy_refresh
+        && entry.outcome.is_full()
+        && entry.refresh.is_none()
+        && now.saturating_sub(entry.updated_ms) >= interval
+    {
         spawn_async_print_refresh(entry, *layer, hit, needs_full);
     }
-    metrics.any_full_print |= entry.outcome.is_full();
-    if entry.outcome.is_ok() {
-        let dst = scratch.window.as_mut_slice();
-        if dst.len() != entry.pixels.len() {
-            return Some(false);
+    if entry.refresh.is_some() || now.saturating_sub(entry.updated_ms) < interval {
+        metrics.any_full_print |= entry.outcome.is_full();
+        if entry.outcome.is_ok() {
+            let dst = scratch.window.as_mut_slice();
+            let count = entry.pixels.len().min(dst.len());
+            dst[..count].copy_from_slice(&entry.pixels[..count]);
         }
-        dst.copy_from_slice(&entry.pixels);
+        return Some(entry.outcome.is_ok());
     }
-    Some(entry.outcome.is_ok())
+    None
 }
 
 struct AsyncPrintJob {
-    _reservation: PrintReservation,
-    queued: Instant,
     worker_job: Arc<AsyncRefresh>,
     layer: WindowLayer,
     hit: RECT,
@@ -1523,14 +1277,9 @@ fn print_worker_tx() -> Option<&'static crossbeam_channel::Sender<AsyncPrintJob>
             if std::thread::Builder::new()
                 .name(format!("VNotchPrint-{idx}"))
                 .spawn(move || {
-                    while let Ok(first) = worker_rx.recv() {
-                        let mut temp = Scratch::default();
-                        run_async_print_worker(&mut temp, &first);
-                        drop(first);
-                        // Drop both DIBs on idle, even when the compositor is gone.
-                        while let Ok(job) = worker_rx.recv_timeout(Duration::from_millis(500)) {
-                            run_async_print_worker(&mut temp, &job);
-                        }
+                    let mut temp = Scratch::default();
+                    while let Ok(job) = worker_rx.recv() {
+                        run_async_print_worker(&mut temp, &job);
                     }
                 })
                 .is_ok()
@@ -1549,19 +1298,20 @@ fn spawn_async_print_refresh(
     hit: RECT,
     needs_full: bool,
 ) {
-    let Some(reservation) = PrintReservation::take(layer.hwnd) else {
+    let cur = PENDING_LEGACY_REFRESHES.load(Ordering::Relaxed);
+    if cur >= MAX_WINDOWS
+        || PENDING_LEGACY_REFRESHES
+            .compare_exchange(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
         return;
-    };
+    }
     let job = Arc::new(AsyncRefresh {
         done: AtomicBool::new(false),
-        completed: Condvar::new(),
         result: Mutex::new(None),
     });
-    entry.refresh = Some(Arc::clone(&job));
     let queued = print_worker_tx().is_some_and(|tx| {
         tx.try_send(AsyncPrintJob {
-            _reservation: reservation,
-            queued: Instant::now(),
             worker_job: Arc::clone(&job),
             layer,
             hit,
@@ -1569,25 +1319,14 @@ fn spawn_async_print_refresh(
         })
         .is_ok()
     });
-    if !queued {
-        entry.refresh = None;
+    if queued {
+        entry.refresh = Some(job);
+    } else {
+        PENDING_LEGACY_REFRESHES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep job lifetime checks with scratch reuse and publication"
-)]
 fn run_async_print_worker(temp: &mut Scratch, job: &AsyncPrintJob) {
-    if Arc::strong_count(&job.worker_job) == 1
-        || job.queued.elapsed() > Duration::from_millis(500)
-        || window_pid_thread(job.layer.hwnd) != (job.layer.pid, job.layer.thread)
-    {
-        let _result = job.worker_job.result.lock();
-        job.worker_job.done.store(true, Ordering::Release);
-        job.worker_job.completed.notify_all();
-        return;
-    }
     // SAFETY: acquires desktop screen DC on this helper thread.
     let screen = unsafe { GetDC(core::ptr::null_mut()) };
     let mut res = AsyncRefreshResult {
@@ -1620,15 +1359,9 @@ fn run_async_print_worker(temp: &mut Scratch, job: &AsyncPrintJob) {
             let _ = ReleaseDC(core::ptr::null_mut(), screen);
         }
     }
-    if !res.full {
-        temp.full_window.release();
-    }
-    {
-        let mut result = job.worker_job.result.lock();
-        *result = Some(res);
-        job.worker_job.done.store(true, Ordering::Release);
-        job.worker_job.completed.notify_all();
-    }
+    *job.worker_job.result.lock() = Some(res);
+    job.worker_job.done.store(true, Ordering::Release);
+    PENDING_LEGACY_REFRESHES.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn acquire_printed_slot(
@@ -2191,76 +1924,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn moving_windows_refresh_without_waiting_for_strip_expiry() {
-        let mut state = SharedState::default();
-        state.slots[0].ttl_ms = 80;
-        state.slots[0].updated_ms = 100;
-        let area = RECT {
-            left: 0,
-            top: 0,
-            right: 64,
-            bottom: 32,
-        };
-        assert!(!queue_stale_slot(&mut state, 0, area, 103, false).0);
-        assert!(queue_stale_slot(&mut state, 0, area, 103, true).0);
-        assert!(state.slots[0].has(StripSlot::QUEUED));
-        let seq = state.global_seq;
-        queue_stale_slot(&mut state, 0, area, 104, true);
-        assert_eq!(state.global_seq, seq);
-    }
-
-    #[test]
-    fn completed_print_from_another_geometry_does_not_reach_the_dib() {
-        let mut scratch = Scratch::default();
-        let hit = RECT {
-            left: 0,
-            top: 0,
-            right: 2,
-            bottom: 1,
-        };
-        let layer = WindowLayer {
-            hwnd: 77,
-            pid: 2,
-            thread: 3,
-            visible: hit,
-            window: hit,
-            from_wgc: false,
-            live_wallpaper: false,
-        };
-        let idx =
-            acquire_printed_slot(&mut scratch.printed_layers, (&layer, hit, false), (2, 3, 1));
-        let changed = RECT { right: 3, ..hit };
-        assert!(
-            try_serve_printed_cache(
-                &mut scratch,
-                idx,
-                (&layer, changed, false, 2, 3, 2),
-                &mut ComposeMetrics::new()
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn stopping_compositor_rejects_new_frames_even_with_worker() {
-        let mut state = SharedState {
-            worker_started: true,
-            stopping: true,
-            ..SharedState::default()
-        };
-        assert!(!ensure_worker(&mut state));
-    }
-
-    #[test]
-    fn print_reservation_survives_eviction_until_worker_exits() {
-        let key = isize::MAX;
-        let lease = PrintReservation::take(key).unwrap();
-        assert!(PrintReservation::take(key).is_none());
-        drop(lease);
-        assert!(PrintReservation::take(key).is_some());
-    }
-
-    #[test]
     fn live_capture_tracking_checks_previously_live_before_mutating_with_2s_ttl() {
         let mut live = Vec::new();
         assert!(!update_live_capture(&mut live, 101, (7, 8), (true, 1_000)));
@@ -2296,71 +1959,5 @@ mod tests {
         };
         assert!(!layer_needs_full_print(&normal, &scratch.full_content));
         assert!(!is_layer_verified(&normal, false, &scratch));
-    }
-
-    fn assert_opaque_blit_matches(
-        (src_stride, src_rows): (usize, usize),
-        (dst_stride, dst_rows): (usize, usize),
-        rect: (usize, usize, usize, usize),
-    ) {
-        let src: Vec<u32> = (0..src_stride * src_rows)
-            .map(|i| {
-                let v = u32::try_from(i).unwrap_or(0);
-                (v.wrapping_mul(0x0103_0507)) & 0x7FFF_FFFF
-            })
-            .collect();
-        let mut dst = vec![0xDEAD_BEEF_u32; dst_stride * dst_rows];
-        let mut expected = dst.clone();
-        let (dx, dy, hw, hh) = rect;
-        for row in 0..hh {
-            let s0 = row * src_stride;
-            let d0 = (dy + row) * dst_stride + dx;
-            for col in 0..hw {
-                expected[d0 + col] = src[s0 + col] | 0xFF00_0000;
-            }
-        }
-        blit_or_blend_region((&src, src_stride), (&mut dst, dst_stride), rect, false);
-        assert_eq!(dst, expected);
-    }
-
-    #[test]
-    fn blit_opaque_region_matches_scalar_across_aligned_unaligned_and_strided() {
-        // Contiguous full-width aligned (multiple of 8) with non-zero dy and sentinel margins.
-        assert_opaque_blit_matches((16, 3), (16, 5), (0, 1, 16, 3));
-        // Contiguous full-width unaligned (tail pixels after 8-wide chunks).
-        assert_opaque_blit_matches((13, 2), (13, 2), (0, 0, 13, 2));
-        // Strided aligned sub-region with non-zero dx/dy.
-        assert_opaque_blit_matches((12, 4), (24, 6), (4, 1, 8, 4));
-        // Strided unaligned sub-region (8-wide chunk + 3-pixel tail).
-        assert_opaque_blit_matches((15, 3), (20, 6), (3, 2, 11, 3));
-        // Sub-chunk narrow region (< 8 pixels) and empty region.
-        assert_opaque_blit_matches((9, 2), (12, 4), (2, 1, 5, 2));
-        assert_opaque_blit_matches((8, 2), (8, 2), (0, 0, 0, 2));
-    }
-
-    #[test]
-    fn wait_for_slot_done_respects_short_timeout_and_wakes_on_signal() {
-        let eng = CompositorEngine {
-            lock: Mutex::new(SharedState::default()),
-            done: Condvar::new(),
-            epoch: Instant::now(),
-        };
-        // Short 2 ms timeout should never stall for a 15.6 ms Windows timer quantum.
-        let mut guard = eng.lock.lock();
-        let started = Instant::now();
-        wait_for_slot_done(&eng, &mut guard, (0, 1), Duration::from_millis(2));
-        let elapsed = started.elapsed();
-        drop(guard);
-        assert!(
-            elapsed < Duration::from_millis(12),
-            "2ms high-res slot wait took {elapsed:?} (expected sub-12ms)"
-        );
-
-        // Already-completed slot returns immediately without waiting.
-        let mut guard = eng.lock.lock();
-        guard.slots[0].completed_gen = 5;
-        let instant = Instant::now();
-        wait_for_slot_done(&eng, &mut guard, (0, 5), Duration::from_millis(50));
-        assert!(instant.elapsed() < Duration::from_millis(5));
     }
 }

@@ -1230,7 +1230,6 @@
   "debug.testBluetooth": "Тест BT",
   "debug.trimMemory": "Сброс ОЗУ",
   "debug.openData": "Папка данных",
-  "debug.toggleGlass": "Liquid Glass",
   "debug.toggleIsland": "Остров",
   "debug.toggleMotion": "Без аним.",
   "display.title": "Экран",

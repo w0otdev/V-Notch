@@ -104,14 +104,10 @@ pub fn is_borderless_capture_supported() -> bool {
 /// Returns `false` when borderless capture cannot be verified so DWM never draws a yellow border.
 #[must_use]
 pub fn configure_capture_session(session: &GraphicsCaptureSession) -> bool {
-    static HAS_MIN_INTERVAL: OnceLock<bool> = OnceLock::new();
     let _ = session.SetIsCursorCaptureEnabled(false);
-    let has_min_interval = *HAS_MIN_INTERVAL.get_or_init(|| {
-        let cls = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession");
-        let min_prop = HSTRING::from("MinUpdateInterval");
-        ApiInformation::IsPropertyPresent(&cls, &min_prop).unwrap_or(false)
-    });
-    if has_min_interval {
+    let cls = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession");
+    let min_prop = HSTRING::from("MinUpdateInterval");
+    if ApiInformation::IsPropertyPresent(&cls, &min_prop).unwrap_or(false) {
         let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
     }
     is_borderless_capture_supported()
@@ -175,7 +171,6 @@ struct WindowEntry {
     gpu_frame: Option<Direct3D11CaptureFrame>,
     gpu_texture: Option<ID3D11Texture2D>,
     gpu_view: Option<ID3D11ShaderResourceView>,
-    gpu_dims: (u32, u32),
     staging: Option<ID3D11Texture2D>,
     copied_rect: RECT,
     pixels: Vec<u32>,
@@ -477,26 +472,12 @@ impl WindowCaptureCache {
             .ok_or_else(|| windows::core::Error::from(E_PENDING_HR))?
             .clone();
         let entry = &mut self.entries[idx];
-        let newest = drain_newest_frame(&entry.pool);
-        let fresh = newest.is_some();
-        let frame = if fresh {
-            if let Some(previous) = entry.gpu_frame.take() {
-                let _ = previous.Close();
+        let fresh = match drain_newest_frame(&entry.pool) {
+            Some(frame) => {
+                read_cpu_frame_into_entry(entry, (&device, &context, &cap_dev), &frame, rects)?
             }
-            newest
-        } else if entry.copied_frame
-            && match_capture_bounds(entry.size, visible, window)
-                .is_some_and(|bounds| !crop_is_cached(hit, bounds, entry.copied_rect))
-        {
-            // Moving a window does not necessarily cause its app to repaint.
-            // Re-crop the retained WGC surface when the padded CPU strip runs out.
-            entry.gpu_frame.take()
-        } else {
-            None
+            None => false,
         };
-        if let Some(frame) = frame {
-            read_cpu_frame_into_entry(entry, (&device, &context, &cap_dev), frame, rects)?;
-        }
         Ok(extract_copied_subrect(entry, (hit, visible, window), fresh))
     }
 
@@ -598,7 +579,11 @@ fn build_entry_texture_region(
     let (hit, visible, window) = rects;
     entry.gpu_view.as_ref()?;
     let bounds = match_capture_bounds(entry.size, visible, window)?;
-    let (tex_w, tex_h) = entry.gpu_dims;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    if let Some(ref tex) = entry.gpu_texture {
+        // SAFETY: `tex` is a valid `ID3D11Texture2D`.
+        unsafe { tex.GetDesc(&raw mut desc) };
+    }
     let crop = clamp_crop_to_dims(
         RECT {
             left: hit.left - bounds.left,
@@ -606,8 +591,8 @@ fn build_entry_texture_region(
             right: hit.right - bounds.left,
             bottom: hit.bottom - bounds.top,
         },
-        tex_w,
-        tex_h,
+        desc.Width,
+        desc.Height,
     )?;
     if (after_pixel_upload != 0 || entry.awaiting_repaint)
         && !check_repaint_and_timestamp(entry, after_pixel_upload)
@@ -617,8 +602,8 @@ fn build_entry_texture_region(
     Some(TextureRegion {
         view: entry.gpu_view.clone(),
         crop,
-        width: tex_w,
-        height: tex_h,
+        width: desc.Width,
+        height: desc.Height,
         fresh,
     })
 }
@@ -790,7 +775,6 @@ fn new_window_entry(
         gpu_frame: None,
         gpu_texture: None,
         gpu_view: None,
-        gpu_dims: (0, 0),
         staging: None,
         copied_rect: RECT::default(),
         pixels: Vec::new(),
@@ -829,7 +813,6 @@ fn update_entry_gpu_texture(
     }
     entry.gpu_texture = None;
     entry.gpu_view = None;
-    entry.gpu_dims = (0, 0);
     let size = newest.ContentSize()?;
     if size.Width != entry.size.Width || size.Height != entry.size.Height {
         let _ = newest.Close();
@@ -839,42 +822,31 @@ fn update_entry_gpu_texture(
     let access: IDirect3DDxgiInterfaceAccess = newest.Surface()?.cast()?;
     // SAFETY: queries `ID3D11Texture2D` from the WGC frame surface.
     let tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: reads `D3D11_TEXTURE2D_DESC` once per acquired texture.
-    unsafe { tex.GetDesc(&raw mut desc) };
     let mut srv = None;
     // SAFETY: creates default SRV for the WGC capture texture on `device`.
     unsafe { device.CreateShaderResourceView(&tex, None, Some(&raw mut srv)) }?;
-    entry.gpu_dims = (desc.Width, desc.Height);
     entry.gpu_texture = Some(tex);
     entry.gpu_view = srv;
     entry.gpu_frame = Some(newest);
     Ok(true)
 }
 
-fn crop_is_cached(hit: RECT, bounds: RECT, copied: RECT) -> bool {
-    hit.left - bounds.left >= copied.left
-        && hit.top - bounds.top >= copied.top
-        && hit.right - bounds.left <= copied.right
-        && hit.bottom - bounds.top <= copied.bottom
-}
-
 fn read_cpu_frame_into_entry(
     entry: &mut WindowEntry,
     d3d: (&ID3D11Device, &ID3D11DeviceContext, &IDirect3DDevice),
-    frame: Direct3D11CaptureFrame,
+    frame: &Direct3D11CaptureFrame,
     (hit, visible, window): (RECT, RECT, RECT),
-) -> windows::core::Result<()> {
+) -> windows::core::Result<bool> {
     let (device, context, cap_dev) = d3d;
     let size = frame.ContentSize()?;
     if size.Width != entry.size.Width || size.Height != entry.size.Height {
         let _ = frame.Close();
         entry.resize_pool(cap_dev, size);
-        return Ok(());
+        return Ok(false);
     }
     let Some(bounds) = match_capture_bounds(size, visible, window) else {
         let _ = frame.Close();
-        return Ok(());
+        return Ok(false);
     };
     let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
     // SAFETY: queries underlying `ID3D11Texture2D` from WGC surface.
@@ -885,7 +857,7 @@ fn read_cpu_frame_into_entry(
     let Some((copy_rect, sub)) = compute_padded_copy_rect(hit, bounds, desc.Width, desc.Height)
     else {
         let _ = frame.Close();
-        return Ok(());
+        return Ok(false);
     };
     let copied = copy_frame_to_entry(
         entry,
@@ -896,8 +868,8 @@ fn read_cpu_frame_into_entry(
     if copied {
         entry.copied_at = frame.SystemRelativeTime().map_or(0, |t| t.Duration);
     }
-    entry.gpu_frame = Some(frame);
-    Ok(())
+    let _ = frame.Close();
+    Ok(copied)
 }
 
 fn compute_padded_copy_rect(
@@ -1229,15 +1201,6 @@ mod tests {
             right,
             bottom,
         }
-    }
-
-    #[test]
-    fn moving_a_static_window_outside_the_cached_strip_requires_a_new_crop() {
-        let hit = rect(600, 10, 800, 110);
-        let copied = rect(200, 0, 800, 300);
-        assert!(crop_is_cached(hit, rect(200, 0, 1200, 600), copied));
-        assert!(!crop_is_cached(hit, rect(401, 0, 1401, 600), copied));
-        assert!(!crop_is_cached(hit, rect(0, -200, 1000, 400), copied));
     }
 
     #[test]

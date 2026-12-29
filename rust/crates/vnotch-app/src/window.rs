@@ -2680,19 +2680,94 @@ fn frame_dib_bottom(frame: &Frame, island: bool, scale: f64, full_cy: i32) -> i3
     round_to_i32_ties_even((dip_bottom * scale).ceil()).clamp(1, full_cy)
 }
 
-#[cfg(test)]
 fn swizzle_rgba_to_bgra_scalar(src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
     for (s, d) in src.iter().zip(dst.iter_mut()) {
         *d = [s[2], s[1], s[0], s[3]];
     }
 }
 
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128 and _mm_storeu_si128 accept unaligned pointers"
+)]
+#[target_feature(enable = "ssse3")]
+unsafe fn swizzle_rgba_to_bgra_ssse3(src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m128i, _mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+    let mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let chunks = src.len() / 4;
+    for i in 0..chunks {
+        let offset = i * 4;
+        // SAFETY: `offset + 4 <= src.len() == dst.len()`, unaligned 16-byte load/store is valid.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(offset).cast::<__m128i>());
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(offset).cast::<__m128i>(),
+                _mm_shuffle_epi8(v, mask),
+            );
+        }
+    }
+    swizzle_rgba_to_bgra_scalar(&src[chunks * 4..], &mut dst[chunks * 4..]);
+}
+
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 and _mm256_storeu_si256 accept unaligned pointers"
+)]
+#[target_feature(enable = "avx2")]
+unsafe fn swizzle_rgba_to_bgra_avx2(src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m256i, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+    let mask = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let chunks = src.len() / 8;
+    for i in 0..chunks {
+        let offset = i * 8;
+        // SAFETY: `offset + 8 <= src.len() == dst.len()`, unaligned 32-byte load/store is valid.
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(offset).cast::<__m256i>());
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().add(offset).cast::<__m256i>(),
+                _mm256_shuffle_epi8(v, mask),
+            );
+        }
+    }
+    swizzle_rgba_to_bgra_scalar(&src[chunks * 8..], &mut dst[chunks * 8..]);
+}
+
 fn swizzle_rgba_to_bgra_row(src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
     let count = src.len().min(dst.len());
-    vnotch_rust::simd::glass::swizzle_bgra_to_rgba_fast(
-        src[..count].as_flattened(),
-        dst[..count].as_flattened_mut(),
-    );
+    let (src, dst) = (&src[..count], &mut dst[..count]);
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime detection verified AVX2 and `src.len() == dst.len()`.
+            unsafe { swizzle_rgba_to_bgra_avx2(src, dst) };
+            return;
+        }
+        if is_x86_feature_detected!("ssse3") {
+            // SAFETY: Runtime detection verified SSSE3 and `src.len() == dst.len()`.
+            unsafe { swizzle_rgba_to_bgra_ssse3(src, dst) };
+            return;
+        }
+    }
+    swizzle_rgba_to_bgra_scalar(src, dst);
 }
 
 fn swizzle_padded_surface(image: &image::RgbaImage, dst_px: &mut [[u8; 4]], cap_w: usize) {
@@ -4969,16 +5044,6 @@ impl Preview {
         Ok(())
     }
 
-    fn spotlight_open_snapshot(&self) -> Option<image::RgbaImage> {
-        (!self.reduced_motion
-            && !self
-                .view
-                .settings
-                .notch_style
-                .eq_ignore_ascii_case("liquidglass"))
-        .then(|| self.surface.renderer.surface.clone())
-    }
-
     fn handle_spotlight_opened(&mut self) -> Result<()> {
         let same_monitor = self
             .panels
@@ -5000,10 +5065,10 @@ impl Preview {
                 let time = self.widget_time(&frame);
                 self.surface.draw((&frame, &self.view), &time, false)?;
             }
-            if let Some(snapshot) = self.spotlight_open_snapshot()
+            if !self.reduced_motion
                 && let Some(host) = &mut self.panels.spotlight
             {
-                host.set_open_snapshot(Some(snapshot));
+                host.set_open_snapshot(Some(self.surface.renderer.surface.clone()));
             }
             self.panels.spotlight_owns_notch = true;
             if let Some(position) = ANCHOR.get() {
@@ -5468,9 +5533,7 @@ impl Preview {
         if let Some(worker) = &self.workers.glass {
             if worker.update(Some(request.clone())) {
                 self.surface.renderer.set_glass(None);
-            } else if !frame.morphing || !self.view.switching_page() {
-                // During tab slides Plate::paint fits the worker's finished pixels.
-                // Reapplying the full material here would block input on each resize.
+            } else {
                 self.surface.renderer.align_glass(&request);
             }
         }
@@ -5919,7 +5982,6 @@ impl Preview {
     }
 
     fn paint(&mut self, now: f64) -> Result<()> {
-        let _ = self.poll_glass_frame();
         self.panels.last_now = now;
         self.sync_monitor()?;
         self.tick_media_player(now);
@@ -6711,6 +6773,7 @@ impl Preview {
 
     fn repaint_due(&self) -> bool {
         self.desktop_layer.animating()
+            || self.visibility.needs_present()
             || self.status_moving()
             || self.workers.glass_dirty
             || self.clock.animating()
@@ -7046,7 +7109,7 @@ impl Preview {
         true
     }
 
-    fn poll_glass_frame(&mut self) -> bool {
+    fn receive_glass(&mut self) -> bool {
         if let Some((plate, started)) = self
             .workers
             .glass
@@ -7064,14 +7127,9 @@ impl Preview {
             if let Some(inspector) = &mut self.panels.inspector {
                 inspector.glass_frame(started);
             }
-            return true;
+            return !self.clock.animating() || self.settings_navigating();
         }
         false
-    }
-
-    fn receive_glass(&mut self) -> bool {
-        self.poll_glass_frame()
-            && (!self.clock.can_coalesce_glass(&self.view.settings) || self.settings_navigating())
     }
 
     fn desktop_event(&mut self, msg: &MSG) -> Result<Option<bool>> {
@@ -8374,11 +8432,13 @@ impl Preview {
         let display = self.refresh_display(now);
         let notification = self.refresh_notifications(now, ms)?;
         let device = self.refresh_device_notice(now);
-        let privacy = self.view.privacy.receive(self.view.camera.polling(), now);
+        // Keep the indicator current for the next reveal without waking a hidden notch.
+        let privacy =
+            self.view.privacy.receive(self.view.camera.polling(), now) && !self.visibility.hidden();
         let media = self.refresh_player(now);
         let volume = self.refresh_volume(now);
         let foreground = self.refresh_foreground(ms)?;
-        let visibility = (privacy || media) && self.check_visibility(ms)?;
+        let visibility = media && self.check_visibility(ms)?;
         Ok(media
             || volume
             || clipboard

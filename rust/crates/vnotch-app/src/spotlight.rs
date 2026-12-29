@@ -273,10 +273,8 @@ impl Spotlight {
                     self.motion.delay = 60.;
                 }
                 let _ = self.draw();
-            } else if !self.is_liquid_glass() {
-                self.glass.open_snapshot = Some(img);
             } else {
-                self.glass.open_snapshot = None;
+                self.glass.open_snapshot = Some(img);
             }
         } else {
             self.glass.open_snapshot = None;
@@ -900,13 +898,13 @@ impl Spotlight {
         let (Some(surface), Some(worker)) = (&mut self.surface, &self.glass.worker) else {
             return Ok(());
         };
-        if let Some((plate, _)) = worker.receive() {
-            surface.renderer.set_glass(Some(plate));
-        }
         if worker.update(Some(req.clone())) {
             surface.renderer.set_glass(None);
         } else {
             surface.renderer.align_glass(&req);
+        }
+        if let Some((plate, _)) = worker.receive() {
+            surface.renderer.set_glass(Some(plate));
         }
         Ok(())
     }
@@ -973,7 +971,7 @@ impl Spotlight {
             input: crate::glass::interaction::LensInput::SHADER_DEFAULTS,
             interval_ms: 1000. / f64::from(self.animation_fps.max(1)),
             expansion: ((pose.height - 66.) / 420.).clamp(0., 1.),
-            invisible_mode: self.settings.invisible_mode,
+            invisible_mode: false,
         })
     }
 
@@ -1099,7 +1097,7 @@ impl Spotlight {
 
     fn prune_transient(&mut self, now: f64) {
         let morph_finished = self.motion.phase != Phase::Enter || !self.motion.moving(now);
-        let drop_open = !self.visibility.open || self.is_liquid_glass() || morph_finished;
+        let drop_open = !self.visibility.open || morph_finished;
         let m = &mut self.model;
         if m.mode_morph_at.is_some_and(|t| now - t >= 380.) {
             m.mode_morph_at = None;
@@ -3852,7 +3850,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_settings_preserve_ai_draft_and_glass_tracks_invisible_mode() -> Result<()> {
+    fn preview_settings_preserve_ai_draft() -> Result<()> {
         let mut popup = test_popup(true)?;
         popup.sync_surface()?;
         popup.ai.draft = "keep this draft".into();
@@ -3861,7 +3859,6 @@ mod tests {
         preview.invisible_mode = true;
         popup.apply_settings_with_commit(&preview, true, false)?;
         assert_eq!(popup.ai.draft, "keep this draft");
-        assert!(popup.glass_request(Pose::default(), 0.0)?.invisible_mode);
         popup.apply_settings_with_commit(&preview, true, true)?;
         assert!(popup.ai.draft.is_empty());
         popup.shutdown()

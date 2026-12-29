@@ -1230,7 +1230,6 @@
   "debug.testBluetooth": "Test BT",
   "debug.trimMemory": "Zwolnij RAM",
   "debug.openData": "Folder danych",
-  "debug.toggleGlass": "Liquid Glass",
   "debug.toggleIsland": "Wyspa",
   "debug.toggleMotion": "Bez anim.",
   "display.title": "Ekran",

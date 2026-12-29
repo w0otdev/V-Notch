@@ -1230,7 +1230,6 @@
   "debug.testBluetooth": "Test BT",
   "debug.trimMemory": "Trim RAM",
   "debug.openData": "Data Dir",
-  "debug.toggleGlass": "Liquid Glass",
   "debug.toggleIsland": "Island",
   "debug.toggleMotion": "No motion",
   "display.title": "Display",

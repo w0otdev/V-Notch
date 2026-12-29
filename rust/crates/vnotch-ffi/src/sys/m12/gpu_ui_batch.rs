@@ -461,7 +461,6 @@ pub struct GpuUiBatchRenderer {
     ps: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
     frame_cb: ID3D11Buffer,
-    uploaded_viewport: Option<(u32, u32)>,
     instance_buf: ID3D11Buffer,
     instance_capacity: usize,
     blend_state: ID3D11BlendState,
@@ -528,7 +527,6 @@ impl GpuUiBatchRenderer {
             ps: create_pixel_shader(&device, ps_bytes)?,
             input_layout: create_instance_input_layout(&device, vs_bytes)?,
             frame_cb: create_frame_constant_buffer(&device)?,
-            uploaded_viewport: None,
             instance_buf: create_instance_buffer(&device, INITIAL_INSTANCE_CAPACITY)?,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
             blend_state: create_premultiplied_blend_state(&device)?,
@@ -891,11 +889,7 @@ impl GpuUiBatchRenderer {
         )
     }
 
-    fn upload_frame_constants(&mut self, width: u32, height: u32) -> Result<(), GpuUiBatchError> {
-        if self.uploaded_viewport == Some((width, height)) {
-            return Ok(());
-        }
-        self.uploaded_viewport = None;
+    fn upload_frame_constants(&self, width: u32, height: u32) -> Result<(), GpuUiBatchError> {
         let (w, h) = (u32_to_f32(width), u32_to_f32(height));
         let constants = FrameConstants {
             viewport: [w, h],
@@ -906,9 +900,7 @@ impl GpuUiBatchRenderer {
             &self.frame_cb,
             (&raw const constants).cast(),
             size_of::<FrameConstants>(),
-        )?;
-        self.uploaded_viewport = Some((width, height));
-        Ok(())
+        )
     }
 }
 
@@ -941,10 +933,11 @@ fn write_dynamic_buffer(
     res
 }
 
-fn staging_copy_layout(
+fn copy_staging_rows(
     mapped: &D3D11_MAPPED_SUBRESOURCE,
     (width, height): (u32, u32),
-) -> Result<(usize, usize, usize, usize), GpuUiBatchError> {
+    out: &mut Vec<u8>,
+) -> Result<(), GpuUiBatchError> {
     let row_bytes = usize::try_from(width)
         .ok()
         .and_then(|w| w.checked_mul(4))
@@ -956,40 +949,18 @@ fn staging_copy_layout(
         .ok_or_else(|| GpuUiBatchError::InvalidInput("output byte size overflow".into()))?;
     let pitch = usize::try_from(mapped.RowPitch)
         .map_err(|_| GpuUiBatchError::InvalidInput("row pitch overflow".into()))?;
-    let span_ok = pitch
-        .checked_mul(rows)
-        .is_some_and(|bytes| isize::try_from(bytes).is_ok());
-    if mapped.pData.is_null() || pitch < row_bytes || !span_ok {
+    if mapped.pData.is_null() || pitch < row_bytes {
         return Err(GpuUiBatchError::D3D11(
             "staging Map returned invalid data pointer or row pitch".into(),
         ));
     }
-    Ok((row_bytes, rows, total_bytes, pitch))
-}
-
-fn copy_staging_rows(
-    mapped: &D3D11_MAPPED_SUBRESOURCE,
-    dims: (u32, u32),
-    out: &mut Vec<u8>,
-) -> Result<(), GpuUiBatchError> {
-    let (row_bytes, rows, total_bytes, pitch) = staging_copy_layout(mapped, dims)?;
-    out.clear();
-    if total_bytes == 0 {
-        return Ok(());
-    }
-    out.reserve(total_bytes);
-    let base = mapped.pData.cast::<u8>();
-    if pitch == row_bytes {
-        // SAFETY: `mapped.pData` stays valid until caller unmaps and `pitch == row_bytes`
-        // forms one contiguous `total_bytes` slice bounded by `isize::MAX`.
-        let src = unsafe { core::slice::from_raw_parts(base, total_bytes) };
-        out.extend_from_slice(src);
-        return Ok(());
-    }
-    for row_idx in 0..rows {
+    out.resize(total_bytes, 0);
+    for (row_idx, dst_row) in out.chunks_exact_mut(row_bytes).take(rows).enumerate() {
         // SAFETY: `mapped.pData` stays valid until caller unmaps; `row_idx * pitch + row_bytes` stays in-bounds.
-        let src_row = unsafe { core::slice::from_raw_parts(base.add(row_idx * pitch), row_bytes) };
-        out.extend_from_slice(src_row);
+        let src_row = unsafe {
+            core::slice::from_raw_parts(mapped.pData.cast::<u8>().add(row_idx * pitch), row_bytes)
+        };
+        dst_row.copy_from_slice(src_row);
     }
     Ok(())
 }
@@ -1464,62 +1435,5 @@ mod tests {
                 rep.draw_calls
             );
         }
-    }
-
-    #[test]
-    fn copy_staging_rows_handles_contiguous_strided_and_invalid_layouts() {
-        let mut tight = [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let mapped_tight = D3D11_MAPPED_SUBRESOURCE {
-            pData: tight.as_mut_ptr().cast(),
-            RowPitch: 8,
-            DepthPitch: 16,
-        };
-        let mut out = vec![0xAA_u8; 32];
-        assert!(copy_staging_rows(&mapped_tight, (2, 2), &mut out).is_ok());
-        assert_eq!(out, tight);
-
-        let mut pitched = [
-            1_u8, 2, 3, 4, 0xFF, 0xFF, 0xFF, 0xFF, 5, 6, 7, 8, 0xEE, 0xEE, 0xEE, 0xEE,
-        ];
-        let mut mapped_pitched = D3D11_MAPPED_SUBRESOURCE {
-            pData: pitched.as_mut_ptr().cast(),
-            RowPitch: 8,
-            DepthPitch: 16,
-        };
-        assert!(copy_staging_rows(&mapped_pitched, (1, 2), &mut out).is_ok());
-        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
-
-        mapped_pitched.RowPitch = 3;
-        assert!(copy_staging_rows(&mapped_pitched, (1, 2), &mut out).is_err());
-    }
-
-    #[test]
-    fn frame_constants_dedup_tracks_viewport_and_updates_on_resize() {
-        let Ok(mut renderer) = GpuUiBatchRenderer::new() else {
-            return;
-        };
-        assert_eq!(renderer.uploaded_viewport, None);
-        assert!(renderer.upload_atlas_r8(1, (8, 8), &[255_u8; 64]).is_ok());
-        let builder = build_verification_scene();
-        assert!(
-            renderer
-                .render_to_internal_target((256, 128), Some([0.0; 4]), &builder)
-                .is_ok()
-        );
-        assert_eq!(renderer.uploaded_viewport, Some((256, 128)));
-        assert!(
-            renderer
-                .render_to_internal_target((256, 128), Some([0.0; 4]), &builder)
-                .is_ok()
-        );
-        let mut pixels = Vec::new();
-        assert!(renderer.readback_bgra(&mut pixels).is_ok());
-        verify_rendered_pixels(&pixels);
-        assert!(
-            renderer
-                .render_to_internal_target((128, 64), Some([0.0; 4]), &builder)
-                .is_ok()
-        );
-        assert_eq!(renderer.uploaded_viewport, Some((128, 64)));
     }
 }

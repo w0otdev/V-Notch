@@ -52,7 +52,7 @@ pub fn shared_tokio_runtime() -> Result<&'static Runtime, VnCoreError> {
     }
 }
 
-/// Runs `op` inside a bounded (`2..=3` threads, `256 KiB` stacks) Rayon pool instead of the unbounded global pool.
+/// Runs `op` inside a bounded (`2..=4` threads, `256 KiB` stacks) Rayon pool instead of the unbounded global pool.
 pub fn with_glass_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
     #[cfg(miri)]
     {
@@ -61,8 +61,7 @@ pub fn with_glass_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
     #[cfg(not(miri))]
     {
         let pool = SHARED_GLASS_POOL.get_or_init(|| {
-            let threads =
-                std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 3));
+            let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .stack_size(GLASS_STACK_BYTES)

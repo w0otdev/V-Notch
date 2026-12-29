@@ -1230,7 +1230,6 @@
   "debug.testBluetooth": "Test BT",
   "debug.trimMemory": "Libera RAM",
   "debug.openData": "Cartella dati",
-  "debug.toggleGlass": "Liquid Glass",
   "debug.toggleIsland": "Isola",
   "debug.toggleMotion": "No anim.",
   "display.title": "Schermo",

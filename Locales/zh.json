@@ -1230,7 +1230,6 @@
   "debug.testBluetooth": "测试蓝牙",
   "debug.trimMemory": "清理内存",
   "debug.openData": "数据目录",
-  "debug.toggleGlass": "Liquid Glass",
   "debug.toggleIsland": "灵动岛",
   "debug.toggleMotion": "减少动效",
   "display.title": "显示器",

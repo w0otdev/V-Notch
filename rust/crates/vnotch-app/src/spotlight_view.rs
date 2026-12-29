@@ -21,7 +21,7 @@ use vnotch_core::{
         controls::highlighted_text_fill_mask_utf8,
         math::{MenuSurfaceMotionState, step_menu_surface},
     },
-    glass::{RoundedRectQuery, rounded_rect_inside_superellipse},
+    glass::{RoundedRectQuery, rounded_rect_edge_superellipse},
     i18n::LocaleService,
     spotlight::{
         PresentationFlags, PresentationInput, SearchCompleteness, SpotlightPresentation,
@@ -648,33 +648,36 @@ impl View {
 
     fn fade(&mut self, pose: Pose) {
         let scale = self.scale;
-        let opacity = pose.opacity;
-        let fade_lut: [u8; 256] = std::array::from_fn(|v| {
-            crate::render::byte(f64::from(u8::try_from(v).unwrap_or(255)) * opacity)
-        });
-        let inside_alpha_lut: [u8; 256] = std::array::from_fn(|v| {
-            let a = fade_lut[v];
-            a.saturating_add(crate::render::byte((255. - f64::from(a)) * opacity))
-        });
-        let width_px = self.image.width();
-        let stride = width_px as usize;
-        let active_rows = self.damage_bottom as usize;
-        let (pixels, _) = self.image.as_mut().as_chunks_mut::<4>();
-        let thresh_in = pose.radius - 1. - 0.5 / scale;
-        let thresh_out = pose.radius - 1. + 0.5 / scale;
-        for (row_index, row) in pixels[..stride * active_rows]
+        let y = SHELL_TOP;
+        let pixels = self.image.width() as usize * 4 * self.damage_bottom as usize;
+        // Shell and ShellShadowHost are separate Visuals in the WPF tree.
+        // Source-over their opacities inside the one-DIP contour.
+        let stride = self.image.width() as usize * 4;
+        for (row_index, row) in self.image.as_mut()[..pixels]
             .chunks_exact_mut(stride)
             .enumerate()
         {
-            let v = ((layout_count(row_index) + 0.5) / scale - SHELL_TOP - pose.height * 0.5).abs()
+            let v = ((layout_count(row_index) + 0.5) / scale - y - pose.height * 0.5).abs()
                 - pose.height * 0.5
                 + pose.radius;
-            fade_spotlight_row(
-                row,
-                (&fade_lut, &inside_alpha_lut),
-                (pose, scale, v),
-                (thresh_in, thresh_out),
-            );
+            for (column_index, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if px[3] == 0 {
+                    continue;
+                }
+                for channel in px.iter_mut() {
+                    *channel = crate::render::byte(f64::from(*channel) * pose.opacity);
+                }
+                let u = ((layout_count(column_index) + 0.5) / scale - WIDTH * 0.5).abs()
+                    - pose.width * 0.5
+                    + pose.radius;
+                let dist = if u > 0. && v > 0. {
+                    u.hypot(v)
+                } else {
+                    u.max(v)
+                };
+                let inside = (0.5 + (pose.radius - 1. - dist) * scale).clamp(0., 1.);
+                px[3] += crate::render::byte((255. - f64::from(px[3])) * pose.opacity * inside);
+            }
         }
     }
 }
@@ -2311,250 +2314,11 @@ struct GlassShellGeom {
     bot_r: f64,
 }
 
-struct GlassShellStyle {
-    dark: f64,
-    rim_on: bool,
-    has_plate: bool,
-    shadow_on: bool,
-    dark_rgb_lut: [u8; 256],
-    dark_alpha_lut: [u8; 256],
-    no_plate_interior: [u8; 4],
-}
-
-impl GlassShellStyle {
-    fn new(dark: f64, flags: u8) -> Self {
-        let rim_on = (flags & 1) != 0;
-        let has_plate = (flags & 2) != 0;
-        let shadow_on = (flags & 4) != 0;
-        let keep = (1. - dark).clamp(0., 1.);
-        let dark_rgb_lut = std::array::from_fn(|v| {
-            crate::render::byte((f64::from(u8::try_from(v).unwrap_or(255)) * keep).clamp(0., 255.))
-        });
-        let dark_alpha_lut = std::array::from_fn(|v| {
-            let a = f64::from(u8::try_from(v).unwrap_or(255));
-            crate::render::byte((a + (255. - a) * dark).min(255.).clamp(0., 255.))
-        });
-        let no_plate_a = (255. * 0.78 + (255. - 255. * 0.78) * dark).min(255.);
-        let no_plate_interior = [
-            crate::render::byte((11. * 0.78 * keep).clamp(0., 255.)),
-            crate::render::byte((14. * 0.78 * keep).clamp(0., 255.)),
-            crate::render::byte((18. * 0.78 * keep).clamp(0., 255.)),
-            crate::render::byte(no_plate_a.clamp(0., 255.)),
-        ];
-        Self {
-            dark,
-            rim_on,
-            has_plate,
-            shadow_on,
-            dark_rgb_lut,
-            dark_alpha_lut,
-            no_plate_interior,
-        }
-    }
-}
-
-fn fade_exterior_span(span: &mut [[u8; 4]], fade_lut: &[u8; 256]) {
-    for px in span {
-        if px[3] != 0 {
-            *px = [
-                fade_lut[usize::from(px[0])],
-                fade_lut[usize::from(px[1])],
-                fade_lut[usize::from(px[2])],
-                fade_lut[usize::from(px[3])],
-            ];
-        }
-    }
-}
-
-fn fade_interior_span(span: &mut [[u8; 4]], fade_lut: &[u8; 256], alpha_lut: &[u8; 256]) {
-    for px in span {
-        if px[3] != 0 {
-            *px = [
-                fade_lut[usize::from(px[0])],
-                fade_lut[usize::from(px[1])],
-                fade_lut[usize::from(px[2])],
-                alpha_lut[usize::from(px[3])],
-            ];
-        }
-    }
-}
-
-#[inline]
-fn fade_border_col(
-    px: &mut [u8; 4],
-    fade_lut: &[u8; 256],
-    (pose, scale): (Pose, f64),
-    (col, v): (usize, f64),
-) {
-    if px[3] == 0 {
-        return;
-    }
-    *px = [
-        fade_lut[usize::from(px[0])],
-        fade_lut[usize::from(px[1])],
-        fade_lut[usize::from(px[2])],
-        fade_lut[usize::from(px[3])],
-    ];
-    let u =
-        ((layout_count(col) + 0.5) / scale - WIDTH * 0.5).abs() - pose.width * 0.5 + pose.radius;
-    let dist = if u > 0. && v > 0. {
-        u.hypot(v)
-    } else {
-        u.max(v)
-    };
-    let inside = (0.5 + (pose.radius - 1. - dist) * scale).clamp(0., 1.);
-    px[3] += crate::render::byte((255. - f64::from(px[3])) * pose.opacity * inside);
-}
-
-fn fade_spotlight_row(
-    row: &mut [[u8; 4]],
-    (fade_lut, inside_alpha_lut): (&[u8; 256], &[u8; 256]),
-    (pose, scale, v): (Pose, f64, f64),
-    (thresh_in, thresh_out): (f64, f64),
-) {
-    if v >= thresh_out {
-        fade_exterior_span(row, fade_lut);
-        return;
-    }
-    let width = row.len();
-    let out_half = pose.width * 0.5 - pose.radius + thresh_out;
-    let ext_l = (pixel_bound(((WIDTH * 0.5 - out_half) * scale).floor()) as usize).min(width);
-    let ext_r =
-        (pixel_bound(((WIDTH * 0.5 + out_half) * scale).ceil() + 1.) as usize).clamp(ext_l, width);
-    let (in_l, in_r) = if v <= thresh_in {
-        let in_half = pose.width * 0.5 - pose.radius + if v > 0. { 0. } else { thresh_in };
-        if in_half > 1. {
-            let l = (pixel_bound(((WIDTH * 0.5 - in_half) * scale).ceil() + 1.) as usize)
-                .clamp(ext_l, ext_r);
-            let r =
-                (pixel_bound(((WIDTH * 0.5 + in_half) * scale).floor()) as usize).clamp(l, ext_r);
-            (l, r)
-        } else {
-            (ext_r, ext_r)
-        }
-    } else {
-        (ext_r, ext_r)
-    };
-    fade_exterior_span(&mut row[..ext_l], fade_lut);
-    fade_exterior_span(&mut row[ext_r..], fade_lut);
-    fade_interior_span(&mut row[in_l..in_r], fade_lut, inside_alpha_lut);
-    for col in (ext_l..in_l).chain(in_r..ext_r) {
-        fade_border_col(&mut row[col], fade_lut, (pose, scale), (col, v));
-    }
-}
-
-fn paint_glass_exterior_span(
-    span: &mut [[u8; 4]],
-    start_col: u32,
-    g: &GlassShellGeom,
-    (rad, sh_dy, shadow_on): (f64, f64, bool),
-) {
-    if !shadow_on {
-        span.fill([0; 4]);
-        return;
-    }
-    let flat_half = g.bx - (rad - sh_dy.min(0.)) * g.scale;
-    let end_col = start_col + u32::try_from(span.len()).unwrap_or(0);
-    let (fl, fr) = if flat_half > 1. {
-        let l = pixel_bound((g.cx - flat_half).ceil() + 1.).clamp(start_col, end_col);
-        let r = pixel_bound((g.cx + flat_half).floor()).clamp(l, end_col);
-        (l, r)
-    } else {
-        (end_col, end_col)
-    };
-    let (mid_l, mid_r) = ((fl - start_col) as usize, (fr - start_col) as usize);
-    if mid_l < mid_r {
-        let sh = glass_shadow_at(sh_dy.min(0.) - 1., sh_dy, rad);
-        let a = crate::render::byte((sh * 255.).clamp(0., 255.));
-        span[mid_l..mid_r].fill([0, 0, 0, a]);
-    }
-    for rel in (0..mid_l).chain(mid_r..span.len()) {
-        let px = f64::from(start_col + u32::try_from(rel).unwrap_or(0)) + 0.5 - g.cx;
-        let sh = glass_shadow_at((px / g.scale).abs() - g.pose.width * 0.5 + rad, sh_dy, rad);
-        span[rel] = [0, 0, 0, crate::render::byte((sh * 255.).clamp(0., 255.))];
-    }
-}
-
-fn paint_glass_interior_span(span: &mut [[u8; 4]], style: &GlassShellStyle) {
-    if !style.has_plate {
-        span.fill(style.no_plate_interior);
-    } else if style.dark > 0. {
-        for px in span {
-            *px = [
-                style.dark_rgb_lut[usize::from(px[0])],
-                style.dark_rgb_lut[usize::from(px[1])],
-                style.dark_rgb_lut[usize::from(px[2])],
-                style.dark_alpha_lut[usize::from(px[3])],
-            ];
-        }
-    }
-}
-
-#[inline]
-fn paint_glass_border_col(
-    dst: &mut [u8; 4],
-    (col, py): (u32, f64),
-    g: &GlassShellGeom,
-    (rad, sh_dy, style): (f64, f64, &GlassShellStyle),
-) {
-    let px = f64::from(col) + 0.5 - g.cx;
-    let q = RoundedRectQuery {
-        px,
-        py,
-        bx: g.bx,
-        by: g.by,
-        top_radius: g.top_r,
-        bottom_radius: g.bot_r,
-    };
-    let inside = rounded_rect_inside_superellipse(q, g.power);
-    let cov = (inside + 0.5).clamp(0., 1.);
-    let sh = if style.shadow_on && cov < 1. {
-        glass_shadow_at((px / g.scale).abs() - g.pose.width * 0.5 + rad, sh_dy, rad)
-    } else {
-        0.
-    };
-    let rim = if cov > 0. {
-        (0.5 + 0.85 * g.scale - inside).clamp(0., 1.)
-    } else {
-        0.
-    };
-    paint_glass_pixel(
-        dst,
-        (cov, rim, sh),
-        (style.dark, style.rim_on, style.has_plate),
-    );
-}
-
-fn glass_row_inner_bounds(
-    py: f64,
-    g: &GlassShellGeom,
-    rim_on: bool,
-    (ext_l, ext_r): (u32, u32),
-) -> (u32, u32) {
-    let rim_margin = if rim_on { 0.5 + 0.85 * g.scale } else { 0.5 };
-    if g.by - py.abs() <= rim_margin + 1e-6 {
-        return (ext_r, ext_r);
-    }
-    let r_px = if py < 0. { g.top_r } else { g.bot_r };
-    let inset = if py.abs() > g.by - r_px {
-        r_px.max(rim_margin)
-    } else {
-        rim_margin
-    };
-    let inner_half = g.bx - inset;
-    if inner_half <= 1. {
-        return (ext_r, ext_r);
-    }
-    let l = pixel_bound((g.cx - inner_half).ceil() + 1.).clamp(ext_l, ext_r);
-    let r = pixel_bound((g.cx + inner_half).floor()).clamp(l, ext_r);
-    (l, r)
-}
-
-fn paint_glass_row_slice(
-    line: &mut [[u8; 4]],
+fn paint_glass_row(
+    image: &mut RgbaImage,
     (row, x0, x1): (u32, u32, u32),
     g: &GlassShellGeom,
-    style: &GlassShellStyle,
+    (shadow_on, opts): (bool, (f64, bool, bool)),
 ) {
     let py = f64::from(row) + 0.5 - g.cy;
     let rad = if py < 0. {
@@ -2563,37 +2327,29 @@ fn paint_glass_row_slice(
         g.pose.radius
     };
     let sh_dy = ((py / g.scale) - 4.).abs() - g.pose.height * 0.5 + rad;
-    let sh_ctx = (rad, sh_dy, style.shadow_on);
-    if py.abs() >= g.by + 0.5 {
-        paint_glass_exterior_span(&mut line[x0 as usize..x1 as usize], x0, g, sh_ctx);
-        return;
-    }
-    let ext_l = pixel_bound((g.cx - g.bx - 0.5).floor()).clamp(x0, x1);
-    let ext_r = pixel_bound((g.cx + g.bx + 0.5).ceil() + 1.).clamp(ext_l, x1);
-    let (in_l, in_r) = glass_row_inner_bounds(py, g, style.rim_on, (ext_l, ext_r));
-    paint_glass_exterior_span(&mut line[x0 as usize..ext_l as usize], x0, g, sh_ctx);
-    paint_glass_exterior_span(&mut line[ext_r as usize..x1 as usize], ext_r, g, sh_ctx);
-    paint_glass_interior_span(&mut line[in_l as usize..in_r as usize], style);
-    for col in (ext_l..in_l).chain(in_r..ext_r) {
-        paint_glass_border_col(&mut line[col as usize], (col, py), g, (rad, sh_dy, style));
-    }
-}
-
-impl GlassShellGeom {
-    fn new(pose: Pose, (x, y, scale): (f64, f64, f64), power: f64) -> Self {
-        let (bx, by) = (pose.width * 0.5 * scale, pose.height * 0.5 * scale);
-        let max_r = bx.min(by);
-        Self {
-            pose,
-            scale,
-            power: if power > 0. { power } else { 3. },
-            bx,
-            by,
-            cx: (x + pose.width * 0.5) * scale,
-            cy: (y + pose.height * 0.5) * scale,
-            top_r: (pose.top_radius * scale).min(max_r),
-            bot_r: (pose.radius * scale).min(max_r),
-        }
+    for col in x0..x1 {
+        let px = f64::from(col) + 0.5 - g.cx;
+        let q = RoundedRectQuery {
+            px,
+            py,
+            bx: g.bx,
+            by: g.by,
+            top_radius: g.top_r,
+            bottom_radius: g.bot_r,
+        };
+        let res = rounded_rect_edge_superellipse(q, g.power);
+        let cov = (res.inside + 0.5).clamp(0., 1.);
+        let sh = if shadow_on && cov < 1. {
+            glass_shadow_at((px / g.scale).abs() - g.pose.width * 0.5 + rad, sh_dy, rad)
+        } else {
+            0.
+        };
+        let rim = if cov > 0. {
+            (0.5 + 0.85 * g.scale - res.inside).clamp(0., 1.)
+        } else {
+            0.
+        };
+        paint_glass_pixel(&mut image.get_pixel_mut(col, row).0, (cov, rim, sh), opts);
     }
 }
 
@@ -2610,30 +2366,29 @@ fn paint_glass_shell(
             (scale, x + pose.width * 0.5, y),
         );
     }
-    let geom = GlassShellGeom::new(pose, (x, y, scale), model.glass_power);
-    let width = image.width();
-    let x0 = pixel_bound((x - 24.) * scale).min(width);
-    let x1 = pixel_bound(((x + pose.width + 24.) * scale).ceil()).min(width);
+    let (bx, by) = (pose.width * 0.5 * scale, pose.height * 0.5 * scale);
+    let max_r = bx.min(by);
+    let geom = GlassShellGeom {
+        pose,
+        scale,
+        power: if model.glass_power > 0. {
+            model.glass_power
+        } else {
+            3.
+        },
+        bx,
+        by,
+        cx: (x + pose.width * 0.5) * scale,
+        cy: (y + pose.height * 0.5) * scale,
+        top_r: (pose.top_radius * scale).min(max_r),
+        bot_r: (pose.radius * scale).min(max_r),
+    };
+    let x0 = pixel_bound((x - 24.) * scale);
+    let x1 = pixel_bound(((x + pose.width + 24.) * scale).ceil()).min(image.width());
     let y1 = pixel_bound(((y + pose.height + 25.) * scale).ceil()).min(image.height());
-    let y0 = pixel_bound(((y - 21.) * scale).floor()).min(y1);
-    let flags = u8::from(!model.hide_glass_rims())
-        | (u8::from(plate.is_some()) << 1)
-        | (u8::from(model.enable_shadow()) << 2);
-    let style = GlassShellStyle::new(model.glass_dark, flags);
-    let stride = width as usize;
-    let (pixels, _) = image.as_mut().as_chunks_mut::<4>();
-    for row in 0..y0 {
-        let start = row as usize * stride;
-        pixels[start + x0 as usize..start + x1 as usize].fill([0; 4]);
-    }
-    for row in y0..y1 {
-        let start = row as usize * stride;
-        paint_glass_row_slice(
-            &mut pixels[start..start + stride],
-            (row, x0, x1),
-            &geom,
-            &style,
-        );
+    let opts = (model.glass_dark, !model.hide_glass_rims(), plate.is_some());
+    for row in 0..y1 {
+        paint_glass_row(image, (row, x0, x1), &geom, (model.enable_shadow(), opts));
     }
 }
 
@@ -3037,154 +2792,6 @@ mod tests {
         let shadow = view.image.get_pixel(cx, sh_y).0;
         assert!(shadow[3] > 0 && shadow[3] < 150);
         assert_eq!(&shadow[..3], &[0, 0, 0]);
-        Ok(())
-    }
-
-    #[test]
-    fn fast_spotlight_glass_shell_and_fade_match_scalar_reference_bit_for_bit() -> Result<()> {
-        for (scale, dark, top_r, rim_on, shadow_on) in [
-            (1.0, 0.0, 0.0, true, true),
-            (1.25, 0.64, 18.0, true, true),
-            (1.5, 0.42, 0.0, false, false),
-        ] {
-            let pose = Pose {
-                width: 180.,
-                height: 92.,
-                radius: 20.,
-                top_radius: top_r,
-                opacity: 0.63,
-                ..Default::default()
-            };
-            let width = pixel_bound((WIDTH * scale).ceil());
-            let height = pixel_bound((200. * scale).ceil());
-            let left = (WIDTH - pose.width) * 0.5;
-            let top = SHELL_TOP;
-            let base = RgbaImage::from_fn(width, height, |px, py| {
-                image::Rgba([
-                    u8::try_from((px * 7 + py * 3) % 256).unwrap_or(0),
-                    u8::try_from((px * 11 + py * 5) % 256).unwrap_or(0),
-                    u8::try_from((px * 13 + py * 17) % 256).unwrap_or(0),
-                    255,
-                ])
-            });
-            for has_plate in [false, true] {
-                let mut fast = base.clone();
-                let mut expected = base.clone();
-                let flags =
-                    u8::from(rim_on) | (u8::from(has_plate) << 1) | (u8::from(shadow_on) << 2);
-                let style = GlassShellStyle::new(dark, flags);
-                let (bx, by) = (pose.width * 0.5 * scale, pose.height * 0.5 * scale);
-                let max_r = bx.min(by);
-                let geom = GlassShellGeom {
-                    pose,
-                    scale,
-                    power: 3.,
-                    bx,
-                    by,
-                    cx: (left + pose.width * 0.5) * scale,
-                    cy: (top + pose.height * 0.5) * scale,
-                    top_r: (pose.top_radius * scale).min(max_r),
-                    bot_r: (pose.radius * scale).min(max_r),
-                };
-                let x0 = pixel_bound((left - 24.) * scale).min(width);
-                let x1 = pixel_bound(((left + pose.width + 24.) * scale).ceil()).min(width);
-                let y1 = pixel_bound(((top + pose.height + 25.) * scale).ceil()).min(height);
-                let stride = width as usize;
-                let (fast_px, _) = fast.as_mut().as_chunks_mut::<4>();
-                for row in 0..y1 {
-                    let row_start = row as usize * stride;
-                    paint_glass_row_slice(
-                        &mut fast_px[row_start..row_start + stride],
-                        (row, x0, x1),
-                        &geom,
-                        &style,
-                    );
-                }
-                for row in 0..y1 {
-                    let py = f64::from(row) + 0.5 - geom.cy;
-                    let rad = if py < 0. {
-                        geom.pose.top_radius
-                    } else {
-                        geom.pose.radius
-                    };
-                    let sh_dy = ((py / geom.scale) - 4.).abs() - geom.pose.height * 0.5 + rad;
-                    for col in x0..x1 {
-                        let px = f64::from(col) + 0.5 - geom.cx;
-                        let query = RoundedRectQuery {
-                            px,
-                            py,
-                            bx: geom.bx,
-                            by: geom.by,
-                            top_radius: geom.top_r,
-                            bottom_radius: geom.bot_r,
-                        };
-                        let res =
-                            vnotch_core::glass::rounded_rect_edge_superellipse(query, geom.power);
-                        let cov = (res.inside + 0.5).clamp(0., 1.);
-                        let sh = if shadow_on && cov < 1. {
-                            glass_shadow_at(
-                                (px / geom.scale).abs() - geom.pose.width * 0.5 + rad,
-                                sh_dy,
-                                rad,
-                            )
-                        } else {
-                            0.
-                        };
-                        let rim = if cov > 0. {
-                            (0.5 + 0.85 * geom.scale - res.inside).clamp(0., 1.)
-                        } else {
-                            0.
-                        };
-                        paint_glass_pixel(
-                            &mut expected.get_pixel_mut(col, row).0,
-                            (cov, rim, sh),
-                            (dark, rim_on, has_plate),
-                        );
-                    }
-                }
-                assert_eq!(
-                    fast, expected,
-                    "shell scale={scale} dark={dark} has_plate={has_plate}"
-                );
-
-                let mut view = View::new(
-                    vnotch_core::platform::round_to_i32_ties_even(96. * scale).cast_unsigned(),
-                    "en",
-                )?;
-                view.image = fast.clone();
-                view.damage_bottom = y1;
-                view.fade(pose);
-                for row in 0..y1 {
-                    let vy = ((f64::from(row) + 0.5) / scale - SHELL_TOP - pose.height * 0.5).abs()
-                        - pose.height * 0.5
-                        + pose.radius;
-                    for col in 0..width {
-                        let px = &mut expected.get_pixel_mut(col, row).0;
-                        if px[3] == 0 {
-                            continue;
-                        }
-                        for ch in px.iter_mut() {
-                            *ch = crate::render::byte(f64::from(*ch) * pose.opacity);
-                        }
-                        let ux = ((f64::from(col) + 0.5) / scale - WIDTH * 0.5).abs()
-                            - pose.width * 0.5
-                            + pose.radius;
-                        let dist = if ux > 0. && vy > 0. {
-                            ux.hypot(vy)
-                        } else {
-                            ux.max(vy)
-                        };
-                        let inside = (0.5 + (pose.radius - 1. - dist) * scale).clamp(0., 1.);
-                        px[3] +=
-                            crate::render::byte((255. - f64::from(px[3])) * pose.opacity * inside);
-                    }
-                }
-                assert_eq!(
-                    view.image, expected,
-                    "fade scale={scale} dark={dark} has_plate={has_plate}"
-                );
-            }
-        }
         Ok(())
     }
 

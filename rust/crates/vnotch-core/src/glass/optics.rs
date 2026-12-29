@@ -99,26 +99,22 @@ pub fn analyze_backdrop_samples(rgb_samples: &[i32], columns: i32, rows: i32) ->
 }
 
 fn accumulate_rgb_luminance(samples: &[i32], luminance: &mut [f64]) -> ([f64; 4], f64, f64) {
-    let (mut sum_r, mut sum_g, mut sum_b, mut sum_l) = (0u32, 0u32, 0u32, 0.0f64);
+    let mut sums = [0.0f64; 4];
     let (mut min_l, mut max_l) = (255.0f64, 0.0f64);
-    for (&rgb, lum_slot) in samples.iter().zip(luminance.iter_mut()) {
-        let r_u = ((rgb >> 16) & 0xFF).cast_unsigned();
-        let g_u = ((rgb >> 8) & 0xFF).cast_unsigned();
-        let b_u = (rgb & 0xFF).cast_unsigned();
-        sum_r += r_u;
-        sum_g += g_u;
-        sum_b += b_u;
-        let l = 0.299 * f64::from(r_u) + 0.587 * f64::from(g_u) + 0.114 * f64::from(b_u);
-        *lum_slot = l;
-        sum_l += l;
+    for (i, &rgb) in samples.iter().enumerate() {
+        let r = f64::from((rgb >> 16) & 0xFF);
+        let g = f64::from((rgb >> 8) & 0xFF);
+        let b = f64::from(rgb & 0xFF);
+        let l = 0.299 * r + 0.587 * g + 0.114 * b;
+        luminance[i] = l;
+        sums[0] += r;
+        sums[1] += g;
+        sums[2] += b;
+        sums[3] += l;
         min_l = min_l.min(l);
         max_l = max_l.max(l);
     }
-    (
-        [f64::from(sum_r), f64::from(sum_g), f64::from(sum_b), sum_l],
-        min_l,
-        max_l,
-    )
+    (sums, min_l, max_l)
 }
 
 fn accumulate_highlight_direction(
@@ -273,7 +269,7 @@ fn sample_grid_8x8(
     }
 
     let mut luminance = [0.0f64; SAMPLE_GRID * SAMPLE_GRID];
-    let (mut sum_r, mut sum_g, mut sum_b, mut sum_l) = (0u32, 0u32, 0u32, 0.0f64);
+    let mut sums = [0.0f64; 4];
     let (mut min_l, mut max_l) = (255.0f64, 0.0f64);
     let origin_y = i64::from(rect.sample_y);
     let height_span = i64::from(rect.sample_h) - 1;
@@ -284,18 +280,17 @@ fn sample_grid_8x8(
         let lum_row = &mut luminance[gy * SAMPLE_GRID..(gy + 1) * SAMPLE_GRID];
         for (&x_off, lum_slot) in x_byte_offs.iter().zip(lum_row.iter_mut()) {
             let px = &dib_bits[row_off + x_off..row_off + x_off + 3];
-            sum_b += u32::from(px[0]);
-            sum_g += u32::from(px[1]);
-            sum_r += u32::from(px[2]);
-            let lum =
-                0.299 * f64::from(px[2]) + 0.587 * f64::from(px[1]) + 0.114 * f64::from(px[0]);
+            let (blue, green, red) = (f64::from(px[0]), f64::from(px[1]), f64::from(px[2]));
+            let lum = 0.299 * red + 0.587 * green + 0.114 * blue;
             *lum_slot = lum;
-            sum_l += lum;
+            sums[0] += red;
+            sums[1] += green;
+            sums[2] += blue;
+            sums[3] += lum;
             min_l = min_l.min(lum);
             max_l = max_l.max(lum);
         }
     }
-    let sums = [f64::from(sum_r), f64::from(sum_g), f64::from(sum_b), sum_l];
     (luminance, sums, (min_l, max_l))
 }
 

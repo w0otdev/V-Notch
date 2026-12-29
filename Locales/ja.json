@@ -1230,7 +1230,6 @@
   "debug.testBluetooth": "BT テスト",
   "debug.trimMemory": "RAM 解放",
   "debug.openData": "データ開く",
-  "debug.toggleGlass": "Liquid Glass",
   "debug.toggleIsland": "アイランド",
   "debug.toggleMotion": "視差なし",
   "display.title": "ディスプレイ",

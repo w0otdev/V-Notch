@@ -356,45 +356,9 @@ pub struct HitPixelSummary {
     pub all_opaque: bool,
 }
 
-#[inline]
-fn row_all_opaque(row: &[u32]) -> bool {
-    let (chunks, rem) = row.as_chunks::<8>();
-    for c in chunks {
-        if (c[0] & c[1] & c[2] & c[3] & c[4] & c[5] & c[6] & c[7]) < 0xFF00_0000 {
-            return false;
-        }
-    }
-    rem.iter().all(|&px| px >= 0xFF00_0000)
-}
-
-#[inline]
-fn row_all_zero(row: &[u32]) -> bool {
-    let (chunks, rem) = row.as_chunks::<8>();
-    for c in chunks {
-        if (c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7]) != 0 {
-            return false;
-        }
-    }
-    rem.iter().all(|&px| px == 0)
-}
-
-#[inline]
-fn row_has_nonzero_alpha(row: &[u32]) -> bool {
-    let (chunks, rem) = row.as_chunks::<8>();
-    for c in chunks {
-        if ((c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7]) & 0xFF00_0000) != 0 {
-            return true;
-        }
-    }
-    rem.iter().any(|&px| (px & 0xFF00_0000) != 0)
-}
-
-fn inspect_layer_hit_general(
-    wpx: &[u32],
-    stride_px: usize,
-    hw: usize,
-    hh: usize,
-) -> HitPixelSummary {
+/// Inspects `hw x hh` BGRA8 pixels in `wpx` (`stride_px` pixels per row) for alpha coverage.
+#[must_use]
+pub fn inspect_layer_hit(wpx: &[u32], stride_px: usize, hw: usize, hh: usize) -> HitPixelSummary {
     let (mut any_pixel, mut all_opaque, mut saw_alpha, mut saw_zero_alpha) =
         (false, true, false, false);
     for row in 0..hh {
@@ -421,56 +385,9 @@ fn inspect_layer_hit_general(
     }
 }
 
-fn inspect_zero_prefix(wpx: &[u32], stride_px: usize, hw: usize, hh: usize) -> HitPixelSummary {
-    for row in 0..hh {
-        let slice = &wpx[row * stride_px..row * stride_px + hw];
-        if !row_all_zero(slice) {
-            let needs_blend =
-                (row..hh).any(|r| row_has_nonzero_alpha(&wpx[r * stride_px..r * stride_px + hw]));
-            return HitPixelSummary {
-                any_pixel: true,
-                needs_blend,
-                all_opaque: false,
-            };
-        }
-    }
-    HitPixelSummary {
-        any_pixel: false,
-        needs_blend: false,
-        all_opaque: false,
-    }
-}
-
-/// Inspects `hw x hh` BGRA8 pixels in `wpx` (`stride_px` pixels per row) for alpha coverage.
-#[must_use]
-pub fn inspect_layer_hit(wpx: &[u32], stride_px: usize, hw: usize, hh: usize) -> HitPixelSummary {
-    if hw == 0 || hh == 0 {
-        return HitPixelSummary {
-            any_pixel: false,
-            needs_blend: false,
-            all_opaque: true,
-        };
-    }
-    let first = wpx[0];
-    if first >= 0xFF00_0000 {
-        let all_opaque =
-            (0..hh).all(|row| row_all_opaque(&wpx[row * stride_px..row * stride_px + hw]));
-        return HitPixelSummary {
-            any_pixel: true,
-            needs_blend: !all_opaque,
-            all_opaque,
-        };
-    }
-    if first == 0 {
-        return inspect_zero_prefix(wpx, stride_px, hw, hh);
-    }
-    inspect_layer_hit_general(wpx, stride_px, hw, hh)
-}
-
 #[inline]
 const fn blend_premul_channel(src_ch: u32, dst_ch: u32, inv_alpha: u32) -> u32 {
-    let t = dst_ch * inv_alpha + 128;
-    let sum = src_ch + ((t + (t >> 8)) >> 8);
+    let sum = src_ch + (dst_ch * inv_alpha + 127) / 255;
     if sum < 255 { sum } else { 255 }
 }
 
@@ -594,73 +511,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn blend_premul_channel_shift_add_matches_exact_division_exhaustively() {
-        for dst_ch in 0..=255u32 {
-            for inv_alpha in 0..=255u32 {
-                let t = dst_ch * inv_alpha + 128;
-                let fast = (t + (t >> 8)) >> 8;
-                let exact = (dst_ch * inv_alpha + 127) / 255;
-                assert_eq!(fast, exact, "dst_ch={dst_ch} inv_alpha={inv_alpha}");
-                assert_eq!(
-                    blend_premul_channel(100, dst_ch, inv_alpha),
-                    (100 + exact).min(255)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn inspect_layer_hit_fast_paths_match_reference_state_machine() {
-        let classes = [0u32, 0x0012_3456, 0x7F11_2233, 0xFF44_5566];
-        assert_eq!(
-            inspect_layer_hit(&[], 0, 0, 0),
-            inspect_layer_hit_general(&[], 0, 0, 0)
-        );
-        assert_eq!(
-            inspect_layer_hit(&[0], 1, 0, 1),
-            inspect_layer_hit_general(&[0], 1, 0, 1)
-        );
-        for &fill in &classes {
-            for &patch in &classes {
-                for pos in [0usize, 1, 7, 8, 9, 17, 19] {
-                    let mut buf = vec![fill; 3 * 12];
-                    let (row, col) = (pos / 10, pos % 10);
-                    if row < 3 {
-                        buf[row * 12 + col] = patch;
-                    }
-                    assert_eq!(
-                        inspect_layer_hit(&buf, 12, 10, 3),
-                        inspect_layer_hit_general(&buf, 12, 10, 3)
-                    );
-                }
-            }
-        }
-    }
-
     proptest! {
         #![proptest_config(miri_safe_proptest_config())]
-
-        #[test]
-        fn inspect_layer_hit_matches_reference_for_random_buffers(
-            hw in 0usize..=18,
-            hh in 0usize..=5,
-            pad in 0usize..=4,
-            kinds in prop::collection::vec(0u8..4, 18 * 5),
-        ) {
-            let stride = hw + pad;
-            let palette = [0u32, 0x00AA_BBCC, 0x8012_3456, 0xFF01_0203];
-            let mut buf = vec![0x7777_7777u32; hh * stride];
-            for r in 0..hh {
-                for c in 0..hw {
-                    buf[r * stride + c] = palette[usize::from(kinds[r * hw + c])];
-                }
-            }
-            prop_assert_eq!(
-                inspect_layer_hit(&buf, stride, hw, hh),
-                inspect_layer_hit_general(&buf, stride, hw, hh)
-            );
-        }
 
         #[test]
         fn pad_request_always_remains_within_virtual_screen_when_req_inside(

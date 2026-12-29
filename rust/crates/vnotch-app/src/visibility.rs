@@ -392,6 +392,11 @@ impl Visibility {
         self.slide.is_some_and(|anim| !anim.finished(now))
     }
 
+    pub(super) fn needs_present(&self) -> bool {
+        // The last frame commits SW_HIDE even if the slide deadline has passed.
+        self.slide.is_some()
+    }
+
     pub(super) fn pose(&self, now: f64) -> (f64, f64) {
         if let Some(anim) = self.slide {
             return anim.pose(now);
@@ -662,6 +667,7 @@ impl Preview {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             }
         } else {
+            self.desktop_layer.cancel_demotion(self.hwnd);
             self.visibility.begin_show(self.panels.last_now, animate);
             // SAFETY: UI-thread popup revealed without taking foreground focus.
             unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };

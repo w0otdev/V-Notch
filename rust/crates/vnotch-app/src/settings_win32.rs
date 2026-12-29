@@ -147,7 +147,6 @@ mod tests {
             enable_local_only_mode: true,
             allow_online_ai: false,
             enable_debug_mode: true,
-            notch_style: "default".into(),
             enable_dynamic_island_mode: false,
             spotlight_ai_provider: "OpenAI".into(),
             spotlight_open_ai_model: "gpt-4o".into(),
@@ -160,9 +159,6 @@ mod tests {
         assert!(!effective_online_ai(&draft, &baseline, false));
         assert!(effective_online_ai(&draft, &baseline, true));
 
-        draft.notch_style = "liquidglass".into();
-        assert!(inspector_settings_changed(&baseline, &draft));
-        draft.notch_style = "default".into();
         draft.enable_dynamic_island_mode = true;
         assert!(inspector_settings_changed(&baseline, &draft));
 
@@ -7225,7 +7221,6 @@ fn inspector_settings_changed(old: &NotchSettings, next: &NotchSettings) -> bool
         || (next.enable_debug_mode
             && (old.language != next.language
                 || old.invisible_mode != next.invisible_mode
-                || old.notch_style != next.notch_style
                 || old.enable_dynamic_island_mode != next.enable_dynamic_island_mode))
 }
 

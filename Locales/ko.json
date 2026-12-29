@@ -1230,7 +1230,6 @@
   "debug.testBluetooth": "BT 테스트",
   "debug.trimMemory": "RAM 정리",
   "debug.openData": "데이터 폴더",
-  "debug.toggleGlass": "Liquid Glass",
   "debug.toggleIsland": "아일랜드",
   "debug.toggleMotion": "모션 끄기",
   "display.title": "디스플레이",

@@ -300,6 +300,13 @@ impl Indicator {
     }
 
     #[cfg(test)]
+    pub(super) fn queue_snapshot(&mut self, state: PrivacyStateSnapshot) -> crate::Result<()> {
+        let host = self.host.get_or_insert_with(PrivacyMonitorHost::new);
+        host.events().push(M05Event::PrivacyChanged(state))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn active_color(&self) -> Option<Color> {
         self.current
     }

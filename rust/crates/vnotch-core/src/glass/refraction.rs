@@ -11,15 +11,11 @@ use rayon::prelude::*;
 
 use crate::error::VnCoreError;
 
-/// Sentinel in `cell[4]` marking a two-tap filtered footprint cell.
-pub const FILTERED_FOOTPRINT: i32 = -1;
+const FILTERED_FOOTPRINT: i32 = -1;
 const GATHER_PAR_THRESHOLD_PIXELS: usize = 40_000;
 const GATHER_PAR_CHUNK_PIXELS: usize = 4_096;
 const MAP_PAR_THRESHOLD_ROWS: i32 = 64;
-const MAP_PAR_STRIPE_ROWS: usize = 4;
-/// IEEE-754 `2^52`: adding to `v in [0, 2^51]` rounds ties-to-even in low mantissa bits.
-const ROUND_TIES_EVEN_MAGIC: f64 = 4_503_599_627_370_496.0;
-const STRAIGHT_WALL_MAX_LEN: usize = 4_096;
+const MAP_PAR_STRIPE_ROWS: usize = 16;
 
 /// Signed distance and inward unit normal from a rounded rectangle boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -154,11 +150,7 @@ pub struct RefractGatherConfig {
 /// Quintic smootherstep clamped to `[0.0, 1.0]`.
 #[must_use]
 pub fn smoother01(x: f64) -> f64 {
-    smoother01_unit(x.clamp(0.0, 1.0))
-}
-
-#[inline]
-fn smoother01_unit(t: f64) -> f64 {
+    let t = x.clamp(0.0, 1.0);
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
@@ -214,10 +206,6 @@ fn superellipse_corner_edge(
     let (len_n, dx, dy) = if (n - 3.0).abs() < 0.01 {
         let len3 = (qx * qx * qx + qy * qy * qy).max(1e-4).cbrt();
         (len3, qx * qx, qy * qy)
-    } else if (n - 4.0).abs() < 0.01 {
-        let (cx, cy) = (qx.max(1e-4), qy.max(1e-4));
-        let (x2, y2) = (cx * cx, cy * cy);
-        ((x2 * x2 + y2 * y2).sqrt().sqrt(), cx * x2, cy * y2)
     } else {
         let (clamped_x, clamped_y) = (qx.max(1e-4), qy.max(1e-4));
         let len_p = (clamped_x.powf(n) + clamped_y.powf(n)).powf(1.0 / n);
@@ -228,25 +216,6 @@ fn superellipse_corner_edge(
         inside: r - len_n,
         inward_x: nx * dx / d_len,
         inward_y: ny * dy / d_len,
-    }
-}
-
-/// Evaluates signed distance (without unit normals) to a superellipse rounded rectangle centered at `(0, 0)`.
-#[must_use]
-pub fn rounded_rect_inside_superellipse(q: RoundedRectQuery, power_factor: f64) -> f64 {
-    let r = if q.py < 0.0 {
-        q.top_radius
-    } else {
-        q.bottom_radius
-    };
-    let qx = q.px.abs() - (q.bx - r);
-    let qy = (if q.py < 0.0 { -q.py } else { q.py }) - (q.by - r);
-    if qx > 0.0 && qy > 0.0 {
-        CornerShape::from_power_factor(power_factor).corner_inside(r, qx, qy)
-    } else if qx > qy {
-        r - qx
-    } else {
-        r - qy
     }
 }
 
@@ -292,72 +261,6 @@ fn glass_hash(ix: i32, iy: i32) -> f64 {
     glass_hash_premul(ix, iy.wrapping_mul(668_265_263))
 }
 
-#[derive(Clone, Copy)]
-struct NoiseCell {
-    ix: i32,
-    ix_f: f64,
-    h00: f64,
-    dh0: f64,
-    h01: f64,
-    dh1: f64,
-    fy: f64,
-}
-
-impl NoiseCell {
-    #[inline]
-    fn eval(self, cx: f64) -> f64 {
-        let fx = smoother01_unit(cx - self.ix_f);
-        let top = self.h00 + self.dh0 * fx;
-        let bottom = self.h01 + self.dh1 * fx;
-        top + (bottom - top) * self.fy
-    }
-}
-
-#[derive(Clone, Copy)]
-struct NoiseCellPair {
-    ix: [i32; 2],
-    ix_f: [f64; 2],
-    h00: [f64; 2],
-    dh0: [f64; 2],
-    h01: [f64; 2],
-    dh1: [f64; 2],
-    fy: [f64; 2],
-}
-
-impl NoiseCellPair {
-    #[inline]
-    const fn from_cells(x: NoiseCell, y: NoiseCell) -> Self {
-        Self {
-            ix: [x.ix, y.ix],
-            ix_f: [x.ix_f, y.ix_f],
-            h00: [x.h00, y.h00],
-            dh0: [x.dh0, y.dh0],
-            h01: [x.h01, y.h01],
-            dh1: [x.dh1, y.dh1],
-            fy: [x.fy, y.fy],
-        }
-    }
-
-    #[inline]
-    fn eval(self, px: f64) -> [f64; 2] {
-        let t0 = px - self.ix_f[0];
-        let t1 = (px + 19.7) - self.ix_f[1];
-        let fx = [smoother01_unit(t0), smoother01_unit(t1)];
-        let top = [
-            self.h00[0] + self.dh0[0] * fx[0],
-            self.h00[1] + self.dh0[1] * fx[1],
-        ];
-        let bot = [
-            self.h01[0] + self.dh1[0] * fx[0],
-            self.h01[1] + self.dh1[1] * fx[1],
-        ];
-        [
-            top[0] + (bot[0] - top[0]) * self.fy[0],
-            top[1] + (bot[1] - top[1]) * self.fy[1],
-        ]
-    }
-}
-
 /// Row-hoisted, cell-cached 2D value noise evaluator bit-exact with [`value_noise`].
 struct RowNoiseSampler {
     valid_y: bool,
@@ -369,42 +272,47 @@ struct RowNoiseSampler {
     h10: f64,
     h01: f64,
     h11: f64,
-    dh0: f64,
-    dh1: f64,
 }
 
 impl RowNoiseSampler {
     #[inline]
     fn new(py: f64) -> Self {
-        let (valid_y, fy, iy_mul, next_iy_mul) = if py.is_finite() {
-            let cy = py.clamp(-1e8, 1e8);
-            let iy = floor_i32(cy);
-            (
-                true,
-                smoother01_unit(cy - f64::from(iy)),
-                iy.wrapping_mul(668_265_263),
-                iy.wrapping_add(1).wrapping_mul(668_265_263),
-            )
-        } else {
-            (false, 0.0, 0, 0)
-        };
+        if !py.is_finite() {
+            return Self {
+                valid_y: false,
+                fy: 0.0,
+                iy_mul: 0,
+                iy1_mul: 0,
+                cached_ix: i32::MIN,
+                h00: 0.0,
+                h10: 0.0,
+                h01: 0.0,
+                h11: 0.0,
+            };
+        }
+        let cy = py.clamp(-1e8, 1e8);
+        let iy = floor_i32(cy);
+        let fy = smoother01(cy - f64::from(iy));
         Self {
-            valid_y,
+            valid_y: true,
             fy,
-            iy_mul,
-            iy1_mul: next_iy_mul,
+            iy_mul: iy.wrapping_mul(668_265_263),
+            iy1_mul: iy.wrapping_add(1).wrapping_mul(668_265_263),
             cached_ix: i32::MIN,
             h00: 0.0,
             h10: 0.0,
             h01: 0.0,
             h11: 0.0,
-            dh0: 0.0,
-            dh1: 0.0,
         }
     }
 
     #[inline]
-    fn load_cell(&mut self, ix: i32) -> NoiseCell {
+    fn sample(&mut self, px: f64) -> f64 {
+        if !self.valid_y || !px.is_finite() {
+            return 0.5;
+        }
+        let cx = px.clamp(-1e8, 1e8);
+        let ix = floor_i32(cx);
         if ix != self.cached_ix {
             if self.cached_ix != i32::MIN && ix == self.cached_ix.wrapping_add(1) {
                 self.h00 = self.h10;
@@ -417,35 +325,12 @@ impl RowNoiseSampler {
                 self.h01 = glass_hash_premul(ix, self.iy1_mul);
                 self.h11 = glass_hash_premul(ix + 1, self.iy1_mul);
             }
-            self.dh0 = self.h10 - self.h00;
-            self.dh1 = self.h11 - self.h01;
             self.cached_ix = ix;
         }
-        NoiseCell {
-            ix,
-            ix_f: f64::from(ix),
-            h00: self.h00,
-            dh0: self.dh0,
-            h01: self.h01,
-            dh1: self.dh1,
-            fy: self.fy,
-        }
-    }
-
-    #[inline]
-    fn sample_clamped(&mut self, cx: f64) -> f64 {
-        self.load_cell(floor_i32(cx)).eval(cx)
-    }
-
-    #[inline]
-    fn sample_fast(&mut self, px: f64, bounded: bool) -> f64 {
-        if bounded {
-            return self.sample_clamped(px);
-        }
-        if !self.valid_y || !px.is_finite() {
-            return 0.5;
-        }
-        self.sample_clamped(px.clamp(-1e8, 1e8))
+        let fx = smoother01(cx - f64::from(ix));
+        let top = self.h00 + (self.h10 - self.h00) * fx;
+        let bottom = self.h01 + (self.h11 - self.h01) * fx;
+        top + (bottom - top) * self.fy
     }
 }
 
@@ -462,10 +347,16 @@ fn floor_i32(v: f64) -> i32 {
 #[inline]
 #[allow(
     clippy::cast_possible_truncation,
-    reason = "caller checks 0.0 <= v <= 256.0; low 32 bits of (v + 2^52) equal exact round-ties-even"
+    reason = "caller checks 0.0 <= v <= 256.0 before calling round_ties_even_nonneg"
 )]
 fn round_ties_even_nonneg(v: f64) -> i32 {
-    ((v + ROUND_TIES_EVEN_MAGIC).to_bits() as u32).cast_signed()
+    let t = v as i32;
+    let frac = v - f64::from(t);
+    if frac > 0.5 || (frac.to_bits() == 0.5_f64.to_bits() && (t & 1) != 0) {
+        t + 1
+    } else {
+        t
+    }
 }
 
 /// Deterministic 2D value noise in `[0.0, 1.0]` used by refraction distortion.
@@ -503,20 +394,18 @@ fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
 #[inline]
 #[allow(
     clippy::cast_possible_truncation,
-    reason = "caller guarantees 0.0 <= coord < max_f <= i32::MAX; 2^52 trick yields exact round-ties-even"
+    reason = "fast-path checks 0.0 <= coord < max_bound before truncating to i32"
 )]
-fn quantize_axis_interior(coord: f64) -> (i32, i32) {
-    let idx = coord as i32;
-    let q = (coord * 256.0 + ROUND_TIES_EVEN_MAGIC).to_bits() as u32;
-    let w = q
-        .wrapping_sub(idx.cast_unsigned().wrapping_shl(8))
-        .cast_signed();
-    (idx, w)
-}
-
-#[cold]
-#[inline(never)]
-fn quantize_axis_clamped(coord: f64, max_bound: i32) -> (i32, i32) {
+fn quantize_axis_coord(coord: f64, max_bound: i32) -> (i32, i32) {
+    let max_f = f64::from(max_bound);
+    if coord >= 0.0 && coord < max_f {
+        let idx = coord as i32;
+        let frac = coord - f64::from(idx);
+        return (
+            idx,
+            round_ties_even_nonneg((frac * 256.0).clamp(0.0, 256.0)).clamp(0, 256),
+        );
+    }
     if !coord.is_finite() || coord < 0.0 {
         return (0, 0);
     }
@@ -525,19 +414,6 @@ fn quantize_axis_clamped(coord: f64, max_bound: i32) -> (i32, i32) {
     } else {
         (0, 0)
     }
-}
-
-#[inline]
-fn quantize_axis_f64(coord: f64, max_bound: i32, max_f: f64) -> (i32, i32) {
-    if coord >= 0.0 && coord < max_f {
-        return quantize_axis_interior(coord);
-    }
-    quantize_axis_clamped(coord, max_bound)
-}
-
-#[inline]
-fn quantize_axis_coord(coord: f64, max_bound: i32) -> (i32, i32) {
-    quantize_axis_f64(coord, max_bound, f64::from(max_bound))
 }
 
 /// Packs a floating-point source sample coordinate into `(byte_idx, packed_weights)`.
@@ -722,7 +598,6 @@ fn validate_map_params(
 enum CornerShape {
     Circle,
     Squircle,
-    Quartic,
     General { n: f64, inv_n: f64 },
 }
 
@@ -734,8 +609,6 @@ impl CornerShape {
             Self::Circle
         } else if (n - 3.0).abs() < 0.01 {
             Self::Squircle
-        } else if (n - 4.0).abs() < 0.01 {
-            Self::Quartic
         } else {
             Self::General { n, inv_n: 1.0 / n }
         }
@@ -746,11 +619,6 @@ impl CornerShape {
         match self {
             Self::Circle => r - (qx * qx + qy * qy).sqrt().max(1e-12),
             Self::Squircle => r - (qx * qx * qx + qy * qy * qy).max(1e-4).cbrt(),
-            Self::Quartic => {
-                let (cx, cy) = (qx.max(1e-4), qy.max(1e-4));
-                let (x2, y2) = (cx * cx, cy * cy);
-                r - (x2 * x2 + y2 * y2).sqrt().sqrt()
-            }
             Self::General { n, inv_n } => {
                 let (clamped_x, clamped_y) = (qx.max(1e-4), qy.max(1e-4));
                 r - (clamped_x.powf(n) + clamped_y.powf(n)).powf(inv_n)
@@ -759,302 +627,11 @@ impl CornerShape {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CornerRowCache {
-    r: f64,
-    qy_p: f64,
-    outer_thresh: f64,
-    inner_thresh: f64,
-    diag_reject: f64,
-    has_inner_reject: bool,
-}
-
-impl CornerRowCache {
-    #[inline]
-    fn pow_metric(shape: CornerShape, v: f64) -> f64 {
-        match shape {
-            CornerShape::Circle => v * v,
-            CornerShape::Squircle => v * v * v,
-            CornerShape::Quartic => {
-                let v2 = v * v;
-                v2 * v2
-            }
-            CornerShape::General { n, .. } => v.powf(n),
-        }
-    }
-
-    #[inline]
-    fn new(shape: CornerShape, (r, qy): (f64, f64), rim: f64) -> Self {
-        let inner_r = r - rim;
-        let use_inner = inner_r > 0.1
-            && match shape {
-                CornerShape::General { n, .. } => n >= 1.0,
-                _ => true,
-            };
-        let qy_in = match shape {
-            CornerShape::Circle | CornerShape::Squircle => qy,
-            CornerShape::Quartic | CornerShape::General { .. } => qy.max(1e-4),
-        };
-        let diag_reject = match shape {
-            CornerShape::General { inv_n, .. } => {
-                let diag = r * 2.0_f64.powf(-inv_n) * (1.0 + 1e-9);
-                if qy > diag { diag.min(r) } else { r }
-            }
-            _ => r,
-        };
-        Self {
-            r,
-            qy_p: Self::pow_metric(shape, qy_in),
-            outer_thresh: Self::pow_metric(shape, r) * (1.0 + 1e-12),
-            inner_thresh: if use_inner {
-                Self::pow_metric(shape, inner_r * (1.0 - 1e-12))
-            } else {
-                0.0
-            },
-            diag_reject,
-            has_inner_reject: use_inner,
-        }
-    }
-
-    #[inline]
-    fn eval_in_rim(self, shape: CornerShape, qx: f64) -> Option<f64> {
-        if qx >= self.diag_reject {
-            return None;
-        }
-        let sum = match shape {
-            CornerShape::Circle => qx * qx + self.qy_p,
-            CornerShape::Squircle => qx * qx * qx + self.qy_p,
-            CornerShape::Quartic => {
-                let x2 = qx.max(1e-4).powi(2);
-                x2 * x2 + self.qy_p
-            }
-            CornerShape::General { n, .. } => qx.max(1e-4).powf(n) + self.qy_p,
-        };
-        if sum >= self.outer_thresh || (self.has_inner_reject && sum <= self.inner_thresh) {
-            return None;
-        }
-        let length = match shape {
-            CornerShape::Circle => sum.sqrt().max(1e-12),
-            CornerShape::Squircle => sum.max(1e-4).cbrt(),
-            CornerShape::Quartic => sum.sqrt().sqrt(),
-            CornerShape::General { inv_n, .. } => sum.powf(inv_n),
-        };
-        Some(self.r - length)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PackedY {
-    row_off: i32,
-    aux_base: i32,
-}
-
-#[derive(Clone, Copy)]
-struct PackBounds {
+struct RowBuildCtx {
+    out_w: i32,
     src_w: i32,
     max_x: i32,
     max_y: i32,
-    max_x_f: f64,
-    max_y_f: f64,
-    flags: i32,
-}
-
-impl PackBounds {
-    fn new(src_w: i32, src_h: i32) -> Self {
-        let (max_x, max_y) = (src_w - 1, src_h - 1);
-        Self {
-            src_w,
-            max_x,
-            max_y,
-            max_x_f: f64::from(max_x),
-            max_y_f: f64::from(max_y),
-            flags: i32::from(max_x > 0) | (i32::from(max_y > 0) << 1),
-        }
-    }
-
-    #[inline]
-    fn pack(self, sx: f64, sy: f64) -> (i32, i32) {
-        let (ix, wx) = quantize_axis_f64(sx, self.max_x, self.max_x_f);
-        let (iy, wy) = quantize_axis_f64(sy, self.max_y, self.max_y_f);
-        (
-            (iy * self.src_w + ix) << 2,
-            self.flags | (wx << 2) | (wy << 12),
-        )
-    }
-
-    #[inline]
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "caller guarantees 0.0 <= sx < max_x_f and 0.0 <= sy < max_y_f; 2^52 trick yields exact round-ties-even"
-    )]
-    fn pack_interior(self, sx: f64, sy: f64) -> (i32, i32) {
-        let ix = sx as i32;
-        let iy = sy as i32;
-        let qx = (sx * 256.0 + ROUND_TIES_EVEN_MAGIC).to_bits() as u32;
-        let qy = (sy * 256.0 + ROUND_TIES_EVEN_MAGIC).to_bits() as u32;
-        let wx = qx
-            .wrapping_sub(ix.cast_unsigned().wrapping_shl(8))
-            .cast_signed();
-        let wy = qy
-            .wrapping_sub(iy.cast_unsigned().wrapping_shl(8))
-            .cast_signed();
-        (
-            (iy * self.src_w + ix) << 2,
-            self.flags | (wx << 2) | (wy << 12),
-        )
-    }
-
-    #[inline]
-    fn pack_y(self, sy: f64) -> PackedY {
-        let (iy, wy) = quantize_axis_f64(sy, self.max_y, self.max_y_f);
-        PackedY {
-            row_off: iy * self.src_w,
-            aux_base: self.flags | (wy << 12),
-        }
-    }
-
-    #[inline]
-    fn pack_with_y(self, sx: f64, py: PackedY) -> (i32, i32) {
-        let (ix, wx) = quantize_axis_f64(sx, self.max_x, self.max_x_f);
-        ((py.row_off + ix) << 2, py.aux_base | (wx << 2))
-    }
-
-    #[inline]
-    fn pack_with_y_interior(sx: f64, py: PackedY) -> (i32, i32) {
-        let (ix, wx) = quantize_axis_interior(sx);
-        ((py.row_off + ix) << 2, py.aux_base | (wx << 2))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WallMode {
-    Passthrough,
-    Filtered { spread: f64, chroma_q8: i32 },
-    Mono,
-    Chroma { ca_s: f64 },
-}
-
-#[derive(Clone, Copy)]
-struct StraightWallEntry {
-    qx: f64,
-    travel: f64,
-    ds: f64,
-    mode: WallMode,
-}
-
-impl StraightWallEntry {
-    #[inline]
-    const fn passthrough(qx: f64) -> Self {
-        Self {
-            qx,
-            travel: 0.0,
-            ds: 0.0,
-            mode: WallMode::Passthrough,
-        }
-    }
-
-    #[inline]
-    fn to_rim_optics(self, axis_y: f64, row_base_y: f64) -> RimOptics {
-        let mode = match self.mode {
-            WallMode::Passthrough => return RimOptics::PASSTHROUGH,
-            WallMode::Filtered { spread, chroma_q8 } => RimOpticsMode::Filtered {
-                spread,
-                dy: axis_y * spread,
-                chroma_q8,
-            },
-            WallMode::Mono => RimOpticsMode::Mono,
-            WallMode::Chroma { ca_s } => RimOpticsMode::Chroma {
-                ca_s,
-                ca_y: axis_y * ca_s,
-            },
-        };
-        RimOptics {
-            travel: self.travel,
-            sy_base: row_base_y + axis_y * self.travel,
-            ds: self.ds,
-            mode,
-        }
-    }
-}
-
-enum WallLookup {
-    Outside,
-    Wall(StraightWallEntry),
-    FlatOrInterior,
-}
-
-struct StraightWallProfile {
-    start_x: i64,
-    entries: Vec<StraightWallEntry>,
-}
-
-impl StraightWallProfile {
-    const fn empty() -> Self {
-        Self {
-            start_x: 0,
-            entries: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "bounded_coords ensures x fits exactly in f64; len capped at STRAIGHT_WALL_MAX_LEN"
-    )]
-    fn build(ctx: &RowBuildCtx, rim_lut: RimLut<'_>, r: f64) -> Self {
-        if !ctx.bounded_coords || ctx.half_x <= 0.0 {
-            return Self::empty();
-        }
-        let start_x = (ctx.cx - ctx.half_x).floor() as i64;
-        let mid_x = (ctx.mirror_sum + 1).div_euclid(2);
-        let rim_end = ((ctx.cx - ctx.half_x + ctx.rim).ceil() as i64 + 2).min(mid_x + 1);
-        if rim_end <= start_x {
-            return Self::empty();
-        }
-        let len = (rim_end - start_x) as usize;
-        if len > STRAIGHT_WALL_MAX_LEN {
-            return Self::empty();
-        }
-        let bx_minus_r = ctx.half_x - r;
-        let mut entries = Vec::with_capacity(len);
-        for i in 0..len {
-            let x = start_x + i64::try_from(i).unwrap_or(0);
-            let lx = (x as f64) - ctx.cx;
-            let qx = lx.abs() - bx_minus_r;
-            let inside = r - qx;
-            let entry = if inside <= 0.0 || inside >= ctx.rim {
-                StraightWallEntry::passthrough(qx)
-            } else {
-                ctx.compute_straight_wall_entry(rim_lut, qx, inside)
-            };
-            entries.push(entry);
-        }
-        Self { start_x, entries }
-    }
-
-    #[inline]
-    fn lookup(&self, x: usize, mirror_sum: i64, qy: f64) -> WallLookup {
-        let xi = i64::try_from(x).unwrap_or(i64::MAX);
-        let idx = (xi - self.start_x).min((mirror_sum - xi) - self.start_x);
-        if idx < 0 {
-            return WallLookup::Outside;
-        }
-        match usize::try_from(idx).ok().and_then(|i| self.entries.get(i)) {
-            Some(&entry) if entry.qx > qy => WallLookup::Wall(entry),
-            _ => WallLookup::FlatOrInterior,
-        }
-    }
-}
-
-struct RowBuildCtx {
-    out_w: i32,
-    bounds: PackBounds,
     x_delta_i64: i64,
     y_delta_i64: i64,
     margin: f64,
@@ -1064,7 +641,6 @@ struct RowBuildCtx {
     half_y: f64,
     cx: f64,
     cy: f64,
-    mirror_sum: i64,
     top_r: f64,
     bottom_r: f64,
     u_chroma: f64,
@@ -1079,14 +655,10 @@ struct RowBuildCtx {
     lut_scale: f64,
     corner_shape: CornerShape,
     anchor_top_center_distortion: bool,
-    bounded_coords: bool,
-    walls: (StraightWallProfile, Option<StraightWallProfile>),
 }
 
 impl RowBuildCtx {
-    fn radii_and_bend(p: &GlassMapParams, min_half: f64) -> ((f64, f64), (f64, f64, f64)) {
-        let top_r = (p.top_corner_radius * p.out_scale).clamp(0.0, min_half);
-        let bottom_r = (p.bottom_corner_radius * p.out_scale).clamp(0.0, min_half);
+    fn rim_and_bend(p: &GlassMapParams, min_half: f64) -> (f64, f64, f64) {
         let refract_strength = p.refraction.clamp(0.0, 3.0);
         let rim = min_half.min((p.z_radius.clamp(0.02, 0.95) * 100.0 * p.out_scale).max(3.0));
         let bevel_shelf = if p.bevel_mode >= 1 { 0.22 } else { 0.0 };
@@ -1097,30 +669,21 @@ impl RowBuildCtx {
         };
         let dome_pull = (0.18 + bevel_shelf) * refract_strength.min(1.8);
         let lever = rim * 1.5 * p.edge_bend.max(0.0) * bend_gain;
-        ((top_r, bottom_r), (rim, dome_pull, lever))
+        (rim, dome_pull, lever)
     }
 
-    fn center_and_bounds(
-        p: &GlassMapParams,
-        (half_x, half_y): (f64, f64),
-    ) -> ((f64, f64), i64, bool) {
-        let mirror_sum = 2 * i64::from(p.notch_off_x) + i64::from(p.notch_w) - 1;
-        let cx = f64::from(p.notch_off_x) + (f64::from(p.notch_w) - 1.0) * 0.5;
-        let cy = f64::from(p.notch_off_y) + (f64::from(p.notch_h) - 1.0) * 0.5;
-        let bounded = cx.abs() + half_x + f64::from(p.out_w) < 1e9
-            && cy.abs() + half_y + f64::from(p.out_h) < 1e9;
-        ((cx, cy), mirror_sum, bounded)
-    }
-
-    #[allow(clippy::cast_precision_loss, reason = "lut_len fits in f64")]
     fn from_params(p: &GlassMapParams, lut_len: usize, ext: GlassMapOpticsExt) -> Self {
         let (half_x, half_y) = (f64::from(p.notch_w) * 0.5, f64::from(p.notch_h) * 0.5);
-        let ((top_r, bottom_r), (rim, dome_pull, lever)) =
-            Self::radii_and_bend(p, half_x.min(half_y).max(0.0));
-        let ((cx, cy), mirror_sum, bounded_coords) = Self::center_and_bounds(p, (half_x, half_y));
+        let min_half = half_x.min(half_y).max(0.0);
+        let top_r = (p.top_corner_radius * p.out_scale).clamp(0.0, min_half);
+        let (rim, dome_pull, lever) = Self::rim_and_bend(p, min_half);
+        #[allow(clippy::cast_precision_loss, reason = "lut_len fits in f64")]
+        let lut_scale = (lut_len - 1) as f64;
         Self {
             out_w: p.out_w,
-            bounds: PackBounds::new(p.src_w, p.src_h),
+            src_w: p.src_w,
+            max_x: p.src_w - 1,
+            max_y: p.src_h - 1,
             x_delta_i64: i64::from(p.margin) - i64::from(p.capture_shift_x),
             y_delta_i64: i64::from(p.margin) - i64::from(p.capture_shift_y),
             margin: f64::from(p.margin),
@@ -1128,11 +691,10 @@ impl RowBuildCtx {
             shift_y: f64::from(p.capture_shift_y),
             half_x,
             half_y,
-            cx,
-            cy,
-            mirror_sum,
+            cx: f64::from(p.notch_off_x) + (f64::from(p.notch_w) - 1.0) * 0.5,
+            cy: f64::from(p.notch_off_y) + (f64::from(p.notch_h) - 1.0) * 0.5,
             top_r,
-            bottom_r,
+            bottom_r: (p.bottom_corner_radius * p.out_scale).clamp(0.0, min_half),
             u_chroma: p.chromatic_aberration.clamp(0.0, 2.0),
             distort: p.distortion.clamp(0.0, 2.0),
             rim,
@@ -1142,34 +704,21 @@ impl RowBuildCtx {
             lever,
             inv_half_x: 1.0 / half_x.max(0.5),
             inv_half_y: 1.0 / half_y.max(0.5),
-            lut_scale: (lut_len - 1) as f64,
+            lut_scale,
             corner_shape: CornerShape::from_power_factor(ext.power_factor),
             anchor_top_center_distortion: ext.anchor_top_center_distortion,
-            bounded_coords,
-            walls: (StraightWallProfile::empty(), None),
-        }
-    }
-
-    fn with_straight_walls(mut self, rim_lut: RimLut<'_>) -> Self {
-        let top = StraightWallProfile::build(&self, rim_lut, self.top_r);
-        let bottom = (self.bottom_r.to_bits() != self.top_r.to_bits())
-            .then(|| StraightWallProfile::build(&self, rim_lut, self.bottom_r));
-        self.walls = (top, bottom);
-        self
-    }
-
-    #[inline]
-    fn wall_profile(&self, is_top: bool) -> &StraightWallProfile {
-        if is_top {
-            &self.walls.0
-        } else {
-            self.walls.1.as_ref().unwrap_or(&self.walls.0)
         }
     }
 
     #[inline]
     fn pack(&self, sx: f64, sy: f64) -> (i32, i32) {
-        self.bounds.pack(sx, sy)
+        pack_sample_coord(SampleCoordInput {
+            sx,
+            sy,
+            src_w: self.src_w,
+            max_x: self.max_x,
+            max_y: self.max_y,
+        })
     }
 
     #[inline]
@@ -1182,21 +731,12 @@ impl RowBuildCtx {
         if cells.is_empty() {
             return;
         }
-        let max_x_i64 = i64::from(self.bounds.max_x);
+        let max_x_i64 = i64::from(self.max_x);
         let first_raw = (x_start as i64) + self.x_delta_i64;
         let last_raw = first_raw + (cells.len() as i64) - 1;
         if first_raw >= 0 && last_raw <= max_x_i64 {
             let mut off = row_off_bytes + (first_raw as i32) * 4;
-            let (chunks, rem) = cells.as_chunks_mut::<4>();
-            for chunk in chunks {
-                let (o0, o1, o2, o3) = (off, off + 4, off + 8, off + 12);
-                chunk[0] = [o0, 0, o0, 0, o0, 0];
-                chunk[1] = [o1, 0, o1, 0, o1, 0];
-                chunk[2] = [o2, 0, o2, 0, o2, 0];
-                chunk[3] = [o3, 0, o3, 0, o3, 0];
-                off += 16;
-            }
-            for cell in rem {
+            for cell in cells {
                 *cell = [off, 0, off, 0, off, 0];
                 off += 4;
             }
@@ -1269,38 +809,107 @@ impl RowBuildCtx {
         (outer_l, outer_r)
     }
 
-    #[inline]
-    fn eval_inside(&self, r: f64, qx: f64, qy: f64) -> f64 {
-        if qx > 0.0 && qy > 0.0 {
-            self.corner_shape.corner_inside(r, qx, qy)
-        } else if qx > qy {
-            r - qx
-        } else {
-            r - qy
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "pixel x and clamped ix fit in i32"
+    )]
+    fn eval_rim_span(
+        &self,
+        rim_lut: RimLut<'_>,
+        (r, qy, ly, row_base_y, row_off_bytes): (f64, f64, f64, f64, i32),
+        dst: &mut RimSpanDst<'_>,
+    ) {
+        let bx_minus_r = self.half_x - r;
+        let max_x_i64 = i64::from(self.max_x);
+        let base_x_delta = self.margin - self.shift_x;
+        for (rel, cell) in dst.span.iter_mut().enumerate() {
+            let x = (dst.start + rel) as i32;
+            let lx = f64::from(x) - self.cx;
+            let qx = lx.abs() - bx_minus_r;
+            let inside = if qx > 0.0 && qy > 0.0 {
+                self.corner_shape.corner_inside(r, qx, qy)
+            } else if qx > qy {
+                r - qx
+            } else {
+                r - qy
+            };
+            if inside <= 0.0 || inside >= self.rim {
+                let ix = (i64::from(x) + self.x_delta_i64).clamp(0, max_x_i64) as i32;
+                let off = row_off_bytes + ix * 4;
+                *cell = [off, 0, off, 0, off, 0];
+            } else {
+                let base_x = f64::from(x) + base_x_delta;
+                self.build_rim_cell(
+                    rim_lut,
+                    (inside, (lx, ly), (base_x, row_base_y)),
+                    (dst.noise, cell),
+                );
+            }
         }
     }
 
-    #[inline]
-    fn build_rim_optics_mode(axis_y: f64, radial_step: f64, ca_s: f64) -> RimOpticsMode {
-        if radial_step.abs() > 1.5 {
-            let spread = (radial_step.abs() - 1.0) * 0.25;
-            RimOpticsMode::Filtered {
-                spread,
-                dy: axis_y * spread,
-                chroma_q8: round_ties_even_nonneg((256.0 * (ca_s / spread).min(1.0)).max(0.0)),
-            }
-        } else if ca_s <= 0.01 {
-            RimOpticsMode::Mono
+    fn eval_row_spans(
+        &self,
+        rim_lut: RimLut<'_>,
+        meta: (f64, f64, f64, f64, i32),
+        cells: &mut [[i32; 6]],
+    ) {
+        let (r, qy, ly, _, row_off_bytes) = meta;
+        let (outer_l, outer_r) = self.compute_outer_span(cells.len());
+        let (inner_l, inner_r) = self.compute_inner_span(r, qy, (outer_l, outer_r));
+        let mut noise = self.make_row_noise(ly);
+        self.fill_passthrough_span(&mut cells[..outer_l], 0, row_off_bytes);
+        if inner_l < inner_r {
+            let mut left = RimSpanDst::new(&mut cells[outer_l..inner_l], outer_l, &mut noise);
+            self.eval_rim_span(rim_lut, meta, &mut left);
+            self.fill_passthrough_span(&mut cells[inner_l..inner_r], inner_l, row_off_bytes);
+            let mut right = RimSpanDst::new(&mut cells[inner_r..outer_r], inner_r, &mut noise);
+            self.eval_rim_span(rim_lut, meta, &mut right);
         } else {
-            RimOpticsMode::Chroma {
-                ca_s,
-                ca_y: axis_y * ca_s,
-            }
+            let mut full = RimSpanDst::new(&mut cells[outer_l..outer_r], outer_l, &mut noise);
+            self.eval_rim_span(rim_lut, meta, &mut full);
         }
+        self.fill_passthrough_span(&mut cells[outer_r..], outer_r, row_off_bytes);
+    }
+
+    #[allow(clippy::cast_possible_truncation, reason = "clamped iy fits in i32")]
+    fn build_row(&self, rim_lut: RimLut<'_>, y: i32, dst_row: &mut [i32]) {
+        let cells = dst_row.as_chunks_mut::<6>().0;
+        let iy = (i64::from(y) + self.y_delta_i64).clamp(0, i64::from(self.max_y)) as i32;
+        let row_off_bytes = iy * self.src_w * 4;
+        let ly = f64::from(y) - self.cy;
+        let py_lifted = ly + self.lift;
+        let r = if py_lifted < 0.0 {
+            self.top_r
+        } else {
+            self.bottom_r
+        };
+        let qy = py_lifted.abs() - (self.half_y + self.lift - r);
+        if ly < -self.half_y || qy >= r {
+            self.fill_passthrough_span(cells, 0, row_off_bytes);
+            return;
+        }
+        let row_base_y = f64::from(y) + self.margin - self.shift_y;
+        self.eval_row_spans(rim_lut, (r, qy, ly, row_base_y, row_off_bytes), cells);
     }
 
     #[inline]
-    fn eval_rim_scalars(&self, rim_lut: RimLut<'_>, inside: f64) -> (f64, f64, f64, f64) {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "pos >= 0.0 and LUT index bounded"
+    )]
+    fn build_rim_cell(
+        &self,
+        rim_lut: RimLut<'_>,
+        geom: (f64, (f64, f64), (f64, f64)),
+        (noise, cell): (
+            &mut Option<(RowNoiseSampler, RowNoiseSampler)>,
+            &mut [i32; 6],
+        ),
+    ) {
+        let (inside, local, base) = geom;
         let depth = inside * self.inv_rim;
         let one_minus_dist = (1.0 - depth).max(0.0);
         let grazing = one_minus_dist * one_minus_dist;
@@ -1309,828 +918,54 @@ impl RowBuildCtx {
         #[allow(clippy::cast_precision_loss, reason = "idx < lut.len() fits in f64")]
         let ray = lerp_f64(a, b, pos - (idx as f64)) - grazing * self.dome_pull;
         let factor = ray.clamp(0.05, 1.25);
+        let axis = (-local.0 * self.inv_half_x, -local.1 * self.inv_half_y);
         let travel = (1.0 - factor) * self.lever * one_minus_dist;
+        let (mut sx, mut sy) = (base.0 + axis.0 * travel, base.1 + axis.1 * travel);
+        if let Some((noise_x, noise_y)) = noise.as_mut() {
+            let px = local.0 * 0.055;
+            let ds = self.distort * 5.0 * grazing;
+            sx += (noise_x.sample(px) * 2.0 - 1.0) * ds;
+            sy += (noise_y.sample(px + 19.7) * 2.0 - 1.0) * ds;
+        }
         let slope = if (ray - factor).abs() == 0.0 {
             (b - a) * self.lut_scale * (2.0 * depth) + 2.0 * one_minus_dist * self.dome_pull
         } else {
             0.0
         };
         let radial_step = 1.0 - self.lever * self.inv_rim * (1.0 - factor + one_minus_dist * slope);
-        let ca_s = (self.u_chroma * 2.0).min(3.0) * grazing;
-        let ds = self.distort * 5.0 * grazing;
-        (travel, radial_step, ca_s, ds)
+        self.write_rim_cell(cell, ((sx, sy), axis), (grazing, radial_step));
     }
 
     #[inline]
-    fn compute_straight_wall_entry(
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "dispersion weight is in [0, 256]"
+    )]
+    fn write_rim_cell(
         &self,
-        rim_lut: RimLut<'_>,
-        qx: f64,
-        inside: f64,
-    ) -> StraightWallEntry {
-        let (travel, radial_step, ca_s, ds) = self.eval_rim_scalars(rim_lut, inside);
-        let mode = if radial_step.abs() > 1.5 {
-            let spread = (radial_step.abs() - 1.0) * 0.25;
-            WallMode::Filtered {
-                spread,
-                chroma_q8: round_ties_even_nonneg((256.0 * (ca_s / spread).min(1.0)).max(0.0)),
-            }
-        } else if ca_s <= 0.01 {
-            WallMode::Mono
-        } else {
-            WallMode::Chroma { ca_s }
-        };
-        StraightWallEntry {
-            qx,
-            travel,
-            ds,
-            mode,
-        }
-    }
-
-    #[inline]
-    fn compute_rim_optics(
-        &self,
-        rim_lut: RimLut<'_>,
-        inside: f64,
-        (axis_y, row_base_y): (f64, f64),
-    ) -> RimOptics {
-        let (travel, radial_step, ca_s, ds) = self.eval_rim_scalars(rim_lut, inside);
-        RimOptics {
-            travel,
-            sy_base: row_base_y + axis_y * travel,
-            ds,
-            mode: Self::build_rim_optics_mode(axis_y, radial_step, ca_s),
-        }
-    }
-
-    #[inline]
-    fn write_rim_optics_mode(
-        &self,
-        mode: RimOpticsMode,
-        ((sx, sy), axis_x): ((f64, f64), f64),
         cell: &mut [i32; 6],
+        geom: ((f64, f64), (f64, f64)),
+        optics: (f64, f64),
     ) {
-        match mode {
-            RimOpticsMode::Filtered {
-                spread,
-                dy,
-                chroma_q8,
-            } => {
-                let dx = axis_x * spread;
-                (cell[0], cell[1]) = self.pack(sx - dx, sy - dy);
-                (cell[2], cell[3]) = self.pack(sx + dx, sy + dy);
-                cell[4] = FILTERED_FOOTPRINT;
-                cell[5] = chroma_q8;
-            }
-            RimOpticsMode::Mono => {
-                let (s_idx, s_aux) = self.pack(sx, sy);
-                *cell = [s_idx, s_aux, s_idx, s_aux, s_idx, s_aux];
-            }
-            RimOpticsMode::Chroma { ca_s, ca_y } => {
-                let ca_x = axis_x * ca_s;
-                (cell[0], cell[1]) = self.pack(sx + ca_x, sy + ca_y);
-                (cell[2], cell[3]) = self.pack(sx, sy);
-                (cell[4], cell[5]) = self.pack(sx - ca_x, sy - ca_y);
-            }
-            RimOpticsMode::Passthrough => {}
-        }
-    }
-
-    #[inline]
-    #[allow(clippy::cast_possible_truncation, reason = "clamped ix fits in i32")]
-    fn emit_rim_optics(
-        &self,
-        optics: RimOptics,
-        (x, lx, row_off_bytes): (i32, f64, i32),
-        (noise, cell): (&mut Option<RowNoisePair>, &mut [i32; 6]),
-    ) {
-        if matches!(optics.mode, RimOpticsMode::Passthrough) {
-            let ix =
-                (i64::from(x) + self.x_delta_i64).clamp(0, i64::from(self.bounds.max_x)) as i32;
-            let off = row_off_bytes + ix * 4;
-            *cell = [off, 0, off, 0, off, 0];
-            return;
-        }
-        let axis_x = -lx * self.inv_half_x;
-        let mut sx = (f64::from(x) + (self.margin - self.shift_x)) + axis_x * optics.travel;
-        let mut sy = optics.sy_base;
-        if let Some((noise_x, noise_y)) = noise.as_mut() {
-            let px = lx * 0.055;
-            sx += (noise_x.sample_fast(px, self.bounded_coords) * 2.0 - 1.0) * optics.ds;
-            sy += (noise_y.sample_fast(px + 19.7, self.bounded_coords) * 2.0 - 1.0) * optics.ds;
-        }
-        self.write_rim_optics_mode(optics.mode, ((sx, sy), axis_x), cell);
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "pixel x fits in i32"
-    )]
-    fn eval_rim_span_general(
-        &self,
-        rim_lut: RimLut<'_>,
-        meta: RowSpanMeta,
-        dst: &mut RimSpanDst<'_>,
-    ) {
-        let bx_minus_r = self.half_x - meta.r;
-        let axis_y = -meta.ly * self.inv_half_y;
-        for (rel, cell) in dst.span.iter_mut().enumerate() {
-            let x = (dst.start + rel) as i32;
-            let lx = f64::from(x) - self.cx;
-            let inside = self.eval_inside(meta.r, lx.abs() - bx_minus_r, meta.qy);
-            let optics = if inside <= 0.0 || inside >= self.rim {
-                RimOptics::PASSTHROUGH
-            } else {
-                self.compute_rim_optics(rim_lut, inside, (axis_y, meta.row_base_y))
-            };
-            self.emit_rim_optics(optics, (x, lx, meta.row_off_bytes), (dst.noise, cell));
-        }
-    }
-
-    #[inline]
-    fn eval_inside_corner_row(
-        &self,
-        corner: Option<CornerRowCache>,
-        meta: RowSpanMeta,
-        qx: f64,
-    ) -> Option<f64> {
-        let inside = if qx > 0.0
-            && let Some(cache) = corner
-        {
-            cache.eval_in_rim(self.corner_shape, qx)?
-        } else if qx > meta.qy {
-            meta.r - qx
-        } else {
-            meta.r - meta.qy
-        };
-        (inside > 0.0 && inside < self.rim).then_some(inside)
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "pixel x fits in i32"
-    )]
-    fn eval_rim_span_record(
-        &self,
-        (rim_lut, meta): (RimLut<'_>, RowSpanMeta),
-        dst: &mut RimSpanDst<'_>,
-        mirror: &mut RimMirrorCache,
-    ) {
-        let bx_minus_r = self.half_x - meta.r;
-        let axis_y = -meta.ly * self.inv_half_y;
-        let corner = (meta.qy > 0.0)
-            .then(|| CornerRowCache::new(self.corner_shape, (meta.r, meta.qy), self.rim));
-        let cached_len = dst.span.len().min(RIM_MIRROR_CAP);
-        mirror.start = dst.start;
-        mirror.len = cached_len;
-        for (rel, cell) in dst.span.iter_mut().enumerate() {
-            let x = (dst.start + rel) as i32;
-            let lx = f64::from(x) - self.cx;
-            let optics = match self.eval_inside_corner_row(corner, meta, lx.abs() - bx_minus_r) {
-                Some(inside) => self.compute_rim_optics(rim_lut, inside, (axis_y, meta.row_base_y)),
-                None => RimOptics::PASSTHROUGH,
-            };
-            if rel < cached_len {
-                mirror.entries[rel] = optics;
-            }
-            self.emit_rim_optics(optics, (x, lx, meta.row_off_bytes), (dst.noise, cell));
-        }
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "pixel x fits in i32"
-    )]
-    fn eval_straight_wall_span(
-        &self,
-        (profile, meta): (&StraightWallProfile, RowSpanMeta),
-        fallback: RimOptics,
-        dst: &mut RimSpanDst<'_>,
-    ) {
-        let axis_y = -meta.ly * self.inv_half_y;
-        for (rel, cell) in dst.span.iter_mut().enumerate() {
-            let x_u = dst.start + rel;
-            let x = x_u as i32;
-            let lx = f64::from(x) - self.cx;
-            let optics = match profile.lookup(x_u, self.mirror_sum, meta.qy) {
-                WallLookup::Outside => RimOptics::PASSTHROUGH,
-                WallLookup::Wall(entry) => entry.to_rim_optics(axis_y, meta.row_base_y),
-                WallLookup::FlatOrInterior => fallback,
-            };
-            self.emit_rim_optics(optics, (x, lx, meta.row_off_bytes), (dst.noise, cell));
-        }
-    }
-
-    #[inline]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_possible_wrap,
-        reason = "mirror indices are clamped within [right_start, right_end] and [0, mirror.len]"
-    )]
-    fn mirror_slice_bounds(
-        &self,
-        (right_start, right_len): (usize, usize),
-        mirror: &RimMirrorCache,
-    ) -> Option<MirrorSliceBounds> {
-        if mirror.len == 0 || right_len == 0 {
-            return None;
-        }
-        let rs = right_start as i64;
-        let re = rs + right_len as i64;
-        let cs = mirror.start as i64;
-        let ce = cs + mirror.len as i64;
-        let hit_lo = (self.mirror_sum - ce + 1).clamp(rs, re);
-        let hit_hi = (self.mirror_sum - cs + 1).clamp(hit_lo, re);
-        if hit_lo >= hit_hi {
-            return None;
-        }
-        let mid_len = (hit_hi - hit_lo) as usize;
-        let cache_hi = (self.mirror_sum - hit_lo - cs + 1) as usize;
-        Some(MirrorSliceBounds {
-            pre_len: (hit_lo - rs) as usize,
-            mid_len,
-            hit_lo: hit_lo as usize,
-            hit_hi: hit_hi as usize,
-            cache_lo: cache_hi - mid_len,
-            cache_hi,
-        })
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "pixel x fits in i32"
-    )]
-    fn replay_rim_mirror(
-        &self,
-        cached: &[RimOptics],
-        row_off_bytes: i32,
-        dst: &mut RimSpanDst<'_>,
-    ) {
-        for (rel, (cell, &optics)) in dst.span.iter_mut().zip(cached.iter().rev()).enumerate() {
-            let x = (dst.start + rel) as i32;
-            let lx = f64::from(x) - self.cx;
-            self.emit_rim_optics(optics, (x, lx, row_off_bytes), (dst.noise, cell));
-        }
-    }
-
-    fn eval_rim_span_mirrored(
-        &self,
-        (rim_lut, meta): (RimLut<'_>, RowSpanMeta),
-        dst: &mut RimSpanDst<'_>,
-        mirror: &RimMirrorCache,
-    ) {
-        let Some(b) = self.mirror_slice_bounds((dst.start, dst.span.len()), mirror) else {
-            self.eval_rim_span_general(rim_lut, meta, dst);
-            return;
-        };
-        let (pre_span, rest) = dst.span.split_at_mut(b.pre_len);
-        let (mid_span, post_span) = rest.split_at_mut(b.mid_len);
-        if !pre_span.is_empty() {
-            let mut pre = RimSpanDst::new(pre_span, dst.start, dst.noise);
-            self.eval_rim_span_general(rim_lut, meta, &mut pre);
-        }
-        let mut mid = RimSpanDst::new(mid_span, b.hit_lo, dst.noise);
-        self.replay_rim_mirror(
-            &mirror.entries[b.cache_lo..b.cache_hi],
-            meta.row_off_bytes,
-            &mut mid,
-        );
-        if !post_span.is_empty() {
-            let mut post = RimSpanDst::new(post_span, b.hit_hi, dst.noise);
-            self.eval_rim_span_general(rim_lut, meta, &mut post);
-        }
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_possible_wrap,
-        reason = "split index is clamped to [start, end]"
-    )]
-    fn eval_rim_span_symmetric(
-        &self,
-        (rim_lut, meta): (RimLut<'_>, RowSpanMeta),
-        dst: &mut RimSpanDst<'_>,
-        mirror: &mut RimMirrorCache,
-    ) {
-        let start = dst.start as i64;
-        let end = start + dst.span.len() as i64;
-        let mid_abs = (self.mirror_sum + 1).div_euclid(2).clamp(start, end);
-        if mid_abs <= start || mid_abs >= end {
-            self.eval_rim_span_general(rim_lut, meta, dst);
-            return;
-        }
-        let (left_span, right_span) = dst.span.split_at_mut((mid_abs - start) as usize);
-        let mut left = RimSpanDst::new(left_span, dst.start, dst.noise);
-        self.eval_rim_span_record((rim_lut, meta), &mut left, mirror);
-        let mut right = RimSpanDst::new(right_span, mid_abs as usize, dst.noise);
-        self.eval_rim_span_mirrored((rim_lut, meta), &mut right, mirror);
-    }
-
-    #[inline]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_possible_wrap,
-        reason = "flat span indices are clamped to [start, start + len]"
-    )]
-    fn compute_flat_rim_subspan(
-        &self,
-        r: f64,
-        qy: f64,
-        (start, len): (usize, usize),
-    ) -> (usize, usize) {
-        let flat_half = (self.half_x - r) + qy.min(0.0);
-        if flat_half <= 1.0 {
-            return (0, 0);
-        }
-        let end = start + len;
-        let fl = ((self.cx - flat_half).ceil() as i64 + 1).clamp(start as i64, end as i64) as usize;
-        let fr = ((self.cx + flat_half).floor() as i64 - 1).clamp(fl as i64, end as i64) as usize;
-        (fl - start, fr - start)
-    }
-
-    fn build_flat_rim_mode(
-        &self,
-        (axis_y, sy_base): (f64, f64),
-        (radial_step, ca_s): (f64, f64),
-    ) -> FlatRimMode {
+        let (sample, axis) = geom;
+        let (grazing, radial_step) = optics;
+        let ca_s = (self.u_chroma * 2.0).min(3.0) * grazing;
         if radial_step.abs() > 1.5 {
             let spread = (radial_step.abs() - 1.0) * 0.25;
-            let dy = axis_y * spread;
-            FlatRimMode::Filtered(FlatFilteredMode {
-                spread,
-                dy,
-                chroma_q8: round_ties_even_nonneg((256.0 * (ca_s / spread).min(1.0)).max(0.0)),
-                qy_minus: self.bounds.pack_y(sy_base - dy),
-                qy_plus: self.bounds.pack_y(sy_base + dy),
-            })
+            let (dx, dy) = (axis.0 * spread, axis.1 * spread);
+            (cell[0], cell[1]) = self.pack(sample.0 - dx, sample.1 - dy);
+            (cell[2], cell[3]) = self.pack(sample.0 + dx, sample.1 + dy);
+            cell[4] = FILTERED_FOOTPRINT;
+            cell[5] = round_ties_even_nonneg((256.0 * (ca_s / spread).min(1.0)).max(0.0));
         } else if ca_s <= 0.01 {
-            FlatRimMode::Mono {
-                qy: self.bounds.pack_y(sy_base),
-            }
+            let (s_idx, s_aux) = self.pack(sample.0, sample.1);
+            *cell = [s_idx, s_aux, s_idx, s_aux, s_idx, s_aux];
         } else {
-            let ca_y = axis_y * ca_s;
-            FlatRimMode::Chroma(FlatChromaMode {
-                ca_s,
-                ca_y,
-                qy_plus: self.bounds.pack_y(sy_base + ca_y),
-                qy_mid: self.bounds.pack_y(sy_base),
-                qy_minus: self.bounds.pack_y(sy_base - ca_y),
-            })
+            let (ca_x, ca_y) = (axis.0 * ca_s, axis.1 * ca_s);
+            (cell[0], cell[1]) = self.pack(sample.0 + ca_x, sample.1 + ca_y);
+            (cell[2], cell[3]) = self.pack(sample.0, sample.1);
+            (cell[4], cell[5]) = self.pack(sample.0 - ca_x, sample.1 - ca_y);
         }
-    }
-
-    fn build_flat_rim_row(
-        &self,
-        rim_lut: RimLut<'_>,
-        inside: f64,
-        (ly, row_base_y): (f64, f64),
-    ) -> FlatRimRow {
-        let (travel, radial_step, ca_s, ds) = self.eval_rim_scalars(rim_lut, inside);
-        let axis_y = -ly * self.inv_half_y;
-        let sy_base = row_base_y + axis_y * travel;
-        FlatRimRow {
-            travel,
-            sy_base,
-            ds,
-            mode: self.build_flat_rim_mode((axis_y, sy_base), (radial_step, ca_s)),
-        }
-    }
-
-    #[inline]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "span x coordinates fit in i32"
-    )]
-    fn flat_span_is_interior(
-        &self,
-        flat: FlatRimRow,
-        (dst_start, len): (usize, usize),
-        with_noise: bool,
-    ) -> bool {
-        if len == 0 {
-            return false;
-        }
-        let x_lo = f64::from(dst_start as i32);
-        let x_hi = f64::from((dst_start + len - 1) as i32);
-        let base_x_delta = self.margin - self.shift_x;
-        let ax_lo = -(x_lo - self.cx) * self.inv_half_x;
-        let ax_hi = -(x_hi - self.cx) * self.inv_half_x;
-        let sx_lo = (x_lo + base_x_delta) + ax_lo * flat.travel;
-        let sx_hi = (x_hi + base_x_delta) + ax_hi * flat.travel;
-        let ax_max = ax_lo.abs().max(ax_hi.abs());
-        let (extra_x, extra_y) = match flat.mode {
-            FlatRimMode::Filtered(m) => (ax_max * m.spread.abs(), m.dy.abs()),
-            FlatRimMode::Mono { .. } => (0.0, 0.0),
-            FlatRimMode::Chroma(m) => (ax_max * m.ca_s.abs(), m.ca_y.abs()),
-        };
-        let noise_pad = if with_noise { flat.ds.abs() } else { 0.0 };
-        let pad_x = extra_x + noise_pad + 1e-6;
-        let x_ok =
-            sx_lo.min(sx_hi) - pad_x >= 0.0 && sx_lo.max(sx_hi) + pad_x < self.bounds.max_x_f;
-        if !with_noise {
-            return x_ok;
-        }
-        let pad_y = extra_y + noise_pad + 1e-6;
-        x_ok && flat.sy_base - pad_y >= 0.0 && flat.sy_base + pad_y < self.bounds.max_y_f
-    }
-
-    #[inline]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "pixel x fits in i32"
-    )]
-    fn eval_flat_no_noise_loop<F>(
-        &self,
-        (travel, dst_start): (f64, usize),
-        span: &mut [[i32; 6]],
-        mut write_cell: F,
-    ) where
-        F: FnMut(f64, f64, &mut [i32; 6]),
-    {
-        let base_x_delta = self.margin - self.shift_x;
-        for (rel, cell) in span.iter_mut().enumerate() {
-            let x = (dst_start + rel) as i32;
-            let xf = f64::from(x);
-            let lx = xf - self.cx;
-            let axis_x = -lx * self.inv_half_x;
-            let sx = (xf + base_x_delta) + axis_x * travel;
-            write_cell(sx, axis_x, cell);
-        }
-    }
-
-    #[inline]
-    fn eval_flat_rim_no_noise_using<P>(
-        &self,
-        (flat, dst_start): (FlatRimRow, usize),
-        span: &mut [[i32; 6]],
-        pack_x: P,
-    ) where
-        P: Fn(f64, PackedY) -> (i32, i32),
-    {
-        let cfg = (flat.travel, dst_start);
-        match flat.mode {
-            FlatRimMode::Filtered(m) => self.eval_flat_no_noise_loop(cfg, span, |sx, ax, cell| {
-                let dx = ax * m.spread;
-                (cell[0], cell[1]) = pack_x(sx - dx, m.qy_minus);
-                (cell[2], cell[3]) = pack_x(sx + dx, m.qy_plus);
-                cell[4] = FILTERED_FOOTPRINT;
-                cell[5] = m.chroma_q8;
-            }),
-            FlatRimMode::Mono { qy } => self.eval_flat_no_noise_loop(cfg, span, |sx, _, cell| {
-                let (s_idx, s_aux) = pack_x(sx, qy);
-                *cell = [s_idx, s_aux, s_idx, s_aux, s_idx, s_aux];
-            }),
-            FlatRimMode::Chroma(m) => self.eval_flat_no_noise_loop(cfg, span, |sx, ax, cell| {
-                let ca_x = ax * m.ca_s;
-                (cell[0], cell[1]) = pack_x(sx + ca_x, m.qy_plus);
-                (cell[2], cell[3]) = pack_x(sx, m.qy_mid);
-                (cell[4], cell[5]) = pack_x(sx - ca_x, m.qy_minus);
-            }),
-        }
-    }
-
-    fn eval_flat_rim_no_noise(&self, flat: FlatRimRow, dst_start: usize, span: &mut [[i32; 6]]) {
-        if self.flat_span_is_interior(flat, (dst_start, span.len()), false) {
-            self.eval_flat_rim_no_noise_using(
-                (flat, dst_start),
-                span,
-                PackBounds::pack_with_y_interior,
-            );
-        } else {
-            self.eval_flat_rim_no_noise_using((flat, dst_start), span, |sx, py| {
-                self.bounds.pack_with_y(sx, py)
-            });
-        }
-    }
-
-    #[inline]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_possible_wrap,
-        reason = "min_rem <= 1.0 gives k <= 18; x0 + k stays bounded"
-    )]
-    fn noise_cell_run_len(&self, x0: i32, rem: usize, (ix_x, ix_y): (i32, i32)) -> usize {
-        let px0 = (f64::from(x0) - self.cx) * 0.055;
-        let next_x = f64::from(ix_x + 1);
-        let next_y = f64::from(ix_y + 1);
-        let min_rem = (next_x - px0).min(next_y - (px0 + 19.7)).max(0.0);
-        let mut k = ((min_rem * (1.0 / 0.055)) as usize).min(rem - 1);
-        while k > 0 {
-            let px_end = (f64::from(x0 + k as i32) - self.cx) * 0.055;
-            if px_end < next_x && (px_end + 19.7) < next_y {
-                break;
-            }
-            k -= 1;
-        }
-        k + 1
-    }
-
-    #[cold]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "pixel x fits in i32"
-    )]
-    fn eval_flat_with_noise_fallback<F>(
-        &self,
-        (flat, dst_start): (FlatRimRow, usize),
-        (span, (noise_x, noise_y)): (&mut [[i32; 6]], &mut RowNoisePair),
-        mut write_cell: F,
-    ) where
-        F: FnMut((f64, f64), f64, &mut [i32; 6]),
-    {
-        let base_x_delta = self.margin - self.shift_x;
-        let bounded = self.bounded_coords;
-        for (rel, cell) in span.iter_mut().enumerate() {
-            let x = (dst_start + rel) as i32;
-            let xf = f64::from(x);
-            let lx = xf - self.cx;
-            let axis_x = -lx * self.inv_half_x;
-            let px = lx * 0.055;
-            let sx = (xf + base_x_delta)
-                + axis_x * flat.travel
-                + (noise_x.sample_fast(px, bounded) * 2.0 - 1.0) * flat.ds;
-            let sy = flat.sy_base + (noise_y.sample_fast(px + 19.7, bounded) * 2.0 - 1.0) * flat.ds;
-            write_cell((sx, sy), axis_x, cell);
-        }
-    }
-
-    #[inline]
-    fn eval_flat_noise_pixel<F>(
-        &self,
-        (x, base_x_delta, flat, pair): (i32, f64, FlatRimRow, NoiseCellPair),
-        cell: &mut [i32; 6],
-        write_cell: &mut F,
-    ) where
-        F: FnMut((f64, f64), f64, &mut [i32; 6]),
-    {
-        let xf = f64::from(x);
-        let lx = xf - self.cx;
-        let axis_x = -lx * self.inv_half_x;
-        let n = pair.eval(lx * 0.055);
-        let sx = (xf + base_x_delta) + axis_x * flat.travel + (n[0] * 2.0 - 1.0) * flat.ds;
-        let sy = flat.sy_base + (n[1] * 2.0 - 1.0) * flat.ds;
-        write_cell((sx, sy), axis_x, cell);
-    }
-
-    #[inline]
-    fn eval_flat_noise_run<F>(
-        &self,
-        (mut x, base_x_delta, flat, pair): (i32, f64, FlatRimRow, NoiseCellPair),
-        run: &mut [[i32; 6]],
-        write_cell: &mut F,
-    ) where
-        F: FnMut((f64, f64), f64, &mut [i32; 6]),
-    {
-        let (pairs, rem) = run.as_chunks_mut::<2>();
-        for chunk in pairs {
-            self.eval_flat_noise_pixel((x, base_x_delta, flat, pair), &mut chunk[0], write_cell);
-            self.eval_flat_noise_pixel(
-                (x + 1, base_x_delta, flat, pair),
-                &mut chunk[1],
-                write_cell,
-            );
-            x += 2;
-        }
-        if let [last] = rem {
-            self.eval_flat_noise_pixel((x, base_x_delta, flat, pair), last, write_cell);
-        }
-    }
-
-    #[inline]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        reason = "pixel x fits in i32"
-    )]
-    fn eval_flat_with_noise_loop<F>(
-        &self,
-        (flat, dst_start): (FlatRimRow, usize),
-        (span, noise): (&mut [[i32; 6]], &mut RowNoisePair),
-        mut write_cell: F,
-    ) where
-        F: FnMut((f64, f64), f64, &mut [i32; 6]),
-    {
-        if !self.bounded_coords || !noise.0.valid_y || !noise.1.valid_y {
-            self.eval_flat_with_noise_fallback((flat, dst_start), (span, noise), write_cell);
-            return;
-        }
-        let (noise_x, noise_y) = noise;
-        let base_x_delta = self.margin - self.shift_x;
-        let mut pos = 0usize;
-        while pos < span.len() {
-            let x0 = (dst_start + pos) as i32;
-            let px0 = (f64::from(x0) - self.cx) * 0.055;
-            let pair = NoiseCellPair::from_cells(
-                noise_x.load_cell(floor_i32(px0)),
-                noise_y.load_cell(floor_i32(px0 + 19.7)),
-            );
-            let run_len = self.noise_cell_run_len(x0, span.len() - pos, (pair.ix[0], pair.ix[1]));
-            self.eval_flat_noise_run(
-                (x0, base_x_delta, flat, pair),
-                &mut span[pos..pos + run_len],
-                &mut write_cell,
-            );
-            pos += run_len;
-        }
-    }
-
-    #[inline]
-    fn eval_flat_rim_with_noise_using<P>(
-        &self,
-        (flat, dst_start): (FlatRimRow, usize),
-        (span, noise): (&mut [[i32; 6]], &mut RowNoisePair),
-        pack: P,
-    ) where
-        P: Fn(f64, f64) -> (i32, i32),
-    {
-        let cfg = (flat, dst_start);
-        match flat.mode {
-            FlatRimMode::Filtered(m) => {
-                self.eval_flat_with_noise_loop(cfg, (span, noise), |(sx, sy), ax, cell| {
-                    let dx = ax * m.spread;
-                    (cell[0], cell[1]) = pack(sx - dx, sy - m.dy);
-                    (cell[2], cell[3]) = pack(sx + dx, sy + m.dy);
-                    cell[4] = FILTERED_FOOTPRINT;
-                    cell[5] = m.chroma_q8;
-                });
-            }
-            FlatRimMode::Mono { .. } => {
-                self.eval_flat_with_noise_loop(cfg, (span, noise), |(sx, sy), _, cell| {
-                    let (s_idx, s_aux) = pack(sx, sy);
-                    *cell = [s_idx, s_aux, s_idx, s_aux, s_idx, s_aux];
-                });
-            }
-            FlatRimMode::Chroma(m) => {
-                self.eval_flat_with_noise_loop(cfg, (span, noise), |(sx, sy), ax, cell| {
-                    let ca_x = ax * m.ca_s;
-                    (cell[0], cell[1]) = pack(sx + ca_x, sy + m.ca_y);
-                    (cell[2], cell[3]) = pack(sx, sy);
-                    (cell[4], cell[5]) = pack(sx - ca_x, sy - m.ca_y);
-                });
-            }
-        }
-    }
-
-    fn eval_flat_rim_with_noise(
-        &self,
-        (flat, dst_start): (FlatRimRow, usize),
-        span: &mut [[i32; 6]],
-        noise: &mut RowNoisePair,
-    ) {
-        if self.flat_span_is_interior(flat, (dst_start, span.len()), true) {
-            self.eval_flat_rim_with_noise_using((flat, dst_start), (span, noise), |sx, sy| {
-                self.bounds.pack_interior(sx, sy)
-            });
-        } else {
-            self.eval_flat_rim_with_noise_using((flat, dst_start), (span, noise), |sx, sy| {
-                self.bounds.pack(sx, sy)
-            });
-        }
-    }
-
-    fn eval_straight_wall_rim_span(
-        &self,
-        (rim_lut, profile, meta): (RimLut<'_>, &StraightWallProfile, RowSpanMeta),
-        dst: &mut RimSpanDst<'_>,
-    ) {
-        let inside_flat = meta.r - meta.qy;
-        let valid_flat = inside_flat > 0.0 && inside_flat < self.rim;
-        let (fl, fr) = if valid_flat {
-            self.compute_flat_rim_subspan(meta.r, meta.qy, (dst.start, dst.span.len()))
-        } else {
-            (0, 0)
-        };
-        if !valid_flat {
-            self.eval_straight_wall_span((profile, meta), RimOptics::PASSTHROUGH, dst);
-            return;
-        }
-        let flat = self.build_flat_rim_row(rim_lut, inside_flat, (meta.ly, meta.row_base_y));
-        let flat_optics = flat.to_rim_optics();
-        if fl >= fr {
-            self.eval_straight_wall_span((profile, meta), flat_optics, dst);
-            return;
-        }
-        let (left_span, rest) = dst.span.split_at_mut(fl);
-        let (mid_span, right_span) = rest.split_at_mut(fr - fl);
-        let mut left = RimSpanDst::new(left_span, dst.start, dst.noise);
-        self.eval_straight_wall_span((profile, meta), flat_optics, &mut left);
-        if let Some(noise_pair) = dst.noise.as_mut() {
-            self.eval_flat_rim_with_noise((flat, dst.start + fl), mid_span, noise_pair);
-        } else {
-            self.eval_flat_rim_no_noise(flat, dst.start + fl, mid_span);
-        }
-        let mut right = RimSpanDst::new(right_span, dst.start + fr, dst.noise);
-        self.eval_straight_wall_span((profile, meta), flat_optics, &mut right);
-    }
-
-    fn eval_rim_span(
-        &self,
-        (rim_lut, meta): (RimLut<'_>, RowSpanMeta),
-        dst: &mut RimSpanDst<'_>,
-        mirror: &mut RimMirrorCache,
-    ) {
-        let inside_flat = meta.r - meta.qy;
-        let (fl, fr) = if inside_flat > 0.0 && inside_flat < self.rim {
-            self.compute_flat_rim_subspan(meta.r, meta.qy, (dst.start, dst.span.len()))
-        } else {
-            (0, 0)
-        };
-        if fl >= fr {
-            self.eval_rim_span_symmetric((rim_lut, meta), dst, mirror);
-            return;
-        }
-        let (left_span, rest) = dst.span.split_at_mut(fl);
-        let (mid_span, right_span) = rest.split_at_mut(fr - fl);
-        let mut left = RimSpanDst::new(left_span, dst.start, dst.noise);
-        self.eval_rim_span_record((rim_lut, meta), &mut left, mirror);
-        let flat = self.build_flat_rim_row(rim_lut, inside_flat, (meta.ly, meta.row_base_y));
-        if let Some(noise_pair) = dst.noise.as_mut() {
-            self.eval_flat_rim_with_noise((flat, dst.start + fl), mid_span, noise_pair);
-        } else {
-            self.eval_flat_rim_no_noise(flat, dst.start + fl, mid_span);
-        }
-        let mut right = RimSpanDst::new(right_span, dst.start + fr, dst.noise);
-        self.eval_rim_span_mirrored((rim_lut, meta), &mut right, mirror);
-    }
-
-    fn eval_row_spans(
-        &self,
-        (rim_lut, meta): (RimLut<'_>, RowSpanMeta),
-        cells: &mut [[i32; 6]],
-        mirror: &mut RimMirrorCache,
-    ) {
-        let (outer_l, outer_r) = self.compute_outer_span(cells.len());
-        let (inner_l, inner_r) = self.compute_inner_span(meta.r, meta.qy, (outer_l, outer_r));
-        let mut noise = self.make_row_noise(meta.ly);
-        self.fill_passthrough_span(&mut cells[..outer_l], 0, meta.row_off_bytes);
-        let wall = (meta.qy <= 0.0)
-            .then(|| self.wall_profile(meta.is_top))
-            .filter(|p| !p.is_empty());
-        if inner_l < inner_r {
-            let mut left = RimSpanDst::new(&mut cells[outer_l..inner_l], outer_l, &mut noise);
-            if let Some(profile) = wall {
-                self.eval_straight_wall_span((profile, meta), RimOptics::PASSTHROUGH, &mut left);
-            } else {
-                self.eval_rim_span_record((rim_lut, meta), &mut left, mirror);
-            }
-            self.fill_passthrough_span(&mut cells[inner_l..inner_r], inner_l, meta.row_off_bytes);
-            let mut right = RimSpanDst::new(&mut cells[inner_r..outer_r], inner_r, &mut noise);
-            if let Some(profile) = wall {
-                self.eval_straight_wall_span((profile, meta), RimOptics::PASSTHROUGH, &mut right);
-            } else {
-                self.eval_rim_span_mirrored((rim_lut, meta), &mut right, mirror);
-            }
-        } else {
-            let mut full = RimSpanDst::new(&mut cells[outer_l..outer_r], outer_l, &mut noise);
-            if let Some(profile) = wall {
-                self.eval_straight_wall_rim_span((rim_lut, profile, meta), &mut full);
-            } else {
-                self.eval_rim_span((rim_lut, meta), &mut full, mirror);
-            }
-        }
-        self.fill_passthrough_span(&mut cells[outer_r..], outer_r, meta.row_off_bytes);
-    }
-
-    #[allow(clippy::cast_possible_truncation, reason = "clamped iy fits in i32")]
-    fn build_row(
-        &self,
-        rim_lut: RimLut<'_>,
-        (y, dst_row): (i32, &mut [i32]),
-        mirror: &mut RimMirrorCache,
-    ) {
-        let cells = dst_row.as_chunks_mut::<6>().0;
-        let iy = (i64::from(y) + self.y_delta_i64).clamp(0, i64::from(self.bounds.max_y)) as i32;
-        let row_off_bytes = iy * self.bounds.src_w * 4;
-        let ly = f64::from(y) - self.cy;
-        let py_lifted = ly + self.lift;
-        let is_top = py_lifted < 0.0;
-        let r = if is_top { self.top_r } else { self.bottom_r };
-        let qy = py_lifted.abs() - (self.half_y + self.lift - r);
-        if ly < -self.half_y || qy >= r {
-            self.fill_passthrough_span(cells, 0, row_off_bytes);
-            return;
-        }
-        let meta = RowSpanMeta {
-            r,
-            qy,
-            ly,
-            row_base_y: f64::from(y) + self.margin - self.shift_y,
-            row_off_bytes,
-            is_top,
-        };
-        self.eval_row_spans((rim_lut, meta), cells, mirror);
     }
 }
 
@@ -2165,18 +1000,18 @@ pub fn build_refraction_rows_with_ext(
     validate_map_params(params, lut.len(), out_map.len())?;
     let y0 = y_range.0.clamp(0, params.out_h);
     let y1 = y_range.1.clamp(y0, params.out_h);
+    let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
+    let lut_all_finite = lut.iter().all(|v| v.is_finite());
+    let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
     let rim_lut = RimLut {
         lut,
-        all_finite: lut.iter().all(|v| v.is_finite()),
+        all_finite: lut_all_finite,
     };
-    let ctx = RowBuildCtx::from_params(params, lut.len(), ext).with_straight_walls(rim_lut);
-    let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
 
-    let mut mirror = RimMirrorCache::new();
     for y in y0..y1 {
         let row_offset = usize::try_from(y).unwrap_or(0) * row_ints;
         let dst_row = &mut out_map[row_offset..row_offset + row_ints];
-        ctx.build_row(rim_lut, (y, dst_row), &mut mirror);
+        ctx.build_row(rim_lut, y, dst_row);
     }
     Ok(())
 }
@@ -2206,22 +1041,21 @@ pub fn build_refraction_rows_parallel_with_ext(
     validate_map_params(params, lut.len(), out_map.len())?;
     #[cfg(not(miri))]
     if params.out_h >= MAP_PAR_THRESHOLD_ROWS {
+        let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
         let rim_lut = RimLut {
             lut,
             all_finite: lut.iter().all(|v| v.is_finite()),
         };
-        let ctx = RowBuildCtx::from_params(params, lut.len(), ext).with_straight_walls(rim_lut);
         let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
         let total_ints = usize::try_from(params.out_h).unwrap_or(0) * row_ints;
         out_map[..total_ints]
             .par_chunks_mut(MAP_PAR_STRIPE_ROWS * row_ints)
             .enumerate()
             .for_each(|(stripe_idx, stripe)| {
-                let mut mirror = RimMirrorCache::new();
                 let y_base = stripe_idx * MAP_PAR_STRIPE_ROWS;
                 for (dy, dst_row) in stripe.chunks_exact_mut(row_ints).enumerate() {
                     let y = i32::try_from(y_base + dy).unwrap_or(0);
-                    ctx.build_row(rim_lut, (y, dst_row), &mut mirror);
+                    ctx.build_row(rim_lut, y, dst_row);
                 }
             });
         return Ok(());
@@ -2231,132 +1065,6 @@ pub fn build_refraction_rows_parallel_with_ext(
 }
 
 type RowNoisePair = (RowNoiseSampler, RowNoiseSampler);
-
-const RIM_MIRROR_CAP: usize = 96;
-
-#[derive(Clone, Copy)]
-struct RowSpanMeta {
-    r: f64,
-    qy: f64,
-    ly: f64,
-    row_base_y: f64,
-    row_off_bytes: i32,
-    is_top: bool,
-}
-
-#[derive(Clone, Copy)]
-enum RimOpticsMode {
-    Passthrough,
-    Filtered {
-        spread: f64,
-        dy: f64,
-        chroma_q8: i32,
-    },
-    Mono,
-    Chroma {
-        ca_s: f64,
-        ca_y: f64,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct RimOptics {
-    travel: f64,
-    sy_base: f64,
-    ds: f64,
-    mode: RimOpticsMode,
-}
-
-impl RimOptics {
-    const PASSTHROUGH: Self = Self {
-        travel: 0.0,
-        sy_base: 0.0,
-        ds: 0.0,
-        mode: RimOpticsMode::Passthrough,
-    };
-}
-
-struct RimMirrorCache {
-    start: usize,
-    len: usize,
-    entries: [RimOptics; RIM_MIRROR_CAP],
-}
-
-impl RimMirrorCache {
-    const fn new() -> Self {
-        Self {
-            start: 0,
-            len: 0,
-            entries: [RimOptics::PASSTHROUGH; RIM_MIRROR_CAP],
-        }
-    }
-}
-
-struct MirrorSliceBounds {
-    pre_len: usize,
-    mid_len: usize,
-    hit_lo: usize,
-    hit_hi: usize,
-    cache_lo: usize,
-    cache_hi: usize,
-}
-
-#[derive(Clone, Copy)]
-struct FlatFilteredMode {
-    spread: f64,
-    dy: f64,
-    chroma_q8: i32,
-    qy_minus: PackedY,
-    qy_plus: PackedY,
-}
-
-#[derive(Clone, Copy)]
-struct FlatChromaMode {
-    ca_s: f64,
-    ca_y: f64,
-    qy_plus: PackedY,
-    qy_mid: PackedY,
-    qy_minus: PackedY,
-}
-
-#[derive(Clone, Copy)]
-enum FlatRimMode {
-    Filtered(FlatFilteredMode),
-    Mono { qy: PackedY },
-    Chroma(FlatChromaMode),
-}
-
-#[derive(Clone, Copy)]
-struct FlatRimRow {
-    travel: f64,
-    sy_base: f64,
-    ds: f64,
-    mode: FlatRimMode,
-}
-
-impl FlatRimRow {
-    #[inline]
-    fn to_rim_optics(self) -> RimOptics {
-        let mode = match self.mode {
-            FlatRimMode::Filtered(m) => RimOpticsMode::Filtered {
-                spread: m.spread,
-                dy: m.dy,
-                chroma_q8: m.chroma_q8,
-            },
-            FlatRimMode::Mono { .. } => RimOpticsMode::Mono,
-            FlatRimMode::Chroma(m) => RimOpticsMode::Chroma {
-                ca_s: m.ca_s,
-                ca_y: m.ca_y,
-            },
-        };
-        RimOptics {
-            travel: self.travel,
-            sy_base: self.sy_base,
-            ds: self.ds,
-            mode,
-        }
-    }
-}
 
 struct RimSpanDst<'a> {
     span: &'a mut [[i32; 6]],
@@ -2409,10 +1117,6 @@ impl RimLut<'_> {
 }
 
 #[inline]
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "SWAR 2-channel bilinear result shifted by 16 fits strictly in 0..=255"
-)]
 fn bilerp_bgr_fast3(
     src: &[u8],
     b_u: usize,
@@ -2430,25 +1134,13 @@ fn bilerp_bgr_fast3(
     ))?;
     let row0 = &src[b_u..b_u + 7];
     let (ix, iy) = (256 - wx, 256 - wy);
-    let g = ((i32::from(row0[1]) * ix + i32::from(row0[5]) * wx) * iy
-        + (i32::from(row1[1]) * ix + i32::from(row1[5]) * wx) * wy)
-        >> 16;
-    if wx <= 256 && wy <= 256 {
-        let (keep_x, keep_y) = (u64::from(ix.cast_unsigned()), u64::from(iy.cast_unsigned()));
-        let (weight_x, weight_y) = (u64::from(wx.cast_unsigned()), u64::from(wy.cast_unsigned()));
-        let r0_0 = u64::from(row0[0]) | (u64::from(row0[2]) << 32);
-        let r0_1 = u64::from(row0[4]) | (u64::from(row0[6]) << 32);
-        let r1_0 = u64::from(row1[0]) | (u64::from(row1[2]) << 32);
-        let r1_1 = u64::from(row1[4]) | (u64::from(row1[6]) << 32);
-        let br = (r0_0 * keep_x + r0_1 * weight_x) * keep_y
-            + (r1_0 * keep_x + r1_1 * weight_x) * weight_y;
-        return Ok([((br >> 16) & 0xFF) as i32, g, (br >> 48) as i32]);
-    }
     Ok([
         ((i32::from(row0[0]) * ix + i32::from(row0[4]) * wx) * iy
             + (i32::from(row1[0]) * ix + i32::from(row1[4]) * wx) * wy)
             >> 16,
-        g,
+        ((i32::from(row0[1]) * ix + i32::from(row0[5]) * wx) * iy
+            + (i32::from(row1[1]) * ix + i32::from(row1[5]) * wx) * wy)
+            >> 16,
         ((i32::from(row0[2]) * ix + i32::from(row0[6]) * wx) * iy
             + (i32::from(row1[2]) * ix + i32::from(row1[6]) * wx) * wy)
             >> 16,
@@ -2646,23 +1338,6 @@ fn gather_range(
     Ok(())
 }
 
-#[inline]
-fn passthrough_base_8(c8: &[[i32; 6]; 8], src_len: usize) -> Option<usize> {
-    let base = c8[0][0];
-    if base < 0 || c8[0][1] != 0 || c8[0][4] != base || c8[0][5] != 0 {
-        return None;
-    }
-    let mut expected = base;
-    for cell in &c8[1..] {
-        expected = expected.checked_add(4)?;
-        if cell[0] != expected || cell[1] != 0 || cell[4] != expected || cell[5] != 0 {
-            return None;
-        }
-    }
-    let off = usize::try_from(base).ok()?;
-    (off.checked_add(32)? <= src_len).then_some(off)
-}
-
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -2674,21 +1349,7 @@ fn gather_raw(
     pixels: &mut [[u8; 4]],
     stride: usize,
 ) -> Result<(), VnCoreError> {
-    let (cell_chunks, cell_rem) = cells.as_chunks::<8>();
-    let (px_chunks, px_rem) = pixels.as_chunks_mut::<8>();
-    for (c8, p8) in cell_chunks.iter().zip(px_chunks.iter_mut()) {
-        if let Some(off) = passthrough_base_8(c8, src.len()) {
-            for (dst, src_px) in p8.iter_mut().zip(src[off..off + 32].as_chunks::<4>().0) {
-                *dst = [src_px[0], src_px[1], src_px[2], 255];
-            }
-        } else {
-            for (cell, out_px) in c8.iter().zip(p8.iter_mut()) {
-                let [b, g, r] = sample_pixel_bgr(src, cell, stride)?;
-                *out_px = [b as u8, g as u8, r as u8, 255];
-            }
-        }
-    }
-    for (cell, out_px) in cell_rem.iter().zip(px_rem.iter_mut()) {
+    for (cell, out_px) in cells.iter().zip(pixels.iter_mut()) {
         let [b, g, r] = sample_pixel_bgr(src, cell, stride)?;
         *out_px = [b as u8, g as u8, r as u8, 255];
     }
@@ -2844,182 +1505,6 @@ mod tests {
         // while L3 = 15 * 2^(1/3) = 18.90 (<20, inside squircle!).
         assert!(circle.inside < 0.0);
         assert!(squircle.inside > 0.0);
-    }
-
-    #[test]
-    fn row_noise_sampler_matches_value_noise_bit_exact() {
-        for py in [-12.345, 0.0, 43.1, 123.75, f64::NAN] {
-            let mut sampler = RowNoiseSampler::new(py);
-            for i in -120..=120 {
-                let px = f64::from(i) * 0.055;
-                let got = sampler.sample_fast(px, py.is_finite());
-                let want = value_noise(px, py);
-                assert_eq!(got.to_bits(), want.to_bits());
-            }
-            for px in [-50.25, 19.7, -3.25, 99.9] {
-                let got = sampler.sample_fast(px, py.is_finite());
-                assert_eq!(got.to_bits(), value_noise(px, py).to_bits());
-            }
-        }
-    }
-
-    fn build_row_general_reference(
-        ctx: &RowBuildCtx,
-        rim_lut: RimLut<'_>,
-        y: i32,
-        cells: &mut [[i32; 6]],
-    ) {
-        let iy =
-            i32::try_from((i64::from(y) + ctx.y_delta_i64).clamp(0, i64::from(ctx.bounds.max_y)))
-                .unwrap();
-        let row_off_bytes = iy * ctx.bounds.src_w * 4;
-        let ly = f64::from(y) - ctx.cy;
-        let py_lifted = ly + ctx.lift;
-        let is_top = py_lifted < 0.0;
-        let r = if is_top { ctx.top_r } else { ctx.bottom_r };
-        let qy = py_lifted.abs() - (ctx.half_y + ctx.lift - r);
-        if ly < -ctx.half_y || qy >= r {
-            ctx.fill_passthrough_span(cells, 0, row_off_bytes);
-            return;
-        }
-        let meta = RowSpanMeta {
-            r,
-            qy,
-            ly,
-            row_base_y: f64::from(y) + ctx.margin - ctx.shift_y,
-            row_off_bytes,
-            is_top,
-        };
-        let mut noise = ctx.make_row_noise(ly);
-        ctx.eval_rim_span_general(rim_lut, meta, &mut RimSpanDst::new(cells, 0, &mut noise));
-    }
-
-    fn build_map_general_reference(
-        params: &GlassMapParams,
-        ext: GlassMapOpticsExt,
-        lut: &[f64],
-    ) -> Vec<i32> {
-        let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
-        let rim_lut = RimLut {
-            lut,
-            all_finite: true,
-        };
-        let row_ints = usize::try_from(ctx.out_w).unwrap() * 6;
-        let mut out = vec![0i32; usize::try_from(params.out_h).unwrap() * row_ints];
-        for y in 0..params.out_h {
-            let cells = out[usize::try_from(y).unwrap() * row_ints..][..row_ints]
-                .as_chunks_mut::<6>()
-                .0;
-            build_row_general_reference(&ctx, rim_lut, y, cells);
-        }
-        out
-    }
-
-    fn sample_map_params(
-        notch_off_x: i32,
-        notch_w: i32,
-        distort: f64,
-        chroma: f64,
-    ) -> GlassMapParams {
-        GlassMapParams {
-            out_w: 120,
-            out_h: 64,
-            src_w: 160,
-            src_h: 96,
-            margin: 12,
-            notch_w,
-            notch_h: 52,
-            notch_off_x,
-            notch_off_y: 6,
-            capture_shift_x: 3,
-            capture_shift_y: -2,
-            out_scale: 1.5,
-            top_corner_radius: 10.0,
-            bottom_corner_radius: 14.0,
-            edge_bend: 1.4,
-            chromatic_aberration: chroma,
-            distortion: distort,
-            f_power: 1.6,
-            refraction_a: 0.2,
-            refraction_b: 0.8,
-            refraction_c: 1.1,
-            refraction_d: 2.5,
-            refraction: 1.2,
-            z_radius: 0.16,
-            bevel_mode: 1,
-        }
-    }
-
-    #[test]
-    fn mirror_and_flat_rim_match_general_scan_bit_exact() {
-        let mut lut = [0.0f64; 256];
-        let lut_params = RefractionLutParams {
-            f_power: 1.6,
-            refraction_a: 0.2,
-            refraction_b: 0.8,
-            refraction_c: 1.1,
-            refraction_d: 2.5,
-        };
-        build_refraction_lut(lut_params, &mut lut).unwrap();
-        let cases = [
-            (10, 100, 0.0, 0.0, 2.0, 1.4),
-            (10, 99, 0.7, 0.6, 3.0, 1.4),
-            (10, 100, 0.4, 0.5, 4.0, 1.6),
-            (-12, 100, 0.5, 0.4, 2.5, 3.2),
-            (38, 95, 0.0, 0.5, 3.0, 3.5),
-            (46, 28, 0.8, 0.0, 2.0, 1.8),
-            (46, 29, 0.6, 0.4, 4.0, 2.1),
-        ];
-        for (off_x, nw, distort, chroma, pf, bend) in cases {
-            let mut p = sample_map_params(off_x, nw, distort, chroma);
-            p.edge_bend = bend;
-            let ext = GlassMapOpticsExt {
-                power_factor: pf,
-                anchor_top_center_distortion: distort > 0.0,
-            };
-            let mut got = vec![0i32; 120 * 64 * 6];
-            build_refraction_rows_with_ext((&p, ext), &lut, (0, p.out_h), &mut got).unwrap();
-            let expected = build_map_general_reference(&p, ext, &lut);
-            assert_eq!(got, expected);
-            let mut got_par = vec![0i32; 120 * 64 * 6];
-            build_refraction_rows_parallel_with_ext(&p, ext, &lut, &mut got_par).unwrap();
-            assert_eq!(got_par, expected);
-        }
-    }
-
-    #[test]
-    fn quantize_axis_interior_matches_ties_to_even_boundaries() {
-        let cases = [
-            (0.0, (0, 0)),
-            (-0.0, (0, 0)),
-            (0.5 / 256.0, (0, 0)),
-            (1.5 / 256.0, (0, 2)),
-            (2.5 / 256.0, (0, 2)),
-            (255.5 / 256.0, (0, 256)),
-            (1.0 + 0.5 / 256.0, (1, 0)),
-            (1.0 + 1.5 / 256.0, (1, 2)),
-            (558.0 + 255.5 / 256.0, (558, 256)),
-            (12345.0 + 127.5 / 256.0, (12345, 128)),
-        ];
-        for (coord, want) in cases {
-            assert_eq!(quantize_axis_f64(coord, 20_000, 20_000.0), want, "{coord}");
-        }
-    }
-
-    #[test]
-    fn quartic_superellipse_matches_general_powf_within_ulp() {
-        let q = RoundedRectQuery {
-            px: 44.0,
-            py: 43.0,
-            bx: 50.0,
-            by: 50.0,
-            top_radius: 22.0,
-            bottom_radius: 22.0,
-        };
-        let q4_edge = rounded_rect_edge_superellipse(q, 4.0);
-        let q4_gen = rounded_rect_edge_superellipse(q, 4.02);
-        assert!((q4_edge.inside - q4_gen.inside).abs() < 0.05);
-        assert!((q4_edge.inside - rounded_rect_inside_superellipse(q, 4.0)).abs() < 1e-12);
     }
 
     #[test]

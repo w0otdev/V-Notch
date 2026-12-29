@@ -45,8 +45,8 @@ pub use refraction::{
     RoundedRectQuery, SampleCoordInput, bilerp_channel, build_refraction_lut,
     build_refraction_rows, build_refraction_rows_parallel, build_refraction_rows_parallel_with_ext,
     build_refraction_rows_with_ext, compute_squircle_lut, pack_sample_coord, refract_gather,
-    refract_gather_parallel, rounded_rect_edge, rounded_rect_edge_superellipse,
-    rounded_rect_inside_superellipse, smoother01, value_noise,
+    refract_gather_parallel, rounded_rect_edge, rounded_rect_edge_superellipse, smoother01,
+    value_noise,
 };
 pub use ui_batch::{
     DEFAULT_GLOW_FALLOFF, NO_ATLAS, UiBatchBuilder, UiBatchStats, UiDrawBatch, UiPrimitiveInstance,

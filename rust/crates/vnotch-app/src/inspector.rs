@@ -210,7 +210,6 @@ mod tests {
             Action::TestBluetooth,
             Action::TrimMemory,
             Action::OpenData,
-            Action::ToggleGlass,
             Action::ToggleIsland,
             Action::ToggleReducedMotion,
         ] {
@@ -805,7 +804,6 @@ enum Action {
     TestBluetooth,
     TrimMemory,
     OpenData,
-    ToggleGlass,
     ToggleIsland,
     ToggleReducedMotion,
 }
@@ -817,7 +815,6 @@ impl Flags {
     const LOGS: u8 = 1 << 0;
     const LOCKED: u8 = 1 << 1;
     const DRAGGABLE: u8 = 1 << 2;
-    const GLASS_MODE: u8 = 1 << 3;
     const ISLAND_MODE: u8 = 1 << 4;
     const REDUCED_MOTION: u8 = 1 << 5;
     const TEST_BT_CONNECTED: u8 = 1 << 6;
@@ -860,10 +857,6 @@ struct State {
 impl State {
     fn from_settings(data: &NotchSettings) -> Self {
         let mut state = Self::default();
-        state.flags.set(
-            Flags::GLASS_MODE,
-            data.notch_style.eq_ignore_ascii_case("liquidglass"),
-        );
         state
             .flags
             .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
@@ -1389,24 +1382,17 @@ impl Panel {
     }
 
     fn dev_checkbox_row(&mut self, state: &State, y: f64) -> Result<()> {
-        const ITEMS: [(f64, f64, &str, u8, Action); 3] = [
+        const ITEMS: [(f64, f64, &str, u8, Action); 2] = [
             (
                 10.0,
                 108.0,
-                "debug.toggleGlass",
-                Flags::GLASS_MODE,
-                Action::ToggleGlass,
-            ),
-            (
-                122.0,
-                106.0,
                 "debug.toggleIsland",
                 Flags::ISLAND_MODE,
                 Action::ToggleIsland,
             ),
             (
-                232.0,
-                108.0,
+                122.0,
+                106.0,
                 "debug.toggleMotion",
                 Flags::REDUCED_MOTION,
                 Action::ToggleReducedMotion,
@@ -1882,10 +1868,6 @@ impl Inspector {
 
     fn sync_settings(&mut self, data: &NotchSettings, hidden: bool) {
         self.surface.renderer.locale.set_language(&data.language);
-        self.state.flags.set(
-            Flags::GLASS_MODE,
-            data.notch_style.eq_ignore_ascii_case("liquidglass"),
-        );
         self.state
             .flags
             .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
@@ -2350,23 +2332,6 @@ impl Preview {
         }
     }
 
-    fn toggle_inspector_glass(&mut self, now: f64) {
-        let next_glass = !self
-            .view
-            .settings
-            .notch_style
-            .eq_ignore_ascii_case("liquidglass");
-        self.view.settings.notch_style = if next_glass {
-            "liquidglass".into()
-        } else {
-            "default".into()
-        };
-        if let Some(inspector) = &mut self.panels.inspector {
-            inspector.state.flags.set(Flags::GLASS_MODE, next_glass);
-        }
-        self.debug_apply_view_settings(now);
-    }
-
     fn toggle_inspector_island(&mut self, now: f64) {
         let next_island = !self.view.settings.enable_dynamic_island_mode;
         self.view.settings.enable_dynamic_island_mode = next_island;
@@ -2399,7 +2364,7 @@ impl Preview {
                 );
                 Ok(false)
             }
-            Action::ToggleGlass | Action::ToggleIsland | Action::ToggleReducedMotion => {
+            Action::ToggleIsland | Action::ToggleReducedMotion => {
                 self.toggle_inspector_flag(action, now);
                 Ok(true)
             }
@@ -2409,7 +2374,6 @@ impl Preview {
 
     fn toggle_inspector_flag(&mut self, action: Action, now: f64) {
         match action {
-            Action::ToggleGlass => self.toggle_inspector_glass(now),
             Action::ToggleIsland => self.toggle_inspector_island(now),
             Action::ToggleReducedMotion => {
                 let _ = self.refresh_motion();

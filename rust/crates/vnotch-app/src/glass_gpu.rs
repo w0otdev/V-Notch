@@ -1,19 +1,13 @@
 //! Native D3D11 lens. The same shader registers are packed in
 //! LiquidGlassController.ProcessDesktopGpuFrame for the WPF presenter.
 use super::interaction::LensInput;
-use super::{BUFFER_SHRINK_FLOOR_BYTES, Plan, PlateBufferPool, blur_sigma, trim_oversized_vec};
+use super::{Plan, blur_sigma};
 use crate::Result;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 use vnotch_core::glass::{UiBatchBuilder, UiBatchStats, compute_rim_width};
 use vnotch_core::settings::LiquidGlassConfig;
-use vnotch_rust::sys::m04::win32_misc::{
-    cancel_waitable_timer, create_high_res_timer, set_waitable_timer, wait_for_any_of_two,
-};
 use vnotch_rust::sys::m12::gpu_glass::{GpuFrame, GpuGlass};
 use vnotch_rust::sys::m12::gpu_ui_batch::{GpuDriverKind, GpuUiBatchRenderer, GpuUiDrawReport};
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 #[allow(
     clippy::cast_possible_truncation,
@@ -64,7 +58,7 @@ pub(crate) fn shader_frame(plan: &Plan, config: &LiquidGlassConfig, input: LensI
     }
 }
 
-pub(super) fn source_as_le_bytes(source: &[u32]) -> &[u8] {
+fn source_as_le_bytes(source: &[u32]) -> &[u8] {
     const { assert!(cfg!(target_endian = "little")) };
     let byte_len = source.len().saturating_mul(std::mem::size_of::<u32>());
     // SAFETY: `source` is a valid slice of `u32` on little-endian Windows, `u8` has
@@ -73,74 +67,6 @@ pub(super) fn source_as_le_bytes(source: &[u32]) -> &[u8] {
 }
 
 const E_PENDING_HR: i32 = -2_147_483_638;
-const FAST_READBACK_WAIT: Duration = Duration::from_micros(400);
-const READBACK_RETRY_WAIT: Duration = Duration::from_micros(300);
-
-pub(super) enum RetryTimer {
-    Uninit,
-    Ready(OwnedHandle),
-    Unavailable,
-}
-
-impl RetryTimer {
-    fn ensure_handle(&mut self) -> Option<HANDLE> {
-        if matches!(self, Self::Uninit) {
-            *self = match create_high_res_timer() {
-                Ok(raw) => {
-                    // SAFETY: M04 returns a newly created, valid waitable timer handle with
-                    // ownership transferred to this `OwnedHandle`.
-                    Self::Ready(unsafe { OwnedHandle::from_raw_handle(raw as _) })
-                }
-                Err(_) => Self::Unavailable,
-            };
-        }
-        match self {
-            Self::Ready(handle) => Some(handle.as_raw_handle()),
-            Self::Uninit | Self::Unavailable => None,
-        }
-    }
-
-    pub(super) fn wait(&mut self, duration: Duration) {
-        self.wait_for_capture(duration, None);
-    }
-
-    pub(super) fn wait_for_capture(&mut self, duration: Duration, lens: Option<&GpuLens>) {
-        if duration.is_zero() {
-            return;
-        }
-        if let Some(raw) = self.ensure_handle() {
-            let ticks = i64::try_from(duration.as_nanos().div_ceil(100))
-                .unwrap_or(1)
-                .max(1);
-            if set_waitable_timer(raw as isize, -ticks) {
-                let guard_ms = u32::try_from(duration.as_millis().saturating_add(5)).unwrap_or(5);
-                if let Some(gpu) = lens {
-                    let wake = gpu.device.window_wake_handle();
-                    if wake != 0 {
-                        match wait_for_any_of_two(wake, raw as isize, guard_ms) {
-                            Ok(0) => {
-                                let _ = cancel_waitable_timer(raw as isize);
-                                return;
-                            }
-                            Ok(_) => return,
-                            Err(error) => {
-                                crate::media::report(format_args!("Glass capture wait: {error}"))
-                            }
-                        }
-                    }
-                }
-                // SAFETY: `raw` is owned by `self` for the entire wait and was just armed above.
-                let _ = unsafe { WaitForSingleObject(raw, guard_ms) };
-                return;
-            }
-        }
-        if duration <= Duration::from_millis(2) {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(duration);
-        }
-    }
-}
 
 pub(super) enum WindowGpuOutcome {
     Ready(Vec<u8>),
@@ -148,20 +74,9 @@ pub(super) enum WindowGpuOutcome {
     Unsupported,
 }
 
-fn validate_glass_readback(bgra: &[u8]) -> Result<()> {
-    // The shader writes coverage before material opacity is applied. A valid
-    // lens has an interior even when the desktop behind it is solid black.
-    if bgra.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
-        Ok(())
-    } else {
-        Err("D3D11 glass readback has no lens coverage".into())
-    }
-}
-
 pub(super) struct GpuLens {
     device: GpuGlass,
     uploaded_len: usize,
-    retry_timer: RetryTimer,
 }
 
 impl GpuLens {
@@ -170,20 +85,13 @@ impl GpuLens {
         Ok(Self {
             device,
             uploaded_len: 0,
-            retry_timer: RetryTimer::Uninit,
         })
-    }
-
-    pub(super) fn pause(&mut self) {
-        self.device.reset();
-        self.uploaded_len = 0;
     }
 
     pub(super) fn render_desktop(
         &mut self,
         request: &super::worker::Request,
         force: bool,
-        pool: &PlateBufferPool,
     ) -> Result<Option<Vec<u8>>> {
         let plan = &request.plan;
         let mut frame = shader_frame(plan, &request.config, request.input);
@@ -192,10 +100,9 @@ impl GpuLens {
         }
         self.device.set_interval(request.interval_ms);
         let (w, h) = plan.output_size();
-        self.device.set_output_crop(Some((w, h)));
         self.uploaded_len = 0;
         match self.device.render_desktop(&frame) {
-            0 => self.read_frame_pooled((w, h), pool).map(Some),
+            0 => self.read_frame(w, h).map(Some),
             1 => Ok(None),
             result => Err(format!("D3D11 desktop glass failed ({result:#010x})").into()),
         }
@@ -205,7 +112,6 @@ impl GpuLens {
         &mut self,
         request: &super::worker::Request,
         force: bool,
-        pool: &PlateBufferPool,
     ) -> Result<WindowGpuOutcome> {
         let plan = &request.plan;
         let mut frame = shader_frame(plan, &request.config, request.input);
@@ -214,12 +120,9 @@ impl GpuLens {
         }
         self.device.set_interval(request.interval_ms);
         let (w, h) = plan.output_size();
-        self.device.set_output_crop(Some((w, h)));
         self.uploaded_len = 0;
         match self.device.render_windows(&frame) {
-            0 => self
-                .read_frame_pooled((w, h), pool)
-                .map(WindowGpuOutcome::Ready),
+            0 => self.read_frame(w, h).map(WindowGpuOutcome::Ready),
             1 => Ok(WindowGpuOutcome::Unchanged),
             E_PENDING_HR => Ok(WindowGpuOutcome::Unsupported),
             result => Err(format!("D3D11 window glass failed ({result:#010x})").into()),
@@ -229,8 +132,8 @@ impl GpuLens {
     pub(super) fn render(
         &mut self,
         request: &super::worker::Request,
-        (source, same_pixels): (&[u32], bool),
-        pool: &PlateBufferPool,
+        source: &[u32],
+        same_pixels: bool,
     ) -> Result<Option<Vec<u8>>> {
         let plan = &request.plan;
         if source.len() != plan.source_pixels()? {
@@ -238,7 +141,6 @@ impl GpuLens {
         }
         let mut frame = shader_frame(plan, &request.config, request.input);
         let (w, h) = plan.output_size();
-        self.device.set_output_crop(Some((w, h)));
         if same_pixels && self.uploaded_len == source.len() {
             // The light can move while the desktop stays still. D3D verifies
             // the uploaded texture still matches the last submitted frame.
@@ -257,72 +159,25 @@ impl GpuLens {
             }
         }
         self.uploaded_len = source.len();
-        self.read_frame_pooled((w, h), pool).map(Some)
+        self.read_frame(w, h).map(Some)
     }
 
-    pub(super) fn has_oversized_staging(&self, w: i32, h: i32) -> bool {
-        self.device.has_oversized_staging(w, h)
-    }
-
-    pub(super) fn trim_staging_for_crop(&mut self, w: i32, h: i32) {
-        self.device.trim_staging_for_crop(w, h);
-    }
-
-    fn read_frame_pooled(&mut self, (w, h): (i32, i32), pool: &PlateBufferPool) -> Result<Vec<u8>> {
-        let needed = usize::try_from(w)?
-            .checked_mul(usize::try_from(h)?)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or("D3D11 glass output buffer overflow")?;
-        let mut output = pool.take_pixels(needed);
-        match self.read_frame_into((w, h), &mut output) {
-            Ok(()) => Ok(output),
-            Err(err) => {
-                pool.recycle_pixels(output);
-                Err(err)
-            }
-        }
-    }
-
-    fn wait_readback_retry(&mut self, started: Instant, deadline: Instant) -> Result<()> {
-        let now = Instant::now();
-        if now >= deadline {
-            self.device.reset();
-            self.uploaded_len = 0;
-            return Err("D3D11 glass readback timed out".into());
-        }
-        if now.saturating_duration_since(started) < FAST_READBACK_WAIT {
-            std::hint::spin_loop();
-            std::thread::yield_now();
-        } else {
-            let rem = deadline.saturating_duration_since(now);
-            self.retry_timer.wait(rem.min(READBACK_RETRY_WAIT));
-        }
-        Ok(())
-    }
-
-    pub(super) fn read_frame_into(
-        &mut self,
-        (w, h): (i32, i32),
-        output: &mut Vec<u8>,
-    ) -> Result<()> {
-        let needed = usize::try_from(w)?
-            .checked_mul(usize::try_from(h)?)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or("D3D11 glass output buffer overflow")?;
-        if output.len() != needed {
-            output.resize(needed, 0);
-            trim_oversized_vec(output, BUFFER_SHRINK_FLOOR_BYTES);
-        }
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(100);
+    fn read_frame(&mut self, w: i32, h: i32) -> Result<Vec<u8>> {
+        let mut output = vec![0; usize::try_from(w)? * usize::try_from(h)? * 4];
+        let deadline = Instant::now() + Duration::from_millis(100);
         loop {
-            let wait = self.device.wait_ready(2);
+            let wait = self.device.wait_ready(4);
             if wait < 0 {
                 return Err(format!("D3D11 glass fence failed ({wait:#010x})").into());
             }
-            match self.device.read_bgra(w, h, output) {
-                0 => return validate_glass_readback(output),
-                1 => self.wait_readback_retry(started, deadline)?,
+            match self.device.read_bgra(w, h, &mut output) {
+                0 => return Ok(output),
+                1 if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                1 => {
+                    self.device.reset();
+                    self.uploaded_len = 0;
+                    return Err("D3D11 glass readback timed out".into());
+                }
                 hr => return Err(format!("D3D11 glass readback failed ({hr:#010x})").into()),
             }
         }
@@ -443,12 +298,6 @@ mod tests {
     use crate::motion::MainView;
 
     #[test]
-    fn glass_readback_rejects_missing_alpha_but_accepts_a_black_desktop() {
-        assert!(validate_glass_readback(&[0; 16]).is_err());
-        assert!(validate_glass_readback(&[0, 0, 0, 0, 0, 0, 0, 255]).is_ok());
-    }
-
-    #[test]
     fn physical_lens_offsets_follow_negative_monitor_origins() -> Result<()> {
         let mut view = MainView::new(crate::Layout {
             island: true,
@@ -548,21 +397,5 @@ mod tests {
         // Atlas textured quad renders solid white on top.
         assert_eq!(px(176, 64), [255, 255, 255, 255]);
         Ok(())
-    }
-
-    #[test]
-    fn retry_timer_waits_sub_millisecond_without_quantum_stall() {
-        let mut timer = RetryTimer::Uninit;
-        // Warm up once, then verify 3 consecutive sub-ms waits stay far below 15.6 ms quantum.
-        timer.wait(READBACK_RETRY_WAIT);
-        let started = Instant::now();
-        for _ in 0..3 {
-            timer.wait(READBACK_RETRY_WAIT);
-        }
-        assert!(
-            started.elapsed() < Duration::from_millis(12),
-            "3x 300us readback retry waits took {:?} (expected sub-12ms)",
-            started.elapsed()
-        );
     }
 }

@@ -40,8 +40,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
@@ -262,69 +262,6 @@ impl TextureInput<'_> {
     }
 }
 
-const FAST_POLL_BUDGET: Duration = Duration::from_micros(250);
-const FAST_POLL_MAX_ITERS: u32 = 32;
-const FAST_SPIN_ITERS: u32 = 8;
-const QUERY_WAIT_STEP: Duration = Duration::from_micros(300);
-const WB_WARMUP_RETRY_MS: u64 = 12;
-const WB_FAILURE_RETRY_MS: u64 = 1000;
-const WB_MAX_WARMUP_RETRIES: u8 = 12;
-
-#[inline]
-const fn f32_4_bit_eq(a: [f32; 4], b: [f32; 4]) -> bool {
-    a[0].to_bits() == b[0].to_bits()
-        && a[1].to_bits() == b[1].to_bits()
-        && a[2].to_bits() == b[2].to_bits()
-        && a[3].to_bits() == b[3].to_bits()
-}
-
-fn shader_constants_eq(a: &ShaderConstants, b: &ShaderConstants) -> bool {
-    f32_4_bit_eq(a.crop, b.crop)
-        && f32_4_bit_eq(a.desktop, b.desktop)
-        && f32_4_bit_eq(a.pass, b.pass)
-        && f32_4_bit_eq(a.source_region, b.source_region)
-        && f32_4_bit_eq(a.detail_region, b.detail_region)
-        && a.lens
-            .iter()
-            .zip(b.lens.iter())
-            .all(|(&x, &y)| f32_4_bit_eq(x, y))
-}
-
-#[derive(Default)]
-struct DeviceBindCache {
-    common_bound: bool,
-    scissor_enabled: bool,
-    scissor_size: (i32, i32),
-    bound_cb: usize,
-    bound_ps: usize,
-    bound_rtv: usize,
-    bound_vp: Option<(u32, u32, u32, u32)>,
-    last_cb_upload: Option<(usize, ShaderConstants)>,
-}
-
-impl DeviceBindCache {
-    fn invalidate_all(&mut self) {
-        *self = Self::default();
-    }
-
-    fn clear_io(&mut self) {
-        self.bound_rtv = 0;
-    }
-
-    fn release_cb(&mut self, cb_raw: usize) {
-        if self.bound_cb == cb_raw {
-            self.bound_cb = 0;
-        }
-        if self
-            .last_cb_upload
-            .as_ref()
-            .is_some_and(|(id, _)| *id == cb_raw)
-        {
-            self.last_cb_upload = None;
-        }
-    }
-}
-
 /// Shared D3D11 device + precompiled shaders + sampler/rasterizer cached weakly per adapter LUID.
 pub struct GlassDevice {
     /// D3D11 device bound to the selected adapter.
@@ -353,11 +290,8 @@ pub struct GlassDevice {
     pub sampler: ID3D11SamplerState,
     /// Solid no-cull rasterizer state.
     pub rasterizer: ID3D11RasterizerState,
-    /// Solid no-cull rasterizer state with hardware scissor rect enabled.
-    pub scissor_rasterizer: ID3D11RasterizerState,
     /// Reentrant lock serializing immediate-context command chains across pipelines.
     pub commands: ReentrantMutex<()>,
-    bind_cache: Mutex<DeviceBindCache>,
 }
 
 // SAFETY: D3D11 immediate context has `SetMultithreadProtected(TRUE)` and `commands` serializes draw chains.
@@ -402,7 +336,7 @@ impl GlassDevice {
         context: ID3D11DeviceContext,
     ) -> windows::core::Result<Self> {
         let vertex = make_vs(&device, FULLSCREEN_VS)?;
-        let (sampler, rasterizer, scissor_rasterizer) = make_pipeline_states(&device)?;
+        let (sampler, rasterizer) = make_pipeline_states(&device)?;
         Ok(Self {
             crop: make_ps(&device, CROP_PS)?,
             down: make_ps(&device, DOWN_PS)?,
@@ -415,11 +349,9 @@ impl GlassDevice {
             vertex,
             sampler,
             rasterizer,
-            scissor_rasterizer,
             device,
             context,
             commands: ReentrantMutex::new(()),
-            bind_cache: Mutex::new(DeviceBindCache::default()),
         })
     }
 
@@ -467,11 +399,7 @@ fn make_ps(device: &ID3D11Device, bytes: &[u8]) -> windows::core::Result<ID3D11P
 
 fn make_pipeline_states(
     device: &ID3D11Device,
-) -> windows::core::Result<(
-    ID3D11SamplerState,
-    ID3D11RasterizerState,
-    ID3D11RasterizerState,
-)> {
+) -> windows::core::Result<(ID3D11SamplerState, ID3D11RasterizerState)> {
     let samp_desc = D3D11_SAMPLER_DESC {
         Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
         AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -486,21 +414,15 @@ fn make_pipeline_states(
         DepthClipEnable: true.into(),
         ..Default::default()
     };
-    let scissor_desc = D3D11_RASTERIZER_DESC {
-        ScissorEnable: true.into(),
-        ..rast_desc
-    };
-    let (mut sampler, mut rasterizer, mut scissor_rasterizer) = (None, None, None);
-    // SAFETY: creates bilinear clamp sampler and solid no-cull rasterizer states.
+    let (mut sampler, mut rasterizer) = (None, None);
+    // SAFETY: creates bilinear clamp sampler and solid no-cull rasterizer state.
     unsafe {
         device.CreateSamplerState(&raw const samp_desc, Some(&raw mut sampler))?;
         device.CreateRasterizerState(&raw const rast_desc, Some(&raw mut rasterizer))?;
-        device.CreateRasterizerState(&raw const scissor_desc, Some(&raw mut scissor_rasterizer))?;
     }
     Ok((
         sampler.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
         rasterizer.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
-        scissor_rasterizer.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
     ))
 }
 
@@ -638,32 +560,20 @@ unsafe fn copy_mapped_rows(
     row_bytes: usize,
     rows: usize,
 ) -> HRESULT {
-    let Some(total) = row_bytes.checked_mul(rows) else {
-        return E_FAIL;
-    };
-    if total == 0 {
-        return S_OK;
-    }
     let pitch = mapped.RowPitch as usize;
     if mapped.pData.is_null()
         || pitch < row_bytes
-        || pixels.len() < total
         || pitch
             .checked_mul(rows)
             .is_none_or(|bytes| isize::try_from(bytes).is_err())
     {
         return E_FAIL;
     }
-    let src_base = mapped.pData.cast::<u8>();
-    if pitch == row_bytes || rows == 1 {
-        // SAFETY: `total <= pixels.len()` and `pitch == row_bytes` (or single row) forms one contiguous block.
-        let source = unsafe { std::slice::from_raw_parts(src_base, total) };
-        pixels[..total].copy_from_slice(source);
-        return S_OK;
-    }
     for (index, row) in pixels.chunks_exact_mut(row_bytes).take(rows).enumerate() {
         // SAFETY: each read lies within one mapped row and excludes pitch padding.
-        let source = unsafe { std::slice::from_raw_parts(src_base.add(index * pitch), row_bytes) };
+        let source = unsafe {
+            std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(index * pitch), row_bytes)
+        };
         row.copy_from_slice(source);
     }
     S_OK
@@ -725,71 +635,12 @@ fn copy_mapped_to_d3d9(
     unsafe {
         let src_base = mapped.pData.cast::<u8>();
         let dst_base = locked.pBits.cast::<u8>();
-        if src_pitch == row_bytes && dst_pitch == row_bytes {
-            core::ptr::copy_nonoverlapping(src_base, dst_base, row_bytes * rows);
-        } else {
-            for y in 0..rows {
-                let s = src_base.add(y * src_pitch);
-                let d = dst_base.add(y * dst_pitch);
-                core::ptr::copy_nonoverlapping(s, d, row_bytes);
-            }
+        for y in 0..rows {
+            let s = src_base.add(y * src_pitch);
+            let d = dst_base.add(y * dst_pitch);
+            core::ptr::copy_nonoverlapping(s, d, row_bytes);
         }
         up.UnlockRect().into()
-    }
-}
-
-#[derive(Default)]
-struct WbRetryState {
-    retry_at_ms: u64,
-    wait_for_frame: bool,
-    frame_version: u64,
-    hwnd: isize,
-    warmup_retries: u8,
-}
-
-impl WbRetryState {
-    fn is_ready(
-        &self,
-        snap_has_hwnd: impl FnOnce(isize) -> bool,
-        current_frame_version: u64,
-        now: u64,
-    ) -> bool {
-        if self.retry_at_ms == 0 || now >= self.retry_at_ms {
-            return true;
-        }
-        if self.wait_for_frame && current_frame_version != self.frame_version {
-            return true;
-        }
-        self.hwnd != 0 && !snap_has_hwnd(self.hwnd)
-    }
-
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    fn schedule_warmup(&mut self, hwnd: isize, current_frame_version: u64, now: u64) {
-        if self.hwnd == hwnd && self.wait_for_frame && self.frame_version == current_frame_version {
-            self.warmup_retries = self.warmup_retries.saturating_add(1);
-        } else {
-            self.warmup_retries = 1;
-        }
-        let delay = if self.warmup_retries <= WB_MAX_WARMUP_RETRIES {
-            WB_WARMUP_RETRY_MS
-        } else {
-            WB_FAILURE_RETRY_MS
-        };
-        self.retry_at_ms = now.saturating_add(delay);
-        self.wait_for_frame = true;
-        self.frame_version = current_frame_version;
-        self.hwnd = hwnd;
-    }
-
-    fn schedule_failure(&mut self, hwnd: isize, now: u64) {
-        self.retry_at_ms = now.saturating_add(WB_FAILURE_RETRY_MS);
-        self.wait_for_frame = false;
-        self.frame_version = 0;
-        self.hwnd = hwnd;
-        self.warmup_retries = 0;
     }
 }
 
@@ -816,8 +667,7 @@ struct WindowBackdropGpu {
     valid: bool,
     expected_samples: u64,
     after_pixel_upload: i64,
-    retry: WbRetryState,
-    warming: Vec<isize>,
+    retry_at_ms: u64,
     ineligible_since_ms: u64,
     enum_state: Option<LayerEnumState>,
     snap_scratch: Vec<LayerSnapshot>,
@@ -865,8 +715,7 @@ impl WindowBackdropGpu {
             valid: false,
             expected_samples: 0,
             after_pixel_upload: 0,
-            retry: WbRetryState::default(),
-            warming: Vec::with_capacity(4),
+            retry_at_ms: 0,
             ineligible_since_ms: 0,
             enum_state: None,
             snap_scratch: Vec::with_capacity(4),
@@ -878,9 +727,15 @@ impl WindowBackdropGpu {
     fn supersede(&mut self) {
         self.valid = false;
         self.pending_current = false;
-        let qpc = current_qpc_100ns();
-        if qpc > 0 {
-            self.after_pixel_upload = qpc;
+        let (mut freq, mut now) = (0i64, 0i64);
+        // SAFETY: `QueryPerformanceFrequency` and `QueryPerformanceCounter` always succeed.
+        unsafe {
+            let _ = QueryPerformanceFrequency(&raw mut freq);
+            let _ = QueryPerformanceCounter(&raw mut now);
+        }
+        if freq > 0 {
+            const UNITS: i64 = 10_000_000;
+            self.after_pixel_upload = (now / freq) * UNITS + (now % freq) * UNITS / freq;
         }
     }
 
@@ -919,12 +774,7 @@ impl WindowBackdropGpu {
         }
         if samples != self.expected_samples {
             self.valid = false;
-            let failed_hwnd = if self.pending_layers.len() == 1 {
-                self.pending_layers[0].0
-            } else {
-                0
-            };
-            self.retry.schedule_failure(failed_hwnd, now_ms());
+            self.retry_at_ms = now_ms() + 1000;
             return E_PENDING_HR;
         }
         core::mem::swap(&mut self.front, &mut self.back);
@@ -954,61 +804,11 @@ impl OwnedWinHandle {
 impl Drop for OwnedWinHandle {
     fn drop(&mut self) {
         if !self.is_null() && !cfg!(miri) {
-            // SAFETY: owns a Win32 event or waitable timer handle closed via `CloseHandle`.
+            // SAFETY: owns a Win32 event handle created by `CreateEventW`.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
         }
-    }
-}
-
-fn create_high_res_wait_timer() -> OwnedWinHandle {
-    if cfg!(miri) {
-        return OwnedWinHandle::null();
-    }
-    match crate::sys::m04::win32_misc::create_high_res_timer() {
-        Ok(raw) => OwnedWinHandle(HANDLE(raw as *mut core::ffi::c_void)),
-        Err(_) => OwnedWinHandle::null(),
-    }
-}
-
-fn wait_high_res_slice(timer: &OwnedWinHandle, step: Duration) {
-    if step.is_zero() {
-        return;
-    }
-    if !cfg!(miri) && !timer.is_null() {
-        let ticks = i64::try_from(step.as_nanos().div_ceil(100))
-            .unwrap_or(1)
-            .max(1);
-        if crate::sys::m04::win32_misc::set_waitable_timer(timer.0.0 as isize, -ticks) {
-            let guard_ms = u32::try_from(step.as_millis().saturating_add(5)).unwrap_or(5);
-            // SAFETY: `timer.0` is an owned Win32 waitable timer handle just armed for `step`.
-            let _ = unsafe { WaitForSingleObject(timer.0, guard_ms) };
-            return;
-        }
-    }
-    if step <= Duration::from_millis(2) {
-        std::thread::yield_now();
-    } else {
-        std::thread::sleep(step.min(Duration::from_millis(1)));
-    }
-}
-
-fn current_qpc_100ns() -> i64 {
-    if cfg!(miri) {
-        return 0;
-    }
-    let (mut freq, mut now) = (0i64, 0i64);
-    // SAFETY: `QueryPerformanceFrequency` and `QueryPerformanceCounter` always succeed.
-    unsafe {
-        let _ = QueryPerformanceFrequency(&raw mut freq);
-        let _ = QueryPerformanceCounter(&raw mut now);
-    }
-    if freq > 0 {
-        const UNITS: i64 = 10_000_000;
-        (now / freq) * UNITS + (now % freq) * UNITS / freq
-    } else {
-        0
     }
 }
 
@@ -1132,47 +932,8 @@ struct GpuCapture {
     capture_wait_started_ms: u64,
     desktop_texture: Option<ID3D11Texture2D>,
     desktop_view: Option<ID3D11ShaderResourceView>,
-    desktop_dims: (u32, u32),
-    desktop_format: DXGI_FORMAT,
     dirty_rects: Vec<RECT>,
     move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
-}
-
-const fn desktop_desc_matches(
-    cached_dims: (u32, u32),
-    cached_format: DXGI_FORMAT,
-    desc: &D3D11_TEXTURE2D_DESC,
-) -> bool {
-    cached_dims.0 == desc.Width && cached_dims.1 == desc.Height && cached_format.0 == desc.Format.0
-}
-
-impl GpuCapture {
-    fn set_desktop_texture(
-        &mut self,
-        (texture, view): (Option<ID3D11Texture2D>, Option<ID3D11ShaderResourceView>),
-        (dims, format): ((u32, u32), DXGI_FORMAT),
-    ) {
-        if texture.is_some() {
-            self.desktop_texture = texture;
-            self.desktop_view = view;
-            self.desktop_dims = dims;
-            self.desktop_format = format;
-        } else {
-            self.clear_desktop_texture();
-        }
-    }
-
-    fn clear_desktop_texture(&mut self) {
-        self.desktop_view = None;
-        self.desktop_texture = None;
-        self.desktop_dims = (0, 0);
-        self.desktop_format = DXGI_FORMAT::default();
-    }
-
-    const fn matches_desktop(&self, desc: &D3D11_TEXTURE2D_DESC) -> bool {
-        self.desktop_texture.is_some()
-            && desktop_desc_matches(self.desktop_dims, self.desktop_format, desc)
-    }
 }
 
 #[derive(Default)]
@@ -1183,7 +944,6 @@ struct GpuTrack {
     work_width: u32,
     work_height: u32,
     next_output: usize,
-    output_crop: Option<(i32, i32)>,
     pending_w: i32,
     pending_h: i32,
     presented_w: i32,
@@ -1195,7 +955,6 @@ struct GpuTrack {
     capture_frames: u64,
     consumer_stalls: u64,
     small_since_ms: u64,
-    staging_small_since_ms: u64,
 }
 
 impl GpuTrack {
@@ -1223,7 +982,6 @@ pub struct GpuGlass {
     fence_context: Option<ID3D11DeviceContext4>,
     completion_fence: Option<ID3D11Fence>,
     completion_event: OwnedWinHandle,
-    query_wait_timer: OnceLock<OwnedWinHandle>,
     fence_value: u64,
     fence_result: i32,
     output: [SharedTarget; 3],
@@ -1246,11 +1004,6 @@ unsafe impl Send for GpuGlass {}
 
 impl Drop for GpuGlass {
     fn drop(&mut self) {
-        let cb_raw = self.constants.as_raw() as usize;
-        {
-            let _guard = self.shared_device.commands.lock();
-            self.shared_device.bind_cache.lock().release_cb(cb_raw);
-        }
         self.reset_capture();
     }
 }
@@ -1397,7 +1150,6 @@ impl GpuGlass {
             fence_context: None,
             completion_fence: None,
             completion_event: OwnedWinHandle::null(),
-            query_wait_timer: OnceLock::new(),
             fence_value: 0,
             fence_result: E_NOINTERFACE.0,
             output,
@@ -1449,20 +1201,6 @@ impl GpuGlass {
         }
     }
 
-    /// Configures an active top-left output crop `(width, height)` for layered-window readback.
-    pub const fn set_output_crop(&mut self, crop: Option<(i32, i32)>) {
-        self.track.output_crop = crop;
-    }
-
-    fn effective_output_size(&self, f: &GpuFrame) -> (i32, i32) {
-        if self.presentation_device.is_none()
-            && let Some((cw, ch)) = self.track.output_crop
-        {
-            return (cw.clamp(1, f.width), ch.clamp(1, f.height));
-        }
-        (f.width, f.height)
-    }
-
     /// Configures WGC minimum capture update interval from `interval_ms`.
     pub fn set_interval(&mut self, interval_ms: f64) {
         #[allow(
@@ -1485,7 +1223,6 @@ impl GpuGlass {
     pub fn reset(&mut self) {
         let cmds = Arc::clone(&self.shared_device);
         let _guard = cmds.commands.lock();
-        self.shared_device.bind_cache.lock().invalidate_all();
         self.state.set(FrameRenderState::PENDING, false);
         self.reset_capture();
         self.track.pyramid.clear();
@@ -1493,16 +1230,10 @@ impl GpuGlass {
         self.track.resolved = Target::default();
         if self.cross_adapter.readback.is_none() {
             self.output = Default::default();
-        } else if should_shrink_staging_target(
-            (self.output[0].cap_w, self.output[0].cap_h),
-            (64, 64),
-        ) {
-            self.recreate_compact_staging(64, 64);
         }
         self.track.work_width = 0;
         self.track.work_height = 0;
         self.track.small_since_ms = 0;
-        self.track.staging_small_since_ms = 0;
         self.cap.capture_wait_started_ms = 0;
         self.track.retry_at_ms = 0;
         self.track.capture_result = S_FALSE.0;
@@ -1689,17 +1420,11 @@ impl GpuGlass {
             != self.upload.target.texture.as_ref().map(Interface::as_raw);
         if tex_changed {
             self.upload.set(UploadTracking::DIRTY, true);
-            self.cap.set_desktop_texture(
-                (
-                    self.upload.target.texture.clone(),
-                    self.upload.target.srv.clone(),
-                ),
-                (
-                    (self.upload.target.width, self.upload.target.height),
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                ),
-            );
         }
+        self.cap
+            .desktop_texture
+            .clone_from(&self.upload.target.texture);
+        self.cap.desktop_view.clone_from(&self.upload.target.srv);
         self.sync_uploaded_output_desc(frame);
         self.track.capture_result = S_OK.0;
         let normalized = frame.normalized();
@@ -1763,13 +1488,8 @@ impl GpuGlass {
         if tex_changed || changed {
             self.state.set(FrameRenderState::SOURCE_DIRTY, true);
         }
-        self.cap.set_desktop_texture(
-            (composed.texture, composed.srv),
-            (
-                (composed.width, composed.height),
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            ),
-        );
+        self.cap.desktop_texture = composed.texture;
+        self.cap.desktop_view = composed.srv;
         self.upload.set(UploadTracking::ACTIVE, true);
         self.sync_uploaded_output_desc(frame);
         let normalized = frame.normalized();
@@ -1794,30 +1514,18 @@ impl GpuGlass {
         }
     }
 
-    /// Waits up to `timeout_ms` for pending GPU completion via short bounded poll then fence/query wait.
+    /// Waits up to `timeout_ms` for pending GPU completion via `ID3D11Fence` event.
     #[must_use]
     pub fn wait_ready(&self, timeout_ms: u32) -> i32 {
-        if !self.state.has(FrameRenderState::PENDING) {
+        let Some(ref fence) = self.completion_fence else {
+            return S_FALSE.0;
+        };
+        if !self.state.has(FrameRenderState::PENDING) || self.completion_event.is_null() {
             return S_FALSE.0;
         }
-        let cur = self.completion_ready();
-        if cur != S_FALSE.0 || timeout_ms == 0 {
-            return cur;
+        if self.completion_ready() == S_OK.0 {
+            return S_OK.0;
         }
-        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
-        let fast = poll_ready_briefly(deadline, || self.completion_ready());
-        if fast != S_FALSE.0 || Instant::now() >= deadline {
-            return fast;
-        }
-        if let Some(ref fence) = self.completion_fence
-            && !self.completion_event.is_null()
-        {
-            return self.wait_fence_event_until(fence, deadline);
-        }
-        self.wait_query_until(deadline)
-    }
-
-    fn wait_fence_event_until(&self, fence: &ID3D11Fence, deadline: Instant) -> i32 {
         // SAFETY: resets completion event and binds it to `fence_value`.
         unsafe {
             let _ = ResetEvent(self.completion_event.0);
@@ -1825,29 +1533,13 @@ impl GpuGlass {
                 return e.code().0;
             }
         }
-        self.poll_fence_until(deadline)
-    }
-
-    fn wait_query_until(&self, deadline: Instant) -> i32 {
-        let timer = self
-            .query_wait_timer
-            .get_or_init(create_high_res_wait_timer);
-        loop {
-            let cur = self.completion_ready();
-            if cur != S_FALSE.0 {
-                return cur;
-            }
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                return S_FALSE.0;
-            };
-            wait_high_res_slice(timer, rem.min(QUERY_WAIT_STEP));
-        }
+        self.poll_fence_until(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
     }
 
     fn poll_fence_until(&self, deadline: Instant) -> i32 {
         loop {
             let cur = self.completion_ready();
-            if cur != S_FALSE.0 {
+            if cur == S_OK.0 || cur < 0 {
                 return cur;
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -2058,7 +1750,8 @@ impl GpuGlass {
         self.cap.capture_item = None;
         self.cap.capture_device = None;
         self.cap.duplication = None;
-        self.cap.clear_desktop_texture();
+        self.cap.desktop_view = None;
+        self.cap.desktop_texture = None;
         self.monitor = HMONITOR::default();
         self.upload.reset();
         self.state.set(FrameRenderState::HAS_RENDERED, false);
@@ -2079,38 +1772,6 @@ impl GpuGlass {
         )
     }
 
-    /// Returns whether the cross-adapter staging texture is oversized relative to `(width, height)`.
-    #[must_use]
-    pub fn has_oversized_staging(&self, width: i32, height: i32) -> bool {
-        if self.cross_adapter.readback.is_none() {
-            return false;
-        }
-        let (req_w, req_h) = self.required_output_dims(
-            u32::try_from(width.max(1)).unwrap_or(1),
-            u32::try_from(height.max(1)).unwrap_or(1),
-        );
-        should_shrink_staging_target((self.output[0].cap_w, self.output[0].cap_h), (req_w, req_h))
-    }
-
-    /// Recreates an oversized cross-adapter staging texture to match the compact output crop.
-    pub fn trim_staging_for_crop(&mut self, width: i32, height: i32) {
-        let cmds = Arc::clone(&self.shared_device);
-        let _guard = cmds.commands.lock();
-        if self.cross_adapter.readback.is_none() || self.state.has(FrameRenderState::PENDING) {
-            return;
-        }
-        let (req_w, req_h) = self.required_output_dims(
-            u32::try_from(width.max(1)).unwrap_or(1),
-            u32::try_from(height.max(1)).unwrap_or(1),
-        );
-        if should_shrink_staging_target(
-            (self.output[0].cap_w, self.output[0].cap_h),
-            (req_w, req_h),
-        ) {
-            self.recreate_compact_staging(req_w, req_h);
-        }
-    }
-
     fn maybe_shrink_work_targets(&mut self, frame: &GpuFrame) {
         let cur_px =
             u64::try_from(frame.width).unwrap_or(0) * u64::try_from(frame.height).unwrap_or(0) * 2;
@@ -2125,46 +1786,6 @@ impl GpuGlass {
             }
         } else {
             self.track.small_since_ms = 0;
-        }
-        self.maybe_shrink_staging_target(frame);
-    }
-
-    fn maybe_shrink_staging_target(&mut self, frame: &GpuFrame) {
-        if self.cross_adapter.readback.is_none() || self.state.has(FrameRenderState::PENDING) {
-            return;
-        }
-        let (out_w, out_h) = self.effective_output_size(frame);
-        let (req_w, req_h) = self.required_output_dims(
-            u32::try_from(out_w).unwrap_or(1),
-            u32::try_from(out_h).unwrap_or(1),
-        );
-        if should_shrink_staging_target(
-            (self.output[0].cap_w, self.output[0].cap_h),
-            (req_w, req_h),
-        ) {
-            let now = now_ms();
-            if self.track.staging_small_since_ms == 0 {
-                self.track.staging_small_since_ms = now;
-            }
-            if now.saturating_sub(self.track.staging_small_since_ms) >= STAGING_SHRINK_DELAY_MS {
-                self.recreate_compact_staging(req_w, req_h);
-            }
-        } else {
-            self.track.staging_small_since_ms = 0;
-        }
-    }
-
-    fn recreate_compact_staging(&mut self, req_w: u32, req_h: u32) {
-        if let Ok((out, cross)) = create_cross_adapter_output(
-            &self.device,
-            self.presentation_device.as_ref(),
-            req_w,
-            req_h,
-        ) {
-            self.output = out;
-            self.cross_adapter = cross;
-            self.track.staging_small_since_ms = 0;
-            crate::sys::memory::trim_working_set_debounced();
         }
     }
 
@@ -2196,7 +1817,12 @@ impl GpuGlass {
         crate::sys::memory::trim_working_set_debounced();
     }
 
-    fn make_target(&self, w: u32, h: u32, format: DXGI_FORMAT) -> windows::core::Result<Target> {
+    fn make_target(
+        &self,
+        w: u32,
+        h: u32,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ) -> windows::core::Result<Target> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w.max(1),
             Height: h.max(1),
@@ -2235,167 +1861,71 @@ impl GpuGlass {
         })
     }
 
-    fn bind_common_fullscreen_state(&self) {
-        let cb_raw = self.constants.as_raw() as usize;
-        let mut cache = self.shared_device.bind_cache.lock();
-        if !cache.common_bound {
-            let smps = [Some(self.shared_device.sampler.clone())];
-            // SAFETY: binds invariant D3D11 pipeline state once under `commands`.
-            unsafe {
-                self.context.PSSetSamplers(0, Some(&smps));
-                self.context.OMSetBlendState(None, None, u32::MAX);
-                self.context.OMSetDepthStencilState(None, 0);
-                self.context.GSSetShader(None, None);
-                self.context.HSSetShader(None, None);
-                self.context.DSSetShader(None, None);
-                self.context.RSSetState(&self.shared_device.rasterizer);
-                self.context.IASetInputLayout(None);
-                self.context
-                    .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                self.context.VSSetShader(&self.shared_device.vertex, None);
-            }
-            cache.common_bound = true;
-            cache.scissor_enabled = false;
-        }
-        if cache.bound_cb != cb_raw {
-            let cbs = [Some(self.constants.clone())];
-            // SAFETY: binds this pipeline's constant buffer at slot `b0` under `commands`.
-            unsafe { self.context.PSSetConstantBuffers(0, Some(&cbs)) };
-            cache.bound_cb = cb_raw;
-        }
-    }
-
-    fn set_rasterizer_state(&self, scissor: Option<(i32, i32)>) {
-        let mut cache = self.shared_device.bind_cache.lock();
-        match scissor {
-            Some((w, h)) => {
-                if !cache.scissor_enabled {
-                    // SAFETY: enables scissor rasterizer state under `commands`.
-                    unsafe {
-                        self.context
-                            .RSSetState(&self.shared_device.scissor_rasterizer);
-                    }
-                    cache.scissor_enabled = true;
-                }
-                if cache.scissor_size != (w, h) {
-                    let rect = RECT {
-                        left: 0,
-                        top: 0,
-                        right: w,
-                        bottom: h,
-                    };
-                    // SAFETY: updates scissor rect `[0..w, 0..h]` under `commands`.
-                    unsafe { self.context.RSSetScissorRects(Some(&[rect])) };
-                    cache.scissor_size = (w, h);
-                }
-            }
-            None if cache.scissor_enabled => {
-                // SAFETY: restores non-scissored rasterizer state under `commands`.
-                unsafe { self.context.RSSetState(&self.shared_device.rasterizer) };
-                cache.scissor_enabled = false;
-            }
-            None => {}
-        }
-    }
-
-    fn draw_pass_bound(
+    fn draw_pass(
         &self,
         inputs: (&TextureInput<'_>, &TextureInput<'_>),
         (dest, viewport): (Option<&ID3D11RenderTargetView>, (f32, f32, u32, u32)),
         (shader, data): (&ID3D11PixelShader, &mut ShaderConstants),
     ) {
+        let _guard = self.shared_device.commands.lock();
         let (src, detail) = inputs;
         set_region(&mut data.source_region, src);
         set_region(&mut data.detail_region, detail);
-        self.apply_pass_bindings_and_draw((src, detail), (dest, viewport), (shader, data));
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: viewport.0,
+            TopLeftY: viewport.1,
+            Width: u32_f32(viewport.2),
+            Height: u32_f32(viewport.3),
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rtv_slice = [dest.cloned()];
+        let srvs = [src.view.cloned(), detail.view.cloned()];
+        self.bind_and_draw_fullscreen(&vp, (&rtv_slice, &srvs), (shader, data));
     }
 
-    fn sync_pass_cb_and_rtv(
+    fn bind_and_draw_fullscreen(
         &self,
-        cache: &mut DeviceBindCache,
-        dest: Option<&ID3D11RenderTargetView>,
-        data: &ShaderConstants,
-    ) {
-        let cb_raw = self.constants.as_raw() as usize;
-        let cb_same = cache
-            .last_cb_upload
-            .as_ref()
-            .is_some_and(|(id, prev)| *id == cb_raw && shader_constants_eq(prev, data));
-        if !cb_same {
-            // SAFETY: updates `self.constants` with current pass constants under `commands`.
-            unsafe {
-                self.context.UpdateSubresource(
-                    &self.constants,
-                    0,
-                    None,
-                    (&raw const *data).cast(),
-                    0,
-                    0,
-                );
-            }
-            cache.last_cb_upload = Some((cb_raw, *data));
-        }
-        let rtv_raw = dest.map_or(0, |r| r.as_raw() as usize);
-        if cache.bound_rtv != rtv_raw {
-            let rtv_slice = [dest.cloned()];
-            // SAFETY: binds pass render target under `commands`.
-            unsafe { self.context.OMSetRenderTargets(Some(&rtv_slice), None) };
-            cache.bound_rtv = rtv_raw;
-        }
-    }
-
-    fn apply_pass_bindings_and_draw(
-        &self,
-        (src, detail): (&TextureInput<'_>, &TextureInput<'_>),
-        (dest, viewport): (Option<&ID3D11RenderTargetView>, (f32, f32, u32, u32)),
+        vp: &D3D11_VIEWPORT,
+        (rtv_slice, srvs): (
+            &[Option<ID3D11RenderTargetView>; 1],
+            &[Option<ID3D11ShaderResourceView>; 2],
+        ),
         (shader, data): (&ID3D11PixelShader, &ShaderConstants),
     ) {
-        let mut cache = self.shared_device.bind_cache.lock();
-        self.sync_pass_cb_and_rtv(&mut cache, dest, data);
-        let vp_key = (
-            viewport.0.to_bits(),
-            viewport.1.to_bits(),
-            viewport.2,
-            viewport.3,
-        );
-        if cache.bound_vp != Some(vp_key) {
-            let vp = D3D11_VIEWPORT {
-                TopLeftX: viewport.0,
-                TopLeftY: viewport.1,
-                Width: u32_f32(viewport.2),
-                Height: u32_f32(viewport.3),
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            };
-            // SAFETY: binds viewport matching pass dimensions under `commands`.
-            unsafe {
-                self.context
-                    .RSSetViewports(Some(core::slice::from_ref(&vp)));
-            }
-            cache.bound_vp = Some(vp_key);
-        }
-        let ps_raw = shader.as_raw() as usize;
-        if cache.bound_ps != ps_raw {
-            // SAFETY: binds pixel shader owned by `shared_device` under `commands`.
-            unsafe { self.context.PSSetShader(shader, None) };
-            cache.bound_ps = ps_raw;
-        }
-        let srvs = [src.view.cloned(), detail.view.cloned()];
-        // SAFETY: invariant pipeline state is bound and SRVs/RTV are non-aliasing.
-        unsafe {
-            self.context.PSSetShaderResources(0, Some(&srvs));
-            self.context.Draw(3, 0);
-        }
-    }
-
-    fn unbind_fullscreen_io(&self) {
         let empty: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
-        // SAFETY: clears PS SRVs and OM RTVs after a fullscreen pass sequence completes.
+        let cbs = [Some(self.constants.clone())];
+        let smps = [Some(self.shared_device.sampler.clone())];
+        // SAFETY: binds validated D3D11 pipeline state and draws fullscreen triangle (`Draw(3, 0)`).
         unsafe {
+            self.context.UpdateSubresource(
+                &self.constants,
+                0,
+                None,
+                (&raw const *data).cast(),
+                0,
+                0,
+            );
+            self.context.PSSetConstantBuffers(0, Some(&cbs));
+            self.context.PSSetSamplers(0, Some(&smps));
+            self.context.OMSetBlendState(None, None, u32::MAX);
+            self.context.OMSetDepthStencilState(None, 0);
+            self.context.GSSetShader(None, None);
+            self.context.HSSetShader(None, None);
+            self.context.DSSetShader(None, None);
+            self.context.OMSetRenderTargets(Some(rtv_slice), None);
+            self.context.RSSetViewports(Some(core::slice::from_ref(vp)));
+            self.context.RSSetState(&self.shared_device.rasterizer);
+            self.context.IASetInputLayout(None);
+            self.context
+                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.shared_device.vertex, None);
+            self.context.PSSetShader(shader, None);
+            self.context.PSSetShaderResources(0, Some(srvs));
+            self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&empty));
             self.context.OMSetRenderTargets(None, None);
         }
-        self.shared_device.bind_cache.lock().clear_io();
     }
 
     fn ensure_output(&mut self, frame: &GpuFrame) -> bool {
@@ -2604,27 +2134,34 @@ impl GpuGlass {
     }
 
     fn recopy_held_frame(&mut self, requested: &GpuFrame) -> bool {
-        if self.cap.desktop_texture.is_none() {
+        let Some(ref dt) = self.cap.desktop_texture else {
             return false;
-        }
+        };
         let Some(ref held_frame) = self.cap.captured_frame else {
             return true;
         };
-        let (dw, dh) = self.cap.desktop_dims;
-        if dw == 0 || dh == 0 {
-            return false;
-        }
-        let needed = needed_box(requested, self.output_desc.DesktopCoordinates, dw, dh);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: reads desktop texture dimensions.
+        unsafe { dt.GetDesc(&raw mut desc) };
+        let needed = needed_box(
+            requested,
+            self.output_desc.DesktopCoordinates,
+            desc.Width,
+            desc.Height,
+        );
         if box_contains(self.cap.copied_box, needed) {
             return true;
         }
         let Some((held, held_desc)) = surface_texture_and_desc(held_frame) else {
             return true;
         };
-        if !self.cap.matches_desktop(&held_desc) {
+        if held_desc.Width != desc.Width
+            || held_desc.Height != desc.Height
+            || held_desc.Format != desc.Format
+        {
             return true;
         }
-        let box_rect = expand_box(needed, dw, dh);
+        let box_rect = expand_box(needed, desc.Width, desc.Height);
         self.copy_box_from(&held, box_rect);
         self.cap.copied_box = box_rect;
         self.state.set(FrameRenderState::DESKTOP_CHANGED, true);
@@ -2667,11 +2204,6 @@ impl GpuGlass {
         resource: Option<IDXGIResource>,
     ) -> bool {
         let Some(res) = resource else { return false };
-        let needs_copy =
-            info.LastPresentTime != 0 || !self.state.has(FrameRenderState::HAS_RENDERED);
-        if !needs_copy && self.cap.desktop_texture.is_some() {
-            return true;
-        }
         let Ok(acquired) = res.cast::<ID3D11Texture2D>() else {
             return false;
         };
@@ -2681,7 +2213,7 @@ impl GpuGlass {
         if !self.ensure_desktop_texture(&desc) {
             return false;
         }
-        if needs_copy {
+        if info.LastPresentTime != 0 || !self.state.has(FrameRenderState::HAS_RENDERED) {
             self.track.capture_frames += 1;
             self.copy_dxgi_dirty_or_full(requested, &acquired, info);
         }
@@ -2765,7 +2297,15 @@ impl GpuGlass {
     }
 
     fn ensure_desktop_texture(&mut self, acquired_desc: &D3D11_TEXTURE2D_DESC) -> bool {
-        if self.cap.matches_desktop(acquired_desc) {
+        let matches = self.cap.desktop_texture.as_ref().is_some_and(|dt| {
+            let mut cur = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: reads current texture dimensions.
+            unsafe { dt.GetDesc(&raw mut cur) };
+            cur.Width == acquired_desc.Width
+                && cur.Height == acquired_desc.Height
+                && cur.Format == acquired_desc.Format
+        });
+        if matches {
             return true;
         }
         let desc = D3D11_TEXTURE2D_DESC {
@@ -2788,8 +2328,8 @@ impl GpuGlass {
                 })
         };
         if ok {
-            self.cap
-                .set_desktop_texture((tex, srv), ((desc.Width, desc.Height), desc.Format));
+            self.cap.desktop_texture = tex;
+            self.cap.desktop_view = srv;
         }
         ok
     }
@@ -2830,10 +2370,7 @@ impl GpuGlass {
         let _guard = cmds.commands.lock();
         let fw = u32::try_from(f.width).unwrap_or(1);
         let fh = u32::try_from(f.height).unwrap_or(1);
-        let (out_w, out_h) = self.effective_output_size(f);
-        let slot_w = u32::try_from(out_w).unwrap_or(1);
-        let slot_h = u32::try_from(out_h).unwrap_or(1);
-        if !self.acquire_target_slot(slot_w, slot_h)? {
+        if !self.acquire_target_slot(fw, fh)? {
             return Ok(S_FALSE);
         }
         let (effective_blur, levels) = dual_kawase_levels(f.blur);
@@ -2842,7 +2379,6 @@ impl GpuGlass {
         }
         let (active_w, active_h) = self.ensure_pyramid_targets(fw, fh, levels)?;
         let mut data = self.build_shader_constants(f);
-        self.bind_common_fullscreen_state();
         if rebuild_source {
             self.run_dual_kawase(
                 (fw, fh),
@@ -2850,7 +2386,7 @@ impl GpuGlass {
                 ((&active_w, &active_h), &mut data),
             );
         }
-        self.run_final_refract_or_copy(f, ((fw, fh), (out_w, out_h)), &mut data)?;
+        self.run_final_refract_or_copy(f, (fw, fh), &mut data)?;
         Ok(S_OK)
     }
 
@@ -3006,27 +2542,35 @@ impl GpuGlass {
         ctx: ((&[u32; 6], &[u32; 6]), &mut ShaderConstants),
     ) {
         let ((active_w, active_h), data) = ctx;
-        self.set_rasterizer_state(None);
         self.run_crop_pass(f_wh, data);
         self.run_downsample_chain((levels, effective_blur), (active_w, active_h), data);
         self.run_upsample_chain(f_wh, (levels, effective_blur), ((active_w, active_h), data));
     }
 
     fn run_crop_pass(&self, (fw, fh): (u32, u32), data: &mut ShaderConstants) {
-        let (dw, dh) = (
-            self.cap.desktop_dims.0.max(1),
-            self.cap.desktop_dims.1.max(1),
-        );
+        let mut d_desc = D3D11_TEXTURE2D_DESC::default();
+        if let Some(ref dt) = self.cap.desktop_texture {
+            // SAFETY: reads dimensions of source desktop texture.
+            unsafe { dt.GetDesc(&raw mut d_desc) };
+        }
         let upload_active = self.upload.has(UploadTracking::ACTIVE);
         let crop_in = TextureInput {
             view: self.cap.desktop_view.as_ref(),
-            width: dw,
-            height: dh,
-            active_w: if upload_active { fw } else { dw },
-            active_h: if upload_active { fh } else { dh },
+            width: d_desc.Width.max(1),
+            height: d_desc.Height.max(1),
+            active_w: if upload_active {
+                fw
+            } else {
+                d_desc.Width.max(1)
+            },
+            active_h: if upload_active {
+                fh
+            } else {
+                d_desc.Height.max(1)
+            },
         };
         let empty = TextureInput::empty();
-        self.draw_pass_bound(
+        self.draw_pass(
             (&crop_in, &empty),
             (self.track.pyramid[0].rtv.as_ref(), (0.0, 0.0, fw, fh)),
             (&self.shared_device.crop, data),
@@ -3045,7 +2589,7 @@ impl GpuGlass {
             data.pass[0] = 1.0 / u32_f32(active_w[i - 1]);
             data.pass[1] = 1.0 / u32_f32(active_h[i - 1]);
             let input = self.track.pyramid[i - 1].input(active_w[i - 1], active_h[i - 1]);
-            self.draw_pass_bound(
+            self.draw_pass(
                 (&input, &empty),
                 (
                     self.track.pyramid[i].rtv.as_ref(),
@@ -3066,7 +2610,7 @@ impl GpuGlass {
         if levels == 0 {
             let input = self.track.pyramid[0].input(fw, fh);
             let empty = TextureInput::empty();
-            self.draw_pass_bound(
+            self.draw_pass(
                 (&input, &empty),
                 (self.track.resolved.rtv.as_ref(), (0.0, 0.0, fw, fh)),
                 (&self.shared_device.resolve, data),
@@ -3108,26 +2652,9 @@ impl GpuGlass {
         } else {
             &self.shared_device.up
         };
-        self.draw_pass_bound(
+        self.draw_pass(
             (&input, &detail),
             (dst, (0.0, 0.0, active_w[i - 1], active_h[i - 1])),
-            (sh, data),
-        );
-    }
-
-    fn draw_final_with_optional_scissor(
-        &self,
-        (fw, fh): (u32, u32),
-        (out_w, out_h, scissored): (i32, i32, bool),
-        (sh, data): (&ID3D11PixelShader, &mut ShaderConstants),
-    ) {
-        self.set_rasterizer_state(scissored.then_some((out_w, out_h)));
-        let rtv_cloned = self.output[self.track.next_output].rtv.clone();
-        let res_in = self.track.resolved.input(fw, fh);
-        let empty = TextureInput::empty();
-        self.draw_pass_bound(
-            (&res_in, &empty),
-            (rtv_cloned.as_ref(), (0.0, 0.0, fw, fh)),
             (sh, data),
         );
     }
@@ -3135,18 +2662,16 @@ impl GpuGlass {
     fn run_final_refract_or_copy(
         &mut self,
         f: &GpuFrame,
-        ((fw, fh), (out_w, out_h)): ((u32, u32), (i32, i32)),
+        (fw, fh): (u32, u32),
         data: &mut ShaderConstants,
     ) -> windows::core::Result<()> {
-        if self.presentation_device.is_some() {
-            self.clear_active_output(f);
-        }
+        self.clear_active_output(f);
         let slot = &mut self.output[self.track.next_output];
         slot.initialized = true;
-        slot.active_w = out_w;
-        slot.active_h = out_h;
-        self.track.pending_w = out_w;
-        self.track.pending_h = out_h;
+        slot.active_w = f.width;
+        slot.active_h = f.height;
+        self.track.pending_w = f.width;
+        self.track.pending_h = f.height;
         if (f.refract & 1) != 0 {
             prepare_lens_constants(&mut data.lens);
         }
@@ -3155,9 +2680,14 @@ impl GpuGlass {
         } else {
             &self.shared_device.copy
         };
-        let scissored = out_w < f.width || out_h < f.height;
-        self.draw_final_with_optional_scissor((fw, fh), (out_w, out_h, scissored), (sh, data));
-        self.unbind_fullscreen_io();
+        let rtv_cloned = self.output[self.track.next_output].rtv.clone();
+        let res_in = self.track.resolved.input(fw, fh);
+        let empty = TextureInput::empty();
+        self.draw_pass(
+            (&res_in, &empty),
+            (rtv_cloned.as_ref(), (0.0, 0.0, fw, fh)),
+            (sh, data),
+        );
         self.signal_frame_completion()
     }
 
@@ -3193,16 +2723,15 @@ impl GpuGlass {
             self.cross_adapter
                 .queue_copy(&self.context, tex, self.present_region());
         }
-        // SAFETY: signals active `ID3D11Fence` (or fallback `D3D11_QUERY_EVENT`) and flushes.
+        // SAFETY: marks D3D11 event query and optional `ID3D11Fence` signal, then flushes.
         unsafe {
+            self.context.End(&self.completed);
             if let (Some(fc), Some(fn_obj)) =
                 (self.fence_context.as_ref(), self.completion_fence.as_ref())
                 && !self.completion_event.is_null()
             {
                 self.fence_value += 1;
                 fc.Signal(fn_obj, self.fence_value)?;
-            } else {
-                self.context.End(&self.completed);
             }
             self.context.Flush();
             self.state.set(FrameRenderState::PENDING, true);
@@ -3211,17 +2740,15 @@ impl GpuGlass {
         Ok(())
     }
 
-    fn take_or_init_window_backdrop(&mut self) -> Option<WindowBackdropGpu> {
-        if let Some(wb) = self.window_backdrop.take() {
-            return Some(wb);
-        }
-        let wake = self.window_frame_wake.0.0 as isize;
-        WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake).ok()
-    }
-
     fn capture_windows_into_target(&mut self, frame: &GpuFrame) -> WindowCaptureOutcome {
-        let Some(mut wb) = self.take_or_init_window_backdrop() else {
-            return WindowCaptureOutcome::Pending;
+        let mut wb = if let Some(wb) = self.window_backdrop.take() {
+            wb
+        } else {
+            let wake = self.window_frame_wake.0.0 as isize;
+            let Ok(wb) = WindowBackdropGpu::new(Arc::clone(&self.shared_device), wake) else {
+                return WindowCaptureOutcome::Pending;
+            };
+            wb
         };
         let area = RECT {
             left: frame.x,
@@ -3233,12 +2760,7 @@ impl GpuGlass {
             enumerate_window_snapshot_into(area, &mut wb.enum_state, &mut wb.snap_scratch);
         let now = now_ms();
         let snap = core::mem::take(&mut wb.snap_scratch);
-        let retry_ready = wb.retry.is_ready(
-            |h| snap.iter().any(|&(layer_hwnd, ..)| layer_hwnd == h),
-            wb.cache.frame_version(),
-            now,
-        );
-        let outcome = if let Some((ready, mut changed)) = retry_ready
+        let outcome = if let Some((ready, mut changed)) = (now >= wb.retry_at_ms)
             .then(|| update_wb_validation(&mut wb, eligible, (area, &snap), now))
             .flatten()
             && (!ready
@@ -3341,10 +2863,7 @@ impl GpuGlass {
         area: RECT,
         (regions, hits): (&[TextureRegion], &[RECT]),
     ) {
-        let _guard = self.shared_device.commands.lock();
         wb.expected_samples = 0;
-        self.bind_common_fullscreen_state();
-        self.set_rasterizer_state(None);
         // SAFETY: brackets opaque window draws in `D3D11_QUERY_OCCLUSION`.
         unsafe {
             self.context.Begin(&wb.query);
@@ -3362,7 +2881,6 @@ impl GpuGlass {
         unsafe {
             self.context.End(&wb.query);
         }
-        self.unbind_fullscreen_io();
     }
 
     fn draw_wb_layer_quad(&self, dst: WbQuadTarget<'_>, reg: &TextureRegion, hit: RECT) {
@@ -3392,7 +2910,7 @@ impl GpuGlass {
             vw,
             vh,
         );
-        self.draw_pass_bound(
+        self.draw_pass(
             (&tex_in, &empty),
             (dst.rtv, vp),
             (&self.shared_device.opaque_window, &mut data),
@@ -3529,7 +3047,6 @@ fn update_wb_validation(
         wb.valid = false;
         if ready {
             wb.cache.expire_unused();
-            wb.warming.retain(|&h| wb.cache.has_window(h));
             if wb.ineligible_since_ms == 0 {
                 wb.ineligible_since_ms = now;
             }
@@ -3542,74 +3059,6 @@ fn update_wb_validation(
     }
     wb.ineligible_since_ms = 0;
     Some((ready, changed))
-}
-
-#[derive(Clone, Copy)]
-enum WbAcquireMiss {
-    NewlyRegistered,
-    AwaitingFrame,
-    Permanent,
-}
-
-fn record_wb_acquire_miss(wb: &mut WindowBackdropGpu, hwnd: isize, miss: WbAcquireMiss) {
-    wb.regions_scratch.clear();
-    wb.valid = false;
-    match miss {
-        WbAcquireMiss::NewlyRegistered => {
-            if !wb.warming.contains(&hwnd) && wb.warming.len() < 4 {
-                wb.warming.push(hwnd);
-            }
-            wb.retry
-                .schedule_warmup(hwnd, wb.cache.frame_version(), now_ms());
-        }
-        WbAcquireMiss::AwaitingFrame => {
-            wb.retry
-                .schedule_warmup(hwnd, wb.cache.frame_version(), now_ms());
-        }
-        WbAcquireMiss::Permanent => {
-            wb.warming.retain(|&h| h != hwnd);
-            wb.retry.schedule_failure(hwnd, now_ms());
-        }
-    }
-}
-
-fn acquire_layer_region(
-    wb: &mut WindowBackdropGpu,
-    hwnd: isize,
-    rects: (RECT, RECT, RECT),
-) -> Option<TextureRegion> {
-    let had_window = wb.cache.has_window(hwnd);
-    let min_ts = if wb.warming.contains(&hwnd) {
-        0
-    } else {
-        wb.after_pixel_upload
-    };
-    match wb.cache.acquire_texture(hwnd, rects, min_ts) {
-        Ok(Some(reg)) => {
-            wb.warming.retain(|&h| h != hwnd);
-            Some(reg)
-        }
-        Ok(None) => {
-            let miss = if !wb.cache.has_window(hwnd) {
-                WbAcquireMiss::Permanent
-            } else if had_window {
-                WbAcquireMiss::AwaitingFrame
-            } else {
-                WbAcquireMiss::NewlyRegistered
-            };
-            record_wb_acquire_miss(wb, hwnd, miss);
-            None
-        }
-        Err(err) => {
-            let miss = if err.code() == E_PENDING_HR && wb.cache.has_window(hwnd) {
-                WbAcquireMiss::AwaitingFrame
-            } else {
-                WbAcquireMiss::Permanent
-            };
-            record_wb_acquire_miss(wb, hwnd, miss);
-            None
-        }
-    }
 }
 
 fn acquire_snapshot_regions_into(
@@ -3626,12 +3075,19 @@ fn acquire_snapshot_regions_into(
         unsafe {
             let _ = IntersectRect(&raw mut hit, &raw const vis_rc, &raw const area);
         }
-        let reg = acquire_layer_region(wb, hwnd, (hit, vis_rc, win_rc))?;
+        let Ok(Some(reg)) =
+            wb.cache
+                .acquire_texture(hwnd, (hit, vis_rc, win_rc), wb.after_pixel_upload)
+        else {
+            wb.regions_scratch.clear();
+            wb.valid = false;
+            wb.retry_at_ms = now_ms() + if wb.cache.has_window(hwnd) { 0 } else { 1000 };
+            return None;
+        };
         fresh |= reg.fresh;
         wb.regions_scratch.push(reg);
         wb.hits_scratch.push(hit);
     }
-    wb.retry.clear();
     Some(fresh)
 }
 
@@ -4063,14 +3519,6 @@ fn hash_pixel_rows(pixels: &[u8], width: i32, height: i32, stride: usize) -> u64
     let (Ok(wu), Ok(hu)) = (usize::try_from(width), usize::try_from(height)) else {
         return 0;
     };
-    let row_bytes = wu.saturating_mul(4);
-    if stride == row_bytes
-        && let Some(total) = hu.checked_mul(stride)
-        && total <= pixels.len()
-    {
-        let (lo, hi) = crate::simd::glass::frame_hash_128_fast(&pixels[..total]);
-        return lo ^ hi.rotate_left(13) ^ ((wu as u64) << 32) ^ (hu as u64);
-    }
     let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ ((wu as u64) << 32) ^ (hu as u64);
     let row_words = wu / 2;
     let has_tail = (wu & 1) != 0;
@@ -4114,27 +3562,6 @@ fn compute_present_region(
     }
 }
 
-fn poll_ready_briefly(deadline: Instant, mut check: impl FnMut() -> i32) -> i32 {
-    let fast_deadline = deadline.min(Instant::now() + FAST_POLL_BUDGET);
-    for iter in 0..FAST_POLL_MAX_ITERS {
-        let cur = check();
-        if cur != S_FALSE.0 {
-            return cur;
-        }
-        if Instant::now() >= fast_deadline {
-            break;
-        }
-        if iter < FAST_SPIN_ITERS {
-            for _ in 0..16 {
-                core::hint::spin_loop();
-            }
-        } else {
-            std::thread::yield_now();
-        }
-    }
-    check()
-}
-
 fn now_ms() -> u64 {
     if cfg!(miri) {
         0
@@ -4144,62 +3571,12 @@ fn now_ms() -> u64 {
     }
 }
 
-/// Floor of 128 KiB in BGRA32 pixels (`131_072 / 4`).
-const STAGING_SHRINK_FLOOR_PIXELS: u64 = 32_768;
-const STAGING_SHRINK_DELAY_MS: u64 = 2_000;
-
-const fn should_shrink_staging_target(cap: (u32, u32), req: (u32, u32)) -> bool {
-    let cap_px = (cap.0 as u64).saturating_mul(cap.1 as u64);
-    let req_px = (req.0 as u64).saturating_mul(req.1 as u64);
-    let floor_px = if req_px > STAGING_SHRINK_FLOOR_PIXELS {
-        req_px
-    } else {
-        STAGING_SHRINK_FLOOR_PIXELS
-    };
-    cap_px > floor_px.saturating_mul(4)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, DXGI_FORMAT_B8G8R8A8_UNORM,
-        DXGI_FORMAT_R16G16B16A16_FLOAT, DeviceBindCache, E_FAIL, QUERY_WAIT_STEP, S_FALSE, S_OK,
-        ShaderConstants, WB_FAILURE_RETRY_MS, WB_MAX_WARMUP_RETRIES, WB_WARMUP_RETRY_MS,
-        WbRetryState, compute_present_region, copy_mapped_rows, create_high_res_wait_timer,
-        desktop_desc_matches, poll_ready_briefly, shader_constants_eq,
-        should_shrink_staging_target, valid_bgra_layout, wait_high_res_slice,
+        D3D11_MAPPED_SUBRESOURCE, E_FAIL, S_OK, compute_present_region, copy_mapped_rows,
+        valid_bgra_layout,
     };
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn desktop_desc_matches_checks_width_height_and_format() {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: 2560,
-            Height: 1440,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            ..Default::default()
-        };
-        assert!(desktop_desc_matches(
-            (2560, 1440),
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            &desc
-        ));
-        assert!(!desktop_desc_matches(
-            (1920, 1440),
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            &desc
-        ));
-        assert!(!desktop_desc_matches(
-            (2560, 1080),
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            &desc
-        ));
-        assert!(!desktop_desc_matches(
-            (2560, 1440),
-            DXGI_FORMAT_R16G16B16A16_FLOAT,
-            &desc
-        ));
-    }
 
     #[test]
     fn readback_skips_row_padding_and_leaves_the_remaining_buffer_untouched() {
@@ -4257,173 +3634,5 @@ mod tests {
             (clamped.left, clamped.top, clamped.right, clamped.bottom),
             (0, 0, 384, 128)
         );
-    }
-
-    #[test]
-    fn staging_target_shrink_respects_floor_and_4x_hysteresis() {
-        // Compact 384x64 (24_576 px < 32_768 floor): 4x floor = 131_072 px (512 KiB).
-        assert!(!should_shrink_staging_target((384, 64), (384, 64)));
-        assert!(!should_shrink_staging_target((512, 256), (384, 64)));
-        // Expanded 1024x512 (524_288 px) > 131_072 px shrinks when cropped back to compact.
-        assert!(should_shrink_staging_target((1024, 512), (384, 64)));
-        assert!(should_shrink_staging_target((640, 320), (256, 64)));
-        // Staying expanded never shrinks against itself.
-        assert!(!should_shrink_staging_target((1024, 512), (1024, 512)));
-        // High-DPI compact 512x128 (65_536 px > floor): 4x = 262_144 px.
-        assert!(!should_shrink_staging_target((512, 512), (512, 128)));
-        assert!(should_shrink_staging_target((1280, 640), (512, 128)));
-    }
-
-    #[test]
-    fn readback_contiguous_fast_path_copies_all_rows_and_rejects_short_dest() {
-        let mut source = [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let mapped = D3D11_MAPPED_SUBRESOURCE {
-            pData: source.as_mut_ptr().cast(),
-            RowPitch: 4,
-            DepthPitch: 12,
-        };
-        let mut output = [0_u8; 16];
-        assert_eq!(
-            // SAFETY: `source` owns 3 tight 4-byte rows for this call.
-            unsafe { copy_mapped_rows(&mapped, &mut output, 4, 3) },
-            S_OK
-        );
-        assert_eq!(&output[..12], &source);
-        assert_eq!(&output[12..], &[0, 0, 0, 0]);
-
-        let mut short_out = [0_u8; 8];
-        assert_eq!(
-            // SAFETY: `short_out` is too small for 3 rows and must fail before writing.
-            unsafe { copy_mapped_rows(&mapped, &mut short_out, 4, 3) },
-            E_FAIL
-        );
-
-        let single_row_padded = D3D11_MAPPED_SUBRESOURCE {
-            pData: source.as_mut_ptr().cast(),
-            RowPitch: 12,
-            DepthPitch: 12,
-        };
-        let mut one_row = [0_u8; 4];
-        assert_eq!(
-            // SAFETY: single row with padded pitch copies `row_bytes` contiguously.
-            unsafe { copy_mapped_rows(&single_row_padded, &mut one_row, 4, 1) },
-            S_OK
-        );
-        assert_eq!(one_row, [1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn poll_ready_briefly_handles_fast_completion_errors_and_bounds_pending() {
-        let mut calls = 0u32;
-        let ok = poll_ready_briefly(Instant::now() + Duration::from_millis(5), || {
-            calls += 1;
-            if calls >= 4 { S_OK.0 } else { S_FALSE.0 }
-        });
-        assert_eq!(ok, S_OK.0);
-        assert_eq!(calls, 4);
-
-        let mut err_calls = 0u32;
-        let err = poll_ready_briefly(Instant::now() + Duration::from_millis(5), || {
-            err_calls += 1;
-            E_FAIL.0
-        });
-        assert_eq!(err, E_FAIL.0);
-        assert_eq!(err_calls, 1);
-
-        let mut pend_calls = 0u32;
-        let pend = poll_ready_briefly(Instant::now() + Duration::from_millis(5), || {
-            pend_calls += 1;
-            S_FALSE.0
-        });
-        assert_eq!(pend, S_FALSE.0);
-        assert!(pend_calls <= 33);
-    }
-
-    #[test]
-    fn shader_constants_eq_and_bind_cache_track_changes_cleanly() {
-        let a = ShaderConstants::default();
-        let mut b = a;
-        assert!(shader_constants_eq(&a, &b));
-        b.pass[2] = 1.0;
-        assert!(!shader_constants_eq(&a, &b));
-        b.pass[2] = 0.0;
-        b.lens[17][0] = -0.0;
-        assert!(!shader_constants_eq(&a, &b));
-
-        let mut cache = DeviceBindCache {
-            common_bound: true,
-            scissor_enabled: true,
-            scissor_size: (320, 96),
-            bound_cb: 0x1000,
-            bound_ps: 0x2000,
-            bound_rtv: 0x3000,
-            bound_vp: Some((0, 0, 320, 96)),
-            last_cb_upload: Some((0x1000, a)),
-        };
-        cache.clear_io();
-        assert_eq!(cache.bound_rtv, 0);
-        assert_eq!(cache.bound_cb, 0x1000);
-        cache.release_cb(0x1000);
-        assert_eq!(cache.bound_cb, 0);
-        assert!(cache.last_cb_upload.is_none());
-        cache.invalidate_all();
-        assert!(!cache.common_bound);
-        assert!(cache.bound_vp.is_none());
-    }
-
-    #[test]
-    fn wait_high_res_slice_avoids_timer_quantum_stall() {
-        let timer = create_high_res_wait_timer();
-        assert!(!timer.is_null());
-        // Warm up once, then verify 3 consecutive sub-ms waits finish well below a 15.6 ms quantum.
-        wait_high_res_slice(&timer, QUERY_WAIT_STEP);
-        let started = Instant::now();
-        for _ in 0..3 {
-            wait_high_res_slice(&timer, QUERY_WAIT_STEP);
-        }
-        assert!(
-            started.elapsed() < Duration::from_millis(12),
-            "3x 300us high-res timer waits took {:?} (expected sub-12ms)",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn wb_retry_state_distinguishes_warmup_frame_arrival_and_permanent_failure() {
-        let mut retry = WbRetryState::default();
-        assert!(retry.is_ready(|_| true, 0, 100));
-
-        // Newly registered valid WGC window awaiting its first async frame uses short 12 ms retry.
-        retry.schedule_warmup(101, 5, 1_000);
-        assert_eq!(retry.retry_at_ms, 1_000 + WB_WARMUP_RETRY_MS);
-        assert!(!retry.is_ready(|h| h == 101, 5, 1_004));
-        // Once WGC frame arrives (frame_version advances), retry engages immediately (0 ms wait).
-        assert!(retry.is_ready(|h| h == 101, 6, 1_004));
-        // Cooldown expires after WB_WARMUP_RETRY_MS even before a frame arrives.
-        assert!(retry.is_ready(|h| h == 101, 5, 1_000 + WB_WARMUP_RETRY_MS));
-
-        // Repeated warmups without any frame eventually escalate to 1000 ms backoff.
-        for i in 1..WB_MAX_WARMUP_RETRIES {
-            retry.schedule_warmup(101, 5, 1_000 + u64::from(i) * WB_WARMUP_RETRY_MS);
-            assert_eq!(
-                retry.retry_at_ms,
-                1_000 + (u64::from(i) + 1) * WB_WARMUP_RETRY_MS
-            );
-        }
-        retry.schedule_warmup(101, 5, 2_000);
-        assert_eq!(retry.retry_at_ms, 2_000 + WB_FAILURE_RETRY_MS);
-        // Still wakes immediately if a frame finally arrives.
-        assert!(retry.is_ready(|h| h == 101, 6, 2_050));
-
-        // Permanent WGC capture failure on an HWND holds 1000 ms cooldown regardless of frame version.
-        retry.schedule_failure(202, 3_000);
-        assert_eq!(retry.retry_at_ms, 3_000 + WB_FAILURE_RETRY_MS);
-        assert!(!retry.is_ready(|h| h == 202, 99, 3_500));
-        assert!(retry.is_ready(|h| h == 202, 99, 3_000 + WB_FAILURE_RETRY_MS));
-        // Switching away from the failing HWND engages GPU direct immediately.
-        assert!(retry.is_ready(|h| h == 303, 99, 3_010));
-
-        retry.clear();
-        assert!(retry.is_ready(|_| true, 0, 3_010));
     }
 }

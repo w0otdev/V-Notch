@@ -700,17 +700,14 @@ mod tests {
         assert!(!view.can_click_nav());
         let open = view.frame(600.0);
         assert_eq!(open.nav_y, 5.0);
-        assert!(!view.switching_page());
         assert!(view.can_click_nav());
         view.press((77.0, 31.0), 600.0, 0)?;
         assert_eq!(view.target(), NotchView::Timer);
         assert!(view.running());
         assert!(view.can_click_nav());
-        assert!(view.switching_page());
         view.press((103.0, 31.0), 720.0, 0)?;
         assert_eq!(view.target(), NotchView::AudioMixer);
         let settled = view.frame(1220.0);
-        assert!(!view.switching_page());
         assert_eq!(settled.page, NotchView::AudioMixer);
         assert_eq!(settled.mixer_alpha, 1.0);
         assert_eq!(settled.timer_alpha, 0.0);
@@ -2358,10 +2355,6 @@ impl MainView {
 
     pub fn running(&self) -> bool {
         self.coordinator.snapshot().is_transition_active
-    }
-
-    pub fn switching_page(&self) -> bool {
-        self.transition_kind == Transition::Page && self.running()
     }
 
     pub fn completing(&self) -> bool {

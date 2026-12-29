@@ -102,7 +102,7 @@ pub struct LiquidGlassConfig {
     pub shadow_spread: i32,
     /// Bevel rendering mode `[0, 1]`.
     pub bevel_mode: i32,
-    /// Target compositor FPS up to the animation limit, or zero for automatic.
+    /// Target compositor FPS `[0, 240]`.
     pub target_fps: i32,
     /// Visual variant (`0` = Regular, `1` = Clear).
     pub variant: i32,

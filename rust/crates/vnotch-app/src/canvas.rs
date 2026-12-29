@@ -726,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn lut_fill_and_glass_box_match_scalar_bit_for_bit() {
+    fn lut_fill_matches_scalar_bit_for_bit() {
         let base = noisy_rgba(320, 48);
         for (color, weight) in [([255, 255, 255], 0.37), ([40, 140, 230], 0.62)] {
             let mut fast = base.clone();
@@ -736,20 +736,6 @@ mod tests {
                 blend_pixel_unchecked(px, color, weight);
             }
             assert_eq!(fast, scalar, "BlendLut mismatch for {color:?} @ {weight}");
-        }
-        for (keep, rim_ink) in [(0.72, 0.0), (0.58, 36.0)] {
-            let mut fast = base.clone();
-            let mut scalar = base.clone();
-            GlassBoxLut::new(keep, rim_ink).apply(fast.as_mut().as_chunks_mut::<4>().0);
-            for px in scalar.as_mut().as_chunks_mut::<4>().0 {
-                *px = [
-                    byte(f64::from(px[0]) * keep + rim_ink),
-                    byte(f64::from(px[1]) * keep + rim_ink),
-                    byte(f64::from(px[2]) * keep + rim_ink),
-                    byte(255.0 - f64::from(255 - px[3]) * keep),
-                ];
-            }
-            assert_eq!(fast, scalar, "GlassBoxLut mismatch for {keep}/{rim_ink}");
         }
     }
 }
@@ -1134,15 +1120,8 @@ impl Canvas<'_> {
         let r = target.scale * radius.min(rect[2] * 0.5).min(rect[3] * 0.5);
         let shade = (shade_alpha * target.opacity).clamp(0.0, 1.0);
         let rim = (rim_alpha * target.opacity).clamp(0.0, 1.0);
-        let area = (last - first) as usize * (y1 - y0) as usize;
-        let interior_lut = (area >= 256).then(|| GlassBoxLut::new(1.0 - shade, 0.0));
         for row in y0..y1 {
-            paint_glass_box_row(
-                target,
-                row,
-                (edges, [first, last], r),
-                (shade, rim, interior_lut.as_ref()),
-            );
+            paint_glass_box_row(target, row, (edges, [first, last], r), (shade, rim));
         }
     }
 
@@ -1430,40 +1409,7 @@ fn blend_glass_box_pixel(
     pixel[3] = byte(255.0 - f64::from(255 - pixel[3]) * keep);
 }
 
-struct GlassBoxLut {
-    rgb: [u8; 256],
-    alpha: [u8; 256],
-}
-
-impl GlassBoxLut {
-    fn new(keep: f64, rim_ink: f64) -> Self {
-        let rgb = std::array::from_fn(|v| {
-            byte(f64::from(u8::try_from(v).unwrap_or(255)) * keep + rim_ink)
-        });
-        let alpha = std::array::from_fn(|v| {
-            let inv = 255 - u8::try_from(v).unwrap_or(255);
-            byte(255.0 - f64::from(inv) * keep)
-        });
-        Self { rgb, alpha }
-    }
-
-    fn apply(&self, line: &mut [[u8; 4]]) {
-        for pixel in line {
-            *pixel = [
-                self.rgb[usize::from(pixel[0])],
-                self.rgb[usize::from(pixel[1])],
-                self.rgb[usize::from(pixel[2])],
-                self.alpha[usize::from(pixel[3])],
-            ];
-        }
-    }
-}
-
 fn paint_glass_box_interior(line: &mut [[u8; 4]], keep: f64, rim_ink: f64) {
-    if line.len() >= 192 {
-        GlassBoxLut::new(keep, rim_ink).apply(line);
-        return;
-    }
     let mut last_in: Option<[u8; 4]> = None;
     let mut last_out = [0_u8; 4];
     for pixel in line {
@@ -1484,28 +1430,11 @@ fn paint_glass_box_interior(line: &mut [[u8; 4]], keep: f64, rim_ink: f64) {
     }
 }
 
-fn paint_glass_box_span(
-    span: &mut [[u8; 4]],
-    (span_outer, span_inner): (f64, f64),
-    (shade, rim, interior_lut): (f64, f64, Option<&GlassBoxLut>),
-) {
-    if span_outer >= 1.0
-        && span_inner >= 1.0
-        && let Some(lut) = interior_lut
-    {
-        lut.apply(span);
-        return;
-    }
-    let dark = (span_outer * shade).clamp(0.0, 1.0);
-    let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
-    paint_glass_box_interior(span, (1.0 - dark) * (1.0 - ring), 255.0 * ring);
-}
-
 fn paint_glass_box_row(
     target: &mut Target<'_>,
     row: u32,
     (edges, [first, last], r): ([f64; 4], [u32; 2], f64),
-    (shade, rim, interior_lut): (f64, f64, Option<&GlassBoxLut>),
+    (shade, rim): (f64, f64),
 ) {
     let [left, top, right, bottom] = edges;
     let scale = target.scale;
@@ -1525,10 +1454,12 @@ fn paint_glass_box_row(
     let span_outer = (0.5 - span_sdf).clamp(0.0, 1.0);
     if span_outer > 0.0 {
         let span_inner = (0.5 - (span_sdf + scale)).clamp(0.0, 1.0);
-        paint_glass_box_span(
+        let dark = (span_outer * shade).clamp(0.0, 1.0);
+        let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
+        paint_glass_box_interior(
             &mut line[start as usize..end as usize],
-            (span_outer, span_inner),
-            (shade, rim, interior_lut),
+            (1.0 - dark) * (1.0 - ring),
+            255.0 * ring,
         );
     }
     for col in (first..start).chain(end..last) {

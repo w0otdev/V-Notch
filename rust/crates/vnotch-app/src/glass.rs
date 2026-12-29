@@ -1,20 +1,15 @@
 //! Liquid Glass capture geometry and optics shared with the WPF controller.
 use crate::Result;
 use crate::motion::Frame;
-use parking_lot::Mutex;
-use std::sync::Arc;
 use vnotch_core::glass::{
     GlassMapOpticsExt, GlassMapParams, HorizontalBlurRegion, RefractGatherConfig,
-    RefractionLutParams, SamplingMarginParams, VerticalBlurRegion, build_refraction_lut,
-    build_refraction_rows_parallel_with_ext, clamp_capture_origin, compute_rim_width,
-    compute_sampling_margin, gaussian_box_radii,
+    RefractionLutParams, SamplingMarginParams, VerticalBlurRegion, box_blur_horizontal_parallel,
+    build_refraction_lut, build_refraction_rows_parallel_with_ext, clamp_capture_origin,
+    compute_rim_width, compute_sampling_margin, gaussian_box_radii,
 };
 use vnotch_core::platform::round_to_i32_ties_even;
 use vnotch_core::settings::LiquidGlassConfig;
-use vnotch_rust::simd::glass::{
-    box_blur_horizontal_parallel_fast, box_blur_vertical_parallel_fast,
-    refract_gather_parallel_fast, swizzle_bgra_rgba_in_place_fast, swizzle_bgra_to_rgba_fast,
-};
+use vnotch_rust::simd::glass::{box_blur_vertical_parallel_fast, refract_gather_parallel_fast};
 
 type Rect = (i32, i32, i32, i32);
 
@@ -330,635 +325,87 @@ impl Plan {
     }
 }
 
-pub(crate) const BUFFER_SHRINK_FLOOR_BYTES: usize = 128 * 1024;
-const BUFFER_POOL_MAX_SLOTS: usize = 2;
-const COLUMNS_SHRINK_FLOOR_LEN: usize = 512;
-const PARALLEL_PRESENTED_MIN_HEIGHT: u32 = 64;
-const PARALLEL_PRESENTED_MIN_PIXELS: usize = 48_000;
-
-pub(crate) const fn is_capacity_oversized<T>(
-    capacity: usize,
-    needed_elems: usize,
-    floor_bytes: usize,
-) -> bool {
-    let elem_size = std::mem::size_of::<T>();
-    let elem_size = if elem_size == 0 { 1 } else { elem_size };
-    let floor_elems = floor_bytes.div_ceil(elem_size);
-    let target = if needed_elems > floor_elems {
-        needed_elems
-    } else {
-        floor_elems
-    };
-    capacity > target.saturating_mul(4)
-}
-
-pub(crate) fn trim_oversized_vec<T>(buf: &mut Vec<T>, floor_bytes: usize) {
-    let elem_size = std::mem::size_of::<T>().max(1);
-    let floor_elems = floor_bytes.div_ceil(elem_size);
-    let target = buf.len().max(floor_elems);
-    if buf.capacity() > target.saturating_mul(4) {
-        buf.shrink_to(target.saturating_mul(2));
-    }
-}
-
-pub(crate) fn trim_oversized_vec_tight<T>(buf: &mut Vec<T>, floor_bytes: usize) {
-    let elem_size = std::mem::size_of::<T>().max(1);
-    let floor_elems = floor_bytes.div_ceil(elem_size);
-    let target = buf.len().max(floor_elems);
-    if buf.capacity() > target.saturating_mul(4) {
-        buf.shrink_to(target);
-    }
-}
-
-#[derive(Default)]
-struct PlatePoolInner {
-    pixels: Vec<Vec<u8>>,
-    columns: Vec<Vec<(u32, u32, u32)>>,
-}
-
-/// Bounded 2-slot buffer recycle pool shared between `Plate` replacement/drop and `worker::Pipeline`.
-#[derive(Default)]
-pub(crate) struct PlateBufferPool {
-    inner: Mutex<PlatePoolInner>,
-}
-
-impl PlateBufferPool {
-    pub(crate) fn take_pixels(&self, needed: usize) -> Vec<u8> {
-        let reused = {
-            let mut inner = self.inner.lock();
-            best_fit_slot(&inner.pixels, needed).map(|idx| inner.pixels.swap_remove(idx))
-        };
-        let Some(mut buf) = reused else {
-            return vec![0; needed];
-        };
-        buf.resize(needed, 0);
-        trim_oversized_vec(&mut buf, BUFFER_SHRINK_FLOOR_BYTES);
-        buf
-    }
-
-    pub(crate) fn recycle_pixels(&self, buf: Vec<u8>) {
-        if buf.capacity() == 0 {
-            return;
-        }
-        let mut inner = self.inner.lock();
-        if inner.pixels.len() < BUFFER_POOL_MAX_SLOTS {
-            inner.pixels.push(buf);
-        } else {
-            drop(inner);
-            drop(buf);
-        }
-    }
-
-    pub(crate) fn take_columns(&self) -> Vec<(u32, u32, u32)> {
-        let mut cols = self.inner.lock().columns.pop().unwrap_or_default();
-        cols.clear();
-        cols
-    }
-
-    pub(crate) fn recycle_columns(&self, mut cols: Vec<(u32, u32, u32)>) {
-        if cols.capacity() == 0 {
-            return;
-        }
-        cols.clear();
-        if cols.capacity() > COLUMNS_SHRINK_FLOOR_LEN.saturating_mul(4) {
-            cols.shrink_to(COLUMNS_SHRINK_FLOOR_LEN.saturating_mul(2));
-        }
-        let mut inner = self.inner.lock();
-        if inner.columns.len() < BUFFER_POOL_MAX_SLOTS {
-            inner.columns.push(cols);
-        } else {
-            drop(inner);
-            drop(cols);
-        }
-    }
-
-    pub(crate) fn has_oversized_buffers(&self, needed_pixel_bytes: usize) -> bool {
-        let inner = self.inner.lock();
-        inner.pixels.iter().any(|buf| {
-            is_capacity_oversized::<u8>(
-                buf.capacity(),
-                needed_pixel_bytes,
-                BUFFER_SHRINK_FLOOR_BYTES,
-            )
-        }) || inner
-            .columns
-            .iter()
-            .any(|cols| cols.capacity() > COLUMNS_SHRINK_FLOOR_LEN.saturating_mul(4))
-    }
-
-    pub(crate) fn shrink_oversized(&self, needed_pixel_bytes: usize) {
-        let floor = needed_pixel_bytes.max(BUFFER_SHRINK_FLOOR_BYTES);
-        let mut inner = self.inner.lock();
-        for buf in &mut inner.pixels {
-            if buf.capacity() > floor.saturating_mul(4) {
-                buf.truncate(needed_pixel_bytes);
-                buf.shrink_to(floor);
-            }
-        }
-        for cols in &mut inner.columns {
-            if cols.capacity() > COLUMNS_SHRINK_FLOOR_LEN.saturating_mul(4) {
-                cols.clear();
-                cols.shrink_to(COLUMNS_SHRINK_FLOOR_LEN);
-            }
-        }
-    }
-
-    pub(crate) fn clear(&self) {
-        let (pixels, columns) = {
-            let mut inner = self.inner.lock();
-            (
-                std::mem::take(&mut inner.pixels),
-                std::mem::take(&mut inner.columns),
-            )
-        };
-        drop(pixels);
-        drop(columns);
-    }
-
-    #[cfg(test)]
-    fn slot_counts(&self) -> (usize, usize) {
-        let inner = self.inner.lock();
-        (inner.pixels.len(), inner.columns.len())
-    }
-}
-
-fn best_fit_slot(slots: &[Vec<u8>], needed: usize) -> Option<usize> {
-    if slots.is_empty() {
-        return None;
-    }
-    let fit = slots
-        .iter()
-        .enumerate()
-        .filter(|(_, buf)| buf.capacity() >= needed)
-        .min_by_key(|(_, buf)| buf.capacity())
-        .map(|(idx, _)| idx);
-    fit.or_else(|| {
-        slots
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, buf)| buf.capacity())
-            .map(|(idx, _)| idx)
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SampleBounds {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-}
-
-struct AnalyticOptics {
-    half_x: f64,
-    half_y: f64,
-    cx: f64,
-    cy: f64,
-    rim: f64,
-    dome_pull: f64,
-    lever: f64,
-    ca_max: f64,
-    ds_max: f64,
-}
-
-impl AnalyticOptics {
-    fn from_map(map: &GlassMapParams) -> Self {
-        let (half_x, half_y) = (f64::from(map.notch_w) * 0.5, f64::from(map.notch_h) * 0.5);
-        let min_half = half_x.min(half_y).max(0.0);
-        let refract = map.refraction.clamp(0.0, 3.0);
-        let rim = min_half.min((map.z_radius.clamp(0.02, 0.95) * 100.0 * map.out_scale).max(3.0));
-        let bevel = if map.bevel_mode >= 1 { 0.22 } else { 0.0 };
-        let bend_gain = if refract > 1e-4 {
-            0.20 + 1.15 * refract
-        } else {
-            0.0
-        };
-        Self {
-            half_x,
-            half_y,
-            cx: f64::from(map.notch_off_x) + (f64::from(map.notch_w) - 1.0) * 0.5,
-            cy: f64::from(map.notch_off_y) + (f64::from(map.notch_h) - 1.0) * 0.5,
-            rim,
-            dome_pull: (0.18 + bevel) * refract.min(1.8),
-            lever: rim * 1.5 * map.edge_bend.max(0.0) * bend_gain,
-            ca_max: (map.chromatic_aberration.clamp(0.0, 2.0) * 2.0).min(3.0),
-            ds_max: map.distortion.clamp(0.0, 2.0) * 5.0,
-        }
-    }
-
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "512-entry LUT length fits losslessly in f64"
-    )]
-    fn interval_pads(&self, lut: &[f64]) -> (f64, f64) {
-        let (mut f_min, mut f_max) = (f64::INFINITY, f64::NEG_INFINITY);
-        let mut max_step = 0.0_f64;
-        for (idx, &val) in lut.iter().enumerate() {
-            f_min = f_min.min(val);
-            f_max = f_max.max(val);
-            if idx > 0 {
-                max_step = max_step.max((val - lut[idx - 1]).abs());
-            }
-        }
-        let factor_min = (f_min - self.dome_pull).clamp(0.05, 1.25);
-        let factor_max = f_max.clamp(0.05, 1.25);
-        let travel_min = (1.0 - factor_max).min(0.0) * self.lever;
-        let travel_max = (1.0 - factor_min).max(0.0) * self.lever;
-        let lut_scale = (lut.len() - 1) as f64;
-        let max_slope = max_step * lut_scale * 2.0 + 2.0 * self.dome_pull;
-        let delta_mag = (1.0 - factor_min).abs().max((1.0 - factor_max).abs());
-        let max_radial = 1.0 + self.lever / self.rim.max(1.0) * (delta_mag + max_slope);
-        let spread_max = if max_radial > 1.5 {
-            (max_radial - 1.0) * 0.25
-        } else {
-            0.0
-        };
-        let radial_pad = self.ca_max.max(spread_max);
-        let (s_min, s_max) = (travel_min - radial_pad, travel_max + radial_pad);
-        let axis_pad = |half: f64| {
-            let h = half.max(0.5);
-            ((h - s_min).abs().max((h - s_max).abs()) - h).max(0.0) + self.ds_max
-        };
-        (axis_pad(self.half_x), axis_pad(self.half_y))
-    }
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Clamped source coordinates fit strictly in 0..=src_w/src_h"
-)]
-fn analytic_sample_bounds(map: &GlassMapParams, lut: &[f64]) -> Option<SampleBounds> {
-    if map.out_w <= 0 || map.out_h <= 0 || map.src_w <= 0 || map.src_h <= 0 || lut.len() < 2 {
-        return None;
-    }
-    let optics = AnalyticOptics::from_map(map);
-    let (pad_x, pad_y) = optics.interval_pads(lut);
-    let base_x = f64::from(map.margin) - f64::from(map.capture_shift_x);
-    let base_y = f64::from(map.margin) - f64::from(map.capture_shift_y);
-    let visible = map.notch_w > 0 && map.notch_h > 0;
-    let (left_min, right_max, top_min, bot_max) = if visible {
-        (
-            0.0_f64.min(optics.cx - optics.half_x - pad_x),
-            f64::from(map.out_w - 1).max(optics.cx + optics.half_x + pad_x),
-            0.0_f64.min(optics.cy - optics.half_y - pad_y),
-            f64::from(map.out_h - 1).max(optics.cy + optics.half_y + pad_y),
-        )
-    } else {
-        (0.0, f64::from(map.out_w - 1), 0.0, f64::from(map.out_h - 1))
-    };
-    let x0 = ((base_x + left_min - 1e-6).floor() as i32).clamp(0, map.src_w - 1);
-    let y0 = ((base_y + top_min - 1e-6).floor() as i32).clamp(0, map.src_h - 1);
-    let x1 = ((base_x + right_max + 1e-6).floor() as i32 + 2).clamp(x0 + 1, map.src_w);
-    let y1 = ((base_y + bot_max + 1e-6).floor() as i32 + 2).clamp(y0 + 1, map.src_h);
-    Some(SampleBounds { x0, y0, x1, y1 })
-}
-
-fn collect_active_radii((w, h): (i32, i32), sigma: f64) -> Result<([i32; 3], usize, i32)> {
-    let mut raw = [0; 3];
-    gaussian_box_radii(sigma, 3, &mut raw)?;
-    let max_r = (w.min(h) / 2).max(0);
-    let mut active = [0; 3];
-    let mut count = 0;
-    let mut total = 0;
-    for r in raw {
-        let clamped = r.clamp(0, max_r);
-        if clamped > 0 {
-            active[count] = clamped;
-            count += 1;
-            total += clamped;
-        }
-    }
-    Ok((active, count, total))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BlurCrop {
-    bx0: i32,
-    by0: i32,
-    crop_w: i32,
-    crop_h: i32,
-    bounds: SampleBounds,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LensKey {
-    map: GlassMapParams,
-    power_factor: f64,
-    total_r: i32,
-}
-
-#[derive(Clone, Copy)]
-enum GatherSource {
-    Raw,
-    Pixels,
-    BlurCrop(i32),
-}
-
-fn build_map_lut(map: &GlassMapParams) -> Result<[f64; 512]> {
-    let mut lut = [0.0; 512];
-    build_refraction_lut(
-        RefractionLutParams {
-            f_power: map.f_power,
-            refraction_a: map.refraction_a,
-            refraction_b: map.refraction_b,
-            refraction_c: map.refraction_c,
-            refraction_d: map.refraction_d,
-        },
-        &mut lut,
-    )?;
-    Ok(lut)
-}
-
-fn compute_blur_crop(
-    map: &GlassMapParams,
-    bounds: Option<SampleBounds>,
-    total_r: i32,
-) -> Option<BlurCrop> {
-    let b = (total_r > 0).then_some(bounds).flatten()?;
-    let (bx0, bx1) = ((b.x0 - total_r).max(0), (b.x1 + total_r).min(map.src_w));
-    let (by0, by1) = ((b.y0 - total_r).max(0), (b.y1 + total_r).min(map.src_h));
-    let (crop_w, crop_h) = (bx1 - bx0, by1 - by0);
-    (crop_w + 64 <= map.src_w).then_some(BlurCrop {
-        bx0,
-        by0,
-        crop_w,
-        crop_h,
-        bounds: b,
-    })
-}
-
-fn effective_crop_map(map: GlassMapParams, crop: Option<BlurCrop>) -> GlassMapParams {
-    crop.map_or(map, |c| GlassMapParams {
-        src_w: c.crop_w,
-        src_h: c.crop_h,
-        capture_shift_x: map.capture_shift_x.saturating_add(c.bx0),
-        capture_shift_y: map.capture_shift_y.saturating_add(c.by0),
-        ..map
-    })
-}
-
-fn pack_blur_crop(src: &[u8], dst: &mut Vec<u8>, src_w: i32, crop: BlurCrop) -> Result<()> {
-    use rayon::prelude::*;
-    let (bx0, by0) = (usize::try_from(crop.bx0)?, usize::try_from(crop.by0)?);
-    let (crop_w, crop_h) = (usize::try_from(crop.crop_w)?, usize::try_from(crop.crop_h)?);
-    let row_bytes = crop_w * 4;
-    let src_stride = usize::try_from(src_w)? * 4;
-    dst.resize(crop_h * row_bytes, 0);
-    let copy_rows = |y_base: usize, chunk: &mut [u8]| {
-        for (dy, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-            let src_off = (by0 + y_base + dy) * src_stride + bx0 * 4;
-            dst_row.copy_from_slice(&src[src_off..src_off + row_bytes]);
-        }
-    };
-    if crop_h >= 64 {
-        dst.par_chunks_mut(16 * row_bytes)
-            .enumerate()
-            .for_each(|(stripe, chunk)| copy_rows(stripe * 16, chunk));
-    } else {
-        copy_rows(0, dst);
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 pub struct CpuLens {
-    geometry: Option<LensKey>,
-    sample_bounds: Option<SampleBounds>,
-    crop: Option<BlurCrop>,
+    geometry: Option<(GlassMapParams, f64)>,
     map: Vec<i32>,
     pixels: Vec<u8>,
     scratch: Vec<u8>,
-    blur_crop: Vec<u8>,
     output: Vec<u8>,
 }
 
 impl CpuLens {
-    #[cfg(test)]
     fn prepare_map(&mut self, map: GlassMapParams, power_factor: f64) -> Result<()> {
-        self.prepare_map_with_blur(map, power_factor, 0)
-    }
-
-    fn prepare_map_with_blur(
-        &mut self,
-        map: GlassMapParams,
-        power_factor: f64,
-        total_r: i32,
-    ) -> Result<()> {
-        let key = LensKey {
-            map,
-            power_factor,
-            total_r,
-        };
-        if self.geometry == Some(key) {
+        if self.geometry == Some((map, power_factor)) {
             return Ok(());
         }
-        let lut = build_map_lut(&map)?;
-        let bounds = analytic_sample_bounds(&map, &lut);
-        let crop = compute_blur_crop(&map, bounds, total_r);
-        let effective = effective_crop_map(map, crop);
+        let mut lut = [0.0; 512];
+        build_refraction_lut(
+            RefractionLutParams {
+                f_power: map.f_power,
+                refraction_a: map.refraction_a,
+                refraction_b: map.refraction_b,
+                refraction_c: map.refraction_c,
+                refraction_d: map.refraction_d,
+            },
+            &mut lut,
+        )?;
         let count = map
             .out_w
             .checked_mul(map.out_h)
             .and_then(|n| n.checked_mul(6))
             .ok_or("glass map size overflow")?;
         self.geometry = None;
-        self.sample_bounds = None;
-        self.crop = None;
         self.map.resize(usize::try_from(count)?, 0);
         let optics = GlassMapOpticsExt {
             power_factor,
             anchor_top_center_distortion: true,
         };
-        vnotch_rust::sys::runtime::with_glass_pool(|| {
-            build_refraction_rows_parallel_with_ext(&effective, optics, &lut, &mut self.map)
-        })?;
-        self.sample_bounds = bounds;
-        self.crop = crop;
-        self.geometry = Some(key);
+        build_refraction_rows_parallel_with_ext(&map, optics, &lut, &mut self.map)?;
+        self.geometry = Some((map, power_factor));
         Ok(())
     }
 
-    fn blur_one_pass(
-        &mut self,
-        (w, sub_h, radius): (i32, i32, i32),
-        (sub_y0, vx0, vx1): (i32, i32, i32),
-        source: Option<&[u8]>,
-    ) -> Result<()> {
-        let row_bytes = usize::try_from(w)? * 4;
-        let start = usize::try_from(sub_y0)? * row_bytes;
-        let sub_bytes = usize::try_from(sub_h)? * row_bytes;
-        let input: &[u8] = match source {
-            Some(src) => &src[start..start + sub_bytes],
-            None => &self.pixels[start..start + sub_bytes],
-        };
-        let h_reg = HorizontalBlurRegion {
-            w,
-            radius,
-            y0: 0,
-            y1: sub_h,
-        };
-        box_blur_horizontal_parallel_fast(input, &mut self.scratch[..sub_bytes], h_reg)?;
-        let v_reg = VerticalBlurRegion {
-            w,
-            h: sub_h,
-            radius,
-            x0: vx0,
-            x1: vx1,
-        };
-        box_blur_vertical_parallel_fast(
-            &self.scratch[..sub_bytes],
-            &mut self.pixels[start..start + sub_bytes],
-            v_reg,
-        )?;
-        Ok(())
-    }
-
-    fn blur_crop_pass(
-        &mut self,
-        (crop_w, sub_h, radius): (i32, i32, i32),
-        (sub_y0, vx0, vx1): (i32, i32, i32),
-    ) -> Result<()> {
-        let row_bytes = usize::try_from(crop_w)? * 4;
-        let start = usize::try_from(sub_y0)? * row_bytes;
-        let sub_bytes = usize::try_from(sub_h)? * row_bytes;
-        let h_reg = HorizontalBlurRegion {
-            w: crop_w,
-            radius,
-            y0: 0,
-            y1: sub_h,
-        };
-        let sub_crop = &self.blur_crop[start..start + sub_bytes];
-        box_blur_horizontal_parallel_fast(sub_crop, &mut self.scratch[..sub_bytes], h_reg)?;
-        let v_reg = VerticalBlurRegion {
-            w: crop_w,
-            h: sub_h,
-            radius,
-            x0: vx0,
-            x1: vx1,
-        };
-        box_blur_vertical_parallel_fast(
-            &self.scratch[..sub_bytes],
-            &mut self.blur_crop[start..start + sub_bytes],
-            v_reg,
-        )?;
-        Ok(())
-    }
-
-    fn blur_cropped_2d(
-        &mut self,
-        src_w: i32,
-        (crop, source): (BlurCrop, &[u8]),
-        (active, total_r): (&[i32], i32),
-    ) -> Result<()> {
-        self.pixels.clear();
-        pack_blur_crop(source, &mut self.blur_crop, src_w, crop)?;
-        self.scratch.resize(self.blur_crop.len(), 0);
-        let mut rem = total_r;
-        for &radius in active {
-            let sub_y0 = (crop.bounds.y0 - rem - crop.by0).max(0);
-            let sub_y1 = (crop.bounds.y1 + rem - crop.by0).min(crop.crop_h);
-            rem -= radius;
-            let vx0 = (crop.bounds.x0 - rem - crop.bx0).max(0);
-            let vx1 = (crop.bounds.x1 + rem - crop.bx0).min(crop.crop_w);
-            self.blur_crop_pass((crop.crop_w, sub_y1 - sub_y0, radius), (sub_y0, vx0, vx1))?;
-        }
-        Ok(())
-    }
-
-    fn blur_cropped_rows(
-        &mut self,
-        (w, h): (i32, i32),
-        (bounds, source): (SampleBounds, &[u8]),
-        (active, total_r): (&[i32], i32),
-    ) -> Result<()> {
-        self.blur_crop.clear();
-        self.pixels.resize(source.len(), 0);
-        let init_h = (bounds.y1 + total_r).min(h) - (bounds.y0 - total_r).max(0);
-        self.scratch
-            .resize(usize::try_from(init_h)? * usize::try_from(w)? * 4, 0);
-        let mut rem = total_r;
-        for (idx, &radius) in active.iter().enumerate() {
-            let sub_y0 = (bounds.y0 - rem).max(0);
-            let sub_y1 = (bounds.y1 + rem).min(h);
-            rem -= radius;
-            let vx0 = (bounds.x0 - rem).max(0);
-            let vx1 = (bounds.x1 + rem).min(w);
-            self.blur_one_pass(
-                (w, sub_y1 - sub_y0, radius),
-                (sub_y0, vx0, vx1),
-                (idx == 0).then_some(source),
+    fn blur(&mut self, map: &GlassMapParams, amount: f64) -> Result<()> {
+        let (w, h) = (map.src_w, map.src_h);
+        let sigma = blur_sigma(amount, map.out_scale);
+        let mut radii = [0; 3];
+        gaussian_box_radii(sigma, 3, &mut radii)?;
+        for radius in radii {
+            let radius = radius.clamp(0, (w.min(h) / 2).max(0));
+            if radius == 0 {
+                continue;
+            }
+            self.scratch.resize(self.pixels.len(), 0);
+            box_blur_horizontal_parallel(
+                &self.pixels,
+                &mut self.scratch,
+                HorizontalBlurRegion {
+                    w,
+                    radius,
+                    y0: 0,
+                    y1: h,
+                },
+            )?;
+            box_blur_vertical_parallel_fast(
+                &self.scratch,
+                &mut self.pixels,
+                VerticalBlurRegion {
+                    w,
+                    h,
+                    radius,
+                    x0: 0,
+                    x1: w,
+                },
             )?;
         }
         Ok(())
-    }
-
-    fn blur_from(
-        &mut self,
-        map: &GlassMapParams,
-        (active, total_r): (&[i32], i32),
-        source: &[u8],
-    ) -> Result<GatherSource> {
-        if active.is_empty() {
-            return Ok(GatherSource::Raw);
-        }
-        if let Some(crop) = self.crop {
-            self.blur_cropped_2d(map.src_w, (crop, source), (active, total_r))?;
-            return Ok(GatherSource::BlurCrop(crop.crop_w));
-        }
-        let (w, h) = (map.src_w, map.src_h);
-        let bounds = self.sample_bounds.unwrap_or(SampleBounds {
-            x0: 0,
-            y0: 0,
-            x1: w,
-            y1: h,
-        });
-        self.blur_cropped_rows((w, h), (bounds, source), (active, total_r))?;
-        Ok(GatherSource::Pixels)
     }
 
     #[allow(
         clippy::cast_possible_truncation,
         reason = "Gather uses the same float color parameters as the WPF bridge"
     )]
-    fn render_bgra_inner(
-        &mut self,
-        map: GlassMapParams,
-        config: &LiquidGlassConfig,
-        source_bytes: &[u8],
-    ) -> Result<()> {
-        let (w, h) = (map.src_w, map.src_h);
-        let sigma = blur_sigma(config.blur_amount, map.out_scale);
-        let (active, count, total_r) = collect_active_radii((w, h), sigma)?;
-        self.prepare_map_with_blur(map, config.power_factor, total_r)?;
-        let gather_mode = self.blur_from(&map, (&active[..count], total_r), source_bytes)?;
-        let (gather_src, src_w) = match gather_mode {
-            GatherSource::Raw => {
-                self.pixels.clear();
-                self.scratch.clear();
-                self.blur_crop.clear();
-                (source_bytes, w)
-            }
-            GatherSource::Pixels => (self.pixels.as_slice(), w),
-            GatherSource::BlurCrop(crop_w) => (self.blur_crop.as_slice(), crop_w),
-        };
-        let px_count = map.out_w * map.out_h;
-        self.output.resize(usize::try_from(px_count)? * 4, 0);
-        refract_gather_parallel_fast(
-            gather_src,
-            &mut self.output,
-            &self.map,
-            RefractGatherConfig {
-                src_stride: src_w * 4,
-                start_pixel: 0,
-                end_pixel: px_count,
-                adjust_color: config.saturation.abs() > 1e-3 || config.brightness.abs() > 1e-3,
-                sat_factor: (1.0 + config.saturation) as f32,
-                bright_add: (config.brightness * 255.0) as f32,
-            },
-        )?;
-        Ok(())
-    }
-
     pub(crate) fn render_bgra(
         &mut self,
         plan: &Plan,
@@ -969,44 +416,28 @@ impl CpuLens {
             return Err("glass input length does not match the capture region".into());
         }
         let map = plan.visible_map();
-        let source_bytes = gpu::source_as_le_bytes(source);
-        vnotch_rust::sys::runtime::with_glass_pool(|| {
-            self.render_bgra_inner(map, config, source_bytes)
-                .map_err(|e| e.to_string())
-        })?;
+        self.prepare_map(map, config.power_factor)?;
+        self.pixels.resize(source.len() * 4, 0);
+        for (pixel, word) in self.pixels.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+            *pixel = word.to_le_bytes();
+        }
+        self.blur(&map, config.blur_amount)?;
+        let count = map.out_w * map.out_h;
+        self.output.resize(usize::try_from(count)? * 4, 0);
+        refract_gather_parallel_fast(
+            &self.pixels,
+            &mut self.output,
+            &self.map,
+            RefractGatherConfig {
+                src_stride: map.src_w * 4,
+                start_pixel: 0,
+                end_pixel: count,
+                adjust_color: config.saturation.abs() > 1e-3 || config.brightness.abs() > 1e-3,
+                sat_factor: (1.0 + config.saturation) as f32,
+                bright_add: (config.brightness * 255.0) as f32,
+            },
+        )?;
         Ok(&self.output)
-    }
-
-    pub(crate) fn has_oversized_buffers(&self) -> bool {
-        is_capacity_oversized::<i32>(
-            self.map.capacity(),
-            self.map.len(),
-            BUFFER_SHRINK_FLOOR_BYTES,
-        ) || is_capacity_oversized::<u8>(
-            self.pixels.capacity(),
-            self.pixels.len(),
-            BUFFER_SHRINK_FLOOR_BYTES,
-        ) || is_capacity_oversized::<u8>(
-            self.scratch.capacity(),
-            self.scratch.len(),
-            BUFFER_SHRINK_FLOOR_BYTES,
-        ) || is_capacity_oversized::<u8>(
-            self.blur_crop.capacity(),
-            self.blur_crop.len(),
-            BUFFER_SHRINK_FLOOR_BYTES,
-        ) || is_capacity_oversized::<u8>(
-            self.output.capacity(),
-            self.output.len(),
-            BUFFER_SHRINK_FLOOR_BYTES,
-        )
-    }
-
-    pub(crate) fn shrink_oversized(&mut self) {
-        trim_oversized_vec_tight(&mut self.map, BUFFER_SHRINK_FLOOR_BYTES);
-        trim_oversized_vec_tight(&mut self.pixels, BUFFER_SHRINK_FLOOR_BYTES);
-        trim_oversized_vec_tight(&mut self.scratch, BUFFER_SHRINK_FLOOR_BYTES);
-        trim_oversized_vec_tight(&mut self.blur_crop, BUFFER_SHRINK_FLOOR_BYTES);
-        trim_oversized_vec_tight(&mut self.output, BUFFER_SHRINK_FLOOR_BYTES);
     }
 
     #[cfg(test)]
@@ -1075,24 +506,9 @@ struct GpuBackdrop {
 pub struct Plate {
     pixels: image::RgbaImage,
     gpu: Option<GpuBackdrop>,
-    pool: Option<Arc<PlateBufferPool>>,
     pub power: f64,
     pub shadow: f64,
     pub spread: f64,
-}
-
-impl Drop for Plate {
-    fn drop(&mut self) {
-        let Some(pool) = self.pool.take() else {
-            return;
-        };
-        let pixels = std::mem::replace(&mut self.pixels, image::RgbaImage::new(0, 0)).into_raw();
-        pool.recycle_pixels(pixels);
-        if let Some(gpu) = self.gpu.take() {
-            pool.recycle_pixels(gpu.source.into_raw());
-            pool.recycle_columns(gpu.align_columns);
-        }
-    }
 }
 
 fn pixel_bounds((width, height): (f64, f64)) -> (u32, u32) {
@@ -1103,45 +519,27 @@ fn pixel_bounds((width, height): (f64, f64)) -> (u32, u32) {
 
 // WPF centers the logical lens at fractional coordinates, then translates
 // the D3D surface back by the shader's whole-pixel animation bleed.
-fn aligned_image_into(
-    source: &image::RgbaImage,
-    (extent, bleed): ((f64, f64), u32),
-    material: Option<&material::RowMaterial<'_>>,
-    (pool, columns): (Option<&PlateBufferPool>, &mut Vec<(u32, u32, u32)>),
-) -> image::RgbaImage {
-    let (width, height) = pixel_bounds(extent);
-    let needed = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    let raw = match pool {
-        Some(pool) => pool.take_pixels(needed),
-        None => vec![0; needed],
-    };
-    let mut pixels = image::RgbaImage::from_raw(width, height, raw)
-        .unwrap_or_else(|| image::RgbaImage::new(width, height));
-    let offset = (f64::from(width) - extent.0) * 0.5;
-    let axis = Span {
-        scale: 1.0,
-        offset: -f64::from(bleed),
-    };
-    sample_presented(
-        (source, &mut pixels),
-        ([axis; 2], offset),
-        columns,
-        material,
-    );
-    pixels
-}
-
-#[cfg(test)]
 fn aligned_image(
     source: &image::RgbaImage,
     extent: (f64, f64),
     bleed: u32,
     material: Option<&material::RowMaterial<'_>>,
 ) -> image::RgbaImage {
+    let (width, height) = pixel_bounds(extent);
+    let mut pixels = image::RgbaImage::new(width, height);
+    let offset = (f64::from(width) - extent.0) * 0.5;
+    let axis = Span {
+        scale: 1.0,
+        offset: -f64::from(bleed),
+    };
     let mut columns = Vec::new();
-    aligned_image_into(source, (extent, bleed), material, (None, &mut columns))
+    sample_presented(
+        (source, &mut pixels),
+        ([axis; 2], offset),
+        &mut columns,
+        material,
+    );
+    pixels
 }
 
 #[allow(
@@ -1149,52 +547,35 @@ fn aligned_image(
     clippy::cast_sign_loss,
     reason = "Bilinear weights in 0..=1 map cleanly to 0..=256"
 )]
-fn fill_sample_columns_slice(
-    columns: &mut [(u32, u32, u32)],
-    horizontal: Span,
-    (last_x, left): (u32, f64),
-) {
-    for (x, slot) in columns.iter_mut().enumerate() {
-        let (lo, hi, fx) = horizontal.sample(
-            f64::from(u32::try_from(x).unwrap_or(0)) + 0.5 - left,
-            last_x,
-        );
-        *slot = (lo as u32, hi as u32, (fx * 256.0).round() as u32);
-    }
-}
-
 fn fill_sample_columns(
     columns: &mut Vec<(u32, u32, u32)>,
     horizontal: Span,
     (width, last_x, left): (u32, u32, f64),
 ) {
-    columns.resize(width as usize, (0, 0, 0));
-    fill_sample_columns_slice(columns, horizontal, (last_x, left));
+    columns.clear();
+    columns.reserve(width as usize);
+    for x in 0..width {
+        let (lo, hi, fx) = horizontal.sample(f64::from(x) + 0.5 - left, last_x);
+        columns.push((lo as u32, hi as u32, (fx * 256.0).round() as u32));
+    }
 }
 
-pub(super) const fn should_parallel_presented(width: usize, height: u32) -> bool {
-    height >= PARALLEL_PRESENTED_MIN_HEIGHT
-        && width.saturating_mul(height as usize) >= PARALLEL_PRESENTED_MIN_PIXELS
-}
-
-pub(super) fn dispatch_presented_rows(
+fn dispatch_presented_rows(
     dst: &mut [[u8; 4]],
     width: usize,
     height: u32,
     paint_row: impl Fn(u32, &mut [[u8; 4]]) + Sync,
 ) {
     use rayon::prelude::*;
-    if should_parallel_presented(width, height) {
-        vnotch_rust::sys::runtime::with_glass_pool(|| {
-            dst.par_chunks_mut(16 * width)
-                .enumerate()
-                .for_each(|(stripe, chunk)| {
-                    let y0 = u32::try_from(stripe * 16).unwrap_or(0);
-                    for (dy, row) in chunk.chunks_exact_mut(width).enumerate() {
-                        paint_row(y0 + u32::try_from(dy).unwrap_or(0), row);
-                    }
-                });
-        });
+    if height >= 64 {
+        dst.par_chunks_mut(16 * width)
+            .enumerate()
+            .for_each(|(stripe, chunk)| {
+                let y0 = u32::try_from(stripe * 16).unwrap_or(0);
+                for (dy, row) in chunk.chunks_exact_mut(width).enumerate() {
+                    paint_row(y0 + u32::try_from(dy).unwrap_or(0), row);
+                }
+            });
     } else {
         for (y, row) in (0_u32..).zip(dst.chunks_exact_mut(width)) {
             paint_row(y, row);
@@ -1204,16 +585,8 @@ pub(super) fn dispatch_presented_rows(
 
 enum PresentedMode<'a> {
     Translate { start: usize, frac_q8: u32 },
-    ClampedTranslate { frac_q8: u32 },
     VerticalOnly { start: usize },
     General { columns: &'a [(u32, u32, u32)] },
-}
-
-#[derive(Clone, Copy)]
-enum RowPost<'a> {
-    None,
-    Material(&'a material::RowMaterial<'a>),
-    SwizzleMaterial(&'a material::RowMaterial<'a>),
 }
 
 #[allow(
@@ -1231,7 +604,6 @@ fn sample_presented_row(
     let a = &src[top * stride..][..stride];
     match *mode {
         PresentedMode::Translate { start, frac_q8 } => translate_row(&a[start..], row, frac_q8),
-        PresentedMode::ClampedTranslate { frac_q8 } => translate_row_clamped(a, row, frac_q8),
         PresentedMode::VerticalOnly { start } => {
             let b = &src[bottom * stride..][..stride];
             interpolate_vertical_row(&a[start..], &b[start..], row, (fy * 256.0).round() as u32);
@@ -1248,62 +620,6 @@ fn sample_presented_row(
     clippy::cast_sign_loss,
     reason = "Bilinear weights in 0..=1 map cleanly to 0..=256"
 )]
-fn select_presented_mode(
-    [horizontal, vertical]: [Span; 2],
-    (stride, width, left): (usize, usize, f64),
-    columns: &mut Vec<(u32, u32, u32)>,
-) -> PresentedMode<'_> {
-    let last_x = u32::try_from(stride.saturating_sub(1)).unwrap_or(0);
-    let vert_unit = (vertical.scale - 1.0).abs() < f64::EPSILON && vertical.offset.fract() == 0.0;
-    let horiz_scale_one = (horizontal.scale - 1.0).abs() < f64::EPSILON;
-    if vert_unit
-        && horiz_scale_one
-        && horizontal.offset == 0.0
-        && left > 0.0
-        && left < 1.0
-        && (left * 256.0).fract() == 0.0
-    {
-        let frac_q8 = ((1.0 - left) * 256.0).round() as u32;
-        return PresentedMode::ClampedTranslate { frac_q8 };
-    }
-    let (start, _, fraction) = horizontal.sample(0.5 - left, last_x);
-    let horiz_unit = horiz_scale_one && horizontal.offset + left <= 0.0 && start + width <= stride;
-    let frac_q8 = (fraction * 256.0).round() as u32;
-    if horiz_unit && vert_unit {
-        PresentedMode::Translate { start, frac_q8 }
-    } else if horiz_unit && frac_q8 == 0 {
-        PresentedMode::VerticalOnly { start }
-    } else {
-        fill_sample_columns(
-            columns,
-            horizontal,
-            (u32::try_from(width).unwrap_or(0), last_x, left),
-        );
-        PresentedMode::General {
-            columns: columns.as_slice(),
-        }
-    }
-}
-
-fn dispatch_presented_slice(
-    (src, stride, last_y): (&[[u8; 4]], usize, u32),
-    (dst, width, height): (&mut [[u8; 4]], usize, u32),
-    (vertical, mode): (Span, &PresentedMode<'_>),
-    post: RowPost<'_>,
-) {
-    dispatch_presented_rows(dst, width, height, |y, row| {
-        sample_presented_row((src, stride, last_y), (y, row), vertical, mode);
-        match post {
-            RowPost::None => {}
-            RowPost::Material(mat) => mat.apply_row(y, row),
-            RowPost::SwizzleMaterial(mat) => {
-                swizzle_bgra_rgba_in_place_fast(row.as_flattened_mut());
-                mat.apply_row(y, row);
-            }
-        }
-    });
-}
-
 fn sample_presented(
     (source, pixels): (&image::RgbaImage, &mut image::RgbaImage),
     ([horizontal, vertical], left): ([Span; 2], f64),
@@ -1315,64 +631,33 @@ fn sample_presented(
         pixels.width() as usize,
         pixels.height(),
     );
-    let last_y = source.height() - 1;
-    let mode = select_presented_mode([horizontal, vertical], (stride, width, left), columns);
+    let (last_x, last_y) = (source.width() - 1, source.height() - 1);
+    let (start, _, fraction) = horizontal.sample(0.5 - left, last_x);
+    let horiz_unit = (horizontal.scale - 1.0).abs() < f64::EPSILON
+        && horizontal.offset + left <= 0.0
+        && start + width <= stride;
+    let frac_q8 = (fraction * 256.0).round() as u32;
+    let mode = if horiz_unit
+        && (vertical.scale - 1.0).abs() < f64::EPSILON
+        && vertical.offset.fract() == 0.0
+    {
+        PresentedMode::Translate { start, frac_q8 }
+    } else if horiz_unit && frac_q8 == 0 {
+        PresentedMode::VerticalOnly { start }
+    } else {
+        fill_sample_columns(columns, horizontal, (pixels.width(), last_x, left));
+        PresentedMode::General {
+            columns: columns.as_slice(),
+        }
+    };
     let src = source.as_raw().as_chunks::<4>().0;
     let dst = pixels.as_flat_samples_mut().samples.as_chunks_mut::<4>().0;
-    let post = material.map_or(RowPost::None, RowPost::Material);
-    dispatch_presented_slice(
-        (src, stride, last_y),
-        (dst, width, height),
-        (vertical, &mode),
-        post,
-    );
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Bilinear weights in 0..=1 map cleanly to 0..=256"
-)]
-fn sample_presented_bgra_cpu(
-    (src, src_w, src_h): (&[[u8; 4]], u32, u32),
-    (dst, dst_w, dst_h): (&mut [[u8; 4]], u32, u32),
-    left: f64,
-    material: &material::RowMaterial<'_>,
-) {
-    let (stride, width) = (src_w as usize, dst_w as usize);
-    let (last_x, last_y) = (src_w - 1, src_h - 1);
-    let axis = Span {
-        scale: 1.0,
-        offset: 0.0,
-    };
-    if left > 0.0 && left < 1.0 && (left * 256.0).fract() == 0.0 {
-        let mode = PresentedMode::ClampedTranslate {
-            frac_q8: ((1.0 - left) * 256.0).round() as u32,
-        };
-        dispatch_presented_slice(
-            (src, stride, last_y),
-            (dst, width, dst_h),
-            (axis, &mode),
-            RowPost::SwizzleMaterial(material),
-        );
-        return;
-    }
-    let mut stack_cols = [(0_u32, 0_u32, 0_u32); 1024];
-    let mut heap_cols = Vec::new();
-    let cols: &mut [(u32, u32, u32)] = if width <= stack_cols.len() {
-        &mut stack_cols[..width]
-    } else {
-        heap_cols.resize(width, (0, 0, 0));
-        &mut heap_cols
-    };
-    fill_sample_columns_slice(cols, axis, (last_x, left));
-    let mode = PresentedMode::General { columns: cols };
-    dispatch_presented_slice(
-        (src, stride, last_y),
-        (dst, width, dst_h),
-        (axis, &mode),
-        RowPost::SwizzleMaterial(material),
-    );
+    dispatch_presented_rows(dst, width, height, |y, row| {
+        sample_presented_row((src, stride, last_y), (y, row), vertical, &mode);
+        if let Some(mat) = material {
+            mat.apply_row(y, row);
+        }
+    });
 }
 
 fn interpolate_vertical_row(a: &[[u8; 4]], b: &[[u8; 4]], row: &mut [[u8; 4]], wy: u32) {
@@ -1403,43 +688,15 @@ fn translate_row(source: &[[u8; 4]], row: &mut [[u8; 4]], frac_q8: u32) {
     }
     let inv = 256 - frac_q8;
     let last = source.len() - 1;
-    let main = row.len().min(last);
-    for (out, pair) in row[..main].iter_mut().zip(source.windows(2)) {
-        let p0 = u32::from_le_bytes(pair[0]);
-        let p1 = u32::from_le_bytes(pair[1]);
+    for (x, out) in row.iter_mut().enumerate() {
+        let p0 = u32::from_le_bytes(source[x]);
+        let p1 = u32::from_le_bytes(source[(x + 1).min(last)]);
         let rb = (((p0 & 0x00FF_00FF) * inv + (p1 & 0x00FF_00FF) * frac_q8 + 0x0080_0080) >> 8)
             & 0x00FF_00FF;
         let ga =
             (((p0 >> 8) & 0x00FF_00FF) * inv + ((p1 >> 8) & 0x00FF_00FF) * frac_q8 + 0x0080_0080)
                 & 0xFF00_FF00;
         *out = (rb | ga).to_le_bytes();
-    }
-    if main < row.len() {
-        row[main..].fill(source[last]);
-    }
-}
-
-fn translate_row_clamped(source: &[[u8; 4]], row: &mut [[u8; 4]], frac_q8: u32) {
-    if row.is_empty() || source.is_empty() {
-        return;
-    }
-    row[0] = source[0];
-    let inv = 256 - frac_q8;
-    let mid = row.len().min(source.len());
-    let mut prev = u32::from_le_bytes(source[0]);
-    for (out, &src_px) in row[1..mid].iter_mut().zip(&source[1..mid]) {
-        let cur = u32::from_le_bytes(src_px);
-        let rb = (((prev & 0x00FF_00FF) * inv + (cur & 0x00FF_00FF) * frac_q8 + 0x0080_0080) >> 8)
-            & 0x00FF_00FF;
-        let ga = (((prev >> 8) & 0x00FF_00FF) * inv
-            + ((cur >> 8) & 0x00FF_00FF) * frac_q8
-            + 0x0080_0080)
-            & 0xFF00_FF00;
-        *out = (rb | ga).to_le_bytes();
-        prev = cur;
-    }
-    if mid < row.len() {
-        row[mid..].fill(source[source.len() - 1]);
     }
 }
 
@@ -1460,43 +717,10 @@ fn interpolate_row_wy0(a: &[[u8; 4]], row: &mut [[u8; 4]], columns: &[(u32, u32,
     }
 }
 
-#[inline]
-fn lerp_vertical_px(p0: [u8; 4], p1: [u8; 4], (ky, wy): (u32, u32)) -> [u8; 4] {
-    let u0 = u32::from_le_bytes(p0);
-    let u1 = u32::from_le_bytes(p1);
-    let rb = (((u0 & 0x00FF_00FF) * ky + (u1 & 0x00FF_00FF) * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
-    let ga = (((u0 >> 8) & 0x00FF_00FF) * ky + ((u1 >> 8) & 0x00FF_00FF) * wy + 0x0080_0080)
-        & 0xFF00_FF00;
-    (rb | ga).to_le_bytes()
-}
-
 #[allow(
     clippy::cast_possible_truncation,
     reason = "Weighted channel sum divided by 65536 fits strictly in 0..=255"
 )]
-#[inline]
-fn bilerp_rgba_px([a0, a1, b0, b1]: [[u8; 4]; 4], (wx, wy): (u32, u32)) -> [u8; 4] {
-    let (kx, ky) = (256 - wx, 256 - wy);
-    let (w00, w10) = (u64::from(kx * ky), u64::from(wx * ky));
-    let (w01, w11) = (u64::from(kx * wy), u64::from(wx * wy));
-    let rb = (u64::from(a0[0]) | (u64::from(a0[2]) << 32)) * w00
-        + (u64::from(a1[0]) | (u64::from(a1[2]) << 32)) * w10
-        + (u64::from(b0[0]) | (u64::from(b0[2]) << 32)) * w01
-        + (u64::from(b1[0]) | (u64::from(b1[2]) << 32)) * w11
-        + 0x0000_8000_0000_8000;
-    let ga = (u64::from(a0[1]) | (u64::from(a0[3]) << 32)) * w00
-        + (u64::from(a1[1]) | (u64::from(a1[3]) << 32)) * w10
-        + (u64::from(b0[1]) | (u64::from(b0[3]) << 32)) * w01
-        + (u64::from(b1[1]) | (u64::from(b1[3]) << 32)) * w11
-        + 0x0000_8000_0000_8000;
-    [
-        (rb >> 16) as u8,
-        (ga >> 16) as u8,
-        (rb >> 48) as u8,
-        (ga >> 48) as u8,
-    ]
-}
-
 fn interpolate_row(
     [a, b]: [&[[u8; 4]]; 2],
     row: &mut [[u8; 4]],
@@ -1507,90 +731,48 @@ fn interpolate_row(
         interpolate_row_wy0(a, row, columns);
         return;
     }
-    if wy == 256 {
-        interpolate_row_wy0(b, row, columns);
-        return;
-    }
     let ky = 256 - wy;
     for (out, &(lo, hi, wx)) in row.iter_mut().zip(columns) {
-        *out = if wx == 0 || lo == hi {
-            lerp_vertical_px(a[lo as usize], b[lo as usize], (ky, wy))
-        } else {
-            bilerp_rgba_px(
-                [
-                    a[lo as usize],
-                    a[hi as usize],
-                    b[lo as usize],
-                    b[hi as usize],
-                ],
-                (wx, wy),
-            )
-        };
+        let kx = 256 - wx;
+        let w00 = u64::from(kx * ky);
+        let w10 = u64::from(wx * ky);
+        let w01 = u64::from(kx * wy);
+        let w11 = u64::from(wx * wy);
+        let (a0, a1) = (a[lo as usize], a[hi as usize]);
+        let (b0, b1) = (b[lo as usize], b[hi as usize]);
+        let rb = (u64::from(a0[0]) | (u64::from(a0[2]) << 32)) * w00
+            + (u64::from(a1[0]) | (u64::from(a1[2]) << 32)) * w10
+            + (u64::from(b0[0]) | (u64::from(b0[2]) << 32)) * w01
+            + (u64::from(b1[0]) | (u64::from(b1[2]) << 32)) * w11
+            + 0x0000_8000_0000_8000;
+        let ga = (u64::from(a0[1]) | (u64::from(a0[3]) << 32)) * w00
+            + (u64::from(a1[1]) | (u64::from(a1[3]) << 32)) * w10
+            + (u64::from(b0[1]) | (u64::from(b0[3]) << 32)) * w01
+            + (u64::from(b1[1]) | (u64::from(b1[3]) << 32)) * w11
+            + 0x0000_8000_0000_8000;
+        out[0] = (rb >> 16) as u8;
+        out[1] = (ga >> 16) as u8;
+        out[2] = (rb >> 48) as u8;
+        out[3] = (ga >> 48) as u8;
     }
 }
 
 const GPU_UNPREMUL_MIN_ALPHA: u8 = 32;
-const ALPHA_MASK_U64: u64 = 0xFF00_0000_FF00_0000;
 
-const UNPREMUL_RECIP24: [u32; 256] = {
-    let mut table = [0_u32; 256];
-    let mut a = 1_u32;
-    while a < 256 {
-        table[a as usize] = (1_u32 << 24).div_ceil(a);
-        a += 1;
-    }
-    table
-};
-
-#[inline]
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Clamped numerator * UNPREMUL_RECIP24[a] >> 24 lies strictly in 0..=255"
-)]
 fn unpremultiply_pixel(px: [u8; 4]) -> [u8; 4] {
-    let a = px[3];
-    if a == 0 || a == 255 {
+    let alpha = u16::from(px[3]);
+    if alpha == 0 || alpha == 255 {
         return [px[0], px[1], px[2], 255];
     }
-    let recip = UNPREMUL_RECIP24[usize::from(a)];
-    let half = u32::from(a >> 1);
     let scale = |channel: u8| {
-        let clamped = u32::from(channel.min(a));
-        (((clamped * 255 + half) * recip) >> 24) as u8
+        let num = u16::from(channel) * 255 + alpha / 2;
+        u8::try_from((num / alpha).min(255)).unwrap_or(255)
     };
     [scale(px[0]), scale(px[1]), scale(px[2]), 255]
 }
 
-#[inline]
-fn load_pair_u64(a: [u8; 4], b: [u8; 4]) -> u64 {
-    u64::from(u32::from_le_bytes(a)) | (u64::from(u32::from_le_bytes(b)) << 32)
-}
-
-#[inline]
-fn all_opaque(span: &[[u8; 4]]) -> bool {
-    let (quads, rem) = span.as_chunks::<4>();
-    for &[p0, p1, p2, p3] in quads {
-        let mask = load_pair_u64(p0, p1) & load_pair_u64(p2, p3);
-        if (mask & ALPHA_MASK_U64) != ALPHA_MASK_U64 {
-            return false;
-        }
-    }
-    rem.iter().all(|px| px[3] == 255)
-}
-
-fn restore_gpu_span(span: &mut [[u8; 4]], mut carry: [u8; 4]) {
-    for px in span {
-        if px[3] >= GPU_UNPREMUL_MIN_ALPHA {
-            *px = unpremultiply_pixel(*px);
-            carry = *px;
-        } else {
-            *px = carry;
-        }
-    }
-}
-
 fn restore_gpu_row(row: &mut [[u8; 4]]) -> bool {
-    if all_opaque(row) {
+    if row.iter().all(|px| px[3] == 255) {
         return true;
     }
     let Some(first) = row.iter().position(|px| px[3] >= GPU_UNPREMUL_MIN_ALPHA) else {
@@ -1600,64 +782,24 @@ fn restore_gpu_row(row: &mut [[u8; 4]]) -> bool {
         .iter()
         .rposition(|px| px[3] >= GPU_UNPREMUL_MIN_ALPHA)
         .unwrap_or(first);
-    let left_edge = unpremultiply_pixel(row[first]);
-    row[..=first].fill(left_edge);
-    let inner = &mut row[first + 1..=last];
-    if let (Some(ol), Some(or)) = (
-        inner.iter().position(|px| px[3] == 255),
-        inner.iter().rposition(|px| px[3] == 255),
-    ) && ol <= or
-        && all_opaque(&inner[ol..=or])
-    {
-        restore_gpu_span(&mut inner[..ol], left_edge);
-        let right_carry = inner[or];
-        restore_gpu_span(&mut inner[or + 1..], right_carry);
-    } else {
-        restore_gpu_span(inner, left_edge);
+    for px in &mut row[first..=last] {
+        if px[3] >= GPU_UNPREMUL_MIN_ALPHA {
+            *px = unpremultiply_pixel(*px);
+        }
+    }
+    let left_edge = row[first];
+    row[..first].fill(left_edge);
+    let mut carry = left_edge;
+    for px in &mut row[first..=last] {
+        if px[3] == 255 {
+            carry = *px;
+        } else {
+            *px = carry;
+        }
     }
     let right_edge = row[last];
     row[last + 1..].fill(right_edge);
     true
-}
-
-fn nearest_valid_row(row_idx: usize, prev: usize, next: usize) -> Option<usize> {
-    match (prev != usize::MAX, next != usize::MAX) {
-        (true, true) => Some(if row_idx - prev <= next - row_idx {
-            prev
-        } else {
-            next
-        }),
-        (true, false) => Some(prev),
-        (false, true) => Some(next),
-        (false, false) => None,
-    }
-}
-
-fn fill_invalid_gpu_rows(pixels: &mut [[u8; 4]], valid_rows: &[bool], width: usize) {
-    let height = valid_rows.len();
-    let mut prev_valid = vec![usize::MAX; height];
-    let mut last_seen = usize::MAX;
-    for (idx, &valid) in valid_rows.iter().enumerate() {
-        if valid {
-            last_seen = idx;
-        }
-        prev_valid[idx] = last_seen;
-    }
-    let mut next_seen = usize::MAX;
-    for row_idx in (0..height).rev() {
-        if valid_rows[row_idx] {
-            next_seen = row_idx;
-            continue;
-        }
-        if let Some(src) = nearest_valid_row(row_idx, prev_valid[row_idx], next_seen) {
-            let src_start = src * width;
-            pixels.copy_within(src_start..src_start + width, row_idx * width);
-        } else {
-            for px in &mut pixels[row_idx * width..(row_idx + 1) * width] {
-                *px = unpremultiply_pixel(*px);
-            }
-        }
-    }
 }
 
 // `refractPs.cso` premultiplies its superellipse alpha when `bleed == 0`.
@@ -1679,50 +821,33 @@ fn restore_unclipped_gpu_rgba(rgba: &mut [u8], width: usize) {
     for (row_idx, row) in pixels.chunks_exact_mut(width).enumerate() {
         valid_rows[row_idx] = restore_gpu_row(row);
     }
-    if !valid_rows.iter().all(|&valid| valid) {
-        fill_invalid_gpu_rows(pixels, valid_rows, width);
+    if valid_rows.iter().all(|&valid| valid) {
+        return;
+    }
+    for row_idx in 0..height {
+        if valid_rows[row_idx] {
+            continue;
+        }
+        let source_row = (0..height)
+            .filter(|&other| valid_rows[other])
+            .min_by_key(|&other| other.abs_diff(row_idx));
+        if let Some(src_idx) = source_row {
+            let src_start = src_idx * width;
+            pixels.copy_within(src_start..src_start + width, row_idx * width);
+        } else {
+            for px in &mut pixels[row_idx * width..(row_idx + 1) * width] {
+                *px = unpremultiply_pixel(*px);
+            }
+        }
     }
 }
 
 impl Plate {
-    fn align_with_backdrop(
-        (plan, config): (&Plan, &LiquidGlassConfig),
+    fn from_rgba(
+        plan: &Plan,
+        config: &LiquidGlassConfig,
         source: image::RgbaImage,
         gpu: bool,
-        pool: Option<&PlateBufferPool>,
-    ) -> Result<(image::RgbaImage, Option<GpuBackdrop>)> {
-        let (pw, _) = pixel_bounds(plan.extent);
-        let row_mat = material::RowMaterial::new(pw, plan, config, gpu);
-        let mut columns = pool.map_or_else(Vec::new, PlateBufferPool::take_columns);
-        let pixels = aligned_image_into(
-            &source,
-            (plan.extent, u32::try_from(plan.bleed)?),
-            Some(&row_mat),
-            (pool, &mut columns),
-        );
-        let backdrop = if gpu {
-            Some(GpuBackdrop {
-                source,
-                submitted: *plan,
-                fitted: *plan,
-                lighting: config.clone(),
-                align_columns: columns,
-            })
-        } else {
-            if let Some(p) = pool {
-                p.recycle_pixels(source.into_raw());
-                p.recycle_columns(columns);
-            }
-            None
-        };
-        Ok((pixels, backdrop))
-    }
-
-    fn from_rgba_pooled(
-        (plan, config): (&Plan, &LiquidGlassConfig),
-        source: image::RgbaImage,
-        gpu: bool,
-        pool: Option<Arc<PlateBufferPool>>,
     ) -> Result<Self> {
         let w = source.width();
         let (pixels, backdrop) = if !gpu
@@ -1733,108 +858,71 @@ impl Plate {
             material::apply(&mut pixels, plan, config, gpu);
             (pixels, None)
         } else {
-            Self::align_with_backdrop((plan, config), source, gpu, pool.as_deref())?
+            let (pw, _) = pixel_bounds(plan.extent);
+            let row_mat = material::RowMaterial::new(pw, plan, config, gpu);
+            let pixels = aligned_image(
+                &source,
+                plan.extent,
+                u32::try_from(plan.bleed)?,
+                Some(&row_mat),
+            );
+            let backdrop = gpu.then_some(GpuBackdrop {
+                source,
+                submitted: *plan,
+                fitted: *plan,
+                lighting: config.clone(),
+                align_columns: Vec::new(),
+            });
+            (pixels, backdrop)
         };
         Ok(Self {
             pixels,
             gpu: backdrop,
-            pool,
             power: config.power_factor,
             shadow: config.shadow_opacity.clamp(0.0, 1.0),
             spread: f64::from(config.shadow_spread.clamp(0, 60)),
         })
     }
 
-    #[cfg(test)]
-    fn from_rgba(
-        plan: &Plan,
-        config: &LiquidGlassConfig,
-        source: image::RgbaImage,
-        gpu: bool,
-    ) -> Result<Self> {
-        Self::from_rgba_pooled((plan, config), source, gpu, None)
-    }
-
-    fn build_cpu_bgra_pixels(
-        (plan, config): (&Plan, &LiquidGlassConfig),
-        (bgra, w, h): (&[u8], u32, u32),
-        pool: Option<&PlateBufferPool>,
-    ) -> Result<image::RgbaImage> {
-        let (pw, ph) = pixel_bounds(plan.extent);
-        let needed = usize::try_from(u64::from(pw) * u64::from(ph) * 4)?;
-        let mut raw = pool.map_or_else(|| vec![0; needed], |p| p.take_pixels(needed));
-        let row_mat = material::RowMaterial::new(pw, plan, config, false);
-        let exact = (w, h) == (pw, ph) && (f64::from(w) - plan.extent.0).abs() < f64::EPSILON;
-        if exact {
-            let stride = w as usize;
-            let row_bytes = stride * 4;
-            let dst = raw.as_chunks_mut::<4>().0;
-            dispatch_presented_rows(dst, stride, h, |y, row| {
-                let off = (y as usize) * row_bytes;
-                swizzle_bgra_to_rgba_fast(&bgra[off..off + row_bytes], row.as_flattened_mut());
-                row_mat.apply_row(y, row);
-            });
-        } else {
-            let left = (f64::from(pw) - plan.extent.0) * 0.5;
-            let src = bgra.as_chunks::<4>().0;
-            let dst = raw.as_chunks_mut::<4>().0;
-            sample_presented_bgra_cpu((src, w, h), (dst, pw, ph), left, &row_mat);
-        }
-        image::RgbaImage::from_raw(pw, ph, raw).ok_or_else(|| "invalid glass bitmap".into())
-    }
-
-    pub(crate) fn from_bgra_slice_pooled(
-        (plan, config): (&Plan, &LiquidGlassConfig),
-        bgra: &[u8],
-        pool: Option<Arc<PlateBufferPool>>,
-    ) -> Result<Self> {
+    fn from_bgra_slice(plan: &Plan, config: &LiquidGlassConfig, bgra: &[u8]) -> Result<Self> {
         let (w, h) = plan.output_size();
         let (w, h) = (u32::try_from(w)?, u32::try_from(h)?);
         let expected = usize::try_from(u64::from(w) * u64::from(h) * 4)?;
         if bgra.len() != expected {
             return Err("invalid glass output buffer".into());
         }
-        let pixels = Self::build_cpu_bgra_pixels((plan, config), (bgra, w, h), pool.as_deref())?;
-        Ok(Self {
-            pixels,
-            gpu: None,
-            pool,
-            power: config.power_factor,
-            shadow: config.shadow_opacity.clamp(0.0, 1.0),
-            spread: f64::from(config.shadow_spread.clamp(0, 60)),
-        })
+        let mut rgba = vec![0; expected];
+        for (src, dst) in bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks_mut::<4>().0)
+        {
+            *dst = [src[2], src[1], src[0], src[3]];
+        }
+        let source = image::RgbaImage::from_raw(w, h, rgba).ok_or("invalid glass bitmap")?;
+        Self::from_rgba(plan, config, source, false)
     }
 
-    pub(crate) fn from_bgra_pooled(
-        (plan, config): (&Plan, &LiquidGlassConfig),
+    fn from_bgra(
+        plan: &Plan,
+        config: &LiquidGlassConfig,
         mut bgra: Vec<u8>,
         gpu: bool,
-        pool: Option<Arc<PlateBufferPool>>,
     ) -> Result<Self> {
         let (w, h) = plan.output_size();
         let (w, h) = (u32::try_from(w)?, u32::try_from(h)?);
         if bgra.len() != usize::try_from(u64::from(w) * u64::from(h) * 4)? {
-            if let Some(ref p) = pool {
-                p.recycle_pixels(bgra);
-            }
             return Err("invalid glass output buffer".into());
         }
-        swizzle_bgra_rgba_in_place_fast(&mut bgra);
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
         if gpu && plan.bleed == 0 {
             restore_unclipped_gpu_rgba(&mut bgra, usize::try_from(w)?);
         }
         let source = image::RgbaImage::from_raw(w, h, bgra).ok_or("invalid glass bitmap")?;
-        Self::from_rgba_pooled((plan, config), source, gpu, pool)
-    }
-
-    #[cfg(test)]
-    fn from_bgra(
-        plan: &Plan,
-        config: &LiquidGlassConfig,
-        bgra: Vec<u8>,
-        gpu: bool,
-    ) -> Result<Self> {
-        Self::from_bgra_pooled((plan, config), bgra, gpu, None)
+        Self::from_rgba(plan, config, source, gpu)
     }
 
     #[cfg(test)]
@@ -1868,7 +956,9 @@ impl Plate {
             let mut raw =
                 std::mem::replace(&mut self.pixels, image::RgbaImage::new(0, 0)).into_raw();
             raw.resize(needed, 0);
-            trim_oversized_vec(&mut raw, BUFFER_SHRINK_FLOOR_BYTES);
+            if raw.capacity() > needed.max(131_072) * 4 {
+                raw.shrink_to(needed.max(131_072) * 2);
+            }
             self.pixels = image::RgbaImage::from_raw(width, height, raw)
                 .unwrap_or_else(|| image::RgbaImage::new(width, height));
         }
@@ -2050,11 +1140,11 @@ pub fn edge_coverage(depth_px: f64, leading: bool) -> f64 {
 
 #[inline]
 pub fn inside(frame: &Frame, island_t: f64, power: f64, (x, y): (f64, f64)) -> f64 {
-    use vnotch_core::glass::{RoundedRectQuery, rounded_rect_inside_superellipse};
+    use vnotch_core::glass::{RoundedRectQuery, rounded_rect_edge_superellipse};
     let bx = frame.width * 0.5;
     let by = frame.height * 0.5;
     let radius = frame.radius.min(bx.min(by));
-    rounded_rect_inside_superellipse(
+    rounded_rect_edge_superellipse(
         RoundedRectQuery {
             px: x,
             py: y - by,
@@ -2065,6 +1155,7 @@ pub fn inside(frame: &Frame, island_t: f64, power: f64, (x, y): (f64, f64)) -> f
         },
         power,
     )
+    .inside
 }
 
 #[cfg(test)]
@@ -2440,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_liquid_glass_renders_opaque_shell_without_ears() -> Result<()> {
+    fn pending_liquid_glass_renders_translucent_shell_without_ears() -> Result<()> {
         let mut view = MainView::new(crate::Layout {
             island: false,
             widget: true,
@@ -2452,7 +1543,7 @@ mod tests {
         let frame = view.frame(0.0);
         renderer.draw(&frame, &SYSTEMTIME::default(), &view)?;
         let center = renderer.surface.get_pixel(WIDTH / 2, 14).0;
-        assert_eq!(center[3], 255);
+        assert!(center[3] > 0 && center[3] < 64);
         let ear_x = WIDTH / 2 + round_to_i32_ties_even(frame.width * 0.5 + 4.0).cast_unsigned();
         assert_eq!(renderer.surface.get_pixel(ear_x, 2)[3], 0);
         Ok(())
@@ -2613,448 +1704,5 @@ mod tests {
                 .collect();
             assert_eq!(vert, expected_vert, "interpolate_vertical wy={wy}");
         }
-    }
-
-    #[test]
-    fn restore_unclipped_gpu_rgba_matches_two_pass_reference() {
-        let (w, h) = (24usize, 8usize);
-        let mut raw = vec![0u8; w * h * 4];
-        for y in 1..h - 1 {
-            for x in 0..w {
-                let idx = (y * w + x) * 4;
-                let a = if x < 2 || x >= w - 2 {
-                    12u8
-                } else if x == 2 || x == w - 3 {
-                    96u8
-                } else if y == 3 && x == 10 {
-                    16u8
-                } else {
-                    255u8
-                };
-                raw[idx] = u8::try_from((x * 9 + y * 5) % usize::from(a.max(1))).unwrap_or(0);
-                raw[idx + 1] = u8::try_from((x * 7 + y * 11) % usize::from(a.max(1))).unwrap_or(0);
-                raw[idx + 2] = u8::try_from((x * 13 + y * 3) % usize::from(a.max(1))).unwrap_or(0);
-                raw[idx + 3] = a;
-            }
-        }
-        let mut expected = raw.clone();
-        let exp_px = expected.as_chunks_mut::<4>().0;
-        let mut valid = vec![false; h];
-        for (ry, row) in exp_px.chunks_exact_mut(w).enumerate() {
-            if let Some(first) = row.iter().position(|p| p[3] >= GPU_UNPREMUL_MIN_ALPHA) {
-                let last = row
-                    .iter()
-                    .rposition(|p| p[3] >= GPU_UNPREMUL_MIN_ALPHA)
-                    .unwrap();
-                for p in &mut row[first..=last] {
-                    if p[3] >= GPU_UNPREMUL_MIN_ALPHA {
-                        *p = unpremultiply_pixel(*p);
-                    }
-                }
-                let le = row[first];
-                row[..first].fill(le);
-                let mut carry = le;
-                for p in &mut row[first..=last] {
-                    if p[3] == 255 {
-                        carry = *p;
-                    } else {
-                        *p = carry;
-                    }
-                }
-                let re = row[last];
-                row[last + 1..].fill(re);
-                valid[ry] = true;
-            }
-        }
-        for ry in 0..h {
-            if !valid[ry] {
-                let src = (0..h)
-                    .filter(|&o| valid[o])
-                    .min_by_key(|&o| o.abs_diff(ry))
-                    .unwrap();
-                exp_px.copy_within(src * w..(src + 1) * w, ry * w);
-            }
-        }
-        restore_unclipped_gpu_rgba(&mut raw, w);
-        assert_eq!(raw, expected);
-    }
-
-    #[test]
-    fn parallel_presented_dispatch_gates_small_and_medium_surfaces() {
-        assert!(!should_parallel_presented(346, 51));
-        assert!(!should_parallel_presented(800, 63));
-        assert!(!should_parallel_presented(400, 64));
-        assert!(!should_parallel_presented(749, 64));
-        assert!(should_parallel_presented(750, 64));
-        assert!(should_parallel_presented(960, 500));
-    }
-
-    #[test]
-    fn plate_buffer_pool_reuses_two_slots_and_align_columns() -> Result<()> {
-        let mut view = MainView::new(crate::Layout {
-            island: false,
-            widget: true,
-        })?;
-        let config = LiquidGlassConfig {
-            use_gpu_refraction: true,
-            ..Default::default()
-        };
-        let mut frame = view.frame(0.0);
-        frame.morphing = true;
-        let placement = Placement {
-            scale: 1.5,
-            center: (960, 0),
-            desktop: (0, 0, 2560, 1440),
-            island: false,
-        };
-        let compact_plan = Plan::new(&frame, &config, placement)?;
-        let (cw, ch) = compact_plan.output_size();
-        let bytes = usize::try_from(cw * ch * 4)?;
-        let pool = Arc::new(PlateBufferPool::default());
-
-        let mut src_a = pool.take_pixels(bytes);
-        src_a.fill(0x9A);
-        let expected = Plate::from_bgra(&compact_plan, &config, src_a.clone(), true)?
-            .pixels
-            .as_raw()
-            .clone();
-        let mut plate_a = Plate::from_bgra_pooled(
-            (&compact_plan, &config),
-            src_a,
-            true,
-            Some(Arc::clone(&pool)),
-        )?;
-        assert_eq!(plate_a.pixels.as_raw(), &expected);
-        let ptr_source_a = plate_a.gpu.as_ref().ok_or("gpu")?.source.as_raw().as_ptr();
-        let mut live_frame = frame;
-        live_frame.width += 180.0;
-        plate_a.align(&worker::Request {
-            plan: Plan::new(&live_frame, &config, placement)?,
-            config: config.clone(),
-            interval_ms: 1000.0 / 60.0,
-            expansion: 0.25,
-            input: interaction::LensInput::SHADER_DEFAULTS,
-            invisible_mode: false,
-        });
-        let ptr_cols_a = plate_a.gpu.as_ref().ok_or("gpu")?.align_columns.as_ptr();
-        drop(plate_a);
-        assert_eq!(pool.slot_counts(), (2, 1));
-
-        let mut src_b = pool.take_pixels(bytes);
-        assert_eq!(src_b.as_ptr(), ptr_source_a);
-        src_b.fill(0x9A);
-        let plate_b = Plate::from_bgra_pooled(
-            (&compact_plan, &config),
-            src_b,
-            true,
-            Some(Arc::clone(&pool)),
-        )?;
-        assert_eq!(
-            plate_b.gpu.as_ref().ok_or("gpu")?.align_columns.as_ptr(),
-            ptr_cols_a
-        );
-        assert_eq!(plate_b.pixels.as_raw(), &expected);
-        Ok(())
-    }
-
-    #[test]
-    fn plate_buffer_pool_bounds_slots_and_shrinks_oversized_buffers() {
-        let pool = PlateBufferPool::default();
-        pool.recycle_pixels(vec![0; 1024]);
-        pool.recycle_pixels(vec![0; 2048]);
-        pool.recycle_pixels(vec![0; 4096]);
-        assert_eq!(pool.slot_counts().0, 2);
-
-        let compact_bytes = 70_584;
-        pool.clear();
-        pool.recycle_pixels(vec![0; 2 * 1024 * 1024]);
-        assert!(pool.has_oversized_buffers(compact_bytes));
-        pool.shrink_oversized(compact_bytes);
-        assert!(!pool.has_oversized_buffers(compact_bytes));
-        let shrunk = pool.take_pixels(compact_bytes);
-        assert!(shrunk.capacity() <= compact_bytes.max(BUFFER_SHRINK_FLOOR_BYTES) * 2);
-    }
-
-    #[test]
-    fn cpu_lens_shrinks_oversized_buffers_without_changing_pixels() -> Result<()> {
-        let mut view = MainView::new(crate::Layout {
-            island: false,
-            widget: true,
-        })?;
-        let config = LiquidGlassConfig {
-            use_gpu_refraction: false,
-            ..Default::default()
-        };
-        let placement = Placement {
-            scale: 1.5,
-            center: (960, 0),
-            desktop: (0, 0, 2560, 1440),
-            island: false,
-        };
-        let mut expanded_frame = view.frame(0.0);
-        (expanded_frame.width, expanded_frame.height) = (640.0, 360.0);
-        let expanded_plan = Plan::new(&expanded_frame, &config, placement)?;
-        let compact_plan = Plan::new(&view.frame(0.0), &config, placement)?;
-
-        let mut lens = CpuLens::default();
-        let expanded_src = vec![0xFF55_7799; expanded_plan.source_pixels()?];
-        let _ = lens.render_bgra(&expanded_plan, &config, &expanded_src)?;
-        let peak_map_cap = lens.map.capacity();
-
-        let compact_src = vec![0xFF33_66AA; compact_plan.source_pixels()?];
-        let before_shrink = lens
-            .render_bgra(&compact_plan, &config, &compact_src)?
-            .to_vec();
-        assert!(lens.has_oversized_buffers());
-        lens.shrink_oversized();
-        assert!(!lens.has_oversized_buffers());
-        assert!(lens.map.capacity() < peak_map_cap / 2);
-
-        let after_shrink = lens
-            .render_bgra(&compact_plan, &config, &compact_src)?
-            .to_vec();
-        assert_eq!(before_shrink, after_shrink);
-        Ok(())
-    }
-
-    fn synthetic_bgra_source(count: usize, seed: u32) -> Vec<u32> {
-        (0..count)
-            .map(|i| {
-                let n = u32::try_from(i).unwrap_or(0).wrapping_add(seed);
-                let b = (n.wrapping_mul(37).wrapping_add(11)) & 0xFF;
-                let g = (n.wrapping_mul(73).wrapping_add(29)) & 0xFF;
-                let r = (n.wrapping_mul(131).wrapping_add(53)) & 0xFF;
-                b | (g << 8) | (r << 16) | 0xFF00_0000
-            })
-            .collect()
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "Test reference mirrors render_bgra float color parameters"
-    )]
-    fn full_blur_reference_render(
-        plan: &Plan,
-        config: &LiquidGlassConfig,
-        source: &[u32],
-    ) -> Result<Vec<u8>> {
-        let mut lens = CpuLens::default();
-        let map = plan.visible_map();
-        lens.prepare_map(map, config.power_factor)?;
-        let src_bytes = gpu::source_as_le_bytes(source);
-        let (w, h) = (map.src_w, map.src_h);
-        let (active, count, _) =
-            collect_active_radii((w, h), blur_sigma(config.blur_amount, map.out_scale))?;
-        let mut cur = src_bytes.to_vec();
-        let mut tmp = vec![0_u8; src_bytes.len()];
-        for &radius in &active[..count] {
-            box_blur_horizontal_parallel_fast(
-                &cur,
-                &mut tmp,
-                HorizontalBlurRegion {
-                    w,
-                    radius,
-                    y0: 0,
-                    y1: h,
-                },
-            )?;
-            box_blur_vertical_parallel_fast(
-                &tmp,
-                &mut cur,
-                VerticalBlurRegion {
-                    w,
-                    h,
-                    radius,
-                    x0: 0,
-                    x1: w,
-                },
-            )?;
-        }
-        let gather_src = if count > 0 { cur.as_slice() } else { src_bytes };
-        let px_count = map.out_w * map.out_h;
-        let mut out = vec![0_u8; usize::try_from(px_count)? * 4];
-        refract_gather_parallel_fast(
-            gather_src,
-            &mut out,
-            &lens.map,
-            RefractGatherConfig {
-                src_stride: map.src_w * 4,
-                start_pixel: 0,
-                end_pixel: px_count,
-                adjust_color: config.saturation.abs() > 1e-3 || config.brightness.abs() > 1e-3,
-                sat_factor: (1.0 + config.saturation) as f32,
-                bright_add: (config.brightness * 255.0) as f32,
-            },
-        )?;
-        Ok(out)
-    }
-
-    fn assert_taps_within_bounds(
-        map: &GlassMapParams,
-        crop: Option<BlurCrop>,
-        entries: &[i32],
-        bounds: SampleBounds,
-    ) {
-        let (stride_w, ox, oy) = crop.map_or((map.src_w, 0, 0), |c| (c.crop_w, c.bx0, c.by0));
-        for cell in entries.chunks_exact(6) {
-            let taps = if cell[4] < 0 {
-                &[(cell[0], cell[1]), (cell[2], cell[3])][..]
-            } else {
-                &[(cell[0], cell[1]), (cell[2], cell[3]), (cell[4], cell[5])][..]
-            };
-            for &(idx, aux) in taps {
-                let px = idx >> 2;
-                let (x, y) = (px % stride_w + ox, px / stride_w + oy);
-                let dx = i32::from((aux & 1) != 0);
-                let dy = i32::from((aux & 2) != 0);
-                assert!(
-                    x >= bounds.x0 && x + dx < bounds.x1,
-                    "x={x} dx={dx} bounds={bounds:?}"
-                );
-                assert!(
-                    y >= bounds.y0 && y + dy < bounds.y1,
-                    "y={y} dy={dy} bounds={bounds:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn cropped_cpu_blur_matches_full_buffer_bit_for_bit() -> Result<()> {
-        let mut view = MainView::new(crate::Layout {
-            island: false,
-            widget: true,
-        })?;
-        let compact = view.frame(0.0);
-        let mut expanded = compact;
-        (expanded.width, expanded.height) = (512.0, 128.0);
-        let cases = [
-            (
-                &compact,
-                Placement {
-                    scale: 1.0,
-                    center: (960, 0),
-                    desktop: (0, 0, 1920, 1080),
-                    island: false,
-                },
-            ),
-            (
-                &expanded,
-                Placement {
-                    scale: 1.25,
-                    center: (960, 0),
-                    desktop: (0, 0, 1920, 1080),
-                    island: false,
-                },
-            ),
-            (
-                &expanded,
-                Placement {
-                    scale: 1.5,
-                    center: (120, 0),
-                    desktop: (0, 0, 1920, 1080),
-                    island: true,
-                },
-            ),
-            (
-                &compact,
-                Placement {
-                    scale: 1.25,
-                    center: (1890, 0),
-                    desktop: (0, 0, 1920, 1080),
-                    island: true,
-                },
-            ),
-        ];
-        let configs = [
-            LiquidGlassConfig {
-                use_gpu_refraction: false,
-                ..Default::default()
-            },
-            LiquidGlassConfig {
-                use_gpu_refraction: false,
-                blur_amount: 0.85,
-                refraction: 1.6,
-                edge_bend: 1.4,
-                distortion: 0.9,
-                chromatic_aberration: 1.2,
-                ..Default::default()
-            },
-        ];
-        let mut lens = CpuLens::default();
-        for (cfg_i, config) in configs.iter().enumerate() {
-            for (case_i, &(frame, placement)) in cases.iter().enumerate() {
-                let plan = Plan::new(frame, config, placement)?;
-                let source = synthetic_bgra_source(
-                    plan.source_pixels()?,
-                    u32::try_from(cfg_i * 17 + case_i).unwrap_or(0),
-                );
-                lens.pixels.fill(0xA5);
-                lens.scratch.fill(0x5A);
-                lens.blur_crop.fill(0x3C);
-                let actual = lens.render_bgra(&plan, config, &source)?.to_vec();
-                let bounds = lens.sample_bounds.ok_or("missing sample bounds")?;
-                assert_taps_within_bounds(&plan.visible_map(), lens.crop, &lens.map, bounds);
-                let expected = full_blur_reference_render(&plan, config, &source)?;
-                assert_eq!(actual, expected, "cfg={cfg_i} case={case_i}");
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn unpremultiply_recip24_matches_exact_division_for_all_inputs() {
-        for alpha in 1_u8..=254 {
-            let a16 = u16::from(alpha);
-            for ch in 0_u8..=255 {
-                let expected =
-                    u8::try_from(((u16::from(ch) * 255 + a16 / 2) / a16).min(255)).unwrap_or(255);
-                let got = unpremultiply_pixel([ch, ch.wrapping_add(1), ch.wrapping_add(2), alpha]);
-                assert_eq!(got[0], expected, "ch={ch} alpha={alpha}");
-                assert_eq!(got[3], 255);
-            }
-        }
-        assert_eq!(unpremultiply_pixel([12, 34, 56, 0]), [12, 34, 56, 255]);
-        assert_eq!(unpremultiply_pixel([12, 34, 56, 255]), [12, 34, 56, 255]);
-    }
-
-    #[test]
-    fn fused_from_bgra_slice_pooled_matches_from_bgra_bit_for_bit() -> Result<()> {
-        let mut view = MainView::new(crate::Layout {
-            island: false,
-            widget: true,
-        })?;
-        let config = LiquidGlassConfig {
-            use_gpu_refraction: false,
-            ..Default::default()
-        };
-        let mut exact_frame = view.frame(0.0);
-        (exact_frame.width, exact_frame.height) = (512.0, 128.0);
-        let mut shifted_frame = exact_frame;
-        shifted_frame.width = 514.0;
-        let placement = Placement {
-            scale: 1.25,
-            center: (960, 0),
-            desktop: (0, 0, 1920, 1080),
-            island: false,
-        };
-        let pool = Arc::new(PlateBufferPool::default());
-        for (idx, frame) in [&exact_frame, &shifted_frame].into_iter().enumerate() {
-            let plan = Plan::new(frame, &config, placement)?;
-            let (ow, oh) = plan.output_size();
-            let bgra_u32 =
-                synthetic_bgra_source(usize::try_from(ow * oh)?, u32::try_from(idx).unwrap_or(0));
-            let bgra = gpu::source_as_le_bytes(&bgra_u32);
-            let fused =
-                Plate::from_bgra_slice_pooled((&plan, &config), bgra, Some(Arc::clone(&pool)))?;
-            let reference = Plate::from_bgra(&plan, &config, bgra.to_vec(), false)?;
-            assert_eq!(
-                fused.pixels.as_raw(),
-                reference.pixels.as_raw(),
-                "case={idx}"
-            );
-            assert_eq!(fused.pixels.dimensions(), reference.pixels.dimensions());
-        }
-        Ok(())
     }
 }

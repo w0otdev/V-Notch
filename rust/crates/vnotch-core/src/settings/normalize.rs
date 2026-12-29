@@ -88,12 +88,7 @@ fn normalize_glass_optics(g: &mut LiquidGlassConfig, changed: &mut bool) {
     clamp_f64(&mut g.shadow_opacity, (0.0, 1.0, 0.85), changed);
     clamp_i32(&mut g.shadow_spread, 0, 40, changed);
     clamp_i32(&mut g.bevel_mode, 0, 1, changed);
-    clamp_i32(
-        &mut g.target_fps,
-        0,
-        crate::glass::policy::MAX_TARGET_FPS,
-        changed,
-    );
+    clamp_i32(&mut g.target_fps, 0, 240, changed);
     clamp_i32(&mut g.variant, 0, 1, changed);
 }
 
@@ -524,7 +519,7 @@ mod tests {
         assert_eq!(s.manual_city, "Ho Chi Minh");
         assert!((s.liquid_glass.blur_amount - 1.0).abs() < f64::EPSILON);
         assert_eq!(s.liquid_glass.corner_radius, 50);
-        assert_eq!(s.liquid_glass.target_fps, MAX_ANIMATION_FPS);
+        assert_eq!(s.liquid_glass.target_fps, 240);
         let custom = s.liquid_glass_custom.as_ref().unwrap();
         assert!((custom.z_radius - 0.05).abs() < f64::EPSILON);
         assert_eq!(custom.shadow_spread, 40);

@@ -72,52 +72,6 @@ fn validate_delta_layout(
     })
 }
 
-#[inline]
-fn chunk64_differs(a: &[u8; 64], b: &[u8; 64]) -> bool {
-    let (ac, _) = a.as_chunks::<8>();
-    let (bc, _) = b.as_chunks::<8>();
-    let d0 = (u64::from_ne_bytes(ac[0]) ^ u64::from_ne_bytes(bc[0]))
-        | (u64::from_ne_bytes(ac[1]) ^ u64::from_ne_bytes(bc[1]));
-    let d1 = (u64::from_ne_bytes(ac[2]) ^ u64::from_ne_bytes(bc[2]))
-        | (u64::from_ne_bytes(ac[3]) ^ u64::from_ne_bytes(bc[3]));
-    let d2 = (u64::from_ne_bytes(ac[4]) ^ u64::from_ne_bytes(bc[4]))
-        | (u64::from_ne_bytes(ac[5]) ^ u64::from_ne_bytes(bc[5]));
-    let d3 = (u64::from_ne_bytes(ac[6]) ^ u64::from_ne_bytes(bc[6]))
-        | (u64::from_ne_bytes(ac[7]) ^ u64::from_ne_bytes(bc[7]));
-    (d0 | d1 | d2 | d3) != 0
-}
-
-#[inline]
-fn find_first_diff_byte(a: &[u8], b: &[u8]) -> Option<usize> {
-    let (a_chunks, a_rem) = a.as_chunks::<64>();
-    let (b_chunks, b_rem) = b.as_chunks::<64>();
-    for (idx, (ac, bc)) in a_chunks.iter().zip(b_chunks).enumerate() {
-        if chunk64_differs(ac, bc) {
-            let rel = ac.iter().zip(bc).position(|(x, y)| x != y)?;
-            return Some(idx * 64 + rel);
-        }
-    }
-    let rem_rel = a_rem.iter().zip(b_rem).position(|(x, y)| x != y)?;
-    Some(a_chunks.len() * 64 + rem_rel)
-}
-
-#[inline]
-fn find_last_diff_byte(a: &[u8], b: &[u8]) -> Option<usize> {
-    let (a_chunks, a_rem) = a.as_chunks::<64>();
-    let (b_chunks, b_rem) = b.as_chunks::<64>();
-    if a_rem != b_rem {
-        let rel = a_rem.iter().zip(b_rem).rposition(|(x, y)| x != y)?;
-        return Some(a_chunks.len() * 64 + rel);
-    }
-    for (idx, (ac, bc)) in a_chunks.iter().zip(b_chunks).enumerate().rev() {
-        if chunk64_differs(ac, bc) {
-            let rel = ac.iter().zip(bc).rposition(|(x, y)| x != y)?;
-            return Some(idx * 64 + rel);
-        }
-    }
-    None
-}
-
 fn copy_changed_rows_contiguous(
     source: &[u8],
     destination: &mut [u8],
@@ -125,13 +79,20 @@ fn copy_changed_rows_contiguous(
     height: usize,
 ) -> ChangedRowsSpan {
     let total = height * row_bytes;
-    let Some(first_diff) = find_first_diff_byte(&source[..total], &destination[..total]) else {
+    let src_rows = source[..total].chunks_exact(row_bytes);
+    let dst_rows = destination[..total].chunks_exact(row_bytes);
+    let Some(top) = src_rows
+        .clone()
+        .zip(dst_rows.clone())
+        .position(|(s, d)| s != d)
+    else {
         return ChangedRowsSpan::default();
     };
-    let top = first_diff / row_bytes;
-    let tail_start = (top + 1) * row_bytes;
-    let bottom = find_last_diff_byte(&source[tail_start..total], &destination[tail_start..total])
-        .map_or(top + 1, |rel| (tail_start + rel) / row_bytes + 1);
+    let bottom = src_rows
+        .zip(dst_rows)
+        .skip(top + 1)
+        .rposition(|(s, d)| s != d)
+        .map_or(top + 1, |rel| top + 2 + rel);
     let start = top * row_bytes;
     let end = bottom * row_bytes;
     destination[start..end].copy_from_slice(&source[start..end]);
@@ -197,66 +158,6 @@ mod tests {
 
     use super::*;
     use crate::glass::miri_safe_proptest_config;
-
-    #[test]
-    fn contiguous_changed_rows_matches_row_scan_exact_spans() {
-        for row_bytes in [1usize, 13, 64, 65, 256] {
-            let height = 9;
-            let total = row_bytes * height;
-            let src = vec![0x3Cu8; total];
-            let mut dst = src.clone();
-            let req = UploadDeltaRequest {
-                source_stride: i32::try_from(row_bytes).unwrap(),
-                destination_stride: i32::try_from(row_bytes).unwrap(),
-                row_bytes: i32::try_from(row_bytes).unwrap(),
-                height: i32::try_from(height).unwrap(),
-            };
-            assert_eq!(
-                copy_changed_rows(&src, &mut dst, req).unwrap(),
-                ChangedRowsSpan::default()
-            );
-            for (r0, r1) in [(0, 0), (8, 8), (2, 2), (1, 7), (0, 8)] {
-                let mut d = src.clone();
-                d[r0 * row_bytes] ^= 0xFF;
-                d[r1 * row_bytes + row_bytes - 1] ^= 0x01;
-                let span = copy_changed_rows(&src, &mut d, req).unwrap();
-                assert_eq!(
-                    span,
-                    ChangedRowsSpan {
-                        top: i32::try_from(r0).unwrap(),
-                        bottom: i32::try_from(r1 + 1).unwrap(),
-                    }
-                );
-                assert_eq!(d, src);
-            }
-        }
-    }
-
-    #[test]
-    fn contiguous_changed_rows_handles_multi_block_boundaries() {
-        let (row_bytes, height) = (2048usize, 40usize);
-        let src = vec![0x5Au8; row_bytes * height];
-        let req = UploadDeltaRequest {
-            source_stride: 2048,
-            destination_stride: 2048,
-            row_bytes: 2048,
-            height: 40,
-        };
-        for (r0, r1) in [(0, 0), (15, 16), (16, 31), (17, 39), (39, 39), (32, 35)] {
-            let mut dst = src.clone();
-            dst[r0 * row_bytes + 3] ^= 1;
-            dst[r1 * row_bytes + row_bytes - 1] ^= 1;
-            let span = copy_changed_rows(&src, &mut dst, req).unwrap();
-            assert_eq!(
-                span,
-                ChangedRowsSpan {
-                    top: i32::try_from(r0).unwrap(),
-                    bottom: i32::try_from(r1 + 1).unwrap(),
-                }
-            );
-            assert_eq!(dst, src);
-        }
-    }
 
     proptest! {
         #![proptest_config(miri_safe_proptest_config())]
