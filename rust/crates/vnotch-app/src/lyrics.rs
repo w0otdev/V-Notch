@@ -62,6 +62,46 @@ mod tests {
     }
 
     #[test]
+    fn youtube_music_uses_lyrics_and_canvas_with_or_without_a_video_id() -> Result<()> {
+        let mut settings = NotchSettings {
+            enable_local_only_mode: false,
+            enable_online_lyrics: true,
+            enable_spotify_lyrics: true,
+            enable_spotify_canvas: true,
+            allow_online_canvas: true,
+            spotify_canvas_consent_version: vnotch_core::settings::SPOTIFY_CANVAS_CONSENT_VERSION,
+            enable_you_tube_subtitles: true,
+            allow_online_subtitles: true,
+            ..Default::default()
+        };
+        let mut state = Lyrics::default();
+        let mut song = MediaSnapshot {
+            media_source: "YouTube Music".into(),
+            ..track()
+        };
+        state.configure(&settings, true);
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        song.youtube_video_id = "abcdefghijk".into();
+        state.expanded = true;
+        assert_eq!(state.source(&song), Some(Source::Lyrics));
+        assert!(state.policy.canvas);
+        state.write_lyrics_request(&song, &song.youtube_video_id)?;
+        let lyrics: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
+        assert_eq!(lyrics["youtubeVideoId"], song.youtube_video_id);
+        state.serialize_canvas_request(&song)?;
+        let canvas: serde_json::Value = serde_json::from_slice(&state.request_buf)?;
+        assert_eq!(canvas["durationMs"], 60_000);
+        song.media_source = "YouTube".into();
+        assert_eq!(state.source(&song), Some(Source::Subtitles));
+        settings.enable_local_only_mode = true;
+        state.configure(&settings, true);
+        song.media_source = "YouTube Music".into();
+        assert_eq!(state.source(&song), None);
+        assert!(!state.policy.canvas);
+        Ok(())
+    }
+
+    #[test]
     fn tidal_preview_uses_full_song_lookup_and_keeps_clip_timing() -> Result<()> {
         let mut state = Lyrics::default();
         let mut song = MediaSnapshot {
@@ -953,10 +993,10 @@ impl Lyrics {
         if track.is_metadata_pending || track.track.trim().is_empty() {
             return None;
         }
-        if matches!(
-            MediaPlatform::parse(&track.media_source),
-            MediaPlatform::Spotify | MediaPlatform::Tidal
-        ) {
+        let platform = MediaPlatform::parse(&track.media_source);
+        if matches!(platform, MediaPlatform::Spotify | MediaPlatform::Tidal)
+            || (platform == MediaPlatform::YouTubeMusic && self.policy.lyrics.is_some())
+        {
             return (self.policy.lyrics.is_some()
                 && track.duration_ticks > 0
                 && (self.expanded || track.is_playing && !track.artist.trim().is_empty()))

@@ -78,7 +78,7 @@ impl SharedLookupContext {
             return Some(explicit.to_owned());
         }
         self.yt_video_id
-            .get_or_init(|| search_ytm_video_id(client, &self.req))
+            .get_or_init(|| search_ytm_video_id(client, self.meta()))
             .await
             .clone()
     }
@@ -602,8 +602,11 @@ async fn resolve_ytm_lyrics_browse_id(client: &Client, vid: &str) -> Option<Stri
     Some(browse_id)
 }
 
-async fn search_ytm_video_id(client: &Client, req: &LyricsFetchRequestJson) -> Option<String> {
-    let q = clean_query(&req.title, &req.artist, " ");
+pub(super) async fn search_ytm_video_id(
+    client: &Client,
+    meta: LyricsLookupMeta<'_>,
+) -> Option<String> {
+    let q = clean_query(meta.title, meta.artist, " ");
     let body = serde_json::json!({
         "query": q,
         "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
@@ -615,14 +618,8 @@ async fn search_ytm_video_id(client: &Client, req: &LyricsFetchRequestJson) -> O
         &body,
     )
     .await?;
-    extract_ytm_search_video_id(
-        &bytes,
-        LyricsLookupMeta {
-            title: &req.title,
-            artist: &req.artist,
-            duration_secs: req.duration_seconds,
-        },
-    )
+    extract_ytm_search_video_id(&bytes, meta)
+        .filter(|id| vnotch_core::media::youtube::is_valid_video_id(id))
 }
 
 fn ytm_web_remix_context() -> serde_json::Value {

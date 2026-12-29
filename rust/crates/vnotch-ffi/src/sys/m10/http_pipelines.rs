@@ -52,7 +52,7 @@ pub use super::spotify_canvas::{SpotifyCanvasFetchRequestJson, SpotifyCanvasHost
 use super::uia_winevent::VisibleWindowInfo;
 use super::uia_winevent::{BrowserTabAction, StaUiaWorker};
 #[cfg(all(windows, not(miri)))]
-use super::window_scan::{find_browser_url, matches_source_process, youtube_url_id};
+use super::window_scan::{find_browser_url, matches_source_process, youtube_video_link};
 #[cfg(all(windows, not(miri)))]
 use crate::events::EventQueue;
 
@@ -185,6 +185,7 @@ struct ReconcileState {
     last_url_title: String,
     last_url_artist: String,
     last_youtube_id: String,
+    last_url_is_music: bool,
     media_props_seq: u64,
 }
 
@@ -812,15 +813,26 @@ impl MediaEngineHost {
                 !rec.tidal_page.is_empty() && windows.iter().any(|w| w.title == rec.tidal_page)
             };
             let prev = self.snapshot.read();
-            if prev.session_key == winner.session_key
-                && ((prev.track == clean_title && prev.artist == clean_artist)
-                    || (same_page
-                        && is_tidal_preview_duration(prev.duration_ticks)
-                        && is_tidal_preview_duration(winner.duration_ticks)))
-                && MediaPlatform::parse(&prev.media_source) == MediaPlatform::Tidal
-            {
-                plat = MediaPlatform::Tidal;
+            if prev.session_key == winner.session_key {
+                let previous = MediaPlatform::parse(&prev.media_source);
+                if prev.track == clean_title
+                    && prev.artist == clean_artist
+                    && matches!(previous, MediaPlatform::Tidal | MediaPlatform::YouTubeMusic)
+                {
+                    plat = previous;
+                } else if previous == MediaPlatform::Tidal
+                    && same_page
+                    && is_tidal_preview_duration(prev.duration_ticks)
+                    && is_tidal_preview_duration(winner.duration_ticks)
+                {
+                    plat = MediaPlatform::Tidal;
+                }
             }
+        }
+        let (yt_id, music_url) =
+            self.resolve_youtube_video_id(winner, (plat, &clean_title), windows);
+        if music_url {
+            plat = MediaPlatform::YouTubeMusic;
         }
         let ad_ref = AdWinnerRef {
             raw: winner,
@@ -874,7 +886,6 @@ impl MediaEngineHost {
             now_ticks,
         );
         let is_pinned = self.update_pin_on_winner(winner, same_session_switch);
-        let yt_id = self.resolve_youtube_video_id(winner, (plat, &clean_title), windows);
         let is_pip = source_has_pip(&winner.source_app_id, windows);
         let mut snap = build_winner_snapshot(
             winner,
@@ -940,30 +951,35 @@ impl MediaEngineHost {
         winner: &SmtcRawSession,
         (plat, clean_title): (MediaPlatform, &str),
         windows: &[VisibleWindowInfo],
-    ) -> String {
-        if !matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser) {
-            return String::new();
+    ) -> (String, bool) {
+        if !plat.is_youtube() && plat != MediaPlatform::Browser {
+            return (String::new(), false);
         }
-        if let Some(id) = youtube_url_id(&winner.album).or_else(|| youtube_url_id(&winner.title)) {
-            return id;
+        if let Some(link) =
+            youtube_video_link(&winner.album).or_else(|| youtube_video_link(&winner.title))
+        {
+            return link;
         }
         if !self.browser_url_inspection_enabled() {
-            return String::new();
+            return (String::new(), false);
         }
         let artist = winner.artist.trim();
-        if let Some(id) =
-            self.reconcile
-                .lock()
-                .cached_video_id(&winner.session_key, clean_title, artist)
         {
-            return id.to_owned();
+            let rec = self.reconcile.lock();
+            if let Some(id) = rec.cached_video_id(&winner.session_key, clean_title, artist)
+                && (plat == MediaPlatform::Browser
+                    || rec.last_url_is_music == (plat == MediaPlatform::YouTubeMusic))
+            {
+                return (id.to_owned(), rec.last_url_is_music);
+            }
         }
-        let found = find_browser_url(windows, clean_title, youtube_url_id).unwrap_or_default();
+        let found = find_browser_url(windows, clean_title, youtube_video_link).unwrap_or_default();
         let mut rec = self.reconcile.lock();
         rec.last_url_key.clone_from(&winner.session_key);
         clean_title.clone_into(&mut rec.last_url_title);
         artist.clone_into(&mut rec.last_url_artist);
-        rec.last_youtube_id.clone_from(&found);
+        rec.last_youtube_id.clone_from(&found.0);
+        rec.last_url_is_music = found.1;
         found
     }
 
@@ -1201,10 +1217,14 @@ fn refine_winner_platform(
             cur_track: &title,
         };
         if let Some((win_plat, better)) = detect_from_window_title(&inp) {
-            if matches!(plat, MediaPlatform::Unknown | MediaPlatform::Browser) {
+            if matches!(plat, MediaPlatform::Unknown | MediaPlatform::Browser)
+                || (plat == MediaPlatform::YouTube && win_plat == MediaPlatform::YouTubeMusic)
+            {
                 plat = win_plat;
             }
-            if let Some(better_title) = better {
+            if plat != MediaPlatform::YouTubeMusic
+                && let Some(better_title) = better
+            {
                 title = better_title;
             }
             break;
@@ -1217,15 +1237,20 @@ fn refine_winner_platform(
     {
         plat = MediaPlatform::Tidal;
     }
+    if plat == MediaPlatform::YouTubeMusic {
+        for suffix in [" | YouTube Music", " - YouTube Music", " – YouTube Music"] {
+            if let Some(song) = title.strip_suffix(suffix) {
+                title.truncate(song.len());
+                break;
+            }
+        }
+    }
     (plat, title)
 }
 
 #[cfg(all(windows, not(miri)))]
 const fn can_platform_be_live(plat: MediaPlatform) -> bool {
-    matches!(
-        plat,
-        MediaPlatform::YouTube | MediaPlatform::Browser | MediaPlatform::Twitch
-    )
+    plat.is_youtube() || matches!(plat, MediaPlatform::Browser | MediaPlatform::Twitch)
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -1344,7 +1369,7 @@ fn score_with_state(
             && !is_generic_platform_name(artist_trimmed),
         is_spotify: plat == MediaPlatform::Spotify,
         is_music: plat == MediaPlatform::AppleMusic,
-        is_youtube: plat == MediaPlatform::YouTube,
+        is_youtube: plat.is_youtube(),
         is_browser: plat == MediaPlatform::Browser,
         is_os_current: s.is_os_current,
         dedicated_music_app_playing: dedicated_playing,
@@ -1476,7 +1501,7 @@ fn build_winner_snapshot(
         (bool, bool),
     ),
 ) -> MediaSnapshot {
-    let is_yt_or_browser = matches!(plat, MediaPlatform::YouTube | MediaPlatform::Browser);
+    let is_yt_or_browser = plat.is_youtube() || plat == MediaPlatform::Browser;
     let is_browser_session =
         is_browser_app(&winner.source_app_id) || plat == MediaPlatform::Browser;
     let playback_rate = normalize_playback_rate(winner.playback_rate, is_yt_or_browser);
@@ -1922,6 +1947,43 @@ mod tests {
         junk.title = "Advertisement".into();
         host.apply_winner_snapshot(&junk, &[], t0);
         assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t0), None);
+    }
+
+    #[test]
+    fn youtube_music_keeps_smtc_title_and_cover_when_switching_tabs() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let mut song = mk_raw("chrome.exe|1", 10, 270, 0);
+        song.source_app_id = "chrome.exe".into();
+        song.title = "Anh Chưa Thương Em Đến Vậy Đâu".into();
+        song.artist = "The Masked Singer".into();
+        song.has_thumbnail = true;
+        let page = VisibleWindowInfo {
+            title: format!(
+                "{} (cùng với Myra Trần) | YouTube Music - Helium",
+                song.title
+            ),
+            process_name: "chrome".into(),
+            ..Default::default()
+        };
+        let now = 638_700_000_000_000_000;
+        host.apply_winner_snapshot(&song, &[page], now);
+        {
+            let snap = host.snapshot.read();
+            assert_eq!(snap.media_source, "YouTube Music");
+            assert_eq!(snap.track, song.title);
+            assert!(snap.has_thumbnail);
+        }
+        host.apply_winner_snapshot(&song, &[], now + TICKS_PER_SECOND);
+        assert_eq!(host.snapshot.read().media_source, "YouTube Music");
+        song.title = "Another song".into();
+        host.apply_winner_snapshot(&song, &[], now + 2 * TICKS_PER_SECOND);
+        assert_eq!(host.snapshot.read().media_source, "Browser");
+        song.album = "https://music.youtube.com/watch?v=abcdefghijk".into();
+        host.apply_winner_snapshot(&song, &[], now + 3 * TICKS_PER_SECOND);
+        let snap = host.snapshot.read();
+        assert_eq!(snap.media_source, "YouTube Music");
+        assert_eq!(snap.youtube_video_id, "abcdefghijk");
+        Ok(())
     }
 
     #[test]

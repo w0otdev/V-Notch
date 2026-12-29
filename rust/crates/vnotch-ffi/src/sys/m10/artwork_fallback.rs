@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use reqwest::{Client, Url};
 use serde::Deserialize;
+use vnotch_core::lyrics::LyricsLookupMeta;
 use vnotch_core::media::heuristics::is_likely_soundcloud_placeholder_url;
 use vnotch_core::media::platform::MediaPlatform;
 use vnotch_core::media::soundcloud::{
@@ -15,6 +16,7 @@ use vnotch_core::media::youtube::{
     parse_youtube_payload_with_expected,
 };
 
+use super::lyrics_upstreams::search_ytm_video_id;
 use super::window_scan::{find_browser_url, matches_source_process, youtube_url_id};
 
 use super::http_shared::{MAX_TEXT_RESPONSE_BYTES, http_client, read_limited_bytes, runtime};
@@ -40,8 +42,8 @@ impl ArtworkResolveRequest {
         let key = self.youtube_api_key.trim();
         (self.enable_youtube_api
             && !key.is_empty()
-            && MediaPlatform::parse(&self.media_source) == MediaPlatform::YouTube)
-            .then_some(key)
+            && MediaPlatform::parse(&self.media_source).is_youtube())
+        .then_some(key)
     }
 }
 
@@ -73,10 +75,9 @@ pub(crate) fn resolve_fallback_url_blocking(
         windows = uia.scan_visible_windows();
         windows.retain(|w| matches_source_process(&req.source_app_id, &w.process_name));
     }
-    if matches!(
-        platform,
-        MediaPlatform::YouTube | MediaPlatform::Browser | MediaPlatform::Unknown
-    ) && let Some(id) = find_browser_url(&windows, title, youtube_url_id)
+    if (platform.is_youtube()
+        || matches!(platform, MediaPlatform::Browser | MediaPlatform::Unknown))
+        && let Some(id) = find_browser_url(&windows, title, youtube_url_id)
     {
         return thumbnail_url(&id);
     }
@@ -95,7 +96,17 @@ fn resolve_online_artwork(
     let Ok(client) = http_client() else {
         return String::new();
     };
-    if platform == MediaPlatform::YouTube {
+    if platform == MediaPlatform::YouTubeMusic && !req.artist.trim().is_empty() {
+        let meta = LyricsLookupMeta {
+            title,
+            artist: req.artist.trim(),
+            duration_secs: 0,
+        };
+        if let Some(id) = rt.block_on(search_ytm_video_id(client, meta)) {
+            return thumbnail_url(&id);
+        }
+    }
+    if platform.is_youtube() {
         return req
             .search_key()
             .and_then(|key| rt.block_on(search_youtube(client, title, &req.artist, key)))
@@ -238,6 +249,8 @@ mod tests {
         req.youtube_api_key = "fixture".into();
         assert!(req.search_key().is_none());
         req.enable_youtube_api = true;
+        assert_eq!(req.search_key(), Some("fixture"));
+        req.media_source = "YouTube Music".into();
         assert_eq!(req.search_key(), Some("fixture"));
         req.media_source = "SoundCloud".into();
         assert!(req.search_key().is_none());

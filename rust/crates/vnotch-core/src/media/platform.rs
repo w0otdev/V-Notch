@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::foundation::catalog_match::{clean_artist_span, normalize_for_loose_match};
+use crate::media::youtube::is_youtube_music_url;
 
 /// Known media playback platforms (preserving retired IDs 6 and 7 as `Unknown`).
 #[repr(i32)]
@@ -13,7 +14,7 @@ pub enum MediaPlatform {
     Unknown = 0,
     /// Spotify desktop or web player.
     Spotify = 1,
-    /// `YouTube` / `YouTube` Music.
+    /// `YouTube` video.
     YouTube = 2,
     /// `SoundCloud`.
     SoundCloud = 3,
@@ -41,6 +42,8 @@ pub enum MediaPlatform {
     Bilibili = 16,
     /// Vimeo.
     Vimeo = 17,
+    /// `YouTube Music` web and desktop players.
+    YouTubeMusic = 18,
 }
 
 impl MediaPlatform {
@@ -63,8 +66,15 @@ impl MediaPlatform {
             15 => Self::Bandcamp,
             16 => Self::Bilibili,
             17 => Self::Vimeo,
+            18 => Self::YouTubeMusic,
             _ => Self::Unknown,
         }
+    }
+
+    /// Both players use the same video IDs and thumbnail service.
+    #[must_use]
+    pub const fn is_youtube(self) -> bool {
+        matches!(self, Self::YouTube | Self::YouTubeMusic)
     }
 
     /// Returns `true` for web/browser video & audio streaming platforms with sparse SMTC position updates.
@@ -73,6 +83,7 @@ impl MediaPlatform {
         matches!(
             self,
             Self::YouTube
+                | Self::YouTubeMusic
                 | Self::SoundCloud
                 | Self::Browser
                 | Self::Instagram
@@ -91,6 +102,7 @@ impl MediaPlatform {
             Self::Unknown => "",
             Self::Spotify => "Spotify",
             Self::YouTube => "YouTube",
+            Self::YouTubeMusic => "YouTube Music",
             Self::SoundCloud => "SoundCloud",
             Self::AppleMusic => "Apple Music",
             Self::Browser => "Browser",
@@ -107,9 +119,11 @@ impl MediaPlatform {
         }
     }
 
-    const PARSE_PLATFORM_TABLE: [(&'static str, Self); 16] = [
+    const PARSE_PLATFORM_TABLE: [(&'static str, Self); 18] = [
         ("spotify", Self::Spotify),
         ("youtube", Self::YouTube),
+        ("youtube music", Self::YouTubeMusic),
+        ("youtubemusic", Self::YouTubeMusic),
         ("soundcloud", Self::SoundCloud),
         ("apple music", Self::AppleMusic),
         ("browser", Self::Browser),
@@ -189,7 +203,8 @@ const KNOWN_BROWSER_PROCESSES: [&str; 21] = [
     "browser",
 ];
 
-const TITLE_SEPARATORS: [&str; 49] = [
+const TITLE_SEPARATORS: [&str; 50] = [
+    " | YouTube Music",
     " - YouTube",
     " \u{2013} YouTube",
     " | Listen online for free on SoundCloud",
@@ -353,7 +368,9 @@ pub fn detect_from_app_id(app_id: &str) -> MediaPlatform {
     if app_id.is_empty() {
         return MediaPlatform::Unknown;
     }
-    if contains_icase(app_id, "Spotify") {
+    if is_youtube_music_app(app_id) {
+        MediaPlatform::YouTubeMusic
+    } else if contains_icase(app_id, "Spotify") {
         MediaPlatform::Spotify
     } else if contains_icase(app_id, "Discord") || contains_icase(app_id, "Vesktop") {
         MediaPlatform::Discord
@@ -366,6 +383,17 @@ pub fn detect_from_app_id(app_id: &str) -> MediaPlatform {
     } else {
         MediaPlatform::Unknown
     }
+}
+
+fn is_youtube_music_app(app_id: &str) -> bool {
+    [
+        "YouTube Music",
+        "YouTubeMusic",
+        "youtube-music",
+        "music.youtube.com",
+    ]
+    .iter()
+    .any(|name| contains_icase(app_id, name))
 }
 
 /// Result of `MediaSourceClassifier::classify_app_id`.
@@ -398,6 +426,13 @@ pub fn classify_app_id(app_id: &str) -> AppIdClassification {
             platform: MediaPlatform::Unknown,
             is_spotify_playing: false,
             set_running: false,
+        };
+    }
+    if is_youtube_music_app(app_id) {
+        return AppIdClassification {
+            platform: MediaPlatform::YouTubeMusic,
+            is_spotify_playing: false,
+            set_running: true,
         };
     }
     if let Some((_, plat)) = APP_ID_PLATFORM_TABLE
@@ -450,7 +485,25 @@ pub fn detect_platform_from_metadata(title: &str, artist: &str, album: &str) -> 
     .map_or(MediaPlatform::Unknown, |(_, plat)| plat)
 }
 
+fn is_youtube_music_caption(lower: &str) -> bool {
+    [" | youtube music", " - youtube music", " – youtube music"]
+        .iter()
+        .any(|marker| {
+            lower.rsplit_once(*marker).is_some_and(|(_, suffix)| {
+                suffix.is_empty() || suffix.starts_with(" - ") || suffix.starts_with(" – ")
+            })
+        })
+}
+
 fn detect_primary_meta_platform(t: &str, a: &str, al: &str) -> Option<MediaPlatform> {
+    if is_youtube_music_caption(t)
+        || [t, a, al].iter().any(|field| {
+            *field == "youtube music"
+                || (field.contains("music.youtube.com") && is_youtube_music_url(field))
+        })
+    {
+        return Some(MediaPlatform::YouTubeMusic);
+    }
     if matches_meta_token(t, a, al, "youtube")
         || t.ends_with("- youtube")
         || t.ends_with("\u{2013} youtube")
@@ -1032,6 +1085,10 @@ pub fn detect_from_window_title(
 }
 
 fn classify_window_platform_lower(win_lower: &str) -> (MediaPlatform, Option<&'static str>) {
+    // The web player adds localized guest credits to the caption. SMTC has the song title.
+    if is_youtube_music_caption(win_lower) || is_youtube_music_url(win_lower) {
+        return (MediaPlatform::YouTubeMusic, None);
+    }
     if win_lower.contains("youtube")
         && !win_lower.starts_with("youtube -")
         && win_lower != "youtube"
@@ -1063,6 +1120,42 @@ fn classify_window_platform_lower(win_lower: &str) -> (MediaPlatform, Option<&'s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_music_is_distinct_from_youtube_video() {
+        let music = MediaPlatform::YouTubeMusic;
+        assert_eq!(MediaPlatform::from_raw(music as i32), music);
+        assert_eq!(MediaPlatform::parse(music.to_display_string()), music);
+        assert!(music.uses_web_timeline());
+        for app in [
+            "YouTube Music.exe",
+            "YouTubeMusic",
+            "com.github.th-ch.youtube-music",
+        ] {
+            assert_eq!(classify_app_id(app).platform, music);
+            assert_eq!(detect_from_app_id(app), music);
+        }
+        assert_eq!(
+            detect_platform_from_metadata(
+                "Song",
+                "Artist",
+                "https://music.youtube.com/watch?v=abcdefghijk"
+            ),
+            music
+        );
+        assert_eq!(
+            detect_platform_from_metadata("Song", "Artist", "YouTube"),
+            MediaPlatform::YouTube
+        );
+        assert_eq!(
+            classify_window_platform_lower("song - youtube music - chrome").0,
+            music
+        );
+        assert_eq!(
+            classify_window_platform_lower("youtube music review - youtube").0,
+            MediaPlatform::YouTube
+        );
+    }
 
     #[test]
     fn platform_classification_and_title_extraction_match_expected() {

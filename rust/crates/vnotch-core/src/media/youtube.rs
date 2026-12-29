@@ -203,22 +203,32 @@ fn extract_youtube_host_from_authority(authority: &str) -> Option<String> {
     Some(lower)
 }
 
-fn has_youtube_host(input: &str) -> bool {
+fn youtube_url_host(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.contains(['\\', '\0']) || trimmed.chars().any(char::is_control)
     {
-        return false;
+        return None;
     }
     let address = if let Some((scheme, rest)) = trimmed.split_once("://") {
         if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-            return false;
+            return None;
         }
         rest
     } else {
         trimmed
     };
     let authority = address.split(['/', '?', '#']).next().unwrap_or("");
-    let Some(lower) = extract_youtube_host_from_authority(authority) else {
+    extract_youtube_host_from_authority(authority)
+}
+
+/// Matches the exact music host, including scheme-less browser addresses.
+#[must_use]
+pub fn is_youtube_music_url(input: &str) -> bool {
+    youtube_url_host(input).as_deref() == Some("music.youtube.com")
+}
+
+fn has_youtube_host(input: &str) -> bool {
+    let Some(lower) = youtube_url_host(input) else {
         return false;
     };
     ["youtube.com", "youtube-nocookie.com", "youtu.be"]

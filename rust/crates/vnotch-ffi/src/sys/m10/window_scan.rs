@@ -2,7 +2,7 @@
 
 use vnotch_core::media::heuristics::is_track_compatible_with_window_title;
 use vnotch_core::media::session::extract_process_name_candidates;
-use vnotch_core::media::youtube::extract_youtube_video_id_with_mode;
+use vnotch_core::media::youtube::{extract_youtube_video_id_with_mode, is_youtube_music_url};
 
 pub(super) fn matches_source_process(source: &str, process: &str) -> bool {
     !process.is_empty()
@@ -15,11 +15,15 @@ pub(super) fn youtube_url_id(url: &str) -> Option<String> {
     extract_youtube_video_id_with_mode(url, 3)
 }
 
-pub(super) fn find_browser_url(
+pub(super) fn youtube_video_link(url: &str) -> Option<(String, bool)> {
+    youtube_url_id(url).map(|id| (id, is_youtube_music_url(url)))
+}
+
+pub(super) fn find_browser_url<T: PartialEq>(
     windows: &[super::VisibleWindowInfo],
     track: &str,
-    extract: fn(&str) -> Option<String>,
-) -> Option<String> {
+    extract: fn(&str) -> Option<T>,
+) -> Option<T> {
     let matches = windows
         .iter()
         .filter(|w| vnotch_core::media::platform::is_known_browser_process(&w.process_name))
@@ -31,7 +35,7 @@ pub(super) fn find_browser_url(
     unique_url(matches)
 }
 
-fn unique_url(mut matches: impl Iterator<Item = String>) -> Option<String> {
+fn unique_url<T: PartialEq>(mut matches: impl Iterator<Item = T>) -> Option<T> {
     let candidate = matches.next()?;
     matches.all(|other| other == candidate).then_some(candidate)
 }
@@ -63,12 +67,12 @@ pub struct BrowserChromeResult {
 }
 
 impl BrowserChromeResult {
-    fn matching_urls(
+    fn matching_urls<T>(
         self,
         track: &str,
         window_title: &str,
-        extract: fn(&str) -> Option<String>,
-    ) -> impl Iterator<Item = String> {
+        extract: fn(&str) -> Option<T>,
+    ) -> impl Iterator<Item = T> {
         // The address belongs to the selected tab. Other tabs need their own title match.
         let address = is_track_compatible_with_window_title(track, window_title)
             .then(|| extract(&self.address))
@@ -322,6 +326,26 @@ mod tests {
     fn matches_the_source_executable_without_its_extension() {
         assert!(matches_source_process("chrome.exe", "chrome"));
         assert!(!matches_source_process("msedge.exe", "chrome"));
+    }
+
+    #[test]
+    fn matching_tab_preserves_the_youtube_music_host() {
+        let result = BrowserChromeResult {
+            address: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+            tabs: vec![BrowserTabUrl {
+                title: "Wanted | YouTube Music".into(),
+                url: "https://music.youtube.com/watch?v=bbbbbbbbbbb".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            unique_url(result.matching_urls("Wanted", "Other", youtube_video_link)),
+            Some(("bbbbbbbbbbb".into(), true))
+        );
+        assert!(
+            youtube_video_link("https://music.youtube.com.example/watch?v=aaaaaaaaaaa").is_none()
+        );
     }
 
     #[test]

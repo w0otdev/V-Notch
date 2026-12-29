@@ -1234,7 +1234,7 @@ impl View {
         let track = &player.snapshot;
         if matches!(
             MediaPlatform::parse(&track.artist),
-            MediaPlatform::YouTube | MediaPlatform::Browser
+            MediaPlatform::YouTube | MediaPlatform::YouTubeMusic | MediaPlatform::Browser
         ) {
             ""
         } else {

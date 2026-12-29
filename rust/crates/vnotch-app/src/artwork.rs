@@ -42,6 +42,38 @@ mod tests {
     }
 
     #[test]
+    fn youtube_music_uses_embedded_art_and_passes_video_id_to_online_fallback() -> Result<()> {
+        let mut art = Artwork::default();
+        let track = MediaSnapshot {
+            media_source: "YouTube Music".into(),
+            youtube_video_id: "abcdefghijk".into(),
+            ..song("Song")
+        };
+        let mut settings = NotchSettings {
+            enable_local_only_mode: true,
+            enable_online_artwork_lookup: true,
+            ..Default::default()
+        };
+        art.configure(&settings, true, &track);
+        let local = art.changed(&MediaSnapshot::default(), &track).unwrap();
+        assert!(local.local && local.fallback.is_none());
+        let image = RgbaImage::new(128, 128);
+        assert_eq!(crop_bounds(&image, &local)?, None);
+        settings.enable_local_only_mode = false;
+        let missing = MediaSnapshot {
+            has_thumbnail: false,
+            ..track
+        };
+        let remote = art.configure(&settings, true, &missing).unwrap();
+        assert!(!remote.local);
+        let request: serde_json::Value =
+            serde_json::from_slice(remote.fallback.as_deref().unwrap())?;
+        assert_eq!(request["youtubeVideoId"], "abcdefghijk");
+        assert_eq!(request["mediaSource"], "YouTube Music");
+        Ok(())
+    }
+
+    #[test]
     fn missing_thumbnail_respects_permission_and_revocation() {
         let mut cover = Artwork::default();
         let mut track = song("track");
@@ -1267,7 +1299,7 @@ impl Artwork {
             let key = policy
                 .youtube_api_key
                 .as_deref()
-                .filter(|_| request.platform == MediaPlatform::YouTube);
+                .filter(|_| request.platform.is_youtube());
             serde_json::json!({
                 "track": new.track, "artist": new.artist, "sourceAppId": new.source_app_id,
                 "youtubeVideoId": new.youtube_video_id, "mediaSource": new.media_source,
@@ -1997,6 +2029,7 @@ fn crop_bounds(source: &RgbaImage, request: &Request) -> Result<Option<(i32, i32
     let height = i32::try_from(source.height())?;
     let input = ArtworkBoundsInput::unscaled(source, width, height, width * 4);
     let bounds = match request.platform {
+        MediaPlatform::YouTubeMusic if width == height => None,
         MediaPlatform::Spotify => detect_spotify_smtc_cover_bounds(input)?
             .map(|content| (content.x, content.y, content.width, content.height)),
         MediaPlatform::AppleMusic
@@ -2030,6 +2063,7 @@ fn square_bounds(
     let square = compute_square_crop_metrics(width, height);
     // A topic thumbnail or a framed album cover is deliberately centered.
     if inset.is_none()
+        && request.platform != MediaPlatform::YouTubeMusic
         && !request.topic
         && let Some(engine) = &request.smart
     {
