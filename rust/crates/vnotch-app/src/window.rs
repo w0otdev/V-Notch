@@ -218,7 +218,7 @@ fn allow_wheel_page_flip(
         }
         WheelScrollOwner::Tray { category_width } => {
             matches!(view.tray.overlay, crate::tray::Overlay::None)
-                && (y < 70.0 || !view.tray.can_scroll_at(y, delta, category_width))
+                && (y < 38.0 || !view.tray.can_scroll_at(y, delta, category_width))
         }
     }
 }
@@ -1611,9 +1611,11 @@ mod tests {
         for (view, y, owner, expected) in [
             (&notch, 20.0, WheelScrollOwner::Mixer, true),
             (&notch, 60.0, WheelScrollOwner::Mixer, false),
-            (&notch, 56.0, tray, true),
+            (&notch, 20.0, tray, true),
+            (&notch, 56.0, tray, false),
             (&notch, 110.0, tray, false),
-            (&island, 74.0, tray, true),
+            (&island, 28.0, tray, true),
+            (&island, 74.0, tray, false),
             (&island, 82.0, tray, false),
         ] {
             assert_eq!(flip(view, y, owner, -120), expected);
@@ -1625,6 +1627,8 @@ mod tests {
         assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, -120));
         assert!(!flip(&notch, 60.0, WheelScrollOwner::Mixer, 120));
         notch.tray.set_motion_mode(true);
+        notch.tray.scroll_clamped((56.0, 150.0), 1500.0, 1000.0);
+        assert!(!flip(&notch, 56.0, tray, 120));
         notch.tray.scroll_clamped((110.0, 5000.0), 0.0, 1000.0);
         assert!(flip(&notch, 110.0, tray, -120));
         assert!(!flip(&notch, 110.0, tray, 120));
