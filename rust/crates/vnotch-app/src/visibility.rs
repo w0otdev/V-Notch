@@ -810,8 +810,7 @@ impl Clicks {
                 forward(x, y);
             }
         }
-        if Self::dismissal_blocked(view, locked)
-        {
+        if Self::dismissal_blocked(view, locked) {
             return false;
         }
         // Raw input can arrive after the press that opened the shell. Compare

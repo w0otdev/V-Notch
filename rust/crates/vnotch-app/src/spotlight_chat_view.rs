@@ -1566,7 +1566,12 @@ pub fn extract_selection(model: &Model) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-fn draw_background(surface: &mut Canvas<'_>, rect: [f64; 4], style: Style, (focused, glass): (bool, bool)) {
+fn draw_background(
+    surface: &mut Canvas<'_>,
+    rect: [f64; 4],
+    style: Style,
+    (focused, glass): (bool, bool),
+) {
     use Style::{History, Paging, Prompt};
     let [x, y, width, height] = rect;
     if glass && focused {
@@ -2480,7 +2485,11 @@ impl ChatFrame<'_> {
     }
 
     fn nav_selected(&self, slot: usize) -> bool {
-        let style = if slot == 0 { Style::Status } else { Style::Prompt };
+        let style = if slot == 0 {
+            Style::Status
+        } else {
+            Style::Prompt
+        };
         self.model.panel.iter().any(|entry| entry.style == style)
     }
 
@@ -2497,13 +2506,14 @@ impl ChatFrame<'_> {
         );
         let rect = [if slot == 0 { 613. } else { 656. }, 87., 36., 32.];
         let selected = self.nav_selected(slot);
+        let glass = model.liquid_glass();
         let old = surface.target.opacity;
         if selected {
-            surface.control_fill(rect, 8., (tint(SURFACE, accent, 30. / 255.), self.model.liquid_glass()));
+            surface.control_fill(rect, 8., (tint(SURFACE, accent, 30. / 255.), glass));
         }
         if h > 0.001 || p > 0.001 {
             surface.target.opacity = old * h.max(p);
-            surface.control_fill(rect, 8., (tint(FOCUS, PRESSED, p), self.model.liquid_glass()));
+            surface.control_fill(rect, 8., (tint(FOCUS, PRESSED, p), glass));
             surface.target.opacity = old;
             draw_rim(surface, rect, 8., ([255; 3], 0.45 * h.max(p)));
         }
@@ -2531,10 +2541,22 @@ impl ChatFrame<'_> {
         let model = self.model;
         let entry = &model.panel[index];
         if !model.chat_motion.nav_initialized {
-            draw_background(surface, entry.rect, entry.style, (index == model.index, self.model.liquid_glass()));
+            draw_background(
+                surface,
+                entry.rect,
+                entry.style,
+                (index == model.index, self.model.liquid_glass()),
+            );
             if model.hover == Some(index) {
                 let down = model.chat_press.as_ref().is_some_and(|(i, _)| *i == index);
-                surface.control_fill(entry.rect, 8., (if down { PRESSED } else { FOCUS }, self.model.liquid_glass()));
+                surface.control_fill(
+                    entry.rect,
+                    8.,
+                    (
+                        if down { PRESSED } else { FOCUS },
+                        self.model.liquid_glass(),
+                    ),
+                );
             }
             return self.content(surface, icons, (entry, entry.rect));
         }
@@ -2601,7 +2623,12 @@ impl ChatFrame<'_> {
 
     fn draw_history_focus(&self, surface: &mut Canvas<'_>, entry: &Entry, rect: [f64; 4]) {
         if self.model.chat_motion.history_hover.alpha.value(self.now) <= 0.001 {
-            draw_background(surface, rect, entry.style, (true, self.model.liquid_glass()));
+            draw_background(
+                surface,
+                rect,
+                entry.style,
+                (true, self.model.liquid_glass()),
+            );
         } else {
             draw_rim(surface, rect, 10., (SECONDARY, 1.5));
         }
@@ -2699,7 +2726,12 @@ impl ChatFrame<'_> {
             (0., 0.)
         };
         let draw_rect = scale_rect(rect, 1. - 0.045 * p);
-        draw_background(surface, draw_rect, entry.style, (focused, self.model.liquid_glass()));
+        draw_background(
+            surface,
+            draw_rect,
+            entry.style,
+            (focused, self.model.liquid_glass()),
+        );
         if h > 0.001 || p > 0.001 {
             let radius = if matches!(entry.style, Style::Paging(_)) {
                 10.
@@ -2708,7 +2740,11 @@ impl ChatFrame<'_> {
             };
             let old = surface.target.opacity;
             surface.target.opacity = old * h.max(p);
-            surface.control_fill(draw_rect, radius, (tint(FOCUS, PRESSED, p), self.model.liquid_glass()));
+            surface.control_fill(
+                draw_rect,
+                radius,
+                (tint(FOCUS, PRESSED, p), self.model.liquid_glass()),
+            );
             surface.target.opacity = old;
             draw_rim(surface, draw_rect, radius, ([255; 3], 0.45 * h.max(p)));
         }
@@ -2803,10 +2839,22 @@ impl ChatFrame<'_> {
             .iter()
             .any(|e| nav_slot(e.style) == Some(0));
         if has_history {
-            surface.control_fill([610., 84., 85., 38.], 11., (SURFACE, self.model.liquid_glass()));
-            surface.control_fill([652., 95., 1., 16.], 0., ([0x45, 0x49, 0x52], self.model.liquid_glass()));
+            surface.control_fill(
+                [610., 84., 85., 38.],
+                11.,
+                (SURFACE, self.model.liquid_glass()),
+            );
+            surface.control_fill(
+                [652., 95., 1., 16.],
+                0.,
+                ([0x45, 0x49, 0x52], self.model.liquid_glass()),
+            );
         } else {
-            surface.control_fill([653., 84., 42., 38.], 11., (SURFACE, self.model.liquid_glass()));
+            surface.control_fill(
+                [653., 84., 42., 38.],
+                11.,
+                (SURFACE, self.model.liquid_glass()),
+            );
         }
     }
 
@@ -2820,9 +2868,17 @@ impl ChatFrame<'_> {
             .find(|e| e.style == Style::Prompt)
         {
             let bottom = last.rect[1] + last.rect[3] + 4. + 18.;
-            surface.control_fill([25., 138., 670., bottom - 138.], 12., (SURFACE, self.model.liquid_glass()));
+            surface.control_fill(
+                [25., 138., 670., bottom - 138.],
+                12.,
+                (SURFACE, self.model.liquid_glass()),
+            );
             if !self.model.chat_motion.nav_initialized {
-                surface.control_fill([656., 87., 36., 32.], 8., (FOCUS, self.model.liquid_glass()));
+                surface.control_fill(
+                    [656., 87., 36., 32.],
+                    8.,
+                    (FOCUS, self.model.liquid_glass()),
+                );
                 surface.fill([663., 114., 22., 2.], 1., SECONDARY);
             }
             brand(surface, self.model.brand, (55., 171.), 24.)?;
@@ -2842,7 +2898,12 @@ impl ChatFrame<'_> {
         (surface.target.clip.top < surface.target.clip.bottom).then_some(bottom)
     }
 
-    fn draw_history_card(surface: &mut Canvas<'_>, rect: [f64; 4], current: bool, (accent, glass): (Color, bool)) {
+    fn draw_history_card(
+        surface: &mut Canvas<'_>,
+        rect: [f64; 4],
+        current: bool,
+        (accent, glass): (Color, bool),
+    ) {
         if current {
             let [x, y, w, h] = rect;
             if glass {
@@ -2867,7 +2928,14 @@ impl ChatFrame<'_> {
         let rect = [25., y, 612., glide.height.value(self.now)];
         let old = surface.target.opacity;
         surface.target.opacity = old * alpha;
-        surface.control_fill(rect, 10., (tint(FOCUS, PRESSED, glide.pressed.value(self.now)), self.model.liquid_glass()));
+        surface.control_fill(
+            rect,
+            10.,
+            (
+                tint(FOCUS, PRESSED, glide.pressed.value(self.now)),
+                self.model.liquid_glass(),
+            ),
+        );
         surface.target.opacity = old;
         draw_rim(surface, rect, 10., ([255; 3], 0.45 * alpha));
     }
@@ -2894,7 +2962,12 @@ impl ChatFrame<'_> {
             if let Style::History(_, current) = entry.style {
                 let rect = entry.position(model.scroll);
                 if rect[1] + rect[3] >= top && rect[1] < bottom {
-                    Self::draw_history_card(surface, rect, current, (accent, self.model.liquid_glass()));
+                    Self::draw_history_card(
+                        surface,
+                        rect,
+                        current,
+                        (accent, self.model.liquid_glass()),
+                    );
                 }
             }
         }

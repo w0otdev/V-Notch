@@ -1149,11 +1149,21 @@ fn presentation(row: &SpotlightSearchItem) -> SpotlightPresentation {
         },
     )
 }
-fn draw_badge(c: &mut Canvas<'_>, text: &str, (right, cy): (f64, f64), (size, color, glass): (f32, Color, bool)) -> Result<f64> {
+fn draw_badge(
+    c: &mut Canvas<'_>,
+    text: &str,
+    (right, cy): (f64, f64),
+    (size, color, glass): (f32, Color, bool),
+) -> Result<f64> {
     draw_badge_state(c, text, (right, cy), (size, color, 0., 0., glass))
 }
 
-fn draw_badge_state(canvas: &mut Canvas<'_>, text: &str, (right, cy): (f64, f64), (size, color, hover, press, glass): (f32, Color, f64, f64, bool)) -> Result<f64> {
+fn draw_badge_state(
+    canvas: &mut Canvas<'_>,
+    text: &str,
+    (right, cy): (f64, f64),
+    (size, color, hover, press, glass): (f32, Color, f64, f64, bool),
+) -> Result<f64> {
     let width = canvas.font.label(text, size)?.advance / canvas.target.scale + 20.;
     let height = 9. + f64::from(size) * 1.2;
     let rect = scale_rect(
@@ -1200,7 +1210,12 @@ impl Frame<'_> {
             self.row_with_query(item, &snap.published, y)?;
             if index < 9 {
                 let text = format!("Ctrl+{}", index + 1);
-                draw_badge(&mut self.surface, &text, (row_width - 6., y), (10., [153; 3], self.model.liquid_glass()))?;
+                draw_badge(
+                    &mut self.surface,
+                    &text,
+                    (row_width - 6., y),
+                    (10., [153; 3], self.model.liquid_glass()),
+                )?;
             }
         }
         Ok(())
@@ -1231,7 +1246,12 @@ impl Frame<'_> {
             self.row_with_query(item, &search.published, y)?;
             if index < 9 {
                 let text = format!("Ctrl+{}", index + 1);
-                draw_badge(&mut self.surface, &text, (row_width - 6., y), (10., [153; 3], self.model.liquid_glass()))?;
+                draw_badge(
+                    &mut self.surface,
+                    &text,
+                    (row_width - 6., y),
+                    (10., [153; 3], self.model.liquid_glass()),
+                )?;
             }
         }
         Ok(())
@@ -1563,7 +1583,11 @@ impl Frame<'_> {
             surface.menu_text(&sub, (91., 103., 550.), (11., [153; 3]))?;
         }
         surface.label("← Esc", (686., 94.), (11., [153; 3]))?;
-        surface.control_fill([15., 118., 690., 1.], 0., ([20; 3], self.model.liquid_glass()));
+        surface.control_fill(
+            [15., 118., 690., 1.],
+            0.,
+            ([20; 3], self.model.liquid_glass()),
+        );
         Ok(())
     }
 

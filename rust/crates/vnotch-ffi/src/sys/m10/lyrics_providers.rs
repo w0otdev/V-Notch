@@ -10,11 +10,14 @@ use serde::Deserialize;
 use vnotch_core::VnCoreError;
 use vnotch_core::foundation::catalog_match::spotify_extract_track_id;
 use vnotch_core::lyrics::{
-    BoundedLruCache, LyricFormatKind, LyricsRaceArbiter, LyricsSyncTier, ParsedLyricLine,
-    ParsedLyrics, classify_sync_tier, normalize_provider_order, parse_lyrics, parse_provider_order,
+    BoundedLruCache, LyricFormatKind, LyricsProvider, LyricsRaceArbiter, LyricsSyncTier,
+    ParsedLyricLine, ParsedLyrics, classify_sync_tier, normalize_provider_order, parse_lyrics,
+    parse_provider_order,
 };
+use vnotch_core::media::platform::MediaPlatform;
+use vnotch_core::media::progress::TICKS_PER_SECOND;
 use vnotch_core::media::youtube::{
-    YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url,
+    YoutubeParseKind, YoutubeSubtitleTrack, is_allowed_caption_base_url, is_valid_video_id,
     order_subtitle_tracks_with_priority, parse_youtube_payload,
 };
 
@@ -325,7 +328,7 @@ impl LyricsSessionHost {
         key: LyricsCacheKey,
         req: LyricsFetchRequestJson,
     ) {
-        let order: Vec<u8> = parse_provider_order(
+        let mut order: Vec<u8> = parse_provider_order(
             (!req.provider_order.is_empty()).then_some(req.provider_order.as_str()),
         )
         .into_iter()
@@ -338,7 +341,35 @@ impl LyricsSessionHost {
             key.spotify_track_id.clone(),
             sub_cfg,
         ));
-        let resolved = run_parallel_lyrics_race(&self, &key, &order, &ctx).await;
+        let captions = LyricsProvider::YouTubeCaptions as u8;
+        let resolved = if MediaPlatform::parse(&key.media_source) == MediaPlatform::YouTubeMusic
+            && is_valid_video_id(&key.youtube_video_id)
+            && let Some(rank) = order.iter().position(|&id| id == captions)
+        {
+            // Keep the exact video's timing available even when a word-synced provider wins early.
+            order.remove(rank);
+            let (song, video) = tokio::join!(
+                run_parallel_lyrics_race(&self, &key, &order, &ctx),
+                tokio::time::timeout(
+                    TIMEOUT_YT_SUBTITLES,
+                    try_fetch_from_provider(captions, &ctx)
+                )
+            );
+            match (song, video) {
+                (None | Some((LyricsSyncTier::Plain, _)), Ok(ProviderOutcome::Hit(hit))) => {
+                    Some(hit.entry)
+                }
+                (Some((_, mut entry)), Ok(ProviderOutcome::Hit(hit))) => {
+                    align_music_video(&mut entry.lyrics, &hit.entry.lyrics);
+                    Some(entry)
+                }
+                (result, _) => result.map(|(_, entry)| entry),
+            }
+        } else {
+            run_parallel_lyrics_race(&self, &key, &order, &ctx)
+                .await
+                .map(|(_, entry)| entry)
+        };
         if let Some(ref hit) = resolved {
             self.cache.lock().insert(key.clone(), hit.clone());
         }
@@ -519,12 +550,59 @@ impl<'a> ParallelRaceCoordinator<'a> {
     }
 }
 
+fn unique_cues(lyrics: &ParsedLyrics) -> HashMap<String, Option<i64>> {
+    let mut cues = HashMap::new();
+    for line in &lyrics.lines {
+        let text: String = lyrics
+            .line_text(line)
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        // Repeated chorus lines cannot identify a specific point in the video.
+        if text.chars().count() >= 6 {
+            cues.entry(text)
+                .and_modify(|time| *time = None)
+                .or_insert(Some(line.start_ticks));
+        }
+    }
+    cues
+}
+
+fn align_music_video(song: &mut ParsedLyrics, captions: &ParsedLyrics) {
+    let video = unique_cues(captions);
+    let mut offsets: Vec<_> = unique_cues(song)
+        .into_iter()
+        .filter_map(|(text, start)| video.get(&text)?.as_ref()?.checked_sub(start?))
+        .collect();
+    if offsets.len() < 3 {
+        return;
+    }
+    offsets.sort_unstable();
+    let delay = offsets[offsets.len() / 2];
+    // Require a consistent intro delay. An outro or a mid-song cut is not an intro.
+    if delay < TICKS_PER_SECOND
+        || offsets
+            .iter()
+            .any(|offset| offset.abs_diff(delay) > TICKS_PER_SECOND as u64)
+    {
+        return;
+    }
+    for line in &mut song.lines {
+        line.start_ticks = line.start_ticks.saturating_add(delay);
+    }
+    for word in &mut song.words {
+        word.start_ticks = word.start_ticks.saturating_add(delay);
+        word.end_ticks = word.end_ticks.saturating_add(delay);
+    }
+}
+
 async fn run_parallel_lyrics_race(
     host: &LyricsSessionHost,
     key: &LyricsCacheKey,
     order: &[u8],
     ctx: &Arc<SharedLookupContext>,
-) -> Option<LyricsCacheEntry> {
+) -> Option<(LyricsSyncTier, LyricsCacheEntry)> {
     if order.is_empty() {
         return None;
     }
@@ -548,7 +626,7 @@ async fn run_parallel_lyrics_race(
             break;
         }
     }
-    coord.arb.into_best().map(|(_, entry)| entry)
+    coord.arb.into_best()
 }
 
 async fn step_parallel_race(
@@ -765,6 +843,35 @@ mod tests {
             host.fetch_subtitles_async("test", false),
             Err(VnCoreError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn music_video_intro_shifts_lines_and_words_only_with_consistent_cues() {
+        let mut song = parse_lyrics(
+            b"[00:05.00]<00:05.00>First <00:05.50>phrase\n[00:10.00]Second phrase\n[00:16.00]Third phrase",
+            false,
+            LyricFormatKind::Lrc,
+        )
+        .unwrap();
+        let mut captions = parse_lyrics(
+            b"[00:01.00]Opening scene\n[00:17.00]FIRST phrase!\n[00:22.20]Second phrase\n[00:28.00]Third phrase",
+            false,
+            LyricFormatKind::Lrc,
+        )
+        .unwrap();
+        let original = song.clone();
+        align_music_video(&mut song, &captions);
+        assert_eq!(song.lines[0].start_ticks, 170_000_000);
+        assert_eq!(song.words[1].start_ticks, 175_000_000);
+        assert_eq!(
+            song.words[0].end_ticks,
+            original.words[0].end_ticks + 120_000_000
+        );
+
+        captions.lines[3].start_ticks += 80_000_000;
+        let mut inconsistent = original.clone();
+        align_music_video(&mut inconsistent, &captions);
+        assert_eq!(inconsistent, original);
     }
 
     fn test_race_request() -> LyricsFetchRequestJson {

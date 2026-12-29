@@ -7179,19 +7179,19 @@ impl Preview {
 
     fn deferred_startup_event(&mut self, msg: &MSG) -> Result<Option<bool>> {
         if let Some(stage) = self.deferred_startup.expected_stage(msg.wParam) {
-                let settings = self.view.settings.clone_clean();
-                self.run_deferred_stage(stage, &settings)?;
-                match DeferredStartup::next_after(stage) {
-                    DeferredStartup::Stage(next) => {
-                        self.schedule_deferred_stage(next)?;
-                        return Ok(Some(self.deferred_startup == DeferredStartup::Ready));
-                    }
-                    DeferredStartup::Ready => {
-                        self.deferred_startup = DeferredStartup::Ready;
-                        return Ok(Some(true));
-                    }
+            let settings = self.view.settings.clone_clean();
+            self.run_deferred_stage(stage, &settings)?;
+            match DeferredStartup::next_after(stage) {
+                DeferredStartup::Stage(next) => {
+                    self.schedule_deferred_stage(next)?;
+                    return Ok(Some(self.deferred_startup == DeferredStartup::Ready));
+                }
+                DeferredStartup::Ready => {
+                    self.deferred_startup = DeferredStartup::Ready;
+                    return Ok(Some(true));
                 }
             }
+        }
         Ok(Some(false))
     }
 

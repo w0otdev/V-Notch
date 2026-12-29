@@ -1518,11 +1518,7 @@ fn paint_glass_span(line: &mut [[u8; 4]], span_sdf: f64, scale: f64, (shade, rim
         let dark = (span_outer * shade).clamp(0.0, 1.0);
         let ring = ((span_outer - span_inner).max(0.0) * rim).clamp(0.0, 1.0);
         if dark > 0.0 || ring > 0.0 {
-            paint_glass_box_interior(
-                line,
-                (1.0 - dark) * (1.0 - ring),
-                255.0 * ring,
-            );
+            paint_glass_box_interior(line, (1.0 - dark) * (1.0 - ring), 255.0 * ring);
         }
     }
 }
@@ -1547,7 +1543,12 @@ fn paint_glass_box_row(
     let stride = target.image.width() as usize;
     let (pixels, _) = target.image.as_mut().as_chunks_mut::<4>();
     let line = &mut pixels[row as usize * stride..][..stride];
-    paint_glass_span(&mut line[start as usize..end as usize], dy - r, scale, (shade, rim));
+    paint_glass_span(
+        &mut line[start as usize..end as usize],
+        dy - r,
+        scale,
+        (shade, rim),
+    );
     for col in (first..start).chain(end..last) {
         let sdf = rounded_sdf((f64::from(col) + 0.5, py), edges, r);
         let outer = (0.5 - sdf).clamp(0.0, 1.0);

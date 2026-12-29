@@ -5100,7 +5100,11 @@ impl Panel<'_> {
             } else {
                 [66; 3]
             };
-            self.canvas.control_fill([area[0], area[1] + drift_y, area[2], area[3]], 7.0, (fill, self.liquid_glass));
+            self.canvas.control_fill(
+                [area[0], area[1] + drift_y, area[2], area[3]],
+                7.0,
+                (fill, self.liquid_glass),
+            );
         }
         let pose = self.tray.control_pose(hit);
         let ink = menu_row_ink(hit, hovered, pose.hover);
