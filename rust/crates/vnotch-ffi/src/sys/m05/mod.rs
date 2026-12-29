@@ -152,26 +152,52 @@ pub fn acquire_m05_session_queue(session: i64) -> Arc<EventQueue<M05Event>> {
 }
 
 /// Updates the `PostMessageW` wake `HWND` (`0` disables wakeups) for `session`.
-pub fn set_m05_session_wake_hwnd(session: i64, hwnd: isize) {
+pub fn set_m05_session_wake_hwnd(session: i64, hwnd: isize) -> bool {
     if session <= 0 {
-        return;
+        return false;
     }
-    {
-        let mut hwnds = SESSION_WAKE_HWNDS.lock();
-        let map = hwnds.get_or_insert_with(HashMap::new);
-        if hwnd == 0 {
-            map.remove(&session);
-        } else {
-            map.insert(session, hwnd);
+    let queues = SESSION_EVENT_QUEUES.lock();
+    let mut hwnds = SESSION_WAKE_HWNDS.lock();
+    let map = hwnds.get_or_insert_with(HashMap::new);
+    if hwnd == 0 {
+        map.remove(&session);
+    } else {
+        // Legacy clients use small caller-defined IDs. Generational handles must
+        // still exist when registered under the same lock used for teardown.
+        if session > i64::from(u32::MAX) {
+            if crate::sys::app_session::AppSession::acquire(session).is_none()
+                && crate::events::acquire_shell_event_session(session).is_none()
+            {
+                return false;
+            }
+        } else if !map.contains_key(&session)
+            && map.keys().filter(|&&id| id <= i64::from(u32::MAX)).count() >= M05_SESSION_QUEUE_CAP
+        {
+            return false;
         }
+        map.insert(session, hwnd);
     }
-    let maybe_q = SESSION_EVENT_QUEUES
-        .lock()
+    if let Some(q) = queues
         .as_ref()
         .and_then(|m| m.get(&session))
-        .and_then(Weak::upgrade);
-    if let Some(q) = maybe_q {
+        .and_then(Weak::upgrade)
+    {
         q.set_target_hwnd(hwnd);
+    }
+    true
+}
+
+pub(crate) fn release_m05_session(session: i64) {
+    let mut queues = SESSION_EVENT_QUEUES.lock();
+    if let Some(map) = SESSION_WAKE_HWNDS.lock().as_mut() {
+        map.remove(&session);
+    }
+    if let Some(queue) = queues
+        .as_mut()
+        .and_then(|m| m.remove(&session))
+        .and_then(|q| q.upgrade())
+    {
+        queue.set_target_hwnd(0);
     }
 }
 

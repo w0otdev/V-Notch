@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "用简单的方式解释一件事",
   "spotlight.ai.providerError": "AI 服务商返回了错误。请重试，错误代码显示在下方。",
   "spotlight.ai.rateError": "已达到速率限制或配额上限。请检查 API 账户或稍后重试。",
+  "spotlight.ai.privateLimitError": "私密聊天已达上限，请开始新聊天。",
   "spotlight.ai.requestError": "请求无效。请检查模型设置或缩短对话。",
   "spotlight.ai.requestTimeout": "AI 请求超时。已收到的文本会保留，请重试。",
   "spotlight.ai.saveError": "无法在此设备上保存聊天记录。",

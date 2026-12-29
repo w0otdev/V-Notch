@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Wyjaśnij mi coś prostymi słowami",
   "spotlight.ai.providerError": "Dostawca AI zwrócił błąd. Spróbuj ponownie; kod błędu jest widoczny poniżej.",
   "spotlight.ai.rateError": "Osiągnięto limit szybkości lub zużycia. Sprawdź konto API lub spróbuj później.",
+  "spotlight.ai.privateLimitError": "Osiągnięto limit prywatnego czatu. Rozpocznij nowy czat.",
   "spotlight.ai.requestError": "Nieprawidłowe żądanie. Sprawdź ustawienia modelu lub skróć rozmowę.",
   "spotlight.ai.requestTimeout": "Upłynął czas oczekiwania na odpowiedź AI. Odebrany tekst zachowano; spróbuj ponownie.",
   "spotlight.ai.saveError": "Nie udało się zapisać historii czatu na tym urządzeniu.",

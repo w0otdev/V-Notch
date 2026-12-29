@@ -3,7 +3,7 @@ use crate::Result;
 use crate::motion::{exponential, mix, progress};
 use std::sync::Arc;
 use vnotch_core::lyrics::{ParsedLyrics, find_active_lyric_index};
-use vnotch_core::media::platform::MediaPlatform;
+use vnotch_core::media::platform::{MediaPlatform, is_tidal_preview_duration};
 use vnotch_core::media::progress::{TICKS_PER_MILLISECOND, TICKS_PER_SECOND};
 use vnotch_core::media::youtube::is_valid_video_id;
 use vnotch_core::settings::{NotchSettings, has_accepted_spotify_canvas_consent};
@@ -892,12 +892,8 @@ fn exp_in(t: f64, exponent: f64) -> f64 {
 }
 
 fn is_tidal_preview(track: &MediaSnapshot) -> bool {
-    // SMTC reports the clip length (e.g. 59.989 s) without a preview flag.
     MediaPlatform::parse(&track.media_source) == MediaPlatform::Tidal
-        && [30, 60].into_iter().any(|seconds| {
-            track.duration_ticks.abs_diff(seconds * TICKS_PER_SECOND)
-                <= TICKS_PER_SECOND.unsigned_abs()
-        })
+        && is_tidal_preview_duration(track.duration_ticks)
 }
 
 fn lookup_duration_ticks(track: &MediaSnapshot) -> i64 {

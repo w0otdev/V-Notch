@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Leg iets eenvoudig uit",
   "spotlight.ai.providerError": "De AI-aanbieder heeft een fout gemeld. Probeer het opnieuw; de foutcode staat hieronder.",
   "spotlight.ai.rateError": "Snelheidslimiet of quotum bereikt. Controleer je API-account of probeer het later opnieuw.",
+  "spotlight.ai.privateLimitError": "Limiet voor privéchat bereikt. Start een nieuwe chat.",
   "spotlight.ai.requestError": "Ongeldige aanvraag. Controleer de modelinstellingen of kort het gesprek in.",
   "spotlight.ai.requestTimeout": "De AI-aanvraag heeft de tijdslimiet overschreden. Ontvangen tekst blijft bewaard; probeer het opnieuw.",
   "spotlight.ai.saveError": "Kan de chatgeschiedenis niet op dit apparaat opslaan.",

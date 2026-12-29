@@ -2635,7 +2635,7 @@ impl SettingsView {
         self.hits
             .iter()
             .rev()
-            .find(|&&(_, action)| pred(action))
+            .find(|&&(rect, action)| rect[2] > 0.0 && rect[3] > 0.0 && pred(action))
             .copied()
     }
 

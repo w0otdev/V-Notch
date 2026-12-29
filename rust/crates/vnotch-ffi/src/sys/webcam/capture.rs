@@ -108,26 +108,67 @@ pub struct AcquiredFrame {
     pub last_hresult: i32,
 }
 
+// Permits follow the actual COM resources from open through final Close,
+// even if a toggle creates a replacement engine on another thread.
+static CAMERA_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+type CameraPermit = tokio::sync::SemaphorePermit<'static>;
+const CAMERA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+fn wait_camera_operation<T>(
+    operation: impl std::future::IntoFuture<Output = windows::core::Result<T>>,
+    cancel: impl FnOnce(),
+    timeout: std::time::Duration,
+    stopped: Option<tokio::sync::watch::Receiver<()>>,
+) -> windows::core::Result<T> {
+    use windows::Win32::Foundation::{E_ABORT, E_FAIL, ERROR_TIMEOUT};
+    if tokio::runtime::Handle::try_current().is_ok() {
+        cancel();
+        return Err(windows::core::Error::new(E_ABORT, "Nested camera wait"));
+    }
+    let Ok(runtime) = crate::sys::runtime::shared_tokio_runtime() else {
+        cancel();
+        return Err(windows::core::Error::new(
+            E_FAIL,
+            "Webcam runtime unavailable",
+        ));
+    };
+    runtime.block_on(async {
+        let stop = async move {
+            match stopped {
+                Some(mut signal) => { let _ = signal.changed().await; }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let error = tokio::select! {
+            biased;
+            () = stop => windows::core::Error::new(E_ABORT, "Camera stopped"),
+            result = tokio::time::timeout(timeout, operation) => match result {
+                Ok(value) => return value,
+                Err(_) => windows::core::Error::new(
+                    windows::core::HRESULT::from_win32(ERROR_TIMEOUT.0), "Webcam operation timed out"
+                ),
+            },
+        };
+        cancel();
+        Err(error)
+    })
+}
+
 struct ActiveCaptureHandles {
     capture: MediaCapture,
     reader: MediaFrameReader,
     arrived_token: i64,
     failed_token: i64,
+    _permit: CameraPermit,
 }
 
 // SAFETY: WinRT agile objects (`MediaCapture`, `MediaFrameReader`) are safely moved between MTA threads.
 unsafe impl Send for ActiveCaptureHandles {}
 
-struct InitializingCapture(MediaCapture);
-
-// SAFETY: `MediaCapture` is an agile WinRT object.
-unsafe impl Send for InitializingCapture {}
-
 struct TeardownTask {
     generation: u64,
     is_graceful: bool,
     active: Option<ActiveCaptureHandles>,
-    init: Option<InitializingCapture>,
 }
 
 /// Event routing target for [`WebcamCaptureEngine`] session notifications.
@@ -184,10 +225,27 @@ impl WebcamEventSink {
 }
 
 struct OpenParams<'a> {
+    stopped: tokio::sync::watch::Receiver<()>,
+    deadline: Instant,
     generation: u64,
     device_id: Option<&'a str>,
     max_w: u32,
     max_h: u32,
+}
+
+impl OpenParams<'_> {
+    fn wait<T>(
+        &self,
+        operation: impl std::future::IntoFuture<Output = windows::core::Result<T>>,
+        cancel: impl FnOnce(),
+    ) -> windows::core::Result<T> {
+        wait_camera_operation(
+            operation,
+            cancel,
+            self.deadline.saturating_duration_since(Instant::now()),
+            Some(self.stopped.clone()),
+        )
+    }
 }
 
 struct TeardownState {
@@ -219,11 +277,14 @@ impl TeardownLane {
         self.state.lock().enqueued_seq
     }
 
-    fn wait_until(&self, target_seq: u64) {
+    fn wait_until(&self, target_seq: u64) -> bool {
         let mut guard = self.state.lock();
-        while guard.completed_seq < target_seq {
-            self.cv.wait(&mut guard);
-        }
+        self.cv.wait_while_for(
+            &mut guard,
+            |state| state.completed_seq < target_seq,
+            CAMERA_TIMEOUT,
+        );
+        guard.completed_seq >= target_seq
     }
 
     fn complete_seq(&self, seq: u64) {
@@ -238,10 +299,10 @@ pub struct WebcamCaptureEngine {
     slot: Mutex<WebcamFrameSlot>,
     cpu_upload_scratch: Mutex<Vec<u8>>,
     stop_cv: Condvar,
+    stop_signal: tokio::sync::watch::Sender<()>,
     gpu_device9_ptr: AtomicIsize,
     surface_copy: Mutex<Option<(isize, i32, i32, SurfaceCopy)>>,
     active: Mutex<Option<ActiveCaptureHandles>>,
-    initializing: Mutex<Option<InitializingCapture>>,
     teardown: TeardownLane,
     surface_busy: AtomicBool,
     events: WebcamEventSink,
@@ -255,10 +316,10 @@ impl WebcamCaptureEngine {
             slot: Mutex::new(WebcamFrameSlot::default()),
             cpu_upload_scratch: Mutex::new(Vec::new()),
             stop_cv: Condvar::new(),
+            stop_signal: tokio::sync::watch::Sender::new(()),
             gpu_device9_ptr: AtomicIsize::new(0),
             surface_copy: Mutex::new(None),
             active: Mutex::new(None),
-            initializing: Mutex::new(None),
             teardown: TeardownLane::new(),
             surface_busy: AtomicBool::new(false),
             events,
@@ -292,21 +353,38 @@ impl WebcamCaptureEngine {
             cfg.max_preview_height
         };
         let Some(generation) = self.enter_start_state(cfg.target_fps) else {
-            return Ok(self.slot.lock().snapshot().generation);
+            let current = self.slot.lock().snapshot();
+            if current.is_stopping() {
+                return Err(VnCoreError::Failure("Webcam stop timed out".into()));
+            }
+            return Ok(current.generation);
         };
+        let Ok(permit) = CAMERA_SLOTS.try_acquire() else {
+            self.finish_attempt(generation, StartOutcome::FailedInactive);
+            return Err(VnCoreError::Failure("Webcam is still closing".into()));
+        };
+        let stopped = self.stop_signal.subscribe();
         let wait_for_seq = self.teardown.current_seq();
         let engine = Arc::clone(self);
         let device_id = cfg.device_id;
         std::thread::Builder::new()
             .name("vnotch-webcam-open".to_owned())
             .spawn(move || {
-                engine.teardown.wait_until(wait_for_seq);
-                engine.open_capture_worker(&OpenParams {
-                    generation,
-                    device_id: device_id.as_deref(),
-                    max_w,
-                    max_h,
-                });
+                if !engine.teardown.wait_until(wait_for_seq) {
+                    engine.finish_open_error(generation, "Webcam teardown timed out".into());
+                    return;
+                }
+                engine.open_capture_worker(
+                    &OpenParams {
+                        stopped,
+                        deadline: Instant::now() + CAMERA_TIMEOUT,
+                        generation,
+                        device_id: device_id.as_deref(),
+                        max_w,
+                        max_h,
+                    },
+                    permit,
+                );
             })
             .map_err(|err| {
                 self.slot
@@ -325,32 +403,29 @@ impl WebcamCaptureEngine {
 
     fn enter_start_state(&self, target_fps: u32) -> Option<u64> {
         let mut slot = self.slot.lock();
-        while slot.snapshot().is_stopping() {
-            self.stop_cv.wait(&mut slot);
-        }
+        self.stop_cv
+            .wait_while_for(&mut slot, |s| s.snapshot().is_stopping(), CAMERA_TIMEOUT);
         slot.set_target_fps(target_fps);
         slot.try_begin_start()
     }
 
     /// Stops capture either immediately (`stop_mode == 0`) or gracefully (`stop_mode == 1`).
     pub fn stop(self: &Arc<Self>, stop_mode: u32) -> u64 {
+        let mut attached = self.active.lock();
         let (generation, is_graceful) = self.begin_stop_state(stop_mode);
         if is_graceful && generation == 0 {
             return self.slot.lock().snapshot().generation;
         }
-        let active = self.active.lock().take();
-        let init = self.initializing.lock().take();
+        self.stop_signal.send_replace(());
+        let active = attached.take();
+        drop(attached);
         {
             let mut copy_guard = self.surface_copy.lock();
             self.gpu_device9_ptr.store(0, Ordering::Release);
             *copy_guard = None;
         }
         *self.cpu_upload_scratch.lock() = Vec::new();
-        if let Some(ref handles) = active {
-            let _ = handles.reader.RemoveFrameArrived(handles.arrived_token);
-            let _ = handles.capture.RemoveFailed(handles.failed_token);
-        }
-        if active.is_none() && init.is_none() {
+        if active.is_none() {
             if is_graceful {
                 let mut slot = self.slot.lock();
                 let _ = slot.end_graceful_stop(generation);
@@ -364,7 +439,6 @@ impl WebcamCaptureEngine {
             generation,
             is_graceful,
             active,
-            init,
         });
         generation
     }
@@ -425,14 +499,20 @@ impl WebcamCaptureEngine {
 
     fn execute_teardown_task(&self, seq: u64, task: TeardownTask) {
         if let Some(handles) = task.active {
+            let _ = handles.reader.RemoveFrameArrived(handles.arrived_token);
+            let _ = handles.capture.RemoveFailed(handles.failed_token);
             if let Ok(op) = handles.reader.StopAsync() {
-                let _ = op.join();
+                let _ = wait_camera_operation(
+                    op.clone(),
+                    || {
+                        let _ = op.Cancel();
+                    },
+                    CAMERA_TIMEOUT,
+                    None,
+                );
             }
             let _ = handles.reader.Close();
             let _ = handles.capture.Close();
-        }
-        if let Some(init_cap) = task.init {
-            let _ = init_cap.0.Close();
         }
         if task.is_graceful {
             let mut slot = self.slot.lock();
@@ -610,7 +690,7 @@ impl WebcamCaptureEngine {
         self.events.push_failed(generation, message);
     }
 
-    fn open_capture_worker(self: &Arc<Self>, params: &OpenParams<'_>) {
+    fn open_capture_worker(self: &Arc<Self>, params: &OpenParams<'_>, permit: CameraPermit) {
         if !self.is_current(params.generation) {
             self.slot
                 .lock()
@@ -622,7 +702,7 @@ impl WebcamCaptureEngine {
             return;
         };
         match self.open_winrt_capture(params) {
-            Ok(Some((capture, reader))) => self.attach_reader(params.generation, &capture, &reader),
+            Ok(Some((capture, reader))) => self.attach_reader(params, &capture, &reader, permit),
             Ok(None) => self.finish_attempt(params.generation, StartOutcome::AbortedKeepActive),
             Err(msg) => self.finish_open_error(params.generation, msg),
         }
@@ -651,7 +731,11 @@ impl WebcamCaptureEngine {
         params: &OpenParams<'_>,
     ) -> Result<Option<(MediaCapture, MediaFrameReader)>, String> {
         let groups: Vec<MediaFrameSourceGroup> = MediaFrameSourceGroup::FindAllAsync()
-            .and_then(|op| op.join())
+            .and_then(|op| {
+                params.wait(op.clone(), || {
+                    let _ = op.Cancel();
+                })
+            })
             .map_err(|e| e.message())?
             .into_iter()
             .collect();
@@ -662,9 +746,7 @@ impl WebcamCaptureEngine {
             let _ = capture.Close();
             return Ok(None);
         }
-        *self.initializing.lock() = Some(InitializingCapture(capture.clone()));
         let res = self.init_and_create_reader(&capture, &selected, params);
-        *self.initializing.lock() = None;
         match res {
             Ok(Some(reader)) => Ok(Some((capture, reader))),
             Ok(None) => {
@@ -690,23 +772,29 @@ impl WebcamCaptureEngine {
         let _ = settings.SetStreamingCaptureMode(StreamingCaptureMode::Video);
         capture
             .InitializeWithSettingsAsync(&settings)
-            .and_then(|op| op.join())
+            .and_then(|op| {
+                params.wait(op.clone(), || {
+                    let _ = op.Cancel();
+                })
+            })
             .map_err(|e| e.message())?;
         if !self.is_current(params.generation) {
             return Ok(None);
         }
         let color_source =
             find_color_source(capture).ok_or_else(|| "Cannot detect color source".to_owned())?;
-        let reader = create_preview_reader(capture, &color_source, params.max_w, params.max_h)?;
+        let reader = create_preview_reader(capture, &color_source, params)?;
         Ok(Some(reader))
     }
 
     fn attach_reader(
         self: &Arc<Self>,
-        generation: u64,
+        params: &OpenParams<'_>,
         capture: &MediaCapture,
         reader: &MediaFrameReader,
+        permit: CameraPermit,
     ) {
+        let generation = params.generation;
         let Some((arrived_token, failed_token)) =
             self.subscribe_reader_events(generation, capture, reader)
         else {
@@ -722,24 +810,25 @@ impl WebcamCaptureEngine {
             self.finish_attempt(generation, StartOutcome::AbortedKeepActive);
             return;
         }
-        *self.active.lock() = Some(ActiveCaptureHandles {
-            capture: capture.clone(),
-            reader: reader.clone(),
-            arrived_token,
-            failed_token,
-        });
-        if let Err(msg) = start_reader_blocking(reader) {
-            *self.active.lock() = None;
+        if let Err(msg) = start_reader_blocking(reader, params) {
             cleanup_capture_pair(capture, reader, arrived_token, failed_token);
             self.finish_open_error(generation, msg);
             return;
         }
+        // Serialize the final generation check and publication with stop's take.
+        let mut attached = self.active.lock();
         if !self.is_current(generation) {
-            *self.active.lock() = None;
+            drop(attached);
             cleanup_capture_pair(capture, reader, arrived_token, failed_token);
-            self.finish_attempt(generation, StartOutcome::AbortedKeepActive);
             return;
         }
+        *attached = Some(ActiveCaptureHandles {
+            capture: capture.clone(),
+            reader: reader.clone(),
+            arrived_token,
+            failed_token,
+            _permit: permit,
+        });
         self.finish_attempt(generation, StartOutcome::AttachedReader);
     }
 
@@ -820,8 +909,21 @@ impl WebcamCaptureEngine {
                 GpuSubmitOutcome::FallbackCpu => {}
             }
         }
-        if let Ok(op) = SoftwareBitmap::CreateCopyFromSurfaceAsync(&surface)
-            && let Ok(fallback) = op.join()
+        static COPY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let Ok(_copy) = COPY_SLOTS.try_acquire() else {
+            return;
+        };
+        let stopped = self.stop_signal.subscribe();
+        if self.is_current(generation)
+            && let Ok(op) = SoftwareBitmap::CreateCopyFromSurfaceAsync(&surface)
+            && let Ok(fallback) = wait_camera_operation(
+                op.clone(),
+                || {
+                    let _ = op.Cancel();
+                },
+                std::time::Duration::from_millis(250),
+                Some(stopped),
+            )
         {
             if self.publish_software_bitmap(&fallback, generation, now_ns) {
                 self.push_frame_ready(generation);
@@ -1100,10 +1202,14 @@ const fn classify_gpu_submit_hr(hr: i32) -> GpuSubmitOutcome {
     }
 }
 
-fn start_reader_blocking(reader: &MediaFrameReader) -> Result<(), String> {
+fn start_reader_blocking(reader: &MediaFrameReader, params: &OpenParams<'_>) -> Result<(), String> {
     let status = reader
         .StartAsync()
-        .and_then(|op| op.join())
+        .and_then(|op| {
+            params.wait(op.clone(), || {
+                let _ = op.Cancel();
+            })
+        })
         .map_err(|e| e.message())?;
     if status != MediaFrameReaderStartStatus::Success {
         return Err(format!("MediaFrameReader start failed: {}", status.0));
@@ -1161,9 +1267,9 @@ fn find_color_source(capture: &MediaCapture) -> Option<MediaFrameSource> {
 fn create_preview_reader(
     capture: &MediaCapture,
     color_source: &MediaFrameSource,
-    max_w: u32,
-    max_h: u32,
+    params: &OpenParams<'_>,
 ) -> Result<MediaFrameReader, String> {
+    let (max_w, max_h) = (params.max_w, params.max_h);
     let subtype = MediaEncodingSubtypes::Bgra8().map_err(|e| e.message())?;
     let scaled = color_source
         .CurrentFormat()
@@ -1182,14 +1288,25 @@ fn create_preview_reader(
         };
         if let Ok(reader) = capture
             .CreateFrameReaderWithSubtypeAndSizeAsync(color_source, &subtype, size)
-            .and_then(|op| op.join())
+            .and_then(|op| {
+                params.wait(op.clone(), || {
+                    let _ = op.Cancel();
+                })
+            })
         {
             return Ok(reader);
         }
     }
+    if params.stopped.has_changed().unwrap_or(true) || Instant::now() >= params.deadline {
+        return Err("Camera open interrupted".into());
+    }
     capture
         .CreateFrameReaderWithSubtypeAsync(color_source, &subtype)
-        .and_then(|op| op.join())
+        .and_then(|op| {
+            params.wait(op.clone(), || {
+                let _ = op.Cancel();
+            })
+        })
         .map_err(|e| e.message())
 }
 
@@ -1220,6 +1337,38 @@ const _: fn(&IInspectable) -> *mut c_void = |x| x.as_raw();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_a_camera_wakes_an_unfinished_open() {
+        let engine = Arc::new(WebcamCaptureEngine::new(WebcamEventSink::new_local()));
+        let stopped = engine.stop_signal.subscribe();
+        engine.stop(0);
+        let mut cancelled = false;
+        let result = wait_camera_operation(
+            std::future::pending::<windows::core::Result<()>>(),
+            || cancelled = true,
+            CAMERA_TIMEOUT,
+            Some(stopped),
+        );
+        assert_eq!(
+            result.unwrap_err().code(),
+            windows::Win32::Foundation::E_ABORT
+        );
+        assert!(cancelled);
+    }
+
+    #[test]
+    fn stalled_camera_operation_is_cancelled_at_deadline() {
+        let mut cancelled = false;
+        let result = wait_camera_operation(
+            std::future::pending::<windows::core::Result<()>>(),
+            || cancelled = true,
+            std::time::Duration::ZERO,
+            None,
+        );
+        assert!(result.is_err());
+        assert!(cancelled);
+    }
 
     #[test]
     fn buffer_too_small_preserves_cpu_frame_for_retry() {
@@ -1266,17 +1415,15 @@ mod tests {
             generation: 1,
             is_graceful: false,
             active: None,
-            init: None,
         });
         engine.enqueue_teardown_task(TeardownTask {
             generation: 2,
             is_graceful: false,
             active: None,
-            init: None,
         });
         let seq = engine.teardown.current_seq();
         assert_eq!(seq, 2);
-        engine.teardown.wait_until(seq);
+        assert!(engine.teardown.wait_until(seq));
         assert!(engine.teardown.state.lock().completed_seq >= 2);
     }
 

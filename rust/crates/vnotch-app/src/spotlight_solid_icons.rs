@@ -642,12 +642,16 @@ static MASK_CACHE: OnceLock<MaskCache> = OnceLock::new();
 static MORPH_CACHE: OnceLock<MorphCache> = OnceLock::new();
 
 pub(super) fn trim_caches() {
-    if let Some(cache) = MASK_CACHE.get() {
+    trim(MASK_CACHE.get(), MORPH_CACHE.get());
+}
+
+fn trim(masks: Option<&MaskCache>, morphs: Option<&MorphCache>) {
+    if let Some(cache) = masks {
         let mut map = cache.lock();
         map.clear();
         map.shrink_to_fit();
     }
-    if let Some(cache) = MORPH_CACHE.get() {
+    if let Some(cache) = morphs {
         let mut map = cache.lock();
         map.clear();
         map.shrink_to_fit();
@@ -655,8 +659,12 @@ pub(super) fn trim_caches() {
 }
 
 pub(super) fn mask_for(icon: SolidIcon, px_size: u32) -> Arc<[u8]> {
-    let clamped = px_size.clamp(1, 256);
     let mutex = MASK_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)));
+    cached_mask(mutex, icon, px_size)
+}
+
+fn cached_mask(mutex: &MaskCache, icon: SolidIcon, px_size: u32) -> Arc<[u8]> {
+    let clamped = px_size.clamp(1, 256);
     if let Some(hit) = mutex.lock().get(&(icon, clamped)).cloned() {
         return hit;
     }
@@ -665,8 +673,7 @@ pub(super) fn mask_for(icon: SolidIcon, px_size: u32) -> Arc<[u8]> {
     if map.len() >= 256 {
         map.clear();
     }
-    map.insert((icon, clamped), built.clone());
-    built
+    Arc::clone(map.entry((icon, clamped)).or_insert(built))
 }
 
 pub(super) fn draw(
@@ -810,12 +817,15 @@ type MorphCache = Mutex<HashMap<MorphIcon, Arc<MorphShape>>>;
 
 fn morph_shape(icon: MorphIcon) -> Arc<MorphShape> {
     let mutex = MORPH_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(8)));
+    cached_shape(mutex, icon)
+}
+
+fn cached_shape(mutex: &MorphCache, icon: MorphIcon) -> Arc<MorphShape> {
     if let Some(hit) = mutex.lock().get(&icon).cloned() {
         return hit;
     }
     let built = sample_morph_shape(icon);
-    mutex.lock().insert(icon, built.clone());
-    built
+    Arc::clone(mutex.lock().entry(icon).or_insert(built))
 }
 
 fn rasterize_subpaths(
@@ -1036,6 +1046,9 @@ mod tests {
 
     #[test]
     fn all_18_solid_icon_masks_rasterize_with_smooth_anti_aliasing() {
+        // Other render tests may trim the process caches between lookups.
+        let masks = MaskCache::default();
+        let mask_for = |icon, size| cached_mask(&masks, icon, size);
         for icon in ALL_ICONS {
             let mask = mask_for(icon, 24);
             assert_eq!(mask.len(), 24 * 24, "{icon:?}");
@@ -1213,16 +1226,16 @@ mod tests {
         );
         draw_shortcut_arrow(&mut surface, (2.0, 30.0));
         draw_media_pin_badge(&mut surface, (28.0, 28.0), 1.0);
-        let mask_before = mask_for(SolidIcon::Settings, 24);
-        assert!(!MASK_CACHE.get().unwrap().lock().is_empty());
-        assert!(!MORPH_CACHE.get().unwrap().lock().is_empty());
-        trim_caches();
-        assert!(MASK_CACHE.get().unwrap().lock().is_empty());
-        assert!(MORPH_CACHE.get().unwrap().lock().is_empty());
-        assert_eq!(
-            mask_for(SolidIcon::Settings, 24).as_ref(),
-            mask_before.as_ref()
-        );
+        let masks = MaskCache::default();
+        let morphs = MorphCache::default();
+        let mask_before = cached_mask(&masks, SolidIcon::Settings, 24);
+        cached_shape(&morphs, MorphIcon::Magnifier);
+        assert!(!masks.lock().is_empty());
+        assert!(!morphs.lock().is_empty());
+        trim(Some(&masks), Some(&morphs));
+        assert!(masks.lock().is_empty());
+        assert!(morphs.lock().is_empty());
+        assert_eq!(cached_mask(&masks, SolidIcon::Settings, 24), mask_before);
         let lit = image.pixels().filter(|px| px[0] > 200).count();
         let edges = image
             .pixels()

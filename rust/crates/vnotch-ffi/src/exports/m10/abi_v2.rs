@@ -111,7 +111,7 @@ pub extern "system" fn vn_media_engine_create(
 pub extern "system" fn vn_media_engine_destroy(engine: i64) -> i32 {
     ffi_guard(|| {
         if let Some(host) = MEDIA_ENGINES.acquire(engine) {
-            host.stop();
+            host.destroy();
         }
         if !MEDIA_ENGINES.remove(engine) {
             return Err(VnStatus::InvalidArg);

@@ -18,7 +18,8 @@ use vnotch_core::media::heuristics::is_track_compatible_with_window_title;
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::platform::{
     MediaPlatform, WindowTitleDetectInput, classify_app_id, detect_from_window_title,
-    detect_platform_from_metadata, is_browser_app, is_junk_title, is_pip_title, matches_tidal_page,
+    detect_platform_from_metadata, is_browser_app, is_junk_title, is_pip_title,
+    is_tidal_preview_duration, matches_tidal_page,
 };
 #[cfg(all(windows, not(miri)))]
 use vnotch_core::media::policy::{
@@ -172,6 +173,9 @@ struct ReconcileState {
     gap_started_utc: i64,
     missing_duration_since_utc: Option<i64>,
     timeline_pending_poll_utc: i64,
+    tidal_page: String,
+    tidal_stamp: i64,
+    tidal_wait_since: Option<i64>,
     edge_seek_poll_utc: i64,
     last_stable_track: String,
     last_stable_source: String,
@@ -223,6 +227,7 @@ pub struct MediaEngineHost {
     queue: Arc<EventQueue<MediaEvent>>,
     enable_browser_url_inspection: AtomicBool,
     running: AtomicBool,
+    destroyed: Mutex<bool>,
     shutdown: Mutex<Option<watch::Sender<bool>>>,
     smtc_task: Mutex<Option<tokio::task::AbortHandle>>,
     smtc_done: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -259,6 +264,7 @@ impl MediaEngineHost {
             queue,
             enable_browser_url_inspection: AtomicBool::new(config.enable_browser_url_inspection),
             running: AtomicBool::new(false),
+            destroyed: Mutex::new(false),
             shutdown: Mutex::new(None),
             smtc_task: Mutex::new(None),
             smtc_done: Mutex::new(None),
@@ -272,6 +278,10 @@ impl MediaEngineHost {
     /// # Errors
     /// Returns [`VnCoreError::Failure`] if the shared Tokio runtime fails to initialize.
     pub fn start(self: &Arc<Self>) -> Result<(), VnCoreError> {
+        let destroyed = self.destroyed.lock();
+        if *destroyed {
+            return Err(VnCoreError::InvalidArg("media engine destroyed"));
+        }
         let rt = crate::sys::runtime::shared_tokio_runtime()?;
         if self.running.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -297,13 +307,24 @@ impl MediaEngineHost {
 
     /// Stops SMTC and STA UIA monitoring cleanly and awaits the shared Tokio SMTC task shutdown.
     pub fn stop(&self) {
+        let _lifecycle = self.destroyed.lock();
+        self.stop_locked();
+    }
+
+    pub(crate) fn destroy(&self) {
+        let mut destroyed = self.destroyed.lock();
+        *destroyed = true;
+        self.stop_locked();
+    }
+
+    fn stop_locked(&self) {
         self.running.store(false, Ordering::Release);
+        if let Some(tx) = self.shutdown.lock().take() {
+            let _ = tx.send(true);
+        }
         #[cfg(all(windows, not(miri)))]
         {
             *self.cmd_tx.lock() = None;
-        }
-        if let Some(tx) = self.shutdown.lock().take() {
-            let _ = tx.send(true);
         }
         self.dirty.mark(super::smtc::DIRTY_SESSIONS);
         let abort = self.smtc_task.lock().take();
@@ -590,7 +611,13 @@ impl MediaEngineHost {
                 adapter = self.connect_smtc() => adapter,
             };
             let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SmtcCommand>();
-            *self.cmd_tx.lock() = Some(cmd_tx);
+            {
+                let mut commands = self.cmd_tx.lock();
+                if *shutdown.borrow() {
+                    return;
+                }
+                *commands = Some(cmd_tx.clone());
+            }
             self.dirty.mark(super::smtc::DIRTY_SESSIONS);
             // Also interrupt a pending WinRT call inside session collection or dispatch.
             tokio::select! {
@@ -598,7 +625,10 @@ impl MediaEngineHost {
                 _ = shutdown.changed() => {}
                 () = self.pump_smtc_loop(&mut adapter, &mut cmd_rx) => {}
             }
-            *self.cmd_tx.lock() = None;
+            let mut commands = self.cmd_tx.lock();
+            if commands.as_ref().is_some_and(|tx| tx.same_channel(&cmd_tx)) {
+                *commands = None;
+            }
         }
         #[cfg(not(all(windows, not(miri))))]
         {
@@ -775,12 +805,18 @@ impl MediaEngineHost {
             self.reconcile.lock().clear_transient_timers();
             return;
         }
-        // Switching tabs hides the TIDAL caption while the same song keeps playing.
+        // Autoplay can advance to a different artist on the original artist page.
         if plat == MediaPlatform::Browser {
+            let same_page = {
+                let rec = self.reconcile.lock();
+                !rec.tidal_page.is_empty() && windows.iter().any(|w| w.title == rec.tidal_page)
+            };
             let prev = self.snapshot.read();
             if prev.session_key == winner.session_key
-                && prev.track == clean_title
-                && prev.artist == clean_artist
+                && ((prev.track == clean_title && prev.artist == clean_artist)
+                    || (same_page
+                        && is_tidal_preview_duration(prev.duration_ticks)
+                        && is_tidal_preview_duration(winner.duration_ticks)))
                 && MediaPlatform::parse(&prev.media_source) == MediaPlatform::Tidal
             {
                 plat = MediaPlatform::Tidal;
@@ -796,11 +832,45 @@ impl MediaEngineHost {
         }
         let (track_changed, same_session_switch) =
             self.session_transition_flags(winner, &clean_title, &clean_artist);
+        let mut reset_stale_clock = same_session_switch;
+        {
+            let mut rec = self.reconcile.lock();
+            if plat == MediaPlatform::Tidal && is_tidal_preview_duration(winner.duration_ticks) {
+                // Metadata may arrive before Chromium replaces the previous clip clock.
+                if same_session_switch
+                    && rec.tidal_stamp > 0
+                    && winner.last_updated_utc_ticks == rec.tidal_stamp
+                {
+                    let since = *rec.tidal_wait_since.get_or_insert(now_ticks);
+                    if now_ticks.saturating_sub(since) < TICKS_PER_SECOND {
+                        rec.timeline_pending_poll_utc = now_ticks + TICKS_PER_SECOND / 10;
+                        return;
+                    }
+                } else {
+                    // A new clip stamp can predate the metadata notification by several seconds.
+                    reset_stale_clock = false;
+                }
+                if track_changed && !same_session_switch {
+                    rec.tidal_page.clear();
+                }
+                if let Some(page) = windows
+                    .iter()
+                    .find(|w| matches_tidal_page(&w.title, &winner.artist, &winner.album))
+                {
+                    rec.tidal_page.clone_from(&page.title);
+                }
+                rec.tidal_stamp = winner.last_updated_utc_ticks;
+            } else {
+                rec.tidal_page.clear();
+                rec.tidal_stamp = 0;
+            }
+            rec.tidal_wait_since = None;
+        }
         let (is_indeterminate, is_timeline_pending) =
             self.classify_and_init_sync(winner, (plat, &clean_title, track_changed), now_ticks);
         let solved_pos = self.sync_progress_for_winner(
             winner,
-            (plat, track_changed, same_session_switch, is_indeterminate),
+            (plat, track_changed, reset_stale_clock, is_indeterminate),
             now_ticks,
         );
         let is_pinned = self.update_pin_on_winner(winner, same_session_switch);
@@ -834,7 +904,7 @@ impl MediaEngineHost {
     fn sync_progress_for_winner(
         &self,
         winner: &SmtcRawSession,
-        (plat, track_changed, same_session_switch, is_indeterminate): (
+        (plat, track_changed, reset_stale_clock, is_indeterminate): (
             MediaPlatform,
             bool,
             bool,
@@ -843,7 +913,7 @@ impl MediaEngineHost {
         now_ticks: i64,
     ) -> i64 {
         let mut ps = build_progress_snapshot(winner, plat, is_indeterminate);
-        if same_session_switch
+        if reset_stale_clock
             && ps.is_youtube
             && ps.timestamp_utc_ticks > 0
             && ps.timestamp_utc_ticks < now_ticks.saturating_sub(2 * TICKS_PER_SECOND)
@@ -1446,6 +1516,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_media_lease_cannot_restart_a_destroyed_engine() {
+        let host = Arc::new(MediaEngineHost::new(0, b"").unwrap());
+        let stale = Arc::clone(&host);
+        host.destroy();
+        assert!(stale.start().is_err());
+        assert!(host.shutdown.lock().is_none());
+    }
+
+    #[test]
     fn smtc_backoff_is_bounded_and_unanswered_commands_expire() {
         assert_eq!(next_smtc_delay(1), 2);
         assert_eq!(next_smtc_delay(30), 30);
@@ -1843,6 +1922,38 @@ mod tests {
         junk.title = "Advertisement".into();
         host.apply_winner_snapshot(&junk, &[], t0);
         assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t0), None);
+    }
+
+    #[test]
+    fn tidal_preview_switch_waits_for_new_clock_and_keeps_artist_page() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let mut track = mk_raw("chrome.exe|1", 13, 30, 0);
+        track.source_app_id = "chrome.exe".into();
+        track.artist = "RPT MCK".into();
+        track.title = "Chìm Sâu".into();
+        let windows = [VisibleWindowInfo {
+            title: "RPT MCK - TIDAL - Helium".into(),
+            process_name: "chrome".into(),
+            ..Default::default()
+        }];
+        let now = 638_700_000_000_000_000;
+        track.last_updated_utc_ticks = now;
+        host.apply_winner_snapshot(&track, &windows, now);
+        track.artist = "Amee".into();
+        track.title = "MỘNG YU".into();
+        let next = now + 17 * TICKS_PER_SECOND;
+        host.apply_winner_snapshot(&track, &windows, next);
+        assert_eq!(host.snapshot.read().track, "Chìm Sâu");
+        track.last_updated_utc_ticks = next;
+        track.duration_ticks = 60 * TICKS_PER_SECOND;
+        track.position_ticks = 0;
+        host.apply_winner_snapshot(&track, &windows, next + 4 * TICKS_PER_SECOND);
+        let snap = host.snapshot.read();
+        assert_eq!(snap.track, track.title);
+        assert_eq!(snap.media_source, "TIDAL");
+        assert_eq!(snap.duration_ticks, track.duration_ticks);
+        assert_eq!(snap.position_ticks, 4 * TICKS_PER_SECOND);
+        Ok(())
     }
 
     #[test]

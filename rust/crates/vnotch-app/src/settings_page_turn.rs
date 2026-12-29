@@ -102,6 +102,9 @@ mod tests {
             view.find_hit(|action| matches!(action, Action::Slider(Slider::Delay)))
                 .is_some()
         );
+        // The newly visible results animate once, as on a regular settings page.
+        assert!(view.turning_page());
+        view.advance_page(&editor, 2.0)?;
         assert!(!view.turning_page());
         view.apply_search(&mut editor, "show".into())?;
         view.draw(&editor)?;

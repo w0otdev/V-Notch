@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Expliquez-moi quelque chose simplement",
   "spotlight.ai.providerError": "Le fournisseur IA a renvoyé une erreur. Réessayez ; le code d’erreur est affiché ci-dessous.",
   "spotlight.ai.rateError": "Limite de débit ou quota atteint. Vérifiez votre compte API ou réessayez plus tard.",
+  "spotlight.ai.privateLimitError": "Limite de la discussion privée atteinte. Démarrez une nouvelle discussion.",
   "spotlight.ai.requestError": "Requête non valide. Vérifiez les paramètres du modèle ou raccourcissez la conversation.",
   "spotlight.ai.requestTimeout": "La requête IA a expiré. Le texte reçu est conservé ; réessayez.",
   "spotlight.ai.saveError": "Impossible d’enregistrer l’historique sur cet appareil.",

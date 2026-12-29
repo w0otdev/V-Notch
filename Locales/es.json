@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Explícame algo de forma sencilla",
   "spotlight.ai.providerError": "El proveedor de IA devolvió un error. Inténtalo de nuevo; el código de error aparece abajo.",
   "spotlight.ai.rateError": "Se alcanzó el límite de solicitudes o la cuota. Revisa tu cuenta API o inténtalo más tarde.",
+  "spotlight.ai.privateLimitError": "Se alcanzó el límite del chat privado. Inicia uno nuevo.",
   "spotlight.ai.requestError": "Solicitud no válida. Revisa la configuración del modelo o acorta la conversación.",
   "spotlight.ai.requestTimeout": "La solicitud de IA agotó el tiempo de espera. El texto recibido se conserva; inténtalo de nuevo.",
   "spotlight.ai.saveError": "No se pudo guardar el historial en este dispositivo.",

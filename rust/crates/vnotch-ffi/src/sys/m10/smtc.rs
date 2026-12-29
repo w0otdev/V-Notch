@@ -327,6 +327,7 @@ mod winrt_impl {
         select_session_candidate, should_try_skip, stable_session_key,
     };
     use crate::sys::m04::win32_misc::send_extended_key_tap;
+    use crate::sys::webcam::devices::WinRtMtaGuard;
     use std::collections::HashMap;
     use std::sync::Arc;
     use vnotch_core::VnCoreError;
@@ -337,7 +338,19 @@ mod winrt_impl {
         GlobalSystemMediaTransportControlsSessionManager as SmtcManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     };
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+    // A delayed callback or failed revocation must not retain the old engine state.
+    pub(super) fn weak_marker(
+        dirty: &Arc<SmtcDirtyFlags>,
+        mask: u32,
+    ) -> impl Fn() + Send + Sync + use<> {
+        let weak = Arc::downgrade(dirty);
+        move || {
+            if let Some(flags) = weak.upgrade() {
+                flags.mark(mask);
+            }
+        }
+    }
 
     struct BoundSession {
         session: SmtcSession,
@@ -355,24 +368,24 @@ mod winrt_impl {
             source_app_id: String,
             session_key: String,
         ) -> Self {
-            let d1 = Arc::clone(dirty);
+            let d1 = weak_marker(dirty, DIRTY_MEDIA_PROPS);
             let media_tok = session
                 .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                    d1.mark(DIRTY_MEDIA_PROPS);
+                    d1();
                     Ok(())
                 }))
                 .ok();
-            let d2 = Arc::clone(dirty);
+            let d2 = weak_marker(dirty, DIRTY_PLAYBACK);
             let playback_tok = session
                 .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                    d2.mark(DIRTY_PLAYBACK);
+                    d2();
                     Ok(())
                 }))
                 .ok();
-            let d3 = Arc::clone(dirty);
+            let d3 = weak_marker(dirty, DIRTY_TIMELINE);
             let timeline_tok = session
                 .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                    d3.mark(DIRTY_TIMELINE);
+                    d3();
                     Ok(())
                 }))
                 .ok();
@@ -404,7 +417,7 @@ mod winrt_impl {
         manager: SmtcManager,
         dirty: Arc<SmtcDirtyFlags>,
         sessions_tok: i64,
-        current_tok: i64,
+        current_tok: Option<i64>,
         bound: Vec<BoundSession>,
         rewind: RewindTracker,
     }
@@ -416,9 +429,7 @@ mod winrt_impl {
         /// # Errors
         /// Returns [`VnCoreError::Failure`] if SMTC manager acquisition or handler binding fails.
         pub async fn connect(dirty: Arc<SmtcDirtyFlags>) -> Result<Self, VnCoreError> {
-            // SAFETY: Initializing MTA on this Tokio worker thread is idempotent; RPC_E_CHANGED_MODE
-            // is harmless because WinRT agile proxies marshal safely across apartments.
-            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            WinRtMtaGuard::ensure_thread()?;
             let manager = SmtcManager::RequestAsync()
                 .map_err(|e| VnCoreError::Failure(format!("SMTC RequestAsync failed: {e}")))?
                 .await
@@ -426,32 +437,36 @@ mod winrt_impl {
                     VnCoreError::Failure(format!("SMTC RequestAsync await failed: {e}"))
                 })?;
 
-            let d1 = Arc::clone(&dirty);
+            let d1 = weak_marker(&dirty, DIRTY_SESSIONS);
             let sessions_tok = manager
                 .SessionsChanged(&TypedEventHandler::new(move |_, _| {
-                    d1.mark(DIRTY_SESSIONS);
+                    d1();
                     Ok(())
                 }))
                 .map_err(|e| VnCoreError::Failure(format!("SMTC SessionsChanged failed: {e}")))?;
 
-            let d2 = Arc::clone(&dirty);
-            let current_tok = manager
+            let d2 = weak_marker(&dirty, DIRTY_CURRENT);
+            // Arm Drop immediately so a partial subscription is rolled back.
+            let mut adapter = Self {
+                manager,
+                dirty,
+                sessions_tok,
+                current_tok: None,
+                bound: Vec::new(),
+                rewind: RewindTracker::default(),
+            };
+            let current_tok = adapter
+                .manager
                 .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                    d2.mark(DIRTY_CURRENT);
+                    d2();
                     Ok(())
                 }))
                 .map_err(|e| {
                     VnCoreError::Failure(format!("SMTC CurrentSessionChanged failed: {e}"))
                 })?;
 
-            Ok(Self {
-                manager,
-                dirty,
-                sessions_tok,
-                current_tok,
-                bound: Vec::new(),
-                rewind: RewindTracker::default(),
-            })
+            adapter.current_tok = Some(current_tok);
+            Ok(adapter)
         }
 
         fn rebind_sessions(&mut self) -> Result<(), VnCoreError> {
@@ -631,7 +646,9 @@ mod winrt_impl {
                 bound.revoke();
             }
             let _ = self.manager.RemoveSessionsChanged(self.sessions_tok);
-            let _ = self.manager.RemoveCurrentSessionChanged(self.current_tok);
+            if let Some(token) = self.current_tok {
+                let _ = self.manager.RemoveCurrentSessionChanged(token);
+            }
         }
     }
 
@@ -927,6 +944,26 @@ pub use winrt_impl::WinRtSmtcAdapter;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, not(miri)))]
+    #[cfg(all(windows, not(miri)))]
+    #[test]
+    fn residual_smtc_callback_does_not_retain_dirty_state() {
+        let dirty = std::sync::Arc::new(SmtcDirtyFlags::new());
+        let callback = winrt_impl::weak_marker(&dirty, DIRTY_CURRENT);
+        callback();
+        assert_ne!(dirty.take_all() & DIRTY_CURRENT, 0);
+        assert_eq!(std::sync::Arc::strong_count(&dirty), 1);
+        drop(dirty);
+        callback();
+    }
+
+    #[test]
+    fn repeated_smtc_connects_share_one_thread_apartment() {
+        use crate::sys::webcam::devices::WinRtMtaGuard;
+        WinRtMtaGuard::ensure_thread().unwrap();
+        WinRtMtaGuard::ensure_thread().unwrap();
+    }
 
     #[test]
     fn dirty_flags_coalesce_and_clear_atomically() {

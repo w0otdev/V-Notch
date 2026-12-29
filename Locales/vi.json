@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Giải thích cho mình dễ hiểu hơn",
   "spotlight.ai.providerError": "Nhà cung cấp AI trả về lỗi. Hãy gửi lại; mã lỗi hiển thị bên dưới.",
   "spotlight.ai.rateError": "Đã đạt giới hạn hoặc hết hạn mức. Kiểm tra tài khoản API hoặc thử lại sau.",
+  "spotlight.ai.privateLimitError": "Đã đạt giới hạn trò chuyện riêng tư. Hãy mở cuộc trò chuyện mới.",
   "spotlight.ai.requestError": "Yêu cầu không hợp lệ. Kiểm tra cài đặt mô hình hoặc rút ngắn hội thoại.",
   "spotlight.ai.requestTimeout": "Yêu cầu AI đã hết thời gian chờ. Nội dung đã nhận vẫn được giữ lại. Hãy thử lại.",
   "spotlight.ai.saveError": "Không thể lưu lịch sử hội thoại trên máy này.",

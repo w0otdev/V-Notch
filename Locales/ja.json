@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "何かをわかりやすく説明して",
   "spotlight.ai.providerError": "AI プロバイダーがエラーを返しました。再試行してください。エラーコードは下に表示されます。",
   "spotlight.ai.rateError": "レート制限または割り当ての上限に達しました。API アカウントを確認するか、後で再試行してください。",
+  "spotlight.ai.privateLimitError": "プライベートチャットの上限に達しました。新しいチャットを開始してください。",
   "spotlight.ai.requestError": "無効なリクエストです。モデルの設定を確認するか、会話を短くしてください。",
   "spotlight.ai.requestTimeout": "AI リクエストがタイムアウトしました。受信済みのテキストは保持されます。再試行してください。",
   "spotlight.ai.saveError": "このデバイスにチャット履歴を保存できませんでした。",

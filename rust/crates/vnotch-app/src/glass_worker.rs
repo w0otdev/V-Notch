@@ -313,8 +313,10 @@ struct MagnifierCapture {
 impl MagnifierCapture {
     fn stop(&mut self) {
         self.ready = false;
-        if let Some(mag) = self.source.take() {
-            let _ = mag.stop();
+        if let Some(mag) = self.source.take()
+            && !mag.stop()
+        {
+            report(format_args!("Liquid Glass magnifier is still stopping"));
         }
     }
 
@@ -712,10 +714,13 @@ impl Drop for Capture {
     fn drop(&mut self) {
         self.pipeline.pool.clear();
         self.mag.stop();
-        let mut users = CAPTURE_USERS.lock();
-        *users -= 1;
-        if *users == 0 {
-            backdrop_composite::shutdown();
+        let last = {
+            let mut users = CAPTURE_USERS.lock();
+            *users -= 1;
+            *users == 0
+        };
+        if last {
+            backdrop_composite::shutdown_if(|| *CAPTURE_USERS.lock() == 0);
         }
     }
 }
@@ -776,7 +781,92 @@ fn reset_capture(capture: &mut Option<Capture>, paused: bool) {
     }
 }
 
+const BACKEND_GRACE: Duration = Duration::from_secs(2);
+
+// Initializing the native runtimes per toggle accumulates driver handles.
+// Keep at most one of each per worker, with capture stopped and frames released.
+#[derive(Default)]
+struct IdleBackends {
+    parked_at: Option<Instant>,
+    gpu: Option<Box<GpuLens>>,
+    mag: Option<Arc<MagnifierSource>>,
+}
+
+impl IdleBackends {
+    fn wait_for_resume(&mut self, shared: &Shared, mut state: parking_lot::MutexGuard<'_, State>) {
+        if self.mag.is_none() && self.gpu.is_none() {
+            shared.changed.wait(&mut state);
+        } else if shared
+            .changed
+            .wait_for(&mut state, BACKEND_GRACE)
+            .timed_out()
+        {
+            // Stop the STA pump outside the state lock so UI updates never wait for it.
+            drop(state);
+            *self = Self::default();
+        }
+    }
+
+    fn park(&mut self, capture: &mut Capture) {
+        self.parked_at = Some(Instant::now());
+        if let Some(mut gpu) = capture.pipeline.gpu.take() {
+            gpu.pause();
+            self.gpu = Some(gpu);
+        }
+        if let Some(mag) = capture.mag.source.take() {
+            mag.set_capture_enabled(false);
+            self.mag = Some(mag);
+        }
+    }
+
+    fn resume(&mut self, capture: &mut Capture, request: &Request) {
+        if self
+            .parked_at
+            .is_some_and(|at| at.elapsed() >= BACKEND_GRACE)
+        {
+            *self = Self::default();
+        }
+        if !request.config.use_gpu_refraction
+            && let Some(mut gpu) = capture.pipeline.gpu.take()
+        {
+            gpu.pause();
+            self.gpu = Some(gpu);
+            self.parked_at = Some(Instant::now());
+        }
+        if !capture.allow_magnifier_capture(request)
+            && let Some(mag) = capture.mag.source.take()
+        {
+            mag.set_capture_enabled(false);
+            capture.mag = MagnifierCapture::default();
+            self.mag = Some(mag);
+            self.parked_at = Some(Instant::now());
+        }
+        if request.config.use_gpu_refraction && capture.pipeline.gpu.is_none() {
+            capture.pipeline.gpu = self.gpu.take();
+        }
+        if capture.allow_magnifier_capture(request)
+            && capture.mag.source.is_none()
+            && let Some(mag) = self.mag.take()
+        {
+            mag.set_capture_enabled(true);
+            capture.mag.ready = true;
+            capture.mag.source = Some(mag);
+        }
+    }
+}
+
+impl Drop for IdleBackends {
+    fn drop(&mut self) {
+        if let Some(mag) = self.mag.take()
+            && !mag.stop()
+        {
+            report(format_args!("Liquid Glass magnifier is still stopping"));
+        }
+    }
+}
+
 fn run(shared: &Shared, hwnd: isize) {
+    let mut idle = IdleBackends::default();
     let mut capture: Option<Capture> = None;
     let mut active_generation = 0;
     let mut cadence = Cadence {
@@ -784,7 +874,7 @@ fn run(shared: &Shared, hwnd: isize) {
         failed: false,
     };
     loop {
-        let mut state = shared.state.lock();
+        let state = shared.state.lock();
         if state.closing {
             return;
         }
@@ -792,18 +882,21 @@ fn run(shared: &Shared, hwnd: isize) {
             active_generation = state.generation;
             let paused = state.request.is_none();
             drop(state);
+            if paused && let Some(current) = &mut capture {
+                idle.park(current);
+            }
             reset_capture(&mut capture, paused);
             continue;
         }
         let Some(request) = state.request.clone() else {
-            shared.changed.wait(&mut state);
+            idle.wait_for_resume(shared, state);
             continue;
         };
         drop(state);
         let start = Instant::now();
-        let result = capture
-            .get_or_insert_with(|| Capture::new(hwnd))
-            .render(&request);
+        let current = capture.get_or_insert_with(|| Capture::new(hwnd));
+        idle.resume(current, &request);
+        let result = current.render(&request);
         cadence.rendered(shared, (active_generation, start), result);
         cadence.wait(shared, &request, start);
     }
@@ -843,6 +936,156 @@ mod tests {
             input: super::super::interaction::LensInput::SHADER_DEFAULTS,
             invisible_mode: false,
         })
+    }
+
+    mod live {
+        use super::*;
+        use std::io::Write;
+        use windows_sys::Win32::System::Threading::{
+            GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+            WS_POPUP,
+        };
+        pub(super) fn sample(phase: &str, cycle: usize) -> Result<(i32, u32, i32)> {
+            // SAFETY: current-process pseudo handle, counters have no output pointers.
+            let (process, gdi, user) = unsafe {
+                let process = GetCurrentProcess();
+                (
+                    process,
+                    GetGuiResources(process, GR_GDIOBJECTS),
+                    GetGuiResources(process, GR_USEROBJECTS),
+                )
+            };
+            let memory =
+                vnotch_rust::sys::m04::win32_misc::get_process_memory_info(process as i64)?;
+            let (threads, handles) =
+                vnotch_rust::sys::m03::perf::sample_thread_and_handle_counts(1, &mut 0, &mut 0, 1)?;
+            writeln!(
+                std::io::stdout().lock(),
+                "GLASS {phase} {cycle} {} {} {gdi} {user} {threads} {handles}",
+                memory.WorkingSetSize / 1024,
+                memory.PrivateUsage / 1024
+            )?;
+            Ok((handles, gdi, threads))
+        }
+        fn pump() {
+            let mut msg = MSG::default();
+            // SAFETY: Dispatch messages on the test window's owning thread.
+            unsafe {
+                while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        pub(super) struct Window(pub(super) isize);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                // SAFETY: Owned hidden test window on its creation thread.
+                unsafe {
+                    DestroyWindow(self.0 as _);
+                }
+            }
+        }
+
+        pub(super) fn window() -> Result<Window> {
+            let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+            // SAFETY: NUL-terminated system class and no borrowed user data.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Window(hwnd as isize))
+        }
+
+        pub(super) fn toggle(
+            worker: &Worker,
+            req: &Request,
+            phase: &str,
+            cycle: usize,
+        ) -> Result<()> {
+            worker.update(Some(req.clone()));
+            let start = Instant::now();
+            while worker.receive().is_none() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "{phase} cycle {cycle} failed to render"
+                );
+                pump();
+            }
+            sample(phase, cycle)?;
+            worker.update(None);
+            while *CAPTURE_USERS.lock() != 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(9),
+                    "capture retained after pause"
+                );
+                pump();
+            }
+            Ok(())
+        }
+    }
+
+    // Requires an unlocked Windows desktop and exclusive use of the process counters.
+    #[test]
+    #[ignore = "live DWM capture; run in isolation with --ignored --nocapture"]
+    fn live_glass_toggle_resources() -> Result<()> {
+        let window = live::window()?;
+        let worker = Worker::start(window.0, 0x8001)?;
+        let mut req = request()?;
+        live::sample("start", 0)?;
+        for (phase, gpu, invisible) in [
+            ("gpu", true, false),
+            ("cpu", false, false),
+            ("composite", false, true),
+        ] {
+            req.config.use_gpu_refraction = gpu;
+            req.invisible_mode = invisible;
+            let mut baseline = (0, 0, 0);
+            for cycle in 1..=40 {
+                live::toggle(&worker, &req, phase, cycle)?;
+                if cycle % 10 == 0 {
+                    std::thread::sleep(Duration::from_millis(900));
+                }
+                let counts = live::sample("off", cycle)?;
+                if cycle == 10 {
+                    baseline = counts;
+                }
+                if cycle == 40 {
+                    assert!(
+                        counts.0 <= baseline.0 + 24
+                            && counts.1 <= baseline.1 + 4
+                            && counts.2 <= baseline.2 + 6,
+                        "{phase} (handles, GDI, threads) grew from {baseline:?} to {counts:?}"
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_secs(4));
+            live::sample("idle", 40)?;
+        }
+        drop(worker);
+        drop(window);
+        std::thread::sleep(Duration::from_secs(4));
+        live::sample("end", 120)?;
+        Ok(())
     }
 
     #[test]

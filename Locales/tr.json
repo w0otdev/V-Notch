@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Bir şeyi basitçe açıkla",
   "spotlight.ai.providerError": "AI sağlayıcısı bir hata döndürdü. Yeniden deneyin; hata kodu aşağıda gösterilir.",
   "spotlight.ai.rateError": "Hız sınırına veya kotaya ulaşıldı. API hesabınızı kontrol edin veya daha sonra deneyin.",
+  "spotlight.ai.privateLimitError": "Özel sohbet sınırına ulaşıldı. Yeni bir sohbet başlatın.",
   "spotlight.ai.requestError": "Geçersiz istek. Model ayarlarını kontrol edin veya konuşmayı kısaltın.",
   "spotlight.ai.requestTimeout": "AI isteği zaman aşımına uğradı. Alınan metin korunur; yeniden deneyin.",
   "spotlight.ai.saveError": "Sohbet geçmişi bu cihaza kaydedilemedi.",

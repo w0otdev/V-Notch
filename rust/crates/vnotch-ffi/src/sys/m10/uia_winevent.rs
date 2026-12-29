@@ -161,12 +161,16 @@ pub(crate) struct BrowserActionCmd {
     pub(crate) action: BrowserTabAction,
     pub(crate) hwnd: isize,
     pub(crate) reply: std::sync::mpsc::SyncSender<bool>,
+    deadline: std::time::Instant,
+    ticket: std::sync::Arc<()>,
 }
 
 /// Thread-safe handle to the background STA COM/WinEvent worker (zero-cost until `start`).
 #[derive(Debug)]
 pub struct StaUiaWorker {
     filter: std::sync::Arc<WinEventCaptionFilter>,
+    #[cfg(all(windows, not(miri)))]
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(all(windows, not(miri)))]
     thread_id: AtomicU32,
     last_media_hwnd: AtomicIsize,
@@ -191,6 +195,8 @@ impl StaUiaWorker {
     pub fn new() -> Self {
         Self {
             filter: std::sync::Arc::new(WinEventCaptionFilter::new()),
+            #[cfg(all(windows, not(miri)))]
+            stopping: std::sync::Arc::default(),
             #[cfg(all(windows, not(miri)))]
             thread_id: AtomicU32::new(0),
             last_media_hwnd: AtomicIsize::new(0),
@@ -238,31 +244,43 @@ impl StaUiaWorker {
         #[cfg(all(windows, not(miri)))]
         {
             let mut guard = self.join.lock();
-            if guard.is_some() {
+            if guard.as_ref().is_some_and(|thread| !thread.is_finished()) {
                 return;
             }
+            static PUMPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            let Ok(permit) = PUMPS.try_acquire() else {
+                return;
+            };
+            let stopping = std::sync::Arc::clone(&self.stopping);
+            stopping.store(false, Ordering::Release);
             if let Ok(mut done) = self.exit_signal.0.lock() {
                 *done = false;
             }
             let filter = std::sync::Arc::clone(&self.filter);
             let exit_sig = std::sync::Arc::clone(&self.exit_signal);
             let actions = std::sync::Arc::clone(&self.pending_actions);
-            let tid_out = ArcTidBridge::new();
-            let tid_ref = std::sync::Arc::clone(&tid_out);
+            let (tid_tx, tid_rx) = std::sync::mpsc::sync_channel(1);
             let handle = std::thread::Builder::new()
                 .name("vnotch-sta-uia".to_owned())
                 .stack_size(256 * 1024)
                 .spawn(move || {
+                    let _permit = permit;
                     win32_sta::run_sta_pump(win32_sta::StaPumpArgs {
+                        stopping: &stopping,
                         filter: &filter,
                         callback: on_caption,
                         actions,
-                        tid_bridge: &tid_ref,
+                        tid_tx,
                         exit_signal: &exit_sig,
                     });
                 });
             if let Ok(jh) = handle {
-                let tid = tid_out.wait_tid();
+                let tid = tid_rx
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .unwrap_or(0);
+                if tid == 0 {
+                    self.stopping.store(true, Ordering::Release);
+                }
                 self.thread_id.store(tid, Ordering::Release);
                 *guard = Some(jh);
             }
@@ -271,19 +289,25 @@ impl StaUiaWorker {
         let _ = on_caption;
     }
 
-    /// Signals `WM_QUIT` to the STA thread and waits up to `500 ms` before detaching.
+    /// Keep the retiring generation until the pump exits, even if posting fails.
     pub fn stop(&self) {
         #[cfg(all(windows, not(miri)))]
         {
+            let mut guard = self.join.lock();
+            if guard.is_none() {
+                return;
+            }
+            self.stopping.store(true, Ordering::Release);
             let tid = self.thread_id.swap(0, Ordering::AcqRel);
+            self.pending_actions.lock().clear();
             if tid != 0 {
                 win32_sta::post_quit(tid);
             }
-            let finished =
-                wait_exit_signal(&self.exit_signal, std::time::Duration::from_millis(500));
-            if let Some(jh) = self.join.lock().take()
-                && finished
-            {
+            let finished = guard
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+                || wait_exit_signal(&self.exit_signal, std::time::Duration::from_millis(500));
+            if finished && let Some(jh) = guard.take() {
                 let _ = jh.join();
             }
         }
@@ -313,14 +337,35 @@ impl StaUiaWorker {
                 return false;
             }
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            self.pending_actions.lock().push_back(BrowserActionCmd {
-                action,
-                hwnd,
-                reply: tx,
-            });
-            win32_sta::post_browser_action(tid);
-            rx.recv_timeout(std::time::Duration::from_millis(1500))
-                .unwrap_or(false)
+            let ticket = std::sync::Arc::new(());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            {
+                let mut queue = self.pending_actions.lock();
+                if queue.len() >= 16
+                    || self.thread_id.load(Ordering::Acquire) != tid
+                    || self.stopping.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+                queue.push_back(BrowserActionCmd {
+                    action,
+                    hwnd,
+                    reply: tx,
+                    deadline,
+                    ticket: ticket.clone(),
+                });
+                if !win32_sta::post_browser_action(tid) {
+                    queue.pop_back();
+                    return false;
+                }
+            }
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or_else(|_| {
+                    self.pending_actions
+                        .lock()
+                        .retain(|cmd| !std::sync::Arc::ptr_eq(&ticket, &cmd.ticket));
+                    false
+                })
         }
         #[cfg(not(all(windows, not(miri))))]
         {
@@ -349,47 +394,9 @@ fn wait_exit_signal(
 }
 
 #[cfg(all(windows, not(miri)))]
-pub(crate) struct ArcTidBridge {
-    tid: AtomicU32,
-    pair: (std::sync::Mutex<bool>, std::sync::Condvar),
-}
-
-#[cfg(all(windows, not(miri)))]
-impl ArcTidBridge {
-    fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            tid: AtomicU32::new(0),
-            pair: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
-        })
-    }
-
-    fn publish(&self, tid: u32) {
-        self.tid.store(tid, Ordering::Release);
-        let (lock, cv) = &self.pair;
-        if let Ok(mut ready) = lock.lock() {
-            *ready = true;
-            cv.notify_all();
-        }
-    }
-
-    fn wait_tid(&self) -> u32 {
-        let (lock, cv) = &self.pair;
-        if let Ok(mut ready) = lock.lock() {
-            while !*ready {
-                let Ok(next) = cv.wait(ready) else {
-                    break;
-                };
-                ready = next;
-            }
-        }
-        self.tid.load(Ordering::Acquire)
-    }
-}
-
-#[cfg(all(windows, not(miri)))]
 pub(crate) mod win32_sta {
     use super::{
-        ArcTidBridge, BrowserActionCmd, BrowserTabAction, MAX_WATCHED_PIDS, VisibleWindowInfo,
+        BrowserActionCmd, BrowserTabAction, MAX_WATCHED_PIDS, VisibleWindowInfo,
         WinEventCaptionFilter,
     };
     use std::cell::RefCell;
@@ -410,10 +417,11 @@ pub(crate) mod win32_sta {
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_LEFT, VK_MENU,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EnumWindows, GA_ROOT, GetAncestor, GetMessageW,
+        DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EnumWindows, GA_ROOT, GetAncestor,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        MSG, PeekMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
-        TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT,
+        MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT,
+        SW_RESTORE, SetForegroundWindow, ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT,
     };
     use windows_sys::core::BOOL;
 
@@ -424,7 +432,8 @@ pub(crate) mod win32_sta {
         pub(crate) filter: &'a Arc<WinEventCaptionFilter>,
         pub(crate) callback: Arc<dyn Fn(u32, String) + Send + Sync>,
         pub(crate) actions: Arc<parking_lot::Mutex<VecDeque<BrowserActionCmd>>>,
-        pub(crate) tid_bridge: &'a ArcTidBridge,
+        pub(crate) tid_tx: std::sync::mpsc::SyncSender<u32>,
+        pub(crate) stopping: &'a std::sync::atomic::AtomicBool,
         pub(crate) exit_signal: &'a (Mutex<bool>, Condvar),
     }
 
@@ -486,7 +495,10 @@ pub(crate) mod win32_sta {
         // SAFETY: STA thread initializes COM once, pumps Win32 messages with per-PID hooks,
         // executes queued UIA browser actions on-thread, and symmetrically unhooks + uninitializes COM.
         unsafe {
-            let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            if CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+                let _ = args.tid_tx.send(0);
+                return;
+            }
             let tid = GetCurrentThreadId();
             let mut msg = MSG::default();
             PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, 0);
@@ -498,8 +510,15 @@ pub(crate) mod win32_sta {
             });
             let mut hooks = [std::ptr::null_mut(); MAX_WATCHED_PIDS];
             rehook_watched_pids(args.filter, &mut hooks);
-            args.tid_bridge.publish(tid);
-            pump_sta_messages(&mut msg, args.filter, &args.actions, &mut hooks);
+            if args.tid_tx.send(tid).is_ok() {
+                pump_sta_messages(
+                    &mut msg,
+                    args.filter,
+                    &args.actions,
+                    &mut hooks,
+                    args.stopping,
+                );
+            }
             drain_pending_actions(&args.actions, false);
             unhook_all(&mut hooks);
             STA_HOOK_CTX.with(|cell| {
@@ -518,10 +537,18 @@ pub(crate) mod win32_sta {
         filter: &Arc<WinEventCaptionFilter>,
         actions: &parking_lot::Mutex<VecDeque<BrowserActionCmd>>,
         hooks: &mut [HWINEVENTHOOK; MAX_WATCHED_PIDS],
+        stopping: &std::sync::atomic::AtomicBool,
     ) {
         // SAFETY: Runs exclusively on the STA pump thread initialized in `run_sta_pump`.
         unsafe {
-            while GetMessageW(msg, std::ptr::null_mut(), 0, 0) > 0 {
+            while !stopping.load(std::sync::atomic::Ordering::Acquire) {
+                if PeekMessageW(msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 200, QS_ALLINPUT);
+                    continue;
+                }
+                if msg.message == WM_QUIT {
+                    break;
+                }
                 if msg.message == WM_APP_REHOOK {
                     rehook_watched_pids(filter, hooks);
                     continue;
@@ -536,12 +563,16 @@ pub(crate) mod win32_sta {
         }
     }
 
-    fn drain_pending_actions(
+    pub(super) fn drain_pending_actions(
         actions: &parking_lot::Mutex<VecDeque<BrowserActionCmd>>,
         execute: bool,
     ) {
-        while let Some(cmd) = actions.lock().pop_front() {
+        loop {
+            let Some(cmd) = actions.lock().pop_front() else {
+                break;
+            };
             let ok = execute
+                && std::time::Instant::now() < cmd.deadline
                 && crate::sys::m10::uia_com::perform_uia_browser_action(cmd.hwnd, cmd.action);
             let _ = cmd.reply.send(ok);
         }
@@ -587,16 +618,9 @@ pub(crate) mod win32_sta {
         }
     }
 
-    pub fn post_browser_action(tid: u32) {
-        // SAFETY: `tid` belongs to the active STA worker pump.
-        unsafe {
-            let _ = PostThreadMessageW(
-                tid,
-                WM_APP_BROWSER_ACTION,
-                WPARAM::default(),
-                LPARAM::default(),
-            );
-        }
+    pub fn post_browser_action(tid: u32) -> bool {
+        // SAFETY: Posts a message without pointer payload to the current pump.
+        unsafe { PostThreadMessageW(tid, WM_APP_BROWSER_ACTION, 0, 0) != 0 }
     }
 
     pub fn post_quit(tid: u32) {
@@ -773,6 +797,33 @@ pub(crate) mod win32_sta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, not(miri)))]
+    #[cfg(all(windows, not(miri)))]
+    #[test]
+    fn failed_post_removes_the_queued_action() {
+        let worker = StaUiaWorker::new();
+        worker.thread_id.store(u32::MAX, Ordering::Release);
+        worker.set_last_media_hwnd(1);
+        assert!(!worker.perform_browser_action(BrowserTabAction::Activate));
+        assert!(worker.pending_actions.lock().is_empty());
+    }
+
+    #[test]
+    fn expired_actions_are_removed_without_executing() {
+        let worker = StaUiaWorker::new();
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        worker.pending_actions.lock().push_back(BrowserActionCmd {
+            action: BrowserTabAction::Activate,
+            hwnd: 1,
+            reply,
+            deadline: std::time::Instant::now(),
+            ticket: std::sync::Arc::new(()),
+        });
+        win32_sta::drain_pending_actions(&worker.pending_actions, true);
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert!(worker.pending_actions.lock().is_empty());
+    }
 
     #[test]
     fn caption_filter_dedups_and_enforces_four_pid_cap() {

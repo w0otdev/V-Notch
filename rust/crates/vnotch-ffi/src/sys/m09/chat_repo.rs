@@ -199,6 +199,14 @@ impl ChatRepoActor {
     pub fn enqueue_save_json(&self, chat_json: &str) -> Result<bool, VnCoreError> {
         let chat: SpotlightSavedChat = serde_json::from_str(chat_json)
             .map_err(|_| VnCoreError::InvalidArg("malformed SpotlightSavedChat JSON"))?;
+        self.enqueue_save(chat)
+    }
+
+    /// Moves an already decoded native snapshot into the serial save queue.
+    ///
+    /// # Errors
+    /// Returns a validation, queue capacity or actor startup error.
+    pub fn enqueue_save(&self, chat: SpotlightSavedChat) -> Result<bool, VnCoreError> {
         validate_guid_n(&chat.id)?;
         let tx = self.ensure_actor_tx()?;
         self.save_queue.lock().enqueue(chat)?;

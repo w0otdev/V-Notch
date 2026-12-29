@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Explain something simply",
   "spotlight.ai.providerError": "The AI provider returned an error. Try again; the error code is shown below.",
   "spotlight.ai.rateError": "Rate limit or quota reached. Check your API account or try again later.",
+  "spotlight.ai.privateLimitError": "Private chat limit reached. Start a new chat.",
   "spotlight.ai.requestError": "Invalid request. Check the model settings or shorten the conversation.",
   "spotlight.ai.requestTimeout": "The AI request timed out. Any received text is kept; try again.",
   "spotlight.ai.saveError": "Could not save chat history on this device.",

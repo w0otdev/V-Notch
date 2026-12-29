@@ -623,7 +623,7 @@ pub struct VolumeSource {
     enumerator: SendEnumerator,
     client: SendClient,
     sink_ref: *const EndpointNotificationSink_Impl,
-    default_endpoint_handle: Mutex<Option<i64>>,
+    endpoint: Mutex<EndpointCache>,
 }
 
 // SAFETY: `sink_ref` points to the ref-counted COM object owned by `client` until `Drop` / `Unregister`.
@@ -675,32 +675,67 @@ pub fn volume_source_create(
             enumerator: SendEnumerator(enumerator),
             client: SendClient(client),
             sink_ref: sink_ptr,
-            default_endpoint_handle: Mutex::new(None),
+            endpoint: Mutex::default(),
         })
         .map_err(|e| (e, -2_147_024_882_i32))?;
     Ok(id)
 }
 
-fn acquire_cached_endpoint(source: &VolumeSource) -> Result<i64, (VnCoreError, i32)> {
-    if let Some(existing) = *source.default_endpoint_handle.lock() {
-        return Ok(existing);
-    }
-    let opened = volume_endpoint_open()?;
-    let mut guard = source.default_endpoint_handle.lock();
-    if let Some(existing) = *guard {
-        drop(guard);
-        let _ = volume_endpoint_close(opened);
-        Ok(existing)
-    } else {
-        *guard = Some(opened);
-        Ok(opened)
+#[derive(Default)]
+struct EndpointCache {
+    closed: bool,
+    handle: Option<i64>,
+}
+
+impl Drop for EndpointCache {
+    fn drop(&mut self) {
+        if let Some(ep) = self.handle.take() {
+            let _ = volume_endpoint_close(ep);
+        }
     }
 }
 
+fn acquire_cached_endpoint(source: &VolumeSource) -> Result<i64, (VnCoreError, i32)> {
+    {
+        let cache = source.endpoint.lock();
+        if cache.closed {
+            return Err((
+                VnCoreError::InvalidArg("closed volume source"),
+                -2_147_024_809,
+            ));
+        }
+        if let Some(ep) = cache.handle {
+            return Ok(ep);
+        }
+    }
+    publish_endpoint(&source.endpoint, volume_endpoint_open()?, |ep| {
+        let _ = volume_endpoint_close(ep);
+    })
+}
+
+fn publish_endpoint(
+    cache: &Mutex<EndpointCache>,
+    opened: i64,
+    close: impl FnOnce(i64),
+) -> Result<i64, (VnCoreError, i32)> {
+    let mut guard = cache.lock();
+    if !guard.closed && guard.handle.is_none() {
+        guard.handle = Some(opened);
+        return Ok(opened);
+    }
+    let existing = guard.handle;
+    drop(guard);
+    close(opened);
+    existing.ok_or((
+        VnCoreError::InvalidArg("closed volume source"),
+        -2_147_024_809,
+    ))
+}
+
 fn clear_cached_endpoint_if_matches(source: &VolumeSource, ep: i64) {
-    let mut guard = source.default_endpoint_handle.lock();
-    if *guard == Some(ep) {
-        *guard = None;
+    let mut guard = source.endpoint.lock();
+    if guard.handle == Some(ep) {
+        guard.handle = None;
         drop(guard);
         let _ = volume_endpoint_close(ep);
     }
@@ -753,7 +788,15 @@ pub fn volume_source_destroy(handle: i64) -> bool {
     let Some(lease) = VOLUME_SOURCES.acquire(handle) else {
         return false;
     };
-    if let Some(ep) = lease.default_endpoint_handle.lock().take() {
+    let endpoint = {
+        let mut cache = lease.endpoint.lock();
+        if cache.closed {
+            return false;
+        }
+        cache.closed = true;
+        cache.handle.take()
+    };
+    if let Some(ep) = endpoint {
         let _ = volume_endpoint_close(ep);
     }
     // SAFETY: `sink_ref` remains live while `lease.client` holds the COM reference.
@@ -770,6 +813,16 @@ pub fn volume_source_destroy(handle: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_wins_over_a_late_endpoint_open() {
+        let cache = Mutex::new(EndpointCache::default());
+        cache.lock().closed = true;
+        let mut discarded = None;
+        assert!(publish_endpoint(&cache, 77, |ep| discarded = Some(ep)).is_err());
+        assert_eq!(discarded, Some(77));
+        assert!(cache.lock().handle.is_none());
+    }
 
     #[test]
     fn build_endpoint_id_z_accepts_511_with_single_nul_and_rejects_512() {

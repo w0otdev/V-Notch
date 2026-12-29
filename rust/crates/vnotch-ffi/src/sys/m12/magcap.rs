@@ -22,9 +22,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetThreadId, INFINITE, QueueUserWorkItem, ResetEvent,
-    SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, WT_EXECUTELONGFUNCTION,
-    WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetThreadId, INFINITE, ResetEvent, SetEvent,
+    SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
@@ -52,6 +51,9 @@ const FILTER_MODE_EXCLUDE: u32 = 0;
 /// Successful Magnification initialization stage code.
 pub const INIT_OK: i32 = 0;
 const INIT_MAG_FAILED: i32 = 1;
+// Match the compositor's four monitor slots. A stuck pump retains its own permit.
+const MAX_MAG_PUMPS: usize = 4;
+static MAG_PUMPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_MAG_PUMPS);
 const INIT_HOST_FAILED: i32 = 2;
 const INIT_CONTROL_FAILED: i32 = 3;
 const INIT_CALLBACK_UNSUPPORTED: i32 = 4;
@@ -352,7 +354,6 @@ pub struct MagnifierSource {
     init_stage: AtomicI32,
     source_fail_count: AtomicI64,
     callback_enter_count: AtomicI64,
-    teardown_queued: AtomicBool,
     filters: Mutex<Vec<isize>>,
     filter_dirty: AtomicBool,
     filter_version: AtomicI32,
@@ -391,7 +392,6 @@ impl MagnifierSource {
             init_stage: AtomicI32::new(INIT_OK),
             source_fail_count: AtomicI64::new(0),
             callback_enter_count: AtomicI64::new(0),
-            teardown_queued: AtomicBool::new(false),
             filters: Mutex::new(Vec::new()),
             filter_dirty: AtomicBool::new(true),
             filter_version: AtomicI32::new(0),
@@ -449,6 +449,9 @@ impl MagnifierSource {
                 return None;
             }
             pump = self.pump.lock();
+            if pump.retiring || pump.thread.is_some() {
+                return None;
+            }
         }
         Some(pump)
     }
@@ -471,10 +474,17 @@ impl MagnifierSource {
         self.init_stage.store(INIT_OK, Ordering::Release);
         self.filter_dirty.store(true, Ordering::Release);
         self.running.store(true, Ordering::Release);
+        let Ok(permit) = MAG_PUMPS.try_acquire() else {
+            self.running.store(false, Ordering::Release);
+            return false;
+        };
         let cloned = Arc::clone(self);
         let Ok(join) = std::thread::Builder::new()
             .name("VNotchMagCap".into())
-            .spawn(move || cloned.pump_main())
+            .spawn(move || {
+                let _permit = permit;
+                cloned.pump_main();
+            })
         else {
             self.running.store(false, Ordering::Release);
             return false;
@@ -511,10 +521,12 @@ impl MagnifierSource {
                     return false;
                 }
             }
-            if let Some(j) = pump.thread.take() {
-                let _ = j.join();
-            }
             pump.raw_thread_handle = None;
+        } else if pump.thread.as_ref().is_some_and(|j| !j.is_finished()) {
+            return false;
+        }
+        if let Some(join) = pump.thread.take() {
+            let _ = join.join();
         }
         self.frame.lock().clear();
         true
@@ -523,33 +535,20 @@ impl MagnifierSource {
     /// Retires the source safely when its thread is blocked inside DWM beyond `JOIN_TIMEOUT_MS`.
     pub fn retire_or_stop(self: &Arc<Self>, handle: i64) -> bool {
         self.pump.lock().retiring = true;
-        if self.stop() {
-            SOURCES.remove(handle);
-            return true;
-        }
-        if !self.teardown_queued.swap(true, Ordering::AcqRel) {
-            let cloned = Arc::clone(self);
-            let boxed = Box::into_raw(Box::new(cloned));
-            // SAFETY: `reap_worker` takes ownership of `boxed` on success; freed on failure.
-            let queued = unsafe {
-                QueueUserWorkItem(Some(reap_worker), boxed.cast(), WT_EXECUTELONGFUNCTION)
-            };
-            if queued != 0 {
-                SOURCES.remove(handle);
-            } else {
-                // SAFETY: `QueueUserWorkItem` failed so we reclaim `boxed` immediately.
-                unsafe {
-                    drop(Box::from_raw(boxed));
-                }
-                self.teardown_queued.store(false, Ordering::Release);
-            }
-        }
-        false
+        // The pump closure owns an Arc until all callbacks and window teardown finish.
+        // Dropping a JoinHandle on thread exit detaches it without requiring a reaper.
+        let stopped = self.stop();
+        let _ = SOURCES.remove(handle);
+        stopped
     }
 
     /// Enables or pauses magnifier scaling callbacks.
     pub fn set_capture_enabled(&self, enabled: bool) {
         self.capture_enabled.store(enabled, Ordering::Release);
+        // A quick resume may coalesce both wakeups before the pump observes the pause.
+        if !enabled {
+            self.frame.lock().clear();
+        }
         self.signal_request();
     }
 
@@ -810,14 +809,16 @@ filterVer={}/{} (applied={}) ageMs={} zeroCrop={} frame={}x{}@({},{}) req=({},{}
 
     fn pump_main(&self) {
         // SAFETY: enters STA for Magnification API on this pump thread.
-        unsafe {
-            let _ = CoInitializeEx(core::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        if unsafe { CoInitializeEx(core::ptr::null(), COINIT_APARTMENTTHREADED as u32) } < 0 {
+            self.fail_init(INIT_MAG_FAILED);
+            return;
         }
         CURRENT_SOURCE.set(&raw const *self);
         let api = load_mag_api();
         // SAFETY: `MagInitialize` initializes Magnification runtime on this STA thread.
         let init_ok = api.is_complete() && api.initialize.is_some_and(|f| unsafe { f() } != 0);
         if !init_ok {
+            CURRENT_SOURCE.set(core::ptr::null());
             self.fail_init(INIT_MAG_FAILED);
             // SAFETY: pairs `CoInitializeEx` above.
             unsafe {
@@ -1286,28 +1287,36 @@ unsafe extern "system" fn scaling_trampoline(
     .unwrap_or(FALSE)
 }
 
-unsafe extern "system" fn reap_worker(param: *mut c_void) -> u32 {
-    if param.is_null() {
-        return 0;
-    }
-    // SAFETY: `param` was allocated via `Box::into_raw` in `retire_or_stop`.
-    let source = unsafe { Box::from_raw(param.cast::<Arc<MagnifierSource>>()) };
-    if let Some(raw_handle) = source.pump.lock().raw_thread_handle.as_ref().map(|h| h.0) {
-        // SAFETY: waits indefinitely on the background pump thread before joining and dropping `source`.
-        unsafe {
-            let _ = WaitForSingleObject(raw_handle, INFINITE);
-        }
-    }
-    let _ = source.stop();
-    0
-}
-
 /// Global registry holding active `MagnifierSource` instances across the FFI boundary.
 pub static SOURCES: ImmortalRegistry<MagnifierSource> = ImmortalRegistry::new();
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_resume_cannot_expose_a_pre_pause_frame() {
+        let source = MagnifierSource::new();
+        {
+            let mut frame = source.frame.lock();
+            frame.completed = vec![1; 1024];
+            frame.has_completed = true;
+        }
+        source.set_capture_enabled(false);
+        source.set_capture_enabled(true);
+        let frame = source.frame.lock();
+        assert!(!frame.has_completed);
+        assert_eq!(frame.completed.capacity(), 0);
+    }
+
+    #[test]
+    fn timed_out_pump_keeps_its_slot_until_thread_exit() {
+        let slot = MAG_PUMPS.try_acquire().unwrap();
+        let left = MAG_PUMPS.available_permits();
+        assert!(left < MAX_MAG_PUMPS);
+        drop(slot);
+        assert!(MAG_PUMPS.available_permits() > left);
+    }
 
     #[test]
     fn settled_commit_uses_active_rect_and_rejects_undersized_frames() {

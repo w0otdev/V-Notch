@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Jelaskan sesuatu dengan sederhana",
   "spotlight.ai.providerError": "Penyedia AI mengembalikan kesalahan. Coba lagi; kode kesalahan ditampilkan di bawah.",
   "spotlight.ai.rateError": "Batas laju atau kuota tercapai. Periksa akun API Anda atau coba lagi nanti.",
+  "spotlight.ai.privateLimitError": "Batas obrolan pribadi tercapai. Mulai obrolan baru.",
   "spotlight.ai.requestError": "Permintaan tidak valid. Periksa pengaturan model atau persingkat percakapan.",
   "spotlight.ai.requestTimeout": "Permintaan AI kehabisan waktu. Teks yang diterima tetap disimpan; coba lagi.",
   "spotlight.ai.saveError": "Tidak dapat menyimpan riwayat percakapan di perangkat ini.",

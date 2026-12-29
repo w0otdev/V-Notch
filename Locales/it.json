@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Spiegami qualcosa in modo semplice",
   "spotlight.ai.providerError": "Il fornitore IA ha restituito un errore. Riprova; il codice di errore è mostrato sotto.",
   "spotlight.ai.rateError": "Limite di frequenza o quota raggiunti. Verifica il tuo account API o riprova più tardi.",
+  "spotlight.ai.privateLimitError": "Limite della chat privata raggiunto. Avvia una nuova chat.",
   "spotlight.ai.requestError": "Richiesta non valida. Verifica le impostazioni del modello o accorcia la conversazione.",
   "spotlight.ai.requestTimeout": "La richiesta IA è scaduta. Il testo ricevuto viene conservato; riprova.",
   "spotlight.ai.saveError": "Impossibile salvare la cronologia su questo dispositivo.",

@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Erkläre mir etwas einfach",
   "spotlight.ai.providerError": "Der KI-Anbieter hat einen Fehler gemeldet. Versuche es erneut; der Fehlercode wird unten angezeigt.",
   "spotlight.ai.rateError": "Ratenlimit oder Kontingent erreicht. Prüfe dein API-Konto oder versuche es später erneut.",
+  "spotlight.ai.privateLimitError": "Limit für diesen privaten Chat erreicht. Starte einen neuen Chat.",
   "spotlight.ai.requestError": "Ungültige Anfrage. Prüfe die Modelleinstellungen oder kürze die Unterhaltung.",
   "spotlight.ai.requestTimeout": "Zeitüberschreitung bei der KI-Anfrage. Empfangener Text bleibt erhalten; versuche es erneut.",
   "spotlight.ai.saveError": "Der Chatverlauf konnte auf diesem Gerät nicht gespeichert werden.",

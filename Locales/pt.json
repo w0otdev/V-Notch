@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "Explique algo de forma simples",
   "spotlight.ai.providerError": "O provedor de IA retornou um erro. Tente novamente; o código do erro aparece abaixo.",
   "spotlight.ai.rateError": "Limite de taxa ou cota atingidos. Verifique sua conta de API ou tente mais tarde.",
+  "spotlight.ai.privateLimitError": "Limite da conversa privada atingido. Inicie uma nova conversa.",
   "spotlight.ai.requestError": "Solicitação inválida. Verifique as configurações do modelo ou encurte a conversa.",
   "spotlight.ai.requestTimeout": "A solicitação à IA excedeu o tempo limite. O texto recebido foi mantido; tente novamente.",
   "spotlight.ai.saveError": "Não foi possível salvar o histórico neste dispositivo.",

@@ -950,6 +950,15 @@ pub fn parse_spotify_window_title(window_title: &str) -> Option<(String, String)
     Some((a.to_owned(), t.to_owned()))
 }
 
+/// SMTC exposes the clip length without a preview flag.
+#[must_use]
+pub fn is_tidal_preview_duration(duration_ticks: i64) -> bool {
+    use super::progress::TICKS_PER_SECOND;
+    [30, 60].into_iter().any(|seconds| {
+        duration_ticks.abs_diff(seconds * TICKS_PER_SECOND) <= TICKS_PER_SECOND.unsigned_abs()
+    })
+}
+
 /// TIDAL Web can show the artist or album page while SMTC reports the playing song.
 #[must_use]
 pub fn matches_tidal_page(window_title: &str, artist: &str, album: &str) -> bool {

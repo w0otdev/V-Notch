@@ -686,7 +686,12 @@ pub fn acquire_shell_event_session(session: i64) -> Option<Arc<EventQueue<ShellE
 /// Destroys a [`ShellEvent`] session handle.
 #[must_use]
 pub fn destroy_shell_event_session(session: i64) -> bool {
-    SHELL_SESSIONS.remove(session)
+    let removed = SHELL_SESSIONS.remove(session);
+    #[cfg(feature = "ffi-exports")]
+    if removed {
+        crate::sys::m05::release_m05_session(session);
+    }
+    removed
 }
 
 #[cfg(test)]

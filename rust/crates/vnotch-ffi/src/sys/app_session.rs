@@ -166,7 +166,11 @@ impl AppSession {
                 flag.store(true, Ordering::Release);
             }
         }
-        APP_SESSIONS.remove(handle)
+        let removed = APP_SESSIONS.remove(handle);
+        if removed {
+            crate::sys::m05::release_m05_session(handle);
+        }
+        removed
     }
 
     /// Drains queued [`AppSessionEvent`] items into `out` (bounded by `max_items`).

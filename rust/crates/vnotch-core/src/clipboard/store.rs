@@ -50,6 +50,26 @@ use super::vault::{ClipboardVault, PreparedUnlock, UnlockSnapshot, atomic_write_
 const TICKS_PER_SECOND: i64 = 10_000_000;
 const TICKS_PER_DAY: i64 = 86_400 * TICKS_PER_SECOND;
 const SCREENSHOT_DEDUP_TICKS: i64 = 2 * TICKS_PER_SECOND;
+const MAX_BACKFILL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BACKFILL_ITEMS: usize = 2048;
+
+#[derive(Default)]
+struct SearchBackfill {
+    entries: Vec<(EntryId, String)>,
+    bytes: usize,
+}
+
+impl SearchBackfill {
+    fn push(&mut self, id: EntryId, text: String) {
+        if self.entries.len() < MAX_BACKFILL_ITEMS
+            && text.capacity() <= MAX_BACKFILL_BYTES - self.bytes
+        {
+            self.bytes += text.capacity();
+            self.entries.push((id, text));
+        }
+    }
+}
+
 const DEFAULT_PREVIEW_CACHE_ITEMS: usize = 24;
 const DEFAULT_PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const FILE_ATTR_REPARSE_POINT: u32 = 0x400;
@@ -651,7 +671,7 @@ impl ClipboardStore {
             personal,
             tokens: &tokens,
         };
-        let mut backfill = Vec::new();
+        let mut backfill = SearchBackfill::default();
         let (cards, has_more, next_offset) =
             self.collect_search_cards_shared(req, &ctx, (&mut should_cancel, &mut backfill))?;
         let category_counts = self.index.category_counts();
@@ -662,7 +682,7 @@ impl ClipboardStore {
                 next_offset,
                 category_counts,
             },
-            backfill,
+            backfill.entries,
         ))
     }
 
@@ -686,7 +706,7 @@ impl ClipboardStore {
         &self,
         req: &SearchPageRequest,
         ctx: &SearchContext<'_>,
-        (should_cancel, backfill): (&mut F, &mut Vec<(EntryId, String)>),
+        (should_cancel, backfill): (&mut F, &mut SearchBackfill),
     ) -> Result<(Vec<ClipboardSearchCard>, bool, i32), VnCoreError>
     where
         F: FnMut() -> bool,
@@ -732,7 +752,7 @@ impl ClipboardStore {
         &self,
         entry: &ClipboardEntry,
         ctx: &SearchContext<'_>,
-        backfill: &mut Vec<(EntryId, String)>,
+        backfill: &mut SearchBackfill,
     ) -> bool {
         if ctx.tokens.is_empty() {
             return true;
@@ -760,7 +780,7 @@ impl ClipboardStore {
         &self,
         entry: &ClipboardEntry,
         ctx: &SearchContext<'_>,
-        backfill: &mut Vec<(EntryId, String)>,
+        backfill: &mut SearchBackfill,
     ) -> bool {
         let Ok(content) = self.read_content(entry.id) else {
             return false;
@@ -778,7 +798,7 @@ impl ClipboardStore {
             SearchMatchOutcome::Match
         );
         if !entry.is_sensitive {
-            backfill.push((entry.id, content.text));
+            backfill.push(entry.id, content.text);
         }
         matched
     }
@@ -3551,6 +3571,20 @@ mod tests {
         let mut store = ClipboardStore::new(root, policy, deps);
         store.initialize().unwrap();
         (store, clock)
+    }
+
+    #[test]
+    fn search_backfill_bounds_retained_capacity_and_entry_count() {
+        let mut fill = SearchBackfill::default();
+        fill.push(
+            EntryId([0; 16]),
+            String::with_capacity(MAX_BACKFILL_BYTES + 1),
+        );
+        assert!(fill.entries.is_empty());
+        for _ in 0..=MAX_BACKFILL_ITEMS {
+            fill.push(EntryId([1; 16]), String::from("hit"));
+        }
+        assert_eq!(fill.entries.len(), MAX_BACKFILL_ITEMS);
     }
 
     #[cfg_attr(miri, ignore)]

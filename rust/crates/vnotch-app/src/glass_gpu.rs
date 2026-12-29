@@ -153,6 +153,11 @@ impl GpuLens {
         })
     }
 
+    pub(super) fn pause(&mut self) {
+        self.device.reset();
+        self.uploaded_len = 0;
+    }
+
     pub(super) fn render_desktop(
         &mut self,
         request: &super::worker::Request,

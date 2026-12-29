@@ -21,6 +21,19 @@ pub(crate) struct WinRtMtaGuard {
 }
 
 impl WinRtMtaGuard {
+    // Async tasks migrate. Each polling thread owns exactly one matching uninitialize.
+    pub(crate) fn ensure_thread() -> Result<(), VnCoreError> {
+        thread_local! {
+            static MTA: std::cell::OnceCell<WinRtMtaGuard> = const { std::cell::OnceCell::new() };
+        }
+        MTA.with(|guard| {
+            if guard.get().is_none() {
+                let _ = guard.set(Self::enter()?);
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn enter() -> Result<Self, VnCoreError> {
         // SAFETY: `RoInitialize(RO_INIT_MULTITHREADED)` initializes WinRT for the calling thread.
         match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {

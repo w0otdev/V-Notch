@@ -1777,11 +1777,13 @@ struct DataObjectVtbl {
     _enum_d_advise: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
+type OleBytes = std::sync::Arc<Zeroizing<Vec<u8>>>;
+
 #[repr(C)]
 struct OleDataObject {
     _vtbl: &'static DataObjectVtbl,
     refs: AtomicU32,
-    formats: Vec<(u16, Vec<u8>)>,
+    formats: Vec<(u16, OleBytes)>,
 }
 
 static DATA_OBJECT_VTBL: DataObjectVtbl = DataObjectVtbl {
@@ -1809,10 +1811,13 @@ fn encode_u16_le(units: &[u16]) -> Vec<u8> {
     out
 }
 
-fn payload_formats(payload: &Payload) -> Vec<(u16, Vec<u8>)> {
+fn payload_formats(payload: &mut Payload) -> Vec<(u16, OleBytes)> {
     let mut out = Vec::new();
     if let Some(cf) = registered_u16(ENTRY_DRAG_FORMAT) {
-        out.push((cf, 1u32.to_le_bytes().to_vec()));
+        out.push((
+            cf,
+            OleBytes::new(Zeroizing::new(1u32.to_le_bytes().to_vec())),
+        ));
     }
     if payload.private {
         for (name, flag) in [
@@ -1821,28 +1826,36 @@ fn payload_formats(payload: &Payload) -> Vec<(u16, Vec<u8>)> {
             ("CanUploadToCloudClipboard", 0u32),
         ] {
             if let Some(cf) = registered_u16(name) {
-                out.push((cf, flag.to_le_bytes().to_vec()));
+                out.push((
+                    cf,
+                    OleBytes::new(Zeroizing::new(flag.to_le_bytes().to_vec())),
+                ));
             }
         }
     }
     if !payload.files.is_empty()
         && let Ok(units) = drop_units(&payload.files)
     {
-        out.push((CF_HDROP_U16, encode_u16_le(&units)));
+        out.push((
+            CF_HDROP_U16,
+            OleBytes::new(Zeroizing::new(encode_u16_le(&units))),
+        ));
     }
     append_image_and_text_formats(&mut out, payload);
     out
 }
 
-fn append_image_and_text_formats(out: &mut Vec<(u16, Vec<u8>)>, payload: &Payload) {
-    if let Some(bitmap) = &payload.image {
+fn append_image_and_text_formats(out: &mut Vec<(u16, OleBytes)>, payload: &mut Payload) {
+    if let Some(bitmap) = payload.image.take() {
+        let png = OleBytes::new(bitmap.png);
+        let dib = OleBytes::new(bitmap.dib);
         for name in ["PNG", "image/png"] {
             if let Some(cf) = registered_u16(name) {
-                out.push((cf, bitmap.png.to_vec()));
+                out.push((cf, OleBytes::clone(&png)));
             }
         }
-        out.push((CF_DIBV5_U16, bitmap.dib.to_vec()));
-        out.push((CF_DIB_U16, bitmap.dib.to_vec()));
+        out.push((CF_DIBV5_U16, OleBytes::clone(&dib)));
+        out.push((CF_DIB_U16, dib));
     }
     if payload.has_text() {
         for (name, value) in [(HTML, &payload.html), (RTF, &payload.rtf)] {
@@ -1852,18 +1865,21 @@ fn append_image_and_text_formats(out: &mut Vec<(u16, Vec<u8>)>, payload: &Payloa
             {
                 let mut bytes = value.as_bytes().to_vec();
                 bytes.push(0);
-                out.push((cf, bytes));
+                out.push((cf, OleBytes::new(Zeroizing::new(bytes))));
             }
         }
         if !payload.text.contains('\0') {
             let units: Vec<u16> = payload.text.encode_utf16().chain([0]).collect();
-            out.push((CF_UNICODETEXT_U16, encode_u16_le(&units)));
+            out.push((
+                CF_UNICODETEXT_U16,
+                OleBytes::new(Zeroizing::new(encode_u16_le(&units))),
+            ));
         }
     }
 }
 
 impl OleDataObject {
-    fn from_payload(payload: &Payload) -> ComPtr {
+    fn from_payload(payload: &mut Payload) -> ComPtr {
         let raw = Box::into_raw(Box::new(Self {
             _vtbl: &DATA_OBJECT_VTBL,
             refs: AtomicU32::new(1),
@@ -3225,9 +3241,9 @@ impl Preview {
                 self.clipboard.pending_drag = Some(pending);
                 return false;
             }
-            Ok(Some(payload)) => {
+            Ok(Some(mut payload)) => {
                 self.release_tray_capture();
-                self.run_ole_card_drag(&payload, pending.entries, now);
+                self.run_ole_card_drag(&mut payload, pending.entries, now);
             }
             _ => {
                 self.release_tray_capture();
@@ -3239,7 +3255,7 @@ impl Preview {
 
     fn run_ole_card_drag(
         &mut self,
-        payload: &Payload,
+        payload: &mut Payload,
         entries: Vec<(EntryId, ClipboardKind)>,
         now: f64,
     ) {
@@ -3769,6 +3785,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ole_aliases_share_original_bitmap_allocations() -> crate::Result<()> {
+        let mut payload = sample_drag_payload()?;
+        let bitmap = payload.image.as_ref().unwrap();
+        let dib = bitmap.dib.as_ptr();
+        let png = bitmap.png.as_ptr();
+        let formats = payload_formats(&mut payload);
+        assert_eq!(formats.iter().filter(|(_, b)| b.as_ptr() == dib).count(), 2);
+        assert_eq!(formats.iter().filter(|(_, b)| b.as_ptr() == png).count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn ansi_rtf_preserves_code_page_bytes_without_reencoding_html() {
         let data = b"{\\rtf1\\ansi\\ansicpg1252 caf\xe9 \x80}\0ignored";
         assert_eq!(
@@ -3848,8 +3876,8 @@ mod tests {
 
     #[test]
     fn outbound_data_object_enumerates_formats_and_roundtrips_drop_reader() -> crate::Result<()> {
-        let payload = sample_drag_payload()?;
-        let obj = OleDataObject::from_payload(&payload);
+        let mut payload = sample_drag_payload()?;
+        let obj = OleDataObject::from_payload(&mut payload);
         // SAFETY: `obj.0` is a live `OleDataObject` COM pointer for this test scope.
         let data = unsafe { <IDataObject as Interface>::from_raw_borrowed(&obj.0).unwrap() };
         assert!(supports_drop_data(data) && data_has_named(data, ENTRY_DRAG_FORMAT));
@@ -3906,7 +3934,7 @@ mod tests {
         let bridge = sample_drop_bridge();
         let mut payload = Payload::default();
         payload.text.push_str("plain note");
-        let obj = OleDataObject::from_payload(&payload);
+        let obj = OleDataObject::from_payload(&mut payload);
         // SAFETY: Borrows live `OleDataObject` pointer synchronously.
         let data = unsafe { <IDataObject as Interface>::from_raw_borrowed(&obj.0).unwrap() };
         let origin_x = i32::try_from((crate::render::WIDTH - 920) / 2).unwrap();

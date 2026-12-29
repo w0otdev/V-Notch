@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "اشرح لي شيئًا ببساطة",
   "spotlight.ai.providerError": "أعاد مزوّد الذكاء الاصطناعي خطأ. حاول مجددًا؛ يظهر رمز الخطأ أدناه.",
   "spotlight.ai.rateError": "تم بلوغ حد المعدل أو الحصة. تحقق من حساب API أو حاول لاحقًا.",
+  "spotlight.ai.privateLimitError": "بلغت المحادثة الخاصة حدها. ابدأ محادثة جديدة.",
   "spotlight.ai.requestError": "الطلب غير صالح. تحقق من إعدادات النموذج أو اختصر المحادثة.",
   "spotlight.ai.requestTimeout": "انتهت مهلة طلب الذكاء الاصطناعي. تم الاحتفاظ بالنص المستلم؛ حاول مجددًا.",
   "spotlight.ai.saveError": "تعذر حفظ سجل المحادثة على هذا الجهاز.",

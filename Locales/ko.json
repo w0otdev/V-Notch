@@ -741,6 +741,7 @@
   "spotlight.ai.promptTwo": "무언가를 쉽게 설명해 줘",
   "spotlight.ai.providerError": "AI 제공업체가 오류를 반환했습니다. 다시 시도하세요. 오류 코드는 아래에 표시됩니다.",
   "spotlight.ai.rateError": "속도 제한 또는 할당량 한도에 도달했습니다. API 계정을 확인하거나 나중에 다시 시도하세요.",
+  "spotlight.ai.privateLimitError": "비공개 채팅 한도에 도달했습니다. 새 채팅을 시작하세요.",
   "spotlight.ai.requestError": "유효하지 않은 요청입니다. 모델 설정을 확인하거나 대화를 줄이세요.",
   "spotlight.ai.requestTimeout": "AI 요청 시간이 초과되었습니다. 받은 텍스트는 유지됩니다. 다시 시도하세요.",
   "spotlight.ai.saveError": "이 기기에 채팅 기록을 저장할 수 없습니다.",

@@ -92,6 +92,9 @@ mod tests {
             ))
             .is_none()
         );
+        let mut reopened = None;
+        assert!(read_monitor(&mut reopened, Duration::ZERO, || panic!("reopened")).is_none());
+        assert!(reopened.is_none());
         release.send(()).unwrap();
         outstanding.take().unwrap().join().unwrap();
     }
@@ -208,6 +211,8 @@ fn change(command: Command) -> Option<Reply> {
     })
 }
 
+static DDC_CALL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 // A DDC/CI driver call cannot be interrupted. Give each read a private reply
 // channel and keep at most one outstanding query if the driver stops responding.
 fn read_monitor(
@@ -218,6 +223,7 @@ fn read_monitor(
     if outstanding.as_ref().is_some_and(|task| !task.is_finished()) {
         return None;
     }
+    let permit = DDC_CALL.try_acquire().ok()?;
     let (tx, rx) = bounded(1);
     let task = read(
         std::thread::Builder::new()
@@ -225,7 +231,9 @@ fn read_monitor(
             .stack_size(512 * 1024)
             .spawn(move || {
                 // The receiver is dropped when the timeout expires.
-                let _ = tx.send(query());
+                let result = query();
+                drop(permit);
+                let _ = tx.send(result);
             }),
     )?;
     match rx.recv_timeout(timeout) {
@@ -260,7 +268,9 @@ fn brightness_loop(hwnd: isize, rx: &Receiver<Request>, output: &Events) {
             if let Some((owner, device)) = &target
                 && *owner == id
             {
-                let applied = read(monitor::set(device, u32::from(percent))).is_some();
+                let applied = DDC_CALL
+                    .try_acquire()
+                    .is_ok_and(|_permit| read(monitor::set(device, u32::from(percent))).is_some());
                 reply(output, id, Reply::MonitorWrite(percent, applied));
             }
         }

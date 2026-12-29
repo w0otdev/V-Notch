@@ -1,7 +1,7 @@
 //! Desktop wallpaper + per-window WGC/PrintWindow strip compositor (`BackdropComposite.cpp`).
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::cell::OnceCell;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -201,10 +201,31 @@ struct AsyncRefreshResult {
 
 struct AsyncRefresh {
     done: AtomicBool,
+    completed: Condvar,
     result: Mutex<Option<AsyncRefreshResult>>,
 }
 
-static PENDING_LEGACY_REFRESHES: AtomicUsize = AtomicUsize::new(0);
+// One request per HWND, including work whose cache entry was evicted.
+static PRINTING: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+struct PrintReservation(isize);
+
+impl PrintReservation {
+    fn take(hwnd: isize) -> Option<Self> {
+        let mut busy = PRINTING.lock();
+        if busy.len() >= MAX_WINDOWS || busy.contains(&hwnd) {
+            return None;
+        }
+        busy.push(hwnd);
+        Some(Self(hwnd))
+    }
+}
+
+impl Drop for PrintReservation {
+    fn drop(&mut self) {
+        PRINTING.lock().retain(|hwnd| *hwnd != self.0);
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 enum PrintedOutcome {
@@ -266,7 +287,7 @@ struct Scratch {
     printed_layers: Vec<PrintedLayer>,
     live_windows: Vec<LiveWindow>,
     enum_state: Option<LayerEnumState>,
-    async_legacy_refresh: bool,
+    print_deadline: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -575,44 +596,52 @@ fn wait_and_read_slot(
     false
 }
 
-/// Signals and joins the compositor background worker cleanly (`vn_backdrop_shutdown`).
+/// Stops the worker. Its own exit guard releases the event after WGC shuts down.
 pub fn shutdown() {
+    shutdown_if(|| true);
+}
+
+/// Recheck ownership under the same lock that admits new frames.
+pub fn shutdown_if(unused: impl FnOnce() -> bool) {
     let eng = engine();
-    let (worker, wake) = {
+    let mut shared = eng.lock.lock();
+    if !shared.worker_started || shared.stopping || !unused() {
+        return;
+    }
+    shared.stopping = true;
+    // SAFETY: the worker owns this event until it reacquires the engine lock on exit.
+    unsafe { SetEvent(shared.wake as HANDLE) };
+    notify_done_waiters(eng, &shared);
+    let _ = eng
+        .done
+        .wait_while_for(&mut shared, |s| s.stopping, Duration::from_millis(500));
+}
+
+struct WorkerExit;
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        let eng = engine();
         let mut shared = eng.lock.lock();
-        if !shared.worker_started {
-            return;
-        }
-        shared.stopping = true;
         let wake = shared.wake;
+        drop(shared.worker.take());
+        shared.worker_started = false;
+        shared.stopping = false;
+        for slot in &mut shared.slots {
+            slot.pixels = Vec::new();
+            slot.flags = 0;
+        }
         if wake != 0 {
-            // SAFETY: `wake` is our owned Win32 event handle.
+            // SAFETY: The worker has dropped its capture cache before this guard runs.
             unsafe {
-                let _ = SetEvent(wake as HANDLE);
+                let _ = CloseHandle(wake as HANDLE);
             }
+            shared.wake = 0;
         }
         notify_done_waiters(eng, &shared);
-        (shared.worker.take(), wake)
-    };
-    if let Some(join) = worker {
-        let _ = join.join();
+        drop(shared);
+        crate::sys::memory::trim_working_set_debounced();
     }
-    let mut shared = eng.lock.lock();
-    shared.worker_started = false;
-    shared.stopping = false;
-    for slot in &mut shared.slots {
-        slot.pixels = Vec::new();
-        slot.flags = 0;
-    }
-    if wake != 0 {
-        // SAFETY: `wake` handle is no longer referenced by the joined worker.
-        unsafe {
-            let _ = CloseHandle(wake as HANDLE);
-        }
-        shared.wake = 0;
-    }
-    drop(shared);
-    crate::sys::memory::trim_working_set_debounced();
 }
 
 fn queue_stale_slot(
@@ -771,11 +800,11 @@ fn enqueue_slot(shared: &mut SharedState, target: (usize, isize, i64), tight: RE
 }
 
 fn ensure_worker(shared: &mut SharedState) -> bool {
-    if shared.worker_started {
-        return true;
-    }
     if shared.stopping {
         return false;
+    }
+    if shared.worker_started {
+        return true;
     }
     // SAFETY: creates auto-reset event used to wake the background compositor worker.
     let wake = unsafe { CreateEventW(core::ptr::null(), FALSE, FALSE, core::ptr::null()) };
@@ -802,10 +831,8 @@ fn ensure_worker(shared: &mut SharedState) -> bool {
 
 fn worker_main(wake_raw: isize) {
     let eng = engine();
-    let mut scratch = Scratch {
-        async_legacy_refresh: true,
-        ..Default::default()
-    };
+    let _exit = WorkerExit;
+    let mut scratch = Scratch::default();
     scratch.window_capture.set_frame_wake_event(wake_raw);
     let (mut pixels, mut next_cleanup) = (Vec::new(), 0i64);
     loop {
@@ -949,6 +976,8 @@ fn compose_with_screen(
         return false;
     }
     prune_compose_caches(scratch);
+    // Share the initial capture budget across all layers and mismatch retries.
+    scratch.print_deadline = Some(Instant::now() + Duration::from_millis(8));
     let mut state = scratch
         .enum_state
         .take()
@@ -1221,7 +1250,7 @@ fn composite_printed_fallback(
         return false;
     };
     if !scratch.window.ensure(screen, hit_w, hit_h)
-        || !copy_printed_layer(scratch, screen, (layer, hit, needs_full), metrics)
+        || !copy_printed_layer(scratch, (layer, hit, needs_full), metrics)
     {
         return false;
     }
@@ -1317,7 +1346,6 @@ fn blit_or_blend_region(
 
 fn copy_printed_layer(
     scratch: &mut Scratch,
-    screen: HDC,
     req: (&WindowLayer, RECT, bool),
     metrics: &mut ComposeMetrics,
 ) -> bool {
@@ -1341,34 +1369,26 @@ fn copy_printed_layer(
         return cached;
     }
     let idx = acquire_printed_slot(&mut scratch.printed_layers, req, (pid, thread, now));
-    let ok = perform_print_capture(scratch, screen, req, metrics);
-    let full = needs_full || ok;
-    let outcome = if ok {
-        PrintedOutcome::Ok { full }
-    } else {
-        PrintedOutcome::Failed { full }
-    };
-    store_printed_layer_result(scratch, idx, hit, outcome);
-    ok
-}
-
-fn store_printed_layer_result(
-    scratch: &mut Scratch,
-    idx: usize,
-    hit: RECT,
-    outcome: PrintedOutcome,
-) {
-    let ok = matches!(outcome, PrintedOutcome::Ok { .. });
-    let len = usize::try_from((hit.right - hit.left) * (hit.bottom - hit.top)).unwrap_or(0);
     let entry = &mut scratch.printed_layers[idx];
-    entry.updated_ms = now_u64();
-    entry.outcome = outcome;
-    entry.pixels.clear();
-    if ok {
-        entry
-            .pixels
-            .extend_from_slice(&scratch.window.as_slice()[..len]);
+    entry.outcome = PrintedOutcome::Pending;
+    entry.updated_ms = now;
+    entry.pixels = Vec::new();
+    spawn_async_print_refresh(entry, *layer, hit, needs_full);
+    if let (Some(job), Some(deadline)) = (&entry.refresh, scratch.print_deadline) {
+        let mut result = job.result.lock();
+        let _ = job.completed.wait_while_until(
+            &mut result,
+            |_| !job.done.load(Ordering::Acquire),
+            deadline,
+        );
     }
+    try_serve_printed_cache(
+        scratch,
+        idx,
+        (layer, hit, needs_full, pid, thread, now),
+        metrics,
+    )
+    .unwrap_or(false)
 }
 
 fn poll_async_refresh(entry: &mut PrintedLayer) {
@@ -1410,31 +1430,30 @@ fn try_serve_printed_cache(
         return None;
     }
     poll_async_refresh(entry);
-    let interval = if entry.outcome.is_full() {
+    let interval = if matches!(entry.outcome, PrintedOutcome::Failed { .. }) {
+        500
+    } else if entry.outcome.is_full() {
         FULL_PRINT_INTERVAL_MS
     } else {
         16
     };
-    if scratch.async_legacy_refresh
-        && entry.outcome.is_full()
-        && entry.refresh.is_none()
-        && now.saturating_sub(entry.updated_ms) >= interval
-    {
+    if entry.refresh.is_none() && now.saturating_sub(entry.updated_ms) >= interval {
         spawn_async_print_refresh(entry, *layer, hit, needs_full);
     }
-    if entry.refresh.is_some() || now.saturating_sub(entry.updated_ms) < interval {
-        metrics.any_full_print |= entry.outcome.is_full();
-        if entry.outcome.is_ok() {
-            let dst = scratch.window.as_mut_slice();
-            let count = entry.pixels.len().min(dst.len());
-            dst[..count].copy_from_slice(&entry.pixels[..count]);
+    metrics.any_full_print |= entry.outcome.is_full();
+    if entry.outcome.is_ok() {
+        let dst = scratch.window.as_mut_slice();
+        if dst.len() != entry.pixels.len() {
+            return Some(false);
         }
-        return Some(entry.outcome.is_ok());
+        dst.copy_from_slice(&entry.pixels);
     }
-    None
+    Some(entry.outcome.is_ok())
 }
 
 struct AsyncPrintJob {
+    _reservation: PrintReservation,
+    queued: Instant,
     worker_job: Arc<AsyncRefresh>,
     layer: WindowLayer,
     hit: RECT,
@@ -1453,9 +1472,14 @@ fn print_worker_tx() -> Option<&'static crossbeam_channel::Sender<AsyncPrintJob>
             if std::thread::Builder::new()
                 .name(format!("VNotchPrint-{idx}"))
                 .spawn(move || {
-                    let mut temp = Scratch::default();
-                    while let Ok(job) = worker_rx.recv() {
-                        run_async_print_worker(&mut temp, &job);
+                    while let Ok(first) = worker_rx.recv() {
+                        let mut temp = Scratch::default();
+                        run_async_print_worker(&mut temp, &first);
+                        drop(first);
+                        // Drop both DIBs on idle, even when the compositor is gone.
+                        while let Ok(job) = worker_rx.recv_timeout(Duration::from_millis(500)) {
+                            run_async_print_worker(&mut temp, &job);
+                        }
                     }
                 })
                 .is_ok()
@@ -1474,20 +1498,19 @@ fn spawn_async_print_refresh(
     hit: RECT,
     needs_full: bool,
 ) {
-    let cur = PENDING_LEGACY_REFRESHES.load(Ordering::Relaxed);
-    if cur >= MAX_WINDOWS
-        || PENDING_LEGACY_REFRESHES
-            .compare_exchange(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    let Some(reservation) = PrintReservation::take(layer.hwnd) else {
         return;
-    }
+    };
     let job = Arc::new(AsyncRefresh {
         done: AtomicBool::new(false),
+        completed: Condvar::new(),
         result: Mutex::new(None),
     });
+    entry.refresh = Some(Arc::clone(&job));
     let queued = print_worker_tx().is_some_and(|tx| {
         tx.try_send(AsyncPrintJob {
+            _reservation: reservation,
+            queued: Instant::now(),
             worker_job: Arc::clone(&job),
             layer,
             hit,
@@ -1495,14 +1518,21 @@ fn spawn_async_print_refresh(
         })
         .is_ok()
     });
-    if queued {
-        entry.refresh = Some(job);
-    } else {
-        PENDING_LEGACY_REFRESHES.fetch_sub(1, Ordering::Relaxed);
+    if !queued {
+        entry.refresh = None;
     }
 }
 
 fn run_async_print_worker(temp: &mut Scratch, job: &AsyncPrintJob) {
+    if Arc::strong_count(&job.worker_job) == 1
+        || job.queued.elapsed() > Duration::from_millis(500)
+        || window_pid_thread(job.layer.hwnd) != (job.layer.pid, job.layer.thread)
+    {
+        let _result = job.worker_job.result.lock();
+        job.worker_job.done.store(true, Ordering::Release);
+        job.worker_job.completed.notify_all();
+        return;
+    }
     // SAFETY: acquires desktop screen DC on this helper thread.
     let screen = unsafe { GetDC(core::ptr::null_mut()) };
     let mut res = AsyncRefreshResult {
@@ -1535,9 +1565,15 @@ fn run_async_print_worker(temp: &mut Scratch, job: &AsyncPrintJob) {
             let _ = ReleaseDC(core::ptr::null_mut(), screen);
         }
     }
-    *job.worker_job.result.lock() = Some(res);
-    job.worker_job.done.store(true, Ordering::Release);
-    PENDING_LEGACY_REFRESHES.fetch_sub(1, Ordering::Relaxed);
+    if !res.full {
+        temp.full_window.release();
+    }
+    {
+        let mut result = job.worker_job.result.lock();
+        *result = Some(res);
+        job.worker_job.done.store(true, Ordering::Release);
+        job.worker_job.completed.notify_all();
+    }
 }
 
 fn acquire_printed_slot(
@@ -2098,6 +2134,57 @@ fn now_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_print_from_another_geometry_does_not_reach_the_dib() {
+        let mut scratch = Scratch::default();
+        let hit = RECT {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 1,
+        };
+        let layer = WindowLayer {
+            hwnd: 77,
+            pid: 2,
+            thread: 3,
+            visible: hit,
+            window: hit,
+            from_wgc: false,
+            live_wallpaper: false,
+        };
+        let idx =
+            acquire_printed_slot(&mut scratch.printed_layers, (&layer, hit, false), (2, 3, 1));
+        let changed = RECT { right: 3, ..hit };
+        assert!(
+            try_serve_printed_cache(
+                &mut scratch,
+                idx,
+                (&layer, changed, false, 2, 3, 2),
+                &mut ComposeMetrics::new()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn stopping_compositor_rejects_new_frames_even_with_worker() {
+        let mut state = SharedState {
+            worker_started: true,
+            stopping: true,
+            ..SharedState::default()
+        };
+        assert!(!ensure_worker(&mut state));
+    }
+
+    #[test]
+    fn print_reservation_survives_eviction_until_worker_exits() {
+        let key = isize::MAX;
+        let lease = PrintReservation::take(key).unwrap();
+        assert!(PrintReservation::take(key).is_none());
+        drop(lease);
+        assert!(PrintReservation::take(key).is_some());
+    }
 
     #[test]
     fn live_capture_tracking_checks_previously_live_before_mutating_with_2s_ttl() {
