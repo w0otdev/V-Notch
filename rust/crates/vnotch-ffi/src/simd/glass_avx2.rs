@@ -9,21 +9,28 @@
 use std::arch::x86_64::{
     __m128i, __m256, __m256i, _mm_andnot_si128, _mm_castps_si128, _mm_castsi128_ps,
     _mm_cvtsi64_si128, _mm_loadl_epi64, _mm_mullo_epi32, _mm_or_si128, _mm_packus_epi16,
-    _mm_set1_epi32, _mm_shuffle_ps, _mm_storel_epi64, _mm_storeu_si128, _mm256_add_epi32,
-    _mm256_add_epi64, _mm256_add_ps, _mm256_and_si256, _mm256_blend_epi32, _mm256_blendv_epi8,
-    _mm256_blendv_pd, _mm256_castsi256_pd, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_cmpgt_epi32, _mm256_cmpgt_epi64, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32,
+    _mm_set1_epi32, _mm_shuffle_ps, _mm_storel_epi64, _mm_storeu_si128, _mm_unpackhi_epi64,
+    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi16, _mm256_add_epi32, _mm256_add_epi64,
+    _mm256_add_ps, _mm256_and_si256, _mm256_blend_epi32, _mm256_blendv_epi8, _mm256_blendv_pd,
+    _mm256_castps_si256, _mm256_castsi256_pd, _mm256_castsi256_ps, _mm256_castsi256_si128,
+    _mm256_cmpeq_epi8, _mm256_cmpeq_epi16, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32,
+    _mm256_cmpgt_epi64, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi32,
     _mm256_cvttpd_epi32, _mm256_cvttps_epi32, _mm256_extracti128_si256, _mm256_loadu_si256,
-    _mm256_madd_epi16, _mm256_max_ps, _mm256_min_ps, _mm256_movemask_epi8, _mm256_mul_epu32,
-    _mm256_mul_pd, _mm256_mul_ps, _mm256_mullo_epi32, _mm256_or_si256, _mm256_packus_epi32,
-    _mm256_permute4x64_epi64, _mm256_set_epi64x, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi8, _mm256_setzero_pd, _mm256_setzero_ps,
-    _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_slli_epi64, _mm256_srai_epi32,
-    _mm256_srli_epi32, _mm256_srli_epi64, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_epi64,
-    _mm256_sub_pd, _mm256_xor_si256,
+    _mm256_madd_epi16, _mm256_max_epi32, _mm256_max_ps, _mm256_min_epu16, _mm256_min_ps,
+    _mm256_movemask_epi8, _mm256_movemask_ps, _mm256_mul_epu32, _mm256_mul_pd, _mm256_mul_ps,
+    _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_mullo_epi32, _mm256_or_si256,
+    _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_set_epi64x,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_set1_ps,
+    _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setzero_pd, _mm256_setzero_ps,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_ps, _mm256_slli_epi32,
+    _mm256_slli_epi64, _mm256_srai_epi32, _mm256_srli_epi16, _mm256_srli_epi32, _mm256_srli_epi64,
+    _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_sub_epi64, _mm256_sub_pd,
+    _mm256_testz_si256, _mm256_unpackhi_epi32, _mm256_unpacklo_epi32, _mm256_xor_si256,
 };
 
+use vnotch_core::VnCoreError;
 use vnotch_core::glass::hash::frame_hash_128_finish_tail;
+use vnotch_core::glass::refraction::{FILTERED_FOOTPRINT, sample_pixel_bgr_checked};
 use vnotch_core::glass::{ExactByteAverage, avalanche64};
 
 const K_PRIME_LO: u64 = 0x9E37_79B1_85EB_CA87;
@@ -942,6 +949,728 @@ pub unsafe fn adjust_passthrough_bgra_8_avx2(
         let gv = _mm256_and_si256(_mm256_srli_epi32::<8>(raw), mask);
         let rv = _mm256_and_si256(_mm256_srli_epi32::<16>(raw), mask);
         adjust_and_store_bgr_vecs((bv, gv, rv), sat_factor, bright_add, out_px);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ColorAdjustConsts {
+    sat: __m256,
+    scale: __m256,
+    bright: __m256,
+    zero: __m256,
+    max255: __m256,
+    half: __m256,
+    alpha: __m256i,
+}
+
+impl ColorAdjustConsts {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn new(sat_factor: f32, bright_add: f32) -> Self {
+        Self {
+            sat: _mm256_set1_ps(sat_factor),
+            scale: _mm256_set1_ps((1.0 - sat_factor) * (1.0 / 256.0)),
+            bright: _mm256_set1_ps(bright_add),
+            zero: _mm256_setzero_ps(),
+            max255: _mm256_set1_ps(255.0),
+            half: _mm256_set1_ps(0.5),
+            alpha: _mm256_set1_epi32(0xFF00_0000u32.cast_signed()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PassthroughConsts {
+    d0: __m256i,
+    d1: __m256i,
+    d2: __m256i,
+    c16: __m256i,
+}
+
+impl PassthroughConsts {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn new() -> Self {
+        Self {
+            d0: _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 4, 0),
+            d1: _mm256_setr_epi32(4, 0, 4, 0, 8, 0, 8, 0),
+            d2: _mm256_setr_epi32(8, 0, 12, 0, 12, 0, 12, 0),
+            c16: _mm256_set1_epi64x(16),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GatherEnv<'a> {
+    src: &'a [u8],
+    stride: usize,
+    simd_max: i32,
+    px_max: i32,
+    pt_excl: u32,
+}
+
+impl<'a> GatherEnv<'a> {
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "clamped to <= 0x8000_0000 before cast to u32"
+    )]
+    fn new(src: &'a [u8], stride: usize) -> Self {
+        let simd_max = stride
+            .checked_add(8)
+            .and_then(|need| src.len().checked_sub(need))
+            .map_or(-1, |v| i32::try_from(v).unwrap_or(i32::MAX));
+        let px_max = src
+            .len()
+            .checked_sub(4)
+            .map_or(-1, |v| i32::try_from(v).unwrap_or(i32::MAX));
+        let pt_excl = src
+            .len()
+            .saturating_sub(31)
+            .min((i32::MAX - 28).cast_unsigned() as usize + 1) as u32;
+        Self {
+            src,
+            stride,
+            simd_max,
+            px_max,
+            pt_excl,
+        }
+    }
+}
+
+macro_rules! is_passthrough_8_avx2 {
+    ($c8:expr, $base:expr, $pt:expr) => {{
+        let p = $c8.as_ptr().cast::<i32>();
+        let b0 = _mm256_set1_epi64x(i64::from($base.cast_unsigned()));
+        let b4 = _mm256_add_epi32(b0, $pt.c16);
+        // SAFETY: `c8` is `&[[i32; 6]; 8]` (48 contiguous `i32`s = 6 × 32-byte loads).
+        let (v0, v1, v2, v3, v4, v5) = unsafe {
+            (
+                _mm256_loadu_si256(p.cast()),
+                _mm256_loadu_si256(p.add(8).cast()),
+                _mm256_loadu_si256(p.add(16).cast()),
+                _mm256_loadu_si256(p.add(24).cast()),
+                _mm256_loadu_si256(p.add(32).cast()),
+                _mm256_loadu_si256(p.add(40).cast()),
+            )
+        };
+        let e0 = _mm256_xor_si256(v0, _mm256_add_epi32(b0, $pt.d0));
+        let e1 = _mm256_xor_si256(v1, _mm256_add_epi32(b0, $pt.d1));
+        let e2 = _mm256_xor_si256(v2, _mm256_add_epi32(b0, $pt.d2));
+        let e3 = _mm256_xor_si256(v3, _mm256_add_epi32(b4, $pt.d0));
+        let e4 = _mm256_xor_si256(v4, _mm256_add_epi32(b4, $pt.d1));
+        let e5 = _mm256_xor_si256(v5, _mm256_add_epi32(b4, $pt.d2));
+        let diff = _mm256_or_si256(
+            _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3)),
+            _mm256_or_si256(e4, e5),
+        );
+        _mm256_testz_si256(diff, diff) != 0
+    }};
+}
+
+macro_rules! load_cell_cols_avx2 {
+    ($c8:expr) => {{
+        let p = $c8.as_ptr().cast::<i32>();
+        // SAFETY: `c8` is `&[[i32; 6]; 8]` (48 contiguous `i32`s = 6 × 32-byte loads).
+        let (v0, v1, v2, v3, v4, v5) = unsafe {
+            (
+                _mm256_loadu_si256(p.cast()),
+                _mm256_loadu_si256(p.add(8).cast()),
+                _mm256_loadu_si256(p.add(16).cast()),
+                _mm256_loadu_si256(p.add(24).cast()),
+                _mm256_loadu_si256(p.add(32).cast()),
+                _mm256_loadu_si256(p.add(40).cast()),
+            )
+        };
+        let lo01 = _mm256_permute4x64_epi64::<0x6C>(_mm256_blend_epi32::<0x0C>(
+            _mm256_blend_epi32::<0x30>(v0, v1),
+            v2,
+        ));
+        let hi01 = _mm256_permute4x64_epi64::<0x6C>(_mm256_blend_epi32::<0x0C>(
+            _mm256_blend_epi32::<0x30>(v3, v4),
+            v5,
+        ));
+        let lo23 = _mm256_permute4x64_epi64::<0xB1>(_mm256_blend_epi32::<0x30>(
+            _mm256_blend_epi32::<0x0C>(v1, v0),
+            v2,
+        ));
+        let hi23 = _mm256_permute4x64_epi64::<0xB1>(_mm256_blend_epi32::<0x30>(
+            _mm256_blend_epi32::<0x0C>(v4, v3),
+            v5,
+        ));
+        let lo45 = _mm256_permute4x64_epi64::<0xC6>(_mm256_blend_epi32::<0x30>(
+            _mm256_blend_epi32::<0x0C>(v2, v1),
+            v0,
+        ));
+        let hi45 = _mm256_permute4x64_epi64::<0xC6>(_mm256_blend_epi32::<0x30>(
+            _mm256_blend_epi32::<0x0C>(v5, v4),
+            v3,
+        ));
+        let (f01l, f01h) = (_mm256_castsi256_ps(lo01), _mm256_castsi256_ps(hi01));
+        let (f23l, f23h) = (_mm256_castsi256_ps(lo23), _mm256_castsi256_ps(hi23));
+        let (f45l, f45h) = (_mm256_castsi256_ps(lo45), _mm256_castsi256_ps(hi45));
+        (
+            _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(f01l, f01h)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(f01l, f01h)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(f23l, f23h)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(f23l, f23h)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(f45l, f45h)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(f45l, f45h)),
+        )
+    }};
+}
+
+macro_rules! aux_flag_bad_avx2 {
+    ($aux:expr, $zero:expr, $c3:expr, $neg1:expr) => {{
+        let nz = _mm256_xor_si256(_mm256_cmpeq_epi32($aux, $zero), $neg1);
+        let not3 = _mm256_xor_si256(_mm256_cmpeq_epi32(_mm256_and_si256($aux, $c3), $c3), $neg1);
+        _mm256_and_si256(nz, not3)
+    }};
+}
+
+macro_rules! load_row_pair_4_avx2 {
+    ($sp:expr, $i0:expr, $i1:expr, $i2:expr, $i3:expr) => {{
+        // SAFETY: Caller verified `idx + 8 <= src.len()` (or `sp_bot` + `idx + 8 <= src.len()`).
+        let (a, b, c, d) = unsafe {
+            (
+                _mm_loadl_epi64($sp.add($i0).cast()),
+                _mm_loadl_epi64($sp.add($i1).cast()),
+                _mm_loadl_epi64($sp.add($i2).cast()),
+                _mm_loadl_epi64($sp.add($i3).cast()),
+            )
+        };
+        let ab = _mm_unpacklo_epi32(a, b);
+        let cd = _mm_unpacklo_epi32(c, d);
+        (_mm_unpacklo_epi64(ab, cd), _mm_unpackhi_epi64(ab, cd))
+    }};
+}
+
+macro_rules! bilerp_half_bgra_u16_avx2 {
+    ($top:expr, $bot:expr, ($wx:expr, $wy:expr), ($c256:expr, $c1:expr)) => {{
+        let (p00, p10) = $top;
+        let (p01, p11) = $bot;
+        let ix = _mm256_sub_epi16($c256, $wx);
+        let iy = _mm256_sub_epi16($c256, $wy);
+        let top = _mm256_add_epi16(
+            _mm256_mullo_epi16(_mm256_cvtepu8_epi16(p00), ix),
+            _mm256_mullo_epi16(_mm256_cvtepu8_epi16(p10), $wx),
+        );
+        let bot = _mm256_add_epi16(
+            _mm256_mullo_epi16(_mm256_cvtepu8_epi16(p01), ix),
+            _mm256_mullo_epi16(_mm256_cvtepu8_epi16(p11), $wx),
+        );
+        let a_hi = _mm256_mulhi_epu16(top, iy);
+        let a_lo = _mm256_mullo_epi16(top, iy);
+        let b_hi = _mm256_mulhi_epu16(bot, $wy);
+        let b_lo = _mm256_mullo_epi16(bot, $wy);
+        let sum_lo = _mm256_add_epi16(a_lo, b_lo);
+        let no_carry = _mm256_cmpeq_epi16(_mm256_min_epu16(sum_lo, a_lo), a_lo);
+        let carry = _mm256_add_epi16(no_carry, $c1);
+        _mm256_add_epi16(_mm256_add_epi16(a_hi, b_hi), carry)
+    }};
+}
+
+macro_rules! bilerp_bgra_u16_avx2 {
+    ($sp:expr, $sp_bot:expr, $c8:expr, $col:literal, ($t_wx:expr, $t_wy:expr)) => {{
+        let rep4 = _mm256_setr_epi8(
+            0, 1, 0, 1, 0, 1, 0, 1, 4, 5, 4, 5, 4, 5, 4, 5, 0, 1, 0, 1, 0, 1, 0, 1, 4, 5, 4, 5, 4,
+            5, 4, 5,
+        );
+        let c256 = _mm256_set1_epi16(256);
+        let c1 = _mm256_set1_epi16(1);
+        let (i0, i1, i2, i3) = (
+            $c8[0][$col].cast_unsigned() as usize,
+            $c8[1][$col].cast_unsigned() as usize,
+            $c8[2][$col].cast_unsigned() as usize,
+            $c8[3][$col].cast_unsigned() as usize,
+        );
+        let top_lo = load_row_pair_4_avx2!($sp, i0, i1, i2, i3);
+        let bot_lo = load_row_pair_4_avx2!($sp_bot, i0, i1, i2, i3);
+        let wx_lo = _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0xA0>($t_wx), rep4);
+        let wy_lo = _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0xA0>($t_wy), rep4);
+        let out_lo = bilerp_half_bgra_u16_avx2!(top_lo, bot_lo, (wx_lo, wy_lo), (c256, c1));
+
+        let (i4, i5, i6, i7) = (
+            $c8[4][$col].cast_unsigned() as usize,
+            $c8[5][$col].cast_unsigned() as usize,
+            $c8[6][$col].cast_unsigned() as usize,
+            $c8[7][$col].cast_unsigned() as usize,
+        );
+        let top_hi = load_row_pair_4_avx2!($sp, i4, i5, i6, i7);
+        let bot_hi = load_row_pair_4_avx2!($sp_bot, i4, i5, i6, i7);
+        let wx_hi = _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0xF5>($t_wx), rep4);
+        let wy_hi = _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0xF5>($t_wy), rep4);
+        let out_hi = bilerp_half_bgra_u16_avx2!(top_hi, bot_hi, (wx_hi, wy_hi), (c256, c1));
+        (out_lo, out_hi)
+    }};
+}
+
+macro_rules! blend_footprint_u16_pack_avx2 {
+    ($outer:expr, $inner:expr, $t_ch:expr) => {{
+        let (out_lo, out_hi) = $outer;
+        let (in_lo, in_hi) = $inner;
+        let c128_32 = _mm256_set1_epi32(128);
+        let w0 = _mm256_add_epi32(c128_32, _mm256_srli_epi32::<1>($t_ch));
+        let w2 = _mm256_sub_epi32(
+            c128_32,
+            _mm256_srli_epi16::<8>(_mm256_mullo_epi16($t_ch, _mm256_set1_epi16(58))),
+        );
+        let w01 = _mm256_or_si256(w0, _mm256_set1_epi32(0x0080_0000));
+        let w_lo = _mm256_unpacklo_epi32(w01, w2);
+        let w_hi = _mm256_unpackhi_epi32(w01, w2);
+        let c256_16 = _mm256_set1_epi16(256);
+        let c128_16 = _mm256_set1_epi16(128);
+        let lo = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+            _mm256_add_epi16(
+                _mm256_mullo_epi16(out_lo, _mm256_sub_epi16(c256_16, w_lo)),
+                _mm256_mullo_epi16(in_lo, w_lo),
+            ),
+            c128_16,
+        ));
+        let hi = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+            _mm256_add_epi16(
+                _mm256_mullo_epi16(out_hi, _mm256_sub_epi16(c256_16, w_hi)),
+                _mm256_mullo_epi16(in_hi, w_hi),
+            ),
+            c128_16,
+        ));
+        _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(lo, hi))
+    }};
+}
+
+macro_rules! adjust_packed_bgra_8_avx2 {
+    ($packed:expr, $p8:expr, $color:expr) => {{
+        let mask_ff = _mm256_set1_epi32(0xFF);
+        let rb = _mm256_and_si256($packed, _mm256_set1_epi32(0x00FF_00FF));
+        let bv = _mm256_and_si256(rb, mask_ff);
+        let gv = _mm256_and_si256(_mm256_srli_epi32::<8>($packed), mask_ff);
+        let rv = _mm256_srli_epi32::<16>(rb);
+        let lum_num = _mm256_add_epi32(
+            _mm256_madd_epi16(rb, _mm256_set1_epi32(0x004D_001D)),
+            _mm256_madd_epi16(gv, _mm256_set1_epi32(150)),
+        );
+        let offsets = _mm256_add_ps(
+            _mm256_mul_ps(_mm256_cvtepi32_ps(lum_num), $color.scale),
+            $color.bright,
+        );
+        let bo = _mm256_cvttps_epi32(_mm256_add_ps(
+            _mm256_min_ps(
+                _mm256_max_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(bv), $color.sat), offsets),
+                    $color.zero,
+                ),
+                $color.max255,
+            ),
+            $color.half,
+        ));
+        let go = _mm256_slli_epi32::<8>(_mm256_cvttps_epi32(_mm256_add_ps(
+            _mm256_min_ps(
+                _mm256_max_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(gv), $color.sat), offsets),
+                    $color.zero,
+                ),
+                $color.max255,
+            ),
+            $color.half,
+        )));
+        let ro = _mm256_slli_epi32::<16>(_mm256_cvttps_epi32(_mm256_add_ps(
+            _mm256_min_ps(
+                _mm256_max_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(rv), $color.sat), offsets),
+                    $color.zero,
+                ),
+                $color.max255,
+            ),
+            $color.half,
+        )));
+        let out = _mm256_or_si256(_mm256_or_si256(bo, go), _mm256_or_si256(ro, $color.alpha));
+        // SAFETY: `p8` has 32 writable bytes and AVX2 is verified by caller.
+        unsafe { _mm256_storeu_si256($p8.as_mut_ptr().cast(), out) };
+    }};
+}
+
+macro_rules! store_packed_bgra_8_avx2 {
+    ($packed:expr, $p8:expr, $adjust:expr, $color:expr) => {{
+        if $adjust {
+            adjust_packed_bgra_8_avx2!($packed, $p8, $color);
+        } else {
+            let opaque = _mm256_or_si256($packed, $color.alpha);
+            // SAFETY: `p8` has 32 writable bytes and AVX2 is verified by caller.
+            unsafe { _mm256_storeu_si256($p8.as_mut_ptr().cast(), opaque) };
+        }
+    }};
+}
+
+#[cold]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "sampled raw BGR channels stay in 0..=255"
+)]
+#[target_feature(enable = "avx2")]
+unsafe fn gather_fallback_chunk_avx2<const ADJUST: bool>(
+    env: GatherEnv<'_>,
+    c8: &[[i32; 6]; 8],
+    p8: &mut [[u8; 4]; 8],
+    (sat_factor, bright_add): (f32, f32),
+) -> Result<(), VnCoreError> {
+    if !ADJUST {
+        for (cell, out_px) in c8.iter().zip(p8.iter_mut()) {
+            let [b, g, r] = sample_pixel_bgr_checked(env.src, cell, env.stride)?;
+            *out_px = [b as u8, g as u8, r as u8, 255];
+        }
+        return Ok(());
+    }
+    let (mut bs, mut gs, mut rs) = ([0i32; 8], [0i32; 8], [0i32; 8]);
+    for i in 0..8 {
+        [bs[i], gs[i], rs[i]] = sample_pixel_bgr_checked(env.src, &c8[i], env.stride)?;
+    }
+    // SAFETY: Stack `[i32; 8]` arrays are 32 bytes each and AVX2/finite floats verified by caller.
+    unsafe {
+        let bv = _mm256_loadu_si256(bs.as_ptr().cast());
+        let gv = _mm256_loadu_si256(gs.as_ptr().cast());
+        let rv = _mm256_loadu_si256(rs.as_ptr().cast());
+        adjust_and_store_bgr_vecs((bv, gv, rv), sat_factor, bright_add, p8);
+    }
+    Ok(())
+}
+
+macro_rules! footprint_bad_avx2 {
+    ($cols:expr, $w_max:expr, $simd_max:expr) => {{
+        let (t_c0, t_c1, t_c2, t_c3, t_c4, t_c5) = $cols;
+        let (zero, neg1, c3) = (
+            _mm256_setzero_si256(),
+            _mm256_set1_epi32(-1),
+            _mm256_set1_epi32(3),
+        );
+        let (c256, lim) = (_mm256_set1_epi32(256), _mm256_set1_epi32($simd_max));
+        _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_or_si256(_mm256_or_si256(t_c0, t_c2), t_c5),
+                _mm256_or_si256(_mm256_cmpgt_epi32(t_c0, lim), _mm256_cmpgt_epi32(t_c2, lim)),
+            ),
+            _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_cmpgt_epi32(t_c5, c256),
+                    _mm256_cmpgt_epi32($w_max, c256),
+                ),
+                _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_cmpeq_epi32(t_c4, neg1), neg1),
+                    _mm256_or_si256(
+                        aux_flag_bad_avx2!(t_c1, zero, c3, neg1),
+                        aux_flag_bad_avx2!(t_c3, zero, c3, neg1),
+                    ),
+                ),
+            ),
+        )
+    }};
+}
+
+macro_rules! chroma_bad_avx2 {
+    ($cols:expr, $simd_max:expr) => {{
+        let (t_c0, t_c1, t_c2, t_c3, t_c4, t_c5) = $cols;
+        let (zero, neg1, c3) = (
+            _mm256_setzero_si256(),
+            _mm256_set1_epi32(-1),
+            _mm256_set1_epi32(3),
+        );
+        let lim = _mm256_set1_epi32($simd_max);
+        let is_mono = _mm256_and_si256(
+            _mm256_cmpeq_epi32(t_c0, t_c4),
+            _mm256_cmpeq_epi32(t_c1, t_c5),
+        );
+        let mono_g_ok = _mm256_and_si256(
+            _mm256_cmpeq_epi32(t_c2, t_c0),
+            _mm256_cmpeq_epi32(t_c3, t_c1),
+        );
+        _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_or_si256(_mm256_or_si256(t_c0, t_c2), t_c4),
+                _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpgt_epi32(t_c0, lim), _mm256_cmpgt_epi32(t_c2, lim)),
+                    _mm256_cmpgt_epi32(t_c4, lim),
+                ),
+            ),
+            _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_cmpeq_epi32(t_c4, _mm256_set1_epi32(FILTERED_FOOTPRINT)),
+                    _mm256_and_si256(is_mono, _mm256_xor_si256(mono_g_ok, neg1)),
+                ),
+                _mm256_or_si256(
+                    aux_flag_bad_avx2!(t_c1, zero, c3, neg1),
+                    _mm256_or_si256(
+                        aux_flag_bad_avx2!(t_c3, zero, c3, neg1),
+                        aux_flag_bad_avx2!(t_c5, zero, c3, neg1),
+                    ),
+                ),
+            ),
+        )
+    }};
+}
+
+macro_rules! mono_bilerp_bad_avx2 {
+    ($t_c0:expr, $t_c1:expr, ($wx:expr, $wy:expr), $simd_max:expr) => {{
+        let (zero, neg1, c3) = (
+            _mm256_setzero_si256(),
+            _mm256_set1_epi32(-1),
+            _mm256_set1_epi32(3),
+        );
+        _mm256_or_si256(
+            _mm256_or_si256(
+                $t_c0,
+                _mm256_cmpgt_epi32($t_c0, _mm256_set1_epi32($simd_max)),
+            ),
+            _mm256_or_si256(
+                _mm256_cmpgt_epi32(_mm256_max_epi32($wx, $wy), _mm256_set1_epi32(256)),
+                aux_flag_bad_avx2!($t_c1, zero, c3, neg1),
+            ),
+        )
+    }};
+}
+
+macro_rules! load_mono_zero_aux_8_avx2 {
+    ($sp:expr, $c8:expr) => {{
+        // SAFETY: Validated `0 <= c8[i][0] <= src.len() - 4` for all 8 cells.
+        unsafe {
+            _mm256_setr_epi32(
+                $sp.add($c8[0][0].cast_unsigned() as usize)
+                    .cast::<i32>()
+                    .read_unaligned(),
+                $sp.add($c8[1][0].cast_unsigned() as usize)
+                    .cast::<i32>()
+                    .read_unaligned(),
+                $sp.add($c8[2][0].cast_unsigned() as usize)
+                    .cast::<i32>()
+                    .read_unaligned(),
+                $sp.add($c8[3][0].cast_unsigned() as usize)
+                    .cast::<i32>()
+                    .read_unaligned(),
+                $sp.add($c8[4][0].cast_unsigned() as usize)
+                    .cast::<i32>()
+                    .read_unaligned(),
+                $sp.add($c8[5][0].cast_unsigned() as usize)
+                    .cast::<i32>()
+                    .read_unaligned(),
+                $sp.add($c8[6][0].cast_unsigned() as usize)
+                    .cast::<i32>()
+                    .read_unaligned(),
+                $sp.add($c8[7][0].cast_unsigned() as usize)
+                    .cast::<i32>()
+                    .read_unaligned(),
+            )
+        }
+    }};
+}
+
+macro_rules! try_footprint_packed_avx2 {
+    ($env:expr, $sp:expr, $c8:expr) => {{
+        let cols = load_cell_cols_avx2!($c8);
+        let mask9 = _mm256_set1_epi32(0x1FF);
+        let wx0 = _mm256_and_si256(_mm256_srli_epi32::<2>(cols.1), mask9);
+        let wy0 = _mm256_and_si256(_mm256_srli_epi32::<12>(cols.1), mask9);
+        let wx1 = _mm256_and_si256(_mm256_srli_epi32::<2>(cols.3), mask9);
+        let wy1 = _mm256_and_si256(_mm256_srli_epi32::<12>(cols.3), mask9);
+        let w_max = _mm256_max_epi32(_mm256_max_epi32(wx0, wy0), _mm256_max_epi32(wx1, wy1));
+        let bad = footprint_bad_avx2!(cols, w_max, $env.simd_max);
+        if _mm256_movemask_ps(_mm256_castsi256_ps(bad)) == 0 {
+            // SAFETY: `simd_max >= 0` (else `bad` had sign bits set) guarantees `stride <= src.len()`.
+            let sp_bot = unsafe { $sp.add($env.stride) };
+            let outer = bilerp_bgra_u16_avx2!($sp, sp_bot, $c8, 0, (wx0, wy0));
+            let inner = bilerp_bgra_u16_avx2!($sp, sp_bot, $c8, 2, (wx1, wy1));
+            Some(blend_footprint_u16_pack_avx2!(outer, inner, cols.5))
+        } else {
+            None
+        }
+    }};
+}
+
+macro_rules! load_mono_01_45_avx2 {
+    ($c8:expr) => {{
+        let p = $c8.as_ptr().cast::<i32>();
+        // SAFETY: `c8` is `&[[i32; 6]; 8]` (48 contiguous `i32`s = 6 × 32-byte loads).
+        let (v0, v1, v2, v3, v4, v5) = unsafe {
+            (
+                _mm256_loadu_si256(p.cast()),
+                _mm256_loadu_si256(p.add(8).cast()),
+                _mm256_loadu_si256(p.add(16).cast()),
+                _mm256_loadu_si256(p.add(24).cast()),
+                _mm256_loadu_si256(p.add(32).cast()),
+                _mm256_loadu_si256(p.add(40).cast()),
+            )
+        };
+        let lo01 = _mm256_permute4x64_epi64::<0x6C>(_mm256_blend_epi32::<0x0C>(
+            _mm256_blend_epi32::<0x30>(v0, v1),
+            v2,
+        ));
+        let hi01 = _mm256_permute4x64_epi64::<0x6C>(_mm256_blend_epi32::<0x0C>(
+            _mm256_blend_epi32::<0x30>(v3, v4),
+            v5,
+        ));
+        let lo45 = _mm256_permute4x64_epi64::<0xC6>(_mm256_blend_epi32::<0x30>(
+            _mm256_blend_epi32::<0x0C>(v2, v1),
+            v0,
+        ));
+        let hi45 = _mm256_permute4x64_epi64::<0xC6>(_mm256_blend_epi32::<0x30>(
+            _mm256_blend_epi32::<0x0C>(v5, v4),
+            v3,
+        ));
+        let (f01l, f01h) = (_mm256_castsi256_ps(lo01), _mm256_castsi256_ps(hi01));
+        let (f45l, f45h) = (_mm256_castsi256_ps(lo45), _mm256_castsi256_ps(hi45));
+        (
+            _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(f01l, f01h)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(f01l, f01h)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(f45l, f45h)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(f45l, f45h)),
+        )
+    }};
+}
+
+macro_rules! try_mono_packed_avx2 {
+    ($env:expr, $sp:expr, $c8:expr) => {{
+        let (t_c0, t_c1, t_c4, t_c5) = load_mono_01_45_avx2!($c8);
+        let mono_diff = _mm256_or_si256(
+            _mm256_xor_si256(t_c0, t_c4),
+            _mm256_xor_si256(t_c1, t_c5),
+        );
+        if _mm256_testz_si256(mono_diff, mono_diff) == 0 {
+            None
+        } else if _mm256_testz_si256(t_c1, t_c1) != 0 {
+            let lim = _mm256_set1_epi32($env.px_max);
+            let bad = _mm256_or_si256(t_c0, _mm256_cmpgt_epi32(t_c0, lim));
+            if _mm256_movemask_ps(_mm256_castsi256_ps(bad)) == 0 {
+                Some(load_mono_zero_aux_8_avx2!($sp, $c8))
+            } else {
+                None
+            }
+        } else {
+            let mask9 = _mm256_set1_epi32(0x1FF);
+            let wx = _mm256_and_si256(_mm256_srli_epi32::<2>(t_c1), mask9);
+            let wy = _mm256_and_si256(_mm256_srli_epi32::<12>(t_c1), mask9);
+            let bad = mono_bilerp_bad_avx2!(t_c0, t_c1, (wx, wy), $env.simd_max);
+            if _mm256_movemask_ps(_mm256_castsi256_ps(bad)) == 0 {
+                // SAFETY: `simd_max >= 0` guarantees `stride <= src.len()` and `idx + stride + 8 <= src.len()`.
+                let sp_bot = unsafe { $sp.add($env.stride) };
+                let (out_lo, out_hi) = bilerp_bgra_u16_avx2!($sp, sp_bot, $c8, 0, (wx, wy));
+                Some(_mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(
+                    out_lo, out_hi,
+                )))
+            } else {
+                None
+            }
+        }
+    }};
+}
+
+#[cold]
+#[target_feature(enable = "avx2")]
+unsafe fn gather_chroma_or_fallback_avx2<const ADJUST: bool>(
+    env: GatherEnv<'_>,
+    c8: &[[i32; 6]; 8],
+    p8: &mut [[u8; 4]; 8],
+    raw_color: (f32, f32),
+) -> Result<(), VnCoreError> {
+    let cols = load_cell_cols_avx2!(c8);
+    let bad = chroma_bad_avx2!(cols, env.simd_max);
+    if _mm256_movemask_ps(_mm256_castsi256_ps(bad)) != 0 {
+        // SAFETY: Caller verified AVX2 and finite floats.
+        return unsafe { gather_fallback_chunk_avx2::<ADJUST>(env, c8, p8, raw_color) };
+    }
+    let mut b_idxs = [0usize; 8];
+    for i in 0..8 {
+        b_idxs[i] = c8[i][0].cast_unsigned() as usize;
+    }
+    // SAFETY: Validated non-negative bounds `<= simd_max` and `aux_is_fast` for all 3 channels.
+    unsafe {
+        let b_aux_lin = _mm256_permute4x64_epi64::<0xD8>(cols.1);
+        let bgr = sample_chroma_split_8_avx2(env.src, env.stride, c8, (&b_idxs, b_aux_lin));
+        if ADJUST {
+            adjust_and_store_bgr_vecs(bgr, raw_color.0, raw_color.1, p8);
+        } else {
+            pack_raw_bgra_8_vecs_avx2(bgr, p8);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn refract_gather_avx2_loop<const ADJUST: bool>(
+    env: GatherEnv<'_>,
+    cell_chunks: &[[[i32; 6]; 8]],
+    px_chunks: &mut [[[u8; 4]; 8]],
+    raw_color: (f32, f32),
+) -> Result<(), VnCoreError> {
+    // SAFETY: Caller verified AVX2 and finite floats.
+    let (pt, color) = unsafe {
+        (
+            PassthroughConsts::new(),
+            ColorAdjustConsts::new(raw_color.0, raw_color.1),
+        )
+    };
+    let sp = env.src.as_ptr();
+    for (c8, p8) in cell_chunks.iter().zip(px_chunks.iter_mut()) {
+        let (base, c0_4) = (c8[0][0], c8[0][4]);
+        let pt_hint = (c8[0][1] | (c0_4 ^ base)) == 0 && base.cast_unsigned() < env.pt_excl;
+        let packed = if pt_hint && is_passthrough_8_avx2!(c8, base, pt) {
+            // SAFETY: `base.cast_unsigned() < env.pt_excl` guarantees `base + 32 <= src.len()`.
+            unsafe { _mm256_loadu_si256(sp.add(base.cast_unsigned() as usize).cast()) }
+        } else if c0_4 == FILTERED_FOOTPRINT {
+            let Some(v) = try_footprint_packed_avx2!(env, sp, c8) else {
+                // SAFETY: Caller verified AVX2 and finite floats.
+                unsafe { gather_fallback_chunk_avx2::<ADJUST>(env, c8, p8, raw_color)? };
+                continue;
+            };
+            v
+        } else {
+            let Some(v) = try_mono_packed_avx2!(env, sp, c8) else {
+                // SAFETY: Caller verified AVX2 and finite floats.
+                unsafe { gather_chroma_or_fallback_avx2::<ADJUST>(env, c8, p8, raw_color)? };
+                continue;
+            };
+            v
+        };
+        store_packed_bgra_8_avx2!(packed, p8, ADJUST, color);
+    }
+    Ok(())
+}
+
+/// Gathers 8-pixel BGRA8 chunks without color adjustment inside a single AVX2 loop.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on negative or out-of-bounds map offsets.
+///
+/// # Safety
+/// Caller must ensure CPUID reported `avx2`.
+#[target_feature(enable = "avx2")]
+pub unsafe fn refract_gather_raw_avx2(
+    src: &[u8],
+    cell_chunks: &[[[i32; 6]; 8]],
+    px_chunks: &mut [[[u8; 4]; 8]],
+    stride: usize,
+) -> Result<(), VnCoreError> {
+    let env = GatherEnv::new(src, stride);
+    // SAFETY: Caller verified AVX2 support.
+    unsafe { refract_gather_avx2_loop::<false>(env, cell_chunks, px_chunks, (1.0, 0.0)) }
+}
+
+/// Gathers 8-pixel BGRA8 chunks with saturation + brightness adjustment inside a single AVX2 loop.
+///
+/// # Errors
+/// Returns `VnCoreError::InvalidArg` on negative or out-of-bounds map offsets.
+///
+/// # Safety
+/// Caller must ensure CPUID reported `avx2` and `sat_factor`/`bright_add` are finite.
+#[target_feature(enable = "avx2")]
+pub unsafe fn refract_gather_adjusted_avx2(
+    src: &[u8],
+    cell_chunks: &[[[i32; 6]; 8]],
+    px_chunks: &mut [[[u8; 4]; 8]],
+    (stride, sat_factor, bright_add): (usize, f32, f32),
+) -> Result<(), VnCoreError> {
+    let env = GatherEnv::new(src, stride);
+    // SAFETY: Caller verified AVX2 support and finite color factors.
+    unsafe {
+        refract_gather_avx2_loop::<true>(env, cell_chunks, px_chunks, (sat_factor, bright_add))
     }
 }
 

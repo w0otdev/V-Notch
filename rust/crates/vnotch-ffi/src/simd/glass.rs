@@ -1029,128 +1029,8 @@ fn refract_gather_avx2(
 
 #[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
 #[inline]
-fn passthrough_base_8(c8: &[[i32; 6]; 8], src_len: usize) -> Option<usize> {
-    let base = c8[0][0];
-    if base < 0 || c8[0][1] != 0 || c8[0][4] != base || c8[0][5] != 0 {
-        return None;
-    }
-    let mut expected = base;
-    for cell in &c8[1..] {
-        expected = expected.checked_add(4)?;
-        if cell[0] != expected || cell[1] != 0 || cell[4] != expected || cell[5] != 0 {
-            return None;
-        }
-    }
-    let off = usize::try_from(base).ok()?;
-    (off.checked_add(32)? <= src_len).then_some(off)
-}
-
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
-#[inline]
-const fn aux_is_fast(aux: i32) -> bool {
-    aux == 0 || (aux & 3) == 3
-}
-
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
-#[inline]
-fn simd_u64_max_base(src_len: usize, stride: usize) -> Option<usize> {
-    stride
-        .checked_add(8)
-        .and_then(|need| src_len.checked_sub(need))
-}
-
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
-#[inline]
-fn can_simd_chroma_8(c8: &[[i32; 6]; 8], limit: usize) -> bool {
-    use vnotch_core::glass::refraction::FILTERED_FOOTPRINT;
-    c8.iter().all(|c| {
-        if c[4] == FILTERED_FOOTPRINT || (c[0] | c[2] | c[4]) < 0 {
-            return false;
-        }
-        if !aux_is_fast(c[1]) || !aux_is_fast(c[3]) || !aux_is_fast(c[5]) {
-            return false;
-        }
-        let max_idx = c[0].max(c[2]).max(c[4]).cast_unsigned() as usize;
-        let mono_consistent = !(c[0] == c[4] && c[1] == c[5]) || (c[2] == c[0] && c[3] == c[1]);
-        max_idx <= limit && mono_consistent
-    })
-}
-
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
-#[inline]
-fn can_simd_footprint_8(c8: &[[i32; 6]; 8], limit: usize) -> bool {
-    use vnotch_core::glass::refraction::FILTERED_FOOTPRINT;
-    c8.iter().all(|c| {
-        if c[4] != FILTERED_FOOTPRINT || (c[0] | c[2] | c[5]) < 0 || c[5] > 1_000_000 {
-            return false;
-        }
-        if !aux_is_fast(c[1]) || !aux_is_fast(c[3]) {
-            return false;
-        }
-        (c[0].max(c[2]).cast_unsigned() as usize) <= limit
-    })
-}
-
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "sampled BGR channels stay in 0..=255"
-)]
-fn run_refract_gather_raw_avx2_chunks(
-    src: &[u8],
-    cell_chunks: &[[[i32; 6]; 8]],
-    px_chunks: &mut [[[u8; 4]; 8]],
-    stride: usize,
-) -> Result<(), VnCoreError> {
-    use super::glass_avx2::{
-        copy_opaque_bgra_8_avx2, pack_raw_bgra_8_vecs_avx2, sample_chroma_or_mono_8_avx2,
-        sample_footprint_8_avx2,
-    };
-    use vnotch_core::glass::refraction::sample_pixel_bgr_checked;
-
-    let simd_lim = simd_u64_max_base(src.len(), stride);
-    for (c8, p8) in cell_chunks.iter().zip(px_chunks.iter_mut()) {
-        if let Some(off) = passthrough_base_8(c8, src.len()) {
-            // SAFETY: Runtime CPUID verified AVX2 and `off + 32 <= src.len()`.
-            unsafe { copy_opaque_bgra_8_avx2(&src[off..off + 32], p8) };
-        } else if simd_lim.is_some_and(|lim| can_simd_chroma_8(c8, lim)) {
-            // SAFETY: Runtime CPUID verified AVX2 and `can_simd_chroma_8` verified bounds/aux invariants.
-            unsafe { pack_raw_bgra_8_vecs_avx2(sample_chroma_or_mono_8_avx2(src, stride, c8), p8) };
-        } else if simd_lim.is_some_and(|lim| can_simd_footprint_8(c8, lim)) {
-            // SAFETY: Runtime CPUID verified AVX2 and `can_simd_footprint_8` verified bounds/aux invariants.
-            unsafe { pack_raw_bgra_8_vecs_avx2(sample_footprint_8_avx2(src, stride, c8), p8) };
-        } else {
-            for (cell, out_px) in c8.iter().zip(p8.iter_mut()) {
-                let [b, g, r] = sample_pixel_bgr_checked(src, cell, stride)?;
-                *out_px = [b as u8, g as u8, r as u8, 255];
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
-#[inline]
 const fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
-}
-
-#[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
-fn run_refract_gather_fallback_adjusted_avx2(
-    src: &[u8],
-    (c8, p8): (&[[i32; 6]; 8], &mut [[u8; 4]; 8]),
-    stride: usize,
-    (sat, bright): (f32, f32),
-) -> Result<(), VnCoreError> {
-    let (mut bs, mut gs, mut rs) = ([0i32; 8], [0i32; 8], [0i32; 8]);
-    for i in 0..8 {
-        [bs[i], gs[i], rs[i]] =
-            vnotch_core::glass::refraction::sample_pixel_bgr_checked(src, &c8[i], stride)?;
-    }
-    // SAFETY: Runtime CPUID verified AVX2; sampled values are in `0..=255` and floats finite.
-    unsafe { super::glass_avx2::pack_adjusted_bgra_8_avx2((bs, gs, rs), sat, bright, p8) };
-    Ok(())
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "ffi-exports", not(miri)))]
@@ -1158,43 +1038,25 @@ fn run_refract_gather_avx2_chunks(
     src: &[u8],
     cell_chunks: &[[[i32; 6]; 8]],
     px_chunks: &mut [[[u8; 4]; 8]],
-    stride_cfg: (usize, RefractGatherConfig),
+    (stride, cfg): (usize, RefractGatherConfig),
 ) -> Result<(), VnCoreError> {
-    use super::glass_avx2::{
-        adjust_passthrough_bgra_8_avx2, pack_adjusted_bgra_8_vecs_avx2,
-        sample_chroma_or_mono_8_avx2, sample_footprint_8_avx2,
-    };
-
-    let (stride, cfg) = stride_cfg;
     if !cfg.adjust_color {
-        return run_refract_gather_raw_avx2_chunks(src, cell_chunks, px_chunks, stride);
+        // SAFETY: Runtime CPUID verified AVX2 in `refract_gather_fast`.
+        return unsafe {
+            super::glass_avx2::refract_gather_raw_avx2(src, cell_chunks, px_chunks, stride)
+        };
     }
-    let color = (
-        finite_or(cfg.sat_factor, 1.0),
-        finite_or(cfg.bright_add, 0.0),
-    );
-    let simd_lim = simd_u64_max_base(src.len(), stride);
-    for (c8, p8) in cell_chunks.iter().zip(px_chunks.iter_mut()) {
-        if let Some(off) = passthrough_base_8(c8, src.len()) {
-            // SAFETY: Runtime CPUID verified AVX2, `off + 32 <= src.len()`, and floats finite.
-            unsafe { adjust_passthrough_bgra_8_avx2(&src[off..off + 32], color.0, color.1, p8) };
-        } else if simd_lim.is_some_and(|lim| can_simd_chroma_8(c8, lim)) {
-            // SAFETY: Runtime CPUID verified AVX2, bounds/aux invariants, and finite floats.
-            unsafe {
-                let bgr = sample_chroma_or_mono_8_avx2(src, stride, c8);
-                pack_adjusted_bgra_8_vecs_avx2(bgr, color, p8);
-            }
-        } else if simd_lim.is_some_and(|lim| can_simd_footprint_8(c8, lim)) {
-            // SAFETY: Runtime CPUID verified AVX2, bounds/aux invariants, and finite floats.
-            unsafe {
-                let bgr = sample_footprint_8_avx2(src, stride, c8);
-                pack_adjusted_bgra_8_vecs_avx2(bgr, color, p8);
-            }
-        } else {
-            run_refract_gather_fallback_adjusted_avx2(src, (c8, p8), stride, color)?;
-        }
+    let sat = finite_or(cfg.sat_factor, 1.0);
+    let bright = finite_or(cfg.bright_add, 0.0);
+    // SAFETY: Runtime CPUID verified AVX2 in `refract_gather_fast` and floats are finite.
+    unsafe {
+        super::glass_avx2::refract_gather_adjusted_avx2(
+            src,
+            cell_chunks,
+            px_chunks,
+            (stride, sat, bright),
+        )
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1663,5 +1525,161 @@ mod tests {
             frame_fingerprint_fnv1a_fast(&[0u8; 12], 4, 4),
             frame_fingerprint_fnv1a(&[0u8; 12], 4, 4)
         );
+    }
+
+    fn assert_refract_gather_parity(src: &[u8], map: &[i32], stride: i32, pixels: i32) {
+        let out_bytes = usize::try_from(pixels).unwrap_or(0) * 4;
+        for (adjust_color, sat_factor, bright_add) in [
+            (false, 1.0f32, 0.0f32),
+            (true, 1.18, 5.5),
+            (true, 0.72, -12.25),
+            (true, f32::NAN, f32::INFINITY),
+        ] {
+            let cfg = RefractGatherConfig {
+                src_stride: stride,
+                start_pixel: 0,
+                end_pixel: pixels,
+                adjust_color,
+                sat_factor,
+                bright_add,
+            };
+            let (mut fast, mut scalar) = (vec![0xCCu8; out_bytes], vec![0xCCu8; out_bytes]);
+            let f_res = refract_gather_fast(src, &mut fast, map, cfg);
+            let s_res = refract_gather(src, &mut scalar, map, cfg);
+            assert_eq!(
+                f_res.is_ok(),
+                s_res.is_ok(),
+                "adj={adjust_color} sat={sat_factor}"
+            );
+            if f_res.is_ok() {
+                assert_eq!(fast, scalar, "adj={adjust_color} sat={sat_factor}");
+            }
+        }
+    }
+
+    #[test]
+    fn refract_gather_avx2_matches_scalar_on_passthrough_and_clamped_boundaries() {
+        let mut lut = vec![0.0; 256];
+        let p = test_map_params();
+        build_refraction_lut(
+            RefractionLutParams {
+                f_power: p.f_power,
+                refraction_a: p.refraction_a,
+                refraction_b: p.refraction_b,
+                refraction_c: p.refraction_c,
+                refraction_d: p.refraction_d,
+            },
+            &mut lut,
+        )
+        .unwrap();
+        let params = GlassMapParams {
+            out_w: 96,
+            out_h: 48,
+            src_w: 96,
+            src_h: 48,
+            margin: 0,
+            notch_w: 96,
+            notch_h: 48,
+            notch_off_x: 0,
+            notch_off_y: 0,
+            distortion: 0.0,
+            chromatic_aberration: 0.9,
+            ..p
+        };
+        let mut map = vec![0i32; 96 * 48 * 6];
+        build_refraction_rows(&params, &lut, (0, 48), &mut map).unwrap();
+        let src: Vec<u8> = (0usize..(96 * 48 * 4))
+            .map(|i| u8::try_from((i.wrapping_mul(73) ^ (i >> 2) ^ 0xA3) & 0xFF).unwrap_or(0))
+            .collect();
+        assert_refract_gather_parity(&src, &map, 96 * 4, 96 * 48);
+    }
+
+    fn push_synthetic_mono_chunks(map: &mut Vec<i32>, stride: i32) {
+        let a_full = (256 << 12) | (256 << 2) | 3;
+        let a_half = (128 << 12) | (128 << 2) | 3;
+        let a_over = (300 << 12) | (280 << 2) | 3;
+        for i in 0..8 {
+            map.extend_from_slice(&[16 + i * 4, 0, 16 + i * 4, 0, 16 + i * 4, 0]);
+        }
+        for i in 0..8 {
+            map.extend_from_slice(&[16 + i * 4, 0, -99, 7, 16 + i * 4, 0]);
+        }
+        for i in 0..8 {
+            let off = if i == 7 { stride * 7 + 60 } else { (7 - i) * 4 };
+            map.extend_from_slice(&[off, 0, off, 0, off, 0]);
+        }
+        for i in 0..8 {
+            let aux = if i % 2 == 0 { a_full } else { a_half };
+            map.extend_from_slice(&[i * 4, aux, i * 4, aux, i * 4, aux]);
+        }
+        for i in 0..8 {
+            map.extend_from_slice(&[i * 4, a_over, i * 4, a_over, i * 4, a_over]);
+        }
+    }
+
+    fn push_synthetic_rim_chunks(map: &mut Vec<i32>, stride: i32) {
+        use vnotch_core::glass::refraction::FILTERED_FOOTPRINT;
+        let a_full = (256 << 12) | (256 << 2) | 3;
+        let a_half = (128 << 12) | (128 << 2) | 3;
+        let a_edge = (96 << 12) | (64 << 2) | 1;
+        for i in 0..8 {
+            map.extend_from_slice(&[
+                i * 4,
+                a_half,
+                stride + i * 4,
+                a_full,
+                FILTERED_FOOTPRINT,
+                i * 36,
+            ]);
+        }
+        for i in 0..8 {
+            map.extend_from_slice(&[
+                i * 4,
+                a_half,
+                stride + i * 4,
+                a_half,
+                FILTERED_FOOTPRINT,
+                1_000_001,
+            ]);
+        }
+        for i in 0..8 {
+            map.extend_from_slice(&[i * 4, a_half, stride + i * 4, a_full, i * 4 + 4, a_half]);
+        }
+        for i in 0..8 {
+            let aux = if i == 3 { a_edge } else { a_half };
+            map.extend_from_slice(&[i * 4, aux, i * 4, aux, i * 4, aux]);
+        }
+    }
+
+    #[test]
+    fn refract_gather_avx2_matches_scalar_on_synthetic_edge_cases() {
+        let stride = 16 * 4;
+        let src: Vec<u8> = (0usize..(16 * 8 * 4))
+            .map(|i| u8::try_from((i.wrapping_mul(211) ^ 0xFF) & 0xFF).unwrap_or(0))
+            .collect();
+        let mut map = Vec::new();
+        push_synthetic_mono_chunks(&mut map, stride);
+        push_synthetic_rim_chunks(&mut map, stride);
+        let pixels = i32::try_from(map.len() / 6).unwrap();
+        assert_refract_gather_parity(&src, &map, stride, pixels);
+    }
+
+    #[test]
+    fn refract_gather_avx2_matches_scalar_on_small_buffers_and_errors() {
+        let small_src = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        let mut small_map = Vec::new();
+        for i in 0..9 {
+            let off = (i & 1) * 4;
+            small_map.extend_from_slice(&[off, 0, off, 0, off, 0]);
+        }
+        assert_refract_gather_parity(&small_src, &small_map, 8, 9);
+
+        let mut oob_map = small_map.clone();
+        oob_map[6 * 5] = 8;
+        assert_refract_gather_parity(&small_src, &oob_map, 8, 9);
+
+        let mut neg_map = small_map;
+        neg_map[6 * 2] = -4;
+        assert_refract_gather_parity(&small_src, &neg_map, 8, 9);
     }
 }
