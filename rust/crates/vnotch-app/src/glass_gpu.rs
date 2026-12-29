@@ -74,6 +74,15 @@ pub(super) enum WindowGpuOutcome {
     Unsupported,
 }
 
+fn validate_glass_readback(bgra: &[u8]) -> Result<()> {
+    // Shader alpha is lens coverage, before the user's material opacity is applied.
+    if bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
+        Ok(())
+    } else {
+        Err("D3D11 glass readback has no lens coverage".into())
+    }
+}
+
 pub(super) struct GpuLens {
     device: GpuGlass,
     uploaded_len: usize,
@@ -171,7 +180,10 @@ impl GpuLens {
                 return Err(format!("D3D11 glass fence failed ({wait:#010x})").into());
             }
             match self.device.read_bgra(w, h, &mut output) {
-                0 => return Ok(output),
+                0 => {
+                    validate_glass_readback(&output)?;
+                    return Ok(output);
+                }
                 1 if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
                 1 => {
                     self.device.reset();
@@ -296,6 +308,12 @@ mod tests {
     use super::*;
     use crate::glass::Placement;
     use crate::motion::MainView;
+
+    #[test]
+    fn glass_readback_rejects_empty_coverage_but_accepts_black_pixels() {
+        assert!(validate_glass_readback(&[0; 16]).is_err());
+        assert!(validate_glass_readback(&[0, 0, 0, 0, 0, 0, 0, 255]).is_ok());
+    }
 
     #[test]
     fn physical_lens_offsets_follow_negative_monitor_origins() -> Result<()> {

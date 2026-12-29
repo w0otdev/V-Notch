@@ -3079,11 +3079,16 @@ impl Renderer {
         }
         let left = (f64::from(WIDTH) - frame.width) * 0.5;
         let clip = self.clip(left, top, (frame.width, frame.height));
+        // Keep the shell readable until the first capture or after a display reset.
+        self.paint_plain_base(clip);
+    }
+
+    fn paint_plain_base(&mut self, clip: Clip) {
         let stride = self.surface.width() as usize;
         let (pixels, _) = self.surface.as_mut().as_chunks_mut::<4>();
         for row in clip.top..clip.bottom {
             let start = row as usize * stride;
-            pixels[start + clip.left as usize..start + clip.right as usize].fill([2, 2, 3, 24]);
+            pixels[start + clip.left as usize..start + clip.right as usize].fill([0, 0, 0, 255]);
         }
     }
 
@@ -5229,12 +5234,7 @@ impl Renderer {
         }
         let clip = region.clip;
         // Only the default opaque black interior is eligible for this fast path.
-        let stride = self.surface.width() as usize;
-        let (pixels, _) = self.surface.as_mut().as_chunks_mut::<4>();
-        for row in clip.top..clip.bottom {
-            let start = row as usize * stride;
-            pixels[start + clip.left as usize..start + clip.right as usize].fill([0, 0, 0, 255]);
-        }
+        self.paint_plain_base(clip);
         self.dirty = clip;
         view.music.bars.draw(
             Target {
@@ -9408,6 +9408,29 @@ mod view_switch_perf_tests {
             input: crate::glass::interaction::LensInput::SHADER_DEFAULTS,
             invisible_mode: false,
         })
+    }
+
+    #[test]
+    fn glass_fallback_is_only_opaque_while_waiting_for_capture() -> crate::Result<()> {
+        let mut view = make_test_view(true)?;
+        view.settings.liquid_glass.opacity = 0.0;
+        let frame = view.frame(0.0);
+        let mut ui = Renderer::new(96, false)?;
+        ui.configure(&view.settings);
+        let center = (WIDTH / 2, crate::canvas::pixel_bound(frame.height * 0.5));
+        let alpha = |ui: &Renderer| ui.surface.get_pixel(center.0, center.1)[3];
+        ui.paint_glass_backdrop(&frame, 0.0);
+        assert_eq!(alpha(&ui), 255);
+        let req = make_glass_request(&frame, &view.settings.liquid_glass, ui.scale)?;
+        let plate = crate::glass::Plate::synthetic_for_test(&req.plan, &req.config, true)?;
+        ui.set_glass(Some(plate));
+        ui.paint_glass_backdrop(&frame, 0.0);
+        assert!(alpha(&ui) < 255);
+        ui.set_glass(None);
+        ui.paint_glass_backdrop(&frame, 0.0);
+        assert_eq!(alpha(&ui), 255);
+        assert_eq!(ui.surface.get_pixel(0, 0)[3], 0);
+        Ok(())
     }
 
     fn make_test_view(glass: bool) -> super::super::Result<MainView> {

@@ -112,7 +112,9 @@ impl Pipeline {
                 same_pixels,
             )?
             else {
-                self.record_processed(request, source, same_pixels);
+                if self.last.is_none() {
+                    return Err("D3D11 glass submission produced no initial frame".into());
+                }
                 return Ok(None);
             };
             Plate::from_bgra(plan, &request.lighting(), pixels, true)?
@@ -202,7 +204,7 @@ impl Worker {
     }
 
     pub fn receive(&self) -> Option<(Plate, Instant)> {
-        self.0.events.drain_into(&mut Vec::new(), 1);
+        self.0.events.drain_latest()?;
         self.0.state.lock().latest.take()
     }
 }
@@ -392,6 +394,29 @@ impl Capture {
             .ok_or_else(|| "missing GPU renderer".into())
     }
 
+    fn finish_gpu_direct_plate(
+        &mut self,
+        request: &Request,
+        pixels: Vec<u8>,
+    ) -> Result<Option<Plate>> {
+        let plate = Plate::from_bgra(&request.plan, &request.lighting(), pixels, true)?;
+        self.note_gpu_success();
+        self.publication = 0;
+        self.pipeline.previous.clear();
+        self.pipeline.last = Some(request.clone());
+        Ok(Some(plate))
+    }
+
+    fn unchanged_gpu_frame(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
+        // S_FALSE can also mean capture is still starting. Let the compositor
+        // supply a frame unless the current lens can actually be reused.
+        if !self.pipeline.last.as_ref()?.same_render_inputs(request) {
+            return None;
+        }
+        self.note_gpu_success();
+        Some(Ok(None))
+    }
+
     fn try_gpu_desktop(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
         if self.gpu_backed_off() {
             return None;
@@ -405,17 +430,8 @@ impl Capture {
             .ensure_gpu()
             .and_then(|gpu| gpu.render_desktop(request, force))
         {
-            Ok(Some(pixels)) => {
-                self.note_gpu_success();
-                self.publication = 0;
-                self.pipeline.last = Some(request.clone());
-                Some(Plate::from_bgra(&request.plan, &request.lighting(), pixels, true).map(Some))
-            }
-            Ok(None) => {
-                self.note_gpu_success();
-                self.publication = 0;
-                Some(Ok(None))
-            }
+            Ok(Some(pixels)) => Some(self.finish_gpu_direct_plate(request, pixels)),
+            Ok(None) => self.unchanged_gpu_frame(request),
             Err(error) => {
                 self.note_gpu_failure(&error);
                 None
@@ -437,16 +453,9 @@ impl Capture {
             .and_then(|gpu| gpu.render_windows(request, force))
         {
             Ok(WindowGpuOutcome::Ready(pixels)) => {
-                self.note_gpu_success();
-                self.publication = 0;
-                self.pipeline.last = Some(request.clone());
-                Some(Plate::from_bgra(&request.plan, &request.lighting(), pixels, true).map(Some))
+                Some(self.finish_gpu_direct_plate(request, pixels))
             }
-            Ok(WindowGpuOutcome::Unchanged) => {
-                self.note_gpu_success();
-                self.publication = 0;
-                Some(Ok(None))
-            }
+            Ok(WindowGpuOutcome::Unchanged) => self.unchanged_gpu_frame(request),
             Ok(WindowGpuOutcome::Unsupported) => None,
             Err(error) => {
                 self.note_gpu_failure(&error);
@@ -699,6 +708,22 @@ mod tests {
     }
 
     #[test]
+    fn pending_gpu_capture_requires_a_matching_plate_to_skip_fallback() -> Result<()> {
+        let mut request = request()?;
+        let mut capture = Capture::new(0);
+        assert!(capture.unchanged_gpu_frame(&request).is_none());
+        capture.pixels = vec![0xff44_6688; request.plan.source_pixels()?];
+        assert!(capture.process(&request)?.is_some());
+        assert!(matches!(
+            capture.unchanged_gpu_frame(&request),
+            Some(Ok(None))
+        ));
+        request.expansion = 1.0;
+        assert!(capture.unchanged_gpu_frame(&request).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn device_loss_during_morph_uses_the_visible_cpu_crop() -> Result<()> {
         let mut view = MainView::new(Layout {
             island: true,
@@ -849,6 +874,31 @@ mod tests {
             secs = next_gpu_retry_secs(secs);
         }
         assert_eq!(schedule, [5, 10, 20, 40, 60, 60]);
+    }
+
+    #[test]
+    fn glass_wake_delivers_only_the_latest_plate_at_paint_time() -> Result<()> {
+        let req = request()?;
+        let worker = Worker(Arc::new(Shared {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            events: EventQueue::new(1, 0, 0),
+        }));
+        worker.update(Some(req.clone()));
+        let first = Instant::now();
+        let last = first + Duration::from_millis(8);
+        let mut cadence = Cadence {
+            last_change: first,
+            failed: false,
+        };
+        let generation = worker.0.state.lock().generation;
+        for started in [first, last] {
+            let plate = Plate::synthetic_for_test(&req.plan, &req.config, false)?;
+            cadence.rendered(&worker.0, (generation, started), Ok(Some(plate)));
+        }
+        assert_eq!(worker.receive().map(|(_, started)| started), Some(last));
+        assert!(worker.receive().is_none());
+        Ok(())
     }
 
     #[test]
