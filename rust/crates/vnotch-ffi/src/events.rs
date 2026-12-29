@@ -354,6 +354,7 @@ impl<E> EventQueue<E> {
     }
 
     /// Waits asynchronously for capacity so a terminal job event cannot be discarded.
+    #[cfg(feature = "ffi-exports")]
     pub(crate) async fn push_when_available(&self, mut event: E) {
         // This queue owns both ends, so the receiver cannot disconnect while `self` is borrowed.
         while let Err(err) = self.sender.try_send(event) {
