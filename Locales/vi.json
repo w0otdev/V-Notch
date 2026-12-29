@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Hiển thị ngày tháng",
   "settings.idleWidget.hoverOnly": "Chỉ hiện khi di chuột lên notch",
   "settings.notchFill": "Màu nền notch",
-  "settings.notchFill.hint": "Áp dụng cho giao diện mặc định. Chọn màu hoặc nhập mã #RRGGBB.",
+  "settings.notchFill.hint": "Màu nền và viền chỉ áp dụng cho giao diện mặc định. Chọn màu hoặc nhập mã #RRGGBB.",
   "settings.notchBorder": "Viền notch",
   "settings.notchColor.hint": "Chọn màu hoặc nhập mã #RRGGBB.",
   "settings.expandedWidget": "Tiện ích mở rộng",

@@ -126,7 +126,9 @@ impl Pipeline {
         }
         let plate = if request.config.use_gpu_refraction {
             let Some(plate) = self.render_gpu_plate(request, (source, same_pixels))? else {
-                self.record_processed(request, fingerprint);
+                if self.last.is_none() {
+                    return Err("D3D11 glass submission produced no initial frame".into());
+                }
                 return Ok(None);
             };
             plate
@@ -421,6 +423,28 @@ impl Capture {
             .ok_or_else(|| "missing GPU renderer".into())
     }
 
+    fn finish_gpu_direct_plate(
+        &mut self,
+        request: &Request,
+        pixels: Vec<u8>,
+    ) -> Result<Option<Plate>> {
+        let plate = Plate::from_bgra(&request.plan, &request.lighting(), pixels, true)?;
+        self.note_gpu_success();
+        self.publication = 0;
+        self.pipeline.previous_fingerprint = None;
+        self.pipeline.last = Some(request.clone());
+        Ok(Some(plate))
+    }
+
+    fn unchanged_gpu_frame(&mut self) -> Option<Result<Option<Plate>>> {
+        // A pending first capture and an unchanged desktop both return S_FALSE.
+        // Without a plate to reuse, fall through to the backdrop compositor.
+        self.pipeline.last.as_ref()?;
+        self.note_gpu_success();
+        self.publication = 0;
+        Some(Ok(None))
+    }
+
     fn try_gpu_desktop(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
         if self.gpu_backed_off() {
             return None;
@@ -434,17 +458,8 @@ impl Capture {
             .ensure_gpu()
             .and_then(|gpu| gpu.render_desktop(request, force))
         {
-            Ok(Some(pixels)) => {
-                self.note_gpu_success();
-                self.publication = 0;
-                self.pipeline.last = Some(request.clone());
-                Some(Plate::from_bgra(&request.plan, &request.lighting(), pixels, true).map(Some))
-            }
-            Ok(None) => {
-                self.note_gpu_success();
-                self.publication = 0;
-                Some(Ok(None))
-            }
+            Ok(Some(pixels)) => Some(self.finish_gpu_direct_plate(request, pixels)),
+            Ok(None) => self.unchanged_gpu_frame(),
             Err(error) => {
                 self.note_gpu_failure(&error);
                 None
@@ -466,16 +481,9 @@ impl Capture {
             .and_then(|gpu| gpu.render_windows(request, force))
         {
             Ok(WindowGpuOutcome::Ready(pixels)) => {
-                self.note_gpu_success();
-                self.publication = 0;
-                self.pipeline.last = Some(request.clone());
-                Some(Plate::from_bgra(&request.plan, &request.lighting(), pixels, true).map(Some))
+                Some(self.finish_gpu_direct_plate(request, pixels))
             }
-            Ok(WindowGpuOutcome::Unchanged) => {
-                self.note_gpu_success();
-                self.publication = 0;
-                Some(Ok(None))
-            }
+            Ok(WindowGpuOutcome::Unchanged) => self.unchanged_gpu_frame(),
             Ok(WindowGpuOutcome::Unsupported) => None,
             Err(error) => {
                 self.note_gpu_failure(&error);
@@ -724,6 +732,21 @@ mod tests {
         request.plan.origin.0 -= 1920.0;
         state.update(Some(request));
         assert_ne!(state.generation, generation);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_gpu_capture_needs_a_backdrop_until_the_first_plate() -> Result<()> {
+        let request = request()?;
+        let mut capture = Capture::new(0);
+        assert!(capture.unchanged_gpu_frame().is_none());
+        capture.pixels = vec![0xff44_6688; request.plan.source_pixels()?];
+        assert!(capture.process(&request)?.is_some());
+        assert!(matches!(capture.unchanged_gpu_frame(), Some(Ok(None))));
+        let mut active = Some(capture);
+        reset_capture(&mut active, false);
+        let capture = active.as_mut().ok_or("capture lost after material reset")?;
+        assert!(capture.unchanged_gpu_frame().is_none());
         Ok(())
     }
 

@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Mostrar fecha",
   "settings.idleWidget.hoverOnly": "Mostrar solo al pasar el cursor sobre la muesca",
   "settings.notchFill": "Fondo del notch",
-  "settings.notchFill.hint": "Se aplica al estilo predeterminado. Elige un color o introduce #RRGGBB.",
+  "settings.notchFill.hint": "Fondo y borde solo para el estilo predeterminado. Elige un color o escribe #RRGGBB.",
   "settings.notchBorder": "Borde del notch",
   "settings.notchColor.hint": "Elige un color o introduce #RRGGBB.",
   "settings.expandedWidget": "Widget expandido",

@@ -26,10 +26,15 @@ pub(crate) fn coalesce_wheel_delta(hwnd: HWND, msg: &MSG) -> i32 {
     }
     let modifiers = msg.wParam & 0xffff;
     let mut next = MSG::default();
-    // SAFETY: Peeks queued wheel messages for this UI-owned HWND without removing
-    // until confirming the modifier low-word matches `msg`.
-    while unsafe { PeekMessageW(&raw mut next, hwnd, msg.message, msg.message, PM_NOREMOVE) } != 0 {
-        if (next.wParam & 0xffff) != modifiers {
+    // Bound a burst so input and frame deadlines get a turn. Moving from a
+    // list to the header changes who handles the wheel, even on the same HWND.
+    for _ in 0..32 {
+        // SAFETY: Inspect the next wheel event for this UI-owned HWND before removing it.
+        if unsafe { PeekMessageW(&raw mut next, hwnd, msg.message, msg.message, PM_NOREMOVE) } == 0
+            || next.message != msg.message
+            || next.lParam != msg.lParam
+            || (next.wParam & 0xffff) != modifiers
+        {
             break;
         }
         // SAFETY: Removes the exact matching wheel message inspected directly above.
@@ -189,21 +194,31 @@ fn calendar_wheel_hit((x, y): (f64, f64), island: bool) -> bool {
     (78.0..223.0).contains(&x) && (33.0 + top..143.0 + top).contains(&y)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum WheelScrollOwner {
     None,
     Mixer,
-    Tray,
+    Tray { category_width: f64 },
 }
 
-fn allow_wheel_page_flip(view: &MainView, point: (f64, f64), owner: WheelScrollOwner) -> bool {
+fn allow_wheel_page_flip(
+    view: &MainView,
+    point: (f64, f64),
+    owner: WheelScrollOwner,
+    (delta, now): (i16, f64),
+) -> bool {
     let top = if view.island { 8.0 } else { 0.0 };
     let y = point.1 - top;
     match owner {
         WheelScrollOwner::None => true,
-        WheelScrollOwner::Mixer => view.mixer.menu.is_none() && y < 44.0,
-        WheelScrollOwner::Tray => {
-            matches!(view.tray.overlay, crate::tray::Overlay::None) && y < 70.0
+        WheelScrollOwner::Mixer => {
+            view.mixer.menu.is_none()
+                && !view.mixer.dragging()
+                && (y < 44.0 || !view.mixer.can_scroll_list(delta, now))
+        }
+        WheelScrollOwner::Tray { category_width } => {
+            matches!(view.tray.overlay, crate::tray::Overlay::None)
+                && (y < 70.0 || !view.tray.can_scroll_at(y, delta, category_width))
         }
     }
 }
@@ -214,6 +229,9 @@ fn route_wheel_input(
     (now, reduced): (f64, bool),
     allow_page_flip: bool,
 ) -> (Option<bool>, bool) {
+    if view.running() || view.navigation.pressed() || view.controls.pressed() {
+        return (Some(false), false);
+    }
     if view.target() == NotchView::Media
         && !view.playback.lyrics.active()
         && view.visible_widget() == "calendar"
@@ -1562,24 +1580,52 @@ mod tests {
     #[test]
     fn wheel_page_flip_works_on_mixer_header_and_tray_search_bar_but_scrolls_content() -> Result<()>
     {
-        let notch = MainView::new(Layout {
+        let mut notch = MainView::new(Layout {
             island: false,
             widget: true,
         })?;
-        let island = MainView::new(Layout {
+        let mut island = MainView::new(Layout {
             island: true,
             widget: true,
         })?;
+        let flip = |view: &MainView, y, owner, delta| {
+            allow_wheel_page_flip(view, (0.0, y), owner, (delta, 1000.0))
+        };
+        let tray = WheelScrollOwner::Tray {
+            category_width: 1500.0,
+        };
+        assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, -120));
+        assert!(flip(&notch, 110.0, tray, -120));
+        let mut snapshot = crate::compare::sample_mixer();
+        for pid in 3..=12 {
+            let mut app = snapshot.sessions[0].clone();
+            app.process_id = pid;
+            snapshot.sessions.push(app);
+        }
+        notch.mixer.update(snapshot, 0.0);
+        for view in [&mut notch, &mut island] {
+            view.tray.data.page.cards.resize(6, Default::default());
+        }
         for (view, y, owner, expected) in [
             (&notch, 20.0, WheelScrollOwner::Mixer, true),
             (&notch, 60.0, WheelScrollOwner::Mixer, false),
-            (&notch, 56.0, WheelScrollOwner::Tray, true),
-            (&notch, 110.0, WheelScrollOwner::Tray, false),
-            (&island, 74.0, WheelScrollOwner::Tray, true),
-            (&island, 82.0, WheelScrollOwner::Tray, false),
+            (&notch, 56.0, tray, true),
+            (&notch, 110.0, tray, false),
+            (&island, 74.0, tray, true),
+            (&island, 82.0, tray, false),
         ] {
-            assert_eq!(allow_wheel_page_flip(view, (0.0, y), owner), expected);
+            assert_eq!(flip(view, y, owner, -120), expected);
         }
+        assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, 120));
+        assert!(flip(&island, 110.0, tray, 120));
+        notch.mixer.set_reduced(true);
+        assert!(notch.mixer.scroll_by(5000.0, 1000.0));
+        assert!(flip(&notch, 60.0, WheelScrollOwner::Mixer, -120));
+        assert!(!flip(&notch, 60.0, WheelScrollOwner::Mixer, 120));
+        notch.tray.set_motion_mode(true);
+        notch.tray.scroll_clamped((110.0, 5000.0), 0.0, 1000.0);
+        assert!(flip(&notch, 110.0, tray, -120));
+        assert!(!flip(&notch, 110.0, tray, 120));
         Ok(())
     }
 
@@ -1809,10 +1855,20 @@ mod tests {
         unsafe {
             assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(120, 0), 0), 0);
             assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(-60, 0), 0), 0);
-            assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(120, 0x0008), 0), 0);
+            assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(-120, 0), 1), 0);
+            assert_ne!(PostMessageW(hwnd, WM_MOUSEWHEEL, pack(120, 0x0008), 1), 0);
         }
         assert_eq!(coalesce_wheel_delta(hwnd, &first), 180);
         let mut next = MSG::default();
+        // SAFETY: The wheel event at the new pointer position belongs to this test HWND.
+        unsafe {
+            assert_ne!(
+                PeekMessageW(&raw mut next, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE),
+                0
+            );
+        }
+        assert_eq!(next.lParam, 1);
+        assert_eq!(coalesce_wheel_delta(hwnd, &next), -120);
         // SAFETY: Reads back the mismatched-modifier message left in the queue and destroys HWND.
         unsafe {
             assert_ne!(
@@ -4332,7 +4388,13 @@ fn pump_messages(preview: &mut Preview) -> Result<()> {
         let editing = preview.editing();
         let previous_page = preview.view.target();
         let elapsed = start.elapsed();
-        if preview.route(&msg, elapsed)? {
+        let mut changed = preview.route(&msg, elapsed)?;
+        // Menus and OLE drags can dispatch OUTSIDE_CLICK in a nested loop.
+        // Drain any stranded clicks so the next click can post a fresh wake.
+        if preview.clicks.pending() {
+            changed |= preview.outside_click(elapsed.as_secs_f64() * 1000.0);
+        }
+        if changed {
             after_route(preview, (editing, previous_page), elapsed)?;
         }
     }
@@ -7096,16 +7158,24 @@ impl Preview {
             f64::from(msg.pt.y - self.monitor_center.y) / self.surface.scale,
         );
         let owner = if self.clipboard.active {
-            WheelScrollOwner::Tray
+            WheelScrollOwner::Tray {
+                category_width: self
+                    .surface
+                    .renderer
+                    .tray
+                    .as_ref()
+                    .map_or(0.0, |p| p.category_width),
+            }
         } else if self.workers.mixer.is_some() {
             WheelScrollOwner::Mixer
         } else {
             WheelScrollOwner::None
         };
-        let allow_page_flip = allow_wheel_page_flip(&self.view, point, owner);
+        let delta = wheel_delta(msg.wParam);
+        let allow_page_flip = allow_wheel_page_flip(&self.view, point, owner, (delta, now));
         let (result, flipped) = route_wheel_input(
             &mut self.view,
-            (point, wheel_delta(msg.wParam)),
+            (point, delta),
             (now, self.reduced_motion),
             allow_page_flip,
         );

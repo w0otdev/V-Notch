@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Tampilkan tanggal",
   "settings.idleWidget.hoverOnly": "Tampilkan hanya saat kursor berada di atas notch",
   "settings.notchFill": "Latar belakang notch",
-  "settings.notchFill.hint": "Berlaku untuk tampilan default. Pilih warna atau masukkan #RRGGBB.",
+  "settings.notchFill.hint": "Latar dan garis tepi hanya untuk tampilan default. Pilih warna atau masukkan #RRGGBB.",
   "settings.notchBorder": "Garis tepi notch",
   "settings.notchColor.hint": "Pilih warna atau masukkan #RRGGBB.",
   "settings.expandedWidget": "Widget saat diperluas",

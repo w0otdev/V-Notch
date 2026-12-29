@@ -1596,7 +1596,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_liquid_glass_renders_translucent_shell_without_ears() -> Result<()> {
+    fn pending_liquid_glass_renders_opaque_shell_without_ears() -> Result<()> {
         let mut view = MainView::new(crate::Layout {
             island: false,
             widget: true,
@@ -1608,7 +1608,7 @@ mod tests {
         let frame = view.frame(0.0);
         renderer.draw(&frame, &SYSTEMTIME::default(), &view)?;
         let center = renderer.surface.get_pixel(WIDTH / 2, 14).0;
-        assert!(center[3] > 0 && center[3] < 64);
+        assert_eq!(center[3], 255);
         let ear_x = WIDTH / 2 + round_to_i32_ties_even(frame.width * 0.5 + 4.0).cast_unsigned();
         assert_eq!(renderer.surface.get_pixel(ear_x, 2)[3], 0);
         Ok(())

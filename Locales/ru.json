@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Показывать дату",
   "settings.idleWidget.hoverOnly": "Показывать только при наведении на вырез",
   "settings.notchFill": "Фон шторки",
-  "settings.notchFill.hint": "Для стандартной темы. Выберите цвет или введите код #RRGGBB.",
+  "settings.notchFill.hint": "Фон и контур только для стандартной темы. Выберите цвет или введите код #RRGGBB.",
   "settings.notchBorder": "Контур шторки",
   "settings.notchColor.hint": "Выберите цвет или введите код #RRGGBB.",
   "settings.expandedWidget": "Развёрнутый виджет",

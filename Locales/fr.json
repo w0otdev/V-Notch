@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Afficher la date",
   "settings.idleWidget.hoverOnly": "Afficher uniquement au survol de l’encoche",
   "settings.notchFill": "Fond du notch",
-  "settings.notchFill.hint": "S’applique au thème par défaut. Choisissez une couleur ou saisissez #RRGGBB.",
+  "settings.notchFill.hint": "Fond et contour réservés au thème par défaut. Choisissez une couleur ou saisissez #RRGGBB.",
   "settings.notchBorder": "Contour du notch",
   "settings.notchColor.hint": "Choisissez une couleur ou saisissez #RRGGBB.",
   "settings.expandedWidget": "Widget étendu",

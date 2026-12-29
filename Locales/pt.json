@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Mostrar data",
   "settings.idleWidget.hoverOnly": "Mostrar apenas ao passar o mouse sobre o notch",
   "settings.notchFill": "Fundo do notch",
-  "settings.notchFill.hint": "Aplica-se ao tema padrão. Escolha uma cor ou digite #RRGGBB.",
+  "settings.notchFill.hint": "O fundo e a borda só se aplicam ao tema padrão. Escolha uma cor ou digite #RRGGBB.",
   "settings.notchBorder": "Borda do notch",
   "settings.notchColor.hint": "Escolha uma cor ou digite #RRGGBB.",
   "settings.expandedWidget": "Widget expandido",

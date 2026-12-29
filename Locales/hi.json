@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "तारीख दिखाएँ",
   "settings.idleWidget.hoverOnly": "केवल नॉच पर कर्सर रखने पर दिखाएँ",
   "settings.notchFill": "नॉच की पृष्ठभूमि",
-  "settings.notchFill.hint": "डिफ़ॉल्ट थीम पर लागू होता है। कोई रंग चुनें या #RRGGBB दर्ज करें।",
+  "settings.notchFill.hint": "बैकग्राउंड और बॉर्डर सिर्फ़ डिफ़ॉल्ट थीम पर लागू होते हैं। रंग चुनें या #RRGGBB दर्ज करें।",
   "settings.notchBorder": "नॉच की बॉर्डर",
   "settings.notchColor.hint": "कोई रंग चुनें या #RRGGBB दर्ज करें।",
   "settings.expandedWidget": "खुला हुआ विजेट",

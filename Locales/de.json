@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Datum anzeigen",
   "settings.idleWidget.hoverOnly": "Nur bei Mauszeiger über der Notch anzeigen",
   "settings.notchFill": "Hintergrund der Notch",
-  "settings.notchFill.hint": "Gilt für das Standarddesign. Wähle eine Farbe oder gib #RRGGBB ein.",
+  "settings.notchFill.hint": "Hintergrund und Rahmen nur im Standarddesign. Farbe wählen oder #RRGGBB eingeben.",
   "settings.notchBorder": "Rahmen der Notch",
   "settings.notchColor.hint": "Wähle eine Farbe oder gib #RRGGBB ein.",
   "settings.expandedWidget": "Erweitertes Widget",

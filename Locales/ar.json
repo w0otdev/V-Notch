@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "إظهار التاريخ",
   "settings.idleWidget.hoverOnly": "العرض فقط عند تمرير المؤشر فوق النتوء",
   "settings.notchFill": "خلفية النتوء",
-  "settings.notchFill.hint": "تنطبق على المظهر الافتراضي. اختر لونًا أو أدخل ‎#RRGGBB‎.",
+  "settings.notchFill.hint": "الخلفية والحدود للمظهر الافتراضي فقط. اختر لونًا أو أدخل ‎#RRGGBB‎.",
   "settings.notchBorder": "حدود النتوء",
   "settings.notchColor.hint": "اختر لونًا أو أدخل ‎#RRGGBB‎.",
   "settings.expandedWidget": "الأداة الموسعة",

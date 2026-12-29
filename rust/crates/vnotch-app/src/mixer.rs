@@ -914,6 +914,12 @@ impl Mixer {
         changed
     }
 
+    pub fn can_scroll_list(&self, wheel: i16, now: f64) -> bool {
+        self.scroll_animating()
+            || (wheel > 0 && self.scroll > 0.25)
+            || (wheel < 0 && self.overflow(now) - self.scroll > 0.25)
+    }
+
     pub fn scroll_by(&mut self, delta: f64, now: f64) -> bool {
         if self.dragging() {
             return false;

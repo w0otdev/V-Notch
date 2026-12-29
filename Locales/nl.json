@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Datum tonen",
   "settings.idleWidget.hoverOnly": "Alleen tonen als de muis boven de notch staat",
   "settings.notchFill": "Achtergrond van de notch",
-  "settings.notchFill.hint": "Geldt voor de standaardweergave. Kies een kleur of voer #RRGGBB in.",
+  "settings.notchFill.hint": "Achtergrond en rand gelden alleen voor de standaardweergave. Kies een kleur of voer #RRGGBB in.",
   "settings.notchBorder": "Rand van de notch",
   "settings.notchColor.hint": "Kies een kleur of voer #RRGGBB in.",
   "settings.expandedWidget": "Standaard widget",

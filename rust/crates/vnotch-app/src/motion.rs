@@ -670,6 +670,26 @@ mod tests {
     }
 
     #[test]
+    fn continuous_wheel_input_can_switch_again_when_the_page_settles() -> crate::Result<()> {
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.toggle(0.0);
+        view.frame(700.0);
+        assert!(view.wheel(-120, 700.0));
+        assert_eq!(view.target(), NotchView::Secondary);
+        for now in [800.0, 900.0, 1000.0, 1100.0] {
+            view.frame(now);
+            assert!(!view.wheel(-120, now));
+        }
+        view.frame(1210.0);
+        assert!(view.wheel(-120, 1210.0));
+        assert_eq!(view.target(), NotchView::Timer);
+        Ok(())
+    }
+
+    #[test]
     fn nav_tab_clicks_handle_island_offset_and_switch_mid_page_transition() -> crate::Result<()> {
         let mut view = MainView::new(Layout {
             island: true,
@@ -2756,11 +2776,8 @@ impl MainView {
 
     pub fn wheel(&mut self, delta: i16, now: f64) -> bool {
         let current = self.target();
-        if current == NotchView::Compact || self.running() || now < self.wheel_until {
-            self.wheel_until = now + 400.0;
-            return false;
-        }
-        if delta == 0 || now - self.started < 600.0 {
+        // Touchpad momentum must not extend the cooldown with every ignored tick.
+        if current == NotchView::Compact || self.running() || delta == 0 || now < self.wheel_until {
             return false;
         }
         let Some(page) = self.navigation.wheel_tab(current, i32::from(delta)) else {

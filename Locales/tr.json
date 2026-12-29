@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Tarihi göster",
   "settings.idleWidget.hoverOnly": "Yalnızca imleç çentiğin üzerindeyken göster",
   "settings.notchFill": "Çentik arka planı",
-  "settings.notchFill.hint": "Varsayılan görünüm için geçerlidir. Bir renk seçin veya #RRGGBB girin.",
+  "settings.notchFill.hint": "Arka plan ve kenarlık yalnızca varsayılan görünümde geçerli. Renk seçin veya #RRGGBB girin.",
   "settings.notchBorder": "Çentik kenarlığı",
   "settings.notchColor.hint": "Bir renk seçin veya #RRGGBB girin.",
   "settings.expandedWidget": "Genişletilmiş araç",

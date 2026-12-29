@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Show date",
   "settings.idleWidget.hoverOnly": "Show only when hovering over the notch",
   "settings.notchFill": "Notch background",
-  "settings.notchFill.hint": "Applies to the default skin. Choose a color or enter #RRGGBB.",
+  "settings.notchFill.hint": "The background and border only apply to the default skin. Pick a color or enter #RRGGBB.",
   "settings.notchBorder": "Notch border",
   "settings.notchColor.hint": "Choose a color or enter #RRGGBB.",
   "settings.expandedWidget": "Expanded widget",

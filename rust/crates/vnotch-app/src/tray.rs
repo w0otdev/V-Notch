@@ -6257,6 +6257,26 @@ impl Tray {
         self.motion.menu.surface_pose()
     }
 
+    fn wheel_axis(&self, y: f64, category_width: f64) -> (ScrollAxis, f64) {
+        if y < 76.0 {
+            (
+                ScrollAxis::Category,
+                (category_width - self.width + 40.0).max(0.0),
+            )
+        } else {
+            (ScrollAxis::Cards, self.card_limit().max(0.0))
+        }
+    }
+
+    pub fn can_scroll_at(&self, y: f64, wheel: i16, category_width: f64) -> bool {
+        let (axis, limit) = self.wheel_axis(y, category_width);
+        let scroll = match axis {
+            ScrollAxis::Category => &self.categories,
+            ScrollAxis::Cards => &self.cards,
+        };
+        scroll.running || (wheel > 0 && scroll.offset > 0.0) || (wheel < 0 && scroll.offset < limit)
+    }
+
     pub fn scroll_clamped(&mut self, (y, delta): (f64, f64), category_width: f64, now: f64) {
         if let Overlay::Details(_) = self.overlay {
             self.scroll_details(delta);
@@ -6268,15 +6288,12 @@ impl Tray {
         self.held = None;
         self.held_action = None;
         let reduced = self.reduced_motion();
-        if y < 76.0 {
-            let limit = (category_width - self.width + 40.0).max(0.0);
-            self.categories
-                .by_clamped((delta, limit), (ScrollAxis::Category, now), reduced);
-        } else {
-            let limit = self.card_limit().max(0.0);
-            self.cards
-                .by_clamped((delta, limit), (ScrollAxis::Cards, now), reduced);
-        }
+        let (axis, limit) = self.wheel_axis(y, category_width);
+        let scroll = match axis {
+            ScrollAxis::Category => &mut self.categories,
+            ScrollAxis::Cards => &mut self.cards,
+        };
+        scroll.by_clamped((delta, limit), (axis, now), reduced);
     }
 
     pub fn lock_pose(&self) -> LockPose {

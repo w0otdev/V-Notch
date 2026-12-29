@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "日付を表示",
   "settings.idleWidget.hoverOnly": "ノッチにカーソルを合わせたときだけ表示",
   "settings.notchFill": "ノッチの背景色",
-  "settings.notchFill.hint": "デフォルトのスキンに適用されます。色を選択するか、#RRGGBB 形式で入力してください。",
+  "settings.notchFill.hint": "背景色と枠線はデフォルトのスキン専用です。色を選ぶか、#RRGGBB 形式で入力してください。",
   "settings.notchBorder": "ノッチの枠線",
   "settings.notchColor.hint": "色を選択するか、#RRGGBB 形式で入力してください。",
   "settings.expandedWidget": "展開時のウィジェット",

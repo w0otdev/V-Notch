@@ -402,7 +402,7 @@
   "settings.idleWidget.showDate": "Pokaż datę",
   "settings.idleWidget.hoverOnly": "Pokazuj tylko po najechaniu kursorem na wycięcie",
   "settings.notchFill": "Tło notcha",
-  "settings.notchFill.hint": "Dotyczy domyślnej skórki. Wybierz kolor lub wpisz #RRGGBB.",
+  "settings.notchFill.hint": "Tło i obramowanie dotyczą tylko domyślnej skórki. Wybierz kolor lub wpisz #RRGGBB.",
   "settings.notchBorder": "Obramowanie notcha",
   "settings.notchColor.hint": "Wybierz kolor lub wpisz #RRGGBB.",
   "settings.expandedWidget": "Domyślny widżet",

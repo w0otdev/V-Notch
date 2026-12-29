@@ -113,6 +113,39 @@ mod tests {
     }
 
     #[test]
+    fn outside_click_interrupts_a_wheel_page_transition() -> crate::Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        view.toggle(0.0);
+        view.frame(700.0);
+        assert!(view.wheel(-120, 700.0));
+        assert!(view.running());
+        let clicks = Clicks::default();
+        let area = RECT {
+            left: 300,
+            top: 0,
+            right: 900,
+            bottom: 280,
+        };
+        for (y, dismissed) in [(50, false), (300, true)] {
+            clicks.events.push(ShellEvent::RawLeftClick {
+                x: 450,
+                y,
+                msg_time: 750,
+            })?;
+            // A nested message loop can consume the wake before the main pump sees it.
+            assert!(clicks.pending());
+            assert_eq!(clicks.dismiss(&mut view, area, 750.0), dismissed);
+            assert!(!clicks.pending());
+        }
+        assert_eq!(view.target(), NotchView::Compact);
+        assert_eq!(view.frame(1400.0).page, NotchView::Compact);
+        Ok(())
+    }
+
+    #[test]
     fn outside_click_respects_the_control_center_gesture() -> crate::Result<()> {
         let mut view = crate::motion::MainView::new(crate::Layout {
             island: false,
@@ -677,6 +710,10 @@ impl Drop for Clicks {
 }
 
 impl Clicks {
+    pub(super) fn pending(&self) -> bool {
+        self.events.wait_non_empty(std::time::Duration::ZERO)
+    }
+
     pub(super) fn start(&mut self, hwnd: isize) {
         self.events.set_target_hwnd(hwnd);
         match install_raw_mouse_hook(Arc::clone(&self.events), 0) {
@@ -705,15 +742,17 @@ impl Clicks {
                 forward(x, y);
             }
         }
+        // Like a tab click, an outside click can interrupt a page slide. Keep
+        // ignoring the raw click that opened the compact notch.
         if locked
-            || view.target() == NotchView::Compact
-            || view.running()
+            || !view.can_click_nav()
             || view.controls.pressed()
             || view.navigation.pressed()
             || view.mixer.dragging()
             || view.playback.held.is_some()
             || view.timer.held != crate::timer::Control::None
-            || matches!(view.tray.overlay, crate::tray::Overlay::Menu(..))
+            || (view.target() == NotchView::Secondary
+                && matches!(view.tray.overlay, crate::tray::Overlay::Menu(..)))
         {
             return false;
         }
