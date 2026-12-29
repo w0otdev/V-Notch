@@ -110,6 +110,21 @@ impl Pipeline {
         )?))
     }
 
+    fn render_cpu_plate(&mut self, request: &Request, source: &[u32]) -> Result<Plate> {
+        self.gpu = None;
+        let lighting = request.lighting();
+        let cpu = &mut self.cpu;
+        let plate = vnotch_rust::sys::runtime::with_glass_pool(
+            || -> std::result::Result<Plate, String> {
+                let bgra = cpu
+                    .render_bgra(&request.plan, &request.config, source)
+                    .map_err(|e| e.to_string())?;
+                Plate::from_bgra_slice(&request.plan, &lighting, bgra).map_err(|e| e.to_string())
+            },
+        )?;
+        Ok(plate)
+    }
+
     pub(crate) fn process(&mut self, request: &Request, source: &[u32]) -> Result<Option<Plate>> {
         let fingerprint = (
             source.len(),
@@ -133,11 +148,7 @@ impl Pipeline {
             };
             plate
         } else {
-            self.gpu = None;
-            let bgra = self
-                .cpu
-                .render_bgra(&request.plan, &request.config, source)?;
-            Plate::from_bgra_slice(&request.plan, &request.lighting(), bgra)?
+            self.render_cpu_plate(request, source)?
         };
         self.record_processed(request, fingerprint);
         Ok(Some(plate))

@@ -2,7 +2,8 @@
 use crate::motion::mix;
 use crate::render::byte;
 use image::RgbaImage;
-use std::sync::OnceLock;
+use parking_lot::Mutex;
+use std::sync::{Arc, OnceLock};
 use vnotch_core::glass::{
     CpuRimOpacities, GlassMapParams, RoundedRectQuery, compute_cpu_rim_opacities,
     generate_micro_grain_pbgra32, rounded_rect_inside_superellipse,
@@ -140,6 +141,41 @@ impl Diagonal {
     fn eval(&self, (x, y): (f64, f64)) -> f64 {
         ((x - self.ox) * self.dx + (y - self.oy) * self.dy) / self.denom
     }
+
+    #[inline]
+    fn y_term(&self, y: f64) -> f64 {
+        (y - self.oy) * self.dy
+    }
+
+    #[inline]
+    fn eval_with_y(&self, x: f64, y_term: f64) -> f64 {
+        ((x - self.ox) * self.dx + y_term) / self.denom
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FlatRimOps {
+    depth: f64,
+    cool: f64,
+    warm: f64,
+    bloom: f64,
+    fresnel: f64,
+    inner: f64,
+    outer: f64,
+    spec: f64,
+}
+
+impl FlatRimOps {
+    fn any_active(self) -> bool {
+        self.depth > 0.0
+            || self.cool > 0.0
+            || self.warm > 0.0
+            || self.bloom > 0.0
+            || self.fresnel > 0.0
+            || self.inner > 0.0
+            || self.outer > 0.0
+            || self.spec > 0.0
+    }
 }
 
 #[inline]
@@ -212,17 +248,112 @@ impl Rim {
             });
         }
     }
+
+    fn flat_ops(&self, depth: f64) -> FlatRimOps {
+        let coverage = |thickness: f64| (0.5 + thickness * self.scale - depth).clamp(0.0, 1.0);
+        let outer = self.outer * coverage(0.75);
+        if self.gpu {
+            return FlatRimOps {
+                depth: 0.0,
+                cool: 0.0,
+                warm: 0.0,
+                bloom: 0.0,
+                fresnel: 0.0,
+                inner: 0.0,
+                outer,
+                spec: 0.0,
+            };
+        }
+        let cov_115 = coverage(1.15);
+        let lv = &self.levels;
+        FlatRimOps {
+            depth: lv.depth_rim * coverage(1.2),
+            cool: lv.cool_rim * coverage(1.8),
+            warm: lv.warm_rim * coverage(1.65),
+            bloom: lv.fresnel_bloom * coverage(3.2),
+            fresnel: lv.fresnel * cov_115,
+            inner: lv.inner_fresnel * (coverage(1.95) - cov_115),
+            outer,
+            spec: if lv.specular > 0.0 {
+                lv.specular * cov_115
+            } else {
+                0.0
+            },
+        }
+    }
+
+    #[inline]
+    fn apply_flat_cpu_pixel(
+        &self,
+        pixel: &mut [u8; 4],
+        (x, v, (depth_yt, inner_yt, outer_yt)): (f64, f64, (f64, f64, f64)),
+        ops: FlatRimOps,
+    ) {
+        let u = x / self.width;
+        let radial = |cx: f64, cy: f64, rx: f64, ry: f64| ((u - cx) / rx).hypot((v - cy) / ry);
+        stroke_rim(pixel, DEPTH, ops.depth, || {
+            self.depth_diag.eval_with_y(x, depth_yt)
+        });
+        stroke_rim(pixel, COOL, ops.cool, || radial(0.14, 0.72, 0.68, 0.82));
+        stroke_rim(pixel, WARM, ops.warm, || radial(0.9, 0.2, 0.58, 0.76));
+        if ops.bloom > 0.0 || ops.fresnel > 0.0 {
+            let fresnel = radial(0.5, 0.5, 0.82, 0.88);
+            stroke_rim(pixel, FRESNEL, ops.bloom, || fresnel);
+            stroke_rim(pixel, FRESNEL, ops.fresnel, || fresnel);
+        }
+        stroke_rim(pixel, INNER, ops.inner, || {
+            self.inner_diag.eval_with_y(x, inner_yt)
+        });
+        stroke_rim(pixel, RIM, ops.outer, || {
+            self.outer_diag.eval_with_y(x, outer_yt)
+        });
+        stroke_rim(pixel, SPECULAR, ops.spec, || radial(0.18, 0.02, 0.38, 0.62));
+    }
+
+    fn apply_flat_span(
+        &self,
+        span: &mut [[u8; 4]],
+        (start_col, left, y): (usize, f64, f64),
+        ops: FlatRimOps,
+    ) {
+        if !ops.any_active() {
+            return;
+        }
+        let outer_yt = self.outer_diag.y_term(y);
+        if self.gpu {
+            for (idx, pixel) in span.iter_mut().enumerate() {
+                let x = f64::from(u32::try_from(start_col + idx).unwrap_or(0)) + 0.5 - left;
+                let pos = self.outer_diag.eval_with_y(x, outer_yt);
+                blend(pixel, brush(gradient(RIM, pos), ops.outer));
+            }
+            return;
+        }
+        let v = y / self.height;
+        let y_terms = (
+            self.depth_diag.y_term(y),
+            self.inner_diag.y_term(y),
+            outer_yt,
+        );
+        for (idx, pixel) in span.iter_mut().enumerate() {
+            let x = f64::from(u32::try_from(start_col + idx).unwrap_or(0)) + 0.5 - left;
+            self.apply_flat_cpu_pixel(pixel, (x, v, y_terms), ops);
+        }
+    }
+}
+
+#[inline]
+fn apply_grain_keep(pixel: &mut [u8; 4], (keep, ink, alpha): (f64, f64, f64)) {
+    pixel[0] = byte(f64::from(pixel[0]) * keep + ink);
+    pixel[1] = byte(f64::from(pixel[1]) * keep + ink);
+    pixel[2] = byte(f64::from(pixel[2]) * keep + ink);
+    if pixel[3] != 255 {
+        pixel[3] = byte(mix(f64::from(pixel[3]), 255.0, alpha));
+    }
 }
 
 #[inline]
 fn apply_grain_values(pixel: &mut [u8; 4], alpha: f64, ink: f64) {
-    let keep = 1.0 - alpha;
-    for channel in &mut pixel[..3] {
-        *channel = byte(f64::from(*channel) * keep + ink);
-    }
-    if pixel[3] != 255 {
-        pixel[3] = byte(mix(f64::from(pixel[3]), 255.0, alpha));
-    }
+    apply_grain_keep(pixel, (1.0 - alpha, ink, alpha));
 }
 
 fn apply_grain(pixel: &mut [u8; 4], samples: (u32, u32), shift: f64, noise: f64) {
@@ -324,17 +455,63 @@ fn grain_samples(tile: &[u32], row: usize, column: u32) -> (u32, u32) {
     (current, previous)
 }
 
-#[inline]
-fn apply_edge_pixel(
-    pixel: &mut [u8; 4],
-    (x, y): (f64, f64),
-    (plan, config, radius, band): (&super::Plan, &LiquidGlassConfig, f64, f64),
-    rim: &Rim,
-) {
-    let depth = depth_at(plan, config.power_factor, radius, (x, y));
-    if depth >= -0.5 && depth <= band {
-        rim.apply(pixel, (x, y), depth);
+const SWAR_MASK_64: u64 = 0x00FF_00FF_00FF_00FF;
+const SWAR_ROUND_64: u64 = 0x0080_0080_0080_0080;
+const GRAIN_MAX_ALPHA: usize = 55;
+const GRAIN_SLOTS: usize = 1 + 2 * GRAIN_MAX_ALPHA;
+
+#[derive(Clone, Copy)]
+struct SwarBase {
+    keep32: u32,
+    base_rb32: u32,
+    base_ga32: u32,
+    keep64: u64,
+    base_rb64: u64,
+    base_ga64: u64,
+}
+
+impl SwarBase {
+    #[inline]
+    fn new(base: [u8; 4]) -> Self {
+        let keep32 = u32::from(255 - base[3]);
+        let base_rb32 = u32::from(base[0]) | (u32::from(base[2]) << 16);
+        let base_ga32 = u32::from(base[1]) | (u32::from(base[3]) << 16);
+        Self {
+            keep32,
+            base_rb32,
+            base_ga32,
+            keep64: u64::from(keep32),
+            base_rb64: u64::from(base_rb32) | (u64::from(base_rb32) << 32),
+            base_ga64: u64::from(base_ga32) | (u64::from(base_ga32) << 32),
+        }
     }
+}
+
+#[inline]
+fn clip_px(px: [u8; 4], table: &[u8; 256]) -> [u8; 4] {
+    [
+        table[usize::from(px[0])],
+        table[usize::from(px[1])],
+        table[usize::from(px[2])],
+        table[usize::from(px[3])],
+    ]
+}
+
+#[inline]
+fn pack_pair_u64(a: [u8; 4], b: [u8; 4]) -> u64 {
+    u64::from(u32::from_le_bytes(a)) | (u64::from(u32::from_le_bytes(b)) << 32)
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Extracting low and high 32-bit pixels from packed u64 pair"
+)]
+fn unpack_pair_u64(packed: u64) -> ([u8; 4], [u8; 4]) {
+    (
+        (packed as u32).to_le_bytes(),
+        ((packed >> 32) as u32).to_le_bytes(),
+    )
 }
 
 #[inline]
@@ -349,64 +526,269 @@ fn blend_swar_pixel(px: [u8; 4], base_rb: u32, base_ga: u32, keep: u32) -> [u8; 
     (out_rb | out_ga).to_le_bytes()
 }
 
+#[inline]
+fn blend_swar_pair(pair: &mut [[u8; 4]; 2], swar: SwarBase) {
+    let packed = pack_pair_u64(pair[0], pair[1]);
+    let rb = packed & SWAR_MASK_64;
+    let ga = (packed >> 8) & SWAR_MASK_64;
+    let t_rb = rb * swar.keep64 + SWAR_ROUND_64;
+    let t_ga = ga * swar.keep64 + SWAR_ROUND_64;
+    let out_rb = (((t_rb + ((t_rb >> 8) & SWAR_MASK_64)) >> 8) & SWAR_MASK_64) + swar.base_rb64;
+    let out_ga =
+        ((((t_ga + ((t_ga >> 8) & SWAR_MASK_64)) >> 8) & SWAR_MASK_64) + swar.base_ga64) << 8;
+    let (p0, p1) = unpack_pair_u64(out_rb | out_ga);
+    pair[0] = p0;
+    pair[1] = p1;
+}
+
 fn apply_interior_span(line: &mut [[u8; 4]], base: [u8; 4], clip_lut: Option<&[u8; 256]>) {
     if clip_lut.is_none() && base == [0, 0, 0, 0] {
         return;
     }
-    let keep = u32::from(255 - base[3]);
-    let base_rb = u32::from(base[0]) | (u32::from(base[2]) << 16);
-    let base_ga = u32::from(base[1]) | (u32::from(base[3]) << 16);
+    let swar = SwarBase::new(base);
+    let (pairs, rem) = line.as_chunks_mut::<2>();
     if let Some(table) = clip_lut {
-        for px in line {
-            let clipped = [
-                table[usize::from(px[0])],
-                table[usize::from(px[1])],
-                table[usize::from(px[2])],
-                table[usize::from(px[3])],
-            ];
-            *px = blend_swar_pixel(clipped, base_rb, base_ga, keep);
+        for pair in pairs {
+            pair[0] = clip_px(pair[0], table);
+            pair[1] = clip_px(pair[1], table);
+            blend_swar_pair(pair, swar);
+        }
+        if let Some(px) = rem.first_mut() {
+            *px = blend_swar_pixel(
+                clip_px(*px, table),
+                swar.base_rb32,
+                swar.base_ga32,
+                swar.keep32,
+            );
         }
     } else {
-        for px in line {
-            *px = blend_swar_pixel(*px, base_rb, base_ga, keep);
+        for pair in pairs {
+            blend_swar_pair(pair, swar);
+        }
+        if let Some(px) = rem.first_mut() {
+            *px = blend_swar_pixel(*px, swar.base_rb32, swar.base_ga32, swar.keep32);
         }
     }
 }
 
-fn build_row_grain_table(tile_row: &[u32], shift: f64, noise: f64) -> [(f64, f64, bool); 256] {
+fn grain_tile_slots() -> Option<&'static [u8]> {
+    static SLOTS: OnceLock<Option<Box<[u8]>>> = OnceLock::new();
+    SLOTS
+        .get_or_init(|| {
+            let tile = grain_tile();
+            let mut out = Vec::with_capacity(tile.len());
+            for &px in tile {
+                let [a, gray, _, _] = px.to_be_bytes();
+                if a == 0 {
+                    out.push(0);
+                } else if usize::from(a) <= GRAIN_MAX_ALPHA && gray == 0 {
+                    out.push(a);
+                } else if usize::from(a) <= GRAIN_MAX_ALPHA && gray == a {
+                    out.push(55 + a);
+                } else {
+                    return None;
+                }
+            }
+            Some(out.into_boxed_slice())
+        })
+        .as_deref()
+}
+
+struct GrainRemapTable {
+    rgb: Box<[[u8; 256]]>,
+    alpha: [f64; GRAIN_SLOTS],
+}
+
+impl GrainRemapTable {
+    fn new(noise: f64) -> Self {
+        let mut rgb = vec![[0_u8; 256]; GRAIN_SLOTS].into_boxed_slice();
+        let mut alpha = [0.0_f64; GRAIN_SLOTS];
+        for (v, slot) in rgb[0].iter_mut().enumerate() {
+            *slot = u8::try_from(v).unwrap_or(255);
+        }
+        for a_u8 in 1..=55_u8 {
+            let a_f = f64::from(a_u8);
+            let a_norm = a_f * noise / 255.0;
+            let keep = 1.0 - a_norm;
+            let ink = a_f * noise;
+            let dark = usize::from(a_u8);
+            let bright = 55 + dark;
+            alpha[dark] = a_norm;
+            alpha[bright] = a_norm;
+            for v in 0..256 {
+                let vf = f64::from(u8::try_from(v).unwrap_or(255));
+                rgb[dark][v] = byte(vf * keep);
+                rgb[bright][v] = byte(vf * keep + ink);
+            }
+        }
+        Self { rgb, alpha }
+    }
+}
+
+type GrainRemapCache = Mutex<Option<(u64, Arc<GrainRemapTable>)>>;
+
+fn grain_remap_table(noise: f64) -> Arc<GrainRemapTable> {
+    static CACHE: OnceLock<GrainRemapCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let bits = noise.to_bits();
+    let mut guard = cache.lock();
+    if let Some((cached_bits, table)) = guard.as_ref()
+        && *cached_bits == bits
+    {
+        return Arc::clone(table);
+    }
+    let table = Arc::new(GrainRemapTable::new(noise));
+    *guard = Some((bits, Arc::clone(&table)));
+    table
+}
+
+#[inline]
+fn remap_grain_px(px: &mut [u8; 4], slot: u8, table: &GrainRemapTable) {
+    if slot == 0 {
+        return;
+    }
+    let idx = usize::from(slot);
+    let lut = &table.rgb[idx];
+    px[0] = lut[usize::from(px[0])];
+    px[1] = lut[usize::from(px[1])];
+    px[2] = lut[usize::from(px[2])];
+    if px[3] != 255 {
+        px[3] = byte(mix(f64::from(px[3]), 255.0, table.alpha[idx]));
+    }
+}
+
+fn apply_grain_remap_seg(
+    seg: &mut [[u8; 4]],
+    slots: &[u8],
+    table: &GrainRemapTable,
+    (swar, clip_lut): (SwarBase, Option<&[u8; 256]>),
+) {
+    let (pairs, rem) = seg.as_chunks_mut::<2>();
+    let (slot_pairs, slot_rem) = slots.as_chunks::<2>();
+    if let Some(clip) = clip_lut {
+        for (pair, &[s0, s1]) in pairs.iter_mut().zip(slot_pairs) {
+            pair[0] = clip_px(pair[0], clip);
+            pair[1] = clip_px(pair[1], clip);
+            remap_grain_px(&mut pair[0], s0, table);
+            remap_grain_px(&mut pair[1], s1, table);
+            blend_swar_pair(pair, swar);
+        }
+        if let (Some(px), Some(&s)) = (rem.first_mut(), slot_rem.first()) {
+            *px = clip_px(*px, clip);
+            remap_grain_px(px, s, table);
+            *px = blend_swar_pixel(*px, swar.base_rb32, swar.base_ga32, swar.keep32);
+        }
+    } else {
+        for (pair, &[s0, s1]) in pairs.iter_mut().zip(slot_pairs) {
+            remap_grain_px(&mut pair[0], s0, table);
+            remap_grain_px(&mut pair[1], s1, table);
+            blend_swar_pair(pair, swar);
+        }
+        if let (Some(px), Some(&s)) = (rem.first_mut(), slot_rem.first()) {
+            remap_grain_px(px, s, table);
+            *px = blend_swar_pixel(*px, swar.base_rb32, swar.base_ga32, swar.keep32);
+        }
+    }
+}
+
+fn apply_grain_remap_span(
+    mut line: &mut [[u8; 4]],
+    (slots, tile_row, start_col): (&[u8], usize, usize),
+    (table, swar): (&GrainRemapTable, SwarBase),
+    clip_lut: Option<&[u8; 256]>,
+) {
+    let row_slots = &slots[tile_row..tile_row + 256];
+    let mut col = start_col & 255;
+    while !line.is_empty() {
+        let take = line.len().min(256 - col);
+        let (seg, rest) = line.split_at_mut(take);
+        apply_grain_remap_seg(seg, &row_slots[col..col + take], table, (swar, clip_lut));
+        line = rest;
+        col = 0;
+    }
+}
+
+fn build_row_grain_table(tile_row: &[u32], shift: f64, noise: f64) -> [(f64, f64, f64); 256] {
     std::array::from_fn(|col| {
         let cur = tile_row[col];
         if shift == 0.0 {
             if (cur >> 16) == 0 {
-                return (0.0, 0.0, false);
+                return (1.0, 0.0, 0.0);
             }
             let [a, gray, _, _] = cur.to_be_bytes();
             let alpha = f64::from(a) * noise / 255.0;
-            let ink = f64::from(gray) * noise;
-            return (alpha, ink, alpha != 0.0 || ink != 0.0);
+            return (1.0 - alpha, f64::from(gray) * noise, alpha);
         }
         let prev = tile_row[(col + 255) & 255];
         if ((cur | prev) >> 16) == 0 {
-            return (0.0, 0.0, false);
+            return (1.0, 0.0, 0.0);
         }
         let [a, gray, _, _] = cur.to_be_bytes();
-        let [adjacent_a, adjacent_gray, _, _] = prev.to_be_bytes();
-        let alpha = mix(f64::from(a), f64::from(adjacent_a), shift) * noise / 255.0;
-        let ink = mix(f64::from(gray), f64::from(adjacent_gray), shift) * noise;
-        (alpha, ink, alpha != 0.0 || ink != 0.0)
+        let [adj_a, adj_gray, _, _] = prev.to_be_bytes();
+        let alpha = mix(f64::from(a), f64::from(adj_a), shift) * noise / 255.0;
+        let ink = mix(f64::from(gray), f64::from(adj_gray), shift) * noise;
+        (1.0 - alpha, ink, alpha)
     })
 }
 
-fn apply_interior_grain_short(
-    line: &mut [[u8; 4]],
+fn apply_grain_table_seg(
+    seg: &mut [[u8; 4]],
+    entries: &[(f64, f64, f64)],
+    (swar, clip_lut): (SwarBase, Option<&[u8; 256]>),
+) {
+    let (pairs, rem) = seg.as_chunks_mut::<2>();
+    let (entry_pairs, entry_rem) = entries.as_chunks::<2>();
+    if let Some(clip) = clip_lut {
+        for (pair, &[e0, e1]) in pairs.iter_mut().zip(entry_pairs) {
+            pair[0] = clip_px(pair[0], clip);
+            pair[1] = clip_px(pair[1], clip);
+            apply_grain_keep(&mut pair[0], e0);
+            apply_grain_keep(&mut pair[1], e1);
+            blend_swar_pair(pair, swar);
+        }
+        if let (Some(px), Some(&e)) = (rem.first_mut(), entry_rem.first()) {
+            *px = clip_px(*px, clip);
+            apply_grain_keep(px, e);
+            *px = blend_swar_pixel(*px, swar.base_rb32, swar.base_ga32, swar.keep32);
+        }
+    } else {
+        for (pair, &[e0, e1]) in pairs.iter_mut().zip(entry_pairs) {
+            apply_grain_keep(&mut pair[0], e0);
+            apply_grain_keep(&mut pair[1], e1);
+            blend_swar_pair(pair, swar);
+        }
+        if let (Some(px), Some(&e)) = (rem.first_mut(), entry_rem.first()) {
+            apply_grain_keep(px, e);
+            *px = blend_swar_pixel(*px, swar.base_rb32, swar.base_ga32, swar.keep32);
+        }
+    }
+}
+
+fn apply_grain_table_span(
+    mut line: &mut [[u8; 4]],
     (row_slice, start_col): (&[u32], usize),
-    (shift, noise, base): (f64, f64, [u8; 4]),
+    (shift, noise, swar): (f64, f64, SwarBase),
     clip_lut: Option<&[u8; 256]>,
 ) {
-    let keep = u32::from(255 - base[3]);
-    let base_rb = u32::from(base[0]) | (u32::from(base[2]) << 16);
-    let base_ga = u32::from(base[1]) | (u32::from(base[3]) << 16);
+    let table = build_row_grain_table(row_slice, shift, noise);
     let mut col = start_col & 255;
+    while !line.is_empty() {
+        let take = line.len().min(256 - col);
+        let (seg, rest) = line.split_at_mut(take);
+        apply_grain_table_seg(seg, &table[col..col + take], (swar, clip_lut));
+        line = rest;
+        col = 0;
+    }
+}
+
+fn apply_grain_direct_span(
+    line: &mut [[u8; 4]],
+    (row_slice, start_col): (&[u32], usize),
+    (shift, noise, swar): (f64, f64, SwarBase),
+    clip_lut: Option<&[u8; 256]>,
+) {
+    let mut col = start_col & 255;
+    let mut prev = row_slice[(col + 255) & 255];
     for px in line {
         clip_backdrop_lut(px, clip_lut);
         let cur = row_slice[col];
@@ -414,13 +796,11 @@ fn apply_interior_grain_short(
             if (cur >> 16) != 0 {
                 apply_grain(px, (cur, 0), 0.0, noise);
             }
-        } else {
-            let prev = row_slice[(col + 255) & 255];
-            if ((cur | prev) >> 16) != 0 {
-                apply_grain(px, (cur, prev), shift, noise);
-            }
+        } else if ((cur | prev) >> 16) != 0 {
+            apply_grain(px, (cur, prev), shift, noise);
         }
-        *px = blend_swar_pixel(*px, base_rb, base_ga, keep);
+        *px = blend_swar_pixel(*px, swar.base_rb32, swar.base_ga32, swar.keep32);
+        prev = cur;
         col = (col + 1) & 255;
     }
 }
@@ -431,24 +811,52 @@ fn apply_interior_grain_span(
     (shift, noise, base): (f64, f64, [u8; 4]),
     clip_lut: Option<&[u8; 256]>,
 ) {
-    let row_slice = &tile[tile_row..tile_row + 256];
-    if line.len() < 64 {
-        apply_interior_grain_short(line, (row_slice, start_col), (shift, noise, base), clip_lut);
+    if noise == 0.0 {
+        apply_interior_span(line, base, clip_lut);
         return;
     }
-    let keep = u32::from(255 - base[3]);
-    let base_rb = u32::from(base[0]) | (u32::from(base[2]) << 16);
-    let base_ga = u32::from(base[1]) | (u32::from(base[3]) << 16);
-    let table = build_row_grain_table(row_slice, shift, noise);
-    let mut col = start_col & 255;
-    for px in line {
-        clip_backdrop_lut(px, clip_lut);
-        let (alpha, ink, active) = table[col];
-        if active {
-            apply_grain_values(px, alpha, ink);
-        }
-        *px = blend_swar_pixel(*px, base_rb, base_ga, keep);
-        col = (col + 1) & 255;
+    let swar = SwarBase::new(base);
+    if shift == 0.0
+        && let Some(slots) = grain_tile_slots()
+    {
+        let table = grain_remap_table(noise);
+        apply_grain_remap_span(line, (slots, tile_row, start_col), (&table, swar), clip_lut);
+        return;
+    }
+    let row_slice = &tile[tile_row..tile_row + 256];
+    if line.len() > 256 {
+        apply_grain_table_span(line, (row_slice, start_col), (shift, noise, swar), clip_lut);
+    } else {
+        apply_grain_direct_span(line, (row_slice, start_col), (shift, noise, swar), clip_lut);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowGeom {
+    r: f64,
+    bx_minus_r: f64,
+    qy: f64,
+    inner_r_sq: f64,
+    near_edge: bool,
+    x_limit: f64,
+}
+
+fn corner_inner_r_sq(r: f64, band: f64, power: f64) -> f64 {
+    let n = if power.is_finite() && power > 0.1 {
+        power
+    } else {
+        2.0
+    };
+    if n < 1.99 {
+        return 0.0;
+    }
+    // Squircle clamps qx^3 + qy^3 at 1e-4 (cbrt ~= 0.04642); leave 0.05 safety margin.
+    let margin = if (n - 3.0).abs() < 0.01 { 0.05 } else { 1e-3 };
+    let inner_r = r - band - margin;
+    if inner_r > 0.0 {
+        inner_r * inner_r
+    } else {
+        0.0
     }
 }
 
@@ -457,6 +865,7 @@ pub(super) struct RowMaterial<'a> {
     config: &'a LiquidGlassConfig,
     clip_lut: Option<[u8; 256]>,
     grain: Option<&'static [u32]>,
+    grain_remap: Option<(&'static [u8], Arc<GrainRemapTable>)>,
     noise: f64,
     tint: f64,
     width: f64,
@@ -465,6 +874,8 @@ pub(super) struct RowMaterial<'a> {
     left: f64,
     radius: f64,
     top_r: f64,
+    top_inner_r_sq: f64,
+    bot_inner_r_sq: f64,
     rim: Rim,
     band: f64,
 }
@@ -479,24 +890,22 @@ impl<'a> RowMaterial<'a> {
         let (width, height) = plan.extent;
         let map = &plan.map;
         let (tint, opacity) = (tint_opacity(config), config.opacity.clamp(0.0, 1.0));
-        let clip_lut = build_clip_lut(opacity);
         let noise = (config.noise * 1.5).clamp(0.0, 1.0);
         let grain = (!gpu && noise > 0.005).then(grain_tile);
         let scale = map.out_scale;
         let left = (f64::from(pw) - width) * 0.5;
+        let grain_remap = (grain.is_some() && left == 0.0)
+            .then(|| grain_tile_slots().map(|s| (s, grain_remap_table(noise))))
+            .flatten();
         let radius = (map.bottom_corner_radius * scale).min(width.min(height) * 0.5);
         let top_r = (map.top_corner_radius * scale).min(radius);
-        let rim = Rim::new(map, (width, height), config, gpu);
-        let band = if gpu {
-            0.75 * scale + 0.5
-        } else {
-            3.2 * scale + 0.5
-        };
+        let band = if gpu { 0.75 } else { 3.2 } * scale + 0.5;
         Self {
             plan,
             config,
-            clip_lut,
+            clip_lut: build_clip_lut(opacity),
             grain,
+            grain_remap,
             noise,
             tint,
             width,
@@ -505,8 +914,54 @@ impl<'a> RowMaterial<'a> {
             left,
             radius,
             top_r,
-            rim,
+            top_inner_r_sq: corner_inner_r_sq(top_r, band, config.power_factor),
+            bot_inner_r_sq: corner_inner_r_sq(radius, band, config.power_factor),
+            rim: Rim::new(map, (width, height), config, gpu),
             band,
+        }
+    }
+
+    fn row_geom(&self, y: f64) -> RowGeom {
+        let py = y - self.height * 0.5;
+        let (r, inner_r_sq) = if py < 0.0 {
+            (self.top_r, self.top_inner_r_sq)
+        } else {
+            (self.radius, self.bot_inner_r_sq)
+        };
+        let near_edge = y.min(self.height - y) <= self.band;
+        let x_limit = if y < self.top_r + self.band || y > self.height - self.radius - self.band {
+            self.radius + self.band
+        } else {
+            self.band
+        };
+        RowGeom {
+            r,
+            bx_minus_r: self.width * 0.5 - r,
+            qy: py.abs() - (self.height * 0.5 - r),
+            inner_r_sq,
+            near_edge,
+            x_limit,
+        }
+    }
+
+    #[inline]
+    fn apply_edge_pixel_fast(&self, pixel: &mut [u8; 4], (x, y): (f64, f64), geom: RowGeom) {
+        let qx = (x - self.width * 0.5).abs() - geom.bx_minus_r;
+        let depth = if qx > 0.0 && geom.qy > 0.0 {
+            if qx > geom.r + 0.5 || geom.qy > geom.r + 0.5 {
+                return;
+            }
+            if geom.inner_r_sq > 0.0 && qx * qx + geom.qy * geom.qy < geom.inner_r_sq {
+                return;
+            }
+            depth_at(self.plan, self.config.power_factor, self.radius, (x, y))
+        } else if qx > geom.qy {
+            geom.r - qx
+        } else {
+            geom.r - geom.qy
+        };
+        if depth >= -0.5 && depth <= self.band {
+            self.rim.apply(pixel, (x, y), depth);
         }
     }
 
@@ -514,11 +969,13 @@ impl<'a> RowMaterial<'a> {
         &self,
         pixel: &mut [u8; 4],
         (col, tile_row, y): (u32, usize, f64),
-        (base, near_edge, x_limit): ([u8; 4], bool, f64),
+        (geom, base): (RowGeom, [u8; 4]),
     ) {
         let x = f64::from(col) + 0.5 - self.left;
         clip_backdrop_lut(pixel, self.clip_lut.as_ref());
-        if let Some(tile) = self.grain {
+        if let Some((slots, table)) = &self.grain_remap {
+            remap_grain_px(pixel, slots[tile_row + (col as usize & 255)], table);
+        } else if let Some(tile) = self.grain {
             apply_grain(
                 pixel,
                 grain_samples(tile, tile_row, col),
@@ -527,13 +984,59 @@ impl<'a> RowMaterial<'a> {
             );
         }
         blend(pixel, base);
-        if near_edge || x.min(self.width - x) <= x_limit {
-            apply_edge_pixel(
-                pixel,
-                (x, y),
-                (self.plan, self.config, self.radius, self.band),
-                &self.rim,
+        if geom.near_edge || x.min(self.width - x) <= geom.x_limit {
+            self.apply_edge_pixel_fast(pixel, (x, y), geom);
+        }
+    }
+
+    fn flat_middle_bounds(&self, geom: RowGeom, stride: usize) -> (usize, usize) {
+        let flat_half = geom.bx_minus_r + geom.qy.min(0.0);
+        if flat_half <= 0.0 {
+            return (stride, stride);
+        }
+        let half_w = self.width * 0.5;
+        let lo_f = (self.left + half_w - flat_half - 0.5 + 1e-6).ceil();
+        let hi_f = (self.left + half_w + flat_half - 0.5 - 1e-6).floor();
+        if hi_f < lo_f || hi_f < 0.0 {
+            return (stride, stride);
+        }
+        let l = crate::canvas::pixel_bound(lo_f.max(0.0)).min(self.pw) as usize;
+        let r = crate::canvas::pixel_bound(hi_f)
+            .saturating_add(1)
+            .min(self.pw) as usize;
+        let (l, r) = (l.min(stride), r.min(stride));
+        if l < r { (l, r) } else { (stride, stride) }
+    }
+
+    fn interior_bounds(&self, x_limit: f64, stride: usize) -> (usize, usize) {
+        let l = crate::canvas::pixel_bound((self.left + x_limit).ceil()).min(self.pw) as usize;
+        let r = crate::canvas::pixel_bound((self.left + self.width - x_limit).floor())
+            .clamp(u32::try_from(l).unwrap_or(self.pw), self.pw) as usize;
+        (l.min(stride), r.min(stride))
+    }
+
+    fn apply_span_base(
+        &self,
+        span: &mut [[u8; 4]],
+        (tile_row, start_col): (usize, usize),
+        base: [u8; 4],
+    ) {
+        if let Some((slots, table)) = &self.grain_remap {
+            apply_grain_remap_span(
+                span,
+                (slots, tile_row, start_col),
+                (table, SwarBase::new(base)),
+                self.clip_lut.as_ref(),
             );
+        } else if let Some(tile) = self.grain {
+            apply_interior_grain_span(
+                span,
+                (tile, tile_row, start_col),
+                (self.left, self.noise, base),
+                self.clip_lut.as_ref(),
+            );
+        } else {
+            apply_interior_span(span, base, self.clip_lut.as_ref());
         }
     }
 
@@ -541,37 +1044,30 @@ impl<'a> RowMaterial<'a> {
         let stride = line.len();
         let y = f64::from(row) + 0.5;
         let base = brush(gradient(TINT, y / self.height), self.tint);
-        let near_edge = y.min(self.height - y) <= self.band;
-        let x_limit = if y < self.top_r + self.band || y > self.height - self.radius - self.band {
-            self.radius + self.band
-        } else {
-            self.band
-        };
-        let (in_l, in_r) = if near_edge {
-            (stride, stride)
-        } else {
-            let l = crate::canvas::pixel_bound((self.left + x_limit).ceil()).min(self.pw) as usize;
-            let r = crate::canvas::pixel_bound((self.left + self.width - x_limit).floor())
-                .clamp(u32::try_from(l).unwrap_or(self.pw), self.pw) as usize;
-            (l.min(stride), r.min(stride))
-        };
+        let geom = self.row_geom(y);
         let tile_row = ((row % 256) * 256) as usize;
-        for col in (0..in_l).chain(in_r..stride) {
+        let (span_l, span_r) = if geom.near_edge {
+            self.flat_middle_bounds(geom, stride)
+        } else {
+            self.interior_bounds(geom.x_limit, stride)
+        };
+        for col in (0..span_l).chain(span_r..stride) {
             self.apply_edge_col(
                 &mut line[col],
                 (u32::try_from(col).unwrap_or(0), tile_row, y),
-                (base, near_edge, x_limit),
+                (geom, base),
             );
         }
-        if let Some(tile) = self.grain {
-            apply_interior_grain_span(
-                &mut line[in_l..in_r],
-                (tile, tile_row, in_l),
-                (self.left, self.noise, base),
-                self.clip_lut.as_ref(),
-            );
-        } else {
-            apply_interior_span(&mut line[in_l..in_r], base, self.clip_lut.as_ref());
+        if span_l < span_r {
+            let span = &mut line[span_l..span_r];
+            self.apply_span_base(span, (tile_row, span_l), base);
+            if geom.near_edge {
+                let row_depth = geom.r - geom.qy;
+                if row_depth >= -0.5 && row_depth <= self.band {
+                    let ops = self.rim.flat_ops(row_depth);
+                    self.rim.apply_flat_span(span, (span_l, self.left, y), ops);
+                }
+            }
         }
     }
 }
@@ -788,6 +1284,118 @@ mod tests {
                     scalar_rim_apply(&rim, &mut expected, pt, depth);
                     assert_eq!(fast, expected, "gpu={gpu} scale={scale} depth={depth}");
                 }
+            }
+        }
+    }
+
+    fn scalar_apply_material(
+        pixels: &mut RgbaImage,
+        plan: &super::super::Plan,
+        config: &LiquidGlassConfig,
+        gpu: bool,
+    ) {
+        let (pw, ph) = pixels.dimensions();
+        let (width, height) = plan.extent;
+        let (tint, opacity) = (tint_opacity(config), config.opacity.clamp(0.0, 1.0));
+        let noise = (config.noise * 1.5).clamp(0.0, 1.0);
+        let grain = (!gpu && noise > 0.005).then(grain_tile);
+        let scale = plan.map.out_scale;
+        let left = (f64::from(pw) - width) * 0.5;
+        let radius = (plan.map.bottom_corner_radius * scale).min(width.min(height) * 0.5);
+        let rim = Rim::new(&plan.map, (width, height), config, gpu);
+        let band = if gpu { 0.75 } else { 3.2 } * scale + 0.5;
+        let clip_lut = build_clip_lut(opacity);
+        for row in 0..ph {
+            let y = f64::from(row) + 0.5;
+            let base = brush(gradient(TINT, y / height), tint);
+            let tile_row = ((row % 256) * 256) as usize;
+            for col in 0..pw {
+                let x = f64::from(col) + 0.5 - left;
+                let px = &mut pixels.get_pixel_mut(col, row).0;
+                clip_backdrop_lut(px, clip_lut.as_ref());
+                if let Some(tile) = grain {
+                    apply_grain(px, grain_samples(tile, tile_row, col), left, noise);
+                }
+                blend(px, base);
+                let depth = depth_at(plan, config.power_factor, radius, (x, y));
+                if depth >= -0.5 && depth <= band {
+                    rim.apply(px, (x, y), depth);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_material_flat_span_and_corner_fast_reject_match_scalar_bit_for_bit() {
+        let mut view = crate::motion::MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })
+        .unwrap();
+        let mut base_frame = view.frame(0.0);
+        (base_frame.width, base_frame.height) = (514.0, 128.0);
+        let cases = [
+            (false, 2.0, false, 1.0, 0.066),
+            (false, 3.0, false, 1.25, 0.066),
+            (false, 3.0, true, 1.25, 0.25),
+            (false, 1.5, true, 1.5, 0.0),
+            (true, 3.0, true, 1.25, 0.066),
+        ];
+        for (idx, (gpu, power, island, scale, noise)) in cases.into_iter().enumerate() {
+            let config = LiquidGlassConfig {
+                use_gpu_refraction: gpu,
+                power_factor: power,
+                noise,
+                opacity: if idx % 2 == 0 { 1.0 } else { 0.78 },
+                ..Default::default()
+            };
+            let placement = super::super::Placement {
+                scale,
+                center: (960, 0),
+                desktop: (0, 0, 1920, 1080),
+                island,
+            };
+            let plan = super::super::Plan::new(&base_frame, &config, placement).unwrap();
+            let (pw, ph) = super::super::pixel_bounds(plan.extent);
+            let mut fast = RgbaImage::from_fn(pw, ph, |x, y| {
+                let a = if (x + y) % 5 == 0 { 180 } else { 255 };
+                image::Rgba([
+                    a.min(u8::try_from((x * 13 + y * 7) % 256).unwrap_or(0)),
+                    a.min(u8::try_from((x * 5 + y * 19) % 256).unwrap_or(0)),
+                    a.min(u8::try_from((x * 23 + y * 3) % 256).unwrap_or(0)),
+                    a,
+                ])
+            });
+            let mut expected = fast.clone();
+            apply(&mut fast, &plan, &config, gpu);
+            scalar_apply_material(&mut expected, &plan, &config, gpu);
+            assert_eq!(fast.as_raw(), expected.as_raw(), "case={idx}");
+        }
+    }
+
+    #[test]
+    fn grain_tile_slots_and_remap_table_match_scalar_bit_for_bit() {
+        let slots = grain_tile_slots().unwrap();
+        let tile = grain_tile();
+        assert_eq!(slots.len(), tile.len());
+        for noise in [0.006_f64, 0.099, 0.5, 1.0] {
+            let table = grain_remap_table(noise);
+            for (idx, (&raw_px, &slot)) in tile.iter().zip(slots).enumerate().take(4096) {
+                let a = if idx % 3 == 0 {
+                    255
+                } else {
+                    u8::try_from((idx * 17) % 255).unwrap_or(0)
+                };
+                let mut fast = [
+                    a.min(u8::try_from((idx * 7) % 256).unwrap_or(0)),
+                    a.min(u8::try_from((idx * 11) % 256).unwrap_or(0)),
+                    a.min(u8::try_from((idx * 19) % 256).unwrap_or(0)),
+                    a,
+                ];
+                let mut expected = fast;
+                remap_grain_px(&mut fast, slot, &table);
+                scalar_apply_grain(&mut expected, (raw_px, 0), 0.0, noise);
+                assert_eq!(fast, expected, "noise={noise} idx={idx}");
             }
         }
     }
