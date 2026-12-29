@@ -1144,13 +1144,12 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_partial_upload_marks_the_physical_damage_and_preserves_its_neighbors() -> Result<()>
-    {
+    fn mirrored_partial_upload_writes_only_the_mirrored_pixels() -> Result<()> {
         let mut surface = Surface::allocate_surface((), SIZE { cx: 6, cy: 2 }, 96)?;
         surface.mirror_x = true;
         let image =
             image::RgbaImage::from_fn(6, 2, |x, _| image::Rgba([x.to_le_bytes()[0], 20, 30, 255]));
-        let rect = surface.upload_pixels(
+        surface.upload_pixels(
             &image,
             crate::clock::Clip {
                 left: 1,
@@ -1159,10 +1158,11 @@ mod tests {
                 bottom: 1,
             },
         )?;
-        assert_eq!((rect.left, rect.right), (3, 5));
         // SAFETY: This test owns a live top-down DIB with six BGRA pixels per row.
         let row = unsafe { std::slice::from_raw_parts(surface.pixels, 24) };
+        assert_eq!(&row[..12], &[0; 12]);
         assert_eq!(&row[12..20], &[30, 20, 2, 255, 30, 20, 1, 255]);
+        assert_eq!(&row[20..], &[0; 4]);
         Ok(())
     }
 
@@ -3953,13 +3953,6 @@ impl Dialog {
                 )
             })?;
         }
-        // UpdateLayeredWindowIndirect takes one dirty rectangle for all four strips.
-        self.surface.damage = RECT {
-            left: 0,
-            top: 0,
-            right: self.surface.size.cx,
-            bottom: self.surface.size.cy,
-        };
         self.show_current()
     }
 

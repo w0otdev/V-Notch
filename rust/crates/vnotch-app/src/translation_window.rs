@@ -31,7 +31,6 @@ use vnotch_rust::{
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::Gdi::{AC_SRC_ALPHA, BLENDFUNCTION},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
@@ -45,8 +44,7 @@ use windows_sys::{
                 IDC_HAND, IDC_IBEAM, IDC_SIZEALL, KillTimer, LoadCursorW, MSG, PostMessageW,
                 RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
                 SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
-                UpdateLayeredWindowIndirect, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
+                SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
                 WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
                 WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER,
                 WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -205,47 +203,7 @@ fn upload_surface_subrect(surface: &mut Surface<()>, image: &image::RgbaImage) -
             *dst = [src[2], src[1], src[0], src[3]];
         }
     }
-    surface.damage = RECT {
-        left: 0,
-        top: 0,
-        right: frame_size.cx,
-        bottom: frame_size.cy,
-    };
     Ok(frame_size)
-}
-
-fn present_surface_subrect(
-    surface: &Surface<()>,
-    hwnd: HWND,
-    position: POINT,
-    frame_size: SIZE,
-) -> Result<()> {
-    if frame_size.cx == surface.size.cx && frame_size.cy == surface.size.cy {
-        return surface.show_at(hwnd, position, 255);
-    }
-    let blend = BLENDFUNCTION {
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA.to_le_bytes()[0],
-        ..Default::default()
-    };
-    let origin = POINT::default();
-    let info = UPDATELAYEREDWINDOWINFO {
-        cbSize: u32::try_from(size_of::<UPDATELAYEREDWINDOWINFO>())?,
-        pptDst: &raw const position,
-        psize: &raw const frame_size,
-        hdcSrc: surface.dc,
-        pptSrc: &raw const origin,
-        pblend: &raw const blend,
-        dwFlags: ULW_ALPHA,
-        prcDirty: &raw const surface.damage,
-        ..Default::default()
-    };
-    // SAFETY: All pointers and the selected top-down DIB stay live for the synchronous call;
-    // frame_size is bounded by surface.size and damage lies within frame_size.
-    if unsafe { UpdateLayeredWindowIndirect(hwnd, &raw const info) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -1155,8 +1113,7 @@ impl Translation {
                 isize::try_from(round_to_i32_ties_even((pose.offset * scale).round()))?,
             );
         }
-        present_surface_subrect(surface, self.hwnd, self.position, frame_size)?;
-        Ok(())
+        surface.show_frame_at(self.hwnd, (self.position, frame_size), 255)
     }
 
     fn reposition_window(&self) -> Result<()> {

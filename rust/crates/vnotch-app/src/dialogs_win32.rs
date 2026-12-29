@@ -476,7 +476,7 @@ impl Popup {
             right: image.width(),
             bottom: image.height(),
         };
-        surface.damage = surface.upload_pixels(image, clip)?;
+        surface.upload_pixels(image, clip)?;
         surface.show_at(self.hwnd, position, 255)?;
         if first {
             // SAFETY: Only focus a live window after the first successful upload.

@@ -110,14 +110,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_IBEAM, IDC_SIZEWE, IDC_WAIT, LoadCursorW, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SPI_SETWORKAREA, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOMOVE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WINDOWPOS,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_IME_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOWPOS, WM_APP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_IME_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -343,6 +342,35 @@ mod tests {
             assert_ne!(DestroyWindow(hwnd), 0);
         }
         Ok(())
+    }
+
+    #[test]
+    fn layered_presents_retry_a_resize_and_use_the_current_frame_bounds() -> Result<()> {
+        let surface = Surface::allocate_surface((), SIZE { cx: 64, cy: 48 }, 96)?;
+        let position = POINT { x: 40, y: 60 };
+        assert!(surface.show_at(null_mut(), position, 255).is_err());
+
+        let hwnd = power_win32::create(null_mut(), position, w!("VNotchPresentTest"), w!(""))?;
+        let result = (|| -> Result<()> {
+            for alpha in [255, 128, 0, 255] {
+                surface.show_at(hwnd, position, alpha)?;
+                let bounds = settings_win32::bounds(hwnd)?;
+                assert_eq!((bounds.left, bounds.top), (position.x, position.y));
+                assert_eq!(bounds.right - bounds.left, surface.size.cx);
+                assert_eq!(bounds.bottom - bounds.top, surface.size.cy);
+
+                // The translation popup reuses a larger bitmap as it animates.
+                let frame = SIZE { cx: 32, cy: 24 };
+                surface.show_frame_at(hwnd, (position, frame), 255)?;
+                let bounds = settings_win32::bounds(hwnd)?;
+                assert_eq!(bounds.right - bounds.left, frame.cx);
+                assert_eq!(bounds.bottom - bounds.top, frame.cy);
+            }
+            Ok(())
+        })();
+        // SAFETY: This thread created and owns the hidden layered window.
+        unsafe { DestroyWindow(hwnd) };
+        result
     }
 
     #[test]
@@ -2365,7 +2393,6 @@ struct Surface<R = Renderer> {
     previous: HBITMAP,
     pixels: *mut u8,
     size: SIZE,
-    damage: RECT,
     mirror_x: bool,
     scale: f64,
 }
@@ -2508,7 +2535,6 @@ impl<R> Surface<R> {
             previous: null_mut(),
             pixels: null_mut(),
             size,
-            damage: RECT::default(),
             mirror_x: false,
             scale: f64::from(dpi) / 96.0,
         };
@@ -2544,11 +2570,10 @@ impl<R> Surface<R> {
         get: impl FnOnce(&R) -> (&image::RgbaImage, super::clock::Clip),
     ) -> Result<()> {
         let (image, clip) = get(&self.renderer);
-        self.damage = self.upload_pixels(image, clip)?;
-        Ok(())
+        self.upload_pixels(image, clip)
     }
 
-    fn upload_pixels(&self, image: &image::RgbaImage, clip: super::clock::Clip) -> Result<RECT> {
+    fn upload_pixels(&self, image: &image::RgbaImage, clip: super::clock::Clip) -> Result<()> {
         if i32::try_from(image.width())? != self.size.cx
             || i32::try_from(image.height())? != self.size.cy
         {
@@ -2558,12 +2583,6 @@ impl<R> Surface<R> {
             (image.width() - clip.right, image.width() - clip.left)
         } else {
             (clip.left, clip.right)
-        };
-        let damage = RECT {
-            left: i32::try_from(left)?,
-            top: i32::try_from(clip.top)?,
-            right: i32::try_from(right)?,
-            bottom: i32::try_from(clip.bottom)?,
         };
         let pixels = image.as_raw();
         // SAFETY: allocate created a top-down, 32-bpp DIB with exactly these
@@ -2581,10 +2600,10 @@ impl<R> Surface<R> {
                 pixels.reverse();
             }
         }
-        Ok(damage)
+        Ok(())
     }
 
-    fn upload_subrect(&self, image: &image::RgbaImage) -> Result<RECT> {
+    fn upload_subrect(&self, image: &image::RgbaImage) -> Result<()> {
         let img_w = i32::try_from(image.width())?;
         let img_h = i32::try_from(image.height())?;
         if img_w > self.size.cx || img_h > self.size.cy {
@@ -2608,35 +2627,42 @@ impl<R> Surface<R> {
         // only the UI thread writes to it before presenting.
         let dib = unsafe { std::slice::from_raw_parts_mut(self.pixels, bytes) };
         swizzle_padded_surface(image, dib.as_chunks_mut::<4>().0, cap_w);
-        Ok(RECT {
-            left: 0,
-            top: 0,
-            right: self.size.cx,
-            bottom: self.size.cy,
-        })
+        Ok(())
     }
 
     fn show_at(&self, hwnd: HWND, position: POINT, opacity: u8) -> Result<()> {
+        self.show_frame_at(hwnd, (position, self.size), opacity)
+    }
+
+    fn show_frame_at(
+        &self,
+        hwnd: HWND,
+        (position, size): (POINT, SIZE),
+        opacity: u8,
+    ) -> Result<()> {
         let blend = BLENDFUNCTION {
             SourceConstantAlpha: opacity,
             AlphaFormat: AC_SRC_ALPHA.to_le_bytes()[0],
             ..Default::default()
         };
         let origin = POINT::default();
-        let info = UPDATELAYEREDWINDOWINFO {
-            cbSize: u32::try_from(size_of::<UPDATELAYEREDWINDOWINFO>())?,
-            pptDst: &raw const position,
-            psize: &raw const self.size,
-            hdcSrc: self.dc,
-            pptSrc: &raw const origin,
-            pblend: &raw const blend,
-            dwFlags: ULW_ALPHA,
-            prcDirty: &raw const self.damage,
-            ..Default::default()
-        };
-        // SAFETY: All pointers and the selected top-down DIB stay live until
-        // the synchronous call returns. Damage is in source device pixels.
-        if unsafe { UpdateLayeredWindowIndirect(hwnd, &raw const info) } == 0 {
+        // Indirect presents can leave a surface per frame in DWM on affected drivers (#104).
+        // Keep partial uploads in the DIB and present the complete visible frame.
+        // SAFETY: The frame fits the selected DIB and all pointers outlive the synchronous call.
+        if unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                &raw const position,
+                &raw const size,
+                self.dc,
+                &raw const origin,
+                0,
+                &raw const blend,
+                ULW_ALPHA,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error().into());
         }
         Ok(())
@@ -3713,8 +3739,8 @@ impl Tooltip {
             cx: i32::try_from(image.width())?,
             cy: i32::try_from(image.height())?,
         };
-        let mut surface = Surface::allocate_surface((), size, dpi)?;
-        surface.damage = surface.upload_pixels(&image, clip)?;
+        let surface = Surface::allocate_surface((), size, dpi)?;
+        surface.upload_pixels(&image, clip)?;
         Ok((surface, self.clamped_origin(size, scale)))
     }
 }
@@ -4117,7 +4143,7 @@ fn apply_visibility(hwnd: HWND, enabled: bool) {
     if matches!(result, Err((_, 8))) {
         // Windows can reject a changed affinity with ERROR_NOT_ENOUGH_MEMORY
         // on an existing layered surface. Restore the full style before the
-        // next UpdateLayeredWindowIndirect, even if the retry failed.
+        // next UpdateLayeredWindow, even if the retry failed.
         let style = get_window_long(handle, GWL_EXSTYLE);
         let layered = WS_EX_LAYERED.cast_signed();
         if style & layered != 0 && set_window_long(handle, GWL_EXSTYLE, style & !layered) != 0 {

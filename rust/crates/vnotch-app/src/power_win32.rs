@@ -1378,7 +1378,7 @@ pub(super) fn upload(
             )
         });
     let image = resized.as_ref().unwrap_or(source);
-    surface.damage = surface.upload_subrect(image)?;
+    surface.upload_subrect(image)?;
     Ok(first)
 }
 
