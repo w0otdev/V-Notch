@@ -2640,6 +2640,17 @@ impl Panel<'_> {
         self.canvas.target.opacity = saved * pose.status_opacity;
         let center = self.tray.width / 2.0;
         let message = self.assets.labels.get(key).map_or(key, String::as_str);
+        let formatted;
+        let message = if key == "clipboard.partialImport" {
+            let (saved, failed) = self.tray.partial_counts;
+            formatted = message
+                .replace("{0}", &saved.to_string())
+                .replace("{1}", &saved.saturating_add(failed).to_string())
+                .replace("{2}", &failed.to_string());
+            formatted.as_str()
+        } else {
+            message
+        };
         let width = (self.canvas.font.label(message, 12.0)?.advance / self.canvas.target.scale)
             .min(self.tray.width - 60.0);
         let y = 223.0 + pose.status_y;

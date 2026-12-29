@@ -244,6 +244,41 @@ mod tests {
     }
 
     #[test]
+    fn newer_refresh_keeps_earlier_approval_and_partial_import_feedback() {
+        let mut tray = Tray::default();
+        let older = tray.request(Command::Refresh).version;
+        let latest = tray.request(Command::Refresh).version;
+        for feedback in [
+            Feedback::Approval(approval("one")),
+            Feedback::PartialImport(2, 1),
+        ] {
+            tray.receive(
+                Reply {
+                    version: older,
+                    data: None,
+                    feedback,
+                },
+                1.0,
+            );
+        }
+        assert!(tray.pending);
+        assert_eq!(tray.partial_counts, (2, 1));
+        tray.receive(
+            Reply {
+                version: latest,
+                data: None,
+                feedback: Feedback::None,
+            },
+            2.0,
+        );
+        tray.show_approval();
+        assert!(matches!(
+            tray.character('\r'),
+            Some(Command::Import(_, true))
+        ));
+    }
+
+    #[test]
     fn pending_approvals_preserve_the_active_dialog_and_respect_fifo_and_limits() {
         let mut tray = Tray::default();
         tray.overlay = Overlay::Label("draft".into());
@@ -4269,6 +4304,7 @@ pub struct Tray {
     pub categories: Scroll,
     pub cards: Scroll,
     pub status: Option<(&'static str, f64)>,
+    pub partial_counts: (i32, i32),
     pub pending: bool,
     sync: TraySync,
     anchor: Option<usize>,
@@ -4305,6 +4341,7 @@ impl Default for Tray {
             categories: Scroll::default(),
             cards: Scroll::default(),
             status: None,
+            partial_counts: (0, 0),
             pending: false,
             sync: TraySync::default(),
             anchor: None,
@@ -4749,6 +4786,11 @@ impl Tray {
         }
     }
 
+    pub fn partial_import(&mut self, saved: i32, failed: i32, now: f64) {
+        self.partial_counts = (saved, failed);
+        self.message("clipboard.partialImport", now);
+    }
+
     pub fn message(&mut self, key: &'static str, now: f64) {
         let hold = if self.motion_mode == MotionMode::Reduced {
             2000.0
@@ -4839,6 +4881,16 @@ impl Tray {
 
     pub fn receive(&mut self, reply: Reply, now: f64) -> Option<Payload> {
         if reply.version != self.sync.version {
+            // These outcomes belong to completed commands, independent of the search snapshot.
+            if matches!(
+                reply.feedback,
+                Feedback::Approval(_)
+                    | Feedback::Message(_)
+                    | Feedback::PartialImport(..)
+                    | Feedback::DropImported
+            ) {
+                self.apply_feedback(reply.feedback, now);
+            }
             return None;
         }
         self.pending = false;
@@ -4877,6 +4929,7 @@ impl Tray {
         match feedback {
             Feedback::None => {}
             Feedback::Message(key) => self.message(key, now),
+            Feedback::PartialImport(saved, failed) => self.partial_import(saved, failed, now),
             Feedback::Copy(payload) => {
                 return (self.sync.refresh != Refresh::Query).then_some(payload);
             }

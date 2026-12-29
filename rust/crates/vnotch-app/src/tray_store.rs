@@ -535,6 +535,65 @@ mod tests {
     }
 
     #[test]
+    fn partial_import_keeps_the_target_and_reports_both_counts() -> crate::Result<()> {
+        let root = std::env::temp_dir().join(EntryId::new_random()?.to_n_string());
+        std::fs::create_dir(&root)?;
+        let store = open(root.clone())?;
+        let file = root.join("one.txt");
+        std::fs::write(&file, b"body")?;
+        let capture = ClipboardCapture {
+            file_paths: vec![
+                file.to_string_lossy().into_owned(),
+                root.join("gone").to_string_lossy().into_owned(),
+            ],
+            target_category: Some("Pin".into()),
+            separate_files: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            import(&store, Box::new(capture), true)?,
+            Feedback::PartialImport(1, 1)
+        ));
+        let req = SearchPageRequest {
+            category: "Pin".into(),
+            ..Default::default()
+        };
+        assert_eq!(snapshot(&store, &req)?.page.cards.len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn passive_refresh_bursts_leave_space_for_approval() -> crate::Result<()> {
+        let (history, inbox, _) = build_channels(0, HistorySettings::default())?;
+        for _ in 0..32 {
+            inbox.notify(Ok(Some(Feedback::None)));
+        }
+        inbox.notify(Ok(Some(Feedback::Approval(Approval::new(
+            Box::default(),
+            100,
+        )))));
+        let mut events = Vec::new();
+        history.drain_captures(&mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [Feedback::None, Feedback::Approval(_)]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn drag_export_returns_before_worker_processes_query() -> crate::Result<()> {
+        let (history, inbox, _) = build_channels(0, HistorySettings::default())?;
+        let reply = history.export_selection(vec![EntryId::default()]).unwrap();
+        assert!(reply.is_empty());
+        handle_drag_query(None, inbox.drag.try_recv()?);
+        assert!(reply.try_recv()?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn bounded_history_channel_is_nonblocking_when_full() -> crate::Result<()> {
         let (history, _inbox, _policy) = build_channels(0, HistorySettings::default())?;
         let make_req = |version| Request {
@@ -811,6 +870,7 @@ pub enum Feedback {
     Details(EntryId, Box<DetailsData>),
     Approval(Approval),
     DropImported,
+    PartialImport(i32, i32),
     UnlockFailed(ClipboardUnlockResult),
     LabelCreated(String),
     LabelInvalid(&'static str),
@@ -1125,14 +1185,31 @@ fn selection(store: &Store, ids: &[EntryId]) -> Result<Feedback, VnCoreError> {
 }
 
 fn import(
-    store: &mut Store,
+    store: &Store,
     mut capture: Box<ClipboardCapture>,
     approved: bool,
 ) -> Result<Feedback, VnCoreError> {
     capture.copied_utc = UtcTicks(Win32Clock.utc_ticks());
-    let result = store.host.capture((*capture).clone(), approved)?;
+    let result = match store.host.capture((*capture).clone(), approved) {
+        Ok(result) => result,
+        Err(VnCoreError::LimitExceeded("clipboard history quota")) => {
+            return Ok(Feedback::Message("clipboard.quotaExceeded"));
+        }
+        Err(VnCoreError::LimitExceeded(
+            "clipboard import exceeds max item limit" | "directory import exceeds max contents",
+        )) => {
+            return Ok(Feedback::Message("clipboard.tooManyFiles"));
+        }
+        Err(error) => return Err(error),
+    };
     if result.needs_approval {
         return Ok(Feedback::Approval(Approval::new(capture, result.byte_size)));
+    }
+    if result.failed_count > 0 && result.imported_count > 0 {
+        return Ok(Feedback::PartialImport(
+            result.imported_count,
+            result.failed_count,
+        ));
     }
     if result.entry.is_none() && result.imported_count == 0 {
         return Ok(Feedback::Message("clipboard.saveError"));
@@ -1198,10 +1275,11 @@ fn assign_category_many(store: &Store, ids: &[EntryId], category: &str) -> Resul
         if !store.unlocked {
             return Err(VnCoreError::Unauthorized("Personal vault is locked"));
         }
+        let mut result = Ok(());
         for &id in ids {
-            store.update(3, id, true)?;
+            result = result.and(store.update(3, id, true).map(|_| ()));
         }
-        return Ok(());
+        return result;
     }
     let demote = ids.iter().any(|&id| entry_is_personal(store, id));
     let Some(batch) = category_batch_update(ids.to_vec(), category, demote) else {
@@ -1286,41 +1364,6 @@ fn resolve_drop_capture(
     Ok(capture)
 }
 
-fn commit_drop_capture(
-    store: &Store,
-    capture: ClipboardCapture,
-    target: Option<&str>,
-) -> Result<Feedback, VnCoreError> {
-    let res = match store.host.capture(capture.clone(), false) {
-        Ok(res) => res,
-        Err(VnCoreError::LimitExceeded(_)) => {
-            return Ok(Feedback::Message("clipboard.tooManyFiles"));
-        }
-        Err(err) => return Err(err),
-    };
-    if res.needs_approval {
-        return Ok(Feedback::Approval(Approval::new(
-            Box::new(capture),
-            res.byte_size,
-        )));
-    }
-    let ids: Vec<EntryId> = if res.entries.is_empty() {
-        res.entry.into_iter().map(|e| e.id).collect()
-    } else {
-        res.entries.into_iter().map(|e| e.id).collect()
-    };
-    if let Some(cat) = target
-        && cat != "Personal"
-        && !ids.is_empty()
-    {
-        assign_category_many(store, &ids, cat)?;
-    }
-    if ids.is_empty() && res.imported_count == 0 {
-        return Ok(Feedback::Message("clipboard.saveError"));
-    }
-    Ok(Feedback::DropImported)
-}
-
 fn import_drop(
     store: &Store,
     payload: &DropPayload,
@@ -1342,9 +1385,11 @@ fn import_drop(
         Err(key) => return Ok(Feedback::Message(key)),
     };
     capture.separate_files = capture.file_paths.len() > 1;
-    capture.target_category.clone_from(&target);
-    capture.copied_utc = UtcTicks(Win32Clock.utc_ticks());
-    commit_drop_capture(store, capture, target.as_deref())
+    capture.target_category = target;
+    match import(store, Box::new(capture), false)? {
+        Feedback::None => Ok(Feedback::DropImported),
+        feedback => Ok(feedback),
+    }
 }
 
 fn decode_details_preview(
@@ -1517,11 +1562,28 @@ fn execute(store: &mut Store, mut request: Request) -> Result<Reply, VnCoreError
             feedback: Feedback::PageAppended(page),
         });
     }
-    let feedback = apply(store, request.command)?;
-    let data = snapshot(store, &request.search)?;
+    let refresh = matches!(request.command, Command::Refresh | Command::Unlock(..));
+    let mut feedback = apply(store, request.command)
+        .unwrap_or_else(|error| error_reply(request.version, &error).feedback);
+    if refresh && matches!(feedback, Feedback::None) && store.host.refresh_incomplete_history()? {
+        feedback = Feedback::Message("clipboard.historyIncomplete");
+    }
+    let data = match snapshot(store, &request.search) {
+        Ok(data) => Some(data),
+        Err(error)
+            if matches!(
+                feedback,
+                Feedback::Approval(_) | Feedback::Message(_) | Feedback::PartialImport(..)
+            ) =>
+        {
+            super::media::report(format_args!("Refreshing clipboard: {error}"));
+            None
+        }
+        Err(error) => return Err(error),
+    };
     Ok(Reply {
         version: request.version,
-        data: Some(data),
+        data,
         feedback,
     })
 }
@@ -1615,7 +1677,14 @@ impl ThumbnailRequest {
 
 type DragQuery = (Vec<EntryId>, Sender<Option<Payload>>);
 
+#[derive(Default)]
+struct CaptureFlags {
+    refresh_pending: AtomicBool,
+    overflowed: AtomicBool,
+}
+
 struct Inbox {
+    capture_flags: Arc<CaptureFlags>,
     requests: Receiver<Request>,
     replies: Sender<Reply>,
     captures: Receiver<Captured>,
@@ -1640,9 +1709,19 @@ impl Inbox {
             super::media::report(format_args!("Saving clipboard snapshot: {error}"));
             Some(Feedback::Message("clipboard.saveError"))
         });
-        if let Some(event) = feedback
-            && let Err(error) = self.events.push(event)
+        let Some(event) = feedback else { return };
+        // Many captures can share one refresh. Keep queue slots for interactive results.
+        if matches!(event, Feedback::None)
+            && self
+                .capture_flags
+                .refresh_pending
+                .swap(true, Ordering::AcqRel)
         {
+            return;
+        }
+        if let Err(error) = self.events.push(event) {
+            self.capture_flags.overflowed.store(true, Ordering::Release);
+            self.wake_ui();
             super::media::report(format_args!("Clipboard notification: {error}"));
         }
     }
@@ -1672,6 +1751,11 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
             }
             recv(hourly) -> _ => retain(store.as_ref(), inbox, &policy.changed, false),
             recv(policy.expiry) -> _ => retain(store.as_ref(), inbox, &policy.changed, true),
+            recv(inbox.drag) -> msg => {
+                let Ok(query) = msg else { break };
+                handle_drag_query(store.as_ref(), query);
+                inbox.wake_ui();
+            }
             recv(inbox.requests) -> msg => {
                 let Ok(request) = msg else { break };
                 let version = request.version;
@@ -1706,10 +1790,6 @@ fn serve(root: &Path, inbox: &Inbox, mut policy: Retention) {
                 let Ok(request) = msg else { break };
                 drain_thumbnails(&request, inbox, store.as_ref());
             }
-            recv(inbox.drag) -> msg => {
-                let Ok(query) = msg else { break };
-                handle_drag_query(store.as_ref(), query);
-            }
         }
     }
 }
@@ -1720,6 +1800,7 @@ fn drain_thumbnails(first: &ThumbnailRequest, inbox: &Inbox, store: Option<&Stor
     };
     let mut resolved = first.load(active);
     while inbox.requests.is_empty()
+        && inbox.drag.is_empty()
         && let Ok(next) = inbox.thumbnails.try_recv()
     {
         resolved |= next.load(active);
@@ -1787,6 +1868,7 @@ fn retain(store: Option<&Store>, inbox: &Inbox, changed: &AtomicBool, sensitive_
 }
 
 pub struct History {
+    capture_flags: Arc<CaptureFlags>,
     pub thumbnails: Sender<ThumbnailRequest>,
     reader: Option<Reader>,
     snapshots: Sender<Captured>,
@@ -1833,7 +1915,9 @@ fn build_channels(
     let events = Arc::new(EventQueue::new(8, hwnd, WM_VNOTCH_WAKE));
     let hwnd_cell = Arc::new(AtomicIsize::new(hwnd));
     let wake = Arc::new(AtomicBool::new(false));
+    let capture_flags = Arc::new(CaptureFlags::default());
     let inbox = Inbox {
+        capture_flags: capture_flags.clone(),
         thumbnails,
         requests,
         replies,
@@ -1845,6 +1929,7 @@ fn build_channels(
     };
     let (settings, changed, policy) = build_retention(initial)?;
     let history = History {
+        capture_flags,
         thumbnails: thumbnail_tx,
         reader: None,
         snapshots,
@@ -1873,7 +1958,7 @@ impl History {
         let (history, inbox, policy) = build_channels(hwnd, settings)?;
         thread::Builder::new()
             .name("MainView.Clipboard".into())
-            .stack_size(1024 * 1024)
+            .stack_size(384 * 1024)
             .spawn(move || serve(&root, &inbox, policy))?;
         Ok(history)
     }
@@ -1882,10 +1967,10 @@ impl History {
         self.wake.store(false, Ordering::Release);
     }
 
-    pub fn export_selection(&self, ids: Vec<EntryId>) -> Option<Payload> {
+    pub fn export_selection(&self, ids: Vec<EntryId>) -> Option<Receiver<Option<Payload>>> {
         let (reply_tx, reply_rx) = bounded(1);
         self.drag.try_send((ids, reply_tx)).ok()?;
-        reply_rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        Some(reply_rx)
     }
 
     pub fn capture(&mut self, notice: Notice) -> std::io::Result<()> {
@@ -1899,6 +1984,19 @@ impl History {
 
     pub fn drain_captures(&self, output: &mut Vec<Feedback>) {
         self.events.drain_into(output, 8);
+        // Observe a capture racing the drain before allowing the next wake.
+        if self
+            .capture_flags
+            .refresh_pending
+            .swap(false, Ordering::AcqRel)
+            && !output.iter().any(|event| matches!(event, Feedback::None))
+        {
+            output.push(Feedback::None);
+        }
+        if self.capture_flags.overflowed.swap(false, Ordering::AcqRel) {
+            output.push(Feedback::None);
+            output.push(Feedback::Message("clipboard.approvalQueueFull"));
+        }
     }
 
     pub fn configure(&self, settings: HistorySettings) {

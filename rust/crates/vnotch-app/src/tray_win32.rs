@@ -47,7 +47,8 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -2137,6 +2138,12 @@ impl OleDropSession {
     }
 }
 
+struct PendingCardDrag {
+    fallback: EntryId,
+    entries: Vec<(EntryId, ClipboardKind)>,
+    reply: crossbeam_channel::Receiver<Option<Payload>>,
+}
+
 #[derive(Default)]
 pub(super) struct Session {
     pub(super) active: bool,
@@ -2151,6 +2158,7 @@ pub(super) struct Session {
     high: Option<u16>,
     ole_drop: OleDropSession,
     card_drag_start: Option<(EntryId, (f64, f64))>,
+    pending_drag: Option<PendingCardDrag>,
     cat_strip_drag: Option<(f64, f64)>,
     text_drag: u8,
     pending_import: u8,
@@ -2522,6 +2530,7 @@ impl Preview {
         }
         let had_drag = has_active_tray_drag(&self.clipboard, &self.view.tray);
         self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
         if self.clipboard.cat_strip_drag.take().is_some() {
             let reduced = self.view.tray.reduced_motion();
             self.view.tray.categories.release_overscroll(now, reduced);
@@ -2590,6 +2599,7 @@ impl Preview {
         let received = self.receive_tray(now);
         if self.clipboard.active {
             changed |= received;
+            changed |= self.poll_card_drag(now);
             changed |= self.view.tray.poll_icons(now);
             changed |= self.view.tray.poll_thumbnails_at(now);
             changed |= self.poll_expired_history(now);
@@ -2611,6 +2621,10 @@ impl Preview {
         for event in updates {
             match event {
                 Feedback::None => history_dirty = true,
+                Feedback::PartialImport(saved, failed) => {
+                    history_dirty = true;
+                    self.view.tray.partial_import(saved, failed, now);
+                }
                 Feedback::Message(key) => self.view.tray.message(key, now),
                 Feedback::Approval(item) => self.view.tray.enqueue_approval(item, now),
                 Feedback::Copy(_)
@@ -2677,6 +2691,7 @@ impl Preview {
         self.clipboard.focused = active;
         self.clipboard.high = None;
         self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
         if !self.clipboard.ole_drop.registered() {
             accept_files(self.hwnd, active);
         }
@@ -2927,6 +2942,7 @@ impl Preview {
         }
         self.clipboard.focused = true;
         self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
         self.clipboard.cat_strip_drag = None;
         self.clipboard.text_drag = 0;
         let mods = modifiers();
@@ -3079,6 +3095,7 @@ impl Preview {
 
     pub(super) fn tray_release(&mut self, msg: &MSG, now: f64) -> bool {
         self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
         self.clipboard.text_drag = 0;
         if self.clipboard.cat_strip_drag.take().is_some() {
             let reduced = self.view.tray.reduced_motion();
@@ -3165,26 +3182,59 @@ impl Preview {
     fn start_card_drag(&mut self, fallback_id: EntryId, now: f64) {
         self.view.tray.clear_held();
         self.view.tray.end_press(now);
-        // SAFETY: Release mouse capture before OLE `DoDragDrop` takes its own drag capture.
-        unsafe {
-            if GetCapture() == self.hwnd {
-                ReleaseCapture();
-            }
-        }
         if self.view.tray.selected_has_personal() && !self.view.tray.data.unlocked {
+            self.release_tray_capture();
             return;
         }
         let entries = self.drag_card_entries(fallback_id);
-        let ids: Vec<EntryId> = entries.iter().map(|(id, _)| *id).collect();
-        let Some(payload) = self
+        let ids = entries.iter().map(|(id, _)| *id).collect();
+        let Some(reply) = self
             .clipboard
             .history
             .as_ref()
             .and_then(|worker| worker.export_selection(ids))
         else {
+            self.release_tray_capture();
+            self.view.tray.message("clipboard.error", now);
             return;
         };
-        self.run_ole_card_drag(&payload, entries, now);
+        self.clipboard.pending_drag = Some(PendingCardDrag {
+            fallback: fallback_id,
+            entries,
+            reply,
+        });
+    }
+
+    fn poll_card_drag(&mut self, now: f64) -> bool {
+        let Some(pending) = self.clipboard.pending_drag.take() else {
+            return false;
+        };
+        // SAFETY: Query the owning UI thread's capture and current mouse state before entering OLE.
+        let held = unsafe { GetCapture() == self.hwnd && GetKeyState(i32::from(VK_LBUTTON)) < 0 };
+        if !held
+            || !self.clipboard.focused
+            || !matches!(self.view.tray.overlay, Overlay::None)
+            || self.drag_card_entries(pending.fallback) != pending.entries
+            || (self.view.tray.selected_has_personal() && !self.view.tray.data.unlocked)
+        {
+            self.release_tray_capture();
+            return true;
+        }
+        match pending.reply.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                self.clipboard.pending_drag = Some(pending);
+                return false;
+            }
+            Ok(Some(payload)) => {
+                self.release_tray_capture();
+                self.run_ole_card_drag(&payload, pending.entries, now);
+            }
+            _ => {
+                self.release_tray_capture();
+                self.view.tray.message("clipboard.error", now);
+            }
+        }
+        true
     }
 
     fn run_ole_card_drag(
@@ -3572,6 +3622,13 @@ impl Preview {
     }
 
     fn step_card_ole_drag(&mut self, pressed: bool, point: (f64, f64), now: f64) -> bool {
+        if self.clipboard.pending_drag.is_some() {
+            if !pressed {
+                self.clipboard.pending_drag = None;
+                self.finish_aborted_drag(now);
+            }
+            return true;
+        }
         let Some((id, start)) = self.clipboard.card_drag_start else {
             return false;
         };
@@ -3667,6 +3724,7 @@ enum CharAction {
 
 fn has_active_tray_drag(session: &Session, tray: &Tray) -> bool {
     session.card_drag_start.is_some()
+        || session.pending_drag.is_some()
         || session.cat_strip_drag.is_some()
         || session.text_drag != 0
         || tray.reorder.active.is_some()
@@ -3681,6 +3739,7 @@ fn clear_session_drags(
     now: f64,
 ) {
     session.card_drag_start = None;
+    session.pending_drag = None;
     session.text_drag = 0;
     if session.cat_strip_drag.take().is_some() {
         let reduced = tray.reduced_motion();
