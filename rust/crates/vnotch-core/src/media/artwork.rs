@@ -436,7 +436,38 @@ fn has_spotify_smtc_card_signature(pixels: &[u8], dims: ValidDims) -> bool {
         return false;
     }
     let (logo_frac, backdrop_frac) = bottom_logo_fractions(pixels, dims, corner_luma);
-    (0.02..=0.55).contains(&logo_frac) && backdrop_frac >= 0.30
+    (0.02..=0.55).contains(&logo_frac)
+        && backdrop_frac >= 0.30
+        && has_spotify_cover_edges(pixels, dims)
+}
+
+// Album titles on a dark background can resemble the footer. Require an inset
+// square with aligned colour transitions along at least two of its sides.
+fn has_spotify_cover_edges(pixels: &[u8], dims: ValidDims) -> bool {
+    let edges = [(true, 17), (true, 83), (false, 10), (false, 76)];
+    let mut found = 0;
+    for (vertical, edge) in edges {
+        let mut hits = 0;
+        for along in (24..=68).step_by(4) {
+            let sample = |cross| {
+                let (x, y) = if vertical {
+                    (cross, along)
+                } else {
+                    (along, cross)
+                };
+                rgb_at(pixels, dims, pct_dim(dims.sw, x), pct_dim(dims.sh, y))
+            };
+            if let (Some(a), Some(b)) = (sample(edge - 3), sample(edge + 3))
+                && l1_rgb_diff(a, b) >= 24
+            {
+                hits += 1;
+            }
+        }
+        if hits >= 6 {
+            found += 1;
+        }
+    }
+    found >= 2
 }
 
 fn compute_spotify_cover_bounds(dims: ValidDims) -> ArtworkBounds {
@@ -604,6 +635,13 @@ mod tests {
             detect_spotify_smtc_cover_bounds(dark_in).ok().flatten(),
             bounds
         );
+    }
+
+    #[test]
+    fn spotify_footer_alone_does_not_justify_zooming_an_album() {
+        let card = make_spotify_smtc_sample([20, 20, 20, 255], [20, 20, 20, 255]);
+        let input = ArtworkBoundsInput::unscaled(&card, 64, 64, 256);
+        assert_eq!(detect_spotify_smtc_cover_bounds(input).ok(), Some(None));
     }
 
     #[test]

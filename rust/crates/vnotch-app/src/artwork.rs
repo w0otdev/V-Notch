@@ -135,6 +135,27 @@ mod tests {
     }
 
     #[test]
+    fn pending_metadata_keeps_outgoing_cover_until_latest_request_arrives() {
+        let mut art = Artwork::default();
+        let first = song("First");
+        let request = art.changed(&MediaSnapshot::default(), &first).unwrap();
+        let image = RgbaImage::new(4, 4);
+        art.receive(request.generation, Some(image.clone()), 0.0);
+        let mut pending = song("");
+        pending.is_metadata_pending = true;
+        pending.has_thumbnail = false;
+        assert!(art.changed_at(&first, &pending, (100.0, false)).is_none());
+        let next = art
+            .changed_at(&pending, &song("Next"), (150.0, false))
+            .unwrap();
+        art.receive(request.generation, None, 160.0);
+        assert_eq!(art.current, Some(image));
+        let replacement = RgbaImage::new(6, 6);
+        art.receive(next.generation, Some(replacement.clone()), 180.0);
+        assert_eq!(art.current, Some(replacement));
+    }
+
+    #[test]
     fn failed_new_track_refresh_never_adopts_the_outgoing_cover() {
         let mut art = Artwork::default();
         let first = song("first");
@@ -528,6 +549,27 @@ mod tests {
             .ok_or("Missing remote smart-crop reload request")?;
         assert!(recrop.smart.is_none() && recrop.fallback.is_some());
         assert_ne!(recrop.generation, initial.generation);
+        Ok(())
+    }
+
+    #[test]
+    fn spotify_rejects_green_icon_but_keeps_a_square_cover() -> Result<()> {
+        let mut track = song("Track");
+        track.media_source = "Spotify".into();
+        let request = Request::new(1, &track);
+        let icon = RgbaImage::from_fn(128, 128, |x, y| {
+            if x.abs_diff(64).pow(2) + y.abs_diff(64).pow(2) < 60 * 60 {
+                image::Rgba([84, 185, 29, 255])
+            } else {
+                image::Rgba([0, 0, 0, 255])
+            }
+        });
+        assert!(crop(icon, &request, (128, 128))?.is_none());
+        let cover = RgbaImage::from_pixel(128, 128, image::Rgba([84, 185, 29, 255]));
+        assert_eq!(
+            crop(cover, &request, (128, 128))?.unwrap().dimensions(),
+            (128, 128)
+        );
         Ok(())
     }
 
@@ -1281,6 +1323,18 @@ impl Artwork {
     ) -> Option<Request> {
         self.generation = self.generation.wrapping_add(1);
         self.pending_reply = None;
+        // Invalidate old requests, but retain the outgoing image across an empty
+        // metadata frame from the same player until it identifies the new track.
+        if !session_changed
+            && new.is_metadata_pending
+            && new.track.trim().is_empty()
+            && let Some((now, reduced)) = timing
+        {
+            if self.pending_blur_started.is_none() {
+                self.start_pending_out_blur(now, reduced);
+            }
+            return None;
+        }
         let lookup = self.lookup.is_some() && !new.track.trim().is_empty();
         let load = !new.is_metadata_pending
             && ((new.has_thumbnail && !new.source_app_id.is_empty()) || lookup);
@@ -1936,6 +1990,10 @@ fn decode_remote(bytes: Vec<u8>, request: &Request) -> Result<Option<RgbaImage>>
     let original = (image.width().try_into()?, image.height().try_into()?);
     let mut bgra = image.thumbnail(256, 256).into_rgba8();
     drop(image);
+    // The catalog returns album art directly, without the Windows media card.
+    if request.platform == MediaPlatform::Spotify {
+        return Ok(Some(bgra));
+    }
     for pixel in bgra.pixels_mut() {
         pixel.0.swap(0, 2);
     }
@@ -1982,11 +2040,32 @@ async fn decode(decoder: &BitmapDecoder, request: &Request) -> Result<Option<Rgb
     crop(image, request, (i32::try_from(w)?, i32::try_from(h)?))
 }
 
+fn spotify_icon(source: &RgbaImage) -> bool {
+    if source.width() != source.height() {
+        return false;
+    }
+    let sample = imageops::resize(source, 32, 32, imageops::FilterType::Triangle);
+    let mut green = 0;
+    let mut background = 0;
+    for pixel in sample.pixels() {
+        let [blue, g, red, alpha] = pixel.0;
+        if alpha < 32 || g.max(red).max(blue) < 48 {
+            background += 1;
+        } else if g >= 150 && red < 65 && (55..=135).contains(&blue) {
+            green += 1;
+        }
+    }
+    green > 240 && background > 100 && green + background >= 920
+}
+
 fn crop(
     mut source: RgbaImage,
     request: &Request,
     original: (i32, i32),
 ) -> Result<Option<RgbaImage>> {
+    if request.platform == MediaPlatform::Spotify && spotify_icon(&source) {
+        return Ok(None);
+    }
     if request.browser {
         let sample = imageops::resize(&source, 32, 32, imageops::FilterType::Triangle);
         if is_likely_browser_icon_bgra(&sample, original) {
