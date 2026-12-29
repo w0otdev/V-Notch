@@ -9,9 +9,7 @@ use crate::media::report;
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vnotch_core::glass::{
-    CaptureRect, FrameIntervalInput, choose_frame_interval_ms, choose_processing_interval_ms,
-};
+use vnotch_core::glass::{CaptureRect, choose_processing_interval_ms};
 use vnotch_core::settings::LiquidGlassConfig;
 use vnotch_rust::events::EventQueue;
 use vnotch_rust::sys::m12::backdrop_composite;
@@ -49,20 +47,14 @@ impl Request {
     }
 
     fn period(&self, unchanged_ms: i64, work: Duration) -> Duration {
-        let base = choose_frame_interval_ms(FrameIntervalInput {
-            active_interval_ms: self.interval_ms,
-            unchanged_ms,
-            can_back_off: true,
-        });
-        let tiered = if unchanged_ms >= 5_000 {
-            base.max(250.0)
-        } else if unchanged_ms >= 1_500 {
-            base.max(100.0)
+        // Even a static window can start moving without producing a new texture.
+        let interval = if unchanged_ms >= 250 {
+            self.interval_ms.max(1000.0 / 120.0)
         } else {
-            base
+            self.interval_ms
         };
         let ms = choose_processing_interval_ms(
-            tiered,
+            interval,
             work.as_secs_f64() * 1000.0,
             self.config.use_gpu_refraction,
         );
@@ -714,7 +706,7 @@ impl Capture {
     }
 
     fn defer_compositor(&mut self, now: Instant) {
-        self.compositor_retry = Some(now + Duration::from_millis(500));
+        self.compositor_retry = Some(now + Duration::from_millis(16));
     }
 
     fn prefer_magnifier(&self, request: &Request, now: Instant) -> bool {
@@ -753,14 +745,23 @@ impl Capture {
             }
             return self.process(request);
         }
-        let wait_ms = backdrop_composite_wait_ms(self.publication);
-        let backdrop = backdrop_composite::composite_frame(
+        let previous = self.publication;
+        let cached = previous != 0 && self.captured_source == Some(request.plan.source);
+        let backdrop = backdrop_composite::refresh_frame(
             request.plan.source,
             &mut self.pixels,
-            Some(&mut self.publication),
-            wait_ms,
+            &mut self.publication,
+            backdrop_composite_wait_ms(previous),
+            cached,
         );
         self.record_backdrop_result(backdrop == Some(true));
+        if cached
+            && backdrop == Some(true)
+            && self.publication == previous
+            && !self.can_reuse_static(request, expected)
+        {
+            return Ok(None);
+        }
         // Recheck the compositor periodically while Magnifier supplies usable frames.
         if !prefer_mag
             && self.allow_magnifier_capture(request)
@@ -826,7 +827,7 @@ impl Cadence {
                     report(format_args!("Glass wake: {error}"));
                 }
             }
-            Ok(None) => {}
+            Ok(None) => self.failed = false,
             Err(error) => {
                 if !self.failed {
                     report(format_args!("Render glass: {error}"));
@@ -836,7 +837,7 @@ impl Cadence {
         }
     }
 
-    fn wait(&mut self, shared: &Shared, request: &Request, start: Instant) {
+    fn wait(&mut self, shared: &Shared, request: &Request, start: Instant, gpu: Option<&GpuLens>) {
         let unchanged = i64::try_from(self.last_change.elapsed().as_millis()).unwrap_or(i64::MAX);
         let period = if self.failed {
             Duration::from_millis(250)
@@ -848,13 +849,23 @@ impl Cadence {
             self.deadline = None;
             return;
         }
-        if request.config.use_gpu_refraction && period <= Duration::from_secs_f64(1.0 / 240.0) {
+        if gpu.is_some() && period <= Duration::from_secs_f64(1.0 / 120.0) {
             // Carry wake-up jitter forward without accumulating missed frames.
             let due = self.deadline.unwrap_or(start).min(start) + period;
             drop(state);
             let now = Instant::now();
             self.deadline = Some(due.max(now));
-            self.timer.wait(due.saturating_duration_since(now));
+            // Only the idle extension is interruptible. Continuous WGC callbacks
+            // must not bypass a user's configured frame limit.
+            let active = Duration::from_secs_f64(request.interval_ms / 1000.0);
+            if period > active && !request.invisible_mode {
+                self.timer
+                    .wait((start + active).saturating_duration_since(now));
+                self.timer
+                    .wait_for_capture(due.saturating_duration_since(Instant::now()), gpu);
+            } else {
+                self.timer.wait(due.saturating_duration_since(now));
+            }
         } else {
             self.deadline = None;
             shared
@@ -994,7 +1005,7 @@ fn run(shared: &Shared, hwnd: isize) {
         idle.resume(current, &request);
         let result = current.render(&request);
         cadence.rendered(shared, (active_generation, start), result);
-        cadence.wait(shared, &request, start);
+        cadence.wait(shared, &request, start, current.pipeline.gpu.as_deref());
     }
 }
 
@@ -1361,17 +1372,20 @@ mod tests {
             req.interval_ms = 1000.0 / fps;
             let period = Duration::from_secs_f64(1.0 / fps);
             assert_eq!(req.period(0, period), period);
-            assert!(req.period(400, period) >= Duration::from_millis(33));
+            assert!(req.period(400, period) <= Duration::from_millis(9));
         }
         Ok(())
     }
 
     #[test]
-    fn unchanged_glass_reduces_work_and_processing_never_spins() -> Result<()> {
+    fn idle_capture_detects_motion_within_one_poll_even_after_long_pauses() -> Result<()> {
         let req = request()?;
-        assert!(req.period(400, Duration::ZERO) >= Duration::from_millis(33));
-        assert!(req.period(1_500, Duration::ZERO) >= Duration::from_millis(100));
-        assert!(req.period(5_000, Duration::ZERO) >= Duration::from_millis(250));
+        for idle_ms in [400, 1500, 5000, 60_000] {
+            assert_eq!(
+                req.period(idle_ms, Duration::ZERO),
+                Duration::from_nanos(16_666_667)
+            );
+        }
         assert!(req.period(0, Duration::from_millis(32)) >= Duration::from_millis(40));
         Ok(())
     }
@@ -1553,7 +1567,7 @@ mod tests {
         }
         capture.defer_compositor(now);
         assert!(capture.prefer_magnifier(&req, now));
-        assert!(!capture.prefer_magnifier(&req, now + Duration::from_secs(1)));
+        assert!(!capture.prefer_magnifier(&req, now + Duration::from_millis(20)));
         capture.record_backdrop_result(true);
         assert!(!capture.prefer_magnifier(&req, now));
         Ok(())

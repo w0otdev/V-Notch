@@ -59,6 +59,23 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_view_timer_does_not_throttle_new_glass_frames() -> Result<()> {
+        let mut clock = FrameClock::new()?;
+        let now = Instant::now();
+        let mut settings = NotchSettings::default();
+        settings.liquid_glass.use_gpu_refraction = true;
+        settings.liquid_glass.target_fps = 240;
+        assert!(!clock.can_coalesce_glass(&settings));
+        clock.schedule(now, Duration::from_millis(16));
+        assert!(!clock.can_coalesce_glass(&settings));
+        clock.schedule(now, Duration::from_nanos(4_166_667));
+        assert!(clock.can_coalesce_glass(&settings));
+        clock.schedule_deadline(now, Duration::from_millis(2), false);
+        assert!(!clock.can_coalesce_glass(&settings));
+        Ok(())
+    }
+
+    #[test]
     fn manual_rate_preserves_fractional_periods_and_automatic_follows_display() {
         let mut data = NotchSettings::default();
         assert_eq!(period(&data, 144), Duration::from_nanos(6_944_444));
@@ -218,6 +235,12 @@ impl FrameClock {
 
     pub fn animating(&self) -> bool {
         self.due.is_some() && self.period <= Duration::from_millis(34)
+    }
+
+    pub fn can_coalesce_glass(&self, data: &NotchSettings) -> bool {
+        self.periodic
+            && self.animating()
+            && self.period <= Duration::from_secs_f64(self.glass_interval_ms(data) / 1000.0)
     }
 
     #[cfg(test)]

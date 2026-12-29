@@ -7070,7 +7070,8 @@ impl Preview {
     }
 
     fn receive_glass(&mut self) -> bool {
-        self.poll_glass_frame() && (!self.clock.animating() || self.settings_navigating())
+        self.poll_glass_frame()
+            && (!self.clock.can_coalesce_glass(&self.view.settings) || self.settings_navigating())
     }
 
     fn desktop_event(&mut self, msg: &MSG) -> Result<Option<bool>> {

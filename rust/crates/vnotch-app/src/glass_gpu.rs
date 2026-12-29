@@ -7,7 +7,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 use vnotch_core::glass::{UiBatchBuilder, UiBatchStats, compute_rim_width};
 use vnotch_core::settings::LiquidGlassConfig;
-use vnotch_rust::sys::m04::win32_misc::{create_high_res_timer, set_waitable_timer};
+use vnotch_rust::sys::m04::win32_misc::{
+    cancel_waitable_timer, create_high_res_timer, set_waitable_timer, wait_for_any_of_two,
+};
 use vnotch_rust::sys::m12::gpu_glass::{GpuFrame, GpuGlass};
 use vnotch_rust::sys::m12::gpu_ui_batch::{GpuDriverKind, GpuUiBatchRenderer, GpuUiDrawReport};
 use windows_sys::Win32::Foundation::HANDLE;
@@ -99,6 +101,10 @@ impl RetryTimer {
     }
 
     pub(super) fn wait(&mut self, duration: Duration) {
+        self.wait_for_capture(duration, None);
+    }
+
+    pub(super) fn wait_for_capture(&mut self, duration: Duration, lens: Option<&GpuLens>) {
         if duration.is_zero() {
             return;
         }
@@ -108,6 +114,21 @@ impl RetryTimer {
                 .max(1);
             if set_waitable_timer(raw as isize, -ticks) {
                 let guard_ms = u32::try_from(duration.as_millis().saturating_add(5)).unwrap_or(5);
+                if let Some(gpu) = lens {
+                    let wake = gpu.device.window_wake_handle();
+                    if wake != 0 {
+                        match wait_for_any_of_two(wake, raw as isize, guard_ms) {
+                            Ok(0) => {
+                                let _ = cancel_waitable_timer(raw as isize);
+                                return;
+                            }
+                            Ok(_) => return,
+                            Err(error) => {
+                                crate::media::report(format_args!("Glass capture wait: {error}"))
+                            }
+                        }
+                    }
+                }
                 // SAFETY: `raw` is owned by `self` for the entire wait and was just armed above.
                 let _ = unsafe { WaitForSingleObject(raw, guard_ms) };
                 return;

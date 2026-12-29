@@ -312,6 +312,7 @@ impl StripSlot {
     const QUEUED: u8 = 1 << 2;
     const IN_FLIGHT: u8 = 1 << 3;
     const LIVE: u8 = 1 << 4;
+    const REFRESH_FAILED: u8 = 1 << 5;
 
     const fn has(&self, flag: u8) -> bool {
         (self.flags & flag) != 0
@@ -518,8 +519,36 @@ fn engine() -> &'static CompositorEngine {
 pub fn composite_frame(
     rect_xywh: (i32, i32, i32, i32),
     dest: &mut [u32],
+    publication: Option<&mut u64>,
+    wait_ms: i32,
+) -> Option<bool> {
+    request_frame(rect_xywh, dest, publication, wait_ms, None)
+}
+
+/// Poll at the native worker cadence. Pass `reuse_crop` only when `dest` still
+/// contains the same rectangle and publication as the previous successful read.
+pub fn refresh_frame(
+    rect_xywh: (i32, i32, i32, i32),
+    dest: &mut [u32],
+    publication: &mut u64,
+    wait_ms: i32,
+    reuse_crop: bool,
+) -> Option<bool> {
+    request_frame(
+        rect_xywh,
+        dest,
+        Some(publication),
+        wait_ms,
+        Some(reuse_crop),
+    )
+}
+
+fn request_frame(
+    rect_xywh: (i32, i32, i32, i32),
+    dest: &mut [u32],
     mut publication: Option<&mut u64>,
     wait_ms: i32,
+    reuse_crop: Option<bool>,
 ) -> Option<bool> {
     if cfg!(miri) {
         return Some(false);
@@ -541,6 +570,22 @@ pub fn composite_frame(
     let now_ms = eng.now_steady_ms();
     let minimum = allocate_min_publication(&mut shared, publication.as_deref_mut());
     if let Some(slot_idx) = newest_covering_slot(&shared.slots, mon, area, minimum) {
+        if let Some(reuse) = reuse_crop {
+            // Window motion can change the crop without a WGC FrameArrived event.
+            // Queue the next composition while consuming the latest completed one.
+            queue_stale_slot(&mut shared, slot_idx, tight, now_ms, true);
+            let slot = &shared.slots[slot_idx];
+            if slot.has(StripSlot::REFRESH_FAILED) {
+                return Some(false);
+            }
+            if !reuse || slot.publication != minimum {
+                copy_slot_crop(slot, area, dest);
+                if let Some(id) = publication {
+                    *id = slot.publication;
+                }
+            }
+            return Some(true);
+        }
         return Some(serve_cached_slot(
             (eng, &mut shared),
             slot_idx,
@@ -649,17 +694,18 @@ fn queue_stale_slot(
     slot_idx: usize,
     tight: RECT,
     now_ms: i64,
+    refresh: bool,
 ) -> (bool, bool, u64) {
     let wake = shared.wake;
     let (stale, live, need_queue) = {
         let slot = &mut shared.slots[slot_idx];
         slot.last_access_ms = now_ms;
         merge_next_wanted(slot, tight);
-        let stale = now_ms.saturating_sub(slot.updated_ms) >= slot.ttl_ms;
+        let stale = refresh || now_ms.saturating_sub(slot.updated_ms) >= slot.ttl_ms;
         (
             stale,
             slot.has(StripSlot::LIVE),
-            stale && !slot.has(StripSlot::QUEUED),
+            stale && !slot.has(StripSlot::QUEUED) && !(refresh && slot.has(StripSlot::IN_FLIGHT)),
         )
     };
     if need_queue {
@@ -690,7 +736,7 @@ fn serve_cached_slot(
 ) -> bool {
     let (mon, area, tight, minimum, wait_ms, now_ms) = params;
     let live = shared.slots[slot_idx].has(StripSlot::LIVE);
-    let (stale, live_queued, req_gen) = queue_stale_slot(shared, slot_idx, tight, now_ms);
+    let (stale, live_queued, req_gen) = queue_stale_slot(shared, slot_idx, tight, now_ms, false);
     if wait_ms > 0 && (stale || live_queued) {
         let cap_ms = if live { wait_ms.min(8) } else { wait_ms.min(2) };
         wait_for_slot_done(
@@ -925,6 +971,7 @@ fn finish_work_item(
     let (ok, metrics) = outcome;
     let mut shared = eng.lock.lock();
     let s = &mut shared.slots[pick];
+    s.set(StripSlot::REFRESH_FAILED, !ok);
     if ok {
         core::mem::swap(&mut s.pixels, pixels);
         s.publication = pub_id;
@@ -2142,6 +2189,25 @@ fn now_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_windows_refresh_without_waiting_for_strip_expiry() {
+        let mut state = SharedState::default();
+        state.slots[0].ttl_ms = 80;
+        state.slots[0].updated_ms = 100;
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 32,
+        };
+        assert!(!queue_stale_slot(&mut state, 0, area, 103, false).0);
+        assert!(queue_stale_slot(&mut state, 0, area, 103, true).0);
+        assert!(state.slots[0].has(StripSlot::QUEUED));
+        let seq = state.global_seq;
+        queue_stale_slot(&mut state, 0, area, 104, true);
+        assert_eq!(state.global_seq, seq);
+    }
 
     #[test]
     fn completed_print_from_another_geometry_does_not_reach_the_dib() {

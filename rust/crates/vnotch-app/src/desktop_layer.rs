@@ -350,11 +350,17 @@ mod tests {
         assert_eq!(layer.target(Activity::Away, 319.), None);
         assert_eq!(layer.target(Activity::Away, 320.), Some(Order::Desktop));
 
-        layer.begin(Order::Desktop, true, 320.);
-        let pose = layer.pose(445.);
-        assert!(pose.0 > 0. && pose.0 < 1.);
-        assert_eq!(layer.target(Activity::Hold, 445.), None);
-        assert_eq!(layer.pose(445.), pose);
+        assert_eq!(
+            layer.begin(Order::Desktop, true, 320.),
+            Some(Order::Desktop)
+        );
+        assert_eq!(layer.pose(445.), (1., 0.));
+        assert_eq!(layer.target(Activity::Away, 450.), None);
+        assert_eq!(layer.target(Activity::Away, 670.), Some(Order::Desktop));
+        assert_eq!(
+            layer.begin(Order::Desktop, true, 670.),
+            Some(Order::Desktop)
+        );
         assert_eq!(layer.pose(795.), (1., 0.));
         assert_eq!(layer.target(Activity::Promote, 800.), Some(Order::Top));
 
@@ -1017,7 +1023,8 @@ impl Layer {
     }
 
     fn begin(&mut self, order: Order, animate: bool, now: f64) -> Option<Order> {
-        if !animate {
+        // Shell-bar retries refresh placement even when the layer stays the same.
+        if !animate || self.order == order {
             self.phase = Phase::Rest;
             return Some(order);
         }
