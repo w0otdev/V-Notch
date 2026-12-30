@@ -1,3 +1,4 @@
+//! C ABI for application sessions, setup, maintenance, and uninstallation.
 #![allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and alignment inside ffi_guard"
@@ -49,6 +50,7 @@ use crate::sys::setup_reg::{
 };
 use crate::sys::setup_shell::{remove_shortcuts, stop_running_vnotch_instances};
 
+/// Returns the default installation directory as an owned UTF-8 string.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_select_install_dir(out_dir_utf8: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
@@ -62,6 +64,7 @@ pub extern "system" fn vn_setup_select_install_dir(out_dir_utf8: *mut VnOwnedByt
     })
 }
 
+/// Validates and normalizes a general directory (mode 0) or installation directory (mode 1).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_validate_install_dir(
     dir_utf8: *const u8,
@@ -87,6 +90,7 @@ pub extern "system" fn vn_setup_validate_install_dir(
     })
 }
 
+/// Reports whether the install path requires elevation and whether the current process is elevated.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_requires_admin(
     dir_utf8: *const u8,
@@ -119,6 +123,7 @@ pub extern "system" fn vn_setup_requires_admin(
     })
 }
 
+/// Checks the relative path and SHA-256 text of a manifest entry and writes the validity flag.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_validate_manifest_entry_utf8(
     entry: *const VnManifestEntryRef,
@@ -140,6 +145,7 @@ pub extern "system" fn vn_setup_validate_manifest_entry_utf8(
     })
 }
 
+/// Returns a JSON cleanup plan for the installation directory and temporary installer files.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_plan_cleanup(
     install_dir_utf8: *const u8,
@@ -167,6 +173,7 @@ pub extern "system" fn vn_setup_plan_cleanup(
     })
 }
 
+/// Starts an installation from JSON options and writes the job ID for the supplied session.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_execute_install(
     session: i64,
@@ -191,6 +198,7 @@ pub extern "system" fn vn_setup_execute_install(
     })
 }
 
+/// Requests cancellation of the installation job in the supplied session.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_cancel_install(session: i64, job_id: u64) -> i32 {
     ffi_guard(|| {
@@ -202,6 +210,7 @@ pub extern "system" fn vn_setup_cancel_install(session: i64, job_id: u64) -> i32
     })
 }
 
+/// Executes uninstall cleanup and returns the warning flag and serialized warning list.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_execute_uninstall_steps(
     install_dir_utf8: *const u8,
@@ -239,6 +248,7 @@ struct WizardModelContext {
     is_auto_update: bool,
 }
 
+/// Builds the setup wizard model as JSON for a fresh installation, upgrade, or automatic update.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_build_dialog_model(
     session: i64,
@@ -279,6 +289,7 @@ pub extern "system" fn vn_setup_build_dialog_model(
     })
 }
 
+/// Reads the installation manifest and returns its entries as owned JSON.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_read_manifest(
     dir_utf8: *const u8,
@@ -300,6 +311,7 @@ pub extern "system" fn vn_setup_read_manifest(
     })
 }
 
+/// Removes runtime logs (0), temporary installer artifacts (1), or installed application files (2).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_cleanup_action(op: u32, dir_utf8: *const u8, dir_len: u32) -> i32 {
     ffi_guard(|| {

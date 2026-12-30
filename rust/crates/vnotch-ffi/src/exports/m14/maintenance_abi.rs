@@ -2,6 +2,7 @@ use super::pods::{read_utf8, write_out};
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::sys::desktop_maintenance;
 
+/// Runs a desktop maintenance operation from a JSON request of up to 64 KiB and returns owned JSON.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_desktop_maintenance(
     json: *const u8,
@@ -24,6 +25,7 @@ pub extern "system" fn vn_desktop_maintenance(
     })
 }
 
+/// Loads previously seen notice keys from the supplied path and returns a settings notice handle.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setting_notices_create(path: *const u8, len: u32, out: *mut i64) -> i32 {
     ffi_guard(|| {
@@ -36,6 +38,7 @@ pub extern "system" fn vn_setting_notices_create(path: *const u8, len: u32, out:
     })
 }
 
+/// Checks a notice key (0), marks it as seen (1), or releases the notice handle (2).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setting_notices_action(
     handle: i64,

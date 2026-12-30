@@ -1,3 +1,4 @@
+//! Windows desktop entry point for the V-Notch application.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![cfg_attr(
     test,

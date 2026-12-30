@@ -73,6 +73,7 @@ impl SetupCall {
     }
 }
 
+/// Runs uninstall cleanup, forwards each decoded warning to the callback, and reports whether cleanup succeeded.
 pub fn run_uninstall_steps(dir: &str, mut report: impl FnMut(&str)) -> bool {
     let result = SetupCall::Uninstall.with_output(dir.as_bytes(), |status, has_warnings, bytes| {
         if has_warnings

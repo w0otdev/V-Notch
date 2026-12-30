@@ -1,11 +1,18 @@
+//! Settings validation, normalization, and policies for live previews and saved changes.
 use super::model::{LiquidGlassConfig, NotchSettings};
 
+/// Minimum animation frame rate in frames per second.
 pub const MIN_ANIMATION_FPS: i32 = 30;
+/// Maximum animation frame rate in frames per second.
 pub const MAX_ANIMATION_FPS: i32 = 550;
+/// Canonical name for normal process priority.
 pub const PRIORITY_NORMAL: &str = "Normal";
+/// Canonical name for high process priority.
 pub const PRIORITY_HIGH: &str = "High";
+/// Version of the Spotify Canvas notice that users must accept to enable online playback.
 pub const SPOTIFY_CANVAS_CONSENT_VERSION: i32 = 1;
 
+/// Rounds to the nearest integer with ties to even, saturating at the `i32` bounds. Non-finite inputs return zero.
 #[must_use]
 pub fn round_to_even(value: f64) -> i32 {
     if !value.is_finite() {
@@ -26,6 +33,7 @@ pub fn round_to_even(value: f64) -> i32 {
     }
 }
 
+/// Computes the version 3 island width by scaling the notch width by 1.12 and rounding to the nearest ten.
 #[must_use]
 pub fn compute_dynamic_island_width_v3(width: i32) -> i32 {
     round_to_even(f64::from(width) * 1.12 / 10.0) * 10
@@ -53,6 +61,7 @@ fn clamp_f64(field: &mut f64, bounds: (f64, f64, f64), changed: &mut bool) {
     }
 }
 
+/// Bounds the glass optics and refraction settings and reports whether any value changed.
 pub fn normalize_liquid_glass(g: &mut LiquidGlassConfig) -> bool {
     let mut changed = false;
     normalize_glass_optics(g, &mut changed);
@@ -96,6 +105,7 @@ fn normalize_glass_refraction(g: &mut LiquidGlassConfig, changed: &mut bool) {
     clamp_f64(&mut g.glow_edge1, (-2.0, 2.0, -0.474), changed);
 }
 
+/// Normalizes settings in place and returns whether any field changed.
 pub fn normalize_settings(settings: &mut NotchSettings) -> bool {
     let mut changed = false;
     sanitize_debug_window_coords(settings, &mut changed);
@@ -208,6 +218,7 @@ fn normalize_control_center_order(value: &str) -> String {
     order.join(",")
 }
 
+/// Checks that a language code is nonblank, fits in ten UTF-16 units, and excludes NUL, line breaks, and path separators.
 #[must_use]
 pub fn is_language_valid(lang: &str) -> bool {
     let utf16_len: usize = lang.chars().map(char::len_utf16).sum();
@@ -226,6 +237,7 @@ pub fn is_language_valid(lang: &str) -> bool {
     has_non_ws
 }
 
+/// Removes control characters, limits the city to 100 UTF-16 units, then trims whitespace.
 #[must_use]
 pub fn clean_manual_city(city: &str) -> String {
     let mut buf = String::with_capacity(city.len().min(100));
@@ -244,12 +256,16 @@ pub fn clean_manual_city(city: &str) -> String {
     trim_unicode_whitespace(&buf).to_owned()
 }
 
+/// Startup settings compared by [`check_requires_restart`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartCheckEndpoint<'a> {
+    /// GPU preference for automatic (0), power saving (1), or high performance (2) mode.
     pub gpu_preference: i32,
+    /// Process priority used for the case-insensitive restart check.
     pub process_priority: &'a str,
 }
 
+/// Returns whether the GPU preference or process priority differs between the two configurations.
 #[must_use]
 pub fn check_requires_restart(
     imported: RestartCheckEndpoint<'_>,
@@ -261,6 +277,7 @@ pub fn check_requires_restart(
             .eq_ignore_ascii_case(current.process_priority)
 }
 
+/// Maps a case-insensitive match for "High" to [`PRIORITY_HIGH`] and all other values to [`PRIORITY_NORMAL`].
 #[must_use]
 pub fn normalize_process_priority(priority: &str) -> &'static str {
     if priority.eq_ignore_ascii_case(PRIORITY_HIGH) {
@@ -270,11 +287,13 @@ pub fn normalize_process_priority(priority: &str) -> &'static str {
     }
 }
 
+/// Returns whether the accepted version matches the current Spotify Canvas notice.
 #[must_use]
 pub const fn has_accepted_spotify_canvas_consent(consent_version: i32) -> bool {
     consent_version == SPOTIFY_CANVAS_CONSENT_VERSION
 }
 
+/// Checks the file name against the timestamped settings backup format, including the optional hexadecimal suffix.
 #[must_use]
 pub fn is_generated_backup_name(path_or_name: &str) -> bool {
     let name = extract_file_name(path_or_name);
@@ -356,6 +375,7 @@ const fn is_control_char(ch: char) -> bool {
     code <= 0x1F || (code >= 0x7F && code <= 0x9F)
 }
 
+/// Returns whether the settings parser treats this character as Unicode whitespace.
 #[must_use]
 pub const fn is_unicode_whitespace(ch: char) -> bool {
     let code = ch as u32;
@@ -368,29 +388,42 @@ pub const fn is_unicode_whitespace(ch: char) -> bool {
     )
 }
 
+/// Trims Unicode whitespace from both ends of the string.
 #[must_use]
 pub fn trim_unicode_whitespace(s: &str) -> &str {
     s.trim_matches(is_unicode_whitespace)
 }
 
+/// Feature permissions and consent flags evaluated by [`network_privacy_allows`].
 #[allow(
     clippy::struct_excessive_bools,
     reason = "Mirrors C# NetworkPrivacy policy settings flags verbatim"
 )]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetworkPrivacyFlags {
+    /// Blocks network access for every feature when enabled.
     pub enable_local_only_mode: bool,
+    /// Permits online artwork lookups.
     pub enable_online_artwork_lookup: bool,
+    /// Permits online lyrics lookups.
     pub enable_online_lyrics: bool,
+    /// Permits online subtitle lookups.
     pub allow_online_subtitles: bool,
+    /// Permits network requests for Canvas videos.
     pub allow_online_canvas: bool,
+    /// Enables the Spotify Canvas feature.
     pub enable_spotify_canvas: bool,
+    /// Records acceptance of the current Spotify Canvas notice.
     pub canvas_consent_accepted: bool,
+    /// Permits online weather lookups.
     pub allow_online_weather: bool,
+    /// Permits requests to online AI providers.
     pub allow_online_ai: bool,
+    /// Enables exchange rate lookups for currency conversion.
     pub enable_currency_conversion: bool,
 }
 
+/// Checks network access for a feature ID. Local-only mode and unknown IDs always deny access.
 #[must_use]
 pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) -> bool {
     if flags.enable_local_only_mode {
@@ -413,6 +446,7 @@ pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) ->
     }
 }
 
+/// Returns the high-performance GPU preference for ultimate glass refraction, or the configured preference otherwise.
 #[must_use]
 pub fn effective_gpu(data: &NotchSettings) -> i32 {
     if data.notch_style.eq_ignore_ascii_case("liquidglass")
@@ -425,6 +459,7 @@ pub fn effective_gpu(data: &NotchSettings) -> i32 {
     }
 }
 
+/// Builds a restart comparison from the effective GPU and normalized process priority.
 #[must_use]
 pub fn restart_endpoint(data: &NotchSettings) -> RestartCheckEndpoint<'static> {
     RestartCheckEndpoint {
@@ -433,6 +468,7 @@ pub fn restart_endpoint(data: &NotchSettings) -> RestartCheckEndpoint<'static> {
     }
 }
 
+/// Restores the default layout, colors, and visibility options for the AI usage display.
 pub fn reset_usage_display(data: &mut NotchSettings) {
     let defaults = NotchSettings::default();
     data.ai_usage_show_codex = defaults.ai_usage_show_codex;
@@ -452,6 +488,7 @@ pub fn reset_usage_display(data: &mut NotchSettings) {
     data.ai_usage_claude_color = defaults.ai_usage_claude_color;
 }
 
+/// Toggles Spotify Canvas and online access together, recording or clearing consent.
 pub fn toggle_canvas_consent(data: &mut NotchSettings) {
     let enabled = !(data.enable_spotify_canvas && data.allow_online_canvas);
     data.enable_spotify_canvas = enabled;
@@ -463,6 +500,7 @@ pub fn toggle_canvas_consent(data: &mut NotchSettings) {
     };
 }
 
+/// Flips a boolean setting and reveals the AI usage tab when monitoring becomes enabled.
 pub fn toggle_setting(data: &mut NotchSettings, field: fn(&mut NotchSettings) -> &mut bool) {
     let was_ai_usage = data.enable_ai_usage_monitoring;
     let flag = field(data);
@@ -473,6 +511,7 @@ pub fn toggle_setting(data: &mut NotchSettings, field: fn(&mut NotchSettings) ->
     }
 }
 
+/// Restores the default tab order and visibility and shows the camera.
 pub fn reset_navigation(data: &mut NotchSettings) {
     use crate::platform::nav_tabs::DEFAULT_NAV_TABS;
     DEFAULT_NAV_TABS.clone_into(&mut data.nav_tab_order);
@@ -480,6 +519,7 @@ pub fn reset_navigation(data: &mut NotchSettings) {
     data.hide_camera = false;
 }
 
+/// Toggles the indexed tab and returns false for the fixed first tab or an invalid index.
 pub fn toggle_navigation_tab(data: &mut NotchSettings, index: usize) -> bool {
     use crate::platform::nav_tabs::{SUPPORTED_NAV_TAB_KEYS, parse_unique_tokens};
     if index == 4 {
@@ -500,6 +540,7 @@ pub fn toggle_navigation_tab(data: &mut NotchSettings, index: usize) -> bool {
     true
 }
 
+/// Restores editor defaults, retains the C++ notice acknowledgement, and clears Canvas consent.
 pub fn reset_editor_settings(data: &mut NotchSettings) {
     let seen = data.has_seen_cpp26_notice;
     *data = NotchSettings {
@@ -511,6 +552,7 @@ pub fn reset_editor_settings(data: &mut NotchSettings) {
     };
 }
 
+/// Returns whether the banner appearance, language, or dismissal policy changed.
 #[must_use]
 pub fn banner_layout_changed(old: &NotchSettings, data: &NotchSettings) -> bool {
     old.enable_dynamic_island_mode != data.enable_dynamic_island_mode
@@ -520,6 +562,7 @@ pub fn banner_layout_changed(old: &NotchSettings, data: &NotchSettings) -> bool 
         || old.accent_color != data.accent_color
 }
 
+/// Returns whether usage monitoring, provider tracking, the executable, or network permissions changed.
 #[must_use]
 pub fn usage_settings_changed(old: &NotchSettings, next: &NotchSettings) -> bool {
     old.enable_ai_usage_monitoring != next.enable_ai_usage_monitoring
@@ -530,6 +573,7 @@ pub fn usage_settings_changed(old: &NotchSettings, next: &NotchSettings) -> bool
         || old.allow_online_ai != next.allow_online_ai
 }
 
+/// Checks whether the inspector was toggled or its visible configuration changed while enabled.
 #[must_use]
 pub fn inspector_settings_changed(old: &NotchSettings, next: &NotchSettings) -> bool {
     old.enable_debug_mode != next.enable_debug_mode
@@ -539,6 +583,7 @@ pub fn inspector_settings_changed(old: &NotchSettings, next: &NotchSettings) -> 
                 || old.enable_dynamic_island_mode != next.enable_dynamic_island_mode))
 }
 
+/// Allows online AI during a preview only when both saved and proposed settings permit it.
 #[must_use]
 pub fn effective_online_ai(
     data: &NotchSettings,
@@ -550,6 +595,7 @@ pub fn effective_online_ai(
         && data.allow_online_ai
 }
 
+/// Uses the saved provider, models, and chat history preference until the Spotlight edits are committed.
 #[must_use]
 pub fn effective_spotlight_settings(
     data: &NotchSettings,
@@ -578,6 +624,7 @@ pub fn effective_spotlight_settings(
     effective
 }
 
+/// Preserves saved retention and encryption during previews and defers enabling sensitive item deletion until commit.
 #[must_use]
 pub fn effective_clipboard_settings(
     data: &NotchSettings,

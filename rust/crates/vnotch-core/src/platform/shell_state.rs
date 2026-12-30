@@ -38,6 +38,7 @@ pub enum NotchView {
     Camera = 5,
     /// AI usage tracker view.
     AiUsage = 6,
+    /// Notes editor view.
     Notes = 7,
 }
 

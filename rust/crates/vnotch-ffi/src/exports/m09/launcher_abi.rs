@@ -6,6 +6,7 @@ use crate::sys::m09::shell_launcher::{
 use vnotch_core::security::launcher::{UrlPrefixClass, validate_url};
 use vnotch_core::spotlight::SpotlightResultKind;
 
+/// Writes the available launcher actions for a UTF-8 target and Spotlight result kind as a bitmask.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_capabilities(
     target: *const u8,
@@ -21,6 +22,7 @@ pub extern "system" fn vn_launcher_capabilities(
     })
 }
 
+/// Requests elevation for an eligible target and reports user cancellation separately from launch errors.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_elevate(
     target: *const u8,
@@ -40,6 +42,7 @@ pub extern "system" fn vn_launcher_elevate(
     })
 }
 
+/// Opens a validated URL. With external links disabled, only approved Windows Settings links are permitted.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_open_url(
     target: *const u8,
@@ -59,6 +62,7 @@ pub extern "system" fn vn_launcher_open_url(
     })
 }
 
+/// Returns the system launcher catalog as owned JSON with targets resolved for this Windows installation.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_catalog(out: *mut crate::abi::VnOwnedBytes) -> i32 {
     use crate::abi::VnOwnedBytes;
@@ -75,6 +79,7 @@ pub extern "system" fn vn_launcher_catalog(out: *mut crate::abi::VnOwnedBytes) -
     })
 }
 
+/// Returns the target capability bitmask, or zero if the query fails.
 pub fn launcher_capabilities(target: &str, kind: SpotlightResultKind) -> u32 {
     let mut flags = 0;
     if let Ok(len) = u32::try_from(target.len()) {
@@ -83,6 +88,7 @@ pub fn launcher_capabilities(target: &str, kind: SpotlightResultKind) -> u32 {
     flags
 }
 
+/// Requests an elevated launch and returns a pair indicating success and user cancellation, respectively.
 pub fn launcher_elevate(target: &str, kind: SpotlightResultKind) -> (bool, bool) {
     let Ok(length) = u32::try_from(target.len()) else {
         return (false, false);

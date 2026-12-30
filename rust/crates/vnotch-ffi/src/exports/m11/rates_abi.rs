@@ -1,3 +1,4 @@
+//! Currency rate cache handles and JSON request processing for the C ABI.
 use super::pods::{read_utf8_opt, to_status, write_out, write_owned_json};
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
 use crate::handles::HandleRegistry;
@@ -7,6 +8,7 @@ use vnotch_core::translation::currency_rates::RateRequest;
 
 static STORES: HandleRegistry<RateStore> = HandleRegistry::new();
 
+/// Creates a rate store rooted at the given UTF-8 directory and writes its handle to the caller.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_store_create(
     path: *const u8,
@@ -26,6 +28,7 @@ pub extern "system" fn vn_currency_store_create(
     })
 }
 
+/// Resolves a JSON rate request against the store and writes the reply as owned JSON.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_store_resolve(
     handle: i64,
@@ -42,6 +45,7 @@ pub extern "system" fn vn_currency_store_resolve(
     })
 }
 
+/// Releases a rate store handle and reports an invalid argument for an unknown handle.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_currency_store_destroy(handle: i64) -> i32 {
     ffi_guard(|| {

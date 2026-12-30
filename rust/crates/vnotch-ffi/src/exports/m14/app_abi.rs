@@ -16,6 +16,7 @@ use vnotch_core::setup::cli::{parse_cli_full, parse_cli_summary};
 
 const MAX_DRAIN_EVENTS: usize = 512;
 
+/// Creates a session with the supplied notification window, wake message, and optional JSON configuration.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_session_create(
     init: *const VnSessionInitPod,
@@ -36,6 +37,7 @@ pub extern "system" fn vn_session_create(
     })
 }
 
+/// Releases the application session identified by the handle.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_session_destroy(session: i64) -> i32 {
     ffi_guard(|| {
@@ -44,6 +46,7 @@ pub extern "system" fn vn_session_destroy(session: i64) -> i32 {
     })
 }
 
+/// Drains up to 512 session events as JSON. The required byte count is reported even when the buffer is too small.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_events_drain(
     session: i64,
@@ -78,6 +81,7 @@ pub extern "system" fn vn_events_drain(
     })
 }
 
+/// Parses the command line into a startup decision and optionally returns the full arguments as JSON.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_parse_cli(
     req: *const VnCliParseRequest,
@@ -128,6 +132,7 @@ fn parse_cli_args_json(argv_json: &str) -> Result<Vec<String>, VnStatus> {
     }
 }
 
+/// Migrates legacy application data under the supplied root or the current local application data directory.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_migrate_legacy_data(
     local_appdata_override_utf8: *const u8,
@@ -144,6 +149,7 @@ pub extern "system" fn vn_app_migrate_legacy_data(
     })
 }
 
+/// Acquires (0), releases (1), or queries (2) cleanup protection for a path.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_lease_v2(
     op: u32,
@@ -159,6 +165,7 @@ pub extern "system" fn vn_app_file_cleanup_lease_v2(
     })
 }
 
+/// Checks whether the candidate path in the second field is safe to clean under the root in the first field.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_is_safe_path_v2(
     pair: *const VnManifestEntryRef,
@@ -175,6 +182,7 @@ pub extern "system" fn vn_app_file_cleanup_is_safe_path_v2(
     })
 }
 
+/// Performs the requested cleanup sweep and reports the number of files and bytes deleted.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_app_file_cleanup_sweep_v2(
     req_json_utf8: *const u8,

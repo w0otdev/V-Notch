@@ -1,3 +1,4 @@
+//! Windows integration for translation, selection, runtime downloads, and currency rate caching.
 use crate::sys::m03::Win32FileReplacer;
 use parking_lot::Mutex;
 use std::io::Read as _;
@@ -11,6 +12,7 @@ pub mod selection;
 
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+/// Returns total physical memory in GiB, or zero if the Windows query fails.
 #[must_use]
 pub fn detect_system_ram_gib() -> f64 {
     let mut mem = MEMORYSTATUSEX {
@@ -40,11 +42,13 @@ pub fn detect_system_ram_gib() -> f64 {
 
 pub mod custom_registry;
 
+/// Exchange rate state backed by a directory of per-request JSON cache files.
 pub struct RateStore {
     root: PathBuf,
     state: Mutex<RateState>,
 }
 impl RateStore {
+    /// Creates an empty in-memory store that reads cached rates from the supplied directory on demand.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -53,6 +57,7 @@ impl RateStore {
         }
     }
 
+    /// Resolves a rate request using memory and disk caches and attempts to persist fresh results.
     pub fn resolve(
         &self,
         request: &RateRequest,
