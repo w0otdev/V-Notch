@@ -166,6 +166,31 @@ mod tests {
     }
 
     #[test]
+    fn compact_weather_icons_have_distinct_filled_masks() -> Result<()> {
+        let atlas = weather_icons()?;
+        assert_eq!(atlas.dimensions(), (8 * 80, 80));
+        let mut masks = Vec::new();
+        for (code, day) in [
+            (0, true),
+            (0, false),
+            (2, true),
+            (3, true),
+            (45, true),
+            (61, true),
+            (71, true),
+            (95, true),
+        ] {
+            let index = weather_icon_index(code, day);
+            let mask = image::imageops::crop_imm(atlas, index * 80, 0, 80, 80).to_image();
+            assert!(mask.as_raw().iter().filter(|&&a| a == 255).count() > 1000);
+            assert!(!masks.contains(&mask));
+            masks.push(mask);
+        }
+        assert_eq!(weather_icon_index(-1, true), weather_icon_index(3, true));
+        Ok(())
+    }
+
+    #[test]
     fn weather_draws_location_arrow_only_for_auto_city() -> Result<()> {
         let mut renderer = Renderer::new(96, false)?;
         let mut view = MainView::new(crate::Layout {
@@ -1585,10 +1610,32 @@ pub enum ClockSlot {
     Media(f64, f64),
 }
 
+fn weather_icons() -> Result<&'static image::GrayImage> {
+    static ICONS: std::sync::OnceLock<image::GrayImage> = std::sync::OnceLock::new();
+    if let Some(icons) = ICONS.get() {
+        return Ok(icons);
+    }
+    let icons = image::load_from_memory(include_bytes!("weather-icons.png"))?.into_luma8();
+    Ok(ICONS.get_or_init(|| icons))
+}
+
+fn weather_icon_index(code: i32, day: bool) -> u32 {
+    match weather_icon(code, day) {
+        "☀" => 0,
+        "☾" => 1,
+        "⛅" => 2,
+        "🌫" => 4,
+        "☂" => 5,
+        "❄" => 6,
+        "⛈" => 7,
+        _ => 3,
+    }
+}
+
 #[derive(Default)]
 struct Run {
     text: String,
-    icon: bool,
+    icon: Option<u32>,
     flow: Option<usize>,
     advance: f64,
     gap: f64,
@@ -1596,7 +1643,6 @@ struct Run {
 
 pub struct Widgets {
     font: Font,
-    icons: Font,
     scale: f64,
     pub weather_loading: bool,
     pub weather_motion: WeatherMotion,
@@ -1627,7 +1673,6 @@ impl Widgets {
     pub fn new(dpi: u32) -> Result<Self> {
         Ok(Self {
             font: Font::display(dpi, Weight::Bold)?,
-            icons: Font::icons(dpi)?,
             scale: f64::from(dpi) / 96.0,
             weather_loading: false,
             weather_motion: WeatherMotion::default(),
@@ -1675,20 +1720,17 @@ impl Widgets {
             return;
         };
         runs.push(Run {
-            text: weather_icon(f.weather_code, f.is_day).to_owned(),
+            icon: Some(weather_icon_index(f.weather_code, f.is_day)),
             gap: if show_time { 14.0 } else { 0.0 },
-            icon: true,
-            flow: None,
-            advance: 0.0,
+            ..Default::default()
         });
         let text = format!("{}°", f.temperature);
         self.idle_flows[1].sync(&text, '.', (now, view.reduced()));
         runs.push(Run {
             text,
             gap: 4.0,
-            icon: false,
             flow: Some(1),
-            advance: 0.0,
+            ..Default::default()
         });
     }
 
@@ -1727,27 +1769,28 @@ impl Widgets {
         run: &Run,
         (center, size, color, now): (f64, f32, crate::canvas::Color, f64),
     ) -> Result<()> {
-        let font = if run.icon {
-            &mut self.icons
-        } else {
-            &mut self.font
+        let mut canvas = Canvas {
+            target: Target {
+                clip: target.clip,
+                image: &mut *target.image,
+                origin: target.origin,
+                scale: target.scale,
+                opacity: target.opacity,
+            },
+            font: &mut self.font,
         };
-        if let Some(index) = run.flow
+        if let Some(icon) = run.icon {
+            canvas.icon(
+                (weather_icons()?, icon),
+                (center, 0.0),
+                (f64::from(size) / 20.0, 0.0, color),
+            );
+        } else if let Some(index) = run.flow
             && self.idle_flows[index].animating(now)
         {
-            let mut canvas = Canvas {
-                target: Target {
-                    clip: target.clip,
-                    image: &mut *target.image,
-                    origin: target.origin,
-                    scale: target.scale,
-                    opacity: target.opacity,
-                },
-                font,
-            };
             self.idle_flows[index].draw(&mut canvas, (center, 0.0, size, color), (now, 0))?;
         } else {
-            target.draw_label(font.label(&run.text, size)?, (center, 0.0), color)?;
+            canvas.label(&run.text, (center, 0.0), (size, color))?;
         }
         Ok(())
     }
@@ -1764,12 +1807,11 @@ impl Widgets {
     ) -> Result<()> {
         let mut width = 0.0;
         for run in &mut runs {
-            let font = if run.icon {
-                &mut self.icons
+            run.advance = if run.icon.is_some() {
+                13.0
             } else {
-                &mut self.font
+                self.font.label(&run.text, 13.0)?.advance / self.scale
             };
-            run.advance = font.label(&run.text, 13.0)?.advance / self.scale;
             width += run.advance + run.gap;
         }
         if width <= 0.0 {
