@@ -79,8 +79,6 @@ Copy-FileStrict -SourcePath $iconPath -DestinationPath (Join-Path $OutputDirecto
 # 3. CTranslate2 native translation runtime (translation/*).
 $requiredTranslationDlls = @(
     'VNotch.Translation.dll',
-    'ctranslate2.dll',
-    'libiomp5md.dll',
     'msvcp140.dll',
     'vcruntime140.dll',
     'vcruntime140_1.dll'
@@ -112,10 +110,10 @@ if ($missingTranslationDlls.Count -gt 0) {
 
 $translationDestination = Join-Path $OutputDirectory 'translation'
 New-Item -ItemType Directory -Force -Path $translationDestination | Out-Null
-# Match V-Notch.csproj IncludeTranslationRuntime: copy *.dll and *.txt (including licenses/*.txt), omit build.signature.
-Copy-DirectoryFiles -SourceRoot $translationSource -DestinationRoot $translationDestination -AllowedExtensions @('.dll', '.txt')
+Copy-DirectoryFiles -SourceRoot $translationSource -DestinationRoot $translationDestination -AllowedExtensions @('.txt')
 foreach ($dllName in $requiredTranslationDlls) {
     $stagedDll = Join-Path $translationDestination $dllName
+    Copy-FileStrict -SourcePath (Join-Path $translationSource $dllName) -DestinationPath $stagedDll
     if (!(Test-Path -LiteralPath $stagedDll -PathType Leaf)) {
         throw "Staged translation runtime is missing required DLL: $stagedDll"
     }

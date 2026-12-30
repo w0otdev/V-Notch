@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,7 @@ use vnotch_core::security::paths::{
     SafeDeleteMode, has_blocked_reparse_point, safe_delete_path, validate_delete_path,
 };
 use vnotch_core::translation::currency::RateWindowInput;
+use vnotch_core::translation::policy::CT2_RUNTIME_ASSETS;
 use vnotch_core::translation::{
     BUILTIN_GGUF_CATALOG, MAX_RUNTIME_NUPKG_BYTES, PromptKind, VULKAN_ASSETS,
     VULKAN_NUPKG_PREFIXES, convert_amount, extract_nupkg_assets, is_allowed_model_download_uri,
@@ -1345,6 +1346,93 @@ fn write_asset_atomic(runtime_dir: &Path, name: &str, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
+const CT2_WHEEL_URL: &str = "https://files.pythonhosted.org/packages/c8/c3/99c3155ac369fde882f53333558ff89aabcee910140318c2338bd1256d5b/ctranslate2-4.9.0-cp311-cp311-win_amd64.whl";
+const CT2_WHEEL_SHA256: &str = "a81306ee947ff9e8fdffd016c9131801c56472a89c50161a00dc802bd55d47b9";
+
+#[doc(hidden)]
+pub fn ensure_lite_runtime(
+    allow_download: bool,
+    active: impl Fn() -> bool,
+) -> Result<(), VnCoreError> {
+    let dir = crate::ml::current_module_dir()
+        .ok_or_else(|| crate::ml::runtime_missing("module folder unknown"))?
+        .join("translation");
+    ensure_ct2_assets(&dir, allow_download, active)
+}
+
+fn ensure_ct2_assets(
+    dir: &Path,
+    allow_download: bool,
+    active: impl Fn() -> bool,
+) -> Result<(), VnCoreError> {
+    let valid = |name: &str, digest: &str| {
+        crate::ml::open_locked_non_reparse_dll(&dir.join(name))
+            .and_then(|mut file| crate::ml::verify_locked_dll_sha256(&mut file, digest))
+            .is_ok()
+    };
+    if CT2_RUNTIME_ASSETS
+        .iter()
+        .all(|asset| valid(asset.name, asset.sha256_hex))
+    {
+        return Ok(());
+    }
+    if !allow_download {
+        return Err(VnCoreError::Unauthorized("translation.downloadBlocked"));
+    }
+    if !active() {
+        return Err(VnCoreError::Translation(TranslationError::Cancelled));
+    }
+    let (part, file) = open_checked_atomic_tmp(dir, &dir.join("ctranslate2.dll"), "ct2")?;
+    drop(file);
+    let _cleanup = StagedImportCleanup {
+        paths: vec![part.clone()],
+    };
+    let client = build_m11_http_client()?;
+    let spec = DownloadSpec {
+        url: CT2_WHEEL_URL,
+        part_path: &part,
+        max_bytes: 64 * 1024 * 1024,
+        allow_resume: false,
+        cancel: &AtomicBool::new(false),
+    };
+    crate::sys::runtime::shared_tokio_runtime()?.block_on(async {
+        let task = download_to_part(&client, &spec, |_, _| {});
+        tokio::pin!(task);
+        loop {
+            if !active() {
+                return Err(VnCoreError::Translation(TranslationError::Cancelled));
+            }
+            tokio::select! {
+                result = &mut task => return result,
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    })?;
+    let mut wheel = crate::ml::open_locked_non_reparse_dll(&part)?;
+    crate::ml::verify_locked_dll_sha256(&mut wheel, CT2_WHEEL_SHA256)?;
+    wheel
+        .rewind()
+        .map_err(|e| VnCoreError::Failure(format!("rewind CT2 archive failed: {e}")))?;
+    let assets = extract_nupkg_assets(
+        wheel,
+        &["ctranslate2/"],
+        &CT2_RUNTIME_ASSETS,
+        spec.max_bytes,
+    )?;
+    for asset in CT2_RUNTIME_ASSETS {
+        if !active() {
+            return Err(VnCoreError::Translation(TranslationError::Cancelled));
+        }
+        if !valid(asset.name, asset.sha256_hex) {
+            let bytes = assets
+                .get(asset.name)
+                .ok_or(VnCoreError::InvalidArg("missing CT2 asset"))?;
+            write_asset_atomic(dir, asset.name, bytes)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_extracted_runtime(part: &Path, runtime_dir: &Path) -> Result<Vec<String>, VnCoreError> {
     let file = File::open(part)
         .map_err(|e| VnCoreError::Failure(format!("open downloaded nupkg failed: {e}")))?;
@@ -1401,6 +1489,20 @@ pub async fn download_and_extract_runtime_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_lite_runtime_respects_offline_mode_and_cancellation() {
+        let dir = std::env::temp_dir().join(format!("vnotch-ct2-{}", std::process::id()));
+        assert!(matches!(
+            ensure_ct2_assets(&dir, false, || true),
+            Err(VnCoreError::Unauthorized("translation.downloadBlocked"))
+        ));
+        assert!(matches!(
+            ensure_ct2_assets(&dir, true, || false),
+            Err(VnCoreError::Translation(TranslationError::Cancelled))
+        ));
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn parse_iso_date_matches_unix_days() {

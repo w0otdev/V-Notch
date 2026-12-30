@@ -795,6 +795,22 @@ impl Session {
             .is_none_or(|(name, options, _)| name != id || *options != budget)
         {
             self.engine = None;
+            if id == super::LITE.id {
+                work.ticket
+                    .emit(Update::Stage("translation.loadingElapsed"));
+                vnotch_rust::sys::m11::runtime_dl::ensure_lite_runtime(
+                    !data.enable_local_only_mode,
+                    || work.ticket.active(),
+                )
+                .map_err(|error| {
+                    crate::media::report(format_args!("Translation runtime: {error}"));
+                    if data.enable_local_only_mode {
+                        "translation.downloadBlocked"
+                    } else {
+                        "translation.downloadFailed"
+                    }
+                })?;
+            }
             let runtime = vulkan_runtime_dir(profile);
             let config = json!({"modelsRoot":models,"runtimeDir":runtime,"modelId":id,
                 "cacheDir":profile.join("currency-rates")});

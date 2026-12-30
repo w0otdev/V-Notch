@@ -37,9 +37,16 @@ class InstallerRuntimeTests(unittest.TestCase):
         )
         before_signing = after_stage.split("if ($CertificateThumbprint)", 1)[0]
         self.assertIn('Join-Path $publishDir "translation/$name"', before_signing)
-        for name in RUNTIME_FILES:
+        on_demand = {"ctranslate2.dll", "libiomp5md.dll"}
+        for name in set(RUNTIME_FILES) - on_demand:
             with self.subTest(name=name):
                 self.assertIn("'" + name + "'", before_signing)
+        staging = (ROOT / "scripts/Stage-ReleasePayload.ps1").read_text(encoding="utf-8")
+        for name in on_demand:
+            with self.subTest(name=name):
+                self.assertNotIn(name, staging)
+                self.assertNotIn(name, before_signing)
+        self.assertIn("Copy-DirectoryFiles -SourceRoot $translationSource -DestinationRoot $translationDestination -AllowedExtensions @('.txt')", staging)
 
 
 @unittest.skipUnless(sys.platform == "win32" and WINDOWS_POWERSHELL and POWERSHELL_CORE,
