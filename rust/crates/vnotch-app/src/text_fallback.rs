@@ -1,5 +1,3 @@
-//! DirectWrite resolves fallback fonts, clusters and bidirectional run order.
-//! Keep the embedded face for supported spans and the original SF Pro baseline.
 #![allow(
     clippy::inline_always,
     clippy::ref_as_ptr,
@@ -38,9 +36,6 @@ static SECONDARY_FALLBACK_RULES: OnceLock<Vec<FallbackRule>> = OnceLock::new();
 
 fn secondary_fallback_rules() -> &'static [FallbackRule] {
     SECONDARY_FALLBACK_RULES.get_or_init(|| {
-        // WPF's Global User Interface tries Yu Gothic UI before JhengHei UI
-        // for shared Han characters; IconFont falls back to system Segoe
-        // Fluent / MDL2 icon fonts for PUA glyphs outside embedded segmdl2.ttf.
         const SPECS: &[(u32, u32, &[&str])] = &[
             (
                 0xe000,
@@ -145,8 +140,6 @@ mod tests {
     }
 }
 
-/// Reusable contiguous scratch buffers for DirectWrite shaping, line breaking,
-/// hit-testing, and `ClearType` glyph mask compositing.
 #[derive(Default)]
 struct FallbackScratch {
     utf16: Vec<u16>,
@@ -157,7 +150,6 @@ struct FallbackScratch {
     blend_columns: Vec<Option<(usize, f64)>>,
 }
 
-/// Zeroizes sensitive UTF-16 text buffers on scope exit while preserving capacity.
 struct ZeroizeUtf16Guard<'a>(&'a mut Vec<u16>);
 
 impl Drop for ZeroizeUtf16Guard<'_> {
@@ -309,7 +301,6 @@ impl Family {
         let mut width = 0.0;
         for cluster in &clusters[..count] {
             end += usize::from(cluster.length);
-            // Ideal TextFormatter distances are measured in 1/300 DIP.
             width += (f64::from(cluster.width) * 300.0).round();
             out.push((end, width / 300.0));
         }
@@ -407,9 +398,9 @@ impl Family {
 
     pub(super) fn line_slices<'a>(
         &self,
-        font: &Font,
-        value: &'a str,
+        (font, value): (&Font, &'a str),
         (size, max): (f32, f64),
+        trim: bool,
     ) -> Result<Vec<&'a str>> {
         let mut scratch = self.scratch.borrow_mut();
         let count = self.compute_line_metrics(font, (value, size, max), &mut scratch)?;
@@ -418,7 +409,7 @@ impl Family {
         for row in &scratch.line_metrics[..count] {
             let end = utf8_line_end(remaining, usize::try_from(row.length)?)?;
             let (line, rest) = remaining.split_at(end);
-            lines.push(line.trim_end());
+            lines.push(if trim { line.trim_end() } else { line });
             remaining = rest;
         }
         Ok(lines)
@@ -536,7 +527,6 @@ impl Family {
 }
 
 fn encode_render_units_into(text: &str, units: &mut Vec<u16>) {
-    // Keep Arabic percent signs with the following directional mark as in WPF.
     units.clear();
     units.reserve(text.len());
     for unit in text.encode_utf16() {
@@ -709,8 +699,6 @@ struct Runs {
     axes: [f32; 2],
 }
 
-// WpfGfx/core/resources/glyphrunslave.cpp uses geometric midpoints
-// between cached realizations for TextHintingMode.Animated.
 #[cfg(test)]
 fn animation_em(em: f32) -> f32 {
     const GRID: [f32; 7] = [5.0, 6.5, 9.1, 13.7, 21.8, 37.1, 66.8];
@@ -731,7 +719,6 @@ struct Mask {
 
 impl Mask {
     fn padded(mut rect: RECT, analysis: IDWriteGlyphRunAnalysis, x: f32, scale: [f32; 2]) -> Self {
-        // Transparent padding supplies both samples at the edge.
         rect.left -= 1;
         rect.right += 1;
         rect.top -= 1;
@@ -780,7 +767,6 @@ impl Mask {
     ) -> Result<()> {
         let (stride, rows) = self.fill_texture(&mut scratch.mask_samples)?;
         let samples = &scratch.mask_samples[..stride * rows];
-        // Sample the center of each destination pixel for grayscale output.
         let target = self.bounds();
         let start = usize::try_from(target.left - bounds.left)?;
         let end = usize::try_from(target.right - bounds.left)?;
@@ -887,11 +873,7 @@ impl IDWriteTextRenderer_Impl for Runs_Impl {
         unsafe {
             let em = (*run).fontEmSize;
             let [sx, sy] = self.axes;
-            // Rasterize directly at the requested device scale instead of snapping
-            // to a coarse logarithmic em grid, preventing mid-animation jumps and
-            // post-animation alignment/weight shifts.
             let scale = self.axes;
-            // Match WPF's tiny off-axis component to suppress vertical grid fitting.
             let skew = 2.0 / (em * 65536.0);
             let transform = DWRITE_MATRIX {
                 m11: scale[0],

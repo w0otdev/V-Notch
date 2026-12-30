@@ -1,4 +1,3 @@
-//! Apply the same shell-state decisions as `IdleAutoHideController` and `FullscreenAutoHideController`.
 use super::{HIT_AREA, Preview};
 use crate::media::report;
 use crate::motion::{MainView, mix, progress};
@@ -184,7 +183,6 @@ mod tests {
                 y,
                 msg_time: 750,
             })?;
-            // A nested message loop can consume the wake before the main pump sees it.
             assert!(clicks.pending());
             assert_eq!(clicks.dismiss(&mut view, area, 750.0), dismissed);
             assert!(!clicks.pending());
@@ -246,7 +244,6 @@ mod tests {
         assert!(state.hidden());
         state.update(&settings, 1800, false, Some(FullscreenType::Exclusive));
         assert!(state.hidden());
-        // The tray and Settings suppress fullscreen hiding.
         state.update(&settings, 1801, false, None);
         assert!(!state.hidden());
         state.update(&settings, 2100, true, Some(FullscreenType::Exclusive));
@@ -318,15 +315,18 @@ mod tests {
         state.update(&settings, 0, true, None);
         state.update(&settings, 300, true, None);
         assert!(state.hidden());
+        assert!(state.allows_note_reminder());
         state.wake(&settings, 310);
         assert!(!state.hidden());
         state.manual = true;
+        assert!(!state.allows_note_reminder());
         state.wake(&settings, 320);
         assert!(state.hidden());
         state.manual = false;
         state.update(&settings, 400, true, Some(FullscreenType::Exclusive));
         state.wake(&settings, 410);
         assert!(state.hidden());
+        assert!(!state.allows_note_reminder());
     }
 
     #[test]
@@ -433,6 +433,10 @@ impl Visibility {
         self.manual || self.idle.hidden || self.fullscreen.hidden
     }
 
+    pub(super) fn allows_note_reminder(&self) -> bool {
+        !self.manual && !self.fullscreen.hidden
+    }
+
     pub(super) fn visible_on_screen(&self) -> bool {
         !self.os_hidden
     }
@@ -442,7 +446,6 @@ impl Visibility {
     }
 
     pub(super) fn needs_present(&self) -> bool {
-        // The last frame commits SW_HIDE even if the slide deadline has passed.
         self.slide.is_some()
     }
 
@@ -562,7 +565,6 @@ impl Visibility {
             ..Default::default()
         });
         self.interval_ms = if step.hidden {
-            // A hidden HWND no longer gets WM_MOUSEMOVE. Poll for edge reveal.
             50
         } else if data.enable_idle_auto_hide {
             step.next_poll_ms.unsigned_abs()
@@ -611,9 +613,9 @@ impl Preview {
     fn idle_candidate(&self, now: f64) -> bool {
         if !self.view.settings.enable_idle_auto_hide
             || self.workers.session_unlock.active(now)
-            || self.panels.spotlight_owns_notch
+            || self.panels.notch.in_spotlight()
             || self.panels.system_menu.is_some()
-            || self.notch_drag.is_some()
+            || self.placement.dragging()
             || self.panels.settings_window.is_some()
             || !view_allows_idle_hide(&self.view)
         {
@@ -624,11 +626,11 @@ impl Preview {
         (unsafe { GetCursorPos(&raw mut point) != 0 })
             && !in_reveal_zone(
                 HIT_AREA.get(),
-                self.monitor_center.y,
+                self.placement.center.y,
                 self.view.settings.hover_zone_margin,
                 point,
             )
-            && !self.inspector_active_at(point)
+            && !self.panels.inspector_active_at(point)
     }
 
     pub(super) fn check_visibility(&mut self, now_ms: i64) -> io::Result<bool> {
@@ -646,7 +648,8 @@ impl Preview {
             });
         let now = std::time::Duration::from_millis(now_ms.unsigned_abs()).as_secs_f64() * 1000.0;
         self.panels.last_now = now;
-        let idle = self.startup.is_none() && now >= self.hold_until && self.idle_candidate(now);
+        let idle =
+            !self.startup.active() && now >= self.startup.hold_until && self.idle_candidate(now);
         self.visibility.update(data, now_ms, idle, fullscreen);
         let next = self.visibility.interval_ms;
         if next != previous {
@@ -661,7 +664,7 @@ impl Preview {
         }
         let changed = self.sync_visibility(hidden);
         if changed && !self.visibility.hidden() {
-            self.ensure_topmost(true, now_ms);
+            self.z_order().ensure_topmost(true, now_ms);
         }
         Ok(changed || self.check_desktop_layer(now))
     }
@@ -679,23 +682,9 @@ impl Preview {
         self.visibility.wake(&self.view.settings, now_ms);
         let changed = self.sync_visibility(was_hidden);
         if changed && !self.visibility.hidden() {
-            self.ensure_topmost(true, now_ms);
+            self.z_order().ensure_topmost(true, now_ms);
         }
         changed
-    }
-
-    fn pause_lyrics_for_hide(&mut self) {
-        if let Some(player) = &self.workers.player
-            && !self.probe
-        {
-            player.sync_lyrics(
-                &mut self.view.playback,
-                crate::lyrics::Presentation {
-                    expanded: false,
-                    reduced: self.reduced_motion,
-                },
-            );
-        }
     }
 
     fn sync_visibility(&mut self, hidden: bool) -> bool {
@@ -703,15 +692,17 @@ impl Preview {
         if is_hidden == hidden {
             return false;
         }
-        self.hover_due = None;
+        self.hover.cancel();
         self.view.hovered = false;
-        self.set_inspector_hidden(is_hidden);
+        self.panels.set_inspector_hidden(is_hidden);
         let animate = !self.probe && !self.reduced_motion;
         if is_hidden {
-            self.cancel_gesture();
-            self.pause_lyrics_for_hide();
+            self.gesture_input().cancel_gesture();
+            self.workers
+                .media
+                .pause_lyrics(&mut self.view, (self.probe, self.reduced_motion));
             if self.visibility.begin_hide(self.panels.last_now, animate) {
-                self.pause_glass();
+                self.workers.glass.pause(&mut self.surface.renderer);
                 // SAFETY: UI-thread popup; instant hide when probe or reduced motion.
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             }
@@ -732,9 +723,6 @@ pub(super) fn outside(area: RECT, x: i32, y: i32) -> bool {
     x < area.left || x >= area.right || y < area.top || y >= area.bottom
 }
 
-// Use the same raw left-button events as MainWindow.Progress.cs. The layered
-// window includes transparent margins, so excluding the entire HWND would
-// cause clicks on the desktop next to the notch to be lost.
 pub(super) struct Clicks {
     pub(super) opened_at: Option<u32>,
     pub(super) popup: Option<RECT>,
@@ -813,8 +801,6 @@ impl Clicks {
         if Self::dismissal_blocked(view, locked) {
             return false;
         }
-        // Raw input can arrive after the press that opened the shell. Compare
-        // Win32 message ticks across wraparound, without blocking later clicks.
         let opening = !view.can_click_nav();
         if !clicks.iter().any(|event| {
             let ShellEvent::RawLeftClick { x, y, msg_time } = *event else {

@@ -331,7 +331,7 @@ pub struct Model {
     pub header_hover: Scalar,
     pub header_press: Scalar,
     pub mode_morph_at: Option<f64>,
-    pub mode_from: Option<MorphIcon>,
+    pub(super) mode_from: Option<MorphIcon>,
     pub mode_switch_at: Option<f64>,
     pub ai_glow: AiGlowAnim,
     pub esc_badge: EscBadge,

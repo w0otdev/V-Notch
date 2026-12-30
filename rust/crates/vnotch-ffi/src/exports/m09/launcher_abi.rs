@@ -1,5 +1,3 @@
-//! Validated launcher operations and capabilities for the WPF shell.
-
 use super::pods::{read_utf8_slice, to_status, write_out};
 use crate::abi::{VnStatus, ffi_guard};
 use crate::sys::m09::shell_launcher::{
@@ -8,7 +6,6 @@ use crate::sys::m09::shell_launcher::{
 use vnotch_core::security::launcher::{UrlPrefixClass, validate_url};
 use vnotch_core::spotlight::SpotlightResultKind;
 
-/// Returns valid/reveal/elevate/copy/confirmation capability bits for an item.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_capabilities(
     target: *const u8,
@@ -24,7 +21,6 @@ pub extern "system" fn vn_launcher_capabilities(
     })
 }
 
-/// Elevates a validated file-backed item; cancellation is reported separately.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_elevate(
     target: *const u8,
@@ -44,7 +40,6 @@ pub extern "system" fn vn_launcher_elevate(
     })
 }
 
-/// Opens an allowlisted URL, respecting external-link consent except for local settings.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_open_url(
     target: *const u8,
@@ -64,7 +59,6 @@ pub extern "system" fn vn_launcher_open_url(
     })
 }
 
-/// Returns the native allowlisted catalog for localized UI presentation.
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_launcher_catalog(out: *mut crate::abi::VnOwnedBytes) -> i32 {
     use crate::abi::VnOwnedBytes;
@@ -79,4 +73,21 @@ pub extern "system" fn vn_launcher_catalog(out: *mut crate::abi::VnOwnedBytes) -
         let payload = serde_json::to_vec(&entries).map_err(|_| VnStatus::Fail)?;
         write_out(out, VnOwnedBytes::from_vec(payload).map_err(to_status)?)
     })
+}
+
+pub fn launcher_capabilities(target: &str, kind: SpotlightResultKind) -> u32 {
+    let mut flags = 0;
+    if let Ok(len) = u32::try_from(target.len()) {
+        vn_launcher_capabilities(target.as_ptr(), len, kind as i32, &raw mut flags);
+    }
+    flags
+}
+
+pub fn launcher_elevate(target: &str, kind: SpotlightResultKind) -> (bool, bool) {
+    let Ok(length) = u32::try_from(target.len()) else {
+        return (false, false);
+    };
+    let mut cancelled = 0;
+    let status = vn_launcher_elevate(target.as_ptr(), length, kind as i32, &raw mut cancelled);
+    (status == 0 && cancelled == 0, cancelled != 0)
 }

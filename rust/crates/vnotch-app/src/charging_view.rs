@@ -1,4 +1,3 @@
-//! `ChargingNotification` layout and battery glyph in MainWindow.xaml.
 use crate::Result;
 use crate::battery::Charge;
 use crate::canvas::{Canvas, Color, Target, WHITE};
@@ -38,7 +37,7 @@ mod tests {
             ..Default::default()
         });
         renderer.prepare_charge_panel(&charge)?;
-        let panel = renderer.charge_panel.as_ref().unwrap();
+        let panel = renderer.notices.charge().unwrap();
         assert_eq!(panel.charge.watts.as_deref(), Some("6,5 W"));
         assert_eq!(charge.watts.as_deref(), Some("6.5 W"));
         Ok(())
@@ -62,7 +61,7 @@ mod tests {
         charge.percent = "100%".into();
         charge.watts = Some("12 W".into());
         renderer.show_charge(&mut view, charge, 850.0)?;
-        let panel = renderer.charge_panel.as_ref().unwrap();
+        let panel = renderer.notices.charge().unwrap();
         let dt = view.frame(1000.0).device.unwrap().roll_ms;
         assert!(panel.percent_flow.animating(dt));
         assert!(panel.rate_flow.animating(dt));
@@ -83,7 +82,7 @@ mod tests {
             ..Default::default()
         });
         renderer.prepare_charge_panel(&charge)?;
-        let panel = renderer.charge_panel.as_mut().unwrap();
+        let panel = renderer.notices.charge().unwrap();
         let mut image = image::RgbaImage::new(360, 48);
         let pose = Pose {
             alpha: 1.0,
@@ -149,8 +148,37 @@ fn charge_fonts(dpi: u32, rtl: bool) -> Result<(Font, Font, Font)> {
 }
 
 impl Renderer {
+    #[cfg(test)]
     pub fn prepare_charge_panel(&mut self, charge: &Charge) -> Result<()> {
-        let language = self.locale.current_culture();
+        self.notices
+            .prepare_charge(self.dpi, &self.locale, charge)?;
+        Ok(())
+    }
+
+    pub fn show_charge(&mut self, view: &mut MainView, charge: Charge, now: f64) -> Result<bool> {
+        if !view.accepts_device(CompactPillSlot::Charging, now) {
+            return Ok(false);
+        }
+        let panel = self
+            .notices
+            .prepare_charge(self.dpi, &self.locale, &charge)?;
+        if let Some(Content::Charging(old)) = view.device.as_ref().map(|notice| &notice.content)
+            && !view.battery.is_reduced()
+        {
+            panel.transition_from(old, &charge);
+        }
+        let width = (panel.status.width() + panel.fixed_width()).ceil() + 32.0;
+        view.show_device(Content::Charging(charge), width, now)
+    }
+}
+
+impl Panel {
+    pub(crate) fn localized(
+        dpi: u32,
+        locale: &vnotch_core::i18n::LocaleService,
+        charge: &Charge,
+    ) -> Result<Self> {
+        let language = locale.current_culture();
         let rtl = vnotch_core::i18n::is_rtl_culture(&language);
         let decimal = crate::timer_view::locale_value(
             &crate::widgets::calendar_culture(&language),
@@ -160,35 +188,21 @@ impl Renderer {
         if let Some(watts) = &mut charge.watts {
             *watts = watts.replace('.', &decimal);
         }
-        let status_text = self.locale.get(charge.key);
-        self.charge_panel = Some(Panel::new(self.dpi, &status_text, charge, (decimal, rtl))?);
-        Ok(())
+        let status_text = locale.get(charge.key);
+        Self::new(dpi, &status_text, charge, (decimal, rtl))
     }
 
-    pub fn show_charge(&mut self, view: &mut MainView, charge: Charge, now: f64) -> Result<bool> {
-        if !view.accepts_device(CompactPillSlot::Charging, now) {
-            return Ok(false);
+    fn transition_from(&mut self, old: &Charge, charge: &Charge) {
+        self.percent_flow.sync(&old.percent, '.', (0.0, true));
+        self.percent_flow.sync(&charge.percent, '.', (0.0, false));
+        if let (Some(from), Some(to)) = (&old.watts, &self.charge.watts) {
+            let from = from.replace('.', &self.decimal);
+            let separator = self.decimal.chars().next().unwrap_or('.');
+            self.rate_flow.sync(&from, separator, (0.0, true));
+            self.rate_flow.sync(to, separator, (0.0, false));
         }
-        self.prepare_charge_panel(&charge)?;
-        let panel = self.charge_panel.as_mut().ok_or("Missing charging panel")?;
-        if let Some(Content::Charging(old)) = view.device.as_ref().map(|notice| &notice.content)
-            && !view.battery.is_reduced()
-        {
-            panel.percent_flow.sync(&old.percent, '.', (0.0, true));
-            panel.percent_flow.sync(&charge.percent, '.', (0.0, false));
-            if let (Some(from), Some(to)) = (&old.watts, &panel.charge.watts) {
-                let from = from.replace('.', &panel.decimal);
-                let separator = panel.decimal.chars().next().unwrap_or('.');
-                panel.rate_flow.sync(&from, separator, (0.0, true));
-                panel.rate_flow.sync(to, separator, (0.0, false));
-            }
-        }
-        let width = (panel.status.width() + panel.fixed_width()).ceil() + 32.0;
-        view.show_device(Content::Charging(charge), width, now)
     }
-}
 
-impl Panel {
     fn new(dpi: u32, text: &str, charge: Charge, (decimal, rtl): (String, bool)) -> Result<Self> {
         let (mut title, mut percent, mut rate) = charge_fonts(dpi, rtl)?;
         let status = Line::sized(&mut title, text, SIZE)?;

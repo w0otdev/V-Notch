@@ -1,4 +1,3 @@
-//! Playback eligibility and timing from MainWindow.Media.cs.
 use super::motion::{Frame, MainView, SoftSpring, exponential, progress};
 use vnotch_rust::sys::m10::MediaSnapshot;
 
@@ -650,7 +649,6 @@ mod tests {
         let _ = view.frame(2200.0);
         view.set_compact_hover(true, 2300.0);
         let _ = view.frame(3000.0);
-        // Track change without thumbnail sets bounce_needed and waits for artwork delivery.
         song.track = "Second".into();
         song.has_thumbnail = false;
         view.music.update(&song, 3000.0);
@@ -736,6 +734,27 @@ impl Default for Pose {
 }
 
 impl Pose {
+    fn preview(alpha: f64) -> Self {
+        Self {
+            alpha,
+            cover_alpha: alpha,
+            cover_scale: 1.0,
+            axes: (1.0, 1.0),
+            hide_cover: false,
+        }
+    }
+
+    pub(super) fn expanding(self, elapsed: f64, hide_cover: bool) -> Self {
+        let fade = (1.0 - progress(elapsed, 200.0)).powi(2);
+        Self {
+            alpha: self.alpha * fade,
+            cover_alpha: self.cover_alpha * fade,
+            cover_scale: self.cover_scale,
+            axes: (1.0, 1.0),
+            hide_cover,
+        }
+    }
+
     pub fn transformed(self) -> bool {
         self.axes != (1.0, 1.0)
     }
@@ -1107,8 +1126,6 @@ impl PlaybackFeedback {
         }
         let elapsed = now - self.last;
         let dt = elapsed.min(50.0);
-        // A settled copy sleeps on a timer. Split at its deadline even if the wake
-        // is late, so the check recedes into the bars without morphing into play.
         if let Some(end) = copied_until {
             let held = (end - self.last).clamp(0.0, elapsed);
             if held > 0.0 {
@@ -1145,8 +1162,6 @@ impl Peek {
         };
         let rest = if hovered { 1.08 } else { 1.0 };
         let holding = self.copied && age < REVERT_MS;
-        // EnforceCompactPresentationOwner collapses the artwork on acquisition
-        // and the copied label on release. Only the incoming layers fade in.
         PeekPose {
             holding,
             axes: (rest + 0.06 * bounce, 1.0 - 0.05 * bounce),
@@ -1181,7 +1196,6 @@ fn compact_marquee_fade(
 }
 
 fn title_top(island: bool, collapsed_height: f64) -> f64 {
-    // MusicCompactContent keeps its first row anchored while the shell grows.
     let (top, gap) = if island {
         (((collapsed_height - 22.0) * 0.5).max(0.0), 8.0)
     } else {
@@ -1209,6 +1223,13 @@ fn clip_title_row(
         .min(bound(((y + top + height) * scale).floor()));
 }
 
+fn compact_title_visible(frame: &Frame, (running, completing): (bool, bool)) -> bool {
+    !running
+        && !completing
+        && frame.peek.is_none_or(|peek| !peek.holding)
+        && frame.compact_hover.info_alpha > 0.001
+}
+
 impl MainView {
     pub fn apply_thumbnail_hover(&mut self, frame: &mut Frame, now: f64) {
         frame.compact_hover = CompactHoverPose::default();
@@ -1218,87 +1239,33 @@ impl MainView {
         if self.running() || self.completing() || frame.peek.is_some_and(|peek| peek.holding) {
             return;
         }
-        if frame.volume.is_some() {
-            frame.compact_hover.info_alpha = self.music.volume_info_alpha(now);
-            return;
-        }
-        let hover = self
-            .music
-            .hover_pose_with_marquee(now, self.island, (0.0, 0.0));
-        frame.compact_hover = hover;
-        let (sx, sy) = frame.peek.map_or_else(|| pose.axes(), |peek| peek.axes);
-        frame.width += hover.width_delta * sx;
-        frame.height += hover.height_delta * sy;
-        let radius_p = self.music.hover_radius_progress(now);
-        if self.island {
-            frame.radius += 11.0 * sy * radius_p;
-        } else {
-            frame.radius += (24.0 - frame.radius) * radius_p;
-        }
+        self.music.apply_hover(frame, pose, (now, self.island));
     }
 
-    fn compact_title_visible(&self, frame: &Frame) -> bool {
-        !self.running()
-            && !self.completing()
-            && frame.peek.is_none_or(|peek| !peek.holding)
-            && frame.compact_hover.info_alpha > 0.001
-    }
-
-    // The target origin is the top-left of the compact shell.
     pub fn paint_compact_title(
         &self,
         frame: &Frame,
-        mut target: crate::canvas::Target<'_>,
+        target: crate::canvas::Target<'_>,
         font: &mut crate::text::Font,
     ) -> crate::Result<()> {
-        let Some(pose) = frame.music.filter(|_| self.compact_title_visible(frame)) else {
-            return Ok(());
-        };
-        let inset = if self.island { 12.0 } else { 8.0 };
-        let width = frame.width - inset * 2.0;
-        if width <= 0.0 {
-            return Ok(());
-        }
-        let label = font.label(&self.playback.snapshot.track, 10.5)?;
-        let text_width = label.advance / target.scale;
-        let hover = self
+        let Some(pose) = frame
             .music
-            .hover_pose_with_marquee(frame.now, self.island, (text_width, width));
-        let (_, sy) = frame.peek.map_or_else(|| pose.axes(), |peek| peek.axes);
-        let top = title_top(self.island, compact_base_height(frame, sy)) * sy;
-        clip_title_row(&mut target, (inset, top, width, 24.0 * sy));
-        let base_alpha = if frame.volume.is_some() {
-            1.0
-        } else {
-            pose.alpha
+            .filter(|_| compact_title_visible(frame, (self.running(), self.completing())))
+        else {
+            return Ok(());
         };
-        target.opacity *= frame.compact_hover.info_alpha * base_alpha * (238.0 / 255.0);
-        let fade = compact_marquee_fade(hover.marquee_fade, hover.marquee_x, (text_width, width));
-        let cx = inset + hover.marquee_x + text_width * 0.5;
-        target.draw_label_faded(label, ((cx, top + 8.0 * sy), fade), crate::canvas::WHITE)
+        self.music.paint_title(
+            (frame, pose),
+            (self.island, &self.playback.snapshot.track),
+            (target, font),
+        )
     }
 
     pub fn clipboard_peek(&mut self, now: f64) -> bool {
         if !self.accepts_device(vnotch_core::platform::CompactPillSlot::Clipboard, now) {
             return false;
         }
-        if self
-            .music
-            .peek
-            .as_ref()
-            .is_some_and(|peek| now >= peek.started && now - peek.started < PEEK_COALESCE_MS)
-        {
-            return false;
-        }
-        self.music.transport.advance(now, self.music.copied_until());
-        self.music.transport.until = 0.0;
-        self.music.cancel_thumbnail_hover(now);
-        self.music.peek = Some(Peek {
-            started: now,
-            copied: self.music.active(),
-            settled: false,
-        });
-        true
+        self.music.begin_peek(now)
     }
 }
 
@@ -1319,6 +1286,103 @@ pub struct Music {
 }
 
 impl Music {
+    fn apply_hover(&mut self, frame: &mut Frame, pose: Pose, (now, island): (f64, bool)) {
+        if frame.volume.is_some() {
+            frame.compact_hover.info_alpha = self.volume_info_alpha(now);
+            return;
+        }
+        let hover = self.hover_pose_with_marquee(now, island, (0.0, 0.0));
+        frame.compact_hover = hover;
+        let (sx, sy) = frame.peek.map_or_else(|| pose.axes(), |peek| peek.axes);
+        frame.width += hover.width_delta * sx;
+        frame.height += hover.height_delta * sy;
+        let radius_p = self.hover_radius_progress(now);
+        if island {
+            frame.radius += 11.0 * sy * radius_p;
+        } else {
+            frame.radius += (24.0 - frame.radius) * radius_p;
+        }
+    }
+
+    fn paint_title(
+        &self,
+        (frame, pose): (&Frame, Pose),
+        (island, track): (bool, &str),
+        (mut target, font): (crate::canvas::Target<'_>, &mut crate::text::Font),
+    ) -> crate::Result<()> {
+        let inset = if island { 12.0 } else { 8.0 };
+        let width = frame.width - inset * 2.0;
+        if width <= 0.0 {
+            return Ok(());
+        }
+        let label = font.label(track, 10.5)?;
+        let text_width = label.advance / target.scale;
+        let hover = self.hover_pose_with_marquee(frame.now, island, (text_width, width));
+        let (_, sy) = frame.peek.map_or_else(|| pose.axes(), |peek| peek.axes);
+        let top = title_top(island, compact_base_height(frame, sy)) * sy;
+        clip_title_row(&mut target, (inset, top, width, 24.0 * sy));
+        let base_alpha = if frame.volume.is_some() {
+            1.0
+        } else {
+            pose.alpha
+        };
+        target.opacity *= frame.compact_hover.info_alpha * base_alpha * (238.0 / 255.0);
+        let fade = compact_marquee_fade(hover.marquee_fade, hover.marquee_x, (text_width, width));
+        let cx = inset + hover.marquee_x + text_width * 0.5;
+        target.draw_label_faded(label, ((cx, top + 8.0 * sy), fade), crate::canvas::WHITE)
+    }
+
+    fn begin_peek(&mut self, now: f64) -> bool {
+        if self
+            .peek
+            .as_ref()
+            .is_some_and(|peek| now >= peek.started && now - peek.started < PEEK_COALESCE_MS)
+        {
+            return false;
+        }
+        self.transport.advance(now, self.copied_until());
+        self.transport.until = 0.0;
+        self.cancel_thumbnail_hover(now);
+        self.peek = Some(Peek {
+            started: now,
+            copied: self.active(),
+            settled: false,
+        });
+        true
+    }
+
+    pub(super) fn apply_compact(
+        &mut self,
+        frame: &mut Frame,
+        now: f64,
+        (preview, hovered): (bool, bool),
+    ) {
+        self.apply(frame, now, true);
+        if preview && frame.music.is_none() {
+            frame.music = Some(Pose::preview(frame.idle_alpha));
+            frame.idle_alpha = 0.0;
+        }
+        self.apply_peek(frame, now, hovered);
+    }
+
+    pub(super) fn apply_collapse(
+        &mut self,
+        frame: &mut Frame,
+        (now, elapsed): (f64, f64),
+        (preview, hide_cover): (bool, bool),
+    ) {
+        let collapse_alpha = 1.0 - (1.0 - progress(elapsed - 180.0, 220.0)).powi(3);
+        frame.idle_alpha = collapse_alpha;
+        self.apply(frame, now, true);
+        if preview && frame.music.is_none() {
+            frame.music = Some(Pose::preview(collapse_alpha));
+        }
+        frame.idle_alpha = 0.0;
+        if let Some(pose) = &mut frame.music {
+            pose.hide_cover = hide_cover;
+        }
+    }
+
     pub fn new() -> Result<Self, vnotch_core::VnCoreError> {
         Ok(Self {
             spring: SoftSpring::new()?,
@@ -1347,7 +1411,6 @@ impl Music {
             self.marquee_scrolling.set(false);
             self.thumb_reveal = None;
         } else if self.thumb_hover.active() {
-            // Re-probe overflow on the next paint when animations are re-enabled while hovered.
             self.marquee_scrolling.set(true);
         }
     }
@@ -1608,8 +1671,6 @@ impl Music {
     }
 
     fn copied_until(&self) -> Option<f64> {
-        // Resuming during the cover fade transfers the visualizer to playback
-        // immediately. The cover keeps its independent fade timeline.
         self.peek
             .as_ref()
             .filter(|peek| peek.copied && self.transport.until <= 0.0)
@@ -1649,7 +1710,6 @@ impl Music {
             pose.text_alpha = 1.0;
             pose.text_x = 0.0;
         }
-        // Only sleep after presenting the final frame of the bounce.
         peek.settled = pose.holding
             && (reduced || age >= BOUNCE_MS)
             && (self.transport.play.value - f64::from(self.transport.playing)).abs() < 1e-6;
@@ -1690,8 +1750,6 @@ impl Music {
             self.marquee_scrolling.set(false);
         }
         self.sync_transport_on_update(snapshot, now, changed);
-        // MapSnapshot counts a paused session with a title as media. Only a
-        // missing title starts MainWindow's compact-exit debounce.
         let was_active = self.active();
         if !snapshot.track.is_empty() {
             if self.exit.take().is_some_and(|exit| now >= exit) {
@@ -1706,7 +1764,6 @@ impl Music {
                 self.bounce_needed = true;
             }
         } else if self.active() {
-            // SMTC may publish several empty snapshots between adjacent tracks.
             self.exit.get_or_insert(now + 1500.0);
         }
     }

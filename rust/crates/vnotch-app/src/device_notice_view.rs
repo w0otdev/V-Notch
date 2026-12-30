@@ -1,4 +1,3 @@
-//! Compact Bluetooth connection and disconnection rows in MainWindow.xaml.
 use crate::Result;
 use crate::canvas::{Canvas, Target, WHITE};
 use crate::device_notice::{Connection, Pose};
@@ -61,13 +60,13 @@ mod tests {
         };
         renderer.locale.set_language("en");
         renderer.prepare_device_panel(&device)?;
-        let en_panel = renderer.device_panel.as_ref().unwrap();
+        let en_panel = renderer.notices.device().unwrap();
         assert!(!en_panel.rtl);
         assert_eq!(en_panel.culture, "en-US");
         let en_status = en_panel.status_line.units.clone();
         renderer.locale.set_language("ar");
         renderer.prepare_device_panel(&device)?;
-        let ar_panel = renderer.device_panel.as_ref().unwrap();
+        let ar_panel = renderer.notices.device().unwrap();
         assert!(ar_panel.rtl);
         assert_eq!(ar_panel.culture, "ar-SA");
         assert_ne!(ar_panel.status_line.units, en_status);
@@ -137,7 +136,34 @@ pub struct Panel {
 }
 
 impl Panel {
-    fn matches(&self, device: &Connection, culture: &str) -> bool {
+    pub(crate) fn new(
+        dpi: u32,
+        locale: &vnotch_core::i18n::LocaleService,
+        culture: String,
+        device: &Connection,
+    ) -> Result<Self> {
+        let mut name = Font::animated(dpi, Weight::Semibold)?;
+        let mut status = Font::animated(dpi, Weight::Regular)?;
+        let rtl = vnotch_core::i18n::is_rtl_culture(&culture);
+        name.set_rtl(rtl);
+        status.set_rtl(rtl);
+        let key = if device.connected {
+            "bluetooth.connected"
+        } else {
+            "bluetooth.disconnected"
+        };
+        Ok(Self {
+            name_line: Line::new(&mut name, &device.name)?,
+            status_line: Line::new(&mut status, &locale.get(key))?,
+            name,
+            status,
+            rtl,
+            culture,
+            connected: device.connected,
+        })
+    }
+
+    pub(crate) fn matches(&self, device: &Connection, culture: &str) -> bool {
         self.connected == device.connected
             && self.culture == culture
             && self
@@ -150,34 +176,10 @@ impl Panel {
 }
 
 impl Renderer {
+    #[cfg(test)]
     pub fn prepare_device_panel(&mut self, device: &Connection) -> Result<()> {
-        let culture = self.locale.current_culture();
-        if self
-            .device_panel
-            .as_ref()
-            .is_some_and(|panel| panel.matches(device, &culture))
-        {
-            return Ok(());
-        }
-        let mut name = Font::animated(self.dpi, Weight::Semibold)?;
-        let mut status = Font::animated(self.dpi, Weight::Regular)?;
-        let rtl = vnotch_core::i18n::is_rtl_culture(&culture);
-        name.set_rtl(rtl);
-        status.set_rtl(rtl);
-        let key = if device.connected {
-            "bluetooth.connected"
-        } else {
-            "bluetooth.disconnected"
-        };
-        self.device_panel = Some(Panel {
-            name_line: Line::new(&mut name, &device.name)?,
-            status_line: Line::new(&mut status, &self.locale.get(key))?,
-            name,
-            status,
-            rtl,
-            culture,
-            connected: device.connected,
-        });
+        self.notices
+            .prepare_device(self.dpi, &self.locale, device)?;
         Ok(())
     }
 
@@ -190,11 +192,9 @@ impl Renderer {
         if !view.accepts_device(vnotch_core::platform::CompactPillSlot::Bluetooth, now) {
             return Ok(false);
         }
-        self.prepare_device_panel(&connection)?;
         let panel = self
-            .device_panel
-            .as_ref()
-            .ok_or("Missing Bluetooth panel")?;
+            .notices
+            .prepare_device(self.dpi, &self.locale, &connection)?;
         let width = panel.name_line.width() + panel.status_line.width();
         let desired = (width + PREFIX + GAP + MARGIN).ceil() + 28.0;
         view.show_device(connection, desired, now)
@@ -282,8 +282,6 @@ impl Panel {
         device: &Connection,
         (pose, center): (Pose, (f64, f64)),
     ) {
-        // The popup atlas fits paths to 17 DIP. The compact template scales
-        // each path inside its original 24 DIP viewbox to 14 DIP.
         let icon = device.icon.min(6);
         let size = [20.0, 18.0, 18.0, 20.0, 22.0, 20.0, 22.0][icon as usize];
         let ratio = 14.0 * size / (24.0 * 17.0);

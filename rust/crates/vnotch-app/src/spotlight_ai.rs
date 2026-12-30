@@ -1,4 +1,3 @@
-//! M09 streaming and encrypted, per-profile conversations.
 use super::view::Model;
 use crate::Result;
 use crate::canvas::layout_count;
@@ -112,7 +111,6 @@ impl ChatPanel<'_> {
         (font, scale): (&mut crate::text::Font, f64),
         left: f64,
     ) -> Result<()> {
-        // WPF counts the original UTF-16 content, including Markdown delimiters.
         let units: usize = chat
             .messages
             .iter()
@@ -265,7 +263,6 @@ impl ChatPanel<'_> {
             );
             x += width + 8.;
         }
-        // Suggestion margin, card padding, lower margin and empty transcript line.
         Ok(y + 32. + 4. + 18. + 8. + 22.)
     }
     fn prompt(
@@ -302,9 +299,9 @@ impl ChatPanel<'_> {
 
     fn paging(&mut self, chat: &Chat, y: f64) -> (f64, Option<f64>) {
         use Style::Paging;
-        let start = chat.display_offset() + chat.visible_range().start;
-        let older = start > 0 && (chat.enabled || start > chat.offset);
-        let latest = chat.page_end.is_some();
+        let start = chat.paging.first_visible(chat.messages.len());
+        let older = start > 0 && (chat.enabled || start > chat.paging.offset);
+        let latest = chat.paging.page_end.is_some();
         if !older && !latest {
             return (y, None);
         }
@@ -353,9 +350,9 @@ impl ChatPanel<'_> {
     ) -> Result<(f64, Option<f64>)> {
         let (mut y, top) = self.paging(chat, start);
         let last_idx = chat.messages.len().saturating_sub(1);
-        for index in chat.visible_range() {
-            let message = &chat.display_messages()[index];
-            let global = chat.display_offset() + index;
+        for index in chat.paging.visible_range(chat.messages.len()) {
+            let message = &chat.paging.display_messages(&chat.messages)[index];
+            let global = chat.paging.display_offset() + index;
             if message.role == "user" {
                 y = self.prompt(&message.content, (font, scale), (global, y))?;
                 continue;
@@ -545,7 +542,6 @@ impl ChatPanel<'_> {
                 || chat.status == "spotlight.ai.usage.failed");
         let refresh = show_refresh.then_some(chat.balance_request.is_none());
         let (style, status) = self.footer_status(chat);
-        // AiBottomActionRow reserves the stop button's space even while idle.
         let right = 639.;
         let text_right = right
             - if refresh.is_some() { 36. } else { 0. }
@@ -1357,7 +1353,6 @@ impl ProviderMenu {
     }
 
     pub fn open_from_pointer(&mut self, now: f64) {
-        // SpotlightWindow.AiProviders.Motion opens below the logo.
         self.motion.scale_x = 0.985;
         self.motion.scale_y = 1. - (1. - self.motion.scale_x) * 0.65;
         self.motion.y = -2.;
@@ -1536,7 +1531,6 @@ fn conversation_text(
     }
     store.flush()?;
     let mut text = String::new();
-    // The repository accepts an exclusive end, so read forward into one buffer.
     for start in (0..before).step_by(100) {
         if ticket.strong_count() == 0 {
             return Ok(None);
@@ -1584,7 +1578,6 @@ fn queue_history(
     mut command: HistoryCommand,
 ) -> Result<()> {
     inbox.retain(|(_, cmd)| !matches!(cmd, HistoryCommand::Copy(_, _, _, ticket) if ticket.strong_count() == 0));
-    // A load, a delete, or a privacy transition is a write barrier.
     if let HistoryCommand::Save(new, trim) = &mut command
         && let Some((_, HistoryCommand::Save(old, old_trim))) = inbox.back()
         && old.id == new.id
@@ -1600,8 +1593,6 @@ fn queue_history(
     Ok(())
 }
 
-// Keep initialization and multi-page transactions ordered with saves. Only this
-// thread calls the blocking repository API, including during a privacy transition.
 struct HistoryWorker {
     sender: crossbeam_channel::Sender<()>,
     inbox: Arc<parking_lot::Mutex<HistoryInbox>>,
@@ -1749,8 +1740,6 @@ struct PanelSnapshot {
     selection: Option<(MessageOffset, MessageOffset)>,
 }
 
-// Each refresh owns its destination. A response racing with cancellation cannot
-// reach the queue of a subsequent request, even for the same provider.
 struct BalanceRequest {
     reply: Arc<EventQueue<Option<String>>>,
     task: tokio::task::JoinHandle<()>,
@@ -1773,7 +1762,6 @@ impl BalanceRequest {
                 Ok(Ok(value)) => Some(value),
                 Ok(Err(_)) | Err(_) => None,
             };
-            // One producer sends a single terminal result to this dedicated slot.
             if target.push(balance).is_err() {
                 crate::media::report(format_args!("Spotlight balance result undelivered"));
             }
@@ -1823,6 +1811,80 @@ fn json_storage(value: &serde_json::Value) -> usize {
         }
 }
 
+#[derive(Default)]
+struct TranscriptPaging {
+    older_page: Option<(usize, Vec<SpotlightAiMessage>)>,
+    offset: usize,
+    page_end: Option<usize>,
+}
+
+impl TranscriptPaging {
+    fn first_visible(&self, count: usize) -> usize {
+        self.display_offset() + self.visible_range(count).start
+    }
+
+    fn latest(&mut self) {
+        self.older_page = None;
+        self.page_end = None;
+    }
+
+    fn release_cached_page(&mut self) {
+        if self.older_page.take().is_some() {
+            self.page_end = None;
+        }
+    }
+
+    fn accept_older(&mut self, id: &str, chat: SpotlightSavedChat, before: usize) -> Result<()> {
+        if id != chat.id
+            || self.display_offset() != before
+            || chat.messages.is_empty()
+            || chat.message_offset + chat.messages.len() != before
+        {
+            return Err("Spotlight conversation changed during paging".into());
+        }
+        self.older_page = Some((chat.message_offset, chat.messages));
+        self.page_end = Some(before);
+        Ok(())
+    }
+
+    fn display_offset(&self) -> usize {
+        self.older_page
+            .as_ref()
+            .map_or(self.offset, |(offset, _)| *offset)
+    }
+
+    fn display_messages<'a>(
+        &'a self,
+        messages: &'a [SpotlightAiMessage],
+    ) -> &'a [SpotlightAiMessage] {
+        self.older_page.as_ref().map_or(messages, |(_, page)| page)
+    }
+
+    fn visible_range(&self, count: usize) -> std::ops::Range<usize> {
+        if let Some((_, page)) = &self.older_page {
+            return 0..page.len();
+        }
+        let end = self.page_end.map_or(count, |global| {
+            global.saturating_sub(self.offset).min(count)
+        });
+        end.saturating_sub(32)..end
+    }
+
+    fn message_content<'a>(
+        &'a self,
+        messages: &'a [SpotlightAiMessage],
+        global: usize,
+    ) -> Option<&'a str> {
+        let message = if global < self.offset {
+            let (offset, page) = self.older_page.as_ref()?;
+            page.get(global.checked_sub(*offset)?)?
+        } else {
+            messages.get(global - self.offset)?
+        };
+        (message.role == "assistant" && !message.content.is_empty()).then_some(&message.content)
+    }
+}
+
 pub struct Chat {
     queue: Arc<EventQueue<SpotlightEvent>>,
     event_buf: Vec<SpotlightEvent>,
@@ -1832,7 +1894,7 @@ pub struct Chat {
     repo: Option<HistoryWorker>,
     conversation_copy: Option<String>,
     copy_ticket: Option<Arc<()>>,
-    older_page: Option<(usize, Vec<SpotlightAiMessage>)>,
+    paging: TranscriptPaging,
     restored: Arc<EventQueue<(u64, HistoryReply)>>,
     initialized: bool,
     revision: u64,
@@ -1847,9 +1909,6 @@ pub struct Chat {
     provider: String,
     model: String,
     pub(super) id: String,
-    offset: usize,
-    // Exclusive global end of the displayed 32-message page. None follows the tail.
-    page_end: Option<usize>,
     pub draft: String,
     pub messages: Vec<SpotlightAiMessage>,
     status: SharedText,
@@ -1862,10 +1921,6 @@ pub struct Chat {
     pending_error_fade: bool,
 }
 impl Chat {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Initialize the chat state in one struct literal"
-    )]
     pub fn new(hwnd: isize, wake: u32, profile: PathBuf, s: &NotchSettings) -> Self {
         Self {
             queue: Arc::new(EventQueue::new(512, hwnd, wake)),
@@ -1876,7 +1931,7 @@ impl Chat {
             repo: None,
             conversation_copy: None,
             copy_ticket: None,
-            older_page: None,
+            paging: TranscriptPaging::default(),
             restored: Arc::new(EventQueue::new(64, hwnd, wake)),
             initialized: false,
             revision: 0,
@@ -1891,8 +1946,6 @@ impl Chat {
             provider: s.spotlight_ai_provider.clone(),
             model: config(s, &s.spotlight_ai_provider).1.into(),
             id: String::new(),
-            offset: 0,
-            page_end: None,
             draft: String::new(),
             messages: vec![],
             status: static_text(""),
@@ -1913,7 +1966,6 @@ impl Chat {
         let selection_changed = previous.spotlight_ai_provider != *default
             || config(previous, default).1 != config(s, default).1;
         if history_changed || selection_changed {
-            // On either privacy transition, cancellation must not save a private turn.
             if history_changed {
                 self.enabled = false;
             }
@@ -2000,9 +2052,7 @@ impl Chat {
         }
         self.transcript = None;
         self.page = None;
-        if self.older_page.take().is_some() {
-            self.page_end = None;
-        }
+        self.paging.release_cached_page();
         super::chat_view::clear_label_cache();
     }
 
@@ -2085,10 +2135,8 @@ impl Chat {
         }
     }
 
-    // Keep the entire response available to history and Copy while the panel
-    // reveals only the visible prefix. Offsets come from the core UTF-8 parser.
     fn display_content(&self, index: usize) -> &str {
-        let content = &self.display_messages()[index].content;
+        let content = &self.paging.display_messages(&self.messages)[index].content;
         if self.running() && index + 1 == self.messages.len() {
             content.get(..self.reveal.visible_bytes).unwrap_or(content)
         } else {
@@ -2133,7 +2181,7 @@ impl Chat {
             m.chat_motion.error_fade_at = Some(now);
         }
         if self.running() && !self.messages.is_empty() && !m.reduced {
-            let msg_idx = self.offset + self.messages.len() - 1;
+            let msg_idx = self.paging.offset + self.messages.len() - 1;
             let fade = self.reveal.fade_ms;
             self.reveal.stamps.retain(|&(_, _, t)| now - t < fade);
             m.chat_motion.reveal_msg = Some(msg_idx);
@@ -2173,7 +2221,7 @@ impl Chat {
         if !self.running() {
             return Ok(());
         }
-        let msg_idx = self.offset + self.messages.len().saturating_sub(1);
+        let msg_idx = self.paging.offset + self.messages.len().saturating_sub(1);
         let was_empty = self.reveal.visible_bytes == 0;
         let Some(reply) = self.messages.last_mut() else {
             return Ok(());
@@ -2239,7 +2287,7 @@ impl Chat {
         self.messages.clear();
         self.id.clear();
         self.latest();
-        self.offset = 0;
+        self.paging.offset = 0;
         self.usage = None;
         self.status = static_text("");
         self.clear_meta();
@@ -2328,7 +2376,7 @@ impl Chat {
             chat.draft = message.content;
         }
         self.id = chat.id;
-        self.offset = chat.message_offset;
+        self.paging.offset = chat.message_offset;
         self.messages = chat.messages;
         if self.draft.is_empty() {
             self.draft = chat.draft;
@@ -2344,7 +2392,7 @@ impl Chat {
         } else if self.messages.len() > 64 {
             let count = self.messages.len() - 32;
             self.messages.drain(..count);
-            self.offset += count;
+            self.paging.offset += count;
         }
     }
 
@@ -2403,8 +2451,8 @@ impl Chat {
             updated_utc_ticks: 621_355_968_000_000_000
                 + i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() / 100)?,
             messages: self.messages.clone(),
-            message_offset: self.offset,
-            total_messages: self.offset + self.messages.len(),
+            message_offset: self.paging.offset,
+            total_messages: self.paging.offset + self.messages.len(),
         };
         self.schedule(HistoryCommand::Save(Box::new(chat), trim))
     }
@@ -2435,7 +2483,7 @@ impl Chat {
             self.id.clear();
             self.draft.clear();
             self.latest();
-            self.offset = 0;
+            self.paging.offset = 0;
         }
         Ok(())
     }
@@ -2452,68 +2500,36 @@ impl Chat {
         self.latest();
     }
 
-    fn display_offset(&self) -> usize {
-        self.older_page
-            .as_ref()
-            .map_or(self.offset, |(offset, _)| *offset)
-    }
-
-    fn display_messages(&self) -> &[SpotlightAiMessage] {
-        self.older_page
-            .as_ref()
-            .map_or(&self.messages, |(_, page)| page)
-    }
-
-    fn visible_range(&self) -> std::ops::Range<usize> {
-        if let Some((_, page)) = &self.older_page {
-            return 0..page.len();
-        }
-        let count = self.messages.len();
-        let end = self.page_end.map_or(count, |global| {
-            global.saturating_sub(self.offset).min(count)
-        });
-        end.saturating_sub(32)..end
-    }
-
     pub fn latest(&mut self) {
-        if self.older_page.is_some() {
+        if self.paging.older_page.is_some() {
             self.invalidate_history_requests();
         }
-        self.older_page = None;
-        self.page_end = None;
+        self.paging.latest();
         self.transcript = None;
     }
 
     pub fn older(&mut self, before: usize) -> Result<()> {
-        if self.running()
-            || before == 0
-            || before != self.display_offset() + self.visible_range().start
+        if self.running() || before == 0 || before != self.paging.first_visible(self.messages.len())
         {
             return Ok(());
         }
-        if before == self.display_offset() {
+        if before == self.paging.display_offset() {
             if !self.enabled {
                 return Ok(());
             }
             return self.request_load(&self.id.clone(), before);
         }
         self.invalidate_history_requests();
-        self.page_end = Some(before);
+        self.paging.page_end = Some(before);
         Ok(())
     }
     pub fn message_content(&self, global: usize) -> Option<&str> {
-        let message = if global < self.offset {
-            let (offset, page) = self.older_page.as_ref()?;
-            page.get(global.checked_sub(*offset)?)?
-        } else {
-            self.messages.get(global - self.offset)?
-        };
-        (message.role == "assistant" && !message.content.is_empty()).then_some(&message.content)
+        self.paging.message_content(&self.messages, global)
     }
 
     pub fn request_conversation(&mut self) -> Result<Option<String>> {
         let tail = message_text(&self.messages);
-        if self.offset == 0 {
+        if self.paging.offset == 0 {
             return Ok(Some(tail));
         }
         self.invalidate_history_requests();
@@ -2521,7 +2537,7 @@ impl Chat {
         self.copy_ticket = Some(ticket.clone());
         self.schedule(HistoryCommand::Copy(
             self.id.clone(),
-            self.offset,
+            self.paging.offset,
             tail,
             Arc::downgrade(&ticket),
         ))?;
@@ -2544,15 +2560,7 @@ impl Chat {
 
     fn apply_loaded(&mut self, chat: SpotlightSavedChat, before: usize) -> Result<()> {
         if before > 0 {
-            if self.id != chat.id
-                || self.display_offset() != before
-                || chat.messages.is_empty()
-                || chat.message_offset + chat.messages.len() != before
-            {
-                return Err("Spotlight conversation changed during paging".into());
-            }
-            self.older_page = Some((chat.message_offset, chat.messages));
-            self.page_end = Some(before);
+            self.paging.accept_older(&self.id, chat, before)?;
             self.transcript = None;
             return Ok(());
         }
@@ -2577,7 +2585,6 @@ impl Chat {
         }
         if let Some(id) = self.current.take() {
             if let Some(client) = &self.client {
-                // Completion may have already removed the request on the network thread.
                 let _ = client.cancel_stream(id);
             }
             self.clear_meta();
@@ -2613,7 +2620,7 @@ impl Chat {
         self.page = None;
         self.latest();
         self.draft.clear();
-        let user_global = self.offset + self.messages.len();
+        let user_global = self.paging.offset + self.messages.len();
         self.messages.push(prompt);
         let mut reply = SpotlightAiMessage::new("assistant", "");
         reply.is_incomplete = true;
@@ -2751,7 +2758,6 @@ impl Chat {
             }
         }
         self.event_buf = batch;
-        // Keep the received text and stop further growth, including a single long stream.
         if !self.enabled && self.running() && self.private_bytes() >= PRIVATE_BYTE_LIMIT {
             if let Err(error) = self.cancel() {
                 crate::media::report(format_args!("Stopping private stream: {error}"));
@@ -2764,10 +2770,11 @@ impl Chat {
         (self.page.is_some() || !self.messages.is_empty()).then(|| TranscriptKey {
             revision: self.revision,
             history: self.page.is_some(),
-            offset: self.display_offset(),
-            count: self.display_messages().len(),
+            offset: self.paging.display_offset(),
+            count: self.paging.display_messages(&self.messages).len(),
             visible: self
-                .display_messages()
+                .paging
+                .display_messages(&self.messages)
                 .len()
                 .checked_sub(1)
                 .map_or(0, |last| self.display_content(last).len()),
@@ -2780,8 +2787,6 @@ impl Chat {
     }
 
     fn restore_focus(&self, m: &mut Model, focus: Option<&Button>, message: Option<usize>) {
-        // Both the Back and History buttons can mean CloseHistory. Keep the exact
-        // button when possible and follow the action if a stream moved the footer.
         if let Some(id) = message {
             m.index = m
                 .panel
@@ -2876,7 +2881,6 @@ impl Chat {
     ) -> Result<()> {
         m.brand = AiProvider::parse(&self.provider);
         let transcript = self.transcript_key(loc, scale);
-        // Caret blinks, scrolling and hover do not invalidate DirectWrite wrapping.
         if transcript.is_some() && self.transcript == transcript && !m.panel.is_empty() {
             m.scroll = m.scroll.min(m.max_chat_scroll());
             return Ok(());
@@ -3219,7 +3223,7 @@ mod tests {
         let mut view = super::super::view::View::new(120, "ar")?;
         let mut model = Model::default();
         let raw = "**مرحبا** [xin chào](https://example.org)";
-        chat.offset = 32;
+        chat.paging.offset = 32;
         chat.messages
             .push(SpotlightAiMessage::new("user", "**raw**"));
         chat.messages
@@ -3293,9 +3297,9 @@ mod tests {
         assert_eq!(chat.status, "spotlight.ai.saveError");
         chat.trim_persisted(chat.revision, false);
         chat.trim_persisted(chat.revision + 1, true);
-        assert_eq!((chat.offset, chat.messages.len()), (0, 66));
+        assert_eq!((chat.paging.offset, chat.messages.len()), (0, 66));
         chat.trim_persisted(chat.revision, true);
-        assert_eq!((chat.offset, chat.messages.len()), (34, 32));
+        assert_eq!((chat.paging.offset, chat.messages.len()), (34, 32));
         Ok(())
     }
 
@@ -3697,7 +3701,7 @@ mod tests {
                 .wait_non_empty(std::time::Duration::from_secs(3))
         );
         assert!(!chat.accept_restore());
-        assert_eq!((chat.offset, chat.messages.len()), (38, 32));
+        assert_eq!((chat.paging.offset, chat.messages.len()), (38, 32));
         let id = chat.id.clone();
         chat.shutdown()?;
         drop(chat);
@@ -3738,7 +3742,7 @@ mod tests {
         )?;
         chat.request_load(&id, 0)?;
         wait_history(&mut chat);
-        assert_eq!((chat.offset, chat.messages.len()), (38, 32));
+        assert_eq!((chat.paging.offset, chat.messages.len()), (38, 32));
         assert!(chat.request_conversation()?.is_none());
         wait_history(&mut chat);
         let text = chat.take_conversation().ok_or("no copy result")?;
@@ -3748,18 +3752,18 @@ mod tests {
         assert_eq!(chat.draft, "thử nghiệm");
         chat.older(38)?;
         wait_history(&mut chat);
-        assert_eq!((chat.offset, chat.messages.len()), (38, 32));
-        assert_eq!(chat.display_offset(), 6);
-        assert_eq!(chat.visible_range(), 0..32);
+        assert_eq!((chat.paging.offset, chat.messages.len()), (38, 32));
+        assert_eq!(chat.paging.display_offset(), 6);
+        assert_eq!(chat.paging.visible_range(chat.messages.len()), 0..32);
         chat.older(6)?;
         wait_history(&mut chat);
         assert_eq!(chat.messages.len(), 32);
-        assert_eq!(chat.visible_range(), 0..6);
+        assert_eq!(chat.paging.visible_range(chat.messages.len()), 0..6);
         assert_eq!(chat.message_content(1), Some("fixture 1"));
         assert_eq!(chat.message_content(69), Some("fixture 69"));
         chat.latest();
-        assert!(chat.older_page.is_none());
-        assert_eq!(chat.visible_range(), 0..32);
+        assert!(chat.paging.older_page.is_none());
+        assert_eq!(chat.paging.visible_range(chat.messages.len()), 0..32);
         chat.save()?;
 
         chat.request_load(&id, 0)?;

@@ -1,4 +1,3 @@
-//! Search the same localized controls as SettingsWindow.Search and edit the current draft.
 use super::{
     Action, CONTROL_FLAGS, Choice, Entry, Flag, MUTED, NotchSettings, Result, SECTIONS, Section,
     Slider, TEXT, Transfer, Ui, rows,
@@ -361,7 +360,6 @@ struct Item {
     control: Control,
 }
 
-// Grouped controls share a search result but keep their own dismissal keys.
 fn badge_items(added: &[&str]) -> Vec<Item> {
     let mut items = Vec::new();
     for (section, _) in SECTIONS {
@@ -611,8 +609,6 @@ impl Index {
             .spawn(move || {
                 let locale = LocaleService::new(&[]);
                 locale.set_language(&language);
-                // Only these two settings affect the initial option labels. Device
-                // discovery and visibility are reconciled against the live draft.
                 let data = NotchSettings {
                     language,
                     battery_device_id,
@@ -689,8 +685,6 @@ impl Index {
     }
 
     fn refresh_options(&mut self, editor: &Editor, locale: &LocaleService) {
-        // Keep the original WPF row order for scoring, but replace the variable
-        // portion in one suffix as devices, recommendations and custom models arrive.
         self.devices.clone_from(&editor.devices);
         self.battery.clone_from(&editor.data.battery_device_id);
         self.hardware = editor.hardware;
@@ -751,6 +745,7 @@ impl Index {
                     "nav.audio",
                     "nav.camera",
                     "nav.aiUsage",
+                    "nav.notes",
                     "settings.tab.reset",
                 ] {
                     append_translations(&mut description, locale, key);
@@ -816,7 +811,6 @@ impl Index {
         query.clone_into(&mut self.query);
         self.visibility.clear();
         self.visibility.extend(visible);
-        // Filter before scoring, so a hidden title cannot mask a visible description match.
         self.filtered_spans.clear();
         self.filtered_spans.extend_from_slice(&self.spans);
         for (span, shown) in self.filtered_spans.iter_mut().zip(&self.visibility) {
@@ -838,8 +832,6 @@ impl Index {
     }
 }
 
-// Each content string starts with its title, and is itself the suffix of the
-// combined field. Share those bytes across the three scoring spans.
 fn append_normalized(arena: &mut String, section: &str, title: &str, hint: &str) -> SearchRowSpan {
     let title = normalize(title, None);
     let hint = normalize(hint, None);
@@ -1143,7 +1135,6 @@ impl Ui<'_> {
             618.0
         };
         self.control_right = 229.0 + width - 25.0;
-        // SearchingCard has its own TranslateTransform. WPF fades small cards as one unit.
         if height <= 260.0 {
             self.reveal((start, height), false, |ui| {
                 ui.search_card(start, (width, height), &measured)
@@ -1168,7 +1159,6 @@ impl Ui<'_> {
             self.card_fill,
         );
         let mut y = start + 13.0;
-        // draw_page clips pointer targets after saving the full Tab order.
         for row in measured {
             let enabled = row.item.enabled(&self.editor.data)
                 && !(matches!(row.item.control, Control::Command(Action::CheckUpdates))

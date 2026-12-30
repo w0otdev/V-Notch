@@ -1,4 +1,3 @@
-//! The M09 engine serializes immediate provider work. Only run it off the window thread.
 use super::search::{Action, LIMIT, capabilities};
 use crate::Result;
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -342,7 +341,6 @@ mod tests {
             "Sample App",
             r"C:\Fixture\Sample.exe",
         );
-        // Pass an empty folder list as a stale caller would during alias editing.
         session.save(2, Some((item, true, "smp".to_owned())), &[])?;
         let state = prefs(&session.engine)?;
         assert_eq!(state.excluded_folders, vec![folder.to_owned()]);
@@ -622,19 +620,7 @@ fn launch(engine: &Engine, item: &Item, action: Action, confirmed: bool) -> (boo
         return (false, false);
     }
     match action {
-        Action::Elevate if flags & 4 != 0 => {
-            let Ok(length) = u32::try_from(item.target.len()) else {
-                return (false, false);
-            };
-            let mut cancelled = 0;
-            let status = vnotch_rust::vn_launcher_elevate(
-                item.target.as_ptr(),
-                length,
-                item.kind as i32,
-                &raw mut cancelled,
-            );
-            (status == 0 && cancelled == 0, cancelled != 0)
-        }
+        Action::Elevate if flags & 4 != 0 => vnotch_rust::launcher_elevate(&item.target, item.kind),
         Action::Open => (
             engine.execute_target_path(&item.target, false).is_ok(),
             false,

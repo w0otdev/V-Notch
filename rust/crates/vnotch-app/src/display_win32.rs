@@ -1,13 +1,13 @@
-//! Display popup input and layered surface. The UI thread never waits for DDC/CI.
-use super::tray_win32;
-use super::{Frame, HIT_AREA, NotchView, Preview, Result, Surface, power_win32 as panel};
+use super::clipboard_win32;
+use super::keyboard_win32;
+use super::{Frame, HIT_AREA, NotchView, Result, StatusMenus, Surface, power_win32 as panel};
 use crate::display::{Action, Menu, slider_drag};
 use crate::display_view::{View, WIDTH};
 use crate::display_worker::{Command, Reply, Worker};
 use crate::media::report;
 use crate::menu_motion::{StatusMenuHandoff, StatusMenuMorph, in_menu_surface};
 use crate::power_view::{LEFT, TOP};
-use crate::tray::{Modifiers, TextMove};
+use crate::text_field::{Modifiers, TextMove};
 use vnotch_core::audio::InteractionCue;
 use vnotch_core::foundation::math::{MenuSurfaceMotionState, step_menu_surface};
 use vnotch_core::platform::round_to_i32_ties_even as round;
@@ -223,6 +223,100 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn close(
+        &mut self,
+        layer: &mut super::desktop_layer::Layer,
+        clicks: &mut super::visibility::Clicks,
+        tooltip: &mut super::Tooltip,
+    ) {
+        if let Some(popup) = self.popup.take() {
+            tooltip.hide_target(BRIGHTNESS_TOOLTIP);
+            if popup.closing.is_none() {
+                layer.defer_topmost(std::time::Instant::now());
+                if let Some(worker) = &self.worker {
+                    worker.close();
+                }
+            }
+            clicks.popup = None;
+        }
+    }
+
+    pub(super) fn begin_close(
+        &mut self,
+        now: f64,
+        instant: bool,
+        layer: &mut super::desktop_layer::Layer,
+    ) -> bool {
+        if instant || self.popup.as_ref().is_none_or(|p| p.last_bounds.is_none()) {
+            return false;
+        }
+        if let Some(popup) = &mut self.popup
+            && popup.closing.is_none()
+        {
+            layer.defer_topmost(std::time::Instant::now());
+            // SAFETY: Only release capture owned by this popup on its UI thread.
+            unsafe {
+                if GetCapture() == popup.hwnd {
+                    ReleaseCapture();
+                }
+            }
+            popup.pressed = None;
+            popup.view.set_pressed(None);
+            if let Some(worker) = &self.worker {
+                worker.close();
+            }
+            popup.closing = Some(panel::CloseFade::start(popup.pose, now));
+        }
+        true
+    }
+
+    fn step_view(
+        &mut self,
+        (now, reduced): (f64, bool),
+        locale: &vnotch_core::i18n::LocaleService,
+        accent: &str,
+    ) -> Result<Option<f64>> {
+        let Some(popup) = &mut self.popup else {
+            return Ok(None);
+        };
+        popup.set_flag(DISP_REDUCED, reduced);
+        let active = !popup.flag(DISP_SETTLED) || popup.morph.moving() || popup.caret_blinking();
+        let dt = if active {
+            (now - popup.last) / 1000.0
+        } else {
+            0.0
+        };
+        popup.last = now;
+        let blink = popup
+            .view
+            .caret_blink_due(dt, (popup.caret_blinking(), reduced));
+        let dirty = popup.flag(DISP_DIRTY) || popup.view.moving() || blink;
+        popup.set_flag(DISP_DIRTY, dirty);
+        popup.view.advance_with_reduced(dt, reduced);
+        popup.view.set_morphing(popup.morph.moving());
+        if popup.flag(DISP_DIRTY) {
+            popup.view.draw(&popup.menu, locale, accent)?;
+        }
+        Ok(Some(dt))
+    }
+
+    fn drain_updates(&mut self) -> (bool, bool) {
+        let Some(worker) = &self.worker else {
+            return (false, false);
+        };
+        let replies = worker.drain();
+        let Some(popup) = self.popup.as_mut().filter(|p| p.closing.is_none()) else {
+            return (false, false);
+        };
+        let changed = !replies.is_empty();
+        for reply in replies {
+            if popup.receive(reply) {
+                return (changed, true);
+            }
+        }
+        (changed, false)
+    }
+
     pub(super) fn owns(&self, hwnd: HWND) -> bool {
         self.popup.as_ref().is_some_and(|p| p.hwnd == hwnd)
     }
@@ -303,7 +397,7 @@ pub(super) struct Popup {
 impl Drop for Popup {
     fn drop(&mut self) {
         if !self.hwnd.is_null() {
-            // SAFETY: The popup and its owner are both created on this thread.
+            // SAFETY: The owning UI thread tears down its popup while its window state is still live.
             unsafe {
                 if IsWindow(self.hwnd) != 0 {
                     DestroyWindow(self.hwnd);
@@ -314,6 +408,75 @@ impl Drop for Popup {
 }
 
 impl Popup {
+    fn show_surface(
+        &mut self,
+        (frame, offset, scale): (&Frame, f64, f64),
+        current: &mut Option<RECT>,
+        (work, changed): (RECT, bool),
+    ) -> Result<()> {
+        let target = (WIDTH, self.view.height);
+        self.morph.retarget_size(target);
+        let mut pose = self.pose;
+        let (dx, dy) = self.morph.offset();
+        pose.x += dx;
+        pose.y += dy;
+        let mut pos = display_pos(frame, offset, pose, scale);
+        let bounds = panel::fit_panel(
+            &mut pos,
+            work,
+            (pose.scale_x * scale, pose.scale_y * scale),
+            self.morph.current_size(target),
+        );
+        if !changed && current.is_some_and(|b| b.left == bounds.left && b.top == bounds.top) {
+            return Ok(());
+        }
+        self.last_bounds = Some(bounds);
+        *current = Some(bounds);
+        self.upload_surface((pos, target), (pose, scale), changed)
+    }
+
+    fn upload_surface(
+        &mut self,
+        (pos, target): (POINT, (f64, f64)),
+        (pose, scale): (MenuSurfaceMotionState, f64),
+        changed: bool,
+    ) -> Result<()> {
+        let composed = self.morph.compose(&self.view.image, target, scale);
+        let source = composed.unwrap_or(&self.view.image);
+        let first = changed && panel::upload(&mut self.surface, source, pose, scale)?;
+        self.set_flag(DISP_DIRTY, false);
+        let surface = self.surface.as_ref().ok_or("Missing Display surface")?;
+        surface.show_at(self.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
+        if first {
+            panel::show(self.hwnd);
+            self.outgoing = None;
+        }
+        Ok(())
+    }
+
+    fn seed_handoff(
+        &mut self,
+        (frame, scale): (&Frame, f64),
+        (reduced, blur): (bool, bool),
+        (offset, (work, now)): (f64, (RECT, f64)),
+    ) -> bool {
+        let Some(handoff) = self.handoff.take() else {
+            return false;
+        };
+        let mut target = display_pos(frame, offset, panel::initial_motion(true), scale);
+        let rect = panel::fit_panel(&mut target, work, (scale, scale), (WIDTH, self.view.height));
+        let ctx = panel::switch_context(rect, (scale, now), (blur, reduced));
+        self.morph.start(&handoff, ctx);
+        self.pose = if reduced {
+            panel::initial_motion(true)
+        } else {
+            handoff.pose
+        };
+        self.last = now;
+        self.set_flag(DISP_SETTLED, reduced);
+        true
+    }
+
     fn new(
         hwnd: HWND,
         view: View,
@@ -622,7 +785,7 @@ impl Popup {
         match key {
             VK_A => field.select_all(text, self.last),
             VK_C | VK_X if !field.selection(text).is_empty() => {
-                match tray_win32::copy_text(self.hwnd, field.selected_text(text)) {
+                match clipboard_win32::copy_text(self.hwnd, field.selected_text(text)) {
                     Ok(()) if key == VK_X => {
                         let _ = field.cut(text, self.last);
                         self.menu.error = None;
@@ -631,7 +794,7 @@ impl Popup {
                     Err(error) => report(format_args!("Display time copy: {error}")),
                 }
             }
-            VK_V => match tray_win32::paste(self.hwnd) {
+            VK_V => match clipboard_win32::paste(self.hwnd) {
                 Ok(value) => {
                     let value = value.trim();
                     if !value.is_empty()
@@ -826,74 +989,63 @@ fn display_pos(frame: &Frame, offset: f64, pose: MenuSurfaceMotionState, scale: 
     }
 }
 
-impl Preview {
-    pub(super) fn close_display(&mut self) {
-        if let Some(popup) = self.display.popup.take() {
-            self.hide_brightness_tooltip();
-            if popup.closing.is_none() {
-                self.desktop_layer.defer_topmost(std::time::Instant::now());
-                if let Some(worker) = &self.display.worker {
-                    worker.close();
-                }
-            }
-            self.clicks.popup = None;
-        }
+impl Session {
+    fn present_menu(
+        &mut self,
+        panel::MenuFrame {
+            frame,
+            offset,
+            now,
+            reduced,
+            center,
+            scale,
+            settings,
+            locale,
+        }: panel::MenuFrame<'_>,
+        bounds: &mut Option<RECT>,
+    ) -> Result<()> {
+        let work = panel::work_area(center)?;
+        let Some(dt) = self.step_view((now, reduced), locale, &settings.accent_color)? else {
+            return Ok(());
+        };
+        let Some(popup) = &mut self.popup else {
+            return Ok(());
+        };
+        let seeded = popup.seed_handoff(
+            (frame, scale),
+            (reduced, settings.enable_blur_effects),
+            (offset, (work, now)),
+        );
+        let changed =
+            popup.flag(DISP_DIRTY) || !popup.flag(DISP_SETTLED) || seeded || popup.morph.moving();
+        let step_dt = if seeded { 0.0 } else { dt };
+        let settled = step_menu_surface(&mut popup.pose, step_dt / 1.75, reduced)
+            && popup.morph.advance(step_dt, reduced)
+            && !popup.view.moving();
+        popup.set_flag(DISP_SETTLED, settled);
+        popup.show_surface((frame, offset, scale), bounds, (work, changed))
     }
+}
 
-    pub(super) fn dismiss_display(&mut self, now: f64) {
-        if self.display.open() {
-            self.hide_brightness_tooltip();
-            self.status_menu_closed(now);
-        }
-        if self.probe
-            || self.reduced_motion
-            || self
-                .display
-                .popup
-                .as_ref()
-                .is_none_or(|p| p.last_bounds.is_none())
-        {
-            self.close_display();
-            return;
-        }
-        if let Some(popup) = &mut self.display.popup
-            && popup.closing.is_none()
-        {
-            self.desktop_layer.defer_topmost(std::time::Instant::now());
-            // SAFETY: Only release capture owned by this popup on its UI thread.
-            unsafe {
-                if GetCapture() == popup.hwnd {
-                    ReleaseCapture();
-                }
-            }
-            popup.pressed = None;
-            popup.view.set_pressed(None);
-            if let Some(worker) = &self.display.worker {
-                worker.close();
-            }
-            popup.closing = Some(panel::CloseFade::start(popup.pose, now));
-        }
-        self.clicks.popup = None;
-    }
-
+impl StatusMenus<'_> {
     pub(super) fn toggle_display(&mut self, now: f64) -> Result<()> {
-        if self.display.open() {
-            self.dismiss_display(now);
+        if self.status.display.open() {
+            panel::StatusMenu::Display.dismiss(self, now);
             return Ok(());
         }
-        let (handoff, outgoing) = self.begin_status_switch(3);
+        let (handoff, outgoing) = panel::StatusMenu::Display.begin_switch(self);
         let mut view = View::new(self.surface.renderer.dpi)?;
         view.set_reduced(self.reduced_motion);
-        let menu = self.display.build_menu(self.hwnd, self.probe)?;
+        let menu = self.status.display.build_menu(self.hwnd, self.probe)?;
         let hwnd = panel::create(
             self.hwnd,
-            self.monitor_center,
+            self.center,
             w!("VNotchNativeDisplay"),
             w!("V-Notch Display"),
         )?;
         super::apply_visibility(hwnd, self.view.settings.invisible_mode);
         let (pose, pending) = panel::opening_handoff(handoff, self.reduced_motion);
-        self.display.popup = Some(Popup::new(
+        self.status.display.popup = Some(Popup::new(
             hwnd,
             view,
             menu,
@@ -903,7 +1055,7 @@ impl Preview {
     }
 
     fn open_display_settings(&mut self, colors: bool, now: f64) {
-        self.dismiss_display(now);
+        panel::StatusMenu::Display.dismiss(self, now);
         if self.probe {
             return;
         }
@@ -932,89 +1084,57 @@ impl Preview {
     }
 
     pub(super) fn refresh_display(&mut self, now: f64) -> bool {
-        let Some(worker) = &self.display.worker else {
-            return false;
-        };
-        let replies = worker.drain();
-        let Some(popup) = self.display.popup.as_mut().filter(|p| p.closing.is_none()) else {
-            return false;
-        };
-        let changed = !replies.is_empty();
-        for reply in replies {
-            if popup.receive(reply) {
-                self.open_display_settings(true, now);
-                break;
-            }
+        let (changed, open_settings) = self.status.display.drain_updates();
+        if open_settings {
+            self.open_display_settings(true, now);
         }
         changed
     }
 
-    fn paint_display_closing(&mut self, now: f64) -> Result<bool> {
-        let Some(popup) = &mut self.display.popup else {
-            return Ok(false);
-        };
-        let Some(fade) = popup.closing else {
-            return Ok(false);
-        };
-        if fade.step(&mut popup.pose, now) {
-            self.close_display();
-            return Ok(true);
-        }
-        if let Some(bounds) = popup.last_bounds {
-            panel::paint_closing(
-                popup.hwnd,
-                &mut popup.surface,
-                popup.morph.presented(&popup.view.image),
-                (bounds, popup.pose, self.surface.scale),
-            )?;
-        } else {
-            self.close_display();
-        }
-        Ok(true)
-    }
-
     pub(super) fn paint_display(&mut self, frame: &Frame, now: f64) -> Result<()> {
-        if self.paint_display_closing(now)? || self.display.popup.is_none() {
-            return Ok(());
-        }
-        let offsets = crate::settings_editor::control_offsets(&self.view.settings);
-        let Some(offset) = frame.battery.offset(&offsets, 3) else {
-            self.close_display();
+        let Some(popup) = &mut self.status.display.popup else {
             return Ok(());
         };
-        if self.view.target() == NotchView::Compact
-            || self.view.running()
-            || self.visibility.hidden()
-            || self.view.controls.dragging()
-        {
-            if self.visibility.hidden() || self.view.controls.dragging() {
-                self.close_display();
-            } else {
-                self.dismiss_display(now);
+        if let Some(fade) = popup.closing {
+            if fade.paint(
+                (&mut popup.pose, popup.last_bounds),
+                (popup.hwnd, &mut popup.surface),
+                ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
+            )? {
+                panel::StatusMenu::Display.close(self);
             }
             return Ok(());
         }
-        self.present_display(frame, offset, now)?;
+        let Some(offset) = panel::StatusMenu::Display.presentation_offset(self, frame, now) else {
+            return Ok(());
+        };
+        let context = self.surface.menu_frame(
+            (frame, offset, now),
+            self.center,
+            (&self.view.settings, self.reduced_motion),
+        );
+        self.status
+            .display
+            .present_menu(context, &mut self.clicks.popup)?;
         self.sync_brightness_tooltip(now);
         Ok(())
     }
 
-    fn hide_brightness_tooltip(&mut self) {
-        if self.panels.tooltip.target_id == BRIGHTNESS_TOOLTIP {
-            self.panels.tooltip.hide();
-        }
+    pub(super) fn hide_brightness_tooltip(&mut self) {
+        self.tooltip.hide_target(BRIGHTNESS_TOOLTIP);
     }
 
     fn sync_brightness_tooltip(&mut self, now: f64) {
         let mut point = POINT::default();
-        let hovered = self.display.popup.as_ref().is_some_and(|popup| {
+        let hovered = self.status.display.popup.as_ref().is_some_and(|popup| {
             popup.flag(DISP_MONITOR_FAILED)
                 && popup.flag(DISP_TRACK_LEAVE)
                 && popup.pressed.is_none()
                 // SAFETY: GetCursorPos synchronously writes a local screen point.
                 && unsafe { GetCursorPos(&raw mut point) } != 0
                 && panel::wheel_point(popup.last_bounds, point, self.surface.scale, popup.pose)
-                    .and_then(|pos| popup.view.hit(&popup.menu, pos)) == Some(Action::Brightness)
+                    .and_then(|pos| popup.view.hit(&popup.menu, pos))
+                    == Some(Action::Brightness)
         });
         if hovered && !self.probe {
             let text = self
@@ -1022,155 +1142,14 @@ impl Preview {
                 .renderer
                 .locale
                 .get("display.brightnessUnavailable");
-            self.panels
-                .tooltip
+            self.tooltip
                 .hover(Some((BRIGHTNESS_TOOLTIP, text, point)), now);
         } else {
             self.hide_brightness_tooltip();
         }
-        if self.panels.tooltip.deadline().is_some() {
-            self.schedule(now);
+        if self.tooltip.deadline().is_some() {
+            self.needs_schedule = true;
         }
-    }
-
-    fn step_display_view(&mut self, now: f64) -> Result<Option<f64>> {
-        let reduced = self.reduced_motion;
-        let Some(popup) = &mut self.display.popup else {
-            return Ok(None);
-        };
-        popup.set_flag(DISP_REDUCED, reduced);
-        let active = !popup.flag(DISP_SETTLED) || popup.morph.moving() || popup.caret_blinking();
-        let dt = if active {
-            (now - popup.last) / 1000.0
-        } else {
-            0.0
-        };
-        popup.last = now;
-        let blink = popup
-            .view
-            .caret_blink_due(dt, (popup.caret_blinking(), reduced));
-        let dirty = popup.flag(DISP_DIRTY) || popup.view.moving() || blink;
-        popup.set_flag(DISP_DIRTY, dirty);
-        popup.view.advance_with_reduced(dt, reduced);
-        popup.view.set_morphing(popup.morph.moving());
-        if popup.flag(DISP_DIRTY) {
-            let accent = &self.view.settings.accent_color;
-            popup
-                .view
-                .draw(&popup.menu, &self.surface.renderer.locale, accent)?;
-        }
-        Ok(Some(dt))
-    }
-
-    fn present_display(&mut self, frame: &Frame, offset: f64, now: f64) -> Result<()> {
-        let reduced = self.reduced_motion;
-        let work = panel::work_area(self.monitor_center)?;
-        let Some(dt) = self.step_display_view(now)? else {
-            return Ok(());
-        };
-        let seeded = self.seed_display_handoff(frame, offset, (work, now));
-        let Some(popup) = &mut self.display.popup else {
-            return Ok(());
-        };
-        let changed =
-            popup.flag(DISP_DIRTY) || !popup.flag(DISP_SETTLED) || seeded || popup.morph.moving();
-        let step_dt = if seeded { 0.0 } else { dt };
-        let settled = step_menu_surface(&mut popup.pose, step_dt / 1.75, reduced)
-            && popup.morph.advance(step_dt, reduced)
-            && !popup.view.moving();
-        popup.set_flag(DISP_SETTLED, settled);
-        self.show_display_surface(frame, offset, (work, changed))
-    }
-
-    fn seed_display_handoff(
-        &mut self,
-        frame: &Frame,
-        offset: f64,
-        (work, now): (RECT, f64),
-    ) -> bool {
-        let scale = self.surface.scale;
-        let reduced = self.reduced_motion;
-        let Some(popup) = &mut self.display.popup else {
-            return false;
-        };
-        let Some(handoff) = popup.handoff.take() else {
-            return false;
-        };
-        let mut target = display_pos(frame, offset, panel::initial_motion(true), scale);
-        let rect = panel::fit_panel(
-            &mut target,
-            work,
-            (scale, scale),
-            (WIDTH, popup.view.height),
-        );
-        let ctx = panel::switch_context(rect, (scale, now), self);
-        let Some(popup) = &mut self.display.popup else {
-            return false;
-        };
-        popup.morph.start(&handoff, ctx);
-        popup.pose = if reduced {
-            panel::initial_motion(true)
-        } else {
-            handoff.pose
-        };
-        popup.last = now;
-        popup.set_flag(DISP_SETTLED, reduced);
-        true
-    }
-
-    fn upload_display_surface(
-        popup: &mut Popup,
-        (pos, target): (POINT, (f64, f64)),
-        (pose, scale): (MenuSurfaceMotionState, f64),
-        changed: bool,
-    ) -> Result<()> {
-        let composed = popup.morph.compose(&popup.view.image, target, scale);
-        let source = composed.unwrap_or(&popup.view.image);
-        let first = changed && panel::upload(&mut popup.surface, source, pose, scale)?;
-        popup.set_flag(DISP_DIRTY, false);
-        let surface = popup.surface.as_ref().ok_or("Missing Display surface")?;
-        surface.show_at(popup.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
-        if first {
-            panel::show(popup.hwnd);
-            popup.outgoing = None;
-        }
-        Ok(())
-    }
-
-    fn show_display_surface(
-        &mut self,
-        frame: &Frame,
-        offset: f64,
-        (work, changed): (RECT, bool),
-    ) -> Result<()> {
-        let scale = self.surface.scale;
-        let Some(popup) = &mut self.display.popup else {
-            return Ok(());
-        };
-        let target = (WIDTH, popup.view.height);
-        popup.morph.retarget_size(target);
-        let mut pose = popup.pose;
-        let (dx, dy) = popup.morph.offset();
-        pose.x += dx;
-        pose.y += dy;
-        let mut pos = display_pos(frame, offset, pose, scale);
-        let bounds = panel::fit_panel(
-            &mut pos,
-            work,
-            (pose.scale_x * scale, pose.scale_y * scale),
-            popup.morph.current_size(target),
-        );
-        if !changed
-            && self
-                .clicks
-                .popup
-                .is_some_and(|b| b.left == bounds.left && b.top == bounds.top)
-        {
-            return Ok(());
-        }
-        popup.last_bounds = Some(bounds);
-        self.clicks.popup = Some(bounds);
-        Self::upload_display_surface(popup, (pos, target), (pose, scale), changed)
     }
 
     #[expect(
@@ -1178,12 +1157,12 @@ impl Preview {
         reason = "Unify keyboard, pointer and drag submissions on the owner thread"
     )]
     pub(super) fn display_event(&mut self, msg: &MSG, now: f64) -> Result<bool> {
-        let Some(popup) = &mut self.display.popup else {
+        let Some(popup) = &mut self.status.display.popup else {
             return Ok(false);
         };
         if popup.closing.is_some() {
             if !panel::is_status_input(msg.message) {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
             }
             return Ok(false);
         }
@@ -1195,7 +1174,7 @@ impl Preview {
         let previous = popup.menu.focus;
         match msg.message {
             WM_CLOSE => {
-                self.dismiss_display(now);
+                panel::StatusMenu::Display.dismiss(self, now);
                 return Ok(true);
             }
             WM_KEYDOWN => {
@@ -1204,10 +1183,10 @@ impl Preview {
                 let key = u16::try_from(msg.wParam)?;
                 match key {
                     VK_ESCAPE => {
-                        self.escape_status_menu(3, now);
+                        panel::StatusMenu::Display.escape(self, now);
                         return Ok(true);
                     }
-                    VK_A | VK_C | VK_V | VK_X if tray_win32::modifiers().control => {
+                    VK_A | VK_C | VK_V | VK_X if keyboard_win32::modifiers().control => {
                         popup.hour_shortcut(key);
                     }
                     VK_LEFT | VK_RIGHT | VK_HOME | VK_END
@@ -1245,7 +1224,7 @@ impl Preview {
                         request = popup.key(key);
                     }
                     _ => {
-                        self.dispatch(msg);
+                        super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
                         return Ok(false);
                     }
                 }
@@ -1275,7 +1254,7 @@ impl Preview {
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 popup.view.set_keyboard(false);
                 if msg.message == WM_MOUSEMOVE && !popup.flag(DISP_TRACK_LEAVE) {
-                    Self::track_window_leave(popup.hwnd)?;
+                    super::WindowInput::track_window_leave(popup.hwnd)?;
                     popup.set_flag(DISP_TRACK_LEAVE, true);
                 }
                 let dragging_slider =
@@ -1309,7 +1288,7 @@ impl Preview {
                 }
             }
             _ => {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
                 return Ok(false);
             }
         }
@@ -1332,7 +1311,7 @@ impl Preview {
         if !self.probe
             && let Some(edit) = command
         {
-            let result = match &self.display.worker {
+            let result = match &self.status.display.worker {
                 Some(worker) => worker.submit(edit),
                 None => Err(edit),
             };

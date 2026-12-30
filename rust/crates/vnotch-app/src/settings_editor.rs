@@ -1,17 +1,17 @@
-//! `SettingsWindow.Actions` and `TabOrdering`. Only successful writes advance the cancel baseline.
 use super::canvas::{Color, Rect};
 use super::settings::{Preferences, Saved};
 use super::settings_glass::{self, GlassField};
 use vnotch_core::ai_usage::{AiAccountUsage, AiUsageState};
 use vnotch_core::i18n::LocaleService;
 use vnotch_core::platform::nav_tabs::{
-    DEFAULT_NAV_TABS, SUPPORTED_NAV_TAB_KEYS, calculate_neighbor_offset,
-    calculate_target_slot_hysteresis, parse_unique_tokens, resolve_full_nav_tab_order,
+    SUPPORTED_NAV_TAB_KEYS, calculate_neighbor_offset, calculate_target_slot_hysteresis,
+    resolve_full_nav_tab_order,
 };
 use vnotch_core::platform::{SmoothScrollInput, round_to_i32_ties_even, smooth_scroll_step};
+use vnotch_core::settings::normalize;
+pub use vnotch_core::settings::normalize::{effective_gpu, restart_endpoint};
 use vnotch_core::settings::{
     NotchSettings, RestartCheckEndpoint, SettingsEditSession, check_requires_restart,
-    normalize_process_priority,
 };
 use vnotch_core::translation::{
     currency::SUPPORTED_CURRENCY_CODES,
@@ -23,6 +23,7 @@ use vnotch_rust::sys::m05::ai_usage::AiUsageCombinedSnapshot;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vnotch_core::platform::nav_tabs::DEFAULT_NAV_TABS;
 
     #[test]
     fn query_edits_target_the_pending_selection_until_debounce() {
@@ -146,7 +147,6 @@ mod tests {
         editor.wheel(-120, 400.0);
         assert!(editor.scrolling());
         assert!(editor.advance_scroll(1.0 / 60.0, 400.0));
-        // One wheel notch moves the target 144 DIPs with a 43.2 DIP impulse.
         assert!((editor.scroll - 40.0896).abs() < 1e-8);
         editor.wheel(-120, 400.0);
         for _ in 0..120 {
@@ -1168,7 +1168,7 @@ mod tests {
         assert!(editor.data.hide_camera);
         assert!(editor.data.visible_nav_tabs.contains("Media"));
         assert!(!editor.data.visible_nav_tabs.contains("Timer"));
-        let order = "Timer,Media,Secondary,AudioMixer,Camera,AiUsage";
+        let order = "Timer,Media,Secondary,AudioMixer,Camera,AiUsage,Notes";
         editor.external_order(&crate::settings::ChromeOrder::Tabs(order.into()));
         let controls = "battery,network,display,settings,bluetooth";
         editor.external_order(&crate::settings::ChromeOrder::Controls(controls.into()));
@@ -1406,7 +1406,6 @@ mod tests {
     }
 }
 
-// UI/AccentTheme.cs, in the same order as the radio buttons.
 pub const SWATCHES: [(&str, Color, Color); 9] = [
     ("default", [215, 217, 222], [228, 230, 235]),
     ("blue", [139, 168, 200], [174, 193, 216]),
@@ -2013,7 +2012,6 @@ pub struct Dropdown {
 }
 
 impl Dropdown {
-    // SettingsComboBoxStyles: 12 point line box + 10 DIP padding and 2 DIP margin on each side.
     pub const ROW: f64 = 38.32;
     pub const HEADER: f64 = 26.0;
     pub const VIEWPORT: f64 = 200.0;
@@ -2293,24 +2291,6 @@ pub struct Pending {
 impl Pending {
     pub fn restarts(&self) -> bool {
         self.after == PostSave::Restart
-    }
-}
-
-pub fn effective_gpu(data: &NotchSettings) -> i32 {
-    if data.notch_style.eq_ignore_ascii_case("liquidglass")
-        && data.liquid_glass.use_gpu_refraction
-        && data.liquid_glass.use_ultimate_gpu
-    {
-        2
-    } else {
-        data.gpu_preference
-    }
-}
-
-pub fn restart_endpoint(data: &NotchSettings) -> RestartCheckEndpoint<'static> {
-    RestartCheckEndpoint {
-        gpu_preference: effective_gpu(data),
-        process_priority: normalize_process_priority(&data.process_priority),
     }
 }
 
@@ -2651,7 +2631,6 @@ impl RowMotion {
             List::Subtitles => (48.0, 0.250),
             List::Tabs => (44.0, 0.200),
         };
-        // Reorder the actual on-screen origins so a second move starts mid-flight.
         let previous = previous.filter(|motion| motion.list == list);
         let mut offsets = Vec::with_capacity(count);
         let mut origin = 0.0;
@@ -2710,8 +2689,6 @@ pub enum QueryMove {
     End,
 }
 
-// Positions are UTF-8 boundaries in the text being edited, which can be ahead
-// of the query whose results are still on screen during the debounce.
 #[derive(Clone, Copy, Default)]
 struct TextCursor {
     caret: Option<usize>,
@@ -2974,6 +2951,206 @@ pub struct EditorInput {
     text_undo: TextUndo,
 }
 
+impl ModelPanel {
+    fn model_rows(&self) -> Vec<ModelRow> {
+        use crate::translation_models::LITE;
+        use vnotch_core::translation::policy::PromptKind;
+        let builtin = catalog().map(|profile| {
+            let specialist = profile.id == LITE.id || profile.prompt_kind != PromptKind::General;
+            (specialist, profile.minimum_ram_gib)
+        });
+        let custom = self.custom.values().map(|item| (item.prompt_kind != 0, 8));
+        let mut models: Vec<_> = builtin.chain(custom).enumerate().collect();
+        models.sort_by_key(|&(_, (specialist, ram))| (!specialist, ram));
+        let mut group = None;
+        let mut y = 0.0;
+        models
+            .into_iter()
+            .map(|(index, (specialist, _))| {
+                if group != Some(specialist) {
+                    group = Some(specialist);
+                    y += Dropdown::HEADER;
+                }
+                let top = y;
+                y += Dropdown::ROW;
+                ModelRow {
+                    index,
+                    specialist,
+                    top,
+                }
+            })
+            .collect()
+    }
+}
+
+impl Accounts {
+    fn clear_color_drafts(&mut self) {
+        self.usage_drafts = [None, None];
+        self.usage_invalid = [false; 2];
+    }
+
+    fn update_usage(&mut self, snapshot: Option<&AiUsageCombinedSnapshot>) -> bool {
+        let incoming = snapshot.map_or([None, None], |s| [s.codex.as_ref(), s.claude.as_ref()]);
+        let bridge_changed =
+            snapshot.is_some_and(|s| s.claude.is_some() && self.usage_bridge != s.claude_bridge);
+        if self.usage.each_ref().map(Option::as_ref) == incoming && !bridge_changed {
+            return false;
+        }
+        self.usage = incoming.map(Option::<&AiAccountUsage>::cloned);
+        if let Some(s) = snapshot
+            && s.claude.is_some()
+        {
+            self.usage_bridge = s.claude_bridge;
+        }
+        true
+    }
+}
+
+impl EditorInput {
+    fn choose_swatch(&mut self, data: &mut NotchSettings, row: usize, index: usize) {
+        if row == 0 {
+            SWATCHES[index].0.clone_into(&mut data.accent_color);
+            return;
+        }
+        let slot = usize::from(row == 2);
+        self.notch_drafts[slot] = None;
+        self.notch_invalid[slot] = false;
+        let [r, g, b] = if index == 0 && row == 1 {
+            [0; 3]
+        } else {
+            SWATCHES[index].1
+        };
+        let hex = format!("#{r:02X}{g:02X}{b:02X}");
+        if row == 1 {
+            data.notch_fill_color = hex;
+        } else {
+            data.notch_border_color = hex;
+        }
+    }
+
+    fn clear_query(&mut self) {
+        self.pending_query = None;
+        self.query.clear();
+    }
+
+    fn shift_scroll_target(&mut self, offset: &mut f64, delta: f64, maximum: f64) {
+        *offset = (*offset + delta).clamp(0.0, maximum);
+        if let Some(motion) = &mut self.scroll_motion {
+            motion.current_offset = *offset;
+            motion.target_offset = (motion.target_offset + delta).clamp(0.0, maximum);
+            motion.max_scroll = maximum;
+        }
+    }
+
+    fn wheel(&mut self, offset: f64, wheel: i16, maximum: f64) {
+        if wheel == 0 || maximum <= 0.0 || self.scroll_drag.is_some() {
+            return;
+        }
+        let motion = self.scroll_motion.get_or_insert(SmoothScrollInput {
+            current_offset: offset,
+            target_offset: offset,
+            velocity: 0.0,
+            max_scroll: maximum,
+            friction: 0.82,
+            min_velocity: 0.3,
+            dt_seconds: 0.0,
+        });
+        let delta = -f64::from(wheel) * 1.2;
+        motion.velocity += delta * 0.3;
+        motion.target_offset = (motion.target_offset + delta).clamp(0.0, maximum);
+    }
+
+    fn advance_scroll(&mut self, offset: &mut f64, elapsed: f64, maximum: f64) -> bool {
+        let Some(motion) = &mut self.scroll_motion else {
+            return false;
+        };
+        motion.current_offset = *offset;
+        motion.target_offset = motion.target_offset.min(maximum);
+        motion.max_scroll = maximum;
+        motion.dt_seconds = elapsed;
+        let step = smooth_scroll_step(*motion);
+        let moved = (step.next_offset - *offset).abs() > f64::EPSILON;
+        *offset = step.next_offset;
+        motion.velocity = step.next_velocity;
+        if step.settled {
+            self.scroll_motion = None;
+        }
+        moved
+    }
+
+    fn start_scroll(&mut self, offset: f64, y: f64, ratio: f64) {
+        self.scroll_motion = None;
+        self.scroll_drag = Some((y, offset, ratio));
+    }
+
+    fn drag_scroll(&mut self, offset: &mut f64, y: f64, maximum: f64) {
+        if let Some((start, scroll, ratio)) = self.scroll_drag {
+            *offset = (scroll + (y - start) * ratio).clamp(0.0, maximum);
+        }
+    }
+
+    fn query_caret(&self) -> usize {
+        self.query_cursor.caret(self.search_input())
+    }
+
+    fn query_range(&self) -> std::ops::Range<usize> {
+        self.query_cursor.range(self.search_input())
+    }
+
+    fn selected_query(&self) -> &str {
+        &self.search_input()[self.query_range()]
+    }
+
+    fn reset_query_cursor(&mut self) {
+        self.query_cursor = TextCursor::default();
+    }
+
+    fn place_query(&mut self, position: usize, extend: bool) {
+        self.query_cursor = self
+            .query_cursor
+            .placed(self.search_input(), position, extend);
+    }
+
+    fn move_query(&mut self, direction: QueryMove, (word, extend): (bool, bool)) {
+        self.query_cursor = self
+            .query_cursor
+            .moved(self.search_input(), direction, (word, extend));
+    }
+
+    fn delete_query(&mut self, word: bool) -> bool {
+        if self.selected_query().is_empty() {
+            self.move_query(QueryMove::Right, (word, true));
+        }
+        if self.selected_query().is_empty() {
+            return false;
+        }
+        self.type_search("\u{8}");
+        true
+    }
+
+    fn search_input(&self) -> &str {
+        self.pending_query.as_deref().unwrap_or(&self.query)
+    }
+
+    fn type_search(&mut self, text: &str) {
+        let before = self.search_input().to_owned();
+        let cursor = self.query_cursor;
+        if text != "\u{1}" {
+            self.text_undo.record(UndoTarget::Search, &before, cursor);
+        }
+        let pending = self.pending_query.get_or_insert_with(|| self.query.clone());
+        self.query_cursor.edit(pending, text, None);
+    }
+
+    fn select_query_word(&mut self, position: usize) {
+        self.query_cursor = TextCursor::select_word(self.search_input(), position);
+    }
+
+    fn select_query_all(&mut self) {
+        self.query_cursor = TextCursor::select_all();
+    }
+}
+
 pub struct Editor {
     pub rows: Option<RowMotion>,
     pub priority_drag: Option<PriorityDrag>,
@@ -2999,6 +3176,25 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn saving(&self) -> bool {
+        self.input.pending.is_some()
+    }
+
+    pub fn poll_save(
+        &mut self,
+    ) -> Option<(
+        Pending,
+        std::result::Result<crate::settings::Outcome, crossbeam_channel::TryRecvError>,
+    )> {
+        let pending = self.input.pending.take()?;
+        let result = pending.result.try_recv();
+        if matches!(result, Err(crossbeam_channel::TryRecvError::Empty)) {
+            self.input.pending = Some(pending);
+            return None;
+        }
+        Some((pending, result))
+    }
+
     pub fn new(data: &NotchSettings, section: Section) -> Self {
         let mut draft = data.clone_clean();
         if draft.notch_style.eq_ignore_ascii_case("liquidglass") {
@@ -3178,13 +3374,26 @@ impl Editor {
         (true, false)
     }
 
-    fn apply_list_reorder(&mut self, list: List, source: usize, target: usize) -> bool {
+    fn reorder_list(
+        &mut self,
+        list: List,
+        (source, target): (usize, usize),
+        animate: bool,
+    ) -> bool {
         let mut keys = order(&self.data, list);
         if source >= keys.len() || target >= keys.len() || source == target {
             return false;
         }
         let item = keys.remove(source);
         keys.insert(target, item);
+        if animate {
+            self.rows = Some(RowMotion::reorder(
+                self.rows.as_ref(),
+                list,
+                keys.len(),
+                (source, target),
+            ));
+        }
         let value = keys.join(",");
         match list {
             List::Tabs => self.data.nav_tab_order = value,
@@ -3195,7 +3404,7 @@ impl Editor {
             }
             List::Subtitles => self.data.subtitle_priority = value,
         }
-        self.session.preview(&self.data)
+        true
     }
 
     fn settle_offsets(drag: &PriorityDrag, reorder: bool) -> Vec<f64> {
@@ -3231,7 +3440,8 @@ impl Editor {
         } else if drag.list == List::Subtitles {
             (drag.initial, false)
         } else {
-            let changed = self.apply_list_reorder(drag.list, drag.initial, drag.target);
+            let changed = self.reorder_list(drag.list, (drag.initial, drag.target), false)
+                && self.session.preview(&self.data);
             (drag.target, changed)
         };
         self.rows = Some(RowMotion::settle(
@@ -3267,12 +3477,8 @@ impl Editor {
     }
 
     pub fn shift_scroll_target(&mut self, delta: f64, maximum: f64) {
-        self.scroll = (self.scroll + delta).clamp(0.0, maximum);
-        if let Some(motion) = &mut self.input.scroll_motion {
-            motion.current_offset = self.scroll;
-            motion.target_offset = (motion.target_offset + delta).clamp(0.0, maximum);
-            motion.max_scroll = maximum;
-        }
+        self.input
+            .shift_scroll_target(&mut self.scroll, delta, maximum);
     }
 
     pub fn stop_scroll(&mut self) {
@@ -3290,50 +3496,20 @@ impl Editor {
     }
 
     pub fn wheel(&mut self, wheel: i16, maximum: f64) {
-        if wheel == 0 || maximum <= 0.0 || self.input.scroll_drag.is_some() {
-            return;
-        }
-        let motion = self.input.scroll_motion.get_or_insert(SmoothScrollInput {
-            current_offset: self.scroll,
-            target_offset: self.scroll,
-            velocity: 0.0,
-            max_scroll: maximum,
-            friction: 0.82,
-            min_velocity: 0.3,
-            dt_seconds: 0.0,
-        });
-        let delta = -f64::from(wheel) * 1.2;
-        motion.velocity += delta * 0.3;
-        motion.target_offset = (motion.target_offset + delta).clamp(0.0, maximum);
+        self.input.wheel(self.scroll, wheel, maximum);
     }
 
     pub fn advance_scroll(&mut self, elapsed: f64, maximum: f64) -> bool {
-        let Some(motion) = &mut self.input.scroll_motion else {
-            return false;
-        };
-        motion.current_offset = self.scroll;
-        motion.target_offset = motion.target_offset.min(maximum);
-        motion.max_scroll = maximum;
-        motion.dt_seconds = elapsed;
-        let step = smooth_scroll_step(*motion);
-        let moved = (step.next_offset - self.scroll).abs() > f64::EPSILON;
-        self.scroll = step.next_offset;
-        motion.velocity = step.next_velocity;
-        if step.settled {
-            self.input.scroll_motion = None;
-        }
-        moved
+        self.input
+            .advance_scroll(&mut self.scroll, elapsed, maximum)
     }
 
     pub fn start_scroll(&mut self, y: f64, ratio: f64) {
-        self.input.scroll_motion = None;
-        self.input.scroll_drag = Some((y, self.scroll, ratio));
+        self.input.start_scroll(self.scroll, y, ratio);
     }
 
     pub fn drag_scroll(&mut self, y: f64, maximum: f64) {
-        if let Some((start, scroll, ratio)) = self.input.scroll_drag {
-            self.scroll = (scroll + (y - start) * ratio).clamp(0.0, maximum);
-        }
+        self.input.drag_scroll(&mut self.scroll, y, maximum);
     }
 
     pub fn update_batteries(&mut self, devices: Vec<vnotch_core::power::BluetoothBatteryDevice>) {
@@ -3341,7 +3517,6 @@ impl Editor {
         if let Some(popup) = &mut self.input.dropdown
             && popup.kind == Choice::Battery
         {
-            // Refresh may complete after keyboard navigation has already started.
             let highlight = self
                 .devices
                 .battery_ids(selected)
@@ -3368,39 +3543,8 @@ impl Editor {
         }
     }
 
-    // Keep catalogue IDs stable while keyboard focus follows the grouped WPF list.
     pub(crate) fn model_rows(&self) -> Vec<ModelRow> {
-        use crate::translation_models::LITE;
-        use vnotch_core::translation::policy::PromptKind;
-        let builtin = catalog().map(|profile| {
-            let specialist = profile.id == LITE.id || profile.prompt_kind != PromptKind::General;
-            (specialist, profile.minimum_ram_gib)
-        });
-        let custom = self
-            .model
-            .custom
-            .values()
-            .map(|item| (item.prompt_kind != 0, 8));
-        let mut models: Vec<_> = builtin.chain(custom).enumerate().collect();
-        models.sort_by_key(|&(_, (specialist, ram))| (!specialist, ram));
-        let mut group = None;
-        let mut y = 0.0;
-        models
-            .into_iter()
-            .map(|(index, (specialist, _))| {
-                if group != Some(specialist) {
-                    group = Some(specialist);
-                    y += Dropdown::HEADER;
-                }
-                let top = y;
-                y += Dropdown::ROW;
-                ModelRow {
-                    index,
-                    specialist,
-                    top,
-                }
-            })
-            .collect()
+        self.model.model_rows()
     }
 
     fn open_dropdown(&mut self, kind: Choice) {
@@ -3494,19 +3638,7 @@ impl Editor {
     }
 
     pub fn update_usage(&mut self, snapshot: Option<&AiUsageCombinedSnapshot>) -> bool {
-        let incoming = snapshot.map_or([None, None], |s| [s.codex.as_ref(), s.claude.as_ref()]);
-        let bridge_changed = snapshot
-            .is_some_and(|s| s.claude.is_some() && self.accounts.usage_bridge != s.claude_bridge);
-        if self.accounts.usage.each_ref().map(Option::as_ref) == incoming && !bridge_changed {
-            return false;
-        }
-        self.accounts.usage = incoming.map(Option::<&AiAccountUsage>::cloned);
-        if let Some(s) = snapshot
-            && s.claude.is_some()
-        {
-            self.accounts.usage_bridge = s.claude_bridge;
-        }
-        true
+        self.accounts.update_usage(snapshot)
     }
 
     fn format_usage_account_status(
@@ -3634,7 +3766,6 @@ impl Editor {
     }
 
     pub fn commit_canvas(&mut self) {
-        // An owner-side reorder may have updated the baseline while the write was pending.
         let baseline = self.canvas_baseline();
         self.session.commit(&baseline);
     }
@@ -3692,7 +3823,6 @@ impl Editor {
                 "settings.performance.preset.statusApplied"
             },
         );
-        // A drag in the owner can finish after this request entered the settings queue.
         snapshot.nav_tab_order.clone_from(&self.data.nav_tab_order);
         snapshot
             .control_center_order
@@ -3733,7 +3863,6 @@ impl Editor {
             self.session.commit_cpp26_notice_seen();
             self.data.has_seen_cpp26_notice = true;
         } else {
-            // Applying a preset replaces the whole draft outside the normal preview path.
             self.session.reset(&self.data);
         }
     }
@@ -3948,34 +4077,19 @@ impl Editor {
     }
 
     pub fn search_input(&self) -> &str {
-        self.input
-            .pending_query
-            .as_deref()
-            .unwrap_or(&self.input.query)
+        self.input.search_input()
     }
 
-    // Preserve the displayed query and its scroll position until the debounce expires.
     pub fn type_search(&mut self, text: &str) {
-        let before = self.search_input().to_owned();
-        let cursor = self.input.query_cursor;
-        if text != "\u{1}" {
-            self.input
-                .text_undo
-                .record(UndoTarget::Search, &before, cursor);
-        }
-        let pending = self
-            .input
-            .pending_query
-            .get_or_insert_with(|| self.input.query.clone());
-        self.input.query_cursor.edit(pending, text, None);
+        self.input.type_search(text);
     }
 
     pub fn select_query_word(&mut self, position: usize) {
-        self.input.query_cursor = TextCursor::select_word(self.search_input(), position);
+        self.input.select_query_word(position);
     }
 
     pub fn select_query_all(&mut self) {
-        self.input.query_cursor = TextCursor::select_all();
+        self.input.select_query_all();
     }
 
     pub fn select_entry_word(&mut self, position: usize) {
@@ -4098,33 +4212,27 @@ impl Editor {
     }
 
     pub fn query_caret(&self) -> usize {
-        self.input.query_cursor.caret(self.search_input())
+        self.input.query_caret()
     }
 
     pub fn query_range(&self) -> std::ops::Range<usize> {
-        self.input.query_cursor.range(self.search_input())
+        self.input.query_range()
     }
 
     pub fn selected_query(&self) -> &str {
-        &self.search_input()[self.query_range()]
+        self.input.selected_query()
     }
 
     pub fn reset_query_cursor(&mut self) {
-        self.input.query_cursor = TextCursor::default();
+        self.input.reset_query_cursor();
     }
 
     pub fn place_query(&mut self, position: usize, extend: bool) {
-        self.input.query_cursor =
-            self.input
-                .query_cursor
-                .placed(self.search_input(), position, extend);
+        self.input.place_query(position, extend);
     }
 
     pub fn move_query(&mut self, direction: QueryMove, (word, extend): (bool, bool)) {
-        self.input.query_cursor =
-            self.input
-                .query_cursor
-                .moved(self.search_input(), direction, (word, extend));
+        self.input.move_query(direction, (word, extend));
     }
 
     fn focused_text(&self) -> &str {
@@ -4163,15 +4271,18 @@ impl Editor {
                 .moved(self.focused_text(), direction, (word, extend));
     }
 
+    pub fn delete_entry(&mut self, direction: QueryMove, word: bool) -> Option<bool> {
+        if self.entry_range().is_empty() {
+            self.move_entry(direction, (word, true));
+        }
+        if self.entry_range().is_empty() {
+            return None;
+        }
+        Some(self.character('\u{8}'))
+    }
+
     pub fn delete_query(&mut self, word: bool) -> bool {
-        if self.selected_query().is_empty() {
-            self.move_query(QueryMove::Right, (word, true));
-        }
-        if self.selected_query().is_empty() {
-            return false;
-        }
-        self.type_search("\u{8}");
-        true
+        self.input.delete_query(word)
     }
 
     pub fn insert_text(&mut self, text: &str) -> bool {
@@ -4317,11 +4428,7 @@ impl Editor {
         self.apply_action(action, fraction) || changed
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Normalize all edits through the same settings session"
-    )]
-    fn apply_action(&mut self, action: Action, fraction: f64) -> bool {
+    fn prepare_action(&mut self, action: Action) -> bool {
         self.input.search = false;
         self.reset_query_cursor();
         self.input.entry_cursor = TextCursor::default();
@@ -4347,207 +4454,152 @@ impl Editor {
                 self.reset_scroll();
             }
         }
-        let data = &mut self.data;
-        let before = restart_endpoint(data);
+        true
+    }
+
+    fn reset_editor(&mut self) {
+        self.youtube_visible = false;
+        self.eye_elapsed = 0.300;
+        self.notices.hotkey_error = None;
+        self.notices.profile_status = None;
+        self.notices.transfer_status = None;
+        self.input.notch_drafts = [None, None];
+        self.input.notch_invalid = [false; 2];
+        self.accounts.clear_color_drafts();
+        self.provider = 0;
+        normalize::reset_editor_settings(&mut self.data);
+    }
+
+    fn edit_control(&mut self, action: Action) -> bool {
         match action {
-            Action::Choose(field, value) => *field(data) = value,
-            Action::AutoCodex => data.codex_usage_executable.clear(),
-            Action::ResetUsage => {
-                self.accounts.usage_drafts = [None, None];
-                self.accounts.usage_invalid = [false; 2];
-                let defaults = NotchSettings::default();
-                data.ai_usage_show_codex = defaults.ai_usage_show_codex;
-                data.ai_usage_show_claude = defaults.ai_usage_show_claude;
-                data.ai_usage_claude_first = defaults.ai_usage_claude_first;
-                data.ai_usage_compact = defaults.ai_usage_compact;
-                data.ai_usage_show_used_percent = defaults.ai_usage_show_used_percent;
-                data.ai_usage_show_weekly = defaults.ai_usage_show_weekly;
-                data.ai_usage_show_resets = defaults.ai_usage_show_resets;
-                data.ai_usage_show_plan = defaults.ai_usage_show_plan;
-                data.ai_usage_show_logos = defaults.ai_usage_show_logos;
-                data.ai_usage_show_account = defaults.ai_usage_show_account;
-                data.ai_usage_status_colors = defaults.ai_usage_status_colors;
-                data.ai_usage_bar_height = defaults.ai_usage_bar_height;
-                data.ai_usage_motion_intensity = defaults.ai_usage_motion_intensity;
-                data.ai_usage_codex_color = defaults.ai_usage_codex_color;
-                data.ai_usage_claude_color = defaults.ai_usage_claude_color;
-            }
-            Action::RestartLater => {
-                self.notices.restart_visible = false;
-                return false;
-            }
-            Action::UltimateGpu if data.liquid_glass.use_gpu_refraction => {
-                data.liquid_glass.use_ultimate_gpu = !data.liquid_glass.use_ultimate_gpu;
-            }
-            Action::Canvas => {
-                let enabled = !(data.enable_spotify_canvas && data.allow_online_canvas);
-                data.enable_spotify_canvas = enabled;
-                data.allow_online_canvas = enabled;
-                data.spotify_canvas_consent_version = if enabled {
-                    vnotch_core::settings::SPOTIFY_CANVAS_CONSENT_VERSION
-                } else {
-                    0
-                };
-            }
-            Action::Select(kind, index) => {
-                if kind == Choice::Provider {
-                    self.input.text_undo.clear();
-                }
-                kind.apply(index, data, (&self.devices, &mut self.model));
-            }
-            Action::Page(section) => {
-                self.section = section;
-                self.input.pending_query = None;
-                self.input.query.clear();
-            }
-            Action::Search => self.input.search = true,
+            Action::RestartLater => self.notices.restart_visible = false,
             Action::ClearSearch => {
-                self.input.pending_query = None;
-                self.input.query.clear();
+                self.input.clear_query();
                 self.input.search = true;
-                return false;
+            }
+            Action::Priority(list, index) => {
+                if list == List::Lyrics && index < order(&self.data, list).len() {
+                    self.provider = index;
+                }
             }
             Action::Tuning => {
                 self.model.tuning = !self.model.tuning;
-                return false;
             }
             Action::Number(index) => {
-                if data.enable_live_translation
-                    && self.model.tuning
-                    && let Some(field) = TUNING.get(index)
-                {
-                    self.input.number = Some((index, (field.read)(data).to_string()));
-                    self.input.entry = Some(Entry::Number(index));
-                }
-                return false;
-            }
-            Action::FastTranslation if data.enable_live_translation => {
-                let cores = self.hardware.map_or_else(
-                    || std::thread::available_parallelism().map_or(1, usize::from),
-                    |(_, _, n)| n,
-                );
-                fast_translation(data, cores);
-            }
-            Action::ResetTuning if data.enable_live_translation => {
-                let defaults = NotchSettings::default();
-                for field in TUNING {
-                    *(field.write)(data) = (field.read)(&defaults);
-                }
+self.focus_tuning_number(index);
             }
             Action::Guide => {
                 self.model.guide = !self.model.guide;
-                return false;
             }
             Action::Focus(field) => {
                 self.input.entry = Some(field);
-                return false;
             }
             Action::Input(border) => {
                 self.input.entry = Some(Entry::NotchColor(border));
                 self.input.entry_cursor.anchor = Some(0);
-                return false;
             }
+
+            _ => return false,
+        }
+        true
+    }
+
+    fn focus_tuning_number(&mut self,index:usize) {
+                    if self.data.enable_live_translation
+                        && self.model.tuning
+                        && let Some(field) = TUNING.get(index)
+                    {
+                        self.input.number = Some((index, (field.read)(&self.data).to_string()));
+                        self.input.entry = Some(Entry::Number(index));
+                    }
+    
+    }
+
+    fn apply_action(&mut self, action: Action, fraction: f64) -> bool {
+        if !self.prepare_action(action) {
+            return false;
+        }
+        let before = restart_endpoint(&self.data);
+        if self.edit_control(action) {
+            return false;
+        }
+        if self.apply_choice(action) || self.apply_translation_preset(action){return self.preview_action(before);}
+        let data = &mut self.data;
+        match action {
+
+
             Action::Slider(slider) => slider.set(data, fraction),
-            Action::Swatch(0, index) => SWATCHES[index].0.clone_into(&mut data.accent_color),
-            Action::Swatch(row, index) => {
-                let slot = usize::from(row == 2);
-                self.input.notch_drafts[slot] = None;
-                self.input.notch_invalid[slot] = false;
-                let [r, g, b] = if index == 0 && row == 1 {
-                    [0; 3]
-                } else {
-                    SWATCHES[index].1
-                };
-                let hex = format!("#{r:02X}{g:02X}{b:02X}");
-                if row == 1 {
-                    data.notch_fill_color = hex;
-                } else {
-                    data.notch_border_color = hex;
+            Action::Swatch(row, index) => self.input.choose_swatch(data, row, index),
+            Action::Toggle(field) => normalize::toggle_setting(data, field),
+            Action::ResetTabs => normalize::reset_navigation(data),
+            Action::Tab(index) => {
+                if !normalize::toggle_navigation_tab(data, index) {
+                    return false;
                 }
-            }
-            Action::Toggle(field) => {
-                let was_ai_usage = data.enable_ai_usage_monitoring;
-                let flag = field(data);
-                *flag = !*flag;
-                if !was_ai_usage && data.enable_ai_usage_monitoring {
-                    data.visible_nav_tabs = vnotch_core::settings::append_csv_token_if_missing(
-                        &data.visible_nav_tabs,
-                        "AiUsage",
-                    );
-                }
-            }
-            Action::ResetTabs => {
-                DEFAULT_NAV_TABS.clone_into(&mut data.nav_tab_order);
-                DEFAULT_NAV_TABS.clone_into(&mut data.visible_nav_tabs);
-                data.hide_camera = false;
-            }
-            Action::Tab(4) => data.hide_camera = !data.hide_camera,
-            Action::Tab(index) if index > 0 && index < SUPPORTED_NAV_TAB_KEYS.len() => {
-                let key = SUPPORTED_NAV_TAB_KEYS[index];
-                let mut visible = parse_unique_tokens(&data.visible_nav_tabs);
-                if visible.iter().any(|s| s.eq_ignore_ascii_case(key)) {
-                    visible.retain(|s| !s.eq_ignore_ascii_case(key));
-                } else {
-                    visible.push(key);
-                }
-                data.visible_nav_tabs = visible.join(",");
-            }
-            Action::Priority(list, index) => {
-                if list == List::Lyrics && index < order(data, list).len() {
-                    self.provider = index;
-                }
-                return false;
             }
             Action::Move {
                 list,
                 source,
                 target,
             } => {
-                let mut keys = order(data, list);
-                if source >= keys.len() || target >= keys.len() || source == target {
+                if !self.reorder_list(list, (source, target), true) {
                     return false;
                 }
-                let item = keys.remove(source);
-                keys.insert(target, item);
-                self.rows = Some(RowMotion::reorder(
-                    self.rows.as_ref(),
-                    list,
-                    keys.len(),
-                    (source, target),
-                ));
-                let value = keys.join(",");
-                match list {
-                    List::Tabs => data.nav_tab_order = value,
-                    List::Controls => data.control_center_order = value,
-                    List::Lyrics => {
-                        data.lyrics_provider_priority = value;
-                        self.provider = target;
-                    }
-                    List::Subtitles => data.subtitle_priority = value,
-                }
             }
-            Action::Reset => {
-                self.youtube_visible = false;
-                self.eye_elapsed = 0.300;
-                self.notices.hotkey_error = None;
-                self.notices.profile_status = None;
-                self.notices.transfer_status = None;
-                self.input.notch_drafts = [None, None];
-                self.input.notch_invalid = [false; 2];
-                self.accounts.usage_drafts = [None, None];
-                self.accounts.usage_invalid = [false; 2];
-                self.provider = 0;
-                let seen = data.has_seen_cpp26_notice;
-                *data = NotchSettings {
-                    has_seen_cpp26_notice: seen,
-                    enable_spotify_canvas: false,
-                    allow_online_canvas: false,
-                    spotify_canvas_consent_version: 0,
-                    ..NotchSettings::default()
-                };
-            }
+            Action::Reset => self.reset_editor(),
             _ => return false,
         }
+        self.preview_action(before)
+    }
+
+    fn apply_translation_preset(&mut self,action:Action)->bool {
+    let data=&mut self.data;match action {
+                Action::FastTranslation if data.enable_live_translation => {
+                    let cores = self.hardware.map_or_else(
+                        || std::thread::available_parallelism().map_or(1, usize::from),
+                        |(_, _, n)| n,
+                    );
+                    fast_translation(data, cores);
+                }
+                Action::ResetTuning if data.enable_live_translation => {
+                    let defaults = NotchSettings::default();
+                    for field in TUNING {
+                        *(field.write)(data) = (field.read)(&defaults);
+                    }
+                }
+    _=>return false,}
+    true
+    }
+
+    fn apply_choice(&mut self,action:Action)->bool {
+    let data=&mut self.data;match action {
+                Action::Choose(field, value) => *field(data) = value,
+                Action::AutoCodex => data.codex_usage_executable.clear(),
+                Action::ResetUsage => {
+                    self.accounts.clear_color_drafts();
+                    normalize::reset_usage_display(data);
+                }
+                Action::UltimateGpu if data.liquid_glass.use_gpu_refraction => {
+                    data.liquid_glass.use_ultimate_gpu = !data.liquid_glass.use_ultimate_gpu;
+                }
+                Action::Canvas => normalize::toggle_canvas_consent(data),
+                Action::Select(kind, index) => {
+                    if kind == Choice::Provider {
+                        self.input.text_undo.clear();
+                    }
+                    kind.apply(index, data, (&self.devices, &mut self.model));
+                }
+                Action::Page(section) => {
+                    self.section = section;
+                    self.input.clear_query();
+                }
+                Action::Search => self.input.search = true,
+    _=>return false,}
+    true
+    }
+
+    fn preview_action(&mut self, before: RestartCheckEndpoint<'static>) -> bool {
+        let data = &mut self.data;
         data.apply_property_constraints();
         let after = restart_endpoint(data);
         if before != after {

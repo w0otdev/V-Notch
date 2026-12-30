@@ -28,9 +28,9 @@
     { "raw": "AiUsage,,AudioMixer,Secondary,Media,Camera,Timer", "expected": ["AiUsage", "AudioMixer", "Secondary", "Media", "Camera", "Timer"] }
   ],
   "resolveFullOrderCases": [
-    { "rawOrder": null, "expected": ["Media", "Secondary", "Timer", "AudioMixer", "Camera", "AiUsage"] },
-    { "rawOrder": "", "expected": ["Media", "Secondary", "Timer", "AudioMixer", "Camera", "AiUsage"] },
-    { "rawOrder": "Timer, media", "expected": ["Timer", "media", "Secondary", "AudioMixer", "Camera", "AiUsage"] },
-    { "rawOrder": "Custom,Timer,Timer", "expected": ["Custom", "Timer", "Media", "Secondary", "AudioMixer", "Camera", "AiUsage"] }
+    { "rawOrder": null, "expected": ["Media", "Secondary", "Timer", "AudioMixer", "Camera", "AiUsage", "Notes"] },
+    { "rawOrder": "", "expected": ["Media", "Secondary", "Timer", "AudioMixer", "Camera", "AiUsage", "Notes"] },
+    { "rawOrder": "Timer, media", "expected": ["Timer", "media", "Secondary", "AudioMixer", "Camera", "AiUsage", "Notes"] },
+    { "rawOrder": "Custom,Timer,Timer", "expected": ["Custom", "Timer", "Media", "Secondary", "AudioMixer", "Camera", "AiUsage", "Notes"] }
   ]
 }

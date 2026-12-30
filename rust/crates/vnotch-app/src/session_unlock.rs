@@ -1,26 +1,11 @@
-//! Windows session lock/unlock notifications and 3D padlock feedback overlay.
-
-use std::f64::consts::PI;
-use std::ptr::null_mut;
-
-use image::RgbaImage;
-use vnotch_core::platform::NotchView;
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, HWND};
-use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
-use windows_sys::core::w;
-
 use crate::canvas::pixel_bound;
 use crate::clock::Clip;
 use crate::motion::Frame;
 use crate::render::{WIDTH, byte};
+use image::RgbaImage;
+use std::f64::consts::PI;
+use vnotch_core::platform::NotchView;
 
-pub(super) const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
-pub(super) const WTS_SESSION_LOCK: usize = 7;
-pub(super) const WTS_SESSION_UNLOCK: usize = 8;
-
-const NOTIFY_FOR_THIS_SESSION: u32 = 0;
 const UNLOCK_DEBOUNCE_MS: f64 = 2000.0;
 const REVEAL_MS: f64 = 180.0;
 const CLOSED_HOLD_MS: f64 = 350.0;
@@ -32,79 +17,6 @@ const FADE_MS: f64 = 250.0;
 const TOTAL_MS: f64 = FADE_START_MS + FADE_MS;
 const ARC_STEPS: usize = 12;
 const SHACKLE_POINTS: usize = ARC_STEPS * 2 + 3;
-
-type WtsRegisterFn = unsafe extern "system" fn(HWND, u32) -> i32;
-type WtsUnregisterFn = unsafe extern "system" fn(HWND) -> i32;
-
-pub(super) struct Registration {
-    hwnd: HWND,
-    module: HMODULE,
-    unregister: WtsUnregisterFn,
-}
-
-impl Registration {
-    pub(super) fn register(hwnd: HWND) -> Option<Self> {
-        // SAFETY: Loads `wtsapi32.dll` strictly from System32 without CWD search.
-        let module =
-            unsafe { LoadLibraryExW(w!("wtsapi32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        if module.is_null() {
-            return None;
-        }
-        let Some((register_fn, unregister)) = resolve_wts_procs(module) else {
-            // SAFETY: `module` was loaded above and is freed on lookup failure.
-            let _ = unsafe { FreeLibrary(module) };
-            return None;
-        };
-        // SAFETY: `hwnd` is the live UI-thread main window and `register_fn` is from `wtsapi32.dll`.
-        if unsafe { register_fn(hwnd, NOTIFY_FOR_THIS_SESSION) } == 0 {
-            // SAFETY: `module` was loaded above and registration failed.
-            let _ = unsafe { FreeLibrary(module) };
-            return None;
-        }
-        Some(Self {
-            hwnd,
-            module,
-            unregister,
-        })
-    }
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        // SAFETY: Paired with `WTSRegisterSessionNotification` on the same UI thread;
-        // `module` stays loaded until after `unregister` returns.
-        unsafe {
-            let _ = (self.unregister)(self.hwnd);
-            let _ = FreeLibrary(self.module);
-        }
-    }
-}
-
-fn resolve_wts_procs(module: HMODULE) -> Option<(WtsRegisterFn, WtsUnregisterFn)> {
-    // SAFETY: `module` is a live `wtsapi32.dll` handle; symbol names are NUL-terminated ASCII.
-    let reg_sym = unsafe {
-        GetProcAddress(
-            module,
-            c"WTSRegisterSessionNotification".as_ptr().cast::<u8>(),
-        )
-    }?;
-    // SAFETY: `module` is a live `wtsapi32.dll` handle; symbol names are NUL-terminated ASCII.
-    let unreg_sym = unsafe {
-        GetProcAddress(
-            module,
-            c"WTSUnRegisterSessionNotification".as_ptr().cast::<u8>(),
-        )
-    }?;
-    // SAFETY: Both exports match the documented Win32 `wtsapi32.dll` stdcall signatures.
-    let register_fn = unsafe {
-        std::mem::transmute::<unsafe extern "system" fn() -> isize, WtsRegisterFn>(reg_sym)
-    };
-    // SAFETY: Both exports match the documented Win32 `wtsapi32.dll` stdcall signatures.
-    let unregister_fn = unsafe {
-        std::mem::transmute::<unsafe extern "system" fn() -> isize, WtsUnregisterFn>(unreg_sym)
-    };
-    Some((register_fn, unregister_fn))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Sample {
@@ -502,7 +414,7 @@ pub(super) fn padlock_sdf(icon_x: f64, icon_y: f64, points: &[(f64, f64)]) -> f6
     for pair in points.windows(2) {
         best_sq = best_sq.min(segment_distance_sq((icon_x, icon_y), pair[0], pair[1]));
     }
-    // Constant 2.0-unit round-cap stroke (radius 1.0) around the projected centerline.
+
     body.min(best_sq.sqrt() - 1.0)
 }
 

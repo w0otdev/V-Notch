@@ -1,5 +1,3 @@
-//! Compare the native presentation buffer with independently captured WPF frames.
-
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
@@ -14,8 +12,6 @@ use super::{Layout, Result};
 use std::time::Instant;
 use vnotch_core::platform::NotchView;
 
-/// Keep trace I/O out of the window's presentation path. Only the explicit
-/// benchmark mode collects timestamps and it runs in its own preview profile.
 pub struct PresentTrace {
     start: Instant,
     samples: Vec<(u128, NotchView, bool, bool, bool, bool)>,
@@ -449,11 +445,11 @@ mod tests {
                     (77.0, NotchView::Timer),
                     (129.0, NotchView::Camera),
                     (155.0, NotchView::AiUsage),
+                    (181.0, NotchView::Notes),
                     (51.0, NotchView::Secondary),
                     (25.0, NotchView::Media),
                 ] {
                     view.press((x, 14.0), now, 0)?;
-                    // Non-nav clicks inside the body stay ignored during page transitions.
                     view.press((103.0, 60.0), now + 20.0, 0)?;
                     assert_eq!(view.target(), target);
                     renderer.draw(&view.frame(now + 100.0), &time, &view)?;
@@ -554,8 +550,6 @@ mod tests {
     }
 }
 
-// Use the larger alpha as the weight of the union. Taking the worst channel
-// counts both shifted edges and missing text without diluting either with RGB zeros.
 pub(crate) fn measure(reference: &RgbaImage, native: &RgbaImage) -> Option<(f64, f64)> {
     if reference.dimensions() != native.dimensions() {
         return None;
@@ -589,7 +583,6 @@ fn pair_requested(path: &Path, requested: Option<&Path>) -> bool {
     requested == Some(path)
 }
 
-// Score every frame. Only allocate and encode the explicitly requested diagnostic PNG.
 fn save_pair(reference: &RgbaImage, actual: &RgbaImage, path: &Path) -> Result<()> {
     let request = std::env::var_os("VNOTCH_MAINVIEW_PAIR");
     if !pair_requested(path, request.as_deref().map(Path::new)) {
@@ -819,7 +812,6 @@ pub fn settings_dropdown(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-// Match ControlCenterDragTests.SettingsFixture, including its offline startup switches.
 fn settings_fixture(language: &str, entrance: bool) -> vnotch_core::settings::NotchSettings {
     vnotch_core::settings::NotchSettings {
         language: language.into(),
@@ -1040,7 +1032,6 @@ fn entrance_frames(
         if frame == 0 {
             view.draw(&editor)?;
         } else {
-            // A WPF clock with DesiredFrameRate uses whole 100 ns ticks at each boundary.
             let ticks = |index: u32| index * 10_000_000 / 60;
             let delta_ticks = ticks(frame) - ticks(frame - 1);
             view.advance_entrance(&editor, f64::from(delta_ticks) / 10_000_000.0)?;
@@ -1180,7 +1171,6 @@ fn page_turn_frames(
     let mut minimum = 100.0_f64;
     let mut largest_delta = 0.0_f64;
     let mut index = 0_u32;
-    // CaptureSettingsTransitions starts each phase on the preceding phase's last tick.
     for &(name, turn, last) in phases {
         let mut section_minimum = 100.0_f64;
         for frame in 0..=last {
@@ -1553,7 +1543,6 @@ fn taskbar_entrance(
         let elapsed = f64::from(frame) * 1000.0 / 60.0;
         let native = view.opening(&menu, (elapsed, elapsed), anchor)?;
         if frame == 0 {
-            // The alpha union is empty. Require identical dimensions and zero RGBA.
             if &expected != native || native.as_raw().iter().any(|&b| b != 0) {
                 return Err(format!("Visible taskbar menu at start of {name}").into());
             }
@@ -2332,8 +2321,6 @@ pub enum GlassSeries {
 impl GlassSeries {
     fn presets(self) -> Vec<(&'static str, vnotch_core::settings::LiquidGlassConfig)> {
         use super::settings_glass::{PRESETS, load_controls, select_preset};
-        // ReadGlassPresets takes one snapshot per selection before varying DPI.
-        // Re-selecting Custom after Clear would snap the initial edge bend again.
         let mut settings = vnotch_core::settings::NotchSettings::default();
         load_controls(&mut settings);
         let mut presets = Vec::with_capacity(PRESETS.len());
@@ -2401,8 +2388,6 @@ fn glass_presets(
     let mut view = MainView::new(layout)?;
     "liquidglass".clone_into(&mut view.settings.notch_style);
     let presets = series.presets();
-    // WPF keeps one window for each form factor. A subsequent reveal starts
-    // from the hidden chrome positions left by the preceding collapse.
     let mut minimum = 100.0_f64;
     for dpi in [96, 120, 144] {
         let mut comparison = GlassComparison {
@@ -2439,7 +2424,6 @@ impl GlassComparison {
         let plan = if self.series.animates() {
             Plan::new(frame, &config, placement)?
         } else {
-            // The stationary WPF fixtures supply a whole-pixel capture origin.
             let width =
                 vnotch_core::platform::round_to_i32_ties_even(frame.width * placement.scale);
             let y = if placement.island {
@@ -2511,7 +2495,6 @@ impl GlassComparison {
         let live = self
             .view
             .frame(offset + f64::from(scene % 37) * 1000.0 / 60.0);
-        // Hold the preceding submission while the layout clock advances.
         let previous = std::mem::replace(frame, live);
         if self.series == GlassSeries::Delayed && scene != 0 {
             self.request(&previous)
@@ -2526,7 +2509,6 @@ impl GlassComparison {
         source: &[u32],
         frame: &super::motion::Frame,
     ) -> Result<()> {
-        // When the springs settle the worker keeps the last presented plate.
         if let Some(plate) = self.pipeline.process(request, source)? {
             self.ui.set_glass(Some(plate));
         }
@@ -2631,7 +2613,6 @@ fn verify_glass_pointer(
     Ok(())
 }
 
-// Analytic inputs shared with MainViewFrameTests.GlassSample, independent of WPF output.
 fn glass_source((left, top, width, height): (i32, i32, i32, i32), scene: u32) -> Vec<u32> {
     let mut pixels = Vec::new();
     for y in top..top + height {
@@ -2844,7 +2825,6 @@ fn compare_frame(source: &Path, dest: &Path, actual: &RgbaImage) -> Result<(f64,
     let reference = crate::frame_batch::open(source)
         .map_err(|e| io::Error::other(format!("{}: {e}", source.display())))?
         .into_rgba8();
-    // The smaller original viewports are centered on the same physical pixel.
     let dpi = actual.width() * 96 / super::render::WIDTH;
     let valid = [(544, 192), (664, 416), (784, 416), (984, 312), (584, 368)]
         .iter()
@@ -3098,8 +3078,6 @@ impl Capture<'_> {
     }
 }
 
-// Match the input preferences of the WPF process without reading or modifying
-// the user's settings during offline comparison.
 fn reference_timer(directory: &Path) -> Result<Timer> {
     let mut timer = Timer::default();
     let text = fs::read_to_string(directory.join("noise.txt"))?;
@@ -3124,7 +3102,6 @@ fn reference_timer(directory: &Path) -> Result<Timer> {
     Ok(timer)
 }
 
-// Same public inputs as MainWindowAudioMixerTests.Snapshot(2).
 pub fn sample_mixer() -> vnotch_core::audio::mixer::AudioMixerSnapshot {
     use vnotch_core::audio::mixer::{AudioDeviceInfo, AudioMixerSnapshot, AudioSessionInfo};
     let device = |id: &str, name: &str| AudioDeviceInfo {
@@ -3297,8 +3274,6 @@ pub fn settings_glass(directory: &Path) -> Result<()> {
             ui.begin_entrance();
             ui.complete_entrance(true);
             ui.advance_shadow(0.180, data.enable_shadow);
-            // The first WPF screenshot is taken as soon as its 180 ms shadow
-            // finishes. The 350 ms notice keeps moving during subsequent captures.
             for (position, tag) in PRESETS.into_iter().enumerate() {
                 editor.edit(Action::Select(Choice::GlassPreset, position), 0.0);
                 let config: LiquidGlassConfig =
@@ -3487,8 +3462,6 @@ fn compare_settings_switch() -> Result<()> {
     Ok(())
 }
 
-// Auxiliary captures use the same bounded batch and metric as MainView.
-// Keep setup in preview mode and feed changelog from the same two local releases.
 #[cfg(test)]
 mod auxiliary {
     use super::{File, Path, Result, RgbaImage, Write, measure, save_pair};
@@ -3533,8 +3506,6 @@ mod auxiliary {
             };
             let reference = crate::frame_batch::open(self.folder.join(&name))?.into_rgba8();
             let score = measure(&reference, image);
-            // As in taskbar_entrance, a fully transparent endpoint has no
-            // alpha weight. Verify all four channels, including invisible RGB.
             let empty = self.translation
                 && matches!((phase, frame), ("enter", 0) | ("exit", 9))
                 && &reference == image
@@ -3583,7 +3554,6 @@ mod auxiliary {
             panel.status(self.locale, "translation.working");
             view.draw(&panel, (&data, self.locale), limits)?;
             if content {
-                // TranslationWindow::finish transitions from a settled status row.
                 panel.height_from = Some(view.layout.heights);
                 panel.activity.busy = false;
                 panel.status.clear();
@@ -3720,8 +3690,6 @@ mod auxiliary {
             )?;
             history.merge(releases, (1, false), self.locale);
             history.select(0);
-            // The native host includes the Settings back button and its margin
-            // above the 652 × 500 ChangelogView captured by CaptureHistory.
             let mut view = HistoryView::new(self.dpi, 652.0, 544.0)?;
             let offset = 44 * self.dpi / 96;
             let content = |view: &HistoryView| {

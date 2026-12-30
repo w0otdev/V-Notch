@@ -1,19 +1,11 @@
-//! Numeric normalization, language/city sanitization, backup filename validation, and restart checks.
-
 use super::model::{LiquidGlassConfig, NotchSettings};
 
-/// Minimum allowed animation FPS (`AnimationConfig.MinFps`).
 pub const MIN_ANIMATION_FPS: i32 = 30;
-/// Maximum allowed animation FPS (`AnimationConfig.MaxFps`).
 pub const MAX_ANIMATION_FPS: i32 = 550;
-/// Canonical `"Normal"` process priority string.
 pub const PRIORITY_NORMAL: &str = "Normal";
-/// Canonical `"High"` process priority string.
 pub const PRIORITY_HIGH: &str = "High";
-/// Current Spotify Canvas notice consent version (`SpotifyCanvasConsent.CurrentNoticeVersion`).
 pub const SPOTIFY_CANVAS_CONSENT_VERSION: i32 = 1;
 
-/// Rounds `value` to nearest integer, breaking `.5` ties to even (`RoundToEven`).
 #[must_use]
 pub fn round_to_even(value: f64) -> i32 {
     if !value.is_finite() {
@@ -34,7 +26,6 @@ pub fn round_to_even(value: f64) -> i32 {
     }
 }
 
-/// Computes Dynamic Island width from notch width using V3 migration rounding.
 #[must_use]
 pub fn compute_dynamic_island_width_v3(width: i32) -> i32 {
     round_to_even(f64::from(width) * 1.12 / 10.0) * 10
@@ -62,7 +53,6 @@ fn clamp_f64(field: &mut f64, bounds: (f64, f64, f64), changed: &mut bool) {
     }
 }
 
-/// Normalizes all scalar bounds of a `LiquidGlassConfig`, returning `true` if any field changed.
 pub fn normalize_liquid_glass(g: &mut LiquidGlassConfig) -> bool {
     let mut changed = false;
     normalize_glass_optics(g, &mut changed);
@@ -106,7 +96,6 @@ fn normalize_glass_refraction(g: &mut LiquidGlassConfig, changed: &mut bool) {
     clamp_f64(&mut g.glow_edge1, (-2.0, 2.0, -0.474), changed);
 }
 
-/// Normalizes numeric, priority, language, and city fields of `settings`, returning `true` if modified.
 pub fn normalize_settings(settings: &mut NotchSettings) -> bool {
     let mut changed = false;
     sanitize_debug_window_coords(settings, &mut changed);
@@ -219,7 +208,6 @@ fn normalize_control_center_order(value: &str) -> String {
     order.join(",")
 }
 
-/// Validates a UI language code (`1..=10` UTF-16 code units, no path separators or newlines, non-blank).
 #[must_use]
 pub fn is_language_valid(lang: &str) -> bool {
     let utf16_len: usize = lang.chars().map(char::len_utf16).sum();
@@ -238,7 +226,6 @@ pub fn is_language_valid(lang: &str) -> bool {
     has_non_ws
 }
 
-/// Strips control characters, caps at 100 UTF-16 units before trimming, and trims Unicode whitespace.
 #[must_use]
 pub fn clean_manual_city(city: &str) -> String {
     let mut buf = String::with_capacity(city.len().min(100));
@@ -257,16 +244,12 @@ pub fn clean_manual_city(city: &str) -> String {
     trim_unicode_whitespace(&buf).to_owned()
 }
 
-/// GPU preference + process priority pair compared by [`check_requires_restart`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartCheckEndpoint<'a> {
-    /// GPU preference (`0` = `Auto`, `1` = `PowerSaving`, `2` = `HighPerformance`).
     pub gpu_preference: i32,
-    /// Process priority string (`"Normal"` or `"High"`).
     pub process_priority: &'a str,
 }
 
-/// Returns `true` when changing GPU preference or process priority requires restarting the app.
 #[must_use]
 pub fn check_requires_restart(
     imported: RestartCheckEndpoint<'_>,
@@ -278,7 +261,6 @@ pub fn check_requires_restart(
             .eq_ignore_ascii_case(current.process_priority)
 }
 
-/// Normalizes process priority to `"High"` (exact ASCII case-insensitive match) or `"Normal"`.
 #[must_use]
 pub fn normalize_process_priority(priority: &str) -> &'static str {
     if priority.eq_ignore_ascii_case(PRIORITY_HIGH) {
@@ -288,13 +270,11 @@ pub fn normalize_process_priority(priority: &str) -> &'static str {
     }
 }
 
-/// Returns `true` when `consent_version` matches the current Spotify Canvas consent version (`1`).
 #[must_use]
 pub const fn has_accepted_spotify_canvas_consent(consent_version: i32) -> bool {
     consent_version == SPOTIFY_CANVAS_CONSENT_VERSION
 }
 
-/// Checks whether a path or filename matches V-Notch's generated `settings.bak-...json` naming scheme.
 #[must_use]
 pub fn is_generated_backup_name(path_or_name: &str) -> bool {
     let name = extract_file_name(path_or_name);
@@ -376,7 +356,6 @@ const fn is_control_char(ch: char) -> bool {
     code <= 0x1F || (code >= 0x7F && code <= 0x9F)
 }
 
-/// Returns `true` if `ch` is Unicode whitespace per `vnotch::is_unicode_whitespace`.
 #[must_use]
 pub const fn is_unicode_whitespace(ch: char) -> bool {
     let code = ch as u32;
@@ -389,42 +368,29 @@ pub const fn is_unicode_whitespace(ch: char) -> bool {
     )
 }
 
-/// Trims leading and trailing Unicode whitespace per `vnotch::trim_view`.
 #[must_use]
 pub fn trim_unicode_whitespace(s: &str) -> &str {
     s.trim_matches(is_unicode_whitespace)
 }
 
-/// Settings flags evaluated by [`network_privacy_allows`].
 #[allow(
     clippy::struct_excessive_bools,
     reason = "Mirrors C# NetworkPrivacy policy settings flags verbatim"
 )]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetworkPrivacyFlags {
-    /// Global local-only offline override.
     pub enable_local_only_mode: bool,
-    /// Online artwork lookup toggle.
     pub enable_online_artwork_lookup: bool,
-    /// Online lyrics lookup toggle.
     pub enable_online_lyrics: bool,
-    /// Online subtitles lookup toggle.
     pub allow_online_subtitles: bool,
-    /// Online canvas general toggle.
     pub allow_online_canvas: bool,
-    /// Spotify Canvas feature toggle.
     pub enable_spotify_canvas: bool,
-    /// Spotify Canvas consent accepted flag.
     pub canvas_consent_accepted: bool,
-    /// Online weather lookup toggle.
     pub allow_online_weather: bool,
-    /// Online AI lookup toggle.
     pub allow_online_ai: bool,
-    /// Currency rate lookup toggle.
     pub enable_currency_conversion: bool,
 }
 
-/// Evaluates whether `feature` is permitted under `flags` (`vn_netprivacy_allows`).
 #[must_use]
 pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) -> bool {
     if flags.enable_local_only_mode {
@@ -445,6 +411,187 @@ pub const fn network_privacy_allows(feature: i32, flags: NetworkPrivacyFlags) ->
         9 => flags.enable_currency_conversion,
         _ => false,
     }
+}
+
+#[must_use]
+pub fn effective_gpu(data: &NotchSettings) -> i32 {
+    if data.notch_style.eq_ignore_ascii_case("liquidglass")
+        && data.liquid_glass.use_gpu_refraction
+        && data.liquid_glass.use_ultimate_gpu
+    {
+        2
+    } else {
+        data.gpu_preference
+    }
+}
+
+#[must_use]
+pub fn restart_endpoint(data: &NotchSettings) -> RestartCheckEndpoint<'static> {
+    RestartCheckEndpoint {
+        gpu_preference: effective_gpu(data),
+        process_priority: normalize_process_priority(&data.process_priority),
+    }
+}
+
+pub fn reset_usage_display(data: &mut NotchSettings) {
+    let defaults = NotchSettings::default();
+    data.ai_usage_show_codex = defaults.ai_usage_show_codex;
+    data.ai_usage_show_claude = defaults.ai_usage_show_claude;
+    data.ai_usage_claude_first = defaults.ai_usage_claude_first;
+    data.ai_usage_compact = defaults.ai_usage_compact;
+    data.ai_usage_show_used_percent = defaults.ai_usage_show_used_percent;
+    data.ai_usage_show_weekly = defaults.ai_usage_show_weekly;
+    data.ai_usage_show_resets = defaults.ai_usage_show_resets;
+    data.ai_usage_show_plan = defaults.ai_usage_show_plan;
+    data.ai_usage_show_logos = defaults.ai_usage_show_logos;
+    data.ai_usage_show_account = defaults.ai_usage_show_account;
+    data.ai_usage_status_colors = defaults.ai_usage_status_colors;
+    data.ai_usage_bar_height = defaults.ai_usage_bar_height;
+    data.ai_usage_motion_intensity = defaults.ai_usage_motion_intensity;
+    data.ai_usage_codex_color = defaults.ai_usage_codex_color;
+    data.ai_usage_claude_color = defaults.ai_usage_claude_color;
+}
+
+pub fn toggle_canvas_consent(data: &mut NotchSettings) {
+    let enabled = !(data.enable_spotify_canvas && data.allow_online_canvas);
+    data.enable_spotify_canvas = enabled;
+    data.allow_online_canvas = enabled;
+    data.spotify_canvas_consent_version = if enabled {
+        SPOTIFY_CANVAS_CONSENT_VERSION
+    } else {
+        0
+    };
+}
+
+pub fn toggle_setting(data: &mut NotchSettings, field: fn(&mut NotchSettings) -> &mut bool) {
+    let was_ai_usage = data.enable_ai_usage_monitoring;
+    let flag = field(data);
+    *flag = !*flag;
+    if !was_ai_usage && data.enable_ai_usage_monitoring {
+        data.visible_nav_tabs =
+            super::append_csv_token_if_missing(&data.visible_nav_tabs, "AiUsage");
+    }
+}
+
+pub fn reset_navigation(data: &mut NotchSettings) {
+    use crate::platform::nav_tabs::DEFAULT_NAV_TABS;
+    DEFAULT_NAV_TABS.clone_into(&mut data.nav_tab_order);
+    DEFAULT_NAV_TABS.clone_into(&mut data.visible_nav_tabs);
+    data.hide_camera = false;
+}
+
+pub fn toggle_navigation_tab(data: &mut NotchSettings, index: usize) -> bool {
+    use crate::platform::nav_tabs::{SUPPORTED_NAV_TAB_KEYS, parse_unique_tokens};
+    if index == 4 {
+        data.hide_camera = !data.hide_camera;
+        return true;
+    }
+    if index == 0 || index >= SUPPORTED_NAV_TAB_KEYS.len() {
+        return false;
+    }
+    let key = SUPPORTED_NAV_TAB_KEYS[index];
+    let mut visible = parse_unique_tokens(&data.visible_nav_tabs);
+    if visible.iter().any(|s| s.eq_ignore_ascii_case(key)) {
+        visible.retain(|s| !s.eq_ignore_ascii_case(key));
+    } else {
+        visible.push(key);
+    }
+    data.visible_nav_tabs = visible.join(",");
+    true
+}
+
+pub fn reset_editor_settings(data: &mut NotchSettings) {
+    let seen = data.has_seen_cpp26_notice;
+    *data = NotchSettings {
+        has_seen_cpp26_notice: seen,
+        enable_spotify_canvas: false,
+        allow_online_canvas: false,
+        spotify_canvas_consent_version: 0,
+        ..NotchSettings::default()
+    };
+}
+
+#[must_use]
+pub fn banner_layout_changed(old: &NotchSettings, data: &NotchSettings) -> bool {
+    old.enable_dynamic_island_mode != data.enable_dynamic_island_mode
+        || old.auto_dismiss_notifications != data.auto_dismiss_notifications
+        || old.notification_duration != data.notification_duration
+        || old.language != data.language
+        || old.accent_color != data.accent_color
+}
+
+#[must_use]
+pub fn usage_settings_changed(old: &NotchSettings, next: &NotchSettings) -> bool {
+    old.enable_ai_usage_monitoring != next.enable_ai_usage_monitoring
+        || old.codex_usage_executable != next.codex_usage_executable
+        || old.track_codex_usage != next.track_codex_usage
+        || old.track_claude_usage != next.track_claude_usage
+        || old.enable_local_only_mode != next.enable_local_only_mode
+        || old.allow_online_ai != next.allow_online_ai
+}
+
+#[must_use]
+pub fn inspector_settings_changed(old: &NotchSettings, next: &NotchSettings) -> bool {
+    old.enable_debug_mode != next.enable_debug_mode
+        || (next.enable_debug_mode
+            && (old.language != next.language
+                || old.invisible_mode != next.invisible_mode
+                || old.enable_dynamic_island_mode != next.enable_dynamic_island_mode))
+}
+
+#[must_use]
+pub fn effective_online_ai(
+    data: &NotchSettings,
+    baseline: &NotchSettings,
+    committed: bool,
+) -> bool {
+    (committed || (!baseline.enable_local_only_mode && baseline.allow_online_ai))
+        && !data.enable_local_only_mode
+        && data.allow_online_ai
+}
+
+#[must_use]
+pub fn effective_spotlight_settings(
+    data: &NotchSettings,
+    baseline: &NotchSettings,
+    committed: bool,
+) -> NotchSettings {
+    let mut effective = data.clone_clean();
+    if !committed {
+        effective
+            .spotlight_ai_provider
+            .clone_from(&baseline.spotlight_ai_provider);
+        effective
+            .spotlight_open_ai_model
+            .clone_from(&baseline.spotlight_open_ai_model);
+        effective
+            .spotlight_gemini_model
+            .clone_from(&baseline.spotlight_gemini_model);
+        effective
+            .spotlight_claude_model
+            .clone_from(&baseline.spotlight_claude_model);
+        effective
+            .spotlight_deep_seek_model
+            .clone_from(&baseline.spotlight_deep_seek_model);
+        effective.save_ai_chat_history = baseline.save_ai_chat_history;
+    }
+    effective
+}
+
+#[must_use]
+pub fn effective_clipboard_settings(
+    data: &NotchSettings,
+    baseline: &NotchSettings,
+    committed: bool,
+) -> NotchSettings {
+    let mut effective = data.clone_clean();
+    effective.clipboard_auto_delete_sensitive = data.clipboard_auto_delete_sensitive
+        && (committed || baseline.clipboard_auto_delete_sensitive);
+    if !committed {
+        effective.clipboard_retention_days = baseline.clipboard_retention_days;
+        effective.clipboard_encrypt_history_files = baseline.clipboard_encrypt_history_files;
+    }
+    effective
 }
 
 #[cfg(test)]

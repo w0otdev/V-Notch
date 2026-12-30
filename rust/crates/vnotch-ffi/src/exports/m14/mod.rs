@@ -1,10 +1,10 @@
-//! M14 App Bootstrap, Setup, and Uninstall FFI exports (ABI 2.2 coarse API).
-
 #![allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "Every extern \"system\" FFI export validates pointer nullness, lengths, and alignment inside ffi_guard"
 )]
 
+mod app_abi;
+pub use app_abi::*;
 mod install_bridge;
 mod uninstall_bridge;
 pub use uninstall_bridge::*;
@@ -15,15 +15,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use vnotch_core::VnCoreError;
-use vnotch_core::security::paths::{
-    SafeDeleteMode, migrate_legacy_local_data, paths_overlap, safe_delete_path,
-};
+use vnotch_core::security::paths::{SafeDeleteMode, paths_overlap, safe_delete_path};
 use vnotch_core::setup::claude_cleanup::remove_claude_usage_bridge;
 use vnotch_core::setup::cleanup::{
-    CleanupSweepRequest, plan_install_cleanup, remove_installed_app_files, remove_runtime_logs,
+    plan_install_cleanup, remove_installed_app_files, remove_runtime_logs,
     remove_temp_installer_artifacts,
 };
-use vnotch_core::setup::cli::{parse_cli_full, parse_cli_summary};
 use vnotch_core::setup::install::SetupInstallOptions;
 use vnotch_core::setup::manifest::{read_manifest_from_dir, validate_manifest_entry_utf8};
 use vnotch_core::setup::paths::{
@@ -41,10 +38,7 @@ pub use pods::{
 use pods::{ensure_out_ptr, read_opt_utf8, read_req, read_utf8, to_status, write_out};
 
 use crate::abi::{VnOwnedBytes, VnStatus, ffi_guard};
-use crate::sys::app_file_cleanup::{
-    execute_cleanup_sweep, is_safe_cleanup_path, manage_cleanup_lease,
-};
-use crate::sys::app_session::{AppSession, AppSessionEvent};
+use crate::sys::app_session::AppSession;
 use crate::sys::fs::Win32ReparseInspector;
 use crate::sys::setup_fs::{
     Win32AtomicVerifyDeleter, is_network_drive, is_running_as_administrator,
@@ -55,142 +49,6 @@ use crate::sys::setup_reg::{
 };
 use crate::sys::setup_shell::{remove_shortcuts, stop_running_vnotch_instances};
 
-const MAX_DRAIN_EVENTS: usize = 512;
-
-/// Creates the root `AppSession` handle (`vn_session_create`).
-#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
-pub extern "system" fn vn_session_create(
-    init: *const VnSessionInitPod,
-    init_json_utf8: *const u8,
-    init_json_len: u32,
-    out_session: *mut i64,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_session)?;
-        write_out(out_session, 0)?;
-        let pod = read_req(init)?;
-        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
-        let init_json = unsafe { read_opt_utf8(init_json_utf8, init_json_len) }?;
-        let hwnd = isize::try_from(pod.notify_hwnd.cast_signed()).unwrap_or(0);
-        let handle =
-            AppSession::create(hwnd, pod.wake_msg, init_json).map_err(|ref e| to_status(e))?;
-        write_out(out_session, handle)
-    })
-}
-
-/// Signals shutdown and tears down `AppSession` (`vn_session_destroy`).
-#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
-pub extern "system" fn vn_session_destroy(session: i64) -> i32 {
-    ffi_guard(|| {
-        let _ = AppSession::destroy(session);
-        Ok(())
-    })
-}
-
-/// Drains queued [`AppSessionEvent`] items as UTF-8 JSON into `out_buf` (`vn_events_drain`).
-#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
-pub extern "system" fn vn_events_drain(
-    session: i64,
-    out_buf: *mut u8,
-    cap: u32,
-    out_written: *mut u32,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_written)?;
-        write_out(out_written, 0)?;
-        let Some(lease) = AppSession::acquire(session) else {
-            return Err(VnStatus::InvalidArg);
-        };
-        let mut events: Vec<AppSessionEvent> = Vec::new();
-        let _ = lease.drain_events(&mut events, MAX_DRAIN_EVENTS);
-        let json = serde_json::to_vec(&events).map_err(|_| VnStatus::Fail)?;
-        let required = u32::try_from(json.len()).map_err(|_| VnStatus::LimitExceeded)?;
-        write_out(out_written, required)?;
-        if cap < required {
-            return Err(VnStatus::BufferTooSmall);
-        }
-        if required > 0 {
-            if out_buf.is_null() {
-                return Err(VnStatus::InvalidArg);
-            }
-            // SAFETY: `out_buf` is non-null with capacity `cap >= json.len()`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(json.as_ptr(), out_buf, json.len());
-            }
-        }
-        Ok(())
-    })
-}
-
-/// Parses CLI arguments and executable path (`vn_app_parse_cli`).
-#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
-pub extern "system" fn vn_app_parse_cli(
-    req: *const VnCliParseRequest,
-    out_decision: *mut VnCliDecision,
-    out_parsed_args_json: *mut VnOwnedBytes,
-) -> i32 {
-    ffi_guard(|| {
-        let parsed_req = read_req(req)?;
-        ensure_out_ptr(out_decision)?;
-        write_out(out_decision, VnCliDecision::default())?;
-        if !out_parsed_args_json.is_null() {
-            write_out(out_parsed_args_json, VnOwnedBytes::empty())?;
-        }
-        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
-        let argv_json = unsafe { read_utf8(parsed_req.argv_json_utf8, parsed_req.argv_json_len) }?;
-        let args = parse_cli_args_json(argv_json)?;
-        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
-        let proc_path =
-            unsafe { read_opt_utf8(parsed_req.process_path_utf8, parsed_req.process_path_len) }?;
-        let summary = parse_cli_summary(&args, proc_path);
-        write_out(
-            out_decision,
-            VnCliDecision {
-                mode: summary.mode as u32,
-                is_silent: u8::from(summary.is_silent()),
-                has_setup_source: u8::from(summary.has_setup_source()),
-                has_installer_path: u8::from(summary.has_installer_path()),
-                reserved: 0,
-            },
-        )?;
-        if !out_parsed_args_json.is_null() {
-            let full = parse_cli_full(&args, proc_path);
-            let json = serde_json::to_string(&full).map_err(|_| VnStatus::Fail)?;
-            write_out(
-                out_parsed_args_json,
-                VnOwnedBytes::from_string(json).map_err(|ref e| to_status(e))?,
-            )?;
-        }
-        Ok(())
-    })
-}
-
-fn parse_cli_args_json(argv_json: &str) -> Result<Vec<String>, VnStatus> {
-    if argv_json.trim().is_empty() {
-        Ok(Vec::new())
-    } else {
-        serde_json::from_str(argv_json).map_err(|_| VnStatus::InvalidArg)
-    }
-}
-
-/// Migrates legacy `%LOCALAPPDATA%\VNotch` into `%LOCALAPPDATA%\V-Notch` (`vn_app_migrate_legacy_data`).
-#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
-pub extern "system" fn vn_app_migrate_legacy_data(
-    local_appdata_override_utf8: *const u8,
-    override_len: u32,
-) -> i32 {
-    ffi_guard(|| {
-        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
-        let override_str = unsafe { read_opt_utf8(local_appdata_override_utf8, override_len) }?;
-        let base = match override_str {
-            Some(s) if !s.trim().is_empty() => PathBuf::from(s),
-            _ => PathBuf::from(query_known_setup_folders().local_app_data),
-        };
-        migrate_legacy_local_data(&base, &Win32ReparseInspector).map_err(|ref e| to_status(e))
-    })
-}
-
-/// Probes HKCU/HKLM registry keys and returns the default install directory (`vn_setup_select_install_dir`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_select_install_dir(out_dir_utf8: *mut VnOwnedBytes) -> i32 {
     ffi_guard(|| {
@@ -204,7 +62,6 @@ pub extern "system" fn vn_setup_select_install_dir(out_dir_utf8: *mut VnOwnedByt
     })
 }
 
-/// Validates and normalizes a setup/cleanup directory (`vn_setup_validate_install_dir`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_validate_install_dir(
     dir_utf8: *const u8,
@@ -230,7 +87,6 @@ pub extern "system" fn vn_setup_validate_install_dir(
     })
 }
 
-/// Checks whether `dir_utf8` requires elevation and whether current process is elevated (`vn_setup_requires_admin`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_requires_admin(
     dir_utf8: *const u8,
@@ -263,7 +119,6 @@ pub extern "system" fn vn_setup_requires_admin(
     })
 }
 
-/// Validates a UTF-8 `(rel_path, sha256)` manifest entry (`vn_setup_validate_manifest_entry_utf8`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_validate_manifest_entry_utf8(
     entry: *const VnManifestEntryRef,
@@ -285,7 +140,6 @@ pub extern "system" fn vn_setup_validate_manifest_entry_utf8(
     })
 }
 
-/// Plans installation directory cleanup without spawning subprocesses (`vn_setup_plan_cleanup`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_plan_cleanup(
     install_dir_utf8: *const u8,
@@ -313,7 +167,6 @@ pub extern "system" fn vn_setup_plan_cleanup(
     })
 }
 
-/// Starts an async setup installation job on `session` (`vn_setup_execute_install`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_execute_install(
     session: i64,
@@ -338,7 +191,6 @@ pub extern "system" fn vn_setup_execute_install(
     })
 }
 
-/// Requests cooperative cancellation of a live install job (`vn_setup_cancel_install`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_cancel_install(session: i64, job_id: u64) -> i32 {
     ffi_guard(|| {
@@ -350,7 +202,6 @@ pub extern "system" fn vn_setup_cancel_install(session: i64, job_id: u64) -> i32
     })
 }
 
-/// Runs the 7-step uninstall cleanup pipeline (excluding self-delete spawn) (`vn_setup_execute_uninstall_steps`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_execute_uninstall_steps(
     install_dir_utf8: *const u8,
@@ -388,7 +239,6 @@ struct WizardModelContext {
     is_auto_update: bool,
 }
 
-/// Builds a setup wizard/dialog view model JSON (`vn_setup_build_dialog_model`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_build_dialog_model(
     session: i64,
@@ -429,7 +279,6 @@ pub extern "system" fn vn_setup_build_dialog_model(
     })
 }
 
-/// Reads and validates `installed-files.json` from `dir_utf8` as UTF-8 JSON (`vn_setup_read_manifest`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_read_manifest(
     dir_utf8: *const u8,
@@ -451,7 +300,6 @@ pub extern "system" fn vn_setup_read_manifest(
     })
 }
 
-/// Runs one native install-cleanup action (`0 = RuntimeLogs`, `1 = TempArtifacts`, `2 = InstalledAppFiles`) (`vn_setup_cleanup_action`).
 #[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
 pub extern "system" fn vn_setup_cleanup_action(op: u32, dir_utf8: *const u8, dir_len: u32) -> i32 {
     ffi_guard(|| {
@@ -484,62 +332,6 @@ pub extern "system" fn vn_setup_cleanup_action(op: u32, dir_utf8: *const u8, dir
             }
             _ => Err(VnStatus::InvalidArg),
         }
-    })
-}
-
-/// Acquires, releases, or queries an active cleanup path protection lease (`vn_app_file_cleanup_lease_v2`).
-#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
-pub extern "system" fn vn_app_file_cleanup_lease_v2(
-    op: u32,
-    path_utf8: *const u8,
-    path_len: u32,
-    out_flag: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_flag)?;
-        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
-        let path = unsafe { read_utf8(path_utf8, path_len) }?;
-        write_out(out_flag, u8::from(manage_cleanup_lease(op, path)))
-    })
-}
-
-/// Checks whether `(rel_path_utf8=root, sha256_utf8=path)` is a reparse-free path inside `root` (`vn_app_file_cleanup_is_safe_path_v2`).
-#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
-pub extern "system" fn vn_app_file_cleanup_is_safe_path_v2(
-    pair: *const VnManifestEntryRef,
-    out_safe: *mut u8,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_safe)?;
-        let item = read_req(pair)?;
-        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
-        let root = unsafe { read_utf8(item.rel_path_utf8, item.rel_path_len) }?;
-        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
-        let path = unsafe { read_utf8(item.sha256_utf8, item.sha256_len) }?;
-        write_out(out_safe, u8::from(is_safe_cleanup_path(root, path)))
-    })
-}
-
-/// Executes a bounded policy cleanup sweep in native Rust (`vn_app_file_cleanup_sweep_v2`).
-#[cfg_attr(feature = "cdylib-exports", unsafe(no_mangle))]
-pub extern "system" fn vn_app_file_cleanup_sweep_v2(
-    req_json_utf8: *const u8,
-    req_len: u32,
-    out_files_deleted: *mut i32,
-    out_bytes_deleted: *mut i64,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_out_ptr(out_files_deleted)?;
-        ensure_out_ptr(out_bytes_deleted)?;
-        write_out(out_files_deleted, 0)?;
-        write_out(out_bytes_deleted, 0)?;
-        // SAFETY: The FFI caller supplies readable bytes for the declared length, borrowed only during this call.
-        let raw = unsafe { read_utf8(req_json_utf8, req_len) }?;
-        let req: CleanupSweepRequest =
-            serde_json::from_str(raw).map_err(|_| VnStatus::InvalidArg)?;
-        let (files, bytes) = execute_cleanup_sweep(&req);
-        write_out(out_files_deleted, files)?;
-        write_out(out_bytes_deleted, bytes)
     })
 }
 
@@ -593,8 +385,6 @@ impl UninstallStepHost for Win32UninstallStepsHost {
     }
 
     fn schedule_directory_cleanup(&mut self, install_dir: &str) -> Result<(), VnCoreError> {
-        // When invoked via `VNotch.Native.dll`, validate path only; standalone `vnotch-uninstall`
-        // performs detached worker spawn directly via `sys::setup_shell::spawn_cleanup_worker`.
         let _ = validate_directory(install_dir, &Win32ReparseInspector, &is_network_drive)?;
         Ok(())
     }
@@ -764,3 +554,6 @@ pub use maintenance_abi::*;
 
 mod setup_utilities;
 pub use setup_utilities::*;
+
+mod setup_calls;
+pub use setup_calls::{clear_cache, notice_op, open_notices, run_uninstall_steps, setup_utility};

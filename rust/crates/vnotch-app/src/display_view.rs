@@ -1,4 +1,3 @@
-//! `MainWindow.Display` and `NightLightOptionsView` share the status menu shell.
 use crate::Result;
 use crate::canvas::{Canvas, Color, Rect, Target, WHITE, tint};
 use crate::clock::Clip;
@@ -239,7 +238,6 @@ mod tests {
         let sx = view.controls.sliders[0].thumb_scale_x.value_cubic();
         let sy = view.controls.sliders[0].thumb_scale_y.value_cubic();
         assert!(sx > sy && sx < 1.18 && sy < 1.16);
-        // CubicEase(EaseOut) at t=0.5 is 1 - 0.5^3 = 0.875.
         assert!((sx - (1.0 + 0.18 * 0.875)).abs() < 1e-4);
         assert!((sy - (1.0 + 0.16 * 0.875)).abs() < 1e-4);
         view.advance(0.080);
@@ -283,8 +281,6 @@ mod tests {
     }
 }
 
-// The two ElasticReveal controls share the navigation spring, including its
-// velocity when the user reverses a transition.
 struct Reveal {
     state: NavHoverSpringState,
     expanded: bool,
@@ -426,7 +422,6 @@ impl Schedule {
         } else {
             0.0
         };
-        // Reserve only the remaining growth, never add it to a previous reservation.
         self.envelope = if self.outer.running || self.hours.running {
             self.envelope.max(height).max(destination)
         } else {
@@ -829,7 +824,7 @@ pub struct View {
     medium: Font,
     fields: Vec<(Action, Rect)>,
     pointer_hover: Option<Action>,
-    pub hour_field: crate::tray::TextField,
+    pub hour_field: crate::text_field::TextField,
     flags: u8,
 }
 
@@ -861,7 +856,7 @@ impl View {
             medium: Font::clock_digits(dpi)?,
             fields: Vec::new(),
             pointer_hover: None,
-            hour_field: crate::tray::TextField::default(),
+            hour_field: crate::text_field::TextField::default(),
             flags: 0,
         })
     }
@@ -1330,7 +1325,7 @@ struct Style<'a> {
     accent: Color,
     strong: Color,
     keyboard: bool,
-    hour_field: &'a crate::tray::TextField,
+    hour_field: &'a crate::text_field::TextField,
 }
 
 #[expect(

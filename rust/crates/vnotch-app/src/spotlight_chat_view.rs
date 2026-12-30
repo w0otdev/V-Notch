@@ -1,10 +1,11 @@
-//! AI toolbar, welcome page and scrollable transcript, in `ShellContent` DIPs.
 use super::{
     ai::ProviderMenu,
     motion::{ButtonPool, ChipAnim, Glide, NavAnim, Scalar, StopAnim},
     view::{Model, draw_polyline, draw_rim, scale_rect, scrollbar_thumb},
 };
-use crate::canvas::{Canvas, Color, layout_count, pixel_bound, tint};
+use crate::canvas::{
+    Canvas, Color, draw_history_card, layout_count, pixel_bound, private_line, tint,
+};
 use crate::motion::{mix, progress, spline};
 use crate::{Result, text::Font};
 use std::{cell::RefCell, collections::HashMap};
@@ -21,8 +22,8 @@ use vnotch_core::{
 };
 use zeroize::Zeroize;
 const PRIMARY: Color = [238, 240, 244];
-const SECONDARY: Color = [212, 215, 222];
-const SURFACE: Color = [24, 26, 30];
+const SECONDARY: Color = crate::canvas::HISTORY_SECONDARY;
+const SURFACE: Color = crate::canvas::HISTORY_SURFACE;
 const FOCUS: Color = [41, 44, 51];
 const PRESSED: Color = [54, 58, 67];
 pub const RUN_BOLD: u8 = 1;
@@ -76,7 +77,6 @@ pub struct TranscriptPos {
 }
 
 impl TranscriptPos {
-    // A streaming reply can insert layout rows without replacing the selected text.
     pub fn message_offset(self, panel: &[Entry]) -> Option<(usize, usize, bool)> {
         let row = panel.get(self.entry).filter(|row| row.selectable())?;
         let message = row.msg_index?;
@@ -579,7 +579,6 @@ mod tests {
             panel: vec![row0, row1],
             ..Default::default()
         };
-        // Mid-surrogate offset (2 inside "a🌱b") snaps to the start of '🌱' (col 1) without U+FFFD.
         assert_eq!(clamp_utf16_col("a🌱b", 2), 1);
         assert_eq!(utf8_byte_at_utf16("a🌱b", 2), 1);
         assert_eq!(utf8_byte_at_utf16("a🌱b", 3), 5);
@@ -592,7 +591,6 @@ mod tests {
             caret: TranscriptPos { entry: 0, col: 2 },
         });
         assert_eq!(extract_selection(&model).as_deref(), Some("a"));
-        // Step across "a🌱b" with Ctrl+Right and single-cluster Right/Left.
         model.transcript_sel = Some(TranscriptSel {
             anchor: TranscriptPos { entry: 0, col: 0 },
             caret: TranscriptPos { entry: 0, col: 0 },
@@ -619,7 +617,6 @@ mod tests {
     }
 }
 
-// SpotlightChatPalette lowers HSL lightness without changing the accent hue.
 fn bubble_color(accent: Color) -> Color {
     use vnotch_core::imaging::palette::get_contrast_ratio;
     let [r, g, b] = accent.map(|v| f64::from(v) / 255.);
@@ -648,8 +645,6 @@ fn bubble_color(accent: Color) -> Color {
     shade(low)
 }
 
-// ThinkingOrb.Agent.cs keeps the same sequence and time base across the handoff
-// from the waiting row to the smaller activity indicator under the transcript.
 pub struct Agent {
     request: u64,
     sequence: OrbSequence,
@@ -917,7 +912,6 @@ impl Model {
         let mut stops = Vec::new();
         let mut message = None;
         for (i, row) in self.panel.iter().enumerate() {
-            // Each read-only response is one RichTextBox, even across wrapped lines and code.
             if row.focusable() {
                 stops.push(i);
             } else if row.selectable() && row.style != Style::User && row.msg_index != message {
@@ -925,7 +919,6 @@ impl Model {
                 stops.push(i);
             }
         }
-        // History paging is laid out after the footer, but precedes it in keyboard order.
         stops.sort_by_key(|&i| matches!(self.panel[i].style, Style::Refresh(_) | Style::Stop));
         stops.push(usize::MAX);
         stops
@@ -2043,8 +2036,6 @@ fn draw_text(
     res
 }
 
-// The 80px cells use the white paths and fill rules from AiProviderBrand.cs
-// and Assets/Brands/sources.json, followed by the neutral conversation icon.
 pub fn brand(
     surface: &mut Canvas<'_>,
     provider: Option<AiProvider>,
@@ -2072,38 +2063,8 @@ pub fn brand(
     Ok(())
 }
 
-fn private_line(
-    surface: &mut Canvas<'_>,
-    value: &str,
-    (x, cy, width): (f64, f64, f64),
-    (size, color): (f32, Color),
-) -> Result<()> {
-    if value.is_empty() {
-        return Ok(());
-    }
-    let scale = surface.target.scale;
-    let font = &mut *surface.font;
-    let mut label = font.private_label(value, size)?;
-    if label.advance > width * scale {
-        let available = width - font.private_label("…", size)?.advance / scale;
-        let units = font
-            .clusters(value, size)?
-            .into_iter()
-            .take_while(|(_, advance)| *advance <= available)
-            .last()
-            .map_or(0, |(end, _)| end);
-        let mut prefix = String::from_utf16(&value.encode_utf16().take(units).collect::<Vec<_>>())?;
-        prefix.push('…');
-        label = font.private_label(&prefix, size)?;
-    }
-    surface
-        .target
-        .draw_label(&label, (x + label.advance / (2. * scale), cy), color)
-}
-
 impl ProviderMenu {
     fn project(&self, [x, y, width, height]: [f64; 4]) -> [f64; 4] {
-        // WPF clamps the logo center to the nearest point on the top edge.
         let motion = self.motion;
         [
             83.5 + (x - 83.5) * motion.scale_x + motion.x,
@@ -2898,26 +2859,6 @@ impl ChatFrame<'_> {
         (surface.target.clip.top < surface.target.clip.bottom).then_some(bottom)
     }
 
-    fn draw_history_card(
-        surface: &mut Canvas<'_>,
-        rect: [f64; 4],
-        current: bool,
-        (accent, glass): (Color, bool),
-    ) {
-        if current {
-            let [x, y, w, h] = rect;
-            if glass {
-                surface.glass_control(rect, 10., (SURFACE, [0x45, 0x49, 0x52]));
-            } else {
-                surface.fill(rect, 10., [0x45, 0x49, 0x52]);
-                surface.fill([x + 1., y + 1., w - 2., h - 2.], 9., SURFACE);
-            }
-            surface.fill([x + 4., y + 9., 2., (h - 18.).max(4.)], 1., accent);
-        } else {
-            surface.control_fill(rect, 10., (SURFACE, glass));
-        }
-    }
-
     fn draw_history_hover(&self, surface: &mut Canvas<'_>) {
         let glide = &self.model.chat_motion.history_hover;
         let alpha = glide.alpha.value(self.now);
@@ -2962,12 +2903,7 @@ impl ChatFrame<'_> {
             if let Style::History(_, current) = entry.style {
                 let rect = entry.position(model.scroll);
                 if rect[1] + rect[3] >= top && rect[1] < bottom {
-                    Self::draw_history_card(
-                        surface,
-                        rect,
-                        current,
-                        (accent, self.model.liquid_glass()),
-                    );
+                    draw_history_card(surface, rect, current, (accent, self.model.liquid_glass()));
                 }
             }
         }

@@ -1,4 +1,3 @@
-//! Publication and selection rules from `SpotlightViewModel`.
 use crate::canvas::layout_count;
 use crate::motion::{exponential, mix, progress};
 use std::sync::Arc;
@@ -195,16 +194,7 @@ impl Action {
     }
 }
 pub fn capabilities(item: &Item) -> u32 {
-    let mut flags = 0;
-    if let Ok(len) = u32::try_from(item.target.len()) {
-        vnotch_rust::vn_launcher_capabilities(
-            item.target.as_ptr(),
-            len,
-            item.kind as i32,
-            &raw mut flags,
-        );
-    }
-    flags
+    vnotch_rust::launcher_capabilities(&item.target, item.kind)
 }
 
 pub fn actions(item: &Item) -> Vec<Action> {
@@ -362,8 +352,6 @@ impl Search {
     }
     pub fn begin(&mut self, query: String, now: f64) -> u64 {
         self.cancel();
-        // TextBox updates Query before SearchAsync. Retain the explicit choice
-        // for Publish, but current() requires a fresh publication to act on it.
         self.query = query;
         self.searching = !self.query.trim().is_empty();
         self.completeness = None;
@@ -480,7 +468,6 @@ impl Search {
         self.selected = Some(index);
         self.explicit = explicit;
         self.pending = false;
-        // ScrollIntoView brings the ListBoxItem into view, excluding its 2 DIP margins.
         self.scroll = self
             .scroll
             .min(top + 2.)
@@ -493,7 +480,6 @@ impl Search {
             self.snap_after_scroll(now);
         }
     }
-    // ResultsListScroll_ScrollChanged snaps the glide before fading it back in.
     pub fn snap_after_scroll(&mut self, now: f64) {
         self.glide_from = layout_count(self.selected.unwrap_or(0)) * ROW;
         self.glide_at = now;

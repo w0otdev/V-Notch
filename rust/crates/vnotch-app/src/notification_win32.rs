@@ -1,4 +1,3 @@
-//! M05 delivers on its own event queue, separate from weather and media.
 use super::{
     GetCapture, HWND, MSG, POINT, Preview, RELEASE, ReleaseCapture, SetCapture, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
@@ -7,96 +6,15 @@ use crate::Result;
 use crate::media::report;
 use crate::notification::Banner;
 use image::RgbaImage;
-use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use vnotch_core::ai_usage::{AiQuotaAlert, AiQuotaWindow};
-use vnotch_core::platform::can_probe_local_filesystem_path;
 use vnotch_core::settings::NotchSettings;
 use vnotch_rust::events::{EventQueue, WM_VNOTCH_WAKE};
 use vnotch_rust::sys::m05::{
-    AppNotificationEventPayload as Message, M05Event, NotificationMonitorHost,
-    read_aumid_logo_bytes, shared_runtime, toast_activation::activate_notification,
+    AppNotificationEventPayload as Message, M05Event, NotificationMonitorHost, shared_runtime,
+    toast_activation::activate_notification,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
-
-const MAX_CACHED_LOGOS: usize = 32;
-const MAX_LOGO_CACHE_BYTES: usize = 2 * 1024 * 1024;
-const IDLE_LOGO_CACHE_KEEP: usize = 4;
-const MAX_LOGO_EDGE: u32 = 160;
-const MAX_START_MENU_LINKS: usize = 2048;
-const MAX_START_MENU_DEPTH: u8 = 4;
-const MAX_LOGO_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
-type StartMenuLinks = Box<[(Box<str>, Box<str>)]>;
-
-enum LogoLookup {
-    Hit(Option<RgbaImage>),
-    Miss,
-}
-
-#[derive(Default)]
-struct LogoCache {
-    entries: HashMap<String, (u64, Option<Arc<RgbaImage>>)>,
-    clock: u64,
-    total_bytes: usize,
-}
-
-impl LogoCache {
-    fn get(&mut self, key: &str) -> LogoLookup {
-        let stamp = self.clock.wrapping_add(1);
-        let Some(entry) = self.entries.get_mut(key) else {
-            return LogoLookup::Miss;
-        };
-        self.clock = stamp;
-        entry.0 = stamp;
-        LogoLookup::Hit(entry.1.as_deref().cloned())
-    }
-
-    fn insert(&mut self, key: String, value: Option<RgbaImage>) {
-        let arc = value.map(Arc::new);
-        let bytes = arc.as_ref().map_or(0, |img| img.as_raw().len());
-        if let Some((_, prev)) = self.entries.remove(&key)
-            && let Some(img) = prev
-        {
-            self.total_bytes = self.total_bytes.saturating_sub(img.as_raw().len());
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_CACHED_LOGOS
-                || self.total_bytes.saturating_add(bytes) > MAX_LOGO_CACHE_BYTES)
-        {
-            self.evict_oldest();
-        }
-        self.clock = self.clock.wrapping_add(1);
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(key, (self.clock, arc));
-    }
-
-    fn evict_oldest(&mut self) {
-        let oldest = self
-            .entries
-            .iter()
-            .min_by_key(|(_, (stamp, _))| *stamp)
-            .map(|(k, _)| k.clone());
-        if let Some(key) = oldest
-            && let Some((_, prev)) = self.entries.remove(&key)
-            && let Some(img) = prev
-        {
-            self.total_bytes = self.total_bytes.saturating_sub(img.as_raw().len());
-        }
-    }
-
-    fn trim_idle(&mut self, max_keep: usize) {
-        while self.entries.len() > max_keep {
-            self.evict_oldest();
-        }
-        self.entries.shrink_to_fit();
-    }
-}
-
-static LOGO_CACHE: Mutex<Option<LogoCache>> = Mutex::new(None);
-static START_MENU_LINKS: OnceLock<StartMenuLinks> = OnceLock::new();
 
 #[cfg(test)]
 mod tests {
@@ -301,6 +219,47 @@ mod tests {
     }
 
     #[test]
+    fn reminder_activation_distinguishes_key_repeat_and_pointer_release() {
+        let mut banner = Banner::new(
+            &crate::motion::Frame::default(),
+            (404.8, 78.0, 24.0),
+            None,
+            0.0,
+        );
+        let mut session = Session::default();
+        session.reminder = Some(0);
+        let mut input = BannerInput {
+            hwnd: std::ptr::null_mut(),
+            banner: &mut banner,
+            notifications: &session,
+            quota: false,
+            scale: 1.0,
+        };
+        for key in [VK_RETURN, VK_SPACE] {
+            let mut msg = MSG {
+                message: WM_KEYDOWN,
+                wParam: usize::from(key),
+                ..Default::default()
+            };
+            assert!(matches!(
+                input.banner_key(&msg, 800.0),
+                Some(BannerEffect::OpenReminder { keyboard: true })
+            ));
+            msg.lParam = 1 << 30;
+            assert!(matches!(
+                input.banner_key(&msg, 810.0),
+                Some(BannerEffect::Redraw(false))
+            ));
+        }
+        input.banner.press((10.0, 10.0), 820);
+        assert!(matches!(
+            input.release_banner(10.0, 850.0, 850),
+            BannerEffect::OpenReminder { keyboard: false }
+        ));
+        assert!(!input.banner.pressed());
+    }
+
+    #[test]
     fn banner_move_tracks_cursor_light_and_skips_unchanged_positions() {
         let shell = crate::motion::Frame {
             width: 230.0,
@@ -334,58 +293,6 @@ mod tests {
     }
 
     #[test]
-    fn logo_fallback_resolves_direct_exe_and_normalizes_start_menu_tokens() {
-        let img = logo(r"C:\Windows\explorer.exe").unwrap();
-        assert!(img.width() > 0 && img.height() > 0);
-        assert!(
-            img.pixels()
-                .any(|p| p[3] > 32 && (p[0] != p[1] || p[1] != p[2]))
-        );
-        let tokens = candidate_tokens("Microsoft.Windows.Photos_8wekyb3d8bbwe!App", "Photos");
-        assert!(tokens.iter().any(|t| t == "photos"));
-        assert!(tokens.iter().any(|t| t == "microsoftwindowsphotos"));
-        assert!(logo("").is_none());
-    }
-
-    #[test]
-    fn logo_cache_bounds_decoded_edge_and_enforces_lru_byte_budget() {
-        let oversized = RgbaImage::from_pixel(512, 256, image::Rgba([20, 40, 80, 255]));
-        let bounded = bound_logo_image(oversized);
-        assert_eq!(bounded.dimensions(), (MAX_LOGO_EDGE, MAX_LOGO_EDGE / 2));
-
-        // Padded logos must be cropped before bounding so visible detail stays full resolution.
-        let mut padded = RgbaImage::new(512, 512);
-        for y in 192..320 {
-            for x in 192..320 {
-                padded.put_pixel(x, y, image::Rgba([20, 120, 240, 255]));
-            }
-        }
-        let cropped_then_bounded =
-            bound_logo_image(crate::shell_icon_cache::crop_icon_padding(padded));
-        assert!(
-            cropped_then_bounded.width() >= 128 && cropped_then_bounded.width() <= MAX_LOGO_EDGE
-        );
-
-        let small = RgbaImage::from_pixel(48, 48, image::Rgba([10, 20, 30, 255]));
-        assert_eq!(bound_logo_image(small).dimensions(), (48, 48));
-
-        let mut cache = LogoCache::default();
-        for idx in 0..40 {
-            cache.insert(
-                format!("app-{idx}"),
-                Some(RgbaImage::new(MAX_LOGO_EDGE, MAX_LOGO_EDGE)),
-            );
-        }
-        assert!(cache.entries.len() <= MAX_CACHED_LOGOS);
-        assert!(cache.total_bytes <= MAX_LOGO_CACHE_BYTES);
-        assert!(matches!(cache.get("app-0"), LogoLookup::Miss));
-        assert!(matches!(cache.get("app-39"), LogoLookup::Hit(Some(_))));
-
-        cache.trim_idle(IDLE_LOGO_CACHE_KEEP);
-        assert!(cache.entries.len() <= IDLE_LOGO_CACHE_KEEP);
-    }
-
-    #[test]
     fn disabling_notifications_clears_active_device_and_charging_notices() -> Result<()> {
         let mut view = crate::motion::MainView::new(crate::Layout {
             widget: false,
@@ -398,9 +305,9 @@ mod tests {
             connected: true,
         };
         assert!(renderer.show_device(&mut view, device, 0.0)?);
-        assert!(view.device.is_some() && renderer.device_panel.is_some());
+        assert!(view.device.is_some() && renderer.notices.device().is_some());
         clear_device_notice_state(&mut view, &mut renderer);
-        assert!(view.device.is_none() && renderer.device_panel.is_none());
+        assert!(view.device.is_none() && renderer.notices.device().is_none());
 
         let charge = crate::battery::Charge::new(&vnotch_core::power::BatterySnapshot {
             has_battery: true,
@@ -409,9 +316,9 @@ mod tests {
             ..Default::default()
         });
         assert!(renderer.show_charge(&mut view, charge, 100.0)?);
-        assert!(view.device.is_some() && renderer.charge_panel.is_some());
+        assert!(view.device.is_some() && renderer.notices.charge().is_some());
         clear_device_notice_state(&mut view, &mut renderer);
-        assert!(view.device.is_none() && renderer.charge_panel.is_none());
+        assert!(view.device.is_none() && renderer.notices.charge().is_none());
         Ok(())
     }
 }
@@ -423,6 +330,26 @@ pub(super) struct Quotas {
 }
 
 impl Quotas {
+    pub(super) fn receive_usage(&mut self, view: &crate::motion::MainView) -> bool {
+        let Some(host) = &view.usage else {
+            return false;
+        };
+        let mut events = Vec::new();
+        host.events().drain_into(&mut events, usize::MAX);
+        let mut changed = false;
+        for event in events {
+            if let M05Event::AiUsageUpdated(snapshot) = event {
+                if view.settings.enable_ai_usage_monitoring {
+                    for alert in snapshot.alerts {
+                        self.enqueue(alert);
+                    }
+                }
+                changed = true;
+            }
+        }
+        changed && (super::UsageRefresh::visible(view) || !self.is_empty())
+    }
+
     fn enqueue(&mut self, alert: AiQuotaAlert) {
         if let Some(previous) = self.alerts.iter_mut().find(|old| {
             old.provider == alert.provider
@@ -433,7 +360,6 @@ impl Quotas {
             *previous = alert;
             return;
         }
-        // Match the bounded tracker in vnotch_core::ai_usage.
         if self.alerts.len() == 256 {
             self.alerts.remove(0);
         }
@@ -481,7 +407,6 @@ impl Quotas {
                     _ => false,
                 }
         });
-        // Four rows plus both headers fit inside the 416 DIP render target.
         let count = (4 - visible.len()).min(self.alerts.len());
         visible.extend(self.alerts.drain(..count));
         visible
@@ -493,8 +418,6 @@ enum Reply {
     Opened(bool),
 }
 
-// Each banner owns its completion queue. A late logo or click result can never
-// be consumed by the next banner, even for a recycled OS notification ID.
 struct Active {
     id: u32,
     created: i64,
@@ -513,6 +436,8 @@ pub(super) struct Session {
     monitor: Option<NotificationMonitorHost>,
     last_ms: i64,
     active: Option<Active>,
+    reminder: Option<usize>,
+    pub(super) locked: bool,
     focused: bool,
 }
 
@@ -530,259 +455,45 @@ fn send(queue: &EventQueue<Reply>, value: Reply) {
     }
 }
 
-fn bound_logo_image(image: RgbaImage) -> RgbaImage {
-    let (w, h) = image.dimensions();
-    let max_edge = w.max(h);
-    if max_edge <= MAX_LOGO_EDGE {
-        return image;
-    }
-    let scale = f64::from(MAX_LOGO_EDGE) / f64::from(max_edge);
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "Scaled logo dimensions are positive and strictly bounded by MAX_LOGO_EDGE"
-    )]
-    let (tw, th) = (
-        (f64::from(w) * scale).round().max(1.0) as u32,
-        (f64::from(h) * scale).round().max(1.0) as u32,
-    );
-    image::imageops::resize(&image, tw, th, image::imageops::FilterType::Triangle)
-}
-
-fn decode_bounded_image(bytes: &[u8]) -> Option<RgbaImage> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(8 * 1024 * 1024);
-    reader.limits(limits);
-    reader.decode().ok().map(image::DynamicImage::into_rgba8)
-}
-
-fn winrt_aumid_logo(app_id: &str) -> Option<RgbaImage> {
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-    if app_id.trim().is_empty() {
-        return None;
-    }
-    // SAFETY: Only this blocking worker uses this WinRT initialization scope.
-    // All WinRT objects created inside `read_aumid_logo_bytes` drop before `RoUninitialize`.
-    let bytes = unsafe {
-        let init = RoInitialize(RO_INIT_MULTITHREADED);
-        let bytes = read_aumid_logo_bytes(app_id);
-        if init.is_ok() {
-            RoUninitialize();
-        }
-        bytes
-    };
-    if bytes.is_empty() {
-        return None;
-    }
-    decode_bounded_image(&bytes)
-}
-
-fn direct_file_logo(path: &str) -> Option<RgbaImage> {
-    const ARTWORK_EXTS: [&str; 6] = ["png", "ico", "jpg", "jpeg", "webp", "bmp"];
-    let trimmed = path.trim().trim_matches('"');
-    if !can_probe_local_filesystem_path(trimmed) || !Path::new(trimmed).is_file() {
-        return None;
-    }
-    let ext = Path::new(trimmed)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str);
-    let is_artwork = ext.is_some_and(|e| ARTWORK_EXTS.iter().any(|k| e.eq_ignore_ascii_case(k)));
-    if is_artwork
-        && let Ok(meta) = std::fs::metadata(trimmed)
-        && meta.len() > 0
-        && meta.len() <= MAX_LOGO_FILE_BYTES
-        && let Ok(bytes) = std::fs::read(trimmed)
-        && let Some(image) = decode_bounded_image(&bytes)
-    {
-        return Some(image);
-    }
-    crate::shell_icon_cache::extract_app_icon_rgba(trimmed, false)
-}
-
-fn normalize_match_token(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn start_menu_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    for var in ["ProgramData", "APPDATA"] {
-        if let Some(base) = std::env::var_os(var) {
-            let dir = PathBuf::from(base)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs");
-            if dir.is_dir() {
-                roots.push(dir);
-            }
-        }
-    }
-    roots
-}
-
-fn push_lnk_if_matching(path: &Path, out: &mut Vec<(Box<str>, Box<str>)>) {
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-    {
-        return;
-    }
-    if let Some(stem) = path.file_stem().and_then(std::ffi::OsStr::to_str) {
-        let token = normalize_match_token(stem);
-        if !token.is_empty() {
-            out.push((
-                token.into_boxed_str(),
-                path.to_string_lossy().into_owned().into_boxed_str(),
-            ));
-        }
-    }
-}
-
-fn collect_lnk_entries(dir: &Path, depth: u8, out: &mut Vec<(Box<str>, Box<str>)>) {
-    if depth > MAX_START_MENU_DEPTH || out.len() >= MAX_START_MENU_LINKS {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= MAX_START_MENU_LINKS {
-            break;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_lnk_entries(&path, depth + 1, out);
-        } else if file_type.is_file() {
-            push_lnk_if_matching(&path, out);
-        }
-    }
-}
-
-fn start_menu_links() -> &'static [(Box<str>, Box<str>)] {
-    START_MENU_LINKS.get_or_init(|| {
-        let mut out = Vec::new();
-        for root in start_menu_roots() {
-            collect_lnk_entries(&root, 0, &mut out);
-        }
-        out.into_boxed_slice()
-    })
-}
-
-fn push_unique_token(tokens: &mut Vec<String>, raw: &str) {
-    let token = normalize_match_token(raw);
-    if !token.is_empty() && !tokens.contains(&token) {
-        tokens.push(token);
-    }
-}
-
-fn candidate_tokens(app_id: &str, norm_app: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    push_unique_token(&mut tokens, norm_app);
-    let trimmed = app_id.trim().trim_matches('"');
-    if trimmed.contains(['\\', '/']) {
-        if let Some(stem) = Path::new(trimmed)
-            .file_stem()
-            .and_then(std::ffi::OsStr::to_str)
-        {
-            push_unique_token(&mut tokens, stem);
-        }
-    } else if !trimmed.is_empty() {
-        let base = trimmed.split('!').next().unwrap_or(trimmed);
-        let family = base.split('_').next().unwrap_or(base);
-        push_unique_token(&mut tokens, family);
-        if let Some(tail) = family.rsplit('.').next() {
-            push_unique_token(&mut tokens, tail);
-        }
-    }
-    tokens
-}
-
-fn find_start_menu_lnk(app_id: &str, norm_app: &str) -> Option<&'static str> {
-    let candidates = candidate_tokens(app_id, norm_app);
-    if candidates.is_empty() {
-        return None;
-    }
-    let links = start_menu_links();
-    for cand in &candidates {
-        if let Some((_, path)) = links
-            .iter()
-            .find(|(stem, _)| stem.as_ref() == cand.as_str())
-        {
-            return Some(path.as_ref());
-        }
-    }
-    let mut best: Option<(&str, usize)> = None;
-    for cand in candidates.iter().filter(|c| c.len() >= 3) {
-        for (stem, path) in links {
-            if stem.contains(cand.as_str())
-                && best.is_none_or(|(_, best_len)| stem.len() < best_len)
-            {
-                best = Some((path.as_ref(), stem.len()));
-            }
-        }
-    }
-    best.map(|(path, _)| path)
-}
-
-fn resolve_logo_uncached(app_id: &str, norm_app: &str) -> Option<RgbaImage> {
-    winrt_aumid_logo(app_id)
-        .or_else(|| crate::shell_icon_cache::extract_registered_app_icon_rgba(app_id, 64))
-        .or_else(|| direct_file_logo(app_id))
-        .or_else(|| {
-            find_start_menu_lnk(app_id, norm_app)
-                .and_then(|lnk| crate::shell_icon_cache::extract_app_icon_rgba(lnk, false))
-        })
-        .map(crate::shell_icon_cache::crop_icon_padding)
-        .map(bound_logo_image)
-}
-
-fn resolve_logo(app_id: &str, norm_app: &str) -> Option<RgbaImage> {
-    let key = format!(
-        "{}\0{}",
-        app_id.trim().to_ascii_lowercase(),
-        norm_app.trim().to_ascii_lowercase()
-    );
-    if key == "\0" {
-        return None;
-    }
-    {
-        let mut guard = LOGO_CACHE.lock();
-        if let Some(cache) = guard.as_mut()
-            && let LogoLookup::Hit(cached) = cache.get(&key)
-        {
-            return cached;
-        }
-    }
-    let resolved = resolve_logo_uncached(app_id, norm_app);
-    let mut guard = LOGO_CACHE.lock();
-    let cache = guard.get_or_insert_with(LogoCache::default);
-    cache.insert(key, resolved.clone());
-    resolved
-}
-
-pub(super) fn trim_logo_cache() {
-    let mut guard = LOGO_CACHE.lock();
-    if let Some(cache) = guard.as_mut() {
-        cache.trim_idle(IDLE_LOGO_CACHE_KEEP);
-    }
-}
-
-fn logo(app: &str) -> Option<RgbaImage> {
-    resolve_logo(app, "")
-}
-
 impl Session {
+    fn start(&mut self, hwnd: HWND) {
+        if self.monitor.is_none() {
+            let monitor = NotificationMonitorHost::new();
+            monitor.events().set_target_hwnd(hwnd as isize);
+            monitor.set_enabled(true);
+            self.monitor = Some(monitor);
+        }
+    }
+
+    fn apply_replies(
+        &self,
+        banner: &mut Option<Banner>,
+        mut notice: Option<&mut crate::notification_view::Panel>,
+        now: f64,
+    ) -> bool {
+        let Some(banner) = banner else {
+            return false;
+        };
+        let replies = self.replies();
+        let changed = !replies.is_empty();
+        for reply in replies {
+            match reply {
+                Reply::Logo(image) => {
+                    if let Some(panel) = notice.as_deref_mut() {
+                        panel.set_logo(image);
+                    }
+                }
+                Reply::Opened(success) => {
+                    if !success {
+                        report(format_args!("Could not open notification source"));
+                    }
+                    banner.finish_activation(success, now);
+                }
+            }
+        }
+        changed
+    }
+
     fn latest(&mut self) -> Option<Message> {
         let mut pending = Vec::new();
         self.monitor
@@ -805,6 +516,7 @@ impl Session {
     }
 
     fn bind(&mut self, message: &Message, hwnd: isize) {
+        self.reminder = None;
         let results = Arc::new(EventQueue::new(2, hwnd, WM_VNOTCH_WAKE));
         self.active = Some(Active {
             id: message.notification_id,
@@ -818,15 +530,10 @@ impl Session {
             let app_id = message.app_id.clone();
             let norm_app = message.normalized_app.clone();
             runtime.spawn_blocking(move || {
-                if results.target_hwnd() != 0 {
-                    let image = if norm_app.is_empty() {
-                        logo(&app_id)
-                    } else {
-                        resolve_logo(&app_id, &norm_app)
-                    };
-                    if let Some(image) = image {
-                        send(&results, Reply::Logo(image));
-                    }
+                if results.target_hwnd() != 0
+                    && let Some(image) = super::notification_logo::resolve_logo(&app_id, &norm_app)
+                {
+                    send(&results, Reply::Logo(image));
                 }
             });
         }
@@ -873,7 +580,6 @@ pub(super) fn position(anchor: POINT, offset: (f64, f64), scale: f64) -> POINT {
     }
 }
 
-// Client coordinates would feed the moving popup's offset back into each sample.
 fn screen_point(msg: &MSG, scale: f64) -> (f64, f64) {
     (f64::from(msg.pt.x) / scale, f64::from(msg.pt.y) / scale)
 }
@@ -933,52 +639,183 @@ fn clear_device_notice_state(
     renderer: &mut crate::render::Renderer,
 ) {
     view.device = None;
-    renderer.device_panel = None;
-    renderer.charge_panel = None;
+    renderer.notices.clear_device();
+}
+
+#[derive(Clone, Copy)]
+enum BannerEffect {
+    Redraw(bool),
+    Click,
+    OpenReminder { keyboard: bool },
+}
+
+struct BannerInput<'a> {
+    hwnd: HWND,
+    banner: &'a mut Banner,
+    notifications: &'a Session,
+    quota: bool,
+    scale: f64,
+}
+
+impl BannerInput<'_> {
+    fn release_banner(&mut self, x: f64, now: f64, ms: i64) -> BannerEffect {
+        let banner = &mut *self.banner;
+        let was_closing = banner.closing();
+        let click = banner.release(x, ms);
+        release_capture(self.hwnd);
+        if click && self.notifications.reminder.is_some() {
+            BannerEffect::OpenReminder { keyboard: false }
+        } else if click && self.quota {
+            banner.dismiss(now, 0);
+            BannerEffect::Click
+        } else if (click && self.notifications.activate(banner, now, false))
+            || (!was_closing && banner.closing())
+        {
+            BannerEffect::Click
+        } else {
+            BannerEffect::Redraw(true)
+        }
+    }
+
+    fn banner_key(&mut self, msg: &MSG, now: f64) -> Option<BannerEffect> {
+        let banner = &mut *self.banner;
+        if banner.closing() {
+            return Some(BannerEffect::Redraw(false));
+        }
+        match u16::try_from(msg.wParam).ok()? {
+            VK_ESCAPE => {
+                banner.dismiss_immediate(now);
+                release_capture(self.hwnd);
+                Some(BannerEffect::Click)
+            }
+            VK_RETURN | VK_SPACE => {
+                if msg.lParam & (1 << 30) != 0 {
+                    return Some(BannerEffect::Redraw(false));
+                }
+                if self.notifications.reminder.is_some() {
+                    return Some(BannerEffect::OpenReminder { keyboard: true });
+                } else if self.quota {
+                    banner.dismiss_immediate(now);
+                    release_capture(self.hwnd);
+                } else if !self.notifications.activate(banner, now, true) {
+                    return Some(BannerEffect::Redraw(false));
+                }
+                Some(BannerEffect::Click)
+            }
+            _ => None,
+        }
+    }
+
+    fn banner_move_msg(&mut self, msg: &MSG, norm: (f64, f64), (now, ms): (f64, i64)) -> bool {
+        let banner = &mut *self.banner;
+        let point = screen_point(msg, self.scale);
+        if banner.pressed() && msg.wParam & 1 == 0 {
+            banner.cancel(now);
+            release_capture(self.hwnd);
+            banner_move(banner, point, norm, (now, ms));
+            return true;
+        }
+        banner_move(banner, point, norm, (now, ms))
+    }
+
+    fn banner_pointer(
+        &mut self,
+        msg: &MSG,
+        norm: (f64, f64),
+        (now, ms): (f64, i64),
+    ) -> Option<BannerEffect> {
+        if msg.message == WM_MOUSEMOVE {
+            return Some(BannerEffect::Redraw(self.banner_move_msg(
+                msg,
+                norm,
+                (now, ms),
+            )));
+        }
+        let banner = &mut *self.banner;
+        let point = screen_point(msg, self.scale);
+        match msg.message {
+            WM_MOUSELEAVE => banner.hover(false, now),
+            WM_LBUTTONDOWN if !banner.closing() => {
+                press_banner(self.hwnd, banner, (point, norm), (now, ms));
+            }
+            WM_LBUTTONUP if banner.pressed() => {
+                banner.hover(!super::outside_shell(), now);
+                return Some(self.release_banner(point.0, now, ms));
+            }
+            // SAFETY: Ignore capture changes queued before a fresh pointer press.
+            RELEASE if unsafe { GetCapture() } != self.hwnd && banner.pressed() => {
+                banner.hover(!super::outside_shell(), now);
+                banner.cancel(now);
+            }
+            WM_RBUTTONUP if !banner.closing() => {
+                banner.dismiss(now, 0);
+                release_capture(self.hwnd);
+                return Some(BannerEffect::Click);
+            }
+            WM_MOUSEWHEEL
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | super::WM_RBUTTONDOWN
+            | WM_RBUTTONUP => return Some(BannerEffect::Redraw(false)),
+            _ => return None,
+        }
+        Some(BannerEffect::Redraw(true))
+    }
 }
 
 impl Preview {
-    fn prepare_banner_input(&mut self, now: f64) {
-        self.hover_due = None;
-        self.panels.keyboard_focus = None;
-        self.panels.tooltip.hide();
-        let inside = std::mem::take(&mut self.view.hovered) && !super::outside_shell();
-        if inside && let Some(banner) = &mut self.view.notification {
-            // A stationary pointer over the compact view already owns leave tracking.
-            banner.hover(true, now);
-        }
-        let cursor = if self.surface.renderer.quota.is_some() {
-            super::CursorKind::Arrow
-        } else {
-            super::CursorKind::Hand
-        };
-        super::CURSOR_KIND.set(cursor);
+    pub(super) fn can_show_note_reminder(&self) -> bool {
+        self.view.settings.show_system_notifications
+            && self.view.navigation.contains(super::NotchView::Notes)
+            && !self.notifications.locked
+            && self.visibility.allows_note_reminder()
+            && !self.panels.notch.in_spotlight()
+            && !self.startup.active()
+            && quota_slot_available(&self.view)
     }
 
-    pub(super) fn receive_usage(&mut self) -> bool {
-        let Some(host) = &self.view.usage else {
-            return false;
-        };
-        let mut events = Vec::new();
-        host.events().drain_into(&mut events, usize::MAX);
-        let mut changed = false;
-        for event in events {
-            if let M05Event::AiUsageUpdated(snapshot) = event {
-                if self.view.settings.enable_ai_usage_monitoring {
-                    for alert in snapshot.alerts {
-                        self.quotas.enqueue(alert);
-                    }
-                }
-                changed = true;
-            }
+    pub(super) fn note_reminder_due(&self) -> bool {
+        self.can_show_note_reminder()
+            && self
+                .view
+                .notes
+                .next_reminder()
+                .is_some_and(|time| time <= crate::notes::unix_now())
+    }
+
+    pub(super) fn present_note_reminder(&mut self, now: f64) -> Result<bool> {
+        if !self.note_reminder_due() {
+            return Ok(false);
         }
-        changed && (self.usage_visible() || !self.quotas.is_empty())
+        if self.visibility.hidden() {
+            self.wake_from_idle(super::desktop_layer::millis_i64(now));
+        }
+        let message = Message {
+            normalized_app: self.surface.renderer.locale.get("nav.notes"),
+            normalized_title: self.surface.renderer.locale.get("notes.due"),
+            ..Message::default()
+        };
+        let area = self
+            .placement
+            .notification_area(self.surface.scale, self.view.island);
+        if !self
+            .surface
+            .renderer
+            .notify_in_area(&mut self.view, &message, (now, area))?
+        {
+            return Ok(false);
+        }
+        self.banner_session().release_banner_focus();
+        self.notifications.active = None;
+        self.notifications.reminder = self.view.notes.consume_due(crate::notes::unix_now(), now);
+        self.banner_session().prepare_banner_input(now);
+        Ok(true)
     }
 
     pub(super) fn present_quotas(&mut self, now: f64) -> Result<bool> {
         if self.quotas.is_empty()
             || self.visibility.hidden()
-            || self.panels.spotlight_owns_notch
+            || self.panels.notch.in_spotlight()
             || !quota_slot_available(&self.view)
         {
             return Ok(false);
@@ -992,85 +829,13 @@ impl Preview {
             self.surface
                 .renderer
                 .notify_quota(&mut self.view, &alerts, (now, fps, reduced))?;
-            self.release_banner_focus();
+            self.banner_session().release_banner_focus();
             self.notifications.active = None;
-            self.prepare_banner_input(now);
+            self.notifications.reminder = None;
+            self.banner_session().prepare_banner_input(now);
             return Ok(true);
         }
         Ok(false)
-    }
-
-    fn release_banner_focus(&mut self) {
-        if std::mem::take(&mut self.notifications.focused)
-            && !self.editing()
-            && let Err(error) = self.focus_editor(false)
-        {
-            report(format_args!("Release notification focus: {error}"));
-        }
-    }
-
-    pub(super) fn clear_banner(&mut self) {
-        self.release_banner_focus();
-        if self.notifications.active.take().is_some() || self.surface.renderer.quota.is_some() {
-            release_capture(self.hwnd);
-            super::CURSOR_KIND.set(super::CursorKind::Arrow);
-        }
-        self.view.notification = None;
-        self.surface.renderer.notice = None;
-        self.surface.renderer.quota = None;
-    }
-
-    pub(super) fn configure_notifications(&mut self, enabled: bool) {
-        if !enabled || self.probe {
-            if self.surface.renderer.quota.is_none() {
-                self.clear_banner();
-            }
-            if !enabled {
-                clear_device_notice_state(&mut self.view, &mut self.surface.renderer);
-            }
-            self.notifications = Session::default();
-        } else if self.notifications.monitor.is_none() {
-            let monitor = NotificationMonitorHost::new();
-            monitor.events().set_target_hwnd(self.hwnd as isize);
-            monitor.set_enabled(true);
-            self.notifications.monitor = Some(monitor);
-        }
-    }
-
-    fn apply_notification_replies(&mut self, now: f64) -> bool {
-        let Some(banner) = &mut self.view.notification else {
-            return false;
-        };
-        let replies = self.notifications.replies();
-        let changed = !replies.is_empty();
-        for reply in replies {
-            match reply {
-                Reply::Logo(image) => {
-                    if let Some(panel) = &mut self.surface.renderer.notice {
-                        panel.set_logo(image);
-                    }
-                }
-                Reply::Opened(success) => {
-                    if !success {
-                        report(format_args!("Could not open notification source"));
-                    }
-                    banner.finish_activation(success, now);
-                }
-            }
-        }
-        changed
-    }
-
-    fn notification_area(&self) -> (f64, f64) {
-        self.display_bounds
-            .as_ref()
-            .map_or((f64::INFINITY, f64::INFINITY), |screen| {
-                screen.notification_area(
-                    self.monitor_center.y,
-                    self.surface.scale,
-                    self.view.island,
-                )
-            })
     }
 
     pub(super) fn present_notification(
@@ -1079,7 +844,9 @@ impl Preview {
         now: f64,
         ms: i64,
     ) -> Result<bool> {
-        let area = self.notification_area();
+        let area = self
+            .placement
+            .notification_area(self.surface.scale, self.view.island);
         match self
             .surface
             .renderer
@@ -1088,7 +855,7 @@ impl Preview {
             Ok(true) => {
                 release_capture(self.hwnd);
                 self.notifications.bind(item, self.hwnd as isize);
-                self.prepare_banner_input(now);
+                self.banner_session().prepare_banner_input(now);
                 self.check_visibility(ms)?;
                 Ok(true)
             }
@@ -1101,146 +868,164 @@ impl Preview {
     }
 
     pub(super) fn refresh_notifications(&mut self, now: f64, ms: i64) -> Result<bool> {
-        if self
-            .startup
-            .as_ref()
-            .is_some_and(|startup| startup.blocked(now))
-            || self.panels.spotlight_owns_notch
-        {
+        if self.startup.blocked(now) || self.panels.notch.in_spotlight() {
             let _ = self.notifications.latest();
-            return Ok(self.apply_notification_replies(now));
+            return Ok(self.notifications.apply_replies(
+                &mut self.view.notification,
+                self.surface.renderer.notices.notice_mut(),
+                now,
+            ));
         }
         if let Some(item) = self.notifications.latest() {
             if self.visibility.hidden() {
                 self.wake_from_idle(ms);
                 if self.visibility.hidden() {
-                    return Ok(self.apply_notification_replies(now));
+                    return Ok(self.notifications.apply_replies(
+                        &mut self.view.notification,
+                        self.surface.renderer.notices.notice_mut(),
+                        now,
+                    ));
                 }
             }
             if self.present_notification(&item, now, ms)? {
                 return Ok(true);
             }
         }
-        Ok(self.apply_notification_replies(now))
+        Ok(self.notifications.apply_replies(
+            &mut self.view.notification,
+            self.surface.renderer.notices.notice_mut(),
+            now,
+        ))
     }
 
-    fn release_banner(&mut self, x: f64, now: f64, ms: i64) {
-        let Some(banner) = &mut self.view.notification else {
-            return;
+    pub(super) fn banner_session(&mut self) -> BannerSession<'_> {
+        BannerSession {
+            hwnd: self.hwnd,
+            notifications: &mut self.notifications,
+            view: &mut self.view,
+            surface: &mut self.surface,
+            clipboard: &self.clipboard,
+            page_input: &mut self.page_input,
+            hover: &mut self.hover,
+            tooltip: &mut self.panels.tooltip,
+            probe: self.probe,
+        }
+    }
+}
+
+pub(super) struct BannerSession<'a> {
+    hwnd: HWND,
+    notifications: &'a mut Session,
+    view: &'a mut super::MainView,
+    surface: &'a mut super::Surface,
+    clipboard: &'a super::tray_win32::Session,
+    page_input: &'a mut super::PageInput,
+    hover: &'a mut super::HoverTimer,
+    tooltip: &'a mut super::Tooltip,
+    probe: bool,
+}
+
+impl BannerSession<'_> {
+    fn prepare_banner_input(&mut self, now: f64) {
+        self.hover.cancel();
+        self.page_input.keyboard_focus = None;
+        self.tooltip.hide();
+        let inside = std::mem::take(&mut self.view.hovered) && !super::outside_shell();
+        if inside && let Some(banner) = &mut self.view.notification {
+            banner.hover(true, now);
+        }
+        let cursor = if self.surface.renderer.notices.has_quota() {
+            super::CursorKind::Arrow
+        } else {
+            super::CursorKind::Hand
         };
-        let was_closing = banner.closing();
-        let click = banner.release(x, ms);
-        release_capture(self.hwnd);
-        if click && self.surface.renderer.quota.is_some() {
-            banner.dismiss(now, 0);
-            self.play_cue(vnotch_core::audio::InteractionCue::Click);
-        } else if (click && self.notifications.activate(banner, now, false))
-            || (!was_closing && banner.closing())
+        super::WINDOW_INPUT.with(|input| input.cursor.set(cursor));
+    }
+
+    fn open_note_reminder(&mut self, now: f64) {
+        if let Some(index) = self.notifications.reminder {
+            self.clear_banner();
+            self.view.navigate_tab(super::NotchView::Notes, now);
+            self.view.notes.open_reminder(index, now);
+        }
+    }
+
+    fn release_banner_focus(&mut self) {
+        if std::mem::take(&mut self.notifications.focused)
+            && !self.clipboard.editing(self.view, self.page_input)
+            && let Err(error) = super::WindowInput::focus_editor(self.hwnd, false)
         {
-            self.play_cue(vnotch_core::audio::InteractionCue::Click);
+            report(format_args!("Release notification focus: {error}"));
+        }
+    }
+
+    pub(super) fn clear_banner(&mut self) {
+        self.release_banner_focus();
+        let reminder = self.notifications.reminder.take().is_some();
+        if self.notifications.active.take().is_some()
+            || self.surface.renderer.notices.has_quota()
+            || reminder
+        {
+            release_capture(self.hwnd);
+            super::WINDOW_INPUT.with(|input| input.cursor.set(super::CursorKind::Arrow));
+        }
+        self.view.notification = None;
+        self.surface.renderer.notices.clear_banner();
+    }
+
+    pub(super) fn configure_notifications(&mut self, enabled: bool) {
+        if !enabled || self.probe {
+            if !self.surface.renderer.notices.has_quota() {
+                self.clear_banner();
+            }
+            if !enabled {
+                clear_device_notice_state(self.view, &mut self.surface.renderer);
+            }
+            *self.notifications = Session::default();
+        } else {
+            self.notifications.start(self.hwnd);
         }
     }
 
     fn banner_light_norm(&mut self, msg: &MSG, now: f64) -> (f64, f64) {
         let frame = self.view.frame(now);
-        let (local_x, local_y) = self.notch_point(msg.lParam, frame.width);
+        let (local_x, local_y) =
+            self.surface
+                .notch_point(msg.lParam, frame.width, self.view.island);
         (
             local_x / frame.width.max(1.0),
             local_y / frame.height.max(1.0),
         )
     }
 
-    fn banner_key(&mut self, msg: &MSG, now: f64) -> Option<bool> {
-        if msg.message != WM_KEYDOWN {
-            return None;
-        }
-        let banner = self.view.notification.as_mut()?;
-        if banner.closing() {
-            return Some(false);
-        }
-        match u16::try_from(msg.wParam).ok()? {
-            VK_ESCAPE => {
-                banner.dismiss_immediate(now);
-                release_capture(self.hwnd);
-                self.play_cue(vnotch_core::audio::InteractionCue::Click);
-                Some(true)
-            }
-            VK_RETURN | VK_SPACE => {
-                if msg.lParam & (1 << 30) != 0 {
-                    return Some(false);
+    fn banner_controls(&mut self) -> Option<BannerInput<'_>> {
+        Some(BannerInput {
+            hwnd: self.hwnd,
+            banner: self.view.notification.as_mut()?,
+            notifications: self.notifications,
+            quota: self.surface.renderer.notices.has_quota(),
+            scale: self.surface.scale,
+        })
+    }
+
+    fn apply_banner_effect(&mut self, effect: BannerEffect, now: f64) -> bool {
+        match effect {
+            BannerEffect::Redraw(changed) => return changed,
+            BannerEffect::OpenReminder { keyboard } => {
+                self.open_note_reminder(now);
+                if !keyboard {
+                    return true;
                 }
-                if self.surface.renderer.quota.is_some() {
-                    banner.dismiss_immediate(now);
-                    release_capture(self.hwnd);
-                } else if !self.notifications.activate(banner, now, true) {
-                    return Some(false);
-                }
-                self.play_cue(vnotch_core::audio::InteractionCue::Click);
-                Some(true)
             }
-            _ => None,
+            BannerEffect::Click => {}
         }
-    }
-
-    fn banner_move_msg(
-        &mut self,
-        msg: &MSG,
-        norm: (f64, f64),
-        (now, ms): (f64, i64),
-    ) -> Option<bool> {
-        let banner = self.view.notification.as_mut()?;
-        let point = screen_point(msg, self.surface.scale);
-        if banner.pressed() && msg.wParam & 1 == 0 {
-            banner.cancel(now);
-            release_capture(self.hwnd);
-            banner_move(banner, point, norm, (now, ms));
-            return Some(true);
+        if !self.probe {
+            crate::sounds::play(
+                &self.view.settings,
+                vnotch_core::audio::InteractionCue::Click,
+            );
         }
-        Some(banner_move(banner, point, norm, (now, ms)))
-    }
-
-    fn dismiss_banner_rclick(&mut self, now: f64) {
-        if let Some(banner) = &mut self.view.notification {
-            banner.dismiss(now, 0);
-        }
-        release_capture(self.hwnd);
-        self.play_cue(vnotch_core::audio::InteractionCue::Click);
-    }
-
-    fn banner_pointer(
-        &mut self,
-        msg: &MSG,
-        norm: (f64, f64),
-        (now, ms): (f64, i64),
-    ) -> Option<bool> {
-        if msg.message == WM_MOUSEMOVE {
-            return self.banner_move_msg(msg, norm, (now, ms));
-        }
-        let banner = self.view.notification.as_mut()?;
-        let point = screen_point(msg, self.surface.scale);
-        match msg.message {
-            WM_MOUSELEAVE => banner.hover(false, now),
-            WM_LBUTTONDOWN if !banner.closing() => {
-                press_banner(self.hwnd, banner, (point, norm), (now, ms));
-            }
-            WM_LBUTTONUP if banner.pressed() => {
-                banner.hover(!super::outside_shell(), now);
-                self.release_banner(point.0, now, ms);
-            }
-            // SAFETY: Ignore capture changes queued before a fresh pointer press.
-            RELEASE if unsafe { GetCapture() } != self.hwnd && banner.pressed() => {
-                banner.hover(!super::outside_shell(), now);
-                banner.cancel(now);
-            }
-            WM_RBUTTONUP if !banner.closing() => self.dismiss_banner_rclick(now),
-            WM_MOUSEWHEEL
-            | WM_LBUTTONDOWN
-            | WM_LBUTTONUP
-            | super::WM_RBUTTONDOWN
-            | WM_RBUTTONUP => return Some(false),
-            _ => return None,
-        }
-        Some(true)
+        true
     }
 
     pub(super) fn banner_input(&mut self, msg: &MSG, now: f64, ms: i64) -> Result<Option<bool>> {
@@ -1251,13 +1036,16 @@ impl Preview {
             self.release_banner_focus();
             return Ok(None);
         }
-        if let Some(redraw) = self.banner_key(msg, now) {
-            return Ok(Some(redraw));
+        if msg.message == WM_KEYDOWN
+            && let Some(effect) = self
+                .banner_controls()
+                .and_then(|mut input| input.banner_key(msg, now))
+        {
+            return Ok(Some(self.apply_banner_effect(effect, now)));
         }
         let norm = if matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN) {
-            self.track_leave()?;
+            super::WindowInput::track_window_leave(self.hwnd)?;
             let norm = self.banner_light_norm(msg, now);
-            // Sampling can complete a reduced-motion dismissal during this message.
             if self.view.notification.is_none() {
                 return Ok(Some(true));
             }
@@ -1265,17 +1053,25 @@ impl Preview {
         } else {
             (0.5, 0.5)
         };
-        if msg.message == WM_LBUTTONDOWN
-            && self.surface.renderer.quota.is_none()
-            && self
-                .view
-                .notification
-                .as_ref()
-                .is_some_and(|banner| !banner.closing())
-        {
-            self.focus_editor(true)?;
-            self.notifications.focused = true;
-        }
-        Ok(self.banner_pointer(msg, norm, (now, ms)))
+self.focus_banner(msg)?;
+        let effect = self
+            .banner_controls()
+            .and_then(|mut input| input.banner_pointer(msg, norm, (now, ms)));
+        Ok(effect.map(|effect| self.apply_banner_effect(effect, now)))
+    }
+
+    fn focus_banner(&mut self,msg:&MSG)->Result<()> {
+            if msg.message == WM_LBUTTONDOWN
+                && !self.surface.renderer.notices.has_quota()
+                && self
+                    .view
+                    .notification
+                    .as_ref()
+                    .is_some_and(|banner| !banner.closing())
+            {
+                super::WindowInput::focus_editor(self.hwnd, true)?;
+                self.notifications.focused = true;
+            }
+    Ok(())
     }
 }

@@ -19,7 +19,7 @@ use crate::error::VnCoreError;
 use crate::seam::SecretProtector;
 
 /// Current settings schema version matching `SettingsMigrator.CurrentVersion`.
-pub const CURRENT_SETTINGS_VERSION: i32 = 15;
+pub const CURRENT_SETTINGS_VERSION: i32 = 16;
 /// Default system battery identifier (`NotchSettings.SystemBatteryDeviceId`).
 pub const SYSTEM_BATTERY_DEVICE_ID: &str = "";
 /// Auto Bluetooth battery identifier (`NotchSettings.AutoBluetoothBatteryDeviceId`).
@@ -786,8 +786,8 @@ impl Default for NotchSettings {
             track_codex_usage: true,
             track_claude_usage: true,
             codex_usage_executable: String::new(),
-            nav_tab_order: "Media,Secondary,Timer,AudioMixer,Camera,AiUsage".to_owned(),
-            visible_nav_tabs: "Media,Secondary,Timer,AudioMixer,Camera,AiUsage".to_owned(),
+            nav_tab_order: crate::platform::DEFAULT_NAV_TABS.to_owned(),
+            visible_nav_tabs: crate::platform::DEFAULT_NAV_TABS.to_owned(),
             clock_page_style: "analog".to_owned(),
             process_priority: "Normal".to_owned(),
             gpu_preference: 0,

@@ -1,5 +1,3 @@
-//! Native playback model and the same M10 media engine used by the WPF player.
-
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -264,7 +262,6 @@ mod tests {
         assert_eq!(track_a.as_ptr(), row_track.as_ptr());
         assert_eq!(artist_a.as_ptr(), row_artist.as_ptr());
 
-        // Progress-only updates reuse the same Arc<str> allocations with identical pointers.
         song.position_ticks = 5 * TICKS_PER_SECOND;
         playback.replace_snapshot(song, Some((100.0, false)));
         let (track_b, artist_b) = playback.metadata_snapshot();
@@ -380,25 +377,21 @@ mod tests {
             ..Default::default()
         };
         player.update(song.clone());
-        // Normal 1s progress step does not animate an external seek.
         song.position_ticks = 3601 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 100.0, false);
         assert!(!player.seek_tween.animating(120.0));
         assert_eq!(player.position, 3601 * TICKS_PER_SECOND);
-        // External +15s seek on a 2h track (fraction delta ~0.002 < 0.035) must still animate.
         song.position_ticks = 3616 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 200.0, false);
         assert!(player.seek_tween.animating(260.0));
         let mid = player.active_fraction(260.0);
         assert!(mid > 3601.0 / 7200.0 && mid < 3616.0 / 7200.0);
         assert!(!player.seek_tween.animating(500.0));
-        // Backward external -10s seek also animates smoothly.
         song.position_ticks = 3606 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 600.0, false);
         let back = player.active_fraction(660.0);
         assert!(player.seek_tween.animating(660.0));
         assert!(back < 3616.0 / 7200.0 && back > 3606.0 / 7200.0);
-        // Incoming external seek snapshot while actively dragging must not clobber the drag.
         assert!(player.press_at((150.0, 85.735), 1000.0, false));
         player.drag_at(211.5, 1020.0);
         assert!(player.is_seek_dragging());
@@ -408,7 +401,6 @@ mod tests {
         assert!(player.is_seek_dragging());
         assert_eq!(player.position, dragged);
         assert!(!player.seek_tween.animating(1060.0));
-        // Track change cancels active drag and rewinds toward the new track position.
         song.track = "Episode 2".into();
         song.position_ticks = 0;
         player.update_animated(song, 1100.0, false);
@@ -556,24 +548,20 @@ mod tests {
         assert!(player.press_at((211.5, 114.0), 90.0, false));
         assert!(player.release_at((211.5, 114.0), 100.0, false).is_some());
 
-        // Stale SMTC tick carrying old is_playing=true must not reverse the morph.
         player.update_animated(song.clone(), 150.0, false);
         assert!(player.play_morph.value(200.0) < 0.5);
 
-        // After 180ms morph finishes, slow SMTC must keep Play icon without snapping back.
         let mut late_frame = crate::motion::Frame::default();
         player.sample(&mut late_frame, 350.0, false);
         assert!((late_frame.transport.play_morph - 0.0).abs() < 1e-6);
         assert!(late_frame.transport.play_morph_animating);
 
-        // Confirmation clears pending_play smoothly without restarting animation.
         song.is_playing = false;
         player.update_animated(song, 400.0, false);
         assert!(player.pending_play.is_none());
         assert!(!player.play_morph.animating(410.0));
         assert!((player.play_morph.value(410.0) - 0.0).abs() < 1e-6);
 
-        // If a toggle is never confirmed, set_now past timeout smoothly animates back.
         assert!(player.press_at((211.5, 114.0), 690.0, false));
         assert!(player.release_at((211.5, 114.0), 700.0, false).is_some());
         player.set_now(1600.0);
@@ -762,19 +750,15 @@ mod tests {
         };
         player.update_animated(song.clone(), 0.0, false);
         player.apply_progress_tick(25 * TICKS_PER_SECOND);
-        // Same stale SMTC anchor timestamp should not roll live position back.
         song.is_pinned = true;
         player.update_animated(song.clone(), 100.0, false);
         assert_eq!(player.position, 25 * TICKS_PER_SECOND);
-        // Small backward lag (< 2s) while playing should also be ignored.
         song.position_ticks = 24 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 200.0, false);
         assert_eq!(player.position, 25 * TICKS_PER_SECOND);
-        // Genuine backward seek jump (>= 2s with a new timestamp) is accepted.
         song.position_ticks = 5 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 300.0, false);
         assert_eq!(player.position, 5 * TICKS_PER_SECOND);
-        // Paused snapshot always updates position.
         player.apply_progress_tick(20 * TICKS_PER_SECOND);
         song.is_playing = false;
         song.position_ticks = 19 * TICKS_PER_SECOND;
@@ -1193,7 +1177,7 @@ const EXTERNAL_SEEK_THRESHOLD_TICKS: u64 = 2 * TICKS_PER_SECOND.unsigned_abs();
 const PREV_CONSECUTIVE_WINDOW_MS: f64 = DEFAULT_CONSECUTIVE_REWIND_MS as f64;
 const PREV_REWIND_GUARD_MS: f64 = 5000.0;
 const USER_SEEK_GUARD_MS: f64 = 1500.0;
-type Command = (TransportAction, i64);
+pub(crate) type Command = (TransportAction, i64);
 
 enum Work {
     Transport(Command, String),
@@ -1962,6 +1946,40 @@ fn skip_progress(start: Option<f64>, now: f64) -> f64 {
 }
 
 impl Playback {
+    pub(super) fn leave_page(&mut self, now: f64, reduced: bool) {
+        self.cancel_press(now);
+        self.lyrics.hide_at(now);
+        self.video.hide_at(now, reduced);
+    }
+
+    pub(super) fn advance_artwork(
+        &mut self,
+        settings: &NotchSettings,
+        (now, reduced): (f64, bool),
+        media_visible: bool,
+    ) -> f64 {
+        self.video.advance(now, reduced);
+        self.lyrics.advance_hide(now);
+        let expanded = media_visible && self.lyrics.active() && self.video.frame.is_none();
+        self.artwork.sync_lyrics(
+            settings,
+            crate::lyrics::Presentation {
+                expanded,
+                reduced: self.lyrics.reduced,
+            },
+            now,
+        );
+        self.artwork.advance(now)
+    }
+
+    pub fn needs_high_fps(&self, now: f64) -> bool {
+        self.snapshot.is_playing
+            || self.seeking
+            || self.artwork.animating()
+            || self.lyrics.moving()
+            || self.moving(now)
+    }
+
     pub fn set_reduced(&mut self, reduced: bool) {
         self.lyrics.reduced = reduced;
         if self.reduced == reduced {
@@ -2389,7 +2407,6 @@ impl Playback {
             return false;
         }
         if position_ticks.abs_diff(target) < EXTERNAL_SEEK_THRESHOLD_TICKS {
-            // Only clear on a real SMTC snapshot so queued pre-seek events cannot slip in after a local tick.
             if confirm_on_match {
                 self.seek_guard = None;
             }
@@ -2488,7 +2505,6 @@ impl Playback {
         if entering_pending {
             self.rewind_duration_ticks = self.snapshot.duration_ticks;
         }
-        // A title update during the same rewind must not restart its clock.
         let rewind = (self.snapshot.is_timeline_pending && self.seek_tween.animating(now))
             .then_some(self.seek_tween);
         let prev_play = (self.play_morph, self.pending_play);
@@ -2635,7 +2651,6 @@ impl Playback {
             self.apply_progress_tick(position_ticks);
             return;
         }
-        // The host tick can report a seek before the matching snapshot arrives.
         let previous = (self.position, self.active_fraction(self.last_now));
         self.apply_progress_tick(position_ticks);
         self.update_animated_progress(
@@ -2901,7 +2916,6 @@ impl Playback {
                 let _ = self.prepare_previous_track(now, self.reduced);
             }
             TransportAction::Next => {
-                // Only animate progress back to zero after the session actually switches tracks.
                 self.last_prev_rewind = None;
                 self.rewind_guard_until = None;
                 self.seek_guard = None;
@@ -2921,7 +2935,6 @@ fn current_utc_dotnet_ticks() -> i64 {
     UNIX_EPOCH_DOTNET_TICKS.saturating_add(ticks)
 }
 
-// The settings worker owns the writer so shutdown drains pending entries.
 static LOG: std::sync::Mutex<std::sync::Weak<RuntimeLogEngine>> =
     std::sync::Mutex::new(std::sync::Weak::new());
 
@@ -2966,7 +2979,6 @@ pub(super) fn report(message: std::fmt::Arguments<'_>) {
     if let Some(monitor) = diagnostics {
         let line = message.to_string();
         let category = line.split([' ', ':']).next().unwrap_or("NativePreview");
-        // The monitor rate-limits its own ring independently of the file log.
         let _ = monitor.push_log(vnotch_core::perf::PerfHealthLevel::Warning, category, &line);
     }
     let logger = LOG
@@ -2999,7 +3011,6 @@ pub struct Player {
     transport: parking_lot::Mutex<Option<(Sender<Work>, JoinHandle<()>)>>,
 }
 
-// Revocation takes effect during preview. Enabling requires Save or restoring a saved value.
 fn apply_inspection(host: &MediaEngineHost, settings: &NotchSettings, committed: bool) {
     if committed || !settings.enable_browser_url_inspection {
         host.set_browser_url_inspection(settings.enable_browser_url_inspection);
@@ -3091,8 +3102,6 @@ impl Player {
         if guard.is_none() {
             let (sender, receiver) = bounded::<Work>(4);
             let transport = Arc::clone(&self.host);
-            // MediaEngineHost::transport waits for the system session to answer.
-            // Spawn lazily on first media control click off the UI thread.
             match thread::Builder::new()
                 .name("preview-transport".into())
                 .stack_size(512 * 1024)
@@ -3213,7 +3222,6 @@ impl Drop for Player {
         self.host.stop();
         if let Some((sender, worker)) = transport {
             drop(sender);
-            // An unresponsive external COM server must not hold the UI thread on exit.
             if worker.is_finished() && worker.join().is_err() {
                 report(format_args!(
                     "Media transport thread terminated unexpectedly"

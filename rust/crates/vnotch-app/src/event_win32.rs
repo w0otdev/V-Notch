@@ -1,0 +1,183 @@
+use super::{
+    BLUR, DEFERRED_STARTUP, DeferredStartup, Duration, GLASS_FRAME, MSG, NotchView, POWER_CHANGED,
+    Preview, QUOTA_PREVIEW, REPOSITION, RESTORE_ANCHOR, RESUME, Result, SESSION_CHANGE,
+    SPI_SETWORKAREA, Surface, TIMER, WINDOW_INPUT, WM_CHAR, WM_SETTINGCHANGE, WM_TIMER,
+    WM_VNOTCH_WAKE, WPARAM, desktop_layer, step_ime_state, visibility,
+};
+
+fn desktop_event(host: &mut Preview, msg: &MSG) -> Result<Option<bool>> {
+    if msg.message == DEFERRED_STARTUP {
+        return DeferredStartup::handle(host, msg.wParam).map(Some);
+    }
+    if msg.message == WM_SETTINGCHANGE {
+        host.refresh_motion();
+        if msg.wParam == SPI_SETWORKAREA as usize {
+            reposition(host, true)?;
+        }
+        return Ok(Some(true));
+    }
+    if msg.message == GLASS_FRAME {
+        if host.clock.animating() {
+            host.workers.glass.mark_dirty();
+            return Ok(Some(false));
+        }
+        return Ok(Some(host.receive_glass()));
+    }
+    if msg.message == QUOTA_PREVIEW && !host.probe {
+        host.quotas
+            .preview(msg.wParam, msg.lParam, crate::usage_view::now_seconds()?);
+        return Ok(Some(true));
+    }
+    Ok(None)
+}
+
+fn handle_ime(host: &mut Preview, msg: &MSG) -> bool {
+    let mut composing = WINDOW_INPUT.with(|input| input.composing.get());
+    let gated = step_ime_state(&mut composing, msg.message, msg.wParam);
+    WINDOW_INPUT.with(|input| input.composing.set(composing));
+    if gated {
+        super::WindowInput::dispatch(host.hwnd, &mut host.clipboard, msg);
+    }
+    gated
+}
+
+fn shell_timer(host: &mut Preview, wparam: WPARAM, ms: i64) -> Result<Option<bool>> {
+    match wparam {
+        visibility::POLL => Ok(Some(host.check_visibility(ms)?)),
+        desktop_layer::SHELL_LAYER_TIMER => {
+            host.z_order().check_shell_layer(ms);
+            Ok(Some(false))
+        }
+        desktop_layer::ZORDER_BURST_TIMER => {
+            host.z_order().tick_zorder_burst(ms);
+            Ok(Some(false))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn system_or_banner(host: &mut Preview, msg: &MSG, now: f64, ms: i64) -> Result<Option<bool>> {
+    if msg.message == WM_TIMER && host.tray_session().handle_drop_timer(msg.wParam, now) {
+        return Ok(Some(true));
+    }
+    if msg.message == WM_TIMER
+        && let Some(redraw) = shell_timer(host, msg.wParam, ms)?
+    {
+        return Ok(Some(redraw));
+    }
+    if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_HOTKEY {
+        let changed = if host.invisible_shortcut.matches(msg.wParam, msg.lParam) {
+            if host.panels.system_menu_open() {
+                host.dismiss_system_menu(now);
+            }
+            host.toggle_invisible(now)?
+        } else {
+            host.clipboard_shortcut(msg, now, ms)?
+        };
+        return Ok(Some(changed));
+    }
+    if let Some(redraw) = host.banner_session().banner_input(msg, now, ms)? {
+        return Ok(Some(redraw));
+    }
+    if msg.message == WM_VNOTCH_WAKE {
+        return super::backend_refresh::refresh(host, now, ms).map(Some);
+    }
+    Ok(None)
+}
+
+pub(super) fn event(host: &mut Preview, msg: &MSG, elapsed: Duration) -> Result<bool> {
+    if let Some(changed) = desktop_event(host, msg)? {
+        return Ok(changed);
+    }
+    let now = elapsed.as_secs_f64() * 1000.0;
+    host.panels.last_now = now;
+    let ms = i64::try_from(elapsed.as_millis())?;
+    if msg.message == SESSION_CHANGE {
+        return Ok(super::session_win32::handle_change(
+            host, msg.wParam, now, ms,
+        ));
+    }
+    if host.startup.blocks_input(msg, now) || handle_ime(host, msg) {
+        return Ok(false);
+    }
+    let ticks = i64::try_from(elapsed.as_nanos() / 100)?;
+    let had_focus = host.page_input.keyboard_focus.is_some();
+    if let Some(changed) = host.extended_keyboard_navigation(msg, (now, ticks))? {
+        return Ok(changed);
+    }
+    if let Some(redraw) = system_or_banner(host, msg, now, ms)? {
+        return Ok(redraw);
+    }
+    if host.view.target() == NotchView::Notes
+        && let Some(changed) = host.page_keyboard().notes_key(msg, now)?
+    {
+        return Ok(changed);
+    }
+    if let Some(changed) = host.accessibility_key(msg, now, ticks) {
+        return Ok(changed);
+    }
+    let changed = pointer_input(host, msg, now, ticks)?;
+    Ok(changed || (had_focus && host.page_input.keyboard_focus.is_none()))
+}
+
+fn reposition(host: &mut Preview, cancel_drag: bool) -> Result<()> {
+    if cancel_drag {
+        host.placement.cancel_drag(host.hwnd);
+    }
+    host.gesture_input().cancel_gesture();
+    host.panels.tooltip.hide_now();
+    host.workers.glass.stop();
+    host.close_system_menu();
+    host.status_menus().close_status_menus();
+    host.banner_session().clear_banner();
+    host.workers.session_unlock.discard_backup();
+    host.surface = Surface::new(host.hwnd, host.view.island)?;
+    host.surface.renderer.configure(&host.view.settings);
+    host.view.mixer.configure(&host.view.settings);
+    host.select_display(&host.view.settings.clone_clean());
+    Ok(())
+}
+
+fn handle_resume(host: &mut Preview) -> Result<()> {
+    host.workers.battery.request_refresh();
+    host.refresh_motion();
+    host.desktop_layer.explorer_changed(host.hwnd);
+    reposition(host, true)
+}
+
+pub(super) fn pointer_input(host: &mut Preview, msg: &MSG, now: f64, ticks: i64) -> Result<bool> {
+    use super::pointer_win32::{PointerEvent, PointerResult};
+    match (PointerEvent { msg, now, ticks }).dispatch(host)? {
+        PointerResult::Handled(redraw) => Ok(redraw),
+        PointerResult::Continue { hover } => Ok(remaining_input(host, msg, now, ticks)? || hover),
+    }
+}
+
+fn remaining_input(host: &mut Preview, msg: &MSG, now: f64, ticks: i64) -> Result<bool> {
+    match msg.message {
+        WM_TIMER if msg.wParam == TIMER && super::scheduler::settings_frame(host, now)? => {
+            return Ok(false);
+        }
+        WM_TIMER if msg.wParam == TIMER => return super::scheduler::tick(host, now, ticks),
+        WM_CHAR if host.view.timer.input().is_some() => {
+            host.timer_input().character(msg.wParam, (now, ticks));
+        }
+        BLUR if host.view.timer.input().is_some() => {
+            host.view.timer.blur((now, ticks), host.reduced_motion);
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMECHANGE | RESTORE_ANCHOR => {
+            return Ok(true);
+        }
+        POWER_CHANGED => {
+            host.workers.battery.request_refresh();
+            return Ok(false);
+        }
+        RESUME => handle_resume(host)?,
+        REPOSITION => reposition(host, msg.wParam == 0)?,
+        _ => {
+            super::WindowInput::dispatch(host.hwnd, &mut host.clipboard, msg);
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

@@ -1,4 +1,3 @@
-//! Desktop placement uses the resting notch bounds, independent of the slide.
 use super::{HIT_AREA, Preview};
 use crate::media::report;
 use crate::motion::progress;
@@ -32,8 +31,6 @@ use windows_sys::Win32::UI::{
     },
 };
 
-// Timer IDs 1..=4 on the main HWND belong to window::TIMER, visibility::POLL,
-// and update_win32::{CHECK, POLL}.
 pub(super) const SHELL_LAYER_TIMER: usize = 5;
 pub(super) const ZORDER_BURST_TIMER: usize = 6;
 
@@ -126,7 +123,7 @@ mod tests {
         let result = (|| -> crate::Result<()> {
             let mut host = create_preview(hwnd, view, preferences, false)?;
             host.reduced_motion = false;
-            host.monitor_center.y = -100_000;
+            host.placement.center.y = -100_000;
             host.desktop_layer.order = Order::Desktop;
             let recording = PrivacyStateSnapshot {
                 is_enabled: true,
@@ -134,7 +131,7 @@ mod tests {
                 ..Default::default()
             };
             host.view.privacy.queue_snapshot(recording.clone())?;
-            assert!(host.refresh_backends(0., 0)?);
+            assert!(crate::window::backend_refresh::refresh(&mut host, 0., 0)?);
             let layer = &mut host.desktop_layer;
             assert_eq!(layer.target(Activity::Promote, 0.), Some(Order::Top));
             layer.begin(Order::Top, true, 0.);
@@ -155,7 +152,7 @@ mod tests {
                 host.check_visibility(ms)?;
                 assert!(host.visibility.hidden());
                 assert!(host.desktop_layer.is_demoted());
-                assert!(host.repaint_due());
+                assert!(crate::window::scheduler::repaint_due(&host));
             }
             host.finish_visibility_hide(5750.);
             assert!(!host.visibility.visible_on_screen());
@@ -165,10 +162,15 @@ mod tests {
                 recording,
             ] {
                 host.view.privacy.queue_snapshot(state)?;
-                assert!(!host.refresh_backends(6000., 6000)?);
+                assert!(!crate::window::backend_refresh::refresh(
+                    &mut host, 6000., 6000
+                )?);
                 assert!(host.visibility.hidden());
                 assert!(host.desktop_layer.is_demoted());
-                assert_eq!(host.next_interval(6000.), Duration::ZERO);
+                assert_eq!(
+                    crate::window::scheduler::next_interval(&host, 6000.),
+                    Duration::ZERO
+                );
             }
             assert!(host.wake_from_idle(6100));
             assert!(!host.desktop_layer.is_demoted());
@@ -805,7 +807,6 @@ fn has_overlapping_shell_bar_above(self_hwnd: HWND, hit: RECT, monitor_top: i32)
     if self_hwnd.is_null() || !non_empty_rect(hit) {
         return false;
     }
-    // `std::process::id()` wraps `GetCurrentProcessId()`.
     let self_pid = std::process::id();
     // SAFETY: `GetWindow(GW_HWNDPREV)` walks top-level Z-order strictly above `self_hwnd`.
     let mut cur = unsafe { GetWindow(self_hwnd, GW_HWNDPREV) };
@@ -856,6 +857,18 @@ impl Drop for ZOrderWatchdog {
 }
 
 impl ZOrderWatchdog {
+    fn drain_events(&self, hwnd: HWND) -> ShellEventBatch {
+        let mut events = Vec::new();
+        self.events.drain_into(&mut events, 16);
+        collect_shell_batch(&events, hwnd as i64)
+    }
+
+    fn poll_burst(&mut self, hwnd: HWND, now_ms: i64) -> bool {
+        let (fired, next_delay) = self.burst.poll(now_ms);
+        self.schedule_burst_timer(hwnd, next_delay);
+        fired
+    }
+
     fn start(&mut self, hwnd: HWND) {
         if self.hook.is_some() {
             return;
@@ -885,8 +898,8 @@ impl ZOrderWatchdog {
     fn sync_shell_timer(&mut self, hwnd: HWND, active: bool) {
         if active {
             if !self.shell_timer_active {
-                // SAFETY: This UI-thread HWND owns SHELL_LAYER_TIMER.
                 let ok =
+                    // SAFETY: The owning thread installs a window timer with a numeric ID and no callback.
                     unsafe { SetTimer(hwnd, SHELL_LAYER_TIMER, SHELL_LAYER_POLL_MS, None) != 0 };
                 self.shell_timer_active = ok;
                 if !ok {
@@ -991,6 +1004,33 @@ enum Activity {
     Away,
 }
 
+fn desktop_pointer(hwnd: HWND, settings: Option<HWND>, top: i32, margin: i32) -> Activity {
+    let mut point = POINT::default();
+    let has_cursor;
+    // SAFETY: Query current input state on the HWND owner thread. No borrowed
+    // window pointers leave this block, only the cursor coordinates do.
+    unsafe {
+        has_cursor = GetCursorPos(&raw mut point) != 0;
+        let foreground = GetForegroundWindow();
+        let owned = |window: HWND| {
+            !window.is_null()
+                && window != hwnd
+                && (GetAncestor(window, GA_ROOTOWNER) == hwnd || settings == Some(window))
+        };
+        if owned(foreground) || owned(GetCapture()) || has_cursor && owned(WindowFromPoint(point)) {
+            return Activity::Promote;
+        }
+        if GetCapture() == hwnd {
+            return Activity::Hold;
+        }
+    }
+    if has_cursor {
+        pointer(HIT_AREA.get(), top, margin, point)
+    } else {
+        Activity::Away
+    }
+}
+
 fn pointer(bounds: RECT, top: i32, margin: i32, point: POINT) -> Activity {
     if super::visibility::at_reveal_edge(bounds, top, margin, point) {
         return Activity::Promote;
@@ -1070,8 +1110,6 @@ fn place_window(hwnd: HWND, anchor: HWND) -> io::Result<()> {
 
 fn place_at_anchor(anchor: HWND, mut place: impl FnMut(HWND) -> io::Result<()>) -> io::Result<()> {
     match place(anchor) {
-        // A recording overlay or shell window can reject insertion relative to its HWND.
-        // Lower our own popup without referencing that window.
         Err(error) if anchor != HWND_TOPMOST && error.kind() == io::ErrorKind::PermissionDenied => {
             place(HWND_BOTTOM)
         }
@@ -1094,6 +1132,28 @@ fn apply_desktop_placement(hwnd: HWND, rect: RECT) -> io::Result<bool> {
 }
 
 impl Layer {
+    fn sync_activity(
+        &mut self,
+        hwnd: HWND,
+        activity: Option<Activity>,
+        (now, reduced): (f64, bool),
+    ) -> (bool, bool) {
+        let was_desktop = self.order == Order::Desktop;
+        let redraw = if let Some(activity) = activity {
+            if let Some(order) = self.target(activity, now) {
+                self.check(hwnd, order, (now, reduced))
+            } else {
+                if self.has_ready_probe() {
+                    self.probe = None;
+                }
+                false
+            }
+        } else {
+            self.reset(hwnd)
+        };
+        (redraw, was_desktop && self.order == Order::Top)
+    }
+
     pub(super) fn defer_topmost(&mut self, now: Instant) {
         self.status_until = Some(now + Duration::from_millis(180));
     }
@@ -1120,10 +1180,6 @@ impl Layer {
 
     pub(super) fn sync_shell_timer(&mut self, hwnd: HWND, active: bool) {
         self.watchdog.sync_shell_timer(hwnd, active);
-    }
-
-    pub(super) fn trigger_tray_menu_burst(&mut self, hwnd: HWND, now_ms: i64) {
-        self.watchdog.trigger_burst(hwnd, now_ms, TRAY_MENU_BURST);
     }
 
     pub(super) fn ensure_desktop(&mut self, hwnd: HWND) {
@@ -1205,7 +1261,6 @@ impl Layer {
     }
 
     fn begin(&mut self, order: Order, animate: bool, now: f64) -> Option<Order> {
-        // Shell-bar retries refresh placement even when the layer stays the same.
         if !animate || self.order == order || self.retry_order == Some(order) {
             self.phase = Phase::Rest;
             return Some(order);
@@ -1217,7 +1272,6 @@ impl Layer {
         None
     }
 
-    // The second coordinate is the fraction of the full upward displacement.
     pub(super) fn pose(&mut self, now: f64) -> (f64, f64) {
         match self.phase {
             Phase::Hide(start) => {
@@ -1409,18 +1463,26 @@ impl Layer {
 
 impl Preview {
     fn desktop_activity(&self, now: f64) -> Activity {
-        if self.view.notification.is_some() && self.surface.renderer.quota.is_none()
+        if self.view.notification.is_some() && !self.surface.renderer.notices.has_quota()
             || self.view.target() != NotchView::Compact
             || self.panels.system_menu.is_some()
-            || self.notch_drag.is_some()
-            || self.panels.spotlight_owns_notch
+            || self.placement.dragging()
+            || self.panels.notch.in_spotlight()
         {
             return Activity::Promote;
         }
-        let cursor = self.desktop_pointer();
+        let cursor = desktop_pointer(
+            self.hwnd,
+            self.panels
+                .settings_window
+                .as_ref()
+                .map(|dialog| dialog.hwnd),
+            self.placement.center.y,
+            self.view.settings.hover_zone_margin,
+        );
         if cursor == Activity::Away
-            && (self.startup.is_some()
-                || now < self.hold_until
+            && (self.startup.active()
+                || now < self.startup.hold_until
                 || self.view.running()
                 || self.gestures.tracking()
                 || self.gestures.pending_tap()
@@ -1432,127 +1494,20 @@ impl Preview {
         }
     }
 
-    fn desktop_pointer(&self) -> Activity {
-        let mut point = POINT::default();
-        let has_cursor;
-        // SAFETY: Query current input state on the HWND owner thread. No borrowed
-        // window pointers leave this block, only the cursor coordinates do.
-        unsafe {
-            has_cursor = GetCursorPos(&raw mut point) != 0;
-            let foreground = GetForegroundWindow();
-            let owned = |window: HWND| {
-                !window.is_null()
-                    && window != self.hwnd
-                    && (GetAncestor(window, GA_ROOTOWNER) == self.hwnd
-                        || self
-                            .panels
-                            .settings_window
-                            .as_ref()
-                            .is_some_and(|s| s.hwnd == window))
-            };
-            if owned(foreground)
-                || owned(GetCapture())
-                || has_cursor && owned(WindowFromPoint(point))
-            {
-                return Activity::Promote;
-            }
-            if GetCapture() == self.hwnd {
-                return Activity::Hold;
-            }
-        }
-        if has_cursor {
-            pointer(
-                HIT_AREA.get(),
-                self.monitor_center.y,
-                self.view.settings.hover_zone_margin,
-                point,
-            )
-        } else {
-            Activity::Away
-        }
-    }
-
-    pub(super) fn should_stay_on_desktop_layer(&self) -> bool {
-        self.view.settings.stay_behind_windows
-            && self.view.target() == NotchView::Compact
-            && self.desktop_layer.is_demoted()
-    }
-
-    pub(super) fn zorder_suspended(&self) -> bool {
-        self.panels.spotlight_owns_notch
-            || self.panels.system_menu.is_some()
-            || self.panels.power_menu.is_some()
-            || self.bluetooth.open()
-            || self.network.open()
-            || self.display.open()
-            || self.desktop_layer.status_closing(Instant::now())
-            || matches!(self.view.tray.overlay, crate::tray::Overlay::Menu(..))
-    }
-
-    pub(super) fn ensure_topmost(&mut self, force: bool, now_ms: i64) {
-        if self.visibility.hidden() || self.zorder_suspended() {
-            return;
-        }
-        if self.should_stay_on_desktop_layer() {
-            if force {
-                self.desktop_layer.ensure_desktop(self.hwnd);
-            }
-            return;
-        }
-        self.desktop_layer
-            .watchdog
-            .ensure_topmost(self.hwnd, force, now_ms);
-    }
-
-    pub(super) fn promote_for_interaction(&mut self, now_ms: i64) {
-        self.desktop_layer.cancel_demotion(self.hwnd);
-        self.ensure_topmost(true, now_ms);
-    }
-
-    pub(super) fn activate_zorder_watchdog(&mut self) {
-        if self.probe {
-            return;
-        }
-        self.desktop_layer
-            .sync_shell_timer(self.hwnd, !self.visibility.hidden());
-        self.ensure_topmost(true, 0);
-    }
-
-    pub(super) fn check_shell_layer(&mut self, now_ms: i64) {
-        let _ = self.enforce_shell_layer(now_ms);
-    }
-
-    fn enforce_shell_layer(&mut self, now_ms: i64) -> bool {
-        if self.visibility.hidden() || self.zorder_suspended() {
-            return false;
-        }
-        let monitor_top = self
-            .display_bounds
-            .as_ref()
-            .map_or(self.monitor_center.y, |screen| screen.anchor().y);
-        let action = classify_shell_layer(self.should_stay_on_desktop_layer(), || {
-            has_overlapping_shell_bar_above(self.hwnd, HIT_AREA.get(), monitor_top)
-        });
-        match action {
-            ShellLayerAction::EnsureDesktop => {
-                self.desktop_layer.ensure_desktop(self.hwnd);
-                false
-            }
-            ShellLayerAction::AssertTopmost => {
-                self.ensure_topmost(true, now_ms);
-                true
-            }
-            ShellLayerAction::None => false,
-        }
-    }
-
-    pub(super) fn tick_zorder_burst(&mut self, now_ms: i64) {
-        let (fired, next_delay) = self.desktop_layer.watchdog.burst.poll(now_ms);
-        self.desktop_layer
-            .watchdog
-            .schedule_burst_timer(self.hwnd, next_delay);
-        if fired {
-            self.ensure_topmost(true, now_ms);
+    pub(super) fn z_order(&mut self) -> ZOrder<'_> {
+        ZOrder {
+            hwnd: self.hwnd,
+            layer: &mut self.desktop_layer,
+            view: &self.view,
+            placement: &self.placement,
+            hidden: self.visibility.hidden(),
+            probe: self.probe,
+            menu_blocked: self.panels.notch.in_spotlight()
+                || self.panels.system_menu.is_some()
+                || self.panels.power_menu.is_some()
+                || self.status.bluetooth.open()
+                || self.status.network.open()
+                || self.status.display.open(),
         }
     }
 
@@ -1564,67 +1519,150 @@ impl Preview {
         self.check_desktop_layer(now)
     }
 
-    fn sync_foreground_zorder(&mut self, fg_hwnd: i64, now_ms: i64) {
-        if self.visibility.hidden() || self.zorder_suspended() {
-            return;
-        }
-        if self.should_stay_on_desktop_layer() {
-            self.desktop_layer.ensure_desktop(self.hwnd);
-            return;
-        }
-        self.ensure_topmost(true, now_ms);
-        let spec = burst_spec_for_foreground(isize::try_from(fg_hwnd).unwrap_or(0) as HWND);
-        self.desktop_layer
-            .watchdog
-            .trigger_burst(self.hwnd, now_ms, spec);
-    }
-
     pub(super) fn refresh_foreground(&mut self, now_ms: i64) -> io::Result<bool> {
-        let mut events = Vec::new();
-        self.desktop_layer
-            .watchdog
-            .events
-            .drain_into(&mut events, 16);
-        let batch = collect_shell_batch(&events, self.hwnd as i64);
-        let mut changed = false;
-        if let Some(fg_hwnd) = batch.foreground_hwnd {
-            changed = self.check_visibility(now_ms)?;
-            self.sync_foreground_zorder(fg_hwnd, now_ms);
-        }
-        if batch.topmost_obscured && self.enforce_shell_layer(now_ms) {
-            self.desktop_layer
-                .watchdog
-                .trigger_burst(self.hwnd, now_ms, MYDOCKFINDER_BURST);
+        let batch = self.desktop_layer.watchdog.drain_events(self.hwnd);
+        let changed = if batch.foreground_hwnd.is_some() {
+            self.check_visibility(now_ms)?
+        } else {
+            false
+        };
+        if batch.foreground_hwnd.is_some() || batch.topmost_obscured {
+            self.z_order().apply_shell_events(batch, now_ms);
         }
         let probe_redraw = self.finish_pending_overlap_probe(now_ms);
         Ok(changed || probe_redraw)
     }
 
     pub(super) fn check_desktop_layer(&mut self, now: f64) -> bool {
-        // The HWND is still visible during the slide. Resetting it here would put
-        // it above the foreground application until SW_HIDE completes.
         if self.visibility.hidden() {
             self.desktop_layer.probe = None;
             return false;
         }
-        let was_desktop = self.desktop_layer.order == Order::Desktop;
-        let redraw = if self.view.settings.stay_behind_windows {
-            let activity = self.desktop_activity(now);
-            if let Some(order) = self.desktop_layer.target(activity, now) {
-                self.desktop_layer
-                    .check(self.hwnd, order, (now, self.reduced_motion))
-            } else {
-                if self.desktop_layer.has_ready_probe() {
-                    self.desktop_layer.probe = None;
-                }
-                false
-            }
-        } else {
-            self.desktop_layer.reset(self.hwnd)
-        };
-        if was_desktop && self.desktop_layer.order == Order::Top {
-            self.ensure_topmost(true, millis_i64(now));
+        let activity = self
+            .view
+            .settings
+            .stay_behind_windows
+            .then(|| self.desktop_activity(now));
+        let (redraw, promoted) =
+            self.desktop_layer
+                .sync_activity(self.hwnd, activity, (now, self.reduced_motion));
+        if promoted {
+            self.z_order().ensure_topmost(true, millis_i64(now));
         }
         redraw
+    }
+}
+
+pub(super) struct ZOrder<'a> {
+    hwnd: HWND,
+    layer: &'a mut Layer,
+    view: &'a super::MainView,
+    placement: &'a super::placement::State,
+    hidden: bool,
+    probe: bool,
+    menu_blocked: bool,
+}
+
+impl ZOrder<'_> {
+    fn should_stay_on_desktop_layer(&self) -> bool {
+        self.view.settings.stay_behind_windows
+            && self.view.target() == NotchView::Compact
+            && self.layer.is_demoted()
+    }
+
+    fn zorder_suspended(&self) -> bool {
+        self.menu_blocked
+            || self.layer.status_closing(Instant::now())
+            || matches!(self.view.tray.overlay, crate::tray::Overlay::Menu(..))
+    }
+
+    pub(super) fn ensure_topmost(&mut self, force: bool, now_ms: i64) {
+        if self.hidden || self.zorder_suspended() {
+            return;
+        }
+        if self.should_stay_on_desktop_layer() {
+            if force {
+                self.layer.ensure_desktop(self.hwnd);
+            }
+            return;
+        }
+        self.layer.watchdog.ensure_topmost(self.hwnd, force, now_ms);
+    }
+
+    pub(super) fn promote_for_interaction(&mut self, now_ms: i64) {
+        self.layer.cancel_demotion(self.hwnd);
+        self.ensure_topmost(true, now_ms);
+    }
+
+    pub(super) fn activate_zorder_watchdog(&mut self) {
+        if self.probe {
+            return;
+        }
+        self.layer.sync_shell_timer(self.hwnd, !self.hidden);
+        self.ensure_topmost(true, 0);
+    }
+
+    pub(super) fn restore_after_tray_menu(&mut self, now_ms: i64) {
+        self.layer
+            .watchdog
+            .trigger_burst(self.hwnd, now_ms, TRAY_MENU_BURST);
+        self.ensure_topmost(true, now_ms);
+        self.check_shell_layer(now_ms);
+        self.layer.sync_shell_timer(self.hwnd, !self.hidden);
+    }
+
+    pub(super) fn check_shell_layer(&mut self, now_ms: i64) {
+        let _ = self.enforce_shell_layer(now_ms);
+    }
+
+    fn enforce_shell_layer(&mut self, now_ms: i64) -> bool {
+        if self.hidden || self.zorder_suspended() {
+            return false;
+        }
+        let monitor_top = self.placement.monitor_top();
+        let action = classify_shell_layer(self.should_stay_on_desktop_layer(), || {
+            has_overlapping_shell_bar_above(self.hwnd, HIT_AREA.get(), monitor_top)
+        });
+        match action {
+            ShellLayerAction::EnsureDesktop => {
+                self.layer.ensure_desktop(self.hwnd);
+                false
+            }
+            ShellLayerAction::AssertTopmost => {
+                self.ensure_topmost(true, now_ms);
+                true
+            }
+            ShellLayerAction::None => false,
+        }
+    }
+
+    pub(super) fn tick_zorder_burst(&mut self, now_ms: i64) {
+        if self.layer.watchdog.poll_burst(self.hwnd, now_ms) {
+            self.ensure_topmost(true, now_ms);
+        }
+    }
+
+    fn apply_shell_events(&mut self, batch: ShellEventBatch, now_ms: i64) {
+        if let Some(fg_hwnd) = batch.foreground_hwnd {
+            self.sync_foreground_zorder(fg_hwnd, now_ms);
+        }
+        if batch.topmost_obscured && self.enforce_shell_layer(now_ms) {
+            self.layer
+                .watchdog
+                .trigger_burst(self.hwnd, now_ms, MYDOCKFINDER_BURST);
+        }
+    }
+
+    fn sync_foreground_zorder(&mut self, fg_hwnd: i64, now_ms: i64) {
+        if self.hidden || self.zorder_suspended() {
+            return;
+        }
+        if self.should_stay_on_desktop_layer() {
+            self.layer.ensure_desktop(self.hwnd);
+            return;
+        }
+        self.ensure_topmost(true, now_ms);
+        let spec = burst_spec_for_foreground(isize::try_from(fg_hwnd).unwrap_or(0) as HWND);
+        self.layer.watchdog.trigger_burst(self.hwnd, now_ms, spec);
     }
 }

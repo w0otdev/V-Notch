@@ -1,7 +1,5 @@
-//! Timer interactions and the existing Rust countdown/ambient audio engines.
-
 use crate::motion::{Curve, HoverFade, PressBounce, ValueTween, haptic_bounce, mix, progress};
-use crate::tray::{Modifiers, TextField, TextMove};
+use crate::text_field::{Modifiers, TextField, TextMove};
 use std::io;
 use std::path::PathBuf;
 use vnotch_core::VnCoreError;
@@ -141,7 +139,7 @@ mod tests {
     #[test]
     fn duration_field_replaces_selections_and_retains_text_only_during_exit()
     -> Result<(), VnCoreError> {
-        use crate::tray::{Modifiers, TextMove};
+        use crate::text_field::{Modifiers, TextMove};
         let mut panel = Timer::default();
         panel.press_at(Control::Edit, (100.0, 0), false)?;
         assert_eq!(panel.caret_deadline(120.0, false), None);
@@ -780,6 +778,37 @@ impl Drop for Timer {
 }
 
 impl Timer {
+    pub(super) fn advance_countdown(
+        &mut self,
+        (now, ticks): (f64, i64),
+        reduced: bool,
+    ) -> Result<bool, VnCoreError> {
+        let completed = self.update(ticks)?;
+        self.sync_at(now, reduced);
+        if completed {
+            self.cancel();
+        }
+        Ok(completed)
+    }
+
+    pub(super) fn apply_completion(
+        &mut self,
+        restart: bool,
+        (now, ticks, reduced): (f64, i64, bool),
+    ) -> Result<(), VnCoreError> {
+        self.press(Control::Reset, ticks)?;
+        if restart {
+            self.press(Control::Play, ticks)?;
+        }
+        self.release();
+        self.sync_at(now, reduced);
+        Ok(())
+    }
+
+    pub fn needs_high_fps(&self, clock_page_style: &str) -> bool {
+        clock_page_style == "analog" || matches!(self.held, Control::Step(_))
+    }
+
     pub fn load_preferences(&mut self) -> super::Result<()> {
         let Some(root) = std::env::var_os("LOCALAPPDATA") else {
             return Ok(());
@@ -816,6 +845,11 @@ impl Timer {
     pub fn release(&mut self) {
         self.field.dragging = false;
         self.held = Control::None;
+    }
+
+    pub(super) fn begin_unfold(&mut self, from_compact: bool, animate_at: Option<f64>) {
+        let delay = if from_compact { 35.0 } else { 40.0 };
+        self.set_unfold(animate_at.map(|now| now + delay));
     }
 
     pub fn set_unfold(&mut self, start: Option<f64>) {
@@ -1191,7 +1225,6 @@ impl Timer {
         time: (f64, i64),
         reduced: bool,
     ) -> Result<(), VnCoreError> {
-        // Step repeat and volume tracking begin on press. A button click needs a matching release.
         if !control.on_release() {
             return self.press_at(control, time, reduced);
         }
@@ -1450,7 +1483,6 @@ impl Timer {
         self.anim
             .step_alpha
             .set(if state.is_running { 0.4 } else { 1.0 }, now, ms(200.0));
-        // Running ticks already advance continuously. Only discrete edits animate the fill.
         self.anim.progress.set(
             state.progress,
             now,

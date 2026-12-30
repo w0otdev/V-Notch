@@ -1,4 +1,3 @@
-//! Content of the settings scroll viewer. The containing view clips controls and hits together.
 use super::{Action, INK, MUTED, Result, SECTIONS, SWATCHES, Section, TEXT, Ui, WHITE};
 use crate::canvas::{Color, Rect, tint};
 use crate::settings::{Cleanup, Transfer};
@@ -11,7 +10,6 @@ use vnotch_core::settings::NotchSettings;
 
 pub(super) const CARD_RADIUS: f64 = 18.0;
 
-// Exact WPF SettingsWindow.xaml five-point star path in its 24x24 viewbox.
 const STAR_PATH: [[f64; 2]; 10] = [
     [12.0, 2.0],
     [15.09, 8.26],
@@ -25,7 +23,6 @@ const STAR_PATH: [[f64; 2]; 10] = [
     [8.91, 8.26],
 ];
 
-// Exact WPF LyricsProviderUp 7-vertex arrow path in its 16x16 viewbox.
 const ARROW_PATH: [[f64; 2]; 7] = [
     [8.0, 2.5],
     [2.5, 8.0],
@@ -104,7 +101,6 @@ fn arrow_key(list: List, source: usize, up: bool) -> String {
     format!("arrow.{tag}.{source}.{up}")
 }
 
-// SettingsWindow.AnimateButtonSuccessFeedback uses quadratic ease-out for each fade.
 fn privacy_feedback(ms: f64) -> (bool, f64) {
     let remaining = |t: f64| (1.0 - t).powi(2);
     if ms < 120.0 {
@@ -134,7 +130,6 @@ struct Flag {
     write: fn(&mut NotchSettings) -> &mut bool,
 }
 
-// Keep both accessors bound to the same property without cloning settings to paint switches.
 macro_rules! flag {
     ($field:ident) => {
         Flag {
@@ -548,7 +543,6 @@ impl Ui<'_> {
             } else if focus >= 1.0 {
                 ui.canvas.fill(rect, 12.0, ui.accent);
             } else {
-                // SettingsInputBorder's three white stops over CardBg, blending toward hover/focus.
                 let blend = |stop: Color| tint(tint(stop, [72, 72, 82], hover), ui.accent, focus);
                 ui.canvas
                     .gradient(rect, 12.0, (blend([62; 3]), blend([29; 3]), blend([21; 3])));
@@ -1790,7 +1784,6 @@ impl Ui<'_> {
     }
 
     pub(super) fn behavior(&mut self, top: f64) -> Result<f64> {
-        // CardBorderStyle includes 16 DIP of trailing scrollable space.
         self.card(top, self.card_height - bottom_space(Section::Behavior));
         let mut y = top + 43.0;
         for &(key, field) in rows(Section::Behavior) {
@@ -2073,7 +2066,6 @@ impl Ui<'_> {
             height += f64::from(u32::try_from(lines.len())?) * 18.0;
             hints.push(lines);
         }
-        // The local-only panel, three section headers and the settings rows share the same viewport.
         let local_height = 61.0 + f64::from(u32::try_from(hints[0].len())?) * 18.0;
         let height = height + 61.0 + 12.0 * 72.0 + 3.0 * 27.9333 + 110.0;
         self.card(top, height);
@@ -3053,8 +3045,6 @@ impl Ui<'_> {
             y,
             flag!(enable_dynamic_island_mode),
         )?;
-        // The 4 DIP gap below the 36 DIP switch places this hint just outside
-        // the initial viewport when the announcement banner is visible.
         self.component(y + 22.0, 18.0, |ui| {
             ui.text(
                 "settings.dynamicIslandMode.hint",
@@ -3189,6 +3179,7 @@ impl Ui<'_> {
             "nav.audio",
             "nav.camera",
             "nav.aiUsage",
+            "nav.notes",
         ];
         let Some(i) = SUPPORTED_NAV_TAB_KEYS
             .iter()
@@ -3254,8 +3245,16 @@ impl Ui<'_> {
         let visible = parse_unique_tokens(&visible_csv);
         let keys = order(&self.editor.data, List::Tabs);
         let width = self.control_right - 254.0;
-        self.canvas
-            .fill([254.0, y + 56.0, width, 280.0], 14.0, [20; 3]);
+        self.canvas.fill(
+            [
+                254.0,
+                y + 56.0,
+                width,
+                16.0 + 44.0 * crate::canvas::layout_count(keys.len()),
+            ],
+            14.0,
+            [20; 3],
+        );
         y += 86.0;
         let list_start = y;
         let top_idx = self.editor.row_top_index(List::Tabs);
@@ -3320,8 +3319,6 @@ impl Ui<'_> {
     fn border_options(&mut self, top: f64) -> Result<f64> {
         let enabled = self.editor.data.enable_notch_border;
         let (stretch, opacity) = self.feedback.border_pose(enabled);
-        // SettingsTreePanel.Margin is outside the LayoutTransform. Only the
-        // 108 DIP contents shrink. The 6/4 DIP margins vanish on Collapsed.
         let content_h = 108.0 + self.notch_error_height(1, self.control_right - 282.0)?;
         let top = top + 6.0;
         let height = content_h * stretch;
@@ -3333,8 +3330,6 @@ impl Ui<'_> {
             self.swatches(2, top + 32.0)?;
             return Ok(extent);
         }
-        // LayoutTransform compresses the entire group, including the text and
-        // rounded corners. Render at full size and sample it once as a unit.
         let target = &mut self.canvas.target;
         let px =
             |dip| vnotch_core::platform::round_to_i32_ties_even(dip * target.scale).unsigned_abs();

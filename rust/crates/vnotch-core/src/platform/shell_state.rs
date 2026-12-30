@@ -38,6 +38,7 @@ pub enum NotchView {
     Camera = 5,
     /// AI usage tracker view.
     AiUsage = 6,
+    Notes = 7,
 }
 
 impl NotchView {
@@ -52,6 +53,7 @@ impl NotchView {
             4 => Some(Self::AudioMixer),
             5 => Some(Self::Camera),
             6 => Some(Self::AiUsage),
+            7 => Some(Self::Notes),
             _ => None,
         }
     }

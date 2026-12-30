@@ -1,5 +1,3 @@
-//! MainWindow.NavTabs.cs uses the same ordered slots for rendering, input and persistence.
-
 use super::motion::{Curve, ValueTween, mix, progress};
 use vnotch_core::platform::{
     NotchView,
@@ -11,13 +9,15 @@ use vnotch_core::platform::{
 use vnotch_core::settings::NotchSettings;
 
 const PITCH: f64 = 26.0;
-const PAGES: [NotchView; 6] = [
+pub const TAB_COUNT: usize = SUPPORTED_NAV_TAB_KEYS.len();
+const PAGES: [NotchView; TAB_COUNT] = [
     NotchView::Media,
     NotchView::Secondary,
     NotchView::Timer,
     NotchView::AudioMixer,
     NotchView::Camera,
     NotchView::AiUsage,
+    NotchView::Notes,
 ];
 
 #[cfg(test)]
@@ -42,7 +42,7 @@ mod tests {
         tabs.move_to(82.0, 200.0).unwrap();
         assert_eq!(
             tabs.release(210.0, true),
-            Release::Reordered("Secondary,Media,AudioMixer,Timer,Camera,AiUsage".into())
+            Release::Reordered("Secondary,Media,AudioMixer,Timer,Camera,AiUsage,Notes".into())
         );
         assert_eq!(tabs.hit((25.0, 14.0)), Some(NotchView::Media));
         assert_eq!(tabs.hit((77.0, 14.0)), Some(NotchView::Timer));
@@ -136,10 +136,10 @@ mod tests {
     }
 
     #[test]
-    fn all_six_slots_and_dynamic_island_nav_y_offset_hit_across_full_height() {
+    fn all_slots_and_dynamic_island_nav_y_offset_hit_across_full_height() {
         let mut tabs = Navigation::new(&NotchSettings::default());
         let nav_y = 5.0;
-        for (slot, expected) in (0_u8..6).zip(PAGES) {
+        for (slot, expected) in (0_u8..).zip(PAGES) {
             let x = 25.0 + f64::from(slot) * PITCH;
             assert_eq!(tabs.hit((x, 6.0 - nav_y)), Some(expected));
             assert_eq!(tabs.hit((x, 31.5 - nav_y)), Some(expected));
@@ -231,14 +231,14 @@ struct Drag {
 pub struct Navigation {
     pub reduced: bool,
     order: Vec<usize>,
-    visible: [bool; 6],
+    visible: [bool; TAB_COUNT],
     drag: Option<Drag>,
-    positions: [Icon; 6],
-    from: [Icon; 6],
+    positions: [Icon; TAB_COUNT],
+    from: [Icon; TAB_COUNT],
     active: Option<usize>,
     hovered: Option<usize>,
-    hover_fades: [ValueTween; 6],
-    opacities: [ValueTween; 6],
+    hover_fades: [ValueTween; TAB_COUNT],
+    opacities: [ValueTween; TAB_COUNT],
     changed: f64,
     settling: bool,
 }
@@ -266,11 +266,11 @@ impl Navigation {
             order,
             visible,
             drag: None,
-            positions: [Icon::default(); 6],
-            from: [Icon::default(); 6],
+            positions: [Icon::default(); TAB_COUNT],
+            from: [Icon::default(); TAB_COUNT],
             active: Some(0),
             hovered: None,
-            hover_fades: [ValueTween::snap(0.0, Curve::AppleOut); 6],
+            hover_fades: [ValueTween::snap(0.0, Curve::AppleOut); TAB_COUNT],
             opacities: std::array::from_fn(|i| {
                 ValueTween::snap(if i == 0 { 1.0 } else { 0.45 }, Curve::AppleOut)
             }),
@@ -286,9 +286,9 @@ impl Navigation {
         self.order.iter().copied().filter(|&i| self.visible[i])
     }
 
-    fn resting(&self) -> [Icon; 6] {
-        let mut icons = [Icon::default(); 6];
-        for (slot, index) in (0..6).zip(self.slots()) {
+    fn resting(&self) -> [Icon; TAB_COUNT] {
+        let mut icons = [Icon::default(); TAB_COUNT];
+        for (slot, index) in (0..).zip(self.slots()) {
             icons[index] = Icon {
                 offset: f64::from(slot) * PITCH,
                 visible: true,
@@ -309,7 +309,9 @@ impl Navigation {
         if !(1.0..27.0).contains(&y) {
             return None;
         }
-        (0..6).position(|slot| (12.0..38.0).contains(&(x - f64::from(slot) * PITCH)))
+        (0..)
+            .zip(PAGES)
+            .position(|(slot, _)| (12.0..38.0).contains(&(x - f64::from(slot) * PITCH)))
     }
 
     pub fn contains(&self, page: NotchView) -> bool {
@@ -487,7 +489,7 @@ impl Navigation {
             self.settling = false;
             drag.target = usize::try_from(target)?;
             let mut icons = self.resting();
-            for (slot, index) in (0..6).zip(self.slots()) {
+            for (slot, index) in (0..).zip(self.slots()) {
                 icons[index].offset += calculate_neighbor_offset(slot, initial, target, PITCH)?;
             }
             self.positions = icons;
@@ -496,7 +498,7 @@ impl Navigation {
         Ok(())
     }
 
-    pub fn icons(&self, now: f64) -> [Icon; 6] {
+    pub fn icons(&self, now: f64) -> [Icon; TAB_COUNT] {
         let ease = |t| super::motion::spline(t, (0.32, 0.72), (0.0, 1.0));
         let mut icons = self.positions;
         let duration = if self.settling { 220.0 } else { 240.0 };

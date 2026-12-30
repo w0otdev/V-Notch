@@ -1,7 +1,5 @@
-//! Owned Network and cascading submenu windows, sharing the power popup's
-//! layered upload and status menu spring. Input is routed on the owner thread.
 use super::{
-    Frame, HIT_AREA, NotchView, Preview, Result, Surface, power_win32 as panel, tray_win32,
+    Frame, HIT_AREA, NotchView, Result, StatusMenus, Surface, clipboard_win32, power_win32 as panel,
 };
 use crate::media::report;
 use crate::menu_motion::{
@@ -439,7 +437,7 @@ impl Panel {
     }
 
     fn new(
-        preview: &Preview,
+        preview: &StatusMenus<'_>,
         page: Page,
         now: f64,
         (handoff, outgoing): (Option<StatusMenuHandoff>, Option<panel::OutgoingWindow>),
@@ -447,7 +445,7 @@ impl Panel {
         let view = View::new(preview.surface.renderer.dpi)?;
         let menu = Menu::new(
             page,
-            &preview.network.data,
+            &preview.status.network.data,
             &preview.surface.renderer.locale,
             preview.view.settings.enable_local_only_mode,
         );
@@ -456,12 +454,7 @@ impl Panel {
         } else {
             w!("VNotchNativeNetworkSubmenu")
         };
-        let hwnd = panel::create(
-            preview.hwnd,
-            preview.monitor_center,
-            class,
-            w!("V-Notch Network"),
-        )?;
+        let hwnd = panel::create(preview.hwnd, preview.center, class, w!("V-Notch Network"))?;
         super::apply_visibility(hwnd, preview.view.settings.invisible_mode);
         let (motion, pending) = panel::opening_handoff(handoff, preview.reduced_motion);
         let mut panel = Self::from_parts(
@@ -475,7 +468,7 @@ impl Panel {
     }
 
     fn new_submenu(
-        preview: &Preview,
+        preview: &StatusMenus<'_>,
         (page, now, snap): (Page, f64, bool),
         (root, work): (RECT, RECT),
         (row_top, row_h): (f64, f64),
@@ -621,7 +614,6 @@ impl Panel {
         self.last = now;
         let scroll_done = self.step_scroll(seconds, reduced);
         self.dirty |= self.view.animating();
-        // A settled popup may have been idle for seconds. Only credit one frame on wake.
         let view_seconds = if self.settled {
             elapsed.clamp(0.0, 1.0 / 60.0)
         } else {
@@ -686,19 +678,11 @@ impl Panel {
             return Ok(true);
         };
         match closing {
-            PanelClose::Root(fade) => {
-                if fade.step(&mut self.motion, now) {
-                    return Ok(true);
-                }
-                let image = self.morph.presented(&self.view.image);
-                panel::paint_closing(
-                    self.hwnd,
-                    &mut self.surface,
-                    image,
-                    (bounds, self.motion, scale),
-                )?;
-                Ok(false)
-            }
+            PanelClose::Root(fade) => fade.paint(
+                (&mut self.motion, Some(bounds)),
+                (self.hwnd, &mut self.surface),
+                ((&self.morph, &self.view.image), (now, scale)),
+            ),
             PanelClose::Submenu(close) => self.paint_closing_submenu(close, bounds, (now, scale)),
         }
     }
@@ -719,8 +703,7 @@ impl Panel {
             if self.menu.page == Page::Network {
                 panel::show(self.hwnd);
             } else {
-                // The root keeps keyboard focus while the pointer opens a submenu.
-                // SAFETY: This owned layered window belongs to the UI thread.
+                // SAFETY: The UI thread owns this window and changes its visibility synchronously.
                 unsafe {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -949,6 +932,37 @@ struct Popup {
 }
 
 impl Popup {
+    fn present_children(
+        &mut self,
+        (work, now): (RECT, f64),
+        (scale, reduced): (f64, bool),
+        (style, submenu): ((&LocaleService, &str), &mut Option<RECT>),
+    ) -> Result<()> {
+        let switch_flags = u8::from(reduced) * SWITCH_REDUCED;
+        let mut i = 0;
+        while i < self.closing_children.len() {
+            if self.closing_children[i].paint_closing(now, scale)? {
+                self.closing_children.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(child) = &mut self.child
+            && let Some(index) = submenu_row_index(&self.root.menu, child.menu.page)
+        {
+            let pos = submenu_anchor(
+                self.root.bounds,
+                work,
+                scale,
+                (self.root.menu.top(index), child.view.width),
+            );
+            child.render_at(style, (pos, work, scale), (now, switch_flags))?;
+            child.present(pos, work, scale)?;
+            *submenu = Some(child.bounds);
+        }
+        Ok(())
+    }
+
     fn take_due_submenu(&mut self, now: f64) -> Option<Page> {
         let (page, due) = self.pending_submenu?;
         if now < due {
@@ -1038,7 +1052,7 @@ impl Popup {
     }
 
     fn copy(&mut self, action: &Action, value: &str, now: f64) {
-        let message = match tray_win32::copy_text(self.root.hwnd, value) {
+        let message = match clipboard_win32::copy_text(self.root.hwnd, value) {
             Ok(()) => "debug.copied",
             Err(error) => {
                 report(format_args!("Network clipboard: {error}"));
@@ -1131,6 +1145,133 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn close(
+        &mut self,
+        layer: &mut super::desktop_layer::Layer,
+        clicks: &mut super::visibility::Clicks,
+    ) {
+        if let Some(popup) = self.popup.take() {
+            if popup.root.closing.is_none() {
+                layer.defer_topmost(std::time::Instant::now());
+                if let Some(worker) = &mut self.worker {
+                    worker.visible(false);
+                }
+            }
+            clicks.popup = None;
+            clicks.submenu = None;
+        }
+    }
+
+    pub(super) fn begin_close(
+        &mut self,
+        now: f64,
+        instant: bool,
+        layer: &mut super::desktop_layer::Layer,
+    ) -> bool {
+        if instant
+            || self
+                .popup
+                .as_ref()
+                .is_none_or(|p| p.root.last_bounds.is_none())
+        {
+            return false;
+        }
+        if let Some(popup) = &mut self.popup
+            && popup.root.closing.is_none()
+        {
+            layer.defer_topmost(std::time::Instant::now());
+            popup.child = None;
+            popup.closing_children.clear();
+            popup.root.closing = Some(PanelClose::Root(panel::CloseFade::start(
+                popup.root.motion,
+                now,
+            )));
+            if let Some(worker) = &mut self.worker {
+                worker.visible(false);
+            }
+        }
+        true
+    }
+
+    fn sync_worker(
+        &mut self,
+        hwnd: HWND,
+        (indicator_visible, probe, trace_active): (bool, bool, bool),
+        network_icon: &mut Option<u32>,
+    ) -> Result<()> {
+        let active = indicator_visible || self.open() || !self.pending.is_empty();
+        if !active {
+            self.worker = None;
+            return Ok(());
+        }
+        if self.worker.is_none() && (!probe || trace_active) {
+            if !probe && network_icon.is_none() {
+                *network_icon = Some(icon(&self.data));
+            }
+            self.worker = Some(Worker::start(hwnd as isize)?);
+        }
+        Ok(())
+    }
+
+    fn begin_lookup(&mut self, hwnd: HWND, (probe, local): (bool, bool)) -> (Lookup, bool) {
+        let lookup = Lookup::new(hwnd as isize);
+        if probe {
+            return (lookup, false);
+        }
+        if let Some(worker) = &mut self.worker {
+            worker.visible(true);
+        }
+        let measuring = match lookup.start(Action::Latency(local), local, false) {
+            Ok(()) => true,
+            Err(error) => {
+                report(format_args!("Network latency: {error}"));
+                false
+            }
+        };
+        (lookup, measuring)
+    }
+
+    fn drain_updates(
+        &mut self,
+        now: f64,
+        (locale, local): (&LocaleService, bool),
+        network_icon: &mut Option<u32>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(worker) = &self.worker {
+            for update in worker.drain() {
+                match update {
+                    Update::Status(revision, data) => {
+                        *network_icon = Some(icon(&data));
+                        if revision == 0 || self.open() {
+                            self.data = *data;
+                        } else {
+                            self.data.update_header(*data);
+                        }
+                    }
+                    Update::Completed(owner, action, success) => {
+                        self.pending.retain(|item| item != &action);
+                        if !success
+                            && worker.revision() == owner
+                            && let Some(popup) =
+                                self.popup.as_mut().filter(|p| p.root.closing.is_none())
+                        {
+                            popup.feedback(&action, "clipboard.error", now);
+                        }
+                    }
+                }
+                changed = true;
+            }
+        }
+        if let Some(popup) = self.popup.as_mut().filter(|p| p.root.closing.is_none()) {
+            changed |= popup.receive(now, locale);
+        }
+        if changed && self.open() {
+            self.refresh(locale, local);
+        }
+        changed
+    }
+
     pub(super) fn owns(&self, hwnd: HWND) -> bool {
         self.popup.as_ref().is_some_and(|p| {
             p.root.hwnd == hwnd
@@ -1211,210 +1352,8 @@ enum SubmenuTrigger {
     Keyboard,
 }
 
-impl Preview {
-    pub(super) fn sync_network(&mut self) -> Result<()> {
-        if !self.view.settings.show_network_indicator {
-            self.close_network();
-            self.network = Session::default();
-            self.view.network_icon = None;
-            return Ok(());
-        }
-        let active = (!self.visibility.hidden()
-            && !matches!(
-                self.view.target(),
-                NotchView::Compact | NotchView::Secondary
-            ))
-            || self.network.open()
-            || !self.network.pending.is_empty();
-        if !active {
-            self.network.worker = None;
-            return Ok(());
-        }
-        if self.network.worker.is_none() && (!self.probe || self.trace_active()) {
-            if !self.probe && self.view.network_icon.is_none() {
-                self.view.network_icon = Some(icon(&self.network.data));
-            }
-            self.network.worker = Some(Worker::start(self.hwnd as isize)?);
-        }
-        Ok(())
-    }
-
-    pub(super) fn refresh_network(&mut self, now: f64) -> bool {
-        let net = &mut self.network;
-        let mut changed = false;
-        if let Some(worker) = &net.worker {
-            for update in worker.drain() {
-                match update {
-                    Update::Status(revision, data) => {
-                        self.view.network_icon = Some(icon(&data));
-                        if revision == 0 || net.open() {
-                            net.data = *data;
-                        } else {
-                            net.data.update_header(*data);
-                        }
-                    }
-                    Update::Completed(owner, action, success) => {
-                        net.pending.retain(|item| item != &action);
-                        if !success
-                            && worker.revision() == owner
-                            && let Some(popup) =
-                                net.popup.as_mut().filter(|p| p.root.closing.is_none())
-                        {
-                            popup.feedback(&action, "clipboard.error", now);
-                        }
-                    }
-                }
-                changed = true;
-            }
-        }
-        let locale = &self.surface.renderer.locale;
-        if let Some(popup) = net.popup.as_mut().filter(|p| p.root.closing.is_none()) {
-            changed |= popup.receive(now, locale);
-        }
-        if changed && net.open() {
-            net.refresh(locale, self.view.settings.enable_local_only_mode);
-        }
-        changed && self.view.target() != NotchView::Compact
-    }
-
-    pub(super) fn close_network(&mut self) {
-        if let Some(popup) = self.network.popup.take() {
-            if popup.root.closing.is_none() {
-                self.desktop_layer.defer_topmost(std::time::Instant::now());
-                if let Some(worker) = &mut self.network.worker {
-                    worker.visible(false);
-                }
-            }
-            self.clicks.popup = None;
-            self.clicks.submenu = None;
-        }
-    }
-
-    pub(super) fn dismiss_network(&mut self, now: f64) {
-        if self.network.open() {
-            self.status_menu_closed(now);
-        }
-        if self.probe
-            || self.reduced_motion
-            || self
-                .network
-                .popup
-                .as_ref()
-                .is_none_or(|p| p.root.last_bounds.is_none())
-        {
-            self.close_network();
-            return;
-        }
-        if let Some(popup) = &mut self.network.popup
-            && popup.root.closing.is_none()
-        {
-            self.desktop_layer.defer_topmost(std::time::Instant::now());
-            // CloseNetworkConfigMenu closes descendants synchronously before fading the root.
-            popup.child = None;
-            popup.closing_children.clear();
-            popup.root.closing = Some(PanelClose::Root(panel::CloseFade::start(
-                popup.root.motion,
-                now,
-            )));
-            if let Some(worker) = &mut self.network.worker {
-                worker.visible(false);
-            }
-        }
-        self.clicks.popup = None;
-        self.clicks.submenu = None;
-    }
-
-    fn begin_network_lookup(&mut self, local: bool) -> (Lookup, bool) {
-        let lookup = Lookup::new(self.hwnd as isize);
-        if self.probe {
-            return (lookup, false);
-        }
-        if let Some(worker) = &mut self.network.worker {
-            worker.visible(true);
-        }
-        let measuring = match lookup.start(Action::Latency(local), local, false) {
-            Ok(()) => true,
-            Err(error) => {
-                report(format_args!("Network latency: {error}"));
-                false
-            }
-        };
-        (lookup, measuring)
-    }
-
-    pub(super) fn toggle_network(&mut self, now: f64) -> Result<()> {
-        if self.network.open() {
-            self.dismiss_network(now);
-            return Ok(());
-        }
-        let (handoff, outgoing) = self.begin_status_switch(2);
-        if self.probe {
-            self.network.data = crate::network::sample();
-        }
-        let root = Panel::new(self, Page::Network, now, (handoff, outgoing))?;
-        let local = self.view.settings.enable_local_only_mode;
-        let (lookup, measuring) = self.begin_network_lookup(local);
-        self.network.popup = Some(Popup {
-            root,
-            child: None,
-            pending_submenu: None,
-            closing_children: Vec::new(),
-            lookup,
-            latency: (!measuring && !self.probe)
-                .then(|| self.surface.renderer.locale.get("network.timeout")),
-            flags: if measuring { NET_MEASURING } else { 0 },
-        });
-        self.network.refresh(&self.surface.renderer.locale, local);
-        Ok(())
-    }
-
-    fn paint_network_closing(&mut self, now: f64) -> Result<bool> {
-        let Some(popup) = &mut self.network.popup else {
-            return Ok(false);
-        };
-        if popup.root.closing.is_none() {
-            return Ok(false);
-        }
-        if popup.root.paint_closing(now, self.surface.scale)? {
-            self.close_network();
-        }
-        Ok(true)
-    }
-
-    pub(super) fn paint_network(&mut self, frame: &Frame, now: f64) -> Result<()> {
-        if self.paint_network_closing(now)? || self.network.popup.is_none() {
-            return Ok(());
-        }
-        let offsets = crate::settings_editor::control_offsets(&self.view.settings);
-        let Some(offset) = frame.battery.offset(&offsets, 2) else {
-            self.close_network();
-            return Ok(());
-        };
-        if self.view.target() == NotchView::Compact
-            || self.view.running()
-            || self.visibility.hidden()
-            || self.view.controls.dragging()
-        {
-            if self.visibility.hidden() || self.view.controls.dragging() {
-                self.close_network();
-            } else {
-                self.dismiss_network(now);
-            }
-            return Ok(());
-        }
-        if let Some(page) = self
-            .network
-            .popup
-            .as_mut()
-            .and_then(|popup| popup.take_due_submenu(now))
-        {
-            self.open_network_submenu(page, now, SubmenuTrigger::Hover)?;
-        }
-        self.present_network(frame, offset, now)
-    }
-
-    fn network_anchor(&self, frame: &Frame, offset: f64) -> POINT {
-        let scale = self.surface.scale;
+impl Session {
+    fn network_anchor(frame: &Frame, offset: f64, scale: f64) -> POINT {
         let area = HIT_AREA.get();
         let usage = f64::from(frame.page == NotchView::AiUsage);
         POINT {
@@ -1423,16 +1362,26 @@ impl Preview {
         }
     }
 
-    fn present_network(&mut self, frame: &Frame, offset: f64, now: f64) -> Result<()> {
-        let reduced = self.reduced_motion;
-        let settings = &self.view.settings;
-        let anchor = self.network_anchor(frame, offset);
-        let scale = self.surface.scale;
-        let work = panel::work_area(self.monitor_center)?;
-        let Some(popup) = &mut self.network.popup else {
+    fn present_menu(
+        &mut self,
+        panel::MenuFrame {
+            frame,
+            offset,
+            now,
+            reduced,
+            center,
+            scale,
+            settings,
+            locale,
+        }: panel::MenuFrame<'_>,
+        (bounds, submenu): (&mut Option<RECT>, &mut Option<RECT>),
+    ) -> Result<()> {
+        let anchor = Self::network_anchor(frame, offset, scale);
+        let work = panel::work_area(center)?;
+        let Some(popup) = &mut self.popup else {
             return Ok(());
         };
-        let locale = &self.surface.renderer.locale;
+
         let root_expired = popup.root.expire_feedback(now);
         let child_expired = popup
             .child
@@ -1440,7 +1389,7 @@ impl Preview {
             .is_some_and(|child| child.expire_feedback(now));
         if root_expired || child_expired {
             let local = settings.enable_local_only_mode;
-            popup.refresh(&self.network.data, locale, local, &self.network.pending);
+            popup.refresh(&self.data, locale, local, &self.pending);
         }
         let switch_flags = (u8::from(settings.enable_blur_effects && !reduced) * SWITCH_BLUR)
             | (u8::from(reduced) * SWITCH_REDUCED);
@@ -1451,42 +1400,109 @@ impl Preview {
             (now, switch_flags),
         )?;
         popup.root.present(anchor, work, scale)?;
-        self.clicks.popup = Some(popup.root.bounds);
-        self.clicks.submenu = None;
-        self.present_network_child(work, now)
+        *bounds = Some(popup.root.bounds);
+        *submenu = None;
+        popup.present_children(
+            (work, now),
+            (scale, reduced),
+            ((locale, &settings.accent_color), submenu),
+        )
+    }
+}
+
+impl StatusMenus<'_> {
+    pub(super) fn sync_network(&mut self, trace_active: bool) -> Result<()> {
+        if !self.view.settings.show_network_indicator {
+            panel::StatusMenu::Network.close(self);
+            self.status.network = Session::default();
+            self.view.network_icon = None;
+            return Ok(());
+        }
+        let indicator_visible = !self.visibility.hidden()
+            && !matches!(
+                self.view.target(),
+                NotchView::Compact | NotchView::Secondary
+            );
+        self.status.network.sync_worker(
+            self.hwnd,
+            (indicator_visible, self.probe, trace_active),
+            &mut self.view.network_icon,
+        )
     }
 
-    fn present_network_child(&mut self, work: RECT, now: f64) -> Result<()> {
-        let reduced = self.reduced_motion;
-        let switch_flags = u8::from(reduced) * SWITCH_REDUCED;
-        let accent = &self.view.settings.accent_color;
-        let locale = &self.surface.renderer.locale;
-        let scale = self.surface.scale;
-        let Some(popup) = &mut self.network.popup else {
+    pub(super) fn refresh_network(&mut self, now: f64) -> bool {
+        let changed = self.status.network.drain_updates(
+            now,
+            (
+                &self.surface.renderer.locale,
+                self.view.settings.enable_local_only_mode,
+            ),
+            &mut self.view.network_icon,
+        );
+        changed && self.view.target() != NotchView::Compact
+    }
+
+    pub(super) fn toggle_network(&mut self, now: f64) -> Result<()> {
+        if self.status.network.open() {
+            panel::StatusMenu::Network.dismiss(self, now);
+            return Ok(());
+        }
+        let (handoff, outgoing) = panel::StatusMenu::Network.begin_switch(self);
+        if self.probe {
+            self.status.network.data = crate::network::sample();
+        }
+        let root = Panel::new(self, Page::Network, now, (handoff, outgoing))?;
+        let local = self.view.settings.enable_local_only_mode;
+        let (lookup, measuring) = self
+            .status
+            .network
+            .begin_lookup(self.hwnd, (self.probe, local));
+        self.status.network.popup = Some(Popup {
+            root,
+            child: None,
+            pending_submenu: None,
+            closing_children: Vec::new(),
+            lookup,
+            latency: (!measuring && !self.probe)
+                .then(|| self.surface.renderer.locale.get("network.timeout")),
+            flags: if measuring { NET_MEASURING } else { 0 },
+        });
+        self.status
+            .network
+            .refresh(&self.surface.renderer.locale, local);
+        Ok(())
+    }
+
+    pub(super) fn paint_network(&mut self, frame: &Frame, now: f64) -> Result<()> {
+        let Some(popup) = &mut self.status.network.popup else {
             return Ok(());
         };
-        let mut i = 0;
-        while i < popup.closing_children.len() {
-            if popup.closing_children[i].paint_closing(now, scale)? {
-                popup.closing_children.remove(i);
-            } else {
-                i += 1;
+        if popup.root.closing.is_some() {
+            if popup.root.paint_closing(now, self.surface.scale)? {
+                panel::StatusMenu::Network.close(self);
             }
+            return Ok(());
         }
-        if let Some(child) = &mut popup.child
-            && let Some(index) = submenu_row_index(&popup.root.menu, child.menu.page)
+        let Some(offset) = panel::StatusMenu::Network.presentation_offset(self, frame, now) else {
+            return Ok(());
+        };
+        if let Some(page) = self
+            .status
+            .network
+            .popup
+            .as_mut()
+            .and_then(|popup| popup.take_due_submenu(now))
         {
-            let pos = submenu_anchor(
-                popup.root.bounds,
-                work,
-                scale,
-                (popup.root.menu.top(index), child.view.width),
-            );
-            child.render_at((locale, accent), (pos, work, scale), (now, switch_flags))?;
-            child.present(pos, work, scale)?;
-            self.clicks.submenu = Some(child.bounds);
+            self.open_network_submenu(page, now, SubmenuTrigger::Hover)?;
         }
-        Ok(())
+        let context = self.surface.menu_frame(
+            (frame, offset, now),
+            self.center,
+            (&self.view.settings, self.reduced_motion),
+        );
+        self.status
+            .network
+            .present_menu(context, (&mut self.clicks.popup, &mut self.clicks.submenu))
     }
 
     #[expect(
@@ -1494,13 +1510,13 @@ impl Preview {
         reason = "Shared dispatch preserves keyboard focus across popup boundaries"
     )]
     pub(super) fn network_event(&mut self, msg: &MSG, now: f64) -> Result<bool> {
-        let Some(popup) = &mut self.network.popup else {
+        let Some(popup) = &mut self.status.network.popup else {
             return Ok(false);
         };
         if popup.root.closing.is_some() || popup.closing_children.iter().any(|s| s.hwnd == msg.hwnd)
         {
             if !panel::is_status_input(msg.message) {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
             }
             return Ok(false);
         }
@@ -1511,7 +1527,7 @@ impl Preview {
             .then(|| u16::try_from(msg.wParam))
             .transpose()?;
         if msg.message == WM_CLOSE {
-            self.dismiss_network(now);
+            panel::StatusMenu::Network.dismiss(self, now);
             return Ok(true);
         }
         let reduced = self.reduced_motion || self.probe;
@@ -1530,7 +1546,7 @@ impl Preview {
                 popup.root.dirty = true;
                 self.clicks.submenu = None;
             } else if key != Some(VK_LEFT) {
-                self.escape_status_menu(2, now);
+                panel::StatusMenu::Network.escape(self, now);
             }
             return Ok(true);
         }
@@ -1545,7 +1561,7 @@ impl Preview {
                 | super::RELEASE
                 | WM_RBUTTONUP
         ) {
-            self.dispatch(msg);
+            super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
             return Ok(false);
         }
         let child = popup.child.as_mut().filter(|s| {
@@ -1558,7 +1574,7 @@ impl Preview {
         let in_child = child.is_some();
         let target = child.unwrap_or(&mut popup.root);
         if msg.message == WM_MOUSEMOVE && !target.tracking_leave {
-            Self::track_window_leave(target.hwnd)?;
+            super::WindowInput::track_window_leave(target.hwnd)?;
             target.tracking_leave = true;
         }
         let previous_focus = target.menu.focus;
@@ -1581,7 +1597,6 @@ impl Preview {
         let dirty = target.dirty;
         if msg.hwnd == popup.root.hwnd && key.is_none() && popup.child.is_some() {
             if popup.root.menu.focus.is_none() {
-                // The pointer crosses the transparent shadow on its way to the child.
                 if let Some(sub) = &popup.child {
                     popup.root.menu.focus = popup
                         .root
@@ -1595,8 +1610,8 @@ impl Preview {
             }
         }
         let Some(action) = request else {
-            if !dirty && msg.message == WM_MOUSEWHEEL && self.network.moving() {
-                self.schedule(now);
+            if !dirty && msg.message == WM_MOUSEWHEEL && self.status.network.moving() {
+                self.needs_schedule = true;
             }
             return Ok(dirty);
         };
@@ -1617,7 +1632,9 @@ impl Preview {
         } else if !self.probe {
             self.network_action(action, now);
         }
-        self.network.refresh(&self.surface.renderer.locale, local);
+        self.status
+            .network
+            .refresh(&self.surface.renderer.locale, local);
         Ok(true)
     }
 
@@ -1627,7 +1644,7 @@ impl Preview {
         now: f64,
         trigger: SubmenuTrigger,
     ) -> Result<()> {
-        let Some(popup) = self.network.popup.as_ref() else {
+        let Some(popup) = self.status.network.popup.as_ref() else {
             return Ok(());
         };
         let reduced = self.reduced_motion || self.probe;
@@ -1640,7 +1657,7 @@ impl Preview {
                         popup.root.menu.rows[index].height(),
                     )
                 });
-            let work = panel::work_area(self.monitor_center)?;
+            let work = panel::work_area(self.center)?;
             let keyboard = matches!(trigger, SubmenuTrigger::Keyboard);
             let snap = self.reduced_motion || keyboard;
             let mut sub =
@@ -1649,7 +1666,7 @@ impl Preview {
                 sub.menu.navigate(false);
                 sub.view.select(&sub.menu, true);
             }
-            if let Some(menu) = &mut self.network.popup {
+            if let Some(menu) = &mut self.status.network.popup {
                 menu.retire_child(now, reduced);
                 menu.child = Some(sub);
             }
@@ -1673,12 +1690,12 @@ impl Preview {
     fn network_action(&mut self, action: Action, now: f64) {
         let local = self.view.settings.enable_local_only_mode;
         if matches!(action, Action::Disabled | Action::Selected)
-            || self.network.pending.contains(&action)
+            || self.status.network.pending.contains(&action)
         {
             return;
         }
         self.play_network_cue(&action);
-        let net = &mut self.network;
+        let net = &mut self.status.network;
         let Some(popup) = &mut net.popup else {
             return;
         };

@@ -1,4 +1,3 @@
-//! SettingsWindow.xaml, measured in DIPs. Draw and hit-test the same rectangles.
 #[path = "settings_dropdown.rs"]
 mod dropdown;
 #[path = "settings_entrance.rs"]
@@ -18,7 +17,6 @@ pub(crate) fn paint_media_pin(
 ) {
     let (left, top) = (center.0 - size * 0.5, center.1 - size * 0.5);
     let opacity = target.opacity;
-    // Sample the 3 DIP WPF shadow one DIP below the pin.
     for (x, y, weight) in [
         (0.0, 0.0, 0.32),
         (-1.0, 0.0, 0.12),
@@ -2177,7 +2175,6 @@ impl SettingsView {
             .is_some_and(|p| !p.surface.close_finished())
     }
 
-    // A full page redraw will reposition and composite this menu at its new anchor.
     fn tick_dropdown(&mut self, seconds: f64) {
         if let Some(popup) = &mut self.dropdowns.active {
             popup.surface.advance(seconds, self.reduced_motion);
@@ -2450,7 +2447,6 @@ impl SettingsView {
         self.frame_flags.has(FrameFlags::ENTERED)
     }
 
-    // A new monitor needs fresh device pixels, but the clocks continue at the previous pose.
     pub fn resume_motion(&mut self, previous: &mut Self) {
         self.feedback = std::mem::take(&mut previous.feedback);
         std::mem::swap(&mut self.navigation, &mut previous.navigation);
@@ -2529,8 +2525,6 @@ impl SettingsView {
         }
     }
 
-    // The Win32 debounce timer can retry a pending query while the UI keeps
-    // repainting the current page. A failed worker falls back to a cold search.
     pub fn waiting_for_search(&mut self) -> bool {
         let Some(pending) = &self.pending_index else {
             return false;
@@ -2605,7 +2599,6 @@ impl SettingsView {
 
     pub fn advance_shadow(&mut self, seconds: f64, enabled: bool) -> bool {
         self.shadow_progress = (self.shadow_progress + seconds / 0.180).clamp(0.0, 1.0);
-        // SettingsWindow.AttachEntranceShadow uses an exponential EaseOut with exponent 6.
         let previous = byte(255.0 * self.shadow_opacity);
         self.shadow_opacity = if enabled {
             crate::motion::exponential(self.shadow_progress, 6.0)
@@ -2709,7 +2702,6 @@ impl SettingsView {
     }
 
     pub fn lyrics_focused(&self, editor: &Editor) -> bool {
-        // During a reorder the rows overlap, so the topmost hit can be a different provider.
         editor.input.keyboard_focus.is_some_and(|focus| {
             self.hits.iter().any(|(rect, action)| {
                 crate::canvas::same_rect(*rect, focus)
@@ -2908,10 +2900,8 @@ impl SettingsView {
         ) && !editor.searching()
             && !self.history_open()
         {
-            // Conditional fields and localized descriptions change the card's measured extent.
             let measured = self.max_scroll + self.viewport_height(editor);
             if (measured - self.card_height).abs() > 0.01 {
-                // Only the rounded bottom changes. Include one device pixel for antialiasing.
                 let trailing = pages::bottom_space(editor.section);
                 let bottom = self.card_height.min(measured) - trailing - pages::CARD_RADIUS;
                 self.card_height = measured;
@@ -3070,7 +3060,6 @@ impl SettingsView {
         self.image.copy_from_slice(&self.background);
         self.hits.clear();
         self.content_hits.1.clear();
-        // LanguageCombo publishes the draft immediately. Only the old card waits for fade-out.
         if !self.feedback.fading_out_locale()
             && self.locale.current_language() != editor.data.language
         {
@@ -3148,7 +3137,6 @@ impl SettingsView {
         if !showing_history {
             self.content_hits.0 = ui.hits.len();
             self.max_scroll = ui.content(self.search_index.as_ref())?;
-            // Keep the original tab stops for keyboard navigation. Pointer hits stay clipped.
             for (rect, action) in &mut ui.hits[self.content_hits.0..] {
                 if matches!(action, Action::ScrollThumb(_)) {
                     break;
@@ -3162,8 +3150,6 @@ impl SettingsView {
         if let Some(turn) = &mut ui.turn
             && turn.finish_frame()?
         {
-            // The visible count determines the stagger. Reuse the same measured
-            // text and repaint with the exact transforms for hit testing.
             self.draw_page(editor)?;
             return Ok(());
         }
@@ -3270,7 +3256,6 @@ pub(crate) fn qr_initialized() -> bool {
     DONATE_QR.lock().is_some()
 }
 
-/// Releases decoded Donate QR bitmaps (`~778 KiB` each) when the Settings window closes.
 pub(crate) fn trim_ephemeral_caches() {
     *DONATE_QR.lock() = None;
     *DONATE_QR_RTL.lock() = None;
@@ -3290,8 +3275,6 @@ fn donate_qr(rtl: bool) -> Result<std::sync::Arc<RgbaImage>> {
         if let Some(cached) = guard.as_ref() {
             std::sync::Arc::clone(cached)
         } else {
-            // BitmapImage.DecodePixelWidth in SettingsWindow.xaml. Both the viewport and
-            // the lower-resolution page wave sample this same decoded source.
             let decoded = std::sync::Arc::new(
                 image::load_from_memory(include_bytes!("../../../../Assets/QR.PNG"))?
                     .resize_exact(432, 450, image::imageops::FilterType::Triangle)
@@ -3321,11 +3304,11 @@ fn settings_icons() -> Result<&'static GrayImage> {
     }
     let icons = image::load_from_memory(include_bytes!("settings-icons.png"))?.into_rgba8();
     let tabs = &crate::render::main_atlas()?.icon_alpha;
-    // Both atlases are at 4x. Center the six 36 DIP navigation glyphs in 20 DIP cells.
-    let decoded = GrayImage::from_fn(26 * 80, 80, |x, y| {
+    let count = 20 + u32::try_from(crate::navigation::TAB_COUNT)?;
+    let decoded = GrayImage::from_fn(count * 80, 80, |x, y| {
         let (alpha, opacity) = if x >= 20 * 80 {
             let column = x / 80 - 20;
-            let source = column * 144 + x % 80 + 32;
+            let source = crate::render::nav_icon(column) * 144 + x % 80 + 32;
             let alpha = tabs.get_pixel(source, y + 32)[0];
             (alpha, if column == 0 { 1.0 } else { 0.45 })
         } else {
@@ -3347,7 +3330,6 @@ fn shell(x: f64, y: f64, scale: f64) -> (Rgba<u8>, u8) {
     } - 24.0;
     let alpha = (0.5 - edge * scale).clamp(0.0, 1.0);
     let shadow = 0.207 * (-0.08 * edge.max(0.0) - 0.0039 * edge.max(0.0).powi(2)).exp();
-    // WindowGlow runs along the physical diagonal of the inset shell.
     let width = SettingsView::WIDTH - 36.0;
     let height = SettingsView::HEIGHT - 36.0;
     let t = ((x - 18.0) * width + (y - 18.0) * height) / (width * width + height * height);
@@ -3360,7 +3342,6 @@ fn shell(x: f64, y: f64, scale: f64) -> (Rgba<u8>, u8) {
         base += 4.0;
     }
     let border = (0.5 + (edge + 1.0) * scale).clamp(0.0, 1.0);
-    // Without the back layer only the #18FFFFFF rim covers the outermost DIP.
     let inside = (0.5 - (edge + 1.0) * scale).clamp(0.0, 1.0);
     let rim_alpha = byte(255.0 * inside + 24.0 * (alpha - inside));
     let value = byte((base + border * 23.0) * alpha).min(rim_alpha);
@@ -3385,8 +3366,6 @@ impl SettingsView {
     }
 }
 
-// DirectWrite clusters use UTF-16 offsets. Map each one back to the original
-// UTF-8 string even when the displayed run contains only password bullets.
 struct EntryLine<'a> {
     text: std::borrow::Cow<'a, str>,
     edges: Vec<(usize, f64)>,
@@ -3404,7 +3383,6 @@ impl<'a> EntryLine<'a> {
         masked: bool,
     ) -> (std::borrow::Cow<'a, str>, &'a str, usize) {
         use std::borrow::Cow;
-        // Bound layout work for pasted text, including long model names and excluded app lists.
         let start = value[..caret]
             .char_indices()
             .rev()
@@ -3584,8 +3562,6 @@ struct SearchLine<'a> {
 impl<'a> SearchLine<'a> {
     fn new(font: &mut Font, scale: f64, editor: &'a Editor) -> Result<Self> {
         let input = editor.search_input();
-        // Bound both sides of the caret even for a long paste. Paint and hit
-        // testing must measure exactly the same slice at the current DPI.
         let caret = if editor.input.search {
             editor.query_caret()
         } else {
@@ -4113,7 +4089,6 @@ impl Ui<'_> {
         let rect = [39.0, 580.4, 154.0, 38.0];
         let cta_scale = self.draw_discord_cta(rect, "settings.discord.sidebar");
         let value = self.locale.get("settings.discordBanner.join");
-        // DiscordCtaButtonStyle reserves 16 DIP on each side and 24 for the icon and gap.
         let value = self.canvas.trimmed(&value, rect[2] - 56.0, 14.0)?;
         let width = self.canvas.font.label(&value, 14.0)?.advance / self.canvas.target.scale;
         let x = 116.0 - width / 2.0 + 12.0;
@@ -4249,7 +4224,6 @@ impl Ui<'_> {
         let viewport = CONTENT_END - self.top;
         let max_scroll = (height - viewport).max(0.0);
         if max_scroll > 0.0 {
-            // The scrollbar spans the viewport plus the 14 DIP bottom padding.
             let track = viewport + 14.0 - 16.0;
             let thumb = track * viewport / height;
             let y = self.top + 8.0 + (track - thumb) * self.editor.scroll / max_scroll;

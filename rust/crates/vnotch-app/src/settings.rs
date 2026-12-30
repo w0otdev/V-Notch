@@ -1,6 +1,3 @@
-//! The native preview has its own settings file, with the application's normal
-//! migration, backup, locking and DPAPI behavior.
-
 use super::Result;
 use crossbeam_channel::{Receiver, SendError, Sender, bounded, unbounded};
 use std::collections::HashSet;
@@ -18,6 +15,7 @@ use vnotch_rust::sys::m03::{
     Win32Clock, Win32CrossProcessLock, Win32FileReplacer, Win32SecretProtector,
 };
 use vnotch_rust::sys::m04::process_startup::PreviewStartup;
+use vnotch_rust::{clear_cache, notice_op};
 
 #[cfg(test)]
 mod tests {
@@ -289,7 +287,6 @@ mod tests {
         data.include_prerelease_updates = !data.include_prerelease_updates;
         data.enable_local_only_mode = true;
         assert!(!pending.matches(&data));
-        // Initializing the HTTP client must not start a check before the UI validates the channel.
         let presenter = pending
             .result
             .recv_timeout(std::time::Duration::from_secs(15))??;
@@ -722,8 +719,6 @@ impl UpdateCheck {
         }
         let prerelease = data.include_prerelease_updates;
         let (tx, result) = bounded(1);
-        // Construct the HTTP runtime and read the preview cache off the UI thread.
-        // Only the owning dialog starts network access after rechecking its draft.
         thread::Builder::new()
             .name("settings-updates".into())
             .stack_size(512 * 1024)
@@ -777,7 +772,7 @@ pub struct Profile {
     pub recommended: i32,
 }
 
-type Outcome = std::result::Result<Option<Box<Profile>>, VnCoreError>;
+pub(crate) type Outcome = std::result::Result<Option<Box<Profile>>, VnCoreError>;
 pub type Saved = Receiver<Outcome>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -786,7 +781,8 @@ pub enum Transfer {
     Import,
 }
 
-type TransferOutcome = std::result::Result<Option<(Box<NotchSettings>, bool)>, VnCoreError>;
+pub(crate) type TransferOutcome =
+    std::result::Result<Option<(Box<NotchSettings>, bool)>, VnCoreError>;
 pub type Transferred = Receiver<TransferOutcome>;
 
 #[expect(
@@ -944,30 +940,6 @@ pub enum Cleanup {
 type CleanupResult = std::result::Result<u32, String>;
 pub type Cleaned = Receiver<CleanupResult>;
 
-fn clear_cache(profile: &Path, operation: &str) -> Result<u32> {
-    use vnotch_rust::abi::{VnOwnedBytes, vn_free_bytes};
-    // Both locations belong to the preview, including the rotated log.
-    let request = serde_json::to_vec(&serde_json::json!({
-        "operation": operation, "path": profile, "base": profile
-    }))?;
-    let mut output = VnOwnedBytes::empty();
-    let status = vnotch_rust::vn_desktop_maintenance(
-        request.as_ptr(),
-        u32::try_from(request.len())?,
-        &raw mut output,
-    );
-    if status != 0 || output.ptr.is_null() {
-        return Err(format!("{operation} failed ({status})").into());
-    }
-    // SAFETY: The ABI owns this slice until vn_free_bytes. Decode the count before freeing it.
-    let bytes = unsafe { std::slice::from_raw_parts(output.ptr, output.len as usize) };
-    let count = serde_json::from_slice(bytes);
-    if vn_free_bytes(output.ptr, output.len) != 0 {
-        return Err("Failed to release maintenance result".into());
-    }
-    Ok(count?)
-}
-
 static EXTRA_LOG_CLEARER: std::sync::OnceLock<fn() -> Result<()>> = std::sync::OnceLock::new();
 
 pub(crate) fn register_log_clearer(clearer: fn() -> Result<()>) {
@@ -999,8 +971,7 @@ pub(crate) fn clear_crash_logs_in(dir: &Path) -> Result<()> {
 
 fn cleanup(profile: &Path, kind: Cleanup, logger: Option<&RuntimeLogEngine>) -> Result<u32> {
     if kind == Cleanup::Cache {
-        return Ok(clear_cache(profile, "clearCacheDirectories")?
-            + clear_cache(profile, "clearCacheFiles")?);
+        return clear_cache(profile);
     }
     let path = profile.join("vnotch-debug.log");
     let crash = profile.join("vnotch-crash.log");
@@ -1080,34 +1051,9 @@ fn badge_id(baseline: &str, key: &str) -> String {
     format!("new:{baseline}:{key}")
 }
 
-fn notice_op(handle: i64, key: &str, op: u8) -> Result<bool> {
-    let request = serde_json::to_vec(&serde_json::json!({ "op": op, "key": key }))?;
-    let mut result = 0;
-    let status = vnotch_rust::vn_setting_notices_action(
-        handle,
-        request.as_ptr(),
-        u32::try_from(request.len())?,
-        &raw mut result,
-    );
-    if status != 0 {
-        return Err(format!("Setting notice operation {op} failed ({status})").into());
-    }
-    Ok(result != 0)
-}
-
 fn open_notices(profile: &Path) -> Result<i64> {
     let path = profile.join("seen-tray-settings.txt");
-    let path = path.to_str().ok_or("Invalid setting notices path")?;
-    let mut handle = 0;
-    let status = vnotch_rust::vn_setting_notices_create(
-        path.as_ptr(),
-        u32::try_from(path.len())?,
-        &raw mut handle,
-    );
-    if status != 0 {
-        return Err(format!("Opening setting notices failed ({status})").into());
-    }
-    Ok(handle)
+    vnotch_rust::open_notices(path.to_str().ok_or("Invalid setting notices path")?)
 }
 
 fn setting_notice(profile: &Path, key: &str, mark: bool) -> Result<bool> {
@@ -1182,7 +1128,6 @@ pub fn load_announcements() -> Result<Announcements> {
                 force_refresh: false,
             })
             .map(|response| response.announcements);
-            // Closing Settings or switching to local-only drops the receiver.
             let _ = sender.send(result);
         })?;
     Ok(receiver)
@@ -1212,8 +1157,6 @@ pub fn profile_path() -> Result<PathBuf> {
     Ok(root.join("V-Notch/NativePreview"))
 }
 
-// The WPF store may repair or migrate a file on load. Read its bytes only,
-// then use the same bounded, credential-free import as the Settings dialog.
 fn seed_profile(wpf: &Path, native: &Path) -> Result<()> {
     use vnotch_core::security::paths::validate_delete_path;
     use vnotch_core::settings::import_settings_from_string;

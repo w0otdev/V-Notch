@@ -1,12 +1,12 @@
-//! Compact Bluetooth and power presentations share one priority slot and timeline.
 use crate::motion::{Frame, MainView, SoftSpring, exponential, mix, progress};
-use vnotch_core::platform::{CompactPillSlot, NotchView};
+use vnotch_core::platform::CompactPillSlot;
 use vnotch_core::power::DEFAULT_BT_NOTIFY_DISMISS_MS;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Layout, Result};
+    use vnotch_core::platform::NotchView;
 
     fn compact() -> Result<MainView> {
         Ok(MainView::new(Layout {
@@ -259,9 +259,7 @@ pub struct Notice {
 
 impl MainView {
     pub fn accepts_device(&self, slot: CompactPillSlot, now: f64) -> bool {
-        self.target() == NotchView::Compact
-            && !self.running()
-            && !self.completing()
+        self.settled_compact()
             && self.notification.is_none()
             && (slot >= CompactPillSlot::Volume || !self.volume.active(now))
             && self
@@ -282,36 +280,47 @@ impl MainView {
         }
         let spring = SoftSpring::new()?;
         let frame = self.frame(now);
+        self.music.cancel_peek();
+        self.music.cancel_thumbnail_hover(now);
+        self.volume.dismiss();
+        self.device = Some(Notice::new(
+            (content, desired),
+            (&frame, self.device.as_ref()),
+            (now, self.battery.is_reduced()),
+            spring,
+        ));
+        Ok(true)
+    }
+}
+
+impl Notice {
+    fn new(
+        (content, desired): (Content, f64),
+        (frame, previous): (&Frame, Option<&Self>),
+        (now, reduced): (f64, bool),
+        spring: SoftSpring,
+    ) -> Self {
         let from_axes = frame
             .device
             .map_or_else(|| (1.0 + frame.compact_hover_dx, 1.0), |p| (p.sx, p.sy));
         let from = frame.width / from_axes.0;
         let update_in_place = matches!(content, Content::Charging(_))
-            && self
-                .device
-                .as_ref()
+            && previous
                 .is_some_and(|n| matches!(n.content, Content::Charging(_)) && n.owns_slot(now));
-        self.music.cancel_peek();
-        self.music.cancel_thumbnail_hover(now);
-        self.volume.dismiss();
-        self.device = Some(Notice {
+        Self {
             content,
             update_in_place,
-            reduced: self.battery.is_reduced(),
+            reduced,
             started: now,
             from,
             from_axes,
             desired,
             spring,
             holding: false,
-        });
-        Ok(true)
+        }
     }
-}
 
-impl Notice {
     pub fn set_reduced(&mut self, reduced: bool) {
-        // The current presentation stays settled if motion is re-enabled mid-hold.
         self.reduced |= reduced;
     }
 

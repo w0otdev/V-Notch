@@ -1,5 +1,4 @@
-//! Owned Control Center battery popup, driven by the main frame clock.
-use super::{Frame, HIT_AREA, NotchView, Preview, Result, Surface};
+use super::{Frame, HIT_AREA, NotchView, Result, StatusMenus, Surface};
 use crate::menu_motion::{
     SWITCH_BLUR, SWITCH_REDUCED, ScrollPress, Scrollbar, StatusMenuHandoff, StatusMenuMorph,
     SwitchContext, crop_status_content, in_menu_surface, smooth_wheel_step,
@@ -61,6 +60,27 @@ pub(super) struct CloseFade {
 }
 
 impl CloseFade {
+    pub(super) fn paint(
+        self,
+        (pose, bounds): (&mut MenuSurfaceMotionState, Option<RECT>),
+        (hwnd, surface): (HWND, &mut Option<Surface<()>>),
+        ((morph, image), (now, scale)): ((&StatusMenuMorph, &image::RgbaImage), (f64, f64)),
+    ) -> Result<bool> {
+        if self.step(pose, now) {
+            return Ok(true);
+        }
+        let Some(bounds) = bounds else {
+            return Ok(true);
+        };
+        paint_closing(
+            hwnd,
+            surface,
+            morph.presented(image),
+            (bounds, *pose, scale),
+        )?;
+        Ok(false)
+    }
+
     pub(super) fn start(pose: MenuSurfaceMotionState, now: f64) -> Self {
         Self {
             start: now,
@@ -137,7 +157,6 @@ unsafe extern "system" fn status_popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: 
             SetCursor(LoadCursorW(ptr::null_mut(), cursor_resource(tag)));
             return 1;
         }
-        // Capture changes are sent synchronously, outside Preview's queued input loop.
         if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
             PostMessageW(hwnd, super::RELEASE, 0, 0);
         }
@@ -187,8 +206,6 @@ pub(super) fn scroll_pointer(
     }
 }
 
-// WM_MOUSEWHEEL is routed to the focused window. Its point is in screen
-// pixels, while hit tests include the layered bitmap's transparent margin.
 pub(super) fn wheel_point(
     bounds: Option<RECT>,
     point: POINT,
@@ -240,13 +257,13 @@ pub(super) fn capture_handoff(
 pub(super) fn switch_context(
     target: RECT,
     (scale, now_ms): (f64, f64),
-    preview: &Preview,
+    (blur, reduced): (bool, bool),
 ) -> SwitchContext {
     let mut flags = 0_u8;
-    if preview.view.settings.enable_blur_effects && !preview.reduced_motion {
+    if blur && !reduced {
         flags |= SWITCH_BLUR;
     }
-    if preview.reduced_motion {
+    if reduced {
         flags |= SWITCH_REDUCED;
     }
     SwitchContext {
@@ -395,12 +412,6 @@ mod tests {
         assert!(repeat_activation(&msg));
         msg.wParam = usize::from(VK_DOWN);
         assert!(!repeat_activation(&msg));
-    }
-
-    #[test]
-    fn closing_a_menu_preserves_a_longer_hover_grace() {
-        assert_eq!(status_grace(50.0, 0.0), 230.0);
-        assert_eq!(status_grace(50.0, 800.0), 800.0);
     }
 
     #[test]
@@ -573,7 +584,7 @@ pub(super) fn work_area(point: POINT) -> Result<RECT> {
 impl Drop for Popup {
     fn drop(&mut self) {
         if !self.hwnd.is_null() {
-            // SAFETY: the owner may already have destroyed this owned popup.
+            // SAFETY: The owning UI thread tears down its popup while its window state is still live.
             unsafe {
                 if IsWindow(self.hwnd) != 0 {
                     DestroyWindow(self.hwnd);
@@ -584,6 +595,63 @@ impl Drop for Popup {
 }
 
 impl Popup {
+    fn seed_handoff(
+        &mut self,
+        (frame, scale): (&Frame, f64),
+        (reduced, blur): (bool, bool),
+        (offset, work, now): (f64, RECT, f64),
+    ) -> bool {
+        let Some(handoff) = self.handoff.take() else {
+            return false;
+        };
+        let mut target = power_pos(frame, offset, initial_motion(true), scale);
+        let rect = fit_panel(&mut target, work, (scale, scale), (WIDTH, self.view.height));
+        let ctx = switch_context(rect, (scale, now), (blur, reduced));
+        self.morph.start(&handoff, ctx);
+        self.motion = if reduced {
+            initial_motion(true)
+        } else {
+            handoff.pose
+        };
+        self.last = now;
+        self.settled = reduced;
+        true
+    }
+
+    fn present(
+        &mut self,
+        frame: &Frame,
+        (offset, work): (f64, RECT),
+        (scale, bounds): (f64, &mut Option<RECT>),
+    ) -> Result<()> {
+        let target = (WIDTH, self.view.height);
+        self.morph.retarget_size(target);
+        let mut pose = self.motion;
+        let (dx, dy) = self.morph.offset();
+        pose.x += dx;
+        pose.y += dy;
+        let size = self.morph.current_size(target);
+        let composed = self.morph.compose(&self.view.image, target, scale);
+        let source = composed.unwrap_or(&self.view.image);
+        let first = upload(&mut self.surface, source, pose, scale)?;
+        let surface = self.surface.as_ref().ok_or("Missing power surface")?;
+        let mut pos = power_pos(frame, offset, pose, scale);
+        let panel = fit_panel(
+            &mut pos,
+            work,
+            (scale * pose.scale_x, scale * pose.scale_y),
+            size,
+        );
+        surface.show_at(self.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
+        self.last_bounds = Some(panel);
+        *bounds = Some(panel);
+        if first {
+            show(self.hwnd);
+            self.outgoing = None;
+        }
+        Ok(())
+    }
+
     fn new(
         hwnd: HWND,
         view: View,
@@ -788,121 +856,245 @@ fn power_pos(frame: &Frame, offset: f64, pose: MenuSurfaceMotionState, scale: f6
     }
 }
 
-fn status_grace(now: f64, previous: f64) -> f64 {
-    previous.max(now + 180.0)
+pub(super) struct MenuFrame<'a> {
+    pub(super) frame: &'a Frame,
+    pub(super) offset: f64,
+    pub(super) now: f64,
+    pub(super) center: POINT,
+    pub(super) scale: f64,
+    pub(super) locale: &'a vnotch_core::i18n::LocaleService,
+    pub(super) settings: &'a super::NotchSettings,
+    pub(super) reduced: bool,
 }
 
-impl Preview {
-    // All four WPF flyouts share the same Popup.Closed callback. MouseLeave
-    // was suppressed while the pointer was over a flyout, so restart it here.
-    pub(super) fn status_menu_closed(&mut self, now: f64) {
-        self.hover_grace_until = status_grace(now, self.hover_grace_until);
-        if self.view.target() != NotchView::Compact
-            && !self.view.settings.disable_mouse_leave_auto_close
-            && super::outside_shell()
-        {
-            self.hover_due = Some((
-                false,
-                super::collapse_due(
-                    now,
-                    self.hover_grace_until,
-                    self.view.settings.hover_collapse_delay,
-                ),
-            ));
+impl Surface {
+    pub(super) fn menu_frame<'a>(
+        &'a self,
+        (frame, offset, now): (&'a Frame, f64, f64),
+        center: POINT,
+        (settings, reduced): (&'a super::NotchSettings, bool),
+    ) -> MenuFrame<'a> {
+        MenuFrame {
+            frame,
+            offset,
+            now,
+            center,
+            scale: self.scale,
+            locale: &self.renderer.locale,
+            settings,
+            reduced,
+        }
+    }
+}
+
+impl Popup {
+    fn update_and_present(
+        &mut self,
+        (context, work): (&MenuFrame<'_>, RECT),
+        (battery, probe): (&crate::battery::Indicator, bool),
+        bounds: &mut Option<RECT>,
+    ) -> Result<()> {
+        let now = context.now;
+        let reading = battery.reading();
+        self.poll();
+        self.sync_battery(reading, probe);
+        let redraw = self.dirty
+            || battery.animating(now)
+            || self.view.animating()
+            || (self.menu.offset - self.scroll_target).abs() > f64::EPSILON;
+        if self.settled && !redraw && self.handoff.is_none() && !self.morph.moving() {
+            return Ok(());
+        }
+        self.advance(now, context.reduced);
+        self.view.set_morphing(self.morph.moving());
+        if redraw {
+            let accent = &context.settings.accent_color;
+            self.view
+                .draw(&self.menu, reading, context.locale, accent)?;
+            self.dirty = false;
+        }
+        let _ = self.seed_handoff(
+            (context.frame, context.scale),
+            (context.reduced, context.settings.enable_blur_effects),
+            (context.offset, work, now),
+        );
+        self.settled &= !self.view.animating() && !self.morph.moving();
+        self.present(
+            context.frame,
+            (context.offset, work),
+            (context.scale, bounds),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StatusMenu {
+    Bluetooth = 0,
+    Power = 1,
+    Network = 2,
+    Display = 3,
+}
+
+impl StatusMenu {
+    pub(super) const CLOSE_ORDER: [Self; 4] =
+        [Self::Bluetooth, Self::Display, Self::Power, Self::Network];
+
+    fn open(self, status: &super::StatusSessions, power: Option<&Popup>) -> bool {
+        match self {
+            Self::Bluetooth => status.bluetooth.open(),
+            Self::Power => power.is_some_and(Popup::open),
+            Self::Network => status.network.open(),
+            Self::Display => status.display.open(),
         }
     }
 
-    pub(super) fn escape_status_menu(&mut self, control: usize, now: f64) {
-        self.dismiss_status_menus(now);
-        self.panels.keyboard_focus = Some(super::FocusItem::Control(control));
+    pub(super) fn close(self, host: &mut StatusMenus<'_>) {
+        match self {
+            Self::Bluetooth => {
+                if host.status.bluetooth.close() {
+                    host.clicks.popup = None;
+                }
+            }
+            Self::Power => {
+                if host.power.take().is_some() {
+                    host.clicks.popup = None;
+                }
+            }
+            Self::Network => host.status.network.close(host.desktop_layer, host.clicks),
+            Self::Display => {
+                host.status
+                    .display
+                    .close(host.desktop_layer, host.clicks, host.tooltip);
+            }
+        }
+    }
+
+    pub(super) fn dismiss(self, host: &mut StatusMenus<'_>, now: f64) {
+        if self.open(host.status, host.power.as_ref()) {
+            if matches!(self, Self::Display) {
+                host.hide_brightness_tooltip();
+            }
+            host.hover.status_menu_closed(host.view, now);
+        }
+        let instant = host.probe || host.reduced_motion;
+        let started = match self {
+            Self::Bluetooth => host.status.bluetooth.begin_close(now, instant),
+            Self::Power => {
+                !instant
+                    && host
+                        .power
+                        .as_mut()
+                        .is_some_and(|popup| popup.begin_close(now))
+            }
+            Self::Network => host
+                .status
+                .network
+                .begin_close(now, instant, host.desktop_layer),
+            Self::Display => host
+                .status
+                .display
+                .begin_close(now, instant, host.desktop_layer),
+        };
+        if started {
+            host.clicks.popup = None;
+            if matches!(self, Self::Network) {
+                host.clicks.submenu = None;
+            }
+        } else {
+            self.close(host);
+        }
+    }
+
+    pub(super) fn presentation_offset(
+        self,
+        host: &mut StatusMenus<'_>,
+        frame: &Frame,
+        now: f64,
+    ) -> Option<f64> {
+        let offsets = crate::settings_editor::control_offsets(&host.view.settings);
+        let offset = frame.battery.offset(&offsets, self as usize);
+        if offset.is_none() || host.visibility.hidden() || host.view.controls.dragging() {
+            self.close(host);
+            return None;
+        }
+        if host.view.target() == NotchView::Compact || host.view.running() {
+            self.dismiss(host, now);
+            return None;
+        }
+        offset
+    }
+
+    fn active_anchor(host: &StatusMenus<'_>) -> Option<POINT> {
+        host.status
+            .bluetooth
+            .anchor()
+            .or_else(|| host.power.as_ref().and_then(Popup::anchor))
+            .or_else(|| host.status.network.anchor())
+            .or_else(|| host.status.display.anchor())
+    }
+
+    pub(super) fn escape(self, host: &mut StatusMenus<'_>, now: f64) {
+        host.dismiss_status_menus(now);
+        *host.keyboard_focus = Some(super::FocusItem::Control(self as usize));
         // SAFETY: Return keyboard focus to the owning window while the popup fades out.
         unsafe {
-            SetFocus(self.hwnd);
+            SetFocus(host.hwnd);
         }
     }
 
-    pub(super) fn capture_status_handoff(&self, destination: usize) -> Option<StatusMenuHandoff> {
-        self.active_status_anchor()?;
-        let scale = self.surface.scale;
-        let (source, mut handoff) = if self.bluetooth.open() {
-            (0, self.bluetooth.capture_handoff(scale)?)
-        } else if self.power_open() {
-            (1, self.panels.power_menu.as_ref()?.capture_handoff(scale)?)
-        } else if self.network.open() {
-            (2, self.network.capture_handoff(scale)?)
-        } else {
-            (3, self.display.capture_handoff(scale)?)
-        };
-        // Control offsets increase towards the left. Different popup widths
-        // and monitor clamping must not reverse the WPF anchor direction.
-        let offsets = crate::settings_editor::control_offsets(&self.view.settings);
-        handoff.forward = offsets[destination]? <= offsets[source]?;
-        Some(handoff)
-    }
-
-    pub(super) fn power_open(&self) -> bool {
-        self.panels.power_menu.as_ref().is_some_and(Popup::open)
-    }
-
-    pub(super) fn close_power(&mut self) {
-        if self.panels.power_menu.take().is_some() {
-            self.clicks.popup = None;
-        }
-    }
-
-    pub(super) fn dismiss_power(&mut self, now: f64) {
-        if self.power_open() {
-            self.status_menu_closed(now);
-        }
-        if self.probe || self.reduced_motion {
-            self.close_power();
-            return;
-        }
-        let started = self
-            .panels
-            .power_menu
-            .as_mut()
-            .is_some_and(|popup| popup.begin_close(now));
-        if started {
-            self.clicks.popup = None;
-        } else {
-            self.close_power();
-        }
-    }
-
-    fn detach_active_status_hwnd(&mut self) -> Option<OutgoingWindow> {
-        if self.bluetooth.open() {
-            self.bluetooth.detach_hwnd()
-        } else if self.power_open() {
-            self.panels.power_menu.as_mut()?.detach_hwnd()
-        } else if self.network.open() {
-            self.network.detach_hwnd()
-        } else {
-            self.display.detach_hwnd()
-        }
-    }
-
-    pub(super) fn begin_status_switch(
-        &mut self,
-        destination: usize,
+    pub(super) fn begin_switch(
+        self,
+        host: &mut StatusMenus<'_>,
     ) -> (Option<StatusMenuHandoff>, Option<OutgoingWindow>) {
-        let handoff = self.capture_status_handoff(destination);
+        let source =
+            Self::active_anchor(host).and_then(|_| Self::active(host.status, host.power.as_ref()));
+        let handoff = source.and_then(|menu| menu.capture(host, self));
         let outgoing = if handoff.is_some() {
-            self.detach_active_status_hwnd()
+            source.and_then(|menu| menu.detach(host))
         } else {
             None
         };
-        self.close_status_menus();
-        self.hover_due = None;
+        host.close_status_menus();
+        host.hover.cancel();
         (handoff, outgoing)
     }
 
+    pub(super) fn active(status: &super::StatusSessions, power: Option<&Popup>) -> Option<Self> {
+        [Self::Bluetooth, Self::Power, Self::Network, Self::Display]
+            .into_iter()
+            .find(|menu| menu.open(status, power))
+    }
+
+    fn capture(self, host: &StatusMenus<'_>, destination: Self) -> Option<StatusMenuHandoff> {
+        let scale = host.surface.scale;
+        let mut handoff = match self {
+            Self::Bluetooth => host.status.bluetooth.capture_handoff(scale)?,
+            Self::Power => host.power.as_ref()?.capture_handoff(scale)?,
+            Self::Network => host.status.network.capture_handoff(scale)?,
+            Self::Display => host.status.display.capture_handoff(scale)?,
+        };
+        let offsets = crate::settings_editor::control_offsets(&host.view.settings);
+        handoff.forward = offsets[destination as usize]? <= offsets[self as usize]?;
+        Some(handoff)
+    }
+
+    fn detach(self, host: &mut StatusMenus<'_>) -> Option<OutgoingWindow> {
+        match self {
+            Self::Bluetooth => host.status.bluetooth.detach_hwnd(),
+            Self::Power => host.power.as_mut()?.detach_hwnd(),
+            Self::Network => host.status.network.detach_hwnd(),
+            Self::Display => host.status.display.detach_hwnd(),
+        }
+    }
+}
+
+impl StatusMenus<'_> {
     pub(super) fn toggle_power(&mut self, now: f64) -> Result<()> {
-        if self.power_open() {
-            self.dismiss_power(now);
+        if StatusMenu::Power.open(self.status, self.power.as_ref()) {
+            StatusMenu::Power.dismiss(self, now);
             return Ok(());
         }
-        let (handoff, outgoing) = self.begin_status_switch(1);
+        let (handoff, outgoing) = StatusMenu::Power.begin_switch(self);
         let view = View::new(self.surface.renderer.dpi)?;
         let wireless = self
             .view
@@ -911,7 +1103,7 @@ impl Preview {
             .is_some_and(|v| !v.device_id.is_empty());
         let hwnd = create(
             self.hwnd,
-            self.monitor_center,
+            self.center,
             w!("VNotchNativePower"),
             w!("V-Notch Power"),
         )?;
@@ -925,165 +1117,50 @@ impl Preview {
         if !wireless && !self.probe {
             popup.load_plans();
         }
-        self.panels.power_menu = Some(popup);
+        *self.power = Some(popup);
         super::apply_visibility(hwnd, self.view.settings.invisible_mode);
         Ok(())
     }
 
-    fn power_menu_blocked(&self) -> bool {
-        self.view.target() == NotchView::Compact
-            || self.view.running()
-            || self.visibility.hidden()
-            || self.view.controls.dragging()
-    }
-
-    fn paint_power_closing(&mut self, now: f64) -> Result<bool> {
-        let Some(popup) = &mut self.panels.power_menu else {
-            return Ok(false);
-        };
-        let Some(fade) = popup.closing else {
-            return Ok(false);
-        };
-        if fade.step(&mut popup.motion, now) {
-            self.close_power();
-            return Ok(true);
-        }
-        if let Some(bounds) = popup.last_bounds {
-            paint_closing(
-                popup.hwnd,
-                &mut popup.surface,
-                popup.morph.presented(&popup.view.image),
-                (bounds, popup.motion, self.surface.scale),
-            )?;
-        } else {
-            self.close_power();
-        }
-        Ok(true)
-    }
-
     pub(super) fn paint_power(&mut self, frame: &Frame, now: f64) -> Result<()> {
-        if self.paint_power_closing(now)? || self.panels.power_menu.is_none() {
-            return Ok(());
-        }
-        let slots = crate::settings_editor::control_offsets(&self.view.settings);
-        let Some(offset) = frame.battery.offset(&slots, 1) else {
-            self.close_power();
+        let Some(popup) = self.power.as_mut() else {
             return Ok(());
         };
-        if self.power_menu_blocked() {
-            if self.visibility.hidden() || self.view.controls.dragging() {
-                self.close_power();
-            } else {
-                self.dismiss_power(now);
+        if let Some(fade) = popup.closing {
+            if fade.paint(
+                (&mut popup.motion, popup.last_bounds),
+                (popup.hwnd, &mut popup.surface),
+                ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
+            )? {
+                StatusMenu::Power.close(self);
             }
             return Ok(());
         }
-        self.update_and_present_power(frame, offset, now)
-    }
-
-    fn seed_power_handoff(&mut self, frame: &Frame, (offset, work, now): (f64, RECT, f64)) -> bool {
-        let scale = self.surface.scale;
-        let reduced = self.reduced_motion;
-        let Some(popup) = &mut self.panels.power_menu else {
-            return false;
+        let Some(offset) = StatusMenu::Power.presentation_offset(self, frame, now) else {
+            return Ok(());
         };
-        let Some(handoff) = popup.handoff.take() else {
-            return false;
-        };
-        let mut target = power_pos(frame, offset, initial_motion(true), scale);
-        let rect = fit_panel(
-            &mut target,
-            work,
-            (scale, scale),
-            (WIDTH, popup.view.height),
+        let context = self.surface.menu_frame(
+            (frame, offset, now),
+            self.center,
+            (&self.view.settings, self.reduced_motion),
         );
-        let ctx = switch_context(rect, (scale, now), self);
-        let Some(popup) = &mut self.panels.power_menu else {
-            return false;
-        };
-        popup.morph.start(&handoff, ctx);
-        popup.motion = if reduced {
-            initial_motion(true)
-        } else {
-            handoff.pose
-        };
-        popup.last = now;
-        popup.settled = reduced;
-        true
-    }
 
-    fn update_and_present_power(&mut self, frame: &Frame, offset: f64, now: f64) -> Result<()> {
-        let reduced = self.reduced_motion;
-        let reading = self.view.battery.reading();
-        let work = work_area(self.monitor_center)?;
-        let Some(popup) = &mut self.panels.power_menu else {
+        let work = work_area(context.center)?;
+        let Some(popup) = self.power.as_mut() else {
             return Ok(());
         };
-        popup.poll();
-        popup.sync_battery(reading, self.probe);
-        let redraw = popup.dirty
-            || self.view.battery.animating(now)
-            || popup.view.animating()
-            || (popup.menu.offset - popup.scroll_target).abs() > f64::EPSILON;
-        if popup.settled && !redraw && popup.handoff.is_none() && !popup.morph.moving() {
-            return Ok(());
-        }
-        // Paint the final spring sample too, including an immediate reduced-motion snap.
-        popup.advance(now, reduced);
-        popup.view.set_morphing(popup.morph.moving());
-        if redraw {
-            let accent = &self.view.settings.accent_color;
-            popup
-                .view
-                .draw(&popup.menu, reading, &self.surface.renderer.locale, accent)?;
-            popup.dirty = false;
-        }
-        let _ = self.seed_power_handoff(frame, (offset, work, now));
-        let Some(popup) = &mut self.panels.power_menu else {
-            return Ok(());
-        };
-        popup.settled &= !popup.view.animating() && !popup.morph.moving();
-        self.present_power(frame, offset, work)
-    }
-
-    fn present_power(&mut self, frame: &Frame, offset: f64, work: RECT) -> Result<()> {
-        let scale = self.surface.scale;
-        let Some(popup) = &mut self.panels.power_menu else {
-            return Ok(());
-        };
-        let target = (WIDTH, popup.view.height);
-        popup.morph.retarget_size(target);
-        let mut pose = popup.motion;
-        let (dx, dy) = popup.morph.offset();
-        pose.x += dx;
-        pose.y += dy;
-        let size = popup.morph.current_size(target);
-        let composed = popup.morph.compose(&popup.view.image, target, scale);
-        let source = composed.unwrap_or(&popup.view.image);
-        let first = upload(&mut popup.surface, source, pose, scale)?;
-        let surface = popup.surface.as_ref().ok_or("Missing power surface")?;
-        let mut pos = power_pos(frame, offset, pose, scale);
-        let panel = fit_panel(
-            &mut pos,
-            work,
-            (scale * pose.scale_x, scale * pose.scale_y),
-            size,
-        );
-        surface.show_at(popup.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
-        popup.last_bounds = Some(panel);
-        self.clicks.popup = Some(panel);
-        if first {
-            show(popup.hwnd);
-            popup.outgoing = None;
-        }
-        Ok(())
+        popup.update_and_present(
+            (&context, work),
+            (&self.view.battery, self.probe),
+            &mut self.clicks.popup,
+        )
     }
 
     fn power_wheel(&mut self, msg: &MSG, now: f64) -> bool {
         let reduced = self.reduced_motion || self.probe;
         let scale = self.surface.scale;
         let (redraw, schedule) = {
-            let Some(popup) = &mut self.panels.power_menu else {
+            let Some(popup) = self.power.as_mut() else {
                 return false;
             };
             let delta = super::coalesce_wheel_delta(popup.hwnd, msg);
@@ -1091,7 +1168,7 @@ impl Preview {
             popup.apply_wheel(delta, point, (now, reduced))
         };
         if schedule {
-            self.schedule(now);
+            self.needs_schedule = true;
         }
         redraw
     }
@@ -1101,12 +1178,12 @@ impl Preview {
         reason = "Route native input and handle the selected action in a single dispatch table"
     )]
     pub(super) fn power_event(&mut self, msg: &MSG, now: f64) -> Result<bool> {
-        let Some(popup) = &mut self.panels.power_menu else {
+        let Some(popup) = self.power.as_mut() else {
             return Ok(false);
         };
         if popup.closing.is_some() {
             if !is_status_input(msg.message) {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
             }
             return Ok(false);
         }
@@ -1150,12 +1227,12 @@ impl Preview {
         let mut request = None;
         match msg.message {
             WM_CLOSE => {
-                self.dismiss_power(now);
+                StatusMenu::Power.dismiss(self, now);
                 return Ok(true);
             }
             WM_MOUSEMOVE => {
                 if !popup.tracking_leave {
-                    Self::track_window_leave(popup.hwnd)?;
+                    super::WindowInput::track_window_leave(popup.hwnd)?;
                     popup.tracking_leave = true;
                 }
                 set_cursor(
@@ -1202,7 +1279,7 @@ impl Preview {
                 let key = u16::try_from(msg.wParam)?;
                 match key {
                     VK_ESCAPE => {
-                        self.escape_status_menu(1, now);
+                        StatusMenu::Power.escape(self, now);
                         return Ok(true);
                     }
                     VK_HOME | VK_END | VK_PRIOR | VK_NEXT => {
@@ -1231,7 +1308,7 @@ impl Preview {
                 popup.scroll_target = popup.menu.offset;
             }
             _ => {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
                 return Ok(false);
             }
         }
@@ -1261,7 +1338,7 @@ impl Preview {
                 }
                 Some(Action::Settings) => {
                     crate::sounds::play(&self.view.settings, InteractionCue::Menu);
-                    self.dismiss_power(now);
+                    StatusMenu::Power.dismiss(self, now);
                     // SAFETY: both arguments are static and the system owns the settings handler.
                     let result = unsafe {
                         windows_sys::Win32::UI::Shell::ShellExecuteW(

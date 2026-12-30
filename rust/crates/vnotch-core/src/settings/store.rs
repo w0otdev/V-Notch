@@ -1865,7 +1865,7 @@ mod tests {
         assert_eq!(imported.codex_usage_executable, r"C:\tools\codex.exe");
         assert!(imported.enable_ai_usage_monitoring);
         assert!(!imported.enable_spotify_canvas);
-        assert_eq!(imported.nav_tab_order, "Media,Timer,AiUsage");
+        assert_eq!(imported.nav_tab_order, "Media,Timer,AiUsage,Notes");
     }
 
     struct NoopInspector;

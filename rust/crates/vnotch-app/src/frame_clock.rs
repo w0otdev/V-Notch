@@ -1,6 +1,4 @@
-//! Keep the message queue responsive while waiting for a frame. `WM_TIMER` coalesces
-//! fast updates at the desktop timer resolution, including on high-refresh displays.
-use super::Result;
+use super::{NotchView, Result};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
@@ -9,7 +7,8 @@ use vnotch_core::settings::{MAX_ANIMATION_FPS, MIN_ANIMATION_FPS, NotchSettings}
 use vnotch_rust::sys::m04::win32_misc::{
     create_high_res_timer, get_display_frequency, set_waitable_timer,
 };
-use windows_sys::Win32::Foundation::{HWND, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HWND, SYSTEMTIME, WAIT_OBJECT_0};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
@@ -19,6 +18,53 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_frame_advances_under_nonzero_interval_and_schedules_when_hidden() {
+        let busy = plan_settings_tick(true, MainTickState::Busy);
+        assert!(busy.advance_settings && !busy.skip_main_tick);
+        let idle = plan_settings_tick(true, MainTickState::Idle);
+        assert!(idle.advance_settings && idle.skip_main_tick);
+        let off = plan_settings_tick(false, MainTickState::Idle);
+        assert!(!off.advance_settings && !off.skip_main_tick);
+        let anim = Duration::from_millis(16);
+        assert_eq!(choose_base_interval(true, anim, Duration::ZERO), anim);
+        assert_eq!(
+            choose_base_interval(true, anim, Duration::from_millis(100)),
+            anim
+        );
+        assert_eq!(
+            choose_base_interval(false, anim, Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn active_poll_still_ticks_media_player_on_media_view() {
+        for active in [false, true] {
+            for timer in [false, true] {
+                for repaint in [false, true] {
+                    let idle = !(active || timer || repaint);
+                    assert_eq!(
+                        FrameTick::decide(NotchView::Media, (active, timer, repaint)),
+                        if idle {
+                            FrameTick::Schedule
+                        } else {
+                            FrameTick::Media
+                        }
+                    );
+                    assert_eq!(
+                        FrameTick::decide(NotchView::Compact, (active, timer, repaint)),
+                        if idle {
+                            FrameTick::Schedule
+                        } else {
+                            FrameTick::Paint
+                        }
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn confirmation_uses_the_same_clock_as_the_preview() {
@@ -135,6 +181,62 @@ mod tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MainTickState {
+    Idle,
+    Busy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SettingsTickPlan {
+    pub(super) advance_settings: bool,
+    pub(super) skip_main_tick: bool,
+}
+
+pub(super) fn plan_settings_tick(
+    settings_navigating: bool,
+    main: MainTickState,
+) -> SettingsTickPlan {
+    SettingsTickPlan {
+        advance_settings: settings_navigating,
+        skip_main_tick: settings_navigating && main == MainTickState::Idle,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FrameTick {
+    Schedule,
+    Paint,
+    Media,
+}
+
+impl FrameTick {
+    pub(super) fn decide(
+        target: NotchView,
+        (active, needs_timer, repaint): (bool, bool, bool),
+    ) -> Self {
+        if !active && !needs_timer && !repaint {
+            Self::Schedule
+        } else if target == NotchView::Media {
+            Self::Media
+        } else {
+            Self::Paint
+        }
+    }
+}
+
+pub(super) fn choose_base_interval(
+    popup_animating: bool,
+    animation_period: Duration,
+    main_interval: Duration,
+) -> Duration {
+    if popup_animating {
+        animation_period
+    } else {
+        main_interval
+    }
+}
+
 fn animation_fps(settings: &NotchSettings, refresh: u32) -> u32 {
     if settings.auto_animation_fps {
         match refresh {
@@ -169,23 +271,201 @@ pub(super) fn dialog_fps(settings: &NotchSettings, refresh: Option<u32>) -> u32 
 
 pub(super) struct FrameClock {
     handle: OwnedHandle,
+    frame_start: Instant,
     pub(super) refresh: u32,
     period: Duration,
     due: Option<Instant>,
+    widget_due: Option<Instant>,
     input_serviced: bool,
     periodic: bool,
 }
 
+fn delay_until(now: f64, end: f64) -> Duration {
+    Duration::from_secs_f64(((end - now) / 1000.0).max(0.000_001))
+}
+
+pub(super) struct Feedback<'a> {
+    pub(super) gestures: &'a super::gestures::Gestures,
+    pub(super) spectrum: &'a crate::visualizer::Spectrum,
+    pub(super) view: &'a super::MainView,
+    pub(super) thumb_hover: &'a super::CompactThumbHover,
+    pub(super) network: &'a super::network_win32::Session,
+    pub(super) tooltip: &'a super::Tooltip,
+    pub(super) session_unlock: &'a super::session_unlock::Feedback,
+}
+
+impl Feedback<'_> {
+    fn content_deadlines(&self) -> [Option<f64>; 4] {
+        let view = self.view;
+        [
+            view.notification
+                .as_ref()
+                .and_then(crate::notification::Banner::deadline),
+            view.music.peek_deadline(),
+            view.music.hover_deadline(),
+            view.music.exit_deadline(),
+        ]
+    }
+
+    pub(super) fn delays(
+        &self,
+        now: f64,
+        (reduced, unobstructed, show_reminders): (bool, bool, bool),
+    ) -> [Option<Duration>; 15] {
+        let view = self.view;
+        let until = |end| delay_until(now, end);
+        let [banner, peek, hover, exit] = self.content_deadlines().map(|end| end.map(until));
+        [
+            view.volume.deadline().filter(|&e| e > now).map(until),
+            view.device.as_ref().and_then(|n| n.delay(now)),
+            banner,
+            peek,
+            hover,
+            exit,
+            view.timer.caret_deadline(now, reduced).map(until),
+            super::update_win32::badge_delay(view, unobstructed),
+            self.network.feedback_delay(now),
+            self.thumb_hover.enter_deadline().map(until),
+            self.gestures.tap_delay(now),
+            self.session_unlock.deadline(now).map(until),
+            self.tooltip.deadline().map(until),
+            self.spectrum.idle_deadline().map(until),
+            view.notes.delay(now, show_reminders),
+        ]
+    }
+
+    pub(super) fn due(&self, now: f64) -> bool {
+        self.view
+            .device
+            .as_ref()
+            .is_some_and(|notice| notice.due(now))
+            || self
+                .content_deadlines()
+                .into_iter()
+                .flatten()
+                .any(|end| now >= end)
+            || self
+                .thumb_hover
+                .enter_deadline()
+                .is_some_and(|end| now >= end)
+            || self.network.repaint_due(now)
+            || self.view.volume.deadline().is_some_and(|end| now >= end)
+            || self.tooltip.due_now(now)
+            || self.tooltip.animating(now)
+            || self.session_unlock.needs_tick(now)
+    }
+}
+
 impl FrameClock {
+    pub(super) fn begin_frame(&mut self) -> Instant {
+        self.frame_start = Instant::now();
+        self.frame_start
+    }
+
+    pub(super) fn frame_elapsed(&self) -> Duration {
+        self.frame_start.elapsed()
+    }
+
+    pub(super) fn widget_due(&self) -> bool {
+        self.widget_due.is_some_and(|due| self.frame_start >= due)
+    }
+
+    pub(super) fn poll_interval(
+        view: &super::MainView,
+        clipboard: &super::tray_win32::Session,
+        workers: &super::Workers,
+    ) -> Duration {
+        if view.camera.polling() {
+            Duration::from_millis(16)
+        } else if clipboard.active && view.tray.animating_masks() {
+            Duration::from_millis(22)
+        } else if workers.mixer.active() || clipboard.tray_waiting(&view.tray) {
+            Duration::from_millis(50)
+        } else if Self::timer_polling(view) {
+            Duration::from_millis(100)
+        } else if workers.monitoring_system() {
+            Duration::from_millis(250)
+        } else if super::UsageRefresh::visible(view)
+            || clipboard.active && clipboard.history_settings.auto_delete_sensitive
+        {
+            Duration::from_secs(1)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    pub(super) fn widget_time(
+        &mut self,
+        frame: &super::Frame,
+        view: &super::MainView,
+    ) -> SYSTEMTIME {
+        let mut time = SYSTEMTIME::default();
+        let data = &view.settings;
+        let clock = frame.idle_alpha > 0.0
+            && matches!(data.idle_widget.as_str(), "time" | "both")
+            && (!data.idle_hover_only || view.hovered)
+            && data.idle_opacity > 0.0;
+        if clock || frame.timer_alpha > 0.0 || (frame.widget && frame.widget_alpha > 0.0) {
+            // SAFETY: GetLocalTime fills this stack-local structure synchronously.
+            unsafe { GetLocalTime(&raw mut time) };
+        }
+        let text_clock = view.target() == super::NotchView::Timer
+            && data.clock_page_style != "analog"
+            || view.target() == super::NotchView::Media
+                && matches!(
+                    data.expanded_widget.as_str(),
+                    "calendar" | "digitalclock" | "wordclock"
+                );
+        self.widget_due = ((clock || text_clock) && !view.running()).then(|| {
+            self.frame_start + crate::widgets::delay(&time, clock && data.idle_show_seconds)
+        });
+
+        time
+    }
+
+    pub(super) fn view_animating(
+        view: &super::MainView,
+        renderer: &super::Renderer,
+        now: f64,
+    ) -> bool {
+        view.navigation.animating(now)
+            || view.controls.animating(now)
+            || view.playback.moving(now)
+            || view.target() != super::NotchView::Compact && view.battery.animating(now)
+            || view.needs_high_fps_timer()
+            || Self::micro_animations_active(view, renderer, now)
+    }
+
+    fn micro_animations_active(
+        view: &super::MainView,
+        renderer: &super::Renderer,
+        now: f64,
+    ) -> bool {
+        view.timer.animating(now)
+            || (view.target() == super::NotchView::Notes && view.notes.animating(now))
+            || view.camera.animating(now)
+            || view.system.animating(now)
+            || view.calendar.animating(now)
+            || view.usage_motion.animating(now)
+            || renderer.widgets_animating(now)
+            || view.micro_extra_animating(now)
+    }
+
+    fn timer_polling(view: &super::MainView) -> bool {
+        view.needs_timer() || view.timer.state().is_running || view.timer.noise.playing_kind >= 0
+    }
+
     pub fn new() -> Result<Self> {
         let raw = create_high_res_timer()?;
         // SAFETY: M04 returns a newly created, valid timer with ownership transferred to us.
         let handle = unsafe { OwnedHandle::from_raw_handle(raw as _) };
         let clock = Self {
             handle,
+            frame_start: Instant::now(),
             refresh: 60,
             period: Duration::ZERO,
             due: None,
+            widget_due: None,
             input_serviced: false,
             periodic: true,
         };
@@ -230,6 +510,33 @@ impl FrameClock {
         self.schedule_deadline(start, period, true);
     }
 
+    pub(super) fn schedule_next(
+        &mut self,
+        mut interval: Duration,
+        delays: impl IntoIterator<Item = Option<Duration>>,
+        (visible, trim_due): (bool, Option<Instant>),
+    ) {
+        let start = self.frame_start;
+        let mut periodic = true;
+        for until in delays.into_iter().flatten() {
+            if interval.is_zero() || until < interval {
+                interval = until;
+                periodic = false;
+            }
+        }
+        let widget_due = self.widget_due.filter(|_| visible);
+        for due in [widget_due, trim_due].into_iter().flatten() {
+            let until = due
+                .saturating_duration_since(start)
+                .max(Duration::from_millis(1));
+            if interval.is_zero() || until < interval {
+                interval = until;
+                periodic = false;
+            }
+        }
+        self.schedule_deadline(start, interval, periodic);
+    }
+
     pub fn schedule_deadline(&mut self, start: Instant, period: Duration, periodic: bool) {
         if !periodic || !self.periodic || self.period != period {
             self.period = period;
@@ -269,20 +576,13 @@ impl FrameClock {
         };
         loop {
             let now = Instant::now();
-            // Under a sustained input stream, serve one queued message between
-            // overdue frames. A slow frame must also yield to the next input.
             let should_peek = !self.input_serviced || now < deadline;
-            if should_peek
-                // SAFETY: Peek processes synchronous sends before waiting on this thread's queue.
-                && unsafe { PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) } != 0
-            {
-                // The coalesced glass wake only marks the next frame dirty.
-                // It must not take the mouse's turn between expensive frames.
+            // SAFETY: Peek processes synchronous sends before waiting on this thread's queue.
+            if should_peek && unsafe { PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
                 self.input_serviced =
                     msg.hwnd != hwnd || msg.message != super::GLASS_FRAME || !self.animating();
                 return Ok(msg.message != WM_QUIT);
             }
-            // PeekMessageW may dispatch synchronous sent messages; refresh timestamp only if peeked.
             let check = if should_peek { Instant::now() } else { now };
             if check >= deadline {
                 self.emit_timer(hwnd, msg, check);

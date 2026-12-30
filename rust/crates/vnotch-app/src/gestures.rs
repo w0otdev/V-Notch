@@ -1,5 +1,3 @@
-//! Pointer capture and media gestures from MainWindow.Gestures.
-
 use super::{MainView, NotchView, Preview, TransportAction};
 use crate::motion::SoftSpring;
 use vnotch_core::platform::{
@@ -61,8 +59,8 @@ mod tests {
         host.pointer_input(&pointer_msg(&host, WM_LBUTTONDOWN, 15.0), 820.0, 0)?;
         host.pointer_input(&pointer_msg(&host, WM_LBUTTONUP, 15.0), 840.0, 0)?;
         assert_eq!(host.view.target(), NotchView::Media);
-        assert!(host.can_capture_second_tap(1190.0));
-        assert!(!host.can_capture_second_tap(1191.0));
+        assert!(host.gesture_input().can_capture_second_tap(1190.0));
+        assert!(!host.gesture_input().can_capture_second_tap(1191.0));
         exercise_widget(&mut host)?;
         drop(host);
         // SAFETY: This hidden test window belongs to the calling thread.
@@ -85,7 +83,7 @@ mod tests {
         host.view.toggle(2250.0);
         host.view.frame(3500.0);
         host.pointer_input(&pointer_msg(&host, WM_LBUTTONDOWN, 15.0), 3520.0, 0)?;
-        host.cancel_gesture();
+        host.gesture_input().cancel_gesture();
         assert!(!host.gestures.tracking());
         assert!(!host.gestures.animating(3521.0));
         // SAFETY: The synthetic pointer press captured only the current thread's hidden test HWND.
@@ -714,64 +712,193 @@ fn ai_usage_widget_opens_details(data: &vnotch_core::settings::NotchSettings) ->
     data.enable_ai_usage_monitoring && (data.ai_usage_show_codex || data.ai_usage_show_claude)
 }
 
-impl Preview {
-    pub(super) fn cancel_gesture(&mut self) {
-        if self.gestures.widget.take().is_some() {
-            self.view.widget_motion = crate::widgets::WidgetMotion::default();
-            self.release_widget_capture();
+impl<R> super::Surface<R> {
+    fn gesture_point(&self, msg: &MSG) -> (f64, f64) {
+        let point = super::unpack(msg.lParam.cast_unsigned());
+        (
+            f64::from(point.x) / self.scale,
+            f64::from(point.y) / self.scale,
+        )
+    }
+}
+
+impl Gestures {
+    fn capture(hwnd: super::HWND) -> bool {
+        // SAFETY: The event runs on the UI thread that owns this live capture window.
+        unsafe {
+            SetCapture(hwnd);
+            GetCapture() == hwnd
         }
-        if self.gestures.tracking() {
-            // SAFETY: Never release another window's capture when the notch loses focus.
-            unsafe {
-                if GetCapture() == self.hwnd {
-                    ReleaseCapture();
-                }
-            }
-        }
-        self.gestures.tracking = None;
-        self.gestures.last_tap = None;
-        self.gestures.tap_opened_at = None;
-        self.gestures.pulse = None;
-        self.gestures.returning = None;
-        self.gestures.offset = 0.0;
     }
 
-    fn release_widget_capture(&self) {
-        // SAFETY: Release only capture owned by the current UI thread's notch.
+    fn reset_tracking(&mut self, hwnd: super::HWND) {
+        if self.tracking() {
+            Self::release_capture(hwnd);
+        }
+        self.tracking = None;
+        self.last_tap = None;
+        self.tap_opened_at = None;
+        self.pulse = None;
+        self.returning = None;
+        self.offset = 0.0;
+    }
+
+    fn release_capture(hwnd: super::HWND) {
+        // SAFETY: The UI thread checks the capture owner before changing mouse capture.
         unsafe {
-            if GetCapture() == self.hwnd {
+            if GetCapture() == hwnd {
                 ReleaseCapture();
             }
         }
+    }
+}
+
+impl Gestures {
+    fn command(
+        &mut self,
+        view: &mut MainView,
+        action: Action,
+        now: f64,
+    ) -> Option<crate::media::Command> {
+        let transport = match action {
+            Action::DoubleTap => {
+                self.collapse_tap_expand(view, now);
+                TransportAction::TogglePlayPause
+            }
+            Action::Next => TransportAction::Next,
+            Action::Previous => TransportAction::Previous,
+            Action::Middle => TransportAction::TogglePlayPause,
+            Action::Click | Action::Secondary => return None,
+        };
+        let delay = if action == Action::Middle {
+            250.0
+        } else {
+            500.0
+        };
+        let command = view.playback.command(transport, now, delay);
+        if view.target() == NotchView::Compact
+            && (action == Action::DoubleTap || command.is_some() && !view.running())
+        {
+            self.feedback(action, now);
+        }
+        command
+    }
+
+    fn collapse_tap_expand(&mut self, view: &mut MainView, now: f64) {
+        let recent = self
+            .tap_opened_at
+            .take()
+            .is_some_and(|at| (0.0..=350.0).contains(&(now - at)));
+        if recent && view.target() == NotchView::Media {
+            view.navigate(NotchView::Compact, now);
+        }
+    }
+}
+
+enum WidgetEvent {
+    Captured,
+    Action(WidgetAction),
+}
+
+enum GestureEffect {
+    Promote,
+    Media(crate::media::Command),
+}
+
+pub(super) struct GestureInput<'a> {
+    hwnd: super::HWND,
+    gestures: &'a mut Gestures,
+    view: &'a mut MainView,
+    surface: &'a super::Surface,
+    panels: &'a mut super::Panels,
+    hover: &'a mut super::HoverTimer,
+    preferences: &'a crate::settings::Preferences,
+    weather: &'a super::window_workers::WeatherSession,
+    dragging: bool,
+    double_click: bool,
+    reduced_motion: bool,
+}
+
+impl Preview {
+    pub(super) fn gesture_input(&mut self) -> GestureInput<'_> {
+        GestureInput {
+            hwnd: self.hwnd,
+            gestures: &mut self.gestures,
+            view: &mut self.view,
+            surface: &self.surface,
+            panels: &mut self.panels,
+            hover: &mut self.hover,
+            preferences: &self.preferences,
+            weather: &self.workers.weather,
+            dragging: self.placement.dragging(),
+            double_click: self.page_input.double_click,
+            reduced_motion: self.reduced_motion,
+        }
+    }
+
+    pub(super) fn widget_event(&mut self, msg: &MSG, now: f64) -> crate::Result<Option<bool>> {
+        let Some(action) = self.gesture_input().widget_action(msg) else {
+            return Ok(None);
+        };
+        let WidgetEvent::Action(action) = action else {
+            return Ok(Some(false));
+        };
+        if let Some(section) = self.gesture_input().apply_widget_action(action, now)? {
+            self.open_settings(section, now)?;
+        }
+        Ok(Some(true))
+    }
+
+    pub(super) fn gesture_event(&mut self, msg: &MSG, now: f64) -> Option<bool> {
+        let (handled, action) = self.gesture_input().gesture_action(msg, now)?;
+        if let Some(effect) =
+            action.and_then(|action| self.gesture_input().perform_gesture(action, now))
+        {
+            match effect {
+                GestureEffect::Promote => self
+                    .z_order()
+                    .promote_for_interaction(super::desktop_layer::millis_i64(now)),
+                GestureEffect::Media(command) => self.media_input().send(command),
+            }
+        }
+        Some(handled)
+    }
+}
+
+impl GestureInput<'_> {
+    pub(super) fn cancel_gesture(&mut self) {
+        if self.gestures.widget.take().is_some() {
+            self.view.widget_motion = crate::widgets::WidgetMotion::default();
+            Gestures::release_capture(self.hwnd);
+        }
+        self.gestures.reset_tracking(self.hwnd);
     }
 
     pub(super) fn begin_widget(&mut self, msg: &MSG) -> bool {
         if self.view.settings.expanded_widget == "none"
             || self.view.playback.lyrics.active()
-            || self.inspector_drag()
+            || self.panels.inspector_drag()
             || self.view.completing()
         {
             return false;
         }
-        // SAFETY: This left press was delivered to our own expanded window.
-        unsafe {
-            SetCapture(self.hwnd);
-            if GetCapture() == self.hwnd {
-                self.gestures.widget = Some(WidgetDrag::new(self.gesture_point(msg)));
-                self.hover_due = None;
-            }
+        if Gestures::capture(self.hwnd) {
+            self.gestures.widget = Some(WidgetDrag::new(self.surface.gesture_point(msg)));
+            self.hover.cancel();
         }
         true
     }
 
-    pub(super) fn widget_event(&mut self, msg: &MSG, now: f64) -> crate::Result<Option<bool>> {
-        let point = self.gesture_point(msg);
+    fn widget_action(&mut self, msg: &MSG) -> Option<WidgetEvent> {
+        let point = self.surface.gesture_point(msg);
         let Some(drag) = &mut self.gestures.widget else {
-            return Ok(None);
+            return None;
         };
         let action = match msg.message {
             // SAFETY: An earlier capture notification can arrive after a new press.
-            super::RELEASE if unsafe { GetCapture() } == self.hwnd => return Ok(Some(false)),
+            super::RELEASE if unsafe { GetCapture() } == self.hwnd => {
+                return Some(WidgetEvent::Captured);
+            }
             WM_MOUSEMOVE | WM_LBUTTONUP
                 if self.view.target() == NotchView::Media
                     && !self.view.running()
@@ -780,33 +907,36 @@ impl Preview {
                 drag.update(point, msg.message == WM_LBUTTONUP)
             }
             WM_MOUSEMOVE | WM_LBUTTONUP | super::RELEASE | WM_CANCELMODE => WidgetAction::Snap,
-            _ => return Ok(None),
+            _ => return None,
         };
         if msg.message != WM_MOUSEMOVE || action == WidgetAction::Snap {
             self.gestures.widget = None;
-            self.release_widget_capture();
+            Gestures::release_capture(self.hwnd);
         }
-        self.apply_widget_action(action, now)?;
-        Ok(Some(true))
+        Some(WidgetEvent::Action(action))
     }
 
-    fn apply_widget_action(&mut self, action: WidgetAction, now: f64) -> crate::Result<()> {
+    fn apply_widget_action(
+        &mut self,
+        action: WidgetAction,
+        now: f64,
+    ) -> crate::Result<Option<crate::settings_editor::Section>> {
         match action {
             WidgetAction::Cycle(forward) => self.cycle_widget(forward, now)?,
             WidgetAction::Drag(dx) if !self.reduced_motion => self.view.widget_motion.drag(dx),
             WidgetAction::Snap | WidgetAction::Tap => {
                 self.view.widget_motion.snap(now);
                 if action == WidgetAction::Tap {
-                    self.tap_widget(now)?;
+                    return Ok(self.tap_widget(now));
                 }
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     fn cycle_widget(&mut self, forward: bool, now: f64) -> crate::Result<()> {
-        if self.settings_write_pending() {
+        if self.panels.settings_write_pending() {
             self.view.widget_motion.snap(now);
             return Ok(());
         }
@@ -824,7 +954,7 @@ impl Preview {
         Ok(())
     }
 
-    fn tap_widget(&mut self, now: f64) -> crate::Result<()> {
+    fn tap_widget(&mut self, now: f64) -> Option<crate::settings_editor::Section> {
         use crate::settings_editor::Section;
         let data = &self.view.settings;
         match data.expanded_widget.as_str() {
@@ -835,20 +965,18 @@ impl Preview {
             "aiusage" if ai_usage_widget_opens_details(data) => {
                 self.view.navigate(NotchView::AiUsage, now);
             }
-            "aiusage" => self.open_settings(Section::AiUsage, now)?,
-            "weather" if !data.enable_weather => self.open_settings(Section::System, now)?,
+            "aiusage" => return Some(Section::AiUsage),
+            "weather" if !data.enable_weather => return Some(Section::System),
             "weather" if !crate::widgets::weather_enabled(data, false) => {
-                self.open_settings(Section::Privacy, now)?;
+                return Some(Section::Privacy);
             }
             "weather" if self.view.forecast.is_none() => {
-                if let Some((_, host)) = &self.workers.weather {
-                    host.request_refresh();
-                }
+                self.weather.request_refresh();
             }
             "weather" => self.view.navigate(NotchView::Compact, now),
             _ => {}
         }
-        Ok(())
+        None
     }
 
     pub(super) fn can_capture_second_tap(&self, now: f64) -> bool {
@@ -862,118 +990,103 @@ impl Preview {
                 .is_some_and(|at| (0.0..=350.0).contains(&(now - at)))
             && self.view.target() == NotchView::Media
             && (media.is_playing || !media.track.is_empty())
-            && !self.inspector_locked()
-            && !self.panels.spotlight_owns_notch
+            && !self.panels.inspector_locked()
+            && !self.panels.notch.in_spotlight()
     }
 
     fn hits_timer_control(&mut self, msg: &MSG, now: f64) -> bool {
         if self.view.target() != NotchView::Timer {
             return false;
         }
-        let (x, y) = self.point(msg.lParam, now);
+        let (x, y) = self.surface.page_point(self.view, msg.lParam, now);
         (34.0..362.0).contains(&y)
             && (20.0..580.0).contains(&x)
             && crate::timer::Control::at(x, y) != crate::timer::Control::None
     }
 
     pub(super) fn begin_gesture(&mut self, msg: &MSG, now: f64) -> bool {
-        if self.inspector_drag() || self.panels.spotlight_owns_notch {
+        if self.panels.inspector_drag() || self.panels.notch.in_spotlight() {
             return false;
         }
-        let mode = if can_track(&self.view) || self.can_capture_second_tap(now) {
+        let mode = if can_track(self.view) || self.can_capture_second_tap(now) {
             TrackMode::Compact
-        } else if can_track_compact_swipe_down(&self.view) {
+        } else if can_track_compact_swipe_down(self.view) {
             TrackMode::CompactSwipeDown
-        } else if can_track_expanded_swipe_down(&self.view) && !self.hits_timer_control(msg, now) {
+        } else if can_track_expanded_swipe_down(self.view) && !self.hits_timer_control(msg, now) {
             TrackMode::ExpandedSwipeDown
         } else {
             return false;
         };
-        // SAFETY: Only capture for a left press delivered to our UI-thread HWND.
-        unsafe {
-            SetCapture(self.hwnd);
-            if GetCapture() != self.hwnd {
-                return false;
-            }
+        if !Gestures::capture(self.hwnd) {
+            return false;
         }
-        self.hover_due = None;
+        self.hover.cancel();
         self.gestures.set_reduced(self.reduced_motion);
-        self.gestures.begin_with_mode(self.gesture_point(msg), mode);
+        self.gestures
+            .begin_with_mode(self.surface.gesture_point(msg), mode);
         true
     }
 
-    fn gesture_point(&self, msg: &MSG) -> (f64, f64) {
-        let point = super::unpack(msg.lParam.cast_unsigned());
-        (
-            f64::from(point.x) / self.surface.scale,
-            f64::from(point.y) / self.surface.scale,
-        )
-    }
-
-    fn tap_event(&mut self, msg: &MSG, now: f64) -> Option<bool> {
+    fn tap_event(&mut self, msg: &MSG) -> Option<(bool, Option<Action>)> {
         if msg.message == WM_MBUTTONUP && self.view.settings.enable_gesture_controls {
-            return Some(false);
+            return Some((false, None));
         }
         if msg.message == WM_MBUTTONDOWN {
             self.gestures.last_tap = None;
             self.gestures.tap_opened_at = None;
             if !self.view.settings.enable_gesture_controls
-                || self.panels.spotlight_owns_notch
-                || self.notch_drag.is_some()
+                || self.panels.notch.in_spotlight()
+                || self.dragging
                 || self.view.mixer.dragging()
                 || self.view.volume.dragging()
             {
-                return Some(false);
+                return Some((false, None));
             }
             self.gestures.set_reduced(self.reduced_motion);
-            self.perform_gesture(Action::Middle, now);
-            return Some(true);
+            return Some((true, Some(Action::Middle)));
         }
         None
     }
 
-    fn release_gesture_capture(&mut self, msg: &MSG, point: (f64, f64), now: f64) -> bool {
-        // SAFETY: A queued capture change may refer to an older gesture.
+    fn release_gesture_capture(
+        &mut self,
+        msg: &MSG,
+        point: (f64, f64),
+        now: f64,
+    ) -> (bool, Option<Action>) {
+        // SAFETY: The UI thread checks the capture owner before changing mouse capture.
         unsafe {
             if GetCapture() == self.hwnd {
                 if msg.message == super::RELEASE {
-                    return false;
+                    return (false, None);
                 }
                 ReleaseCapture();
             }
         }
         let action = if msg.message == WM_LBUTTONUP
             && self.view.settings.enable_gesture_controls
-            && !self.panels.spotlight_owns_notch
+            && !self.panels.notch.in_spotlight()
         {
             self.gestures.finish(point, now)
         } else {
             self.gestures.cancel(now);
             None
         };
-        if let Some(action) = action {
-            self.perform_gesture(action, now);
-        }
-        true
+        (true, action)
     }
 
-    pub(super) fn gesture_event(&mut self, msg: &MSG, now: f64) -> Option<bool> {
-        if let Some(handled) = self.tap_event(msg, now) {
+    fn gesture_action(&mut self, msg: &MSG, now: f64) -> Option<(bool, Option<Action>)> {
+        if let Some(handled) = self.tap_event(msg) {
             return Some(handled);
         }
         if !self.gestures.tracking() {
             return None;
         }
         self.gestures.set_reduced(self.reduced_motion);
-        let point = self.gesture_point(msg);
+        let point = self.surface.gesture_point(msg);
         match msg.message {
-            WM_MOUSEMOVE => {
-                if let Some(action) = self.gestures.motion(point, now) {
-                    self.perform_gesture(action, now);
-                }
-                Some(true)
-            }
-            super::WM_MOUSELEAVE => Some(false),
+            WM_MOUSEMOVE => Some((true, self.gestures.motion(point, now))),
+            super::WM_MOUSELEAVE => Some((false, None)),
             WM_LBUTTONUP | super::RELEASE | WM_CANCELMODE => {
                 Some(self.release_gesture_capture(msg, point, now))
             }
@@ -981,81 +1094,43 @@ impl Preview {
         }
     }
 
-    fn perform_transport(&mut self, action: Action, transport: TransportAction, now: f64) {
-        let delay = if action == Action::Middle {
-            250.0
-        } else {
-            500.0
-        };
-        let command = self.view.playback.command(transport, now, delay);
-        if self.view.target() == NotchView::Compact
-            && (action == Action::DoubleTap || command.is_some() && !self.view.running())
-        {
-            self.gestures.feedback(action, now);
-        }
-        if !self.probe
-            && let (Some(player), Some(command)) = (&self.workers.player, command)
-        {
-            crate::sounds::play(
-                &self.view.settings,
-                vnotch_core::audio::InteractionCue::Transport,
-            );
-            player.send(command, &self.view.playback.snapshot.session_key);
-        }
-    }
-
-    fn collapse_tap_expand(&mut self, now: f64) {
-        let recent = self
-            .gestures
-            .tap_opened_at
-            .take()
-            .is_some_and(|at| (0.0..=350.0).contains(&(now - at)));
-        if recent && self.view.target() == NotchView::Media {
-            self.view.navigate(NotchView::Compact, now);
-        }
-    }
-
-    fn perform_click(&mut self, now: f64) {
-        if !self.inspector_locked() && can_track_compact_swipe_down(&self.view) {
-            self.gestures.tap_opened_at = can_track(&self.view)
+    fn perform_click(&mut self, now: f64) -> Option<GestureEffect> {
+        if !self.panels.inspector_locked() && can_track_compact_swipe_down(self.view) {
+            self.gestures.tap_opened_at = can_track(self.view)
                 .then_some(self.gestures.last_tap)
                 .flatten();
             self.view.timer.cancel();
             self.view.toggle(now);
-            self.promote_for_interaction(super::desktop_layer::millis_i64(now));
-            return;
+            return Some(GestureEffect::Promote);
         }
-        if can_track_expanded_swipe_down(&self.view) {
+        if can_track_expanded_swipe_down(self.view) {
             self.view
-                .background_click(now, (self.inspector_locked(), self.panels.double_click));
+                .background_click(now, (self.panels.inspector_locked(), self.double_click));
         }
         self.gestures.last_tap = None;
         self.gestures.tap_opened_at = None;
+        None
     }
 
-    fn perform_gesture(&mut self, action: Action, now: f64) {
-        let transport = match action {
+    fn perform_gesture(&mut self, action: Action, now: f64) -> Option<GestureEffect> {
+        match action {
             Action::Click => return self.perform_click(now),
             Action::Secondary => {
-                if !self.inspector_locked()
-                    && (can_track_compact_swipe_down(&self.view)
-                        || can_track_expanded_swipe_down(&self.view))
+                if !self.panels.inspector_locked()
+                    && (can_track_compact_swipe_down(self.view)
+                        || can_track_expanded_swipe_down(self.view))
                 {
                     self.gestures.feedback(action, now);
                     self.view.timer.cancel();
                     self.view.navigate(NotchView::Secondary, now);
-                    self.promote_for_interaction(super::desktop_layer::millis_i64(now));
+                    return Some(GestureEffect::Promote);
                 }
-                return;
+                return None;
             }
-            Action::DoubleTap => {
-                self.collapse_tap_expand(now);
-                TransportAction::TogglePlayPause
-            }
-            Action::Next => TransportAction::Next,
-            Action::Previous => TransportAction::Previous,
-            Action::Middle => TransportAction::TogglePlayPause,
-        };
-        self.perform_transport(action, transport, now);
+            _ => {}
+        }
+        self.gestures
+            .command(self.view, action, now)
+            .map(GestureEffect::Media)
     }
 }

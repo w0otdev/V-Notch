@@ -1,4 +1,3 @@
-//! Shared drawing primitives for the layered window, in device independent pixels.
 use super::Result;
 use super::clock::Clip;
 use super::render::byte;
@@ -9,9 +8,9 @@ use vnotch_core::glass::{DEFAULT_GLOW_FALLOFF, UiBatchBuilder, UiBatchStats, srg
 pub type Color = [u8; 3];
 pub type Rect = [f64; 4];
 pub const WHITE: Color = [255; 3];
+pub(crate) const HISTORY_SECONDARY: Color = [212, 215, 222];
+pub(crate) const HISTORY_SURFACE: Color = [24, 26, 30];
 
-// Callers choose floor, ceil or round per edge. Negative coordinates fall
-// outside the drawable surface and clip to its first pixel.
 #[inline]
 pub fn pixel_bound(value: f64) -> u32 {
     vnotch_core::platform::round_to_i32_ties_even(value.trunc())
@@ -19,7 +18,6 @@ pub fn pixel_bound(value: f64) -> u32 {
         .unsigned_abs()
 }
 
-// Native surfaces and lists use 32-bit dimensions even on x64.
 pub fn layout_count(value: usize) -> f64 {
     f64::from(u32::try_from(value).unwrap_or(u32::MAX))
 }
@@ -41,6 +39,63 @@ pub struct Target<'a> {
 pub struct Canvas<'a> {
     pub target: Target<'a>,
     pub font: &'a mut Font,
+}
+
+pub(crate) fn private_line(
+    surface: &mut Canvas<'_>,
+    value: &str,
+    (x, cy, width): (f64, f64, f64),
+    (size, color): (f32, Color),
+) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let scale = surface.target.scale;
+    let font = &mut *surface.font;
+    let mut label = font.private_label(value, size)?;
+    if label.advance > width * scale {
+        let available = width - font.private_label("…", size)?.advance / scale;
+        let units = font
+            .clusters(value, size)?
+            .into_iter()
+            .take_while(|(_, advance)| *advance <= available)
+            .last()
+            .map_or(0, |(end, _)| end);
+        let mut prefix = zeroize::Zeroizing::new(String::new());
+        let mut remaining = units;
+        for ch in value.chars() {
+            if ch.len_utf16() > remaining {
+                break;
+            }
+            prefix.push(ch);
+            remaining -= ch.len_utf16();
+        }
+        prefix.push('…');
+        label = font.private_label(&prefix, size)?;
+    }
+    surface
+        .target
+        .draw_label(&label, (x + label.advance / (2. * scale), cy), color)
+}
+
+pub(crate) fn draw_history_card(
+    surface: &mut Canvas<'_>,
+    rect: [f64; 4],
+    current: bool,
+    (accent, glass): (Color, bool),
+) {
+    if current {
+        let [x, y, w, h] = rect;
+        if glass {
+            surface.glass_control(rect, 10., (HISTORY_SURFACE, [0x45, 0x49, 0x52]));
+        } else {
+            surface.fill(rect, 10., [0x45, 0x49, 0x52]);
+            surface.fill([x + 1., y + 1., w - 2., h - 2.], 9., HISTORY_SURFACE);
+        }
+        surface.fill([x + 4., y + 9., 2., (h - 18.).max(4.)], 1., accent);
+    } else {
+        surface.control_fill(rect, 10., (HISTORY_SURFACE, glass));
+    }
 }
 
 #[cfg(test)]
@@ -1102,7 +1157,6 @@ impl Canvas<'_> {
                     tint(colors.1, colors.2, fraction * 2.0 - 1.0)
                 }
             };
-            // The full straight edge has uniform coverage between the corner arcs.
             let inset = if dy <= 0.0 { 0.5 } else { r.max(0.5) };
             let start = ((left + inset).ceil() as u32).clamp(first, last);
             let end = ((right - inset) as u32).clamp(start, last);
@@ -1152,7 +1206,6 @@ impl Canvas<'_> {
             self.fill(rect, radius, color);
             return;
         }
-        // Recover an overlay from the control's appearance on the default black shell.
         let peak = color[0].max(color[1]).max(color[2]);
         if peak == 0 {
             return;
@@ -1167,7 +1220,6 @@ impl Canvas<'_> {
 
     pub fn neutral_fill(&mut self, rect: Rect, radius: f64, (gray, glass): (u8, bool)) {
         if glass {
-            // Match the original gray on black while letting the backdrop show through.
             let saved = self.target.opacity;
             self.target.opacity *= f64::from(gray) / 255.0;
             self.fill(rect, radius, WHITE);
@@ -1187,7 +1239,6 @@ impl Canvas<'_> {
         if border[0] == border[1] && border[1] == border[2] {
             self.glass_box(rect, radius, (0.0, f64::from(border[0]) / 255.0));
         } else {
-            // Preserve the timer's edit and error accents without filling the field.
             self.rounded_ring(rect, radius, (1.0, border));
         }
     }
@@ -2445,24 +2496,17 @@ const fn u32_f32(value: u32) -> f32 {
     value as f32
 }
 
-/// Lightweight physical coordinate transform extracted from [`Target`] for GPU UI batch recording.
 #[derive(Clone, Copy)]
 #[allow(
     dead_code,
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 pub struct BatchTransform {
-    /// Physical clip rectangle in target pixels.
     pub clip: Clip,
-    /// Surface width clamp in physical pixels.
     pub surface_width: u32,
-    /// Surface height clamp in physical pixels.
     pub surface_height: u32,
-    /// Logical origin offset in DIPs.
     pub origin: (f64, f64),
-    /// DPI scale factor (`dpi / 96.0`).
     pub scale: f64,
-    /// Group opacity multiplier (`0.0..=1.0`).
     pub opacity: f64,
 }
 
@@ -2471,7 +2515,6 @@ pub struct BatchTransform {
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 impl BatchTransform {
-    /// Projects a DIP `[x, y, width, height]` rectangle into physical `[left, top, right, bottom]`.
     #[must_use]
     pub fn pixel_rect(&self, [x, y, width, height]: Rect) -> [f32; 4] {
         let left = (x + self.origin.0) * self.scale;
@@ -2484,7 +2527,6 @@ impl BatchTransform {
         ]
     }
 
-    /// Returns the active clip intersected with the target surface bounds in physical pixels.
     #[must_use]
     pub fn pixel_clip(&self) -> [f32; 4] {
         [
@@ -2495,7 +2537,6 @@ impl BatchTransform {
         ]
     }
 
-    /// Records a solid rounded rectangle into `batch`.
     pub fn record_fill(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2510,7 +2551,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a 3-stop vertical gradient rounded rectangle into `batch`.
     pub fn record_gradient(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2529,7 +2569,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a curved liquid-glass pill into `batch`.
     pub fn record_glass_pill(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2548,7 +2587,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a translucent glass box into `batch`.
     pub fn record_glass_box(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2567,7 +2605,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records an analytical rounded-rectangle ring outline into `batch`.
     pub fn record_rounded_ring(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2586,7 +2623,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a smooth radial glow / soft shadow into `batch`.
     pub fn record_radial_glow(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2604,7 +2640,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records an atlas-backed textured quad (icon or glyph) into `batch`.
     pub fn record_textured_quad(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2618,7 +2653,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a horizontal-strip icon cell (`index` of `atlas_cols`) into `batch`.
     pub fn record_icon_quad(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2642,7 +2676,6 @@ impl BatchTransform {
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 impl Target<'_> {
-    /// Extracts the current physical coordinate transform for GPU batch recording.
     #[must_use]
     pub fn batch_transform(&self) -> BatchTransform {
         BatchTransform {
@@ -2656,16 +2689,12 @@ impl Target<'_> {
     }
 }
 
-/// Additive GPU batch recorder attached to a [`Canvas`], leaving [`Canvas`] and [`Target`]
-/// struct layouts and CPU rasterization untouched.
 #[allow(
     dead_code,
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 pub struct BatchedCanvas<'a, 'b> {
-    /// Borrowed parent canvas providing transform state (and optional CPU fallback).
     pub canvas: &'a mut Canvas<'b>,
-    /// Reusable per-frame GPU batch builder collecting instanced primitives.
     pub batch: &'a mut UiBatchBuilder,
     mirror_cpu: bool,
 }
@@ -2675,7 +2704,6 @@ pub struct BatchedCanvas<'a, 'b> {
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 impl<'a> Canvas<'a> {
-    /// Attaches a [`UiBatchBuilder`] to record GPU SDF/atlas primitives without CPU rasterization.
     pub fn with_batch<'b>(&'b mut self, batch: &'b mut UiBatchBuilder) -> BatchedCanvas<'b, 'a> {
         BatchedCanvas {
             canvas: self,
@@ -2684,7 +2712,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Attaches a [`UiBatchBuilder`] that records GPU primitives while mirroring exact CPU output.
     pub fn with_batch_and_cpu<'b>(
         &'b mut self,
         batch: &'b mut UiBatchBuilder,
@@ -2702,7 +2729,6 @@ impl<'a> Canvas<'a> {
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 impl BatchedCanvas<'_, '_> {
-    /// Records (and optionally CPU-mirrors) a solid rounded rectangle.
     pub fn fill(&mut self, rect: Rect, radius: f64, color: Color) {
         self.canvas
             .target
@@ -2713,7 +2739,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a 3-stop vertical gradient rounded rectangle.
     pub fn gradient(&mut self, rect: Rect, radius: f64, colors: (Color, Color, Color)) {
         self.canvas
             .target
@@ -2724,7 +2749,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a curved liquid-glass pill.
     pub fn glass_pill(&mut self, rect: Rect, radius: f64, style: (Color, f64)) {
         self.canvas
             .target
@@ -2735,7 +2759,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a translucent glass box.
     pub fn glass_box(&mut self, rect: Rect, radius: f64, alpha: (f64, f64)) {
         self.canvas
             .target
@@ -2746,7 +2769,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a rounded ring outline.
     pub fn rounded_ring(&mut self, rect: Rect, radius: f64, style: (f64, Color)) {
         self.canvas
             .target
@@ -2757,7 +2779,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a radial shadow / ambient glow.
     pub fn radial_glow(&mut self, center: (f64, f64), radius: f64, color: Color) {
         self.canvas.target.batch_transform().record_radial_glow(
             self.batch,
@@ -2769,7 +2790,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records an atlas-backed textured quad (glyph or premultiplied sprite).
     pub fn textured_quad(
         &mut self,
         rect: Rect,
@@ -2783,7 +2803,6 @@ impl BatchedCanvas<'_, '_> {
         )
     }
 
-    /// Records an icon atlas cell quad.
     pub fn icon_quad(
         &mut self,
         atlas: (u32, u32, u32),
@@ -2797,19 +2816,16 @@ impl BatchedCanvas<'_, '_> {
         )
     }
 
-    /// Returns recorded draw-call and instance statistics for the current frame.
     #[must_use]
     pub fn stats(&self) -> UiBatchStats {
         self.batch.stats()
     }
 
-    /// Returns the number of instanced GPU draw calls currently queued.
     #[must_use]
     pub fn draw_calls(&self) -> usize {
         self.batch.draw_call_count()
     }
 
-    /// Returns the number of visible primitives currently queued.
     #[must_use]
     pub fn instance_count(&self) -> usize {
         self.batch.instance_count()
