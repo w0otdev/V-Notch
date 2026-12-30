@@ -45,7 +45,7 @@ fn refresh_device_notice(window: &mut Preview, now: f64) -> bool {
 }
 
 pub(super) fn refresh(window: &mut Preview, now: f64, ms: i64) -> Result<bool> {
-let indicators=refresh_indicators(window,now);
+    let indicators = refresh_indicators(window, now);
     let notification = window.refresh_notifications(now, ms)?;
     let device = refresh_device_notice(window, now);
     let privacy = window
@@ -64,11 +64,15 @@ let indicators=refresh_indicators(window,now);
     let visibility = media && window.check_visibility(ms)?;
     Ok(media
         || volume
-|| indicators || device || notification || privacy || foreground
+        || indicators
+        || device
+        || notification
+        || privacy
+        || foreground
         || visibility)
 }
 
-fn refresh_indicators(window:&mut Preview,now:f64)->bool {
+fn refresh_indicators(window: &mut Preview, now: f64) -> bool {
     let clipboard = window.tray_session().refresh_clipboard(now);
     let battery = refresh_battery(window, now);
     let weather = window
@@ -83,5 +87,5 @@ fn refresh_indicators(window:&mut Preview,now:f64)->bool {
     let network = window.status_menus().refresh_network(now);
     let bluetooth = window.status.bluetooth.refresh();
     let display = window.status_menus().refresh_display(now);
-clipboard||bluetooth||display||network||weather||usage||battery
+    clipboard || bluetooth || display || network || weather || usage || battery
 }

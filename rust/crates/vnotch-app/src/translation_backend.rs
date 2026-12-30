@@ -796,20 +796,7 @@ impl Session {
         {
             self.engine = None;
             if id == super::LITE.id {
-                work.ticket
-                    .emit(Update::Stage("translation.loadingElapsed"));
-                vnotch_rust::sys::m11::runtime_dl::ensure_lite_runtime(
-                    !data.enable_local_only_mode,
-                    || work.ticket.active(),
-                )
-                .map_err(|error| {
-                    crate::media::report(format_args!("Translation runtime: {error}"));
-                    if data.enable_local_only_mode {
-                        "translation.downloadBlocked"
-                    } else {
-                        "translation.downloadFailed"
-                    }
-                })?;
+                Self::ensure_lite_runtime(work)?;
             }
             let runtime = vulkan_runtime_dir(profile);
             let config = json!({"modelsRoot":models,"runtimeDir":runtime,"modelId":id,
@@ -822,6 +809,25 @@ impl Session {
             .as_ref()
             .map(|(_, _, engine)| engine)
             .ok_or_else(|| "translation.failed".into())
+    }
+
+    fn ensure_lite_runtime(work: &Work) -> Result<()> {
+        let data = &work.settings;
+        work.ticket
+            .emit(Update::Stage("translation.loadingElapsed"));
+        vnotch_rust::sys::m11::runtime_dl::ensure_lite_runtime(
+            !data.enable_local_only_mode,
+            || work.ticket.active(),
+        )
+        .map_err(|error| {
+            crate::media::report(format_args!("Translation runtime: {error}"));
+            if data.enable_local_only_mode {
+                "translation.downloadBlocked"
+            } else {
+                "translation.downloadFailed"
+            }
+        })?;
+        Ok(())
     }
 
     fn summarize(&mut self, profile: &Path, work: &Work, source: &Answer) -> Result<Answer> {

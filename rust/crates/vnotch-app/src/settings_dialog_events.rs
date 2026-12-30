@@ -97,7 +97,7 @@ impl DialogEvents<'_> {
             }
             return Ok(Effect::None);
         }
-let point=self.prepare_input(msg);
+        let point = self.prepare_input(msg);
         match msg.message {
             WM_TIMER => return self.timer_event(msg, store, view),
             DEVICES_CHANGED => self.device_panel().devices_changed(WM_DEVICECHANGE)?,
@@ -111,85 +111,90 @@ let point=self.prepare_input(msg);
                 self.input.ui.surface = next;
             }
 
-            _ => {if let Some(effect)=self.focus_event(msg){return Ok(effect);}return self.input_event(msg, point, store);},
+            _ => {
+                if let Some(effect) = self.focus_event(msg) {
+                    return Ok(effect);
+                }
+                return self.input_event(msg, point, store);
+            }
         }
         Ok(Effect::Paint)
     }
 
-    fn focus_event(&mut self,msg:&MSG)->Option<Effect> {
-    match msg.message{            IME_START => {
-                    self.input.ui.keyboard.composing = true;
-                    self.input
-                        .ui
-                        .surface
-                        .sync_ime_position(self.input.hwnd, self.input.editor);
-                    Some(Effect::None)
+    fn focus_event(&mut self, msg: &MSG) -> Option<Effect> {
+        match msg.message {
+            IME_START | WM_IME_STARTCOMPOSITION => {
+                self.start_composition(msg);
+                Some(Effect::None)
+            }
+            WM_IME_ENDCOMPOSITION => {
+                self.input.ui.keyboard.composing = false;
+                self.input.ui.keyboard.high_surrogate = None;
+                // SAFETY: Forward to DefWindowProcW so Windows closes the IME UI.
+                unsafe {
+                    DispatchMessageW(msg);
                 }
-                WM_IME_STARTCOMPOSITION => {
-                    self.input.ui.keyboard.composing = true;
-                    self.input
-                        .ui
-                        .surface
-                        .sync_ime_position(self.input.hwnd, self.input.editor);
-                    // SAFETY: Forward to DefWindowProcW so Windows manages the IME UI.
-                    unsafe {
-                        DispatchMessageW(msg);
-                    }
-                    Some(Effect::None)
+                Some(Effect::None)
+            }
+            FOCUS_GAINED | WM_SETFOCUS => {
+                self.input.ui.timers.window_focused = true;
+                self.input.text().sync_caret_timer(true);
+                Some(Effect::Paint)
+            }
+            IME_END | IME_RESET | WM_KILLFOCUS => {
+                self.input.ui.keyboard.composing = false;
+                self.input.ui.keyboard.high_surrogate = None;
+                if msg.message != IME_END {
+                    return Some(self.input.handle_focus_loss());
                 }
-                WM_IME_ENDCOMPOSITION => {
-                    self.input.ui.keyboard.composing = false;
-                    self.input.ui.keyboard.high_surrogate = None;
-                    // SAFETY: Forward to DefWindowProcW so Windows closes the IME UI.
-                    unsafe {
-                        DispatchMessageW(msg);
-                    }
-                    Some(Effect::None)
-                }
-                FOCUS_GAINED | WM_SETFOCUS => {
-                    self.input.ui.timers.window_focused = true;
-                    self.input.text().sync_caret_timer(true);
-                    Some(Effect::Paint)
-                }
-                IME_END | IME_RESET | WM_KILLFOCUS => {
-                    self.input.ui.keyboard.composing = false;
-                    self.input.ui.keyboard.high_surrogate = None;
-                    if msg.message != IME_END {
-                        return Some(self.input.handle_focus_loss());
-                    }
-                    Some(Effect::None)
-                }
-    _=>None,}
+                Some(Effect::None)
+            }
+            _ => None,
+        }
     }
 
-    fn prepare_input(&mut self,msg:&MSG)->(f64,f64) {
-            use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
-            let [x0, x1, y0, y1, ..] = msg.lParam.to_le_bytes();
-            let scale = self.input.ui.surface.scale;
-            let point = (
-                f64::from(i16::from_le_bytes([x0, x1])) / scale,
-                f64::from(i16::from_le_bytes([y0, y1])) / scale,
-            );
-            let point = self
-                .input
-                .ui
-                .surface
-                .renderer
-                .entrance_point(point)
-                .unwrap_or((-1.0, -1.0));
-            if matches!(
-                msg.message,
-                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_KEYDOWN | WM_CHAR
-            ) {
-                self.input.ui.timers.window_focused = true;
+    fn start_composition(&mut self, msg: &MSG) {
+        self.input.ui.keyboard.composing = true;
+        self.input
+            .ui
+            .surface
+            .sync_ime_position(self.input.hwnd, self.input.editor);
+        if msg.message == WM_IME_STARTCOMPOSITION {
+            // SAFETY: Forward to DefWindowProcW so Windows manages the IME UI.
+            unsafe {
+                DispatchMessageW(msg);
             }
-            if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
-                self.input.ui.surface.renderer.set_shadow_hold(true);
-            }
-            if matches!(msg.message, WM_KEYDOWN | WM_CHAR) && !self.input.ui.keyboard.composing {
-                self.input.ui.pointer.click_streak = ClickStreak::default();
-            }
-    point
+        }
+    }
+
+    fn prepare_input(&mut self, msg: &MSG) -> (f64, f64) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
+        let [x0, x1, y0, y1, ..] = msg.lParam.to_le_bytes();
+        let scale = self.input.ui.surface.scale;
+        let point = (
+            f64::from(i16::from_le_bytes([x0, x1])) / scale,
+            f64::from(i16::from_le_bytes([y0, y1])) / scale,
+        );
+        let point = self
+            .input
+            .ui
+            .surface
+            .renderer
+            .entrance_point(point)
+            .unwrap_or((-1.0, -1.0));
+        if matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_KEYDOWN | WM_CHAR
+        ) {
+            self.input.ui.timers.window_focused = true;
+        }
+        if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            self.input.ui.surface.renderer.set_shadow_hold(true);
+        }
+        if matches!(msg.message, WM_KEYDOWN | WM_CHAR) && !self.input.ui.keyboard.composing {
+            self.input.ui.pointer.click_streak = ClickStreak::default();
+        }
+        point
     }
 
     pub(super) fn input_event(
@@ -200,7 +205,7 @@ let point=self.prepare_input(msg);
     ) -> Result<Effect> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_SYSKEYDOWN};
         match msg.message {
-_ if self.blocks_input(msg)=>Ok(Effect::None),
+            _ if self.blocks_input(msg) => Ok(Effect::None),
             CANCEL | WM_CLOSE => {
                 self.input
                     .ui
@@ -212,7 +217,7 @@ _ if self.blocks_input(msg)=>Ok(Effect::None),
                 if let Some((_, Action::Priority(List::Lyrics, source))) =
                     self.input.ui.surface.renderer.hit(point) =>
             {
-Ok(self.move_lyrics_provider(source))
+                Ok(self.move_lyrics_provider(source))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => self.keys().key_event(msg, store),
             WM_CHAR => self.keys().character_event(msg),
@@ -223,61 +228,65 @@ Ok(self.move_lyrics_provider(source))
             WM_RBUTTONUP | WM_CONTEXTMENU => self.input.context_event(msg, point),
             WM_MOUSEMOVE | super::super::WM_MOUSELEAVE => self.input.move_event(msg, point),
 
-            _ => self.mouse_release_or_wheel(msg,point,store),
+            _ => self.mouse_release_or_wheel(msg, point, store),
         }
     }
 
-    fn mouse_release_or_wheel(&mut self,msg:&MSG,point:(f64,f64),store:&crate::settings::Preferences)->Result<Effect> {
-    match msg.message{            WM_EXITSIZEMOVE | SIZE_MOVE_END => {
+    fn mouse_release_or_wheel(
+        &mut self,
+        msg: &MSG,
+        point: (f64, f64),
+        store: &crate::settings::Preferences,
+    ) -> Result<Effect> {
+        match msg.message {
+            WM_EXITSIZEMOVE | SIZE_MOVE_END => {
+                self.input.ui.surface.renderer.set_shadow_hold(false);
+                Ok(Effect::None)
+            }
+            WM_LBUTTONUP | RELEASE => {
+                if msg.message == WM_LBUTTONUP {
                     self.input.ui.surface.renderer.set_shadow_hold(false);
-                    Ok(Effect::None)
                 }
-                WM_LBUTTONUP | RELEASE => {
-                    if msg.message == WM_LBUTTONUP {
-                        self.input.ui.surface.renderer.set_shadow_hold(false);
-                    }
-                    self.mouse().release(msg, point, store)
-                }
-                WM_MOUSEWHEEL => {
-                    let scale = self.input.ui.surface.scale;
-                    self.input.pointer_input().handle_wheel(msg, scale)
-                }
-    _=>Ok(Dialog::forward_message(msg)),}
+                self.mouse().release(msg, point, store)
+            }
+            WM_MOUSEWHEEL => {
+                let scale = self.input.ui.surface.scale;
+                self.input.pointer_input().handle_wheel(msg, scale)
+            }
+            _ => Ok(Dialog::forward_message(msg)),
+        }
     }
 
-    fn move_lyrics_provider(&mut self,source:usize)->Effect {
-                    let target = if source == 0 { 1 } else { source - 1 };
-                    self.input.editor.edit(
-                        Action::Move {
-                            list: List::Lyrics,
-                            source,
-                            target,
-                        },
-                        0.0,
-                    );
-                    self.input.editor.input.keyboard_focus =
-                        self.input.ui.surface.renderer.lyrics_row(target);
-                    Effect::Preview
-    
+    fn move_lyrics_provider(&mut self, source: usize) -> Effect {
+        let target = if source == 0 { 1 } else { source - 1 };
+        self.input.editor.edit(
+            Action::Move {
+                list: List::Lyrics,
+                source,
+                target,
+            },
+            0.0,
+        );
+        self.input.editor.input.keyboard_focus = self.input.ui.surface.renderer.lyrics_row(target);
+        Effect::Preview
     }
 
-    fn blocks_input(&self,msg:&MSG)->bool {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_SYSKEYDOWN};
-    (self.work.jobs.transfer.is_some() || self.input.editor.saving())
-                    && matches!(
-                        msg.message,
-                        CANCEL
-                            | WM_CLOSE
-                            | WM_LBUTTONDOWN
-                            | WM_LBUTTONDBLCLK
-                            | WM_RBUTTONUP
-                            | WM_CONTEXTMENU
-                            | WM_KEYDOWN
-                            | WM_SYSKEYDOWN
-                            | WM_CHAR
-                            | WM_MOUSEWHEEL
-                    )
-    
+    fn blocks_input(&self, msg: &MSG) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_SYSKEYDOWN};
+        (self.work.jobs.transfer.is_some() || self.input.editor.saving())
+            && matches!(
+                msg.message,
+                CANCEL
+                    | WM_CLOSE
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONDBLCLK
+                    | WM_RBUTTONUP
+                    | WM_CONTEXTMENU
+                    | WM_KEYDOWN
+                    | WM_SYSKEYDOWN
+                    | WM_CHAR
+                    | WM_MOUSEWHEEL
+            )
     }
 }
 

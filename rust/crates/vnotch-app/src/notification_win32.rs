@@ -1053,25 +1053,25 @@ impl BannerSession<'_> {
         } else {
             (0.5, 0.5)
         };
-self.focus_banner(msg)?;
+        self.focus_banner(msg)?;
         let effect = self
             .banner_controls()
             .and_then(|mut input| input.banner_pointer(msg, norm, (now, ms)));
         Ok(effect.map(|effect| self.apply_banner_effect(effect, now)))
     }
 
-    fn focus_banner(&mut self,msg:&MSG)->Result<()> {
-            if msg.message == WM_LBUTTONDOWN
-                && !self.surface.renderer.notices.has_quota()
-                && self
-                    .view
-                    .notification
-                    .as_ref()
-                    .is_some_and(|banner| !banner.closing())
-            {
-                super::WindowInput::focus_editor(self.hwnd, true)?;
-                self.notifications.focused = true;
-            }
-    Ok(())
+    fn focus_banner(&mut self, msg: &MSG) -> Result<()> {
+        if msg.message == WM_LBUTTONDOWN
+            && !self.surface.renderer.notices.has_quota()
+            && self
+                .view
+                .notification
+                .as_ref()
+                .is_some_and(|banner| !banner.closing())
+        {
+            super::WindowInput::focus_editor(self.hwnd, true)?;
+            self.notifications.focused = true;
+        }
+        Ok(())
     }
 }

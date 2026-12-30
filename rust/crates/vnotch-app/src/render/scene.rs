@@ -78,7 +78,7 @@ impl Scene<'_> {
             CalendarPass::bind(renderer).idle_widgets(frame, time, view)?;
         }
         PrivacyLayer::bind(renderer).draw(frame, top, &view.settings.idle_widget);
-self.capture_tray_shell(renderer);
+        self.capture_tray_shell(renderer);
         if !renderer
             .panels
             .timer
@@ -91,35 +91,38 @@ self.capture_tray_shell(renderer);
         Ok(())
     }
 
-    fn capture_tray_shell(&self,renderer:&mut Renderer) {
-    let Self {frame,top,view,..}=*self;
-            renderer.cache.tray_shell = TrayShellKey::new(
-                (
-                    super::viewport::Viewport::from_renderer(renderer),
-                    &renderer.style,
-                ),
-                (
-                    renderer.style.glass_enabled(renderer.glass.as_ref()),
-                    renderer.dpi,
-                ),
-                (frame, &view.tray),
+    fn capture_tray_shell(&self, renderer: &mut Renderer) {
+        let Self {
+            frame, top, view, ..
+        } = *self;
+        renderer.cache.tray_shell = TrayShellKey::new(
+            (
+                super::viewport::Viewport::from_renderer(renderer),
+                &renderer.style,
+            ),
+            (
+                renderer.style.glass_enabled(renderer.glass.as_ref()),
+                renderer.dpi,
+            ),
+            (frame, &view.tray),
+        )
+        .and_then(|key| {
+            TrayShellCache::capture(
+                super::viewport::Viewport::from_renderer(renderer),
+                frame,
+                top,
+                key,
             )
-            .and_then(|key| {
-                TrayShellCache::capture(
-                    super::viewport::Viewport::from_renderer(renderer),
-                    frame,
-                    top,
-                    key,
-                )
-            });
-    
+        });
     }
 
     fn redraw_tray_interior(&self, renderer: &mut Renderer) -> crate::Result<bool> {
         let Self {
             frame, top, view, ..
         } = *self;
-if !self.tray_cache_matches(renderer){ return Ok(false); }
+        if !self.tray_cache_matches(renderer) {
+            return Ok(false);
+        }
         let Some(cache) = renderer.cache.tray_shell.take() else {
             return Ok(false);
         };
@@ -148,30 +151,26 @@ if !self.tray_cache_matches(renderer){ return Ok(false); }
         Ok(true)
     }
 
-    fn tray_cache_matches(&self,renderer:&Renderer)->bool {
-    let Self {frame,view,..}=*self;
-            let Some(key) = TrayShellKey::new(
-                (
-                    super::viewport::Viewport::from_renderer(renderer),
-                    &renderer.style,
-                ),
-                (
-                    renderer.style.glass_enabled(renderer.glass.as_ref()),
-                    renderer.dpi,
-                ),
-                (frame, &view.tray),
-            ) else {
-                return false;
-            };
-            if renderer
-                .cache
-                .tray_shell
-                .as_ref()
-                .is_none_or(|c| c.key != key)
-            {
-                return false;
-            }
-    true
+    fn tray_cache_matches(&self, renderer: &Renderer) -> bool {
+        let Self { frame, view, .. } = *self;
+        let Some(key) = TrayShellKey::new(
+            (
+                super::viewport::Viewport::from_renderer(renderer),
+                &renderer.style,
+            ),
+            (
+                renderer.style.glass_enabled(renderer.glass.as_ref()),
+                renderer.dpi,
+            ),
+            (frame, &view.tray),
+        ) else {
+            return false;
+        };
+        renderer
+            .cache
+            .tray_shell
+            .as_ref()
+            .is_some_and(|c| c.key == key)
     }
 
     fn draw_layers(&self, renderer: &mut Renderer) -> crate::Result<()> {
@@ -227,7 +226,7 @@ if !self.tray_cache_matches(renderer){ return Ok(false); }
                 view.playback.artwork.current.as_ref(),
             );
         }
-self.draw_status_overlays(renderer)?;
+        self.draw_status_overlays(renderer)?;
         if let Some((alpha, blur_dip)) = frame.handoff {
             let viewport = super::viewport::Viewport::from_renderer(renderer);
             renderer.scratch.apply_handoff(
@@ -239,21 +238,23 @@ self.draw_status_overlays(renderer)?;
         Ok(())
     }
 
-    fn draw_status_overlays(&self,renderer:&mut Renderer)->crate::Result<()> {
-    let Self {frame,top,view,..}=*self;
-            OverlayPass::bind(renderer).draw_volume(frame, top, &view.playback.artwork)?;
-            if let Some(badge) =
-                OverlayPass::bind(renderer).draw_device(frame, top, view.device.as_ref())?
-            {
-                ChromePainter::bind(renderer).draw_charge_battery(
-                    badge.placement,
-                    badge.bounds,
-                    badge.alpha,
-                )?;
-            }
-            if let Some(ring) = frame.focus_ring {
-                ChromePainter::bind(renderer).draw_focus_ring(ring, top);
-            }
-    Ok(())
+    fn draw_status_overlays(&self, renderer: &mut Renderer) -> crate::Result<()> {
+        let Self {
+            frame, top, view, ..
+        } = *self;
+        OverlayPass::bind(renderer).draw_volume(frame, top, &view.playback.artwork)?;
+        if let Some(badge) =
+            OverlayPass::bind(renderer).draw_device(frame, top, view.device.as_ref())?
+        {
+            ChromePainter::bind(renderer).draw_charge_battery(
+                badge.placement,
+                badge.bounds,
+                badge.alpha,
+            )?;
+        }
+        if let Some(ring) = frame.focus_ring {
+            ChromePainter::bind(renderer).draw_focus_ring(ring, top);
+        }
+        Ok(())
     }
 }

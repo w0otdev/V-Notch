@@ -305,50 +305,105 @@ impl Preview {
                 inspector_reduced,
             ),
         )?;
-        let committed = matches!(effect, Effect::Saved { .. } | Effect::Close);
         let baseline = dialog.editor.baseline();
-        let editing_city = dialog.editor.input.entry == Some(crate::settings_editor::Entry::City);
-        let mut close_after = None;
-        let data = match effect {
+        self.settings_effect(&effect, &baseline, now)
+    }
+
+    fn settings_effect(
+        &mut self,
+        effect: &Effect,
+        baseline: &NotchSettings,
+        now: f64,
+    ) -> Result<bool> {
+        match effect {
             Effect::None => {
                 if !self.probe && self.panels.tooltip.deadline().is_some() {
                     super::super::scheduler::schedule(self, now);
                 }
-                return Ok(false);
+                Ok(false)
             }
-            Effect::CanvasSaved => {
+            Effect::CanvasSaved => self.canvas_saved(),
+            Effect::Update(request) => self.update_host().request_update(*request, now),
+            Effect::Usage(action) => self.settings_usage(*action, baseline),
+            Effect::ClearHistory => Ok(self.panels.clear_settings_history(
+                self.hwnd,
+                &self.view.settings,
+                (self.probe, self.reduced_motion),
+            )),
+            Effect::TranslationPreview => Ok(self.panels.preview_translation(
+                self.hwnd,
+                &self.view.settings,
+                (self.probe, self.reduced_motion),
+            )),
+            Effect::RemoveModel => self.panels.remove_translation_model(self.probe),
+            Effect::ModelChanged => self
+                .panels
+                .sync_translation_model((self.probe, self.reduced_motion)),
+            Effect::Dropdown | Effect::Paint => self.paint_settings_effect(effect),
+            Effect::CustomSelectionReset
+            | Effect::Saved { .. }
+            | Effect::Close
+            | Effect::Preview => self.settings_edit(effect, baseline, now),
+        }
+    }
+
+    fn paint_settings_effect(&mut self, effect: &Effect) -> Result<bool> {
+        let Some(dialog) = &mut self.panels.settings_window else {
+            return Ok(false);
+        };
+        if matches!(effect, Effect::Dropdown) {
+            dialog
+                .ui
+                .surface
+                .present_dropdown(dialog.hwnd, &dialog.editor, 0.0)?;
+        } else {
+            dialog.paint(false)?;
+        }
+        Ok(false)
+    }
+
+    fn canvas_saved(&mut self) -> Result<bool> {
+        let Some(dialog) = &mut self.panels.settings_window else {
+            return Ok(false);
+        };
+        if !self.probe {
+            self.view
+                .playback
+                .lyrics
+                .configure(&dialog.editor.canvas_baseline(), true);
+            self.view
+                .playback
+                .lyrics
+                .configure(&dialog.editor.data, false);
+        }
+        dialog.paint(false)?;
+        Ok(true)
+    }
+
+    fn settings_edit(
+        &mut self,
+        effect: &Effect,
+        baseline: &NotchSettings,
+        now: f64,
+    ) -> Result<bool> {
+        let Some(dialog) = &mut self.panels.settings_window else {
+            return Ok(false);
+        };
+        let editing_city = dialog.editor.input.entry == Some(crate::settings_editor::Entry::City);
+        let closing = matches!(effect, Effect::Close);
+        let data = match effect {
+            Effect::Saved { close, restart } => {
+                return self.finish_saved((*close, *restart), baseline, (editing_city, now));
+            }
+            Effect::Close => {
                 if !self.probe {
-                    self.view
-                        .playback
-                        .lyrics
-                        .configure(&dialog.editor.canvas_baseline(), true);
-                    self.view
-                        .playback
-                        .lyrics
-                        .configure(&dialog.editor.data, false);
+                    self.panels.tooltip.hide();
                 }
-                dialog.paint(false)?;
-                return Ok(true);
+                dialog.editor.cancel()
             }
-            Effect::Update(request) => return self.update_host().request_update(request, now),
-            Effect::Usage(action) => return self.settings_usage(action, &baseline),
-            Effect::ClearHistory => {
-                return Ok(self.panels.clear_settings_history(
-                    self.hwnd,
-                    &self.view.settings,
-                    (self.probe, self.reduced_motion),
-                ));
-            }
-            Effect::TranslationPreview => {
-                return Ok(self.panels.preview_translation(
-                    self.hwnd,
-                    &self.view.settings,
-                    (self.probe, self.reduced_motion),
-                ));
-            }
-            Effect::RemoveModel => return self.panels.remove_translation_model(self.probe),
-            Effect::CustomSelectionReset => {
-                if !self.probe
+            Effect::CustomSelectionReset | Effect::Preview => {
+                if matches!(effect, Effect::CustomSelectionReset)
+                    && !self.probe
                     && let Err(error) = self.preferences.save(&dialog.editor.baseline())
                 {
                     dialog.profile().failure(&error);
@@ -356,56 +411,40 @@ impl Preview {
                 dialog.paint(false)?;
                 dialog.editor.data.clone_clean()
             }
-            Effect::ModelChanged => {
-                return self
-                    .panels
-                    .sync_translation_model((self.probe, self.reduced_motion));
-            }
-            Effect::Dropdown => {
-                dialog
-                    .ui
-                    .surface
-                    .present_dropdown(dialog.hwnd, &dialog.editor, 0.0)?;
-                return Ok(false);
-            }
-            Effect::Saved { close, restart } => {
-                let data = dialog.editor.data.clone_clean();
-                let restart = dialog.profile().save_restart_state(
-                    (self.hwnd, self.probe),
-                    (&data, restart),
-                    (&mut self.saved_gpu, &mut self.panels.restart_requested),
-                );
-                if close {
-                    if !self.probe {
-                        self.panels.tooltip.hide();
-                    }
-                    close_after = Some(restart);
-                } else {
-                    dialog.paint(false)?;
-                }
-                data
-            }
-            Effect::Close => {
-                if !self.probe {
-                    self.panels.tooltip.hide();
-                }
-                close_after = Some(false);
-                dialog.editor.cancel()
-            }
-            Effect::Preview => {
-                dialog.paint(false)?;
-                dialog.editor.data.clone_clean()
-            }
-            Effect::Paint => {
-                dialog.paint(false)?;
-                return Ok(false);
-            }
+            _ => return Ok(false),
         };
         self.apply_dialog_change(
-            (&data, &baseline),
-            (committed, editing_city),
-            (close_after, now),
+            (&data, baseline),
+            (closing, editing_city),
+            (closing.then_some(false), now),
         )
+    }
+
+    fn finish_saved(
+        &mut self,
+        (close, restart): (bool, bool),
+        baseline: &NotchSettings,
+        (editing_city, now): (bool, f64),
+    ) -> Result<bool> {
+        let Some(dialog) = &mut self.panels.settings_window else {
+            return Ok(false);
+        };
+        let mut close_after = None;
+        let data = dialog.editor.data.clone_clean();
+        let restart = dialog.profile().save_restart_state(
+            (self.hwnd, self.probe),
+            (&data, restart),
+            (&mut self.saved_gpu, &mut self.panels.restart_requested),
+        );
+        if close {
+            if !self.probe {
+                self.panels.tooltip.hide();
+            }
+            close_after = Some(restart);
+        } else {
+            dialog.paint(false)?;
+        }
+        self.apply_dialog_change((&data, baseline), (true, editing_city), (close_after, now))
     }
 
     fn settings_usage(&mut self, action: UsageJob, baseline: &NotchSettings) -> Result<bool> {
@@ -439,7 +478,7 @@ impl Preview {
         (close_after, now): (Option<bool>, f64),
     ) -> Result<bool> {
         let hotkey_changed = self.sync_clipboard_settings(data, baseline, committed);
-self.sync_weather(data,baseline,(committed,editing_city));
+        self.sync_weather(data, baseline, (committed, editing_city));
         self.banner_session()
             .configure_notifications(data.show_system_notifications);
         self.configure_privacy(data.enable_privacy_indicators, now);
@@ -450,7 +489,7 @@ self.sync_weather(data,baseline,(committed,editing_city));
             self.banner_session().clear_banner();
         }
         self.apply_settings(data, now);
-self.close_settings_after_change(close_after,now)?;
+        self.close_settings_after_change(close_after, now)?;
         self.update_host().configure_updates(now, committed)?;
         let spotlight_data = effective_spotlight_settings(data, baseline, committed);
         self.panels.configure_spotlight(
@@ -471,35 +510,39 @@ self.close_settings_after_change(close_after,now)?;
         Ok(true)
     }
 
-    fn close_settings_after_change(&mut self,close_after:Option<bool>,now:f64)->Result<()> {
-            if let Some(restart) = close_after {
-                let reduced = self.reduced_motion;
-                if reduced || self.probe || restart {
-                    self.panels.settings_window = None;
-                } else if let Some(mut dialog) = self.panels.settings_window.take() {
-                    dialog.ui.surface.renderer.reduced_motion = reduced;
-                    let result = dialog.begin_close(&self.view, now);
-                    self.panels.settings_window = Some(dialog);
-                    result?;
-                }
+    fn close_settings_after_change(&mut self, close_after: Option<bool>, now: f64) -> Result<()> {
+        if let Some(restart) = close_after {
+            let reduced = self.reduced_motion;
+            if reduced || self.probe || restart {
+                self.panels.settings_window = None;
+            } else if let Some(mut dialog) = self.panels.settings_window.take() {
+                dialog.ui.surface.renderer.reduced_motion = reduced;
+                let result = dialog.begin_close(&self.view, now);
+                self.panels.settings_window = Some(dialog);
+                result?;
             }
-    Ok(())
+        }
+        Ok(())
     }
 
-    fn sync_weather(&mut self,data:&NotchSettings,baseline:&NotchSettings,(committed,editing_city):(bool,bool)) {
-            let weather_online =
-                committed || (!baseline.enable_local_only_mode && baseline.allow_online_weather);
-            if committed
-                || !crate::widgets::weather_enabled(data, self.probe)
-                || (weather_online && !editing_city)
-            {
-                self.workers.weather.configure(
-                    (self.hwnd, self.probe),
-                    (&mut self.view, &mut self.surface),
-                    data,
-                );
-            }
-    
+    fn sync_weather(
+        &mut self,
+        data: &NotchSettings,
+        baseline: &NotchSettings,
+        (committed, editing_city): (bool, bool),
+    ) {
+        let weather_online =
+            committed || (!baseline.enable_local_only_mode && baseline.allow_online_weather);
+        if committed
+            || !crate::widgets::weather_enabled(data, self.probe)
+            || (weather_online && !editing_city)
+        {
+            self.workers.weather.configure(
+                (self.hwnd, self.probe),
+                (&mut self.view, &mut self.surface),
+                data,
+            );
+        }
     }
 
     fn sync_clipboard_settings(

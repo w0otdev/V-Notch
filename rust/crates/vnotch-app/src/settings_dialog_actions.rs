@@ -106,37 +106,43 @@ impl PageActions<'_> {
             .ui
             .keyboard
             .play_action_cue(action, &self.input.editor.data);
-        if let Action::Page(section) = action {
-if self.select_section(section,store)? {return Ok(Effect::Paint);}
+        if let Action::Page(section) = action
+            && self.select_section(section, store)?
+        {
+            return Ok(Effect::Paint);
         }
         self.dispatch_action(action, (point, rect), store)
     }
 
-    fn select_section(&mut self,section:Section,store:&crate::settings::Preferences)->Result<bool> {
-                self.input
-                    .ui
-                    .keyboard
-                    .cancel_ime_composition(self.input.hwnd);
-                self.input.ui.keyboard.priority_focus = None;
-                self.input.text().stop_search_timer();
-                if self.input.ui.surface.renderer.history_open()
-                    && section == self.input.editor.section
-                    && !self.input.editor.searching()
-                {
-                    self.input
-                        .ui
-                        .surface
-                        .renderer
-                        .back_from_history(self.input.editor);
-                    return Ok(true);
-                }
-                self.input
-                    .ui
-                    .surface
-                    .renderer
-                    .select_page(self.input.editor, section)?;
-                self.ensure_section_data(section, Some(store))?;
-    Ok(false)
+    fn select_section(
+        &mut self,
+        section: Section,
+        store: &crate::settings::Preferences,
+    ) -> Result<bool> {
+        self.input
+            .ui
+            .keyboard
+            .cancel_ime_composition(self.input.hwnd);
+        self.input.ui.keyboard.priority_focus = None;
+        self.input.text().stop_search_timer();
+        if self.input.ui.surface.renderer.history_open()
+            && section == self.input.editor.section
+            && !self.input.editor.searching()
+        {
+            self.input
+                .ui
+                .surface
+                .renderer
+                .back_from_history(self.input.editor);
+            return Ok(true);
+        }
+        self.input
+            .ui
+            .surface
+            .renderer
+            .select_page(self.input.editor, section)?;
+        self.ensure_section_data(section, Some(store))?;
+        Ok(false)
     }
 
     pub(super) fn background_action(&mut self, point: (f64, f64)) -> Effect {
@@ -191,19 +197,7 @@ if self.select_section(section,store)? {return Ok(Effect::Paint);}
             Action::BrowseCodex => {
                 return self.profile().browse_codex();
             }
-            Action::Cleanup(kind) => {
-                if let Err(error) = self.profile().start_cleanup(store, kind) {
-                    self.profile().cleanup_error(&error);
-                }
-                return Ok(Effect::None);
-            }
             Action::Close => return Ok(Effect::Close),
-            Action::Transfer(kind) => {
-                if let Err(error) = self.profile().start_transfer(store, kind) {
-                    self.profile().failure(&error);
-                }
-                return Ok(Effect::None);
-            }
             Action::Dropdown(Choice::Battery) => {
                 self.work.devices.refresh_batteries(self.input.hwnd)?;
             }
@@ -220,63 +214,84 @@ if self.select_section(section,store)? {return Ok(Effect::Paint);}
 
             _ => {}
         }
-        if let Some(effect)=self.model_action(action){return Ok(effect);} if self.profile_action(action,store){return Ok(Effect::None);} self.edit_control(action, (point, rect), store)
+        if let Some(effect) = self.model_action(action) {
+            return Ok(effect);
+        }
+        if self.profile_action(action, store) {
+            return Ok(Effect::None);
+        }
+        self.edit_control(action, (point, rect), store)
     }
 
-    fn profile_action(&mut self,action:Action,store:&crate::settings::Preferences)->bool {
-    match action{            Action::Save(_)
-                | Action::RestartNow
-                | Action::Dismiss
-                | Action::Cpp26Details
-                | Action::Preset(_) => {
-                    self.profile().save_action(store, action);
-                    
+    fn profile_action(&mut self, action: Action, store: &crate::settings::Preferences) -> bool {
+        match action {
+            Action::Cleanup(kind) => {
+                if let Err(error) = self.profile().start_cleanup(store, kind) {
+                    self.profile().cleanup_error(&error);
                 }
-                Action::Link(url) => {
-                    if !self.input.probe {
-                        open_link(self.input.hwnd, url);
-                    }
-                    
+            }
+            Action::Transfer(kind) => {
+                if let Err(error) = self.profile().start_transfer(store, kind) {
+                    self.profile().failure(&error);
                 }
-                Action::ModelSource => {
-                    if !self.input.probe
-                        && let Some(profile) = translation_models::selected(&self.input.editor.data)
-                    {
-                        open_link(
-                            self.input.hwnd,
-                            &format!("https://huggingface.co/{}", profile.repo_id),
-                        );
-                    }
-                    
+            }
+            Action::Save(_)
+            | Action::RestartNow
+            | Action::Dismiss
+            | Action::Cpp26Details
+            | Action::Preset(_) => {
+                self.profile().save_action(store, action);
+            }
+            Action::Link(url) => {
+                if !self.input.probe {
+                    open_link(self.input.hwnd, url);
                 }
-    _=>return false,}true
+            }
+            Action::ModelSource => {
+                self.open_model_source();
+            }
+            _ => return false,
+        }
+        true
     }
 
-    fn model_action(&mut self,action:Action)->Option<Effect> {
-    match action{            Action::TranslationPreview => Some(Effect::TranslationPreview),
-                Action::ImportCustom => {
-                    if let Err(error) = self.model_panel().import_custom() {
-                        crate::media::report(format_args!("Custom model import: {error}"));
-                        self.input.editor.model.status = Some("translation.installUnexpected");
-                    }
-                    Some(Effect::Paint)
+    fn open_model_source(&self) {
+        if !self.input.probe
+            && let Some(profile) = translation_models::selected(&self.input.editor.data)
+        {
+            open_link(
+                self.input.hwnd,
+                &format!("https://huggingface.co/{}", profile.repo_id),
+            );
+        }
+    }
+
+    fn model_action(&mut self, action: Action) -> Option<Effect> {
+        match action {
+            Action::TranslationPreview => Some(Effect::TranslationPreview),
+            Action::ImportCustom => {
+                if let Err(error) = self.model_panel().import_custom() {
+                    crate::media::report(format_args!("Custom model import: {error}"));
+                    self.input.editor.model.status = Some("translation.installUnexpected");
                 }
-                Action::Model(Operation::Remove) => Some(Effect::RemoveModel),
-                Action::Model(op) => {
-                    if let Err(error) = self.model_panel().handle_model(op, None) {
-                        crate::media::report(format_args!("Translation model: {error}"));
-                        self.input.editor.model.status = Some("translation.installUnexpected");
-                    }
-                    Some(Effect::Paint)
+                Some(Effect::Paint)
+            }
+            Action::Model(Operation::Remove) => Some(Effect::RemoveModel),
+            Action::Model(op) => {
+                if let Err(error) = self.model_panel().handle_model(op, None) {
+                    crate::media::report(format_args!("Translation model: {error}"));
+                    self.input.editor.model.status = Some("translation.installUnexpected");
                 }
-                Action::CheckUpdates => {
-                    Some(Effect::Update(super::super::update_win32::Request::Manual))
-                }
-                Action::DownloadUpdate => {
-                    Some(Effect::Update(
-                        super::super::update_win32::Request::Download,
-                    ))}
-    _=>None,}
+                Some(Effect::Paint)
+            }
+            Action::CheckUpdates => {
+                Some(Effect::Update(super::super::update_win32::Request::Manual))
+            }
+            Action::DownloadUpdate => Some(Effect::Update(
+                super::super::update_win32::Request::Download,
+            )),
+            _ => None,
+        }
     }
 
     pub(super) fn confirm_edit(&self, action: Action) -> bool {
@@ -336,7 +351,6 @@ if self.select_section(section,store)? {return Ok(Effect::Paint);}
         (point, rect): ((f64, f64), crate::canvas::Rect),
         store: &crate::settings::Preferences,
     ) -> Result<Effect> {
-        use vnotch_core::audio::InteractionCue as Cue;
         match action {
             Action::ScrollThumb(ratio) => {
                 self.input.editor.start_scroll(point.1, ratio);
@@ -360,8 +374,20 @@ if self.select_section(section,store)? {return Ok(Effect::Paint);}
             }
             _ => {}
         }
-let changed=self.apply_edit(action,(point,rect),store)?;
-        if changed && let Action::Toggle(field) = action {
+        let changed = self.apply_edit(action, (point, rect), store)?;
+        if changed {
+            self.play_toggle(action);
+        }
+        Ok(if changed {
+            Effect::Preview
+        } else {
+            Effect::Paint
+        })
+    }
+
+    fn play_toggle(&mut self, action: Action) {
+        use vnotch_core::audio::InteractionCue as Cue;
+        if let Action::Toggle(field) = action {
             let enabled = *field(&mut self.input.editor.data);
             crate::sounds::play(
                 &self.input.editor.data,
@@ -372,38 +398,38 @@ let changed=self.apply_edit(action,(point,rect),store)?;
                 },
             );
         }
-        Ok(if changed {
-            Effect::Preview
-        } else {
-            Effect::Paint
-        })
     }
 
-    fn apply_edit(&mut self,action:Action,(point,rect):((f64,f64),crate::canvas::Rect),store:&crate::settings::Preferences)->Result<bool> {
-            let anchor_before = (self.input.editor.section == Section::AiUsage
-                && !self.input.editor.searching()
-                && matches!(
-                    action,
-                    Action::Toggle(_) | Action::Choose(..) | Action::ResetUsage | Action::Slider(_)
-                ))
-            .then_some((action, rect[1]));
-            let changed = self
-                .input
-                .editor
-                .edit(action, (point.0 - rect[0]) / rect[2]);
-            if changed
-                && matches!(action, Action::Canvas)
-                && !self.input.probe
-                && let Err(error) = self.profile().start_save(store, action)
-            {
-                self.profile().failure(&error);
-            }
-            if changed && let Some((act, before_y)) = anchor_before {
-                self.reanchor_usage_scroll(act, before_y)?;
-            }
-            if matches!(action, Action::AutoCodex | Action::Reset) {
-                self.work.usage_state.usage_checked = false;
-            }
-    Ok(changed)
+    fn apply_edit(
+        &mut self,
+        action: Action,
+        (point, rect): ((f64, f64), crate::canvas::Rect),
+        store: &crate::settings::Preferences,
+    ) -> Result<bool> {
+        let anchor_before = (self.input.editor.section == Section::AiUsage
+            && !self.input.editor.searching()
+            && matches!(
+                action,
+                Action::Toggle(_) | Action::Choose(..) | Action::ResetUsage | Action::Slider(_)
+            ))
+        .then_some((action, rect[1]));
+        let changed = self
+            .input
+            .editor
+            .edit(action, (point.0 - rect[0]) / rect[2]);
+        if changed
+            && matches!(action, Action::Canvas)
+            && !self.input.probe
+            && let Err(error) = self.profile().start_save(store, action)
+        {
+            self.profile().failure(&error);
+        }
+        if changed && let Some((act, before_y)) = anchor_before {
+            self.reanchor_usage_scroll(act, before_y)?;
+        }
+        if matches!(action, Action::AutoCodex | Action::Reset) {
+            self.work.usage_state.usage_checked = false;
+        }
+        Ok(changed)
     }
 }

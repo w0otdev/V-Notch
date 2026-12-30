@@ -2285,7 +2285,8 @@ impl Preview {
                 "SYSTEM",
                 "Switch view to Collapsed/Compact to preview Copied animation",
             ),
-Action::TestCharge|Action::TestBluetooth=>self.device_preview(action,now)?,
+            Action::TestCharge => self.charge_preview(now)?,
+            Action::TestBluetooth => self.bluetooth_preview(now)?,
             _ => return Ok(false),
         };
         if !shown {
@@ -2294,28 +2295,26 @@ Action::TestCharge|Action::TestBluetooth=>self.device_preview(action,now)?,
         Ok(shown)
     }
 
-    fn device_preview(&mut self,action:Action,now:f64)->Result<(bool,&'static str,&'static str)> {
-    Ok(match action{            Action::TestCharge => {
-                    let charge = self.panels.test_charge();
-                    (
-                        self.surface
-                            .renderer
-                            .show_charge(&mut self.view, charge, now)?,
-                        "BATTERY",
-                        "Switch view to Collapsed/Compact to preview charging pill",
-                    )
-                }
-                Action::TestBluetooth => {
-                    let device = self.panels.test_bluetooth();
-                    (
-                        self.surface
-                            .renderer
-                            .show_device(&mut self.view, device, now)?,
-                        "BLUETOOTH",
-                        "Switch view to Collapsed/Compact to preview Bluetooth pill",
-                    )
-                }
-    _=>unreachable!(),})
+    fn charge_preview(&mut self, now: f64) -> Result<(bool, &'static str, &'static str)> {
+        let charge = self.panels.test_charge();
+        Ok((
+            self.surface
+                .renderer
+                .show_charge(&mut self.view, charge, now)?,
+            "BATTERY",
+            "Switch view to Collapsed/Compact to preview charging pill",
+        ))
+    }
+
+    fn bluetooth_preview(&mut self, now: f64) -> Result<(bool, &'static str, &'static str)> {
+        let device = self.panels.test_bluetooth();
+        Ok((
+            self.surface
+                .renderer
+                .show_device(&mut self.view, device, now)?,
+            "BLUETOOTH",
+            "Switch view to Collapsed/Compact to preview Bluetooth pill",
+        ))
     }
 
     fn toggle_inspector_island(&mut self, now: f64) {

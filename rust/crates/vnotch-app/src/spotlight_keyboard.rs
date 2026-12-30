@@ -320,6 +320,18 @@ impl SpotlightKeys<'_> {
                     self.input.keyboard_focus().menu();
                 }
             }
+            _ => return Ok(self.search_shortcut(key, (ctrl, shift, repeat), now)),
+        }
+        Ok(true)
+    }
+
+    fn search_shortcut(
+        &mut self,
+        key: u16,
+        (ctrl, shift, repeat): (bool, bool, bool),
+        now: f64,
+    ) -> bool {
+        match key {
             VK_RETURN => {
                 if !repeat || self.input.model.search.current().is_some() {
                     self.command = Some(super::InputCommand::Activate(Model::enter_action((
@@ -340,9 +352,9 @@ impl SpotlightKeys<'_> {
                 .shell
                 .host
                 .select(0, self.input.model.search.query.encode_utf16().count()),
-            _ => return Ok(false),
+            _ => return false,
         }
-        Ok(true)
+        true
     }
 
     pub(super) fn context_key(&mut self, key: u16, shift: bool) -> Result<bool> {

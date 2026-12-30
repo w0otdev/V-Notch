@@ -186,8 +186,8 @@ impl ProfileActions<'_> {
         if self.jobs.cleanup.is_some() {
             return Ok(());
         }
-        if kind == Cleanup::Cache {
-if !self.confirm_cleanup(){return Ok(());}
+        if kind == Cleanup::Cache && !self.confirm_cleanup() {
+            return Ok(());
         }
         // SAFETY: The timer belongs to this HWND until the worker responds or the dialog closes.
         if unsafe { SetTimer(self.hwnd, CLEANUP, 30, None) } == 0 {
@@ -204,27 +204,26 @@ if !self.confirm_cleanup(){return Ok(());}
         Ok(())
     }
 
-    fn confirm_cleanup(&self)->bool {
-                let renderer = &self.surface.renderer;
-                let loc = &renderer.locale;
-                let prompt = crate::dialogs::Confirmation::new(
-                    loc,
-                    &loc.get("settings.clearCache.confirm"),
-                    crate::dialogs::Options {
-                        title: loc.get("settings.clearCache.title"),
-                        icon: crate::dialogs::Icon::Trash,
-                        detail: loc.get("settings.clearCache.detail"),
-                        ..Default::default()
-                    },
-                    renderer.reduced_motion,
-                )
-                .with_fps(super::super::frame_clock::dialog_fps(
-                    &self.editor.data,
-                    None,
-                ));
-                let colors = crate::settings_view::dialog_palette(&self.editor.data.accent_color);
-                super::super::dialogs_win32::confirm(self.hwnd,prompt,colors)
-    
+    fn confirm_cleanup(&self) -> bool {
+        let renderer = &self.surface.renderer;
+        let loc = &renderer.locale;
+        let prompt = crate::dialogs::Confirmation::new(
+            loc,
+            &loc.get("settings.clearCache.confirm"),
+            crate::dialogs::Options {
+                title: loc.get("settings.clearCache.title"),
+                icon: crate::dialogs::Icon::Trash,
+                detail: loc.get("settings.clearCache.detail"),
+                ..Default::default()
+            },
+            renderer.reduced_motion,
+        )
+        .with_fps(super::super::frame_clock::dialog_fps(
+            &self.editor.data,
+            None,
+        ));
+        let colors = crate::settings_view::dialog_palette(&self.editor.data.accent_color);
+        super::super::dialogs_win32::confirm(self.hwnd, prompt, colors)
     }
 
     pub(super) fn poll_cleanup(&mut self) -> Effect {

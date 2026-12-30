@@ -1352,28 +1352,15 @@ impl TrayView {
             .collect()
     }
 
-    fn prepare_draw(&mut self) -> Result<()> {
-        self.hits.clear();
-        self.category_slots.clear();
-        self.search_edge_mask = 0;
-        if self.assets.is_none() {
-            let labels = self.pending_labels.take().unwrap_or_default();
-            self.assets = Some(TrayAssets::load(self.dpi, &self.culture, labels)?);
-        }
-        Ok(())
-    }
-
-    pub fn draw(
-        &mut self,
-        target: Target<'_>,
-        view: &crate::motion::MainView,
-        frame: &Frame,
-    ) -> Result<()> {
-        self.prepare_draw()?;
+    fn draw_panel<'a>(
+        &'a mut self,
+        target: Target<'a>,
+        view: &'a crate::motion::MainView,
+    ) -> Result<Panel<'a>> {
         let assets = self.assets.as_ref().ok_or("Missing tray assets")?;
         let (accent, _) = resolve_accent(&view.settings.accent_color);
         let tray = &view.tray;
-        let mut panel = Panel {
+        Ok(Panel {
             canvas: Canvas {
                 target,
                 font: &mut self.font,
@@ -1403,11 +1390,35 @@ impl TrayView {
             search_edge_mask: &mut self.search_edge_mask,
             accent,
             blur_effects: view.settings.enable_blur_effects,
-            liquid_glass: view
-                .settings
-                .notch_style
-                .eq_ignore_ascii_case("liquidglass"),
-        };
+            liquid_glass: Self::liquid_style(view),
+        })
+    }
+
+    fn liquid_style(view: &crate::motion::MainView) -> bool {
+        view.settings
+            .notch_style
+            .eq_ignore_ascii_case("liquidglass")
+    }
+
+    fn prepare_draw(&mut self) -> Result<()> {
+        self.hits.clear();
+        self.category_slots.clear();
+        self.search_edge_mask = 0;
+        if self.assets.is_none() {
+            let labels = self.pending_labels.take().unwrap_or_default();
+            self.assets = Some(TrayAssets::load(self.dpi, &self.culture, labels)?);
+        }
+        Ok(())
+    }
+
+    pub fn draw(
+        &mut self,
+        target: Target<'_>,
+        view: &crate::motion::MainView,
+        frame: &Frame,
+    ) -> Result<()> {
+        self.prepare_draw()?;
+        let mut panel = self.draw_panel(target, view)?;
         self.category_width = panel.paint_page(frame, &view.settings.accent_color)?;
         Ok(())
     }

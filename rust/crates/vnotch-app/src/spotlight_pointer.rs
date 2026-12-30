@@ -544,7 +544,6 @@ impl PointerInput<'_> {
 
 impl SpotlightMouse<'_> {
     pub(super) fn menu_mouse(&mut self, msg: &MSG, (x, y): (f64, f64), now: f64) -> Result<()> {
-        let reduced = self.input.model.reduced;
         self.input
             .model
             .track_header_hover(&self.input.shell.host, false, now)?;
@@ -554,14 +553,7 @@ impl SpotlightMouse<'_> {
         {
             return Ok(());
         }
-        let row = (y >= view::ACTION_TOP && (10.0..710.).contains(&x))
-            .then(|| pixel_bound((y - view::ACTION_TOP) / view::ACTION_ROW) as usize)
-            .filter(|&i| i < self.input.model.menu.len());
-        if row.is_some() && self.input.model.menu_hover.alpha.target() <= 0. {
-            self.input.shell.host.track_leave()?;
-        }
-        let target = row.map(|i| (layout_count(i) * view::ACTION_ROW, view::ACTION_ROW - 2.));
-        self.input.model.menu_hover.track(target, now, reduced);
+        let row = self.track_menu_row((x, y), now)?;
         if let Some(i) = row
             && let Some(action) = self.input.model.menu.get(i).copied()
         {
@@ -583,6 +575,19 @@ impl SpotlightMouse<'_> {
             self.input.shell.host.release_capture();
         }
         Ok(())
+    }
+
+    fn track_menu_row(&mut self, (x, y): (f64, f64), now: f64) -> Result<Option<usize>> {
+        let reduced = self.input.model.reduced;
+        let row = (y >= view::ACTION_TOP && (10.0..710.).contains(&x))
+            .then(|| pixel_bound((y - view::ACTION_TOP) / view::ACTION_ROW) as usize)
+            .filter(|&i| i < self.input.model.menu.len());
+        if row.is_some() && self.input.model.menu_hover.alpha.target() <= 0. {
+            self.input.shell.host.track_leave()?;
+        }
+        let target = row.map(|i| (layout_count(i) * view::ACTION_ROW, view::ACTION_ROW - 2.));
+        self.input.model.menu_hover.track(target, now, reduced);
+        Ok(row)
     }
 
     pub(super) fn result_click(&mut self, message: u32, hit: Option<usize>, now: f64) {

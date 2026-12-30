@@ -276,6 +276,11 @@ impl WindowSession<'_> {
         self.launch.cancel_search(&mut self.scene.model);
         self.scene.model.focus = false;
         self.shell.visibility.closing = true;
+        self.animate_hide(now);
+        self.draw()
+    }
+
+    fn animate_hide(&mut self, now: f64) {
         self.scene
             .model
             .ai_glow
@@ -293,6 +298,5 @@ impl WindowSession<'_> {
             .frame
             .motion
             .close_with_ears(now, notch_pose, liquid);
-        self.draw()
     }
 }

@@ -369,6 +369,11 @@ impl FrameUpdate<'_> {
             clock,
             (&mut view.font, view.scale),
         );
+        self.finish_chat_motion(now, had_stop);
+        Ok(())
+    }
+
+    fn finish_chat_motion(&mut self, now: f64, had_stop: Option<[f64; 4]>) {
         self.scene.model.sync_chat_edges(now);
         self.scene.model.sync_esc_badge(now);
         if self.chat.ai.take_error_shake() {
@@ -382,6 +387,5 @@ impl FrameUpdate<'_> {
         {
             self.scene.model.chat_motion.stop_exit = Some((now, rect));
         }
-        Ok(())
     }
 }

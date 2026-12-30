@@ -736,35 +736,34 @@ impl Tray {
         if !matches!(self.overlay, Overlay::None) {
             return self.modal_at(hit, now);
         }
-let cmd=self.press_content(hit,keys,now);
+        let cmd = self.press_content(hit, keys, now);
         self.card_input().sync_selection(now);
         self.sync_chrome_motion(now);
         cmd
     }
 
-    fn press_content(&mut self,hit:Hit,keys:Modifiers,now:f64)->Option<Command> {
-            self.search = hit == Hit::Search || hit == Hit::Clear;
-            let cmd = match hit {
-                Hit::Category(category) => Some(self.change_category(category)),
-                Hit::Reveal(id) => toggle_mask(&mut self.masks, id),
-                Hit::Clear => {
-                    self.filter.clear(now);
-                    Some(self.refresh())
-                }
-                Hit::Delete | Hit::Empty | Hit::Add => {
-                    self.dialogs.toolbar_action(
-                        (&mut self.overlay, &self.selection, &self.data),
-                        &hit,
-                        (now, self.motion_mode),
-                    );
-                    None
-                }
-                _ => {
-                    self.card_input().press(hit, keys);
-                    None
-                }
-            };
-    cmd
+    fn press_content(&mut self, hit: Hit, keys: Modifiers, now: f64) -> Option<Command> {
+        self.search = hit == Hit::Search || hit == Hit::Clear;
+        match hit {
+            Hit::Category(category) => Some(self.change_category(category)),
+            Hit::Reveal(id) => toggle_mask(&mut self.masks, id),
+            Hit::Clear => {
+                self.filter.clear(now);
+                Some(self.refresh())
+            }
+            Hit::Delete | Hit::Empty | Hit::Add => {
+                self.dialogs.toolbar_action(
+                    (&mut self.overlay, &self.selection, &self.data),
+                    &hit,
+                    (now, self.motion_mode),
+                );
+                None
+            }
+            _ => {
+                self.card_input().press(hit, keys);
+                None
+            }
+        }
     }
 
     fn change_category(&mut self, category: String) -> Command {
@@ -844,33 +843,32 @@ let cmd=self.press_content(hit,keys,now);
         if matches!(hit, Hit::Cancel | Hit::Backdrop) {
             return None;
         }
-self.menu_command(id,hit,now)
+        self.menu_command(id, hit, now)
     }
 
-    fn menu_command(&mut self,id:EntryId,hit:Hit,now:f64)->Option<Command> {
-            if hit == Hit::Reveal(id) {
-                return toggle_mask(&mut self.masks, id);
+    fn menu_command(&mut self, id: EntryId, hit: Hit, now: f64) -> Option<Command> {
+        if hit == Hit::Reveal(id) {
+            return toggle_mask(&mut self.masks, id);
+        }
+        let menu = CardMenu::new(id, (&self.data, &self.selection, &self.masks), self.width);
+        let entry = menu.entry?;
+        match hit {
+            Hit::Details => Some(self.dialogs.open_details(&mut self.overlay, id, now)),
+            Hit::MovePersonal if !entry.is_personal && !self.data.unlocked => {
+                self.sync.pending_move_personal = Some(id);
+                Some(self.select_category_direct("Personal"))
             }
-            let menu = CardMenu::new(id, (&self.data, &self.selection, &self.masks), self.width);
-            let entry = menu.entry?;
-            match hit {
-                Hit::Details => Some(self.dialogs.open_details(&mut self.overlay, id, now)),
-                Hit::MovePersonal if !entry.is_personal && !self.data.unlocked => {
-                    self.sync.pending_move_personal = Some(id);
-                    Some(self.select_category_direct("Personal"))
-                }
-                Hit::MovePersonal => Some(Command::MovePersonal(id, !entry.is_personal)),
-                Hit::Delete => {
-                    let ids = self
-                        .selection
-                        .menu_target_ids(&self.data.page.cards, id, menu.multi);
-                    self.dialogs
-                        .confirm(&mut self.overlay, (ids, false), (now, self.motion_mode));
-                    None
-                }
-                _ => menu.command(&self.selection, hit),
+            Hit::MovePersonal => Some(Command::MovePersonal(id, !entry.is_personal)),
+            Hit::Delete => {
+                let ids = self
+                    .selection
+                    .menu_target_ids(&self.data.page.cards, id, menu.multi);
+                self.dialogs
+                    .confirm(&mut self.overlay, (ids, false), (now, self.motion_mode));
+                None
             }
-    
+            _ => menu.command(&self.selection, hit),
+        }
     }
 
     fn cancel_private(&mut self, confirm_step: bool, now: f64) -> Command {

@@ -4486,7 +4486,7 @@ impl Editor {
                 self.model.tuning = !self.model.tuning;
             }
             Action::Number(index) => {
-self.focus_tuning_number(index);
+                self.focus_tuning_number(index);
             }
             Action::Guide => {
                 self.model.guide = !self.model.guide;
@@ -4504,15 +4504,14 @@ self.focus_tuning_number(index);
         true
     }
 
-    fn focus_tuning_number(&mut self,index:usize) {
-                    if self.data.enable_live_translation
-                        && self.model.tuning
-                        && let Some(field) = TUNING.get(index)
-                    {
-                        self.input.number = Some((index, (field.read)(&self.data).to_string()));
-                        self.input.entry = Some(Entry::Number(index));
-                    }
-    
+    fn focus_tuning_number(&mut self, index: usize) {
+        if self.data.enable_live_translation
+            && self.model.tuning
+            && let Some(field) = TUNING.get(index)
+        {
+            self.input.number = Some((index, (field.read)(&self.data).to_string()));
+            self.input.entry = Some(Entry::Number(index));
+        }
     }
 
     fn apply_action(&mut self, action: Action, fraction: f64) -> bool {
@@ -4523,11 +4522,11 @@ self.focus_tuning_number(index);
         if self.edit_control(action) {
             return false;
         }
-        if self.apply_choice(action) || self.apply_translation_preset(action){return self.preview_action(before);}
+        if self.apply_choice(action) || self.apply_translation_preset(action) {
+            return self.preview_action(before);
+        }
         let data = &mut self.data;
         match action {
-
-
             Action::Slider(slider) => slider.set(data, fraction),
             Action::Swatch(row, index) => self.input.choose_swatch(data, row, index),
             Action::Toggle(field) => normalize::toggle_setting(data, field),
@@ -4552,50 +4551,54 @@ self.focus_tuning_number(index);
         self.preview_action(before)
     }
 
-    fn apply_translation_preset(&mut self,action:Action)->bool {
-    let data=&mut self.data;match action {
-                Action::FastTranslation if data.enable_live_translation => {
-                    let cores = self.hardware.map_or_else(
-                        || std::thread::available_parallelism().map_or(1, usize::from),
-                        |(_, _, n)| n,
-                    );
-                    fast_translation(data, cores);
+    fn apply_translation_preset(&mut self, action: Action) -> bool {
+        let data = &mut self.data;
+        match action {
+            Action::FastTranslation if data.enable_live_translation => {
+                let cores = self.hardware.map_or_else(
+                    || std::thread::available_parallelism().map_or(1, usize::from),
+                    |(_, _, n)| n,
+                );
+                fast_translation(data, cores);
+            }
+            Action::ResetTuning if data.enable_live_translation => {
+                let defaults = NotchSettings::default();
+                for field in TUNING {
+                    *(field.write)(data) = (field.read)(&defaults);
                 }
-                Action::ResetTuning if data.enable_live_translation => {
-                    let defaults = NotchSettings::default();
-                    for field in TUNING {
-                        *(field.write)(data) = (field.read)(&defaults);
-                    }
-                }
-    _=>return false,}
-    true
+            }
+            _ => return false,
+        }
+        true
     }
 
-    fn apply_choice(&mut self,action:Action)->bool {
-    let data=&mut self.data;match action {
-                Action::Choose(field, value) => *field(data) = value,
-                Action::AutoCodex => data.codex_usage_executable.clear(),
-                Action::ResetUsage => {
-                    self.accounts.clear_color_drafts();
-                    normalize::reset_usage_display(data);
+    fn apply_choice(&mut self, action: Action) -> bool {
+        let data = &mut self.data;
+        match action {
+            Action::Choose(field, value) => *field(data) = value,
+            Action::AutoCodex => data.codex_usage_executable.clear(),
+            Action::ResetUsage => {
+                self.accounts.clear_color_drafts();
+                normalize::reset_usage_display(data);
+            }
+            Action::UltimateGpu if data.liquid_glass.use_gpu_refraction => {
+                data.liquid_glass.use_ultimate_gpu = !data.liquid_glass.use_ultimate_gpu;
+            }
+            Action::Canvas => normalize::toggle_canvas_consent(data),
+            Action::Select(kind, index) => {
+                if kind == Choice::Provider {
+                    self.input.text_undo.clear();
                 }
-                Action::UltimateGpu if data.liquid_glass.use_gpu_refraction => {
-                    data.liquid_glass.use_ultimate_gpu = !data.liquid_glass.use_ultimate_gpu;
-                }
-                Action::Canvas => normalize::toggle_canvas_consent(data),
-                Action::Select(kind, index) => {
-                    if kind == Choice::Provider {
-                        self.input.text_undo.clear();
-                    }
-                    kind.apply(index, data, (&self.devices, &mut self.model));
-                }
-                Action::Page(section) => {
-                    self.section = section;
-                    self.input.clear_query();
-                }
-                Action::Search => self.input.search = true,
-    _=>return false,}
-    true
+                kind.apply(index, data, (&self.devices, &mut self.model));
+            }
+            Action::Page(section) => {
+                self.section = section;
+                self.input.clear_query();
+            }
+            Action::Search => self.input.search = true,
+            _ => return false,
+        }
+        true
     }
 
     fn preview_action(&mut self, before: RestartCheckEndpoint<'static>) -> bool {

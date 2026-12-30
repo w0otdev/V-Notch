@@ -60,12 +60,12 @@ pub(super) fn navigate(view: &mut super::MainView, target: NotchView, now: f64, 
         }
         view.completion.dismiss(&mut view.completion_actions);
     }
-let from = prepare_navigation(view,target,now);
+    let from = prepare_navigation(view, target, now);
     let previous = view.target();
     if !view.pages.request(target, reason) {
         return;
     }
-activate_tabs(view,previous,target,now);
+    activate_tabs(view, previous, target, now);
     let change = PageChange {
         previous,
         target,
@@ -104,7 +104,6 @@ fn activate_tabs(view: &mut super::MainView, previous: NotchView, target: NotchV
             view.compact.height,
         ),
     );
-
 }
 
 fn prepare_navigation(view: &mut super::MainView, target: NotchView, now: f64) -> super::Frame {
@@ -122,7 +121,7 @@ fn prepare_navigation(view: &mut super::MainView, target: NotchView, now: f64) -
     view.completion.restore = None;
     view.shell.cancel_resize();
     view.device = None;
-from
+    from
 }
 
 pub(super) fn advance_content(

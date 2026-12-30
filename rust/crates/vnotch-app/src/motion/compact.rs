@@ -241,7 +241,7 @@ pub(super) fn sample_overlays(view: &mut super::MainView, frame: &mut Frame, now
         (&mut view.notification, &mut view.device),
         ((now, reduced), (settled, view.hovered)),
     );
-sample_compact_playback(view,frame,now,show_privacy);
+    sample_compact_playback(view, frame, now, show_privacy);
     let copied = frame.peek.is_some_and(|pose| pose.holding);
     let has_music = frame.music.is_some();
     let enable_blur = view.settings.enable_blur_effects && !view.reduced();
@@ -265,7 +265,12 @@ sample_compact_playback(view,frame,now,show_privacy);
         .sample(show_privacy && !copied && !view.volume.active(now), now);
 }
 
-fn sample_compact_playback(view: &mut super::MainView, frame: &mut Frame, now:f64, show_privacy:bool) {
+fn sample_compact_playback(
+    view: &mut super::MainView,
+    frame: &mut Frame,
+    now: f64,
+    show_privacy: bool,
+) {
     CompactPlayback {
         mode: view.motion_mode,
         pages: &view.pages,
@@ -280,5 +285,4 @@ fn sample_compact_playback(view: &mut super::MainView, frame: &mut Frame, now:f6
         hover: &view.compact_motion.hover,
     }
     .apply(frame, now, show_privacy);
-
 }

@@ -619,84 +619,89 @@ impl DialogKeys<'_> {
                         .renderer
                         .lyrics_focused(self.input.editor) =>
             {
-Ok(self.move_provider(msg))
+                Ok(self.move_provider(msg))
             }
-_=>self.handle_keydown(msg,store),
-}
+            _ => self.handle_keydown(msg, store),
+        }
     }
 
-    fn handle_keydown(&mut self,msg:&MSG,store:&crate::settings::Preferences)->Result<Effect> {
-    match msg.message{            WM_KEYDOWN if self.input.ui.keyboard.composing => {
-                    // SAFETY: Translate and dispatch so IMM32/TSF processes composition keys.
-                    unsafe {
-                        TranslateMessage(msg);
-                        DispatchMessageW(msg);
-                    }
-                    Ok(Effect::None)
+    fn handle_keydown(
+        &mut self,
+        msg: &MSG,
+        store: &crate::settings::Preferences,
+    ) -> Result<Effect> {
+        match msg.message {
+            WM_KEYDOWN if self.input.ui.keyboard.composing => {
+                // SAFETY: Translate and dispatch so IMM32/TSF processes composition keys.
+                unsafe {
+                    TranslateMessage(msg);
+                    DispatchMessageW(msg);
                 }
-                WM_KEYDOWN
-                    if (self.input.editor.input.dropdown.is_none()
-                        || msg.wParam == usize::from(VK_TAB))
-                        && let Some(effect) = self.focus_key(u16::try_from(msg.wParam)?, store)? =>
-                {
-                    Ok(effect)
-                }
-                WM_KEYDOWN
-                    if self.input.ui.surface.renderer.history_open()
-                        && !self.input.editor.input.search
-                        && self.input.editor.input.keyboard_focus.is_none()
-                        && matches!(
-                            u16::try_from(msg.wParam)?,
-                            VK_UP | VK_DOWN | VK_HOME | VK_END
-                        ) =>
-                {
-                    Ok(self.input.history().history_nav_key(
+                Ok(Effect::None)
+            }
+            WM_KEYDOWN
+                if (self.input.editor.input.dropdown.is_none()
+                    || msg.wParam == usize::from(VK_TAB))
+                    && let Some(effect) = self.focus_key(u16::try_from(msg.wParam)?, store)? =>
+            {
+                Ok(effect)
+            }
+            WM_KEYDOWN
+                if self.input.ui.surface.renderer.history_open()
+                    && !self.input.editor.input.search
+                    && self.input.editor.input.keyboard_focus.is_none()
+                    && matches!(
                         u16::try_from(msg.wParam)?,
-                        super::super::keyboard_win32::modifiers(),
-                    ))
-                }
-                WM_KEYDOWN if self.input.editor.input.dropdown.is_some() => {
-                    let effect = self.input.choice_key(u16::try_from(msg.wParam)?);
-                    if matches!(effect, Effect::None) {
-                        // SAFETY: Preserve the active keyboard layout and dead keys for TextSearch.
-                        unsafe { TranslateMessage(msg) };
-                    }
-                    Ok(effect)
-                }
-                _ => Ok(Dialog::forward_message(msg)),
+                        VK_UP | VK_DOWN | VK_HOME | VK_END
+                    ) =>
+            {
+                Ok(self.input.history().history_nav_key(
+                    u16::try_from(msg.wParam)?,
+                    super::super::keyboard_win32::modifiers(),
+                ))
             }
-    
+            WM_KEYDOWN if self.input.editor.input.dropdown.is_some() => self.dropdown_key(msg),
+            _ => Ok(Dialog::forward_message(msg)),
+        }
     }
 
-    fn move_provider(&mut self,msg:&MSG)->Effect {
-                    let source = self.input.editor.provider;
-                    let target = if msg.wParam == usize::from(VK_UP) {
-                        source.saturating_sub(1)
-                    } else {
-                        source + 1
-                    };
-                    if self.input.editor.edit(
-                        Action::Move {
-                            list: List::Lyrics,
-                            source,
-                            target,
-                        },
-                        0.0,
-                    ) {
-                        self.input.editor.input.keyboard_focus =
-                            self.input.ui.surface.renderer.lyrics_row(target);
-                        return Effect::Preview;
-                    }
-                    Effect::None
-    
+    fn dropdown_key(&mut self, msg: &MSG) -> Result<Effect> {
+        let effect = self.input.choice_key(u16::try_from(msg.wParam)?);
+        if matches!(effect, Effect::None) {
+            // SAFETY: Preserve the active keyboard layout and dead keys for TextSearch.
+            unsafe { TranslateMessage(msg) };
+        }
+        Ok(effect)
+    }
+
+    fn move_provider(&mut self, msg: &MSG) -> Effect {
+        let source = self.input.editor.provider;
+        let target = if msg.wParam == usize::from(VK_UP) {
+            source.saturating_sub(1)
+        } else {
+            source + 1
+        };
+        if self.input.editor.edit(
+            Action::Move {
+                list: List::Lyrics,
+                source,
+                target,
+            },
+            0.0,
+        ) {
+            self.input.editor.input.keyboard_focus =
+                self.input.ui.surface.renderer.lyrics_row(target);
+            return Effect::Preview;
+        }
+        Effect::None
     }
 
     pub(super) fn character_event(&mut self, msg: &MSG) -> Result<Effect> {
         match msg.wParam {
             _ if self.input.ui.keyboard.composing && (msg.wParam < 32 || msg.wParam == 127) => {
-                return Ok(Effect::None);
+                Ok(Effect::None)
             }
-            27 => return self.input.handle_escape(),
+            27 => self.input.handle_escape(),
             _ if !self.input.ui.keyboard.composing
                 && msg.wParam >= 32
                 && let Some(kind) = self
@@ -706,71 +711,77 @@ _=>self.handle_keydown(msg,store),
                     .renderer
                     .focused_choice(self.input.editor) =>
             {
-                return Ok(self.input.choice_character(kind, msg.wParam));
+                Ok(self.input.choice_character(kind, msg.wParam))
             }
+            _ => self.text_character(msg),
+        }
+    }
+
+    fn text_character(&mut self, msg: &MSG) -> Result<Effect> {
+        match msg.wParam {
             _ if (self.input.editor.input.search || self.input.editor.input.entry.is_some())
                 && matches!(msg.wParam, 3 | 24) =>
             {
-                return self.input.text().apply_cut_or_copy(msg.wParam == 24);
+                self.input.text().apply_cut_or_copy(msg.wParam == 24)
             }
             _ if (self.input.editor.input.search || self.input.editor.input.entry.is_some())
                 && matches!(msg.wParam, 25 | 26) =>
             {
-                return self.input.text().apply_undo_redo(msg.wParam == 25);
+                self.input.text().apply_undo_redo(msg.wParam == 25)
             }
             _ if self.input.editor.input.entry.is_some() && msg.wParam == 127 => {
-                return Ok(self.input.text().delete_entry(QueryMove::Left, true));
+                Ok(self.input.text().delete_entry(QueryMove::Left, true))
             }
             _ if self.input.editor.input.search && msg.wParam == 127 => {
                 if self.input.editor.selected_query().is_empty() {
                     self.input.editor.move_query(QueryMove::Left, (true, true));
                 }
-                return self.input.text().edit_search("\u{8}");
+                self.input.text().edit_search("\u{8}")
             }
             22 if !self.input.probe
                 && (self.input.editor.input.search || self.input.editor.input.entry.is_some()) =>
             {
-                return self.input.text().apply_paste();
+                self.input.text().apply_paste()
             }
-_=>self.history_character(msg),
-}
+            _ => self.history_character(msg),
+        }
     }
 
-    fn history_character(&mut self,msg:&MSG)->Result<Effect> {
-    match msg.wParam{            _ if self.input.ui.keyboard.history_focus
-                    && !self.input.ui.keyboard.composing
+    fn history_character(&mut self, msg: &MSG) -> Result<Effect> {
+        match msg.wParam {
+            _ if self.input.ui.keyboard.history_focus
+                && !self.input.ui.keyboard.composing
+                && matches!(msg.wParam, 13 | 32)
+                && !self.input.ui.surface.renderer.history_open() =>
+            {
+                return Ok(self.page().open_history());
+            }
+            _ if self.input.ui.surface.renderer.history_open()
+                && !self.input.editor.input.search =>
+            {
+                if !self.input.ui.keyboard.composing
                     && matches!(msg.wParam, 13 | 32)
-                    && !self.input.ui.surface.renderer.history_open() =>
+                    && let Some(hit) = self.input.ui.surface.renderer.history_focused_hit()
                 {
-                    return Ok(self.page().open_history());
+                    return Ok(self.input.history().activate_history(hit));
                 }
-                _ if self.input.ui.surface.renderer.history_open()
-                    && !self.input.editor.input.search =>
-                {
-                    if !self.input.ui.keyboard.composing
-                        && matches!(msg.wParam, 13 | 32)
-                        && let Some(hit) = self.input.ui.surface.renderer.history_focused_hit()
-                    {
-                        return Ok(self.input.history().activate_history(hit));
+                return Ok(Effect::None);
+            }
+            _ => {
+                if let Some(ch) = super::super::keyboard_win32::decode_character(
+                    &mut self.input.ui.keyboard.high_surrogate,
+                    msg.wParam,
+                ) {
+                    self.input.text().sync_caret_timer(true);
+                    if self.input.editor.input.search {
+                        return self.input.text().edit_search(ch.encode_utf8(&mut [0; 4]));
                     }
-                    return Ok(Effect::None);
-                }
-                _ => {
-                    if let Some(ch) = super::super::keyboard_win32::decode_character(
-                        &mut self.input.ui.keyboard.high_surrogate,
-                        msg.wParam,
-                    ) {
-                        self.input.text().sync_caret_timer(true);
-                        if self.input.editor.input.search {
-                            return self.input.text().edit_search(ch.encode_utf8(&mut [0; 4]));
-                        }
-                        if self.input.editor.character(ch) {
-                            return Ok(Effect::Preview);
-                        }
+                    if self.input.editor.character(ch) {
+                        return Ok(Effect::Preview);
                     }
                 }
             }
-            Ok(Effect::Paint)
-    
+        }
+        Ok(Effect::Paint)
     }
 }

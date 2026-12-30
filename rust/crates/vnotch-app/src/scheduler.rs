@@ -169,7 +169,7 @@ pub(super) fn tick(host: &mut Preview, now: f64, ticks: i64) -> Result<bool> {
     }
     let notes_changed = host.view.notes.poll(now);
     if let Some(changed) = host.workers.mixer.poll(host.hwnd, &mut host.view, now) {
-return Ok(mixer_tick(host,now,(changed,notes_changed)));
+        return Ok(mixer_tick(host, now, (changed, notes_changed)));
     }
     let active = poll_active_tick(host, now)
         || notes_changed
@@ -188,16 +188,15 @@ return Ok(mixer_tick(host,now,(changed,notes_changed)));
     Ok(true)
 }
 
-fn mixer_tick(host:&mut Preview,now:f64,(changed,notes_changed):(bool,bool))->bool {
-        let active = host.view.running()
-            || host.status_moving()
-            || feedback(host).due(now)
-            || host.clock.animating();
-        let redraw = changed || notes_changed || active || host.view.mixer.animating(now);
-        let redraw = redraw | poll_active_tick(host, now);
-        if !redraw {
-            schedule(host, now);
-        }
-        redraw
-
+fn mixer_tick(host: &mut Preview, now: f64, (changed, notes_changed): (bool, bool)) -> bool {
+    let active = host.view.running()
+        || host.status_moving()
+        || feedback(host).due(now)
+        || host.clock.animating();
+    let redraw = changed || notes_changed || active || host.view.mixer.animating(now);
+    let redraw = redraw | poll_active_tick(host, now);
+    if !redraw {
+        schedule(host, now);
+    }
+    redraw
 }

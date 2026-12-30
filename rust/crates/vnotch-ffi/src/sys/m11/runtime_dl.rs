@@ -1387,11 +1387,18 @@ fn ensure_ct2_assets(
     let _cleanup = StagedImportCleanup {
         paths: vec![part.clone()],
     };
+    download_ct2_wheel(&part, &active)?;
+    install_ct2_assets(dir, &part, active, valid)
+}
+
+const CT2_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn download_ct2_wheel(part: &Path, active: impl Fn() -> bool) -> Result<(), VnCoreError> {
     let client = build_m11_http_client()?;
     let spec = DownloadSpec {
         url: CT2_WHEEL_URL,
-        part_path: &part,
-        max_bytes: 64 * 1024 * 1024,
+        part_path: part,
+        max_bytes: CT2_MAX_BYTES,
         allow_resume: false,
         cancel: &AtomicBool::new(false),
     };
@@ -1407,18 +1414,22 @@ fn ensure_ct2_assets(
                 () = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         }
-    })?;
-    let mut wheel = crate::ml::open_locked_non_reparse_dll(&part)?;
+    })
+}
+
+fn install_ct2_assets(
+    dir: &Path,
+    part: &Path,
+    active: impl Fn() -> bool,
+    valid: impl Fn(&str, &str) -> bool,
+) -> Result<(), VnCoreError> {
+    let mut wheel = crate::ml::open_locked_non_reparse_dll(part)?;
     crate::ml::verify_locked_dll_sha256(&mut wheel, CT2_WHEEL_SHA256)?;
     wheel
         .rewind()
         .map_err(|e| VnCoreError::Failure(format!("rewind CT2 archive failed: {e}")))?;
-    let assets = extract_nupkg_assets(
-        wheel,
-        &["ctranslate2/"],
-        &CT2_RUNTIME_ASSETS,
-        spec.max_bytes,
-    )?;
+    let assets =
+        extract_nupkg_assets(wheel, &["ctranslate2/"], &CT2_RUNTIME_ASSETS, CT2_MAX_BYTES)?;
     for asset in CT2_RUNTIME_ASSETS {
         if !active() {
             return Err(VnCoreError::Translation(TranslationError::Cancelled));

@@ -86,24 +86,23 @@ impl<'a> FocusLayout<'a> {
                 items.push(FocusItem::Control(id));
             }
         }
-let count=self.page_action_count(frame);
+        let count = self.page_action_count(frame);
         items.extend((0..count).map(|index| FocusItem::PageAction(frame.page, index)));
         items
     }
 
-    fn page_action_count(&self,frame:&Frame)->usize {
-            match frame.page {
-                NotchView::Media => 3,
-                NotchView::Camera => 1,
-                NotchView::Timer => timer_button_count(self.view.timer.state().is_running),
-                NotchView::AiUsage => self.renderer.usage_buttons().len(),
-                NotchView::Notes => self
-                    .renderer
-                    .notes_page()
-                    .map_or(0, |page| page.buttons.len()),
-                _ => 0,
-            }
-    
+    fn page_action_count(&self, frame: &Frame) -> usize {
+        match frame.page {
+            NotchView::Media => 3,
+            NotchView::Camera => 1,
+            NotchView::Timer => timer_button_count(self.view.timer.state().is_running),
+            NotchView::AiUsage => self.renderer.usage_buttons().len(),
+            NotchView::Notes => self
+                .renderer
+                .notes_page()
+                .map_or(0, |page| page.buttons.len()),
+            _ => 0,
+        }
     }
 
     fn focus_ring_for(
@@ -411,7 +410,7 @@ impl Preview {
             return self.try_dismiss_with_escape(now).then_some(true);
         }
         if self.view.timer.input().is_some() {
-return self.timer_focus_key(vk,now,ticks);
+            return self.timer_focus_key(vk, now, ticks);
         }
         if self.focus_layout().text_input_active {
             return None;
@@ -433,16 +432,14 @@ return self.timer_focus_key(vk,now,ticks);
             .apply_volume_key(volume_key_action(vk, rtl)?, now, ticks)
     }
 
-    fn timer_focus_key(&mut self,vk:u16,now:f64,ticks:i64)->Option<bool> {
-                match self.timer_input().key(vk, (now, ticks))? {
-                    super::timer_win32::KeyResult::Handled => Some(true),
-                    super::timer_win32::KeyResult::Tab(reverse) => {
-                        self.page_input.keyboard_focus =
-                            Some(FocusItem::PageAction(NotchView::Timer, 2));
-                        Some(self.page_keyboard().step_keyboard_focus(reverse, now))
-                    }
-                }
-    
+    fn timer_focus_key(&mut self, vk: u16, now: f64, ticks: i64) -> Option<bool> {
+        match self.timer_input().key(vk, (now, ticks))? {
+            super::timer_win32::KeyResult::Handled => Some(true),
+            super::timer_win32::KeyResult::Tab(reverse) => {
+                self.page_input.keyboard_focus = Some(FocusItem::PageAction(NotchView::Timer, 2));
+                Some(self.page_keyboard().step_keyboard_focus(reverse, now))
+            }
+        }
     }
     pub(super) fn keyboard_ring(
         &self,

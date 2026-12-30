@@ -223,6 +223,10 @@ impl PopupRender<'_> {
             return Ok(());
         }
         self.redraw(pose, (dirty, initial))?;
+        self.present_popup(pose, (dirty, initial))
+    }
+
+    fn present_popup(&mut self, pose: Pose, (dirty, initial): (bool, bool)) -> Result<()> {
         let Some(view) = &self.popup.view else {
             return Ok(());
         };
@@ -248,6 +252,15 @@ impl PopupRender<'_> {
                 self.popup.reduced,
             ),
         );
+        self.upload_popup(pose, (dirty, initial, reallocated))?;
+        self.schedule(pose, fading)
+    }
+
+    fn upload_popup(
+        &mut self,
+        pose: Pose,
+        (dirty, initial, reallocated): (bool, bool, bool),
+    ) -> Result<()> {
         let needs_upload = dirty
             || initial
             || reallocated
@@ -260,6 +273,6 @@ impl PopupRender<'_> {
         } else {
             self.popup.frame.reposition_window(self.popup.hwnd)?;
         }
-        self.schedule(pose, fading)
+        Ok(())
     }
 }

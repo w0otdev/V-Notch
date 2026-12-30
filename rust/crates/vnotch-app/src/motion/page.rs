@@ -149,7 +149,7 @@ pub(super) fn bounds(
 
 pub(super) fn transition(view: &mut super::MainView, now: f64) -> Frame {
     let opening = view.pages.expanded();
-sync_media_width(view,now);
+    sync_media_width(view, now);
     if !view.running() && !opening {
         return view.compact;
     }
@@ -158,7 +158,7 @@ sync_media_width(view,now);
         .pages
         .duration(opening, view.motion_mode, view.completion.started);
     let sample_elapsed = if view.reduced() { 10_000.0 } else { elapsed };
-finish_transition(view,(elapsed,duration),opening,now);
+    finish_transition(view, (elapsed, duration), opening, now);
     view.pages.sample(
         (
             (opening, sample_elapsed, duration),
@@ -181,7 +181,12 @@ finish_transition(view,(elapsed,duration),opening,now);
     )
 }
 
-fn finish_transition(view: &mut super::MainView,(elapsed,duration):(f64,f64),opening:bool,now:f64) {
+fn finish_transition(
+    view: &mut super::MainView,
+    (elapsed, duration): (f64, f64),
+    opening: bool,
+    now: f64,
+) {
     if view.pages.complete_if_due(elapsed, duration) && !opening {
         view.compact.reset_chrome();
         if super::shell::ShellMotion::uses_glass(&view.settings)
@@ -191,10 +196,9 @@ fn finish_transition(view: &mut super::MainView,(elapsed,duration):(f64,f64),ope
             view.shell.glass_shadow_start = Some(now);
         }
     }
-
 }
 
-fn sync_media_width(view: &mut super::MainView,now:f64) {
+fn sync_media_width(view: &mut super::MainView, now: f64) {
     if view.target() == NotchView::Media {
         let widget = view.compact.effective_media_widget(&view.playback);
         let motion = (view.running(), view.reduced());
@@ -204,5 +208,4 @@ fn sync_media_width(view: &mut super::MainView,now:f64) {
             motion,
         );
     }
-
 }

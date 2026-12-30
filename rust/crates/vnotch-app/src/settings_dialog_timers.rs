@@ -106,7 +106,7 @@ impl DialogEvents<'_> {
     ) -> Result<Effect> {
         match msg.wParam {
             SEARCH => {
-return self.search_timer(store);
+                return self.search_timer(store);
             }
             MODEL => return Ok(self.model_panel().poll_model()),
             HARDWARE => {
@@ -135,18 +135,21 @@ return self.search_timer(store);
                 unsafe { KillTimer(self.input.hwnd, HIDE_STATUS) };
                 self.input.editor.notices.transfer_status = None;
             }
-            BATTERIES => return Ok(self.device_panel().poll_batteries()),
-            DEVICES => return self.device_panel().poll_devices(),
-            USAGE_JOB => {
-                return Ok(self
-                    .work
-                    .usage_state
-                    .poll_usage(self.input.hwnd, self.input.editor));
-            }
-            ANNOUNCEMENTS => return Ok(self.profile().poll_announcements()),
-            STAR => {
-return Ok(self.star_timer());
-            }
+            _ => return self.update_timer(msg, view),
+        }
+        Ok(Effect::Paint)
+    }
+
+    fn update_timer(&mut self, msg: &MSG, view: &super::super::MainView) -> Result<Effect> {
+        match msg.wParam {
+            BATTERIES => Ok(self.device_panel().poll_batteries()),
+            DEVICES => self.device_panel().poll_devices(),
+            USAGE_JOB => Ok(self
+                .work
+                .usage_state
+                .poll_usage(self.input.hwnd, self.input.editor)),
+            ANNOUNCEMENTS => Ok(self.profile().poll_announcements()),
+            STAR => Ok(self.star_timer()),
             CARET => {
                 if !self.input.editor.input.search && self.input.editor.input.entry.is_none() {
                     self.input.text().sync_caret_timer(false);
@@ -154,61 +157,56 @@ return Ok(self.star_timer());
                 }
                 self.input.ui.surface.renderer.caret_visible =
                     !self.input.ui.surface.renderer.caret_visible;
-                return Ok(Effect::Paint);
+                Ok(Effect::Paint)
             }
             USAGE => {
                 self.refresh_usage(view)?;
-                return Ok(Effect::None);
+                Ok(Effect::None)
             }
-            SAVING => return Ok(self.profile().poll()),
-            _ => return Ok(Dialog::forward_message(msg)),
+            SAVING => Ok(self.profile().poll()),
+            _ => Ok(Dialog::forward_message(msg)),
+        }
+    }
+
+    fn star_timer(&mut self) -> Effect {
+        if !self.input.ui.timers.star_active || self.input.ui.surface.renderer.reduced_motion {
+            self.input.ui.timers.sync_star_timer(
+                self.input.hwnd,
+                self.input.editor,
+                &mut self.input.ui.surface.renderer,
+            );
+            return Effect::None;
+        }
+        let now = std::time::Instant::now();
+        let dt = self
+            .input
+            .ui
+            .timers
+            .star_tick
+            .replace(now)
+            .map_or(1.0 / 24.0, |last| last.elapsed().as_secs_f64().min(0.1));
+        self.input.ui.surface.renderer.advance_star(dt);
+        Effect::Paint
+    }
+
+    fn search_timer(&mut self, store: &crate::settings::Preferences) -> Result<Effect> {
+        if self.input.editor.input.pending_query.is_some()
+            && self.input.ui.surface.renderer.waiting_for_search()
+        {
+            return Ok(Effect::None);
+        }
+        self.input.text().stop_search_timer();
+        if self.input.editor.input.pending_query.is_none() {
+            return Ok(Effect::None);
+        }
+        self.input
+            .ui
+            .surface
+            .renderer
+            .flush_search(self.input.editor)?;
+        if self.input.editor.searching() {
+            self.profile().load_presets(store)?;
         }
         Ok(Effect::Paint)
-    }
-
-    fn star_timer(&mut self)->Effect {
-                    if !self.input.ui.timers.star_active
-                        || self.input.ui.surface.renderer.reduced_motion
-                    {
-                        self.input.ui.timers.sync_star_timer(
-                            self.input.hwnd,
-                            self.input.editor,
-                            &mut self.input.ui.surface.renderer,
-                        );
-                        return Effect::None;
-                    }
-                    let now = std::time::Instant::now();
-                    let dt = self
-                        .input
-                        .ui
-                        .timers
-                        .star_tick
-                        .replace(now)
-                        .map_or(1.0 / 24.0, |last| last.elapsed().as_secs_f64().min(0.1));
-                    self.input.ui.surface.renderer.advance_star(dt);
-                    Effect::Paint
-    
-    }
-
-    fn search_timer(&mut self,store:&crate::settings::Preferences)->Result<Effect> {
-                    if self.input.editor.input.pending_query.is_some()
-                        && self.input.ui.surface.renderer.waiting_for_search()
-                    {
-                        return Ok(Effect::None);
-                    }
-                    self.input.text().stop_search_timer();
-                    if self.input.editor.input.pending_query.is_none() {
-                        return Ok(Effect::None);
-                    }
-                    self.input
-                        .ui
-                        .surface
-                        .renderer
-                        .flush_search(self.input.editor)?;
-                    if self.input.editor.searching() {
-                        self.profile().load_presets(store)?;
-                    }
-                    Ok(Effect::Paint)
-    
     }
 }

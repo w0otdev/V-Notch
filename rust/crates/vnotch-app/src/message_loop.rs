@@ -111,13 +111,7 @@ pub(super) fn pump_messages(preview: &mut Preview) -> Result<()> {
         let previous_page = preview.view.target();
         let elapsed = start.elapsed();
         let mut changed = window_router::route(preview, &msg, elapsed)?;
-        if previous_page == NotchView::Compact && preview.view.target() != NotchView::Compact {
-            preview.clicks.opened_at = matches!(
-                msg.message,
-                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
-            )
-            .then_some(msg.time);
-        }
+        track_opening_click(preview, previous_page, &msg);
         if preview.clicks.pending() {
             changed |= window_router::outside_click(preview, elapsed.as_secs_f64() * 1000.0);
         }
@@ -129,4 +123,14 @@ pub(super) fn pump_messages(preview: &mut Preview) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn track_opening_click(preview: &mut Preview, previous_page: NotchView, msg: &MSG) {
+    if previous_page == NotchView::Compact && preview.view.target() != NotchView::Compact {
+        preview.clicks.opened_at = matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+        )
+        .then_some(msg.time);
+    }
 }

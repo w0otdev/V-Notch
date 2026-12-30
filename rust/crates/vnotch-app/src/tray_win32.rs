@@ -1564,18 +1564,11 @@ impl OleDropSession {
                 category,
                 supported,
                 scroll_x,
-            } => {
-                Self::cancel_leave(hwnd);
-                hover.cancel();
-                view.tray
-                    .strip
-                    .set_drop_scroll(scroll_x, view.tray.width, now);
-                DropOutcome::Redraw(view.tray.set_drop_category_hover(
-                    category.as_deref(),
-                    supported,
-                    now,
-                ))
-            }
+            } => Self::hover_category(
+                (hwnd, hover, view),
+                (category.as_deref(), supported, scroll_x),
+                now,
+            ),
             DropAction::Leave => {
                 view.tray.set_drop_category_hover(None, true, now);
                 view.tray.strip.set_drop_scroll(None, view.tray.width, now);
@@ -1597,6 +1590,19 @@ impl OleDropSession {
                 DropOutcome::Import(input)
             }
         }
+    }
+
+    fn hover_category(
+        (hwnd, hover, view): (HWND, &mut super::HoverTimer, &mut super::MainView),
+        (category, supported, scroll_x): (Option<&str>, bool, Option<f64>),
+        now: f64,
+    ) -> DropOutcome {
+        Self::cancel_leave(hwnd);
+        hover.cancel();
+        view.tray
+            .strip
+            .set_drop_scroll(scroll_x, view.tray.width, now);
+        DropOutcome::Redraw(view.tray.set_drop_category_hover(category, supported, now))
     }
 
     fn cancel_leave(hwnd: HWND) {
@@ -2132,6 +2138,17 @@ impl Session {
         if updates.is_empty() {
             return false;
         }
+        let history_dirty = Self::apply_history_events(tray, updates, now);
+        if !self.active {
+            return false;
+        }
+        if history_dirty {
+            tray.history_changed();
+        }
+        true
+    }
+
+    fn apply_history_events(tray: &mut Tray, updates: Vec<Feedback>, now: f64) -> bool {
         let mut history_dirty = false;
         for event in updates {
             match event {
@@ -2153,13 +2170,7 @@ impl Session {
                 | Feedback::PageAppended(_) => {}
             }
         }
-        if !self.active {
-            return false;
-        }
-        if history_dirty {
-            tray.history_changed();
-        }
-        true
+        history_dirty
     }
 
     fn prewarm(&mut self, hwnd: HWND, tray: &mut Tray, probe: bool) {
@@ -2511,16 +2522,20 @@ impl TrayDrag<'_> {
             return true;
         }
         if self.tray.selection.lasso_active() {
-            if pressed && self.tray.card_input().update_lasso(point, now) {
-                // SAFETY: Sets the crosshair cursor during active marquee lasso selection.
-                unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_CROSS)) };
-            } else if !pressed {
-                self.tray.selection.finish_lasso();
-                self.finish_aborted_drag(now);
-            }
+            self.move_lasso(pressed, point, now);
             return true;
         }
         self.step_card_ole_drag(pressed, point, now)
+    }
+
+    fn move_lasso(&mut self, pressed: bool, point: (f64, f64), now: f64) {
+        if pressed && self.tray.card_input().update_lasso(point, now) {
+            // SAFETY: Sets the crosshair cursor during active marquee lasso selection.
+            unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_CROSS)) };
+        } else if !pressed {
+            self.tray.selection.finish_lasso();
+            self.finish_aborted_drag(now);
+        }
     }
 
     fn step_card_ole_drag(&mut self, pressed: bool, point: (f64, f64), now: f64) -> bool {

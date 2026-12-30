@@ -106,10 +106,8 @@ impl SearchSession<'_> {
 
 impl SpotlightMouse<'_> {
     pub(super) fn context_mouse(&mut self, message: u32, x: f64, y: f64) -> Result<()> {
-        let (now, reduced) = (
-            super::elapsed_ms(self.input.epoch),
-            self.input.model.reduced,
-        );
+        let now = super::elapsed_ms(self.input.epoch);
+        let reduced = self.input.model.reduced;
         let Some(menu) = &mut self.input.model.context_menu else {
             return Ok(());
         };

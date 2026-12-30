@@ -39,35 +39,15 @@ impl PointerEvent<'_> {
 
     fn wheel_input(&self, host: &mut Preview) -> Option<bool> {
         let Self { msg, now, .. } = *self;
-        if host.view.target() == NotchView::Notes && !host.view.running() {
-            let point = host
-                .surface
-                .wheel_point((host.hwnd, &mut host.view), msg.lParam, now);
-            if point.1 >= 32.0
-                && let Some(page) = host.surface.renderer.notes_page()
-            {
-                page.wheel(&mut host.view.notes, (point, wheel_delta(msg.wParam)), now);
-                return Some(true);
-            }
+        if self.scroll_notes(host) {
+            return Some(true);
         }
         let cursor = unpack(msg.lParam.cast_unsigned());
         let point = (
             f64::from(cursor.x - host.placement.center.x) / host.surface.scale,
             f64::from(cursor.y - host.placement.center.y) / host.surface.scale,
         );
-        let owner = if host.clipboard.active {
-            let local = host
-                .surface
-                .wheel_point((host.hwnd, &mut host.view), msg.lParam, now);
-            match host.surface.tray_hit(local) {
-                crate::tray::Hit::Search | crate::tray::Hit::Clear => WheelScrollOwner::TraySearch,
-                _ => WheelScrollOwner::TrayContent,
-            }
-        } else if host.workers.mixer.active() {
-            WheelScrollOwner::Mixer
-        } else {
-            WheelScrollOwner::None
-        };
+        let owner = self.wheel_owner(host);
         let delta = wheel_delta(msg.wParam);
         let allow_page_flip = allow_wheel_page_flip(&host.view, point, owner, (delta, now));
         let (result, flipped) = route_wheel_input(
@@ -86,6 +66,39 @@ impl PointerEvent<'_> {
             );
         }
         result
+    }
+
+    fn scroll_notes(&self, host: &mut Preview) -> bool {
+        let Self { msg, now, .. } = *self;
+        if host.view.target() == NotchView::Notes && !host.view.running() {
+            let point = host
+                .surface
+                .wheel_point((host.hwnd, &mut host.view), msg.lParam, now);
+            if point.1 >= 32.0
+                && let Some(page) = host.surface.renderer.notes_page()
+            {
+                page.wheel(&mut host.view.notes, (point, wheel_delta(msg.wParam)), now);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn wheel_owner(&self, host: &mut Preview) -> WheelScrollOwner {
+        let Self { msg, now, .. } = *self;
+        if host.clipboard.active {
+            let local = host
+                .surface
+                .wheel_point((host.hwnd, &mut host.view), msg.lParam, now);
+            match host.surface.tray_hit(local) {
+                crate::tray::Hit::Search | crate::tray::Hit::Clear => WheelScrollOwner::TraySearch,
+                _ => WheelScrollOwner::TrayContent,
+            }
+        } else if host.workers.mixer.active() {
+            WheelScrollOwner::Mixer
+        } else {
+            WheelScrollOwner::None
+        }
     }
 
     fn show_hidden_settings(&self, host: &Preview) -> bool {
@@ -171,6 +184,11 @@ impl PointerEvent<'_> {
         {
             return Ok(PointerResult::Handled(changed));
         }
+        self.dispatch_hover(host)
+    }
+
+    fn dispatch_hover(&self, host: &mut Preview) -> Result<PointerResult> {
+        let Self { msg, now, .. } = *self;
         let mut hover = self.interactive_hover(host);
         if self.status_pointer(host)? {
             return Ok(PointerResult::Handled(true));
@@ -250,7 +268,7 @@ impl PointerEvent<'_> {
     }
 
     fn press(&self, host: &mut Preview) -> Result<()> {
-        let Self { msg, now, ticks } = *self;
+        let Self { msg, now, .. } = *self;
         let point = host.surface.page_point(&mut host.view, msg.lParam, now);
         let second_tap_eligible = host.gesture_input().can_capture_second_tap(now);
         let second_tap = second_tap_eligible && !self.hits_second_tap_control(host, point);
@@ -268,6 +286,11 @@ impl PointerEvent<'_> {
         {
             return Ok(());
         }
+        self.press_view(host, point)
+    }
+
+    fn press_view(&self, host: &mut Preview, point: (f64, f64)) -> Result<()> {
+        let Self { msg, now, ticks } = *self;
         let before = host.view.target();
         if host.panels.inspector_drag()
             || host.view.press_with_lock(
@@ -349,7 +372,7 @@ impl PointerEvent<'_> {
     }
 
     fn interactive_hover(&self, host: &mut Preview) -> bool {
-        let Self { msg, now, .. } = *self;
+        let msg = self.msg;
         if !matches!(msg.message, WM_MOUSEMOVE | WM_MOUSELEAVE) {
             return false;
         }
@@ -357,6 +380,11 @@ impl PointerEvent<'_> {
             host.thumb_hover.cancel_enter();
             return false;
         }
+        self.update_interactive_hover(host)
+    }
+
+    fn update_interactive_hover(&self, host: &mut Preview) -> bool {
+        let Self { msg, now, .. } = *self;
         let over = msg.message == WM_MOUSEMOVE;
         let frame = host.view.frame(now);
         let point = over.then(|| {

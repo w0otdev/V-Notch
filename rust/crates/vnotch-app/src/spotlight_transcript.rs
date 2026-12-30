@@ -97,17 +97,7 @@ impl SpotlightMouse<'_> {
                 if hit.is_none() {
                     self.pointer_input().transcript_mouse(msg.message, (x, y));
                 } else {
-                    self.input.model.transcript_sel = None;
-                    if let Some(index) = hit {
-                        self.input.model.index = index;
-                    }
-                    self.input.model.chat_press = hit.and_then(|index| {
-                        Some((index, self.input.chat.ai.buttons.get(index)?.clone()))
-                    });
-                    if self.input.model.chat_press.is_some() {
-                        // SAFETY: The event runs on the UI thread that owns this live capture window.
-                        unsafe { SetCapture(self.input.shell.host.hwnd) };
-                    }
+                    self.begin_chat_press(hit);
                 }
             }
             WM_LBUTTONUP => self.finish_chat_press(hit, now)?,
@@ -115,6 +105,19 @@ impl SpotlightMouse<'_> {
         }
         self.input.model.sync_chat_motion(now);
         Ok(())
+    }
+
+    fn begin_chat_press(&mut self, hit: Option<usize>) {
+        self.input.model.transcript_sel = None;
+        if let Some(index) = hit {
+            self.input.model.index = index;
+        }
+        self.input.model.chat_press =
+            hit.and_then(|index| Some((index, self.input.chat.ai.buttons.get(index)?.clone())));
+        if self.input.model.chat_press.is_some() {
+            // SAFETY: The event runs on the UI thread that owns this live capture window.
+            unsafe { SetCapture(self.input.shell.host.hwnd) };
+        }
     }
 
     pub(super) fn provider_mouse(&mut self, message: u32, x: f64, y: f64) -> Result<()> {

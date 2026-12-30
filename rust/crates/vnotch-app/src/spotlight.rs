@@ -363,14 +363,7 @@ impl Spotlight {
         committed: bool,
     ) -> Result<()> {
         if committed {
-            self.session()
-                .conversation()
-                .keyboard_focus()
-                .close_providers();
-            if self.chat.ai.configure(&self.committed_settings, settings)? {
-                self.session().conversation().reset_ai_chat();
-            }
-            self.committed_settings = settings.clone();
+            self.commit_chat_settings(settings)?;
         }
         self.scene.frame.animation_fps = super::frame_clock::dialog_fps(settings, None);
         self.settings = settings.clone();
@@ -400,6 +393,18 @@ impl Spotlight {
             self.session().search_session().query()?;
             self.session().draw()?;
         }
+        Ok(())
+    }
+
+    fn commit_chat_settings(&mut self, settings: &NotchSettings) -> Result<()> {
+        self.session()
+            .conversation()
+            .keyboard_focus()
+            .close_providers();
+        if self.chat.ai.configure(&self.committed_settings, settings)? {
+            self.session().conversation().reset_ai_chat();
+        }
+        self.committed_settings = settings.clone();
         Ok(())
     }
 
@@ -493,13 +498,7 @@ impl WindowSession<'_> {
             COMPOSITION => self.search_session().composition()?,
             INPUT | WM_KEYUP | WM_KEYDOWN if self.shell.host.composing() => return Ok(Some(false)),
             WM_KEYDOWN => {
-                if self.shell.host.read().0 != self.scene.model.search.query {
-                    self.search_session().query()?;
-                }
-                let mut keys = self.keyboard();
-                let handled = keys.key(u16::try_from(msg.wParam)?, msg.lParam & (1 << 30) != 0)?;
-                let command = keys.command;
-                self.apply_command(command)?;
+                let handled = self.editor_keydown(msg)?;
                 if !handled {
                     return Ok(Some(false));
                 }
@@ -525,6 +524,17 @@ impl WindowSession<'_> {
             _ => return Ok(Some(false)),
         }
         Ok(None)
+    }
+
+    fn editor_keydown(&mut self, msg: &MSG) -> Result<bool> {
+        if self.shell.host.read().0 != self.scene.model.search.query {
+            self.search_session().query()?;
+        }
+        let mut keys = self.keyboard();
+        let handled = keys.key(u16::try_from(msg.wParam)?, msg.lParam & (1 << 30) != 0)?;
+        let command = keys.command;
+        self.apply_command(command)?;
+        Ok(handled)
     }
 
     fn dispatch(&mut self, msg: &MSG) -> Result<Option<bool>> {

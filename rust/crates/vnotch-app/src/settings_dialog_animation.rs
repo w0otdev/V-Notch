@@ -261,35 +261,38 @@ impl DialogPaint<'_> {
             || self.input.ui.surface.renderer.controls_moving()
             || self.input.ui.surface.renderer.closing_dropdown_moving()
         {
-return self.present_active_page(elapsed,(scrolled,prompt_moving,scaling));
+            return self.present_active_page(elapsed, (scrolled, prompt_moving, scaling));
         }
         self.present_animations(elapsed)
     }
 
-    fn present_active_page(&mut self,elapsed:f64,(scrolled,prompt_moving,scaling):(bool,bool,bool))->Result<()> {
-                let scroll_only = scrolled
-                    && !prompt_moving
-                    && !scaling
-                    && self
-                        .input
-                        .ui
-                        .surface
-                        .renderer
-                        .content_scroll_only(self.input.editor);
-                self.input
-                    .ui
-                    .surface
-                    .renderer
-                    .advance_page(self.input.editor, elapsed)?;
-                if let Some((list, slot)) = self.input.ui.keyboard.priority_focus {
-                    self.input.editor.input.keyboard_focus =
-                        self.input.ui.surface.renderer.priority_row(list, slot);
-                }
-                if scroll_only {
-                    return self.input.ui.surface.present_content(self.input.hwnd);
-                }
-                self.input.ui.surface.present_full(self.input.hwnd, false)
-    
+    fn present_active_page(
+        &mut self,
+        elapsed: f64,
+        (scrolled, prompt_moving, scaling): (bool, bool, bool),
+    ) -> Result<()> {
+        let scroll_only = scrolled
+            && !prompt_moving
+            && !scaling
+            && self
+                .input
+                .ui
+                .surface
+                .renderer
+                .content_scroll_only(self.input.editor);
+        self.input
+            .ui
+            .surface
+            .renderer
+            .advance_page(self.input.editor, elapsed)?;
+        if let Some((list, slot)) = self.input.ui.keyboard.priority_focus {
+            self.input.editor.input.keyboard_focus =
+                self.input.ui.surface.renderer.priority_row(list, slot);
+        }
+        if scroll_only {
+            return self.input.ui.surface.present_content(self.input.hwnd);
+        }
+        self.input.ui.surface.present_full(self.input.hwnd, false)
     }
 
     pub(super) fn animate_navigation(&mut self, now: f64) -> Result<()> {

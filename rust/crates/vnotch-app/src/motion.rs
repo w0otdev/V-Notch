@@ -151,7 +151,7 @@ impl MainView {
         let prev_bounds = self.shell.live_compact_bounds(&self.compact, self.last_now);
         let prev_media_w = self.shell.live_media_width(prev_widget, self.last_now);
         self.shell.prev_compact_bounds = prev_bounds;
-self.apply_widget_settings(settings);
+        self.apply_widget_settings(settings);
         let timing = (self.last_now, self.reduced());
         let page = self.pages.state();
         effects::sync_live_settings(
@@ -180,23 +180,22 @@ self.apply_widget_settings(settings);
         }
     }
 
-    fn apply_widget_settings(&mut self,settings:&NotchSettings) {
-            if settings.expanded_widget != self.settings.expanded_widget {
-                self.widget_motion = crate::widgets::WidgetMotion::default();
-            }
-            if settings.camera_device_id != self.settings.camera_device_id || settings.hide_camera {
-                self.camera.reset();
-            }
-            self.island = settings.enable_dynamic_island_mode;
-            self.settings = settings.clone_clean();
-            self.mixer.configure(&self.settings);
-            self.compact.widget = !settings.expanded_widget.eq_ignore_ascii_case("none");
-            let active = (self.target(), self.reduced());
-            self.tabs
-                .sync_settings(&mut self.navigation, settings, active);
-            (self.compact.width, self.compact.height, self.compact.radius) =
-                Frame::initial_bounds(self.island, settings);
-    
+    fn apply_widget_settings(&mut self, settings: &NotchSettings) {
+        if settings.expanded_widget != self.settings.expanded_widget {
+            self.widget_motion = crate::widgets::WidgetMotion::default();
+        }
+        if settings.camera_device_id != self.settings.camera_device_id || settings.hide_camera {
+            self.camera.reset();
+        }
+        self.island = settings.enable_dynamic_island_mode;
+        self.settings = settings.clone_clean();
+        self.mixer.configure(&self.settings);
+        self.compact.widget = !settings.expanded_widget.eq_ignore_ascii_case("none");
+        let active = (self.target(), self.reduced());
+        self.tabs
+            .sync_settings(&mut self.navigation, settings, active);
+        (self.compact.width, self.compact.height, self.compact.radius) =
+            Frame::initial_bounds(self.island, settings);
     }
 
     pub fn sync_usage(&mut self, probe: bool, hwnd: isize) {
@@ -426,36 +425,40 @@ self.apply_widget_settings(settings);
         if self.running() {
             return Ok(false);
         }
-self.press_page(&frame,(x,y),(now,ticks,locked,double_click))
+        self.press_page(&frame, (x, y), (now, ticks, locked, double_click))
     }
 
-    fn press_page(&mut self,frame:&Frame,(x,y):(f64,f64),(now,ticks,locked,double_click):(f64,i64,bool,bool))->Result<bool,VnCoreError> {
-            match input::page_press(
-                self.target(),
-                frame,
-                (x, y),
-                (
-                    || {
-                        !self.playback.lyrics.active()
-                            && matches!(
-                                self.visible_widget(),
-                                "clock" | "wordclock" | "digitalclock"
-                            )
-                    },
-                    self.settings.allow_notch_dragging,
-                ),
-            ) {
-                PagePress::OpenTimer => self.navigate(NotchView::Timer, now),
-                PagePress::Timer(control) => {
-                    self.timer
-                        .pointer_down(control, (now, ticks), self.reduced())?;
-                }
-                PagePress::Drag => return Ok(true),
-                PagePress::Background => self.background_click(now, (locked, double_click)),
-                PagePress::Consumed => return Ok(false),
+    fn press_page(
+        &mut self,
+        frame: &Frame,
+        (x, y): (f64, f64),
+        (now, ticks, locked, double_click): (f64, i64, bool, bool),
+    ) -> Result<bool, VnCoreError> {
+        match input::page_press(
+            self.target(),
+            frame,
+            (x, y),
+            (
+                || {
+                    !self.playback.lyrics.active()
+                        && matches!(
+                            self.visible_widget(),
+                            "clock" | "wordclock" | "digitalclock"
+                        )
+                },
+                self.settings.allow_notch_dragging,
+            ),
+        ) {
+            PagePress::OpenTimer => self.navigate(NotchView::Timer, now),
+            PagePress::Timer(control) => {
+                self.timer
+                    .pointer_down(control, (now, ticks), self.reduced())?;
             }
-            Ok(false)
-    
+            PagePress::Drag => return Ok(true),
+            PagePress::Background => self.background_click(now, (locked, double_click)),
+            PagePress::Consumed => return Ok(false),
+        }
+        Ok(false)
     }
 
     pub fn background_click(&mut self, now: f64, (locked, double_click): (bool, bool)) {
@@ -586,7 +589,7 @@ self.press_page(&frame,(x,y),(now,ticks,locked,double_click))
         self.cover.finish_if_due(&mut self.playback.artwork, now);
         self.widget_motion.sample(now);
         let mut frame = page::transition(self, now);
-self.sample_content(&mut frame,now,reduced);
+        self.sample_content(&mut frame, now, reduced);
         if self.completing() {
             frame.apply_completion_hover(self.completion_actions.hover_amount(now));
         } else {
@@ -605,36 +608,35 @@ self.sample_content(&mut frame,now,reduced);
         frame::finish_frame(self, frame, now)
     }
 
-    fn sample_content(&mut self,frame:&mut Frame,now:f64,reduced:bool) {
-            if self.notes.leaving && frame.notes_alpha <= 0.0 {
-                self.notes.leave(now);
-            }
-            let page = self.pages.state();
-            self.shell.apply_tweens(frame, now, page);
-            let usage_height = (!page.1 && page.0 == NotchView::AiUsage)
-                .then(|| crate::usage_view::expanded_height(self));
-            self.effects.sample_tweens(
-                (frame, (now, reduced)),
-                page,
-                (usage_height, &self.playback),
-            );
-            compact::sample_overlays(self, frame, now);
-            frame::sample_chrome(
-                (frame, now),
-                (&self.navigation, &self.controls, &mut self.update),
-                ((self.network_icon, &self.battery), &self.settings),
-            );
-            self.effects.sample_playback(
-                frame,
-                (now, reduced),
-                (self.pages.running(), &mut self.playback),
-            );
-            frame::sample_widgets(
-                (frame, now),
-                (&self.timer, &self.usage_motion),
-                (&self.system, &mut self.calendar),
-            );
-    
+    fn sample_content(&mut self, frame: &mut Frame, now: f64, reduced: bool) {
+        if self.notes.leaving && frame.notes_alpha <= 0.0 {
+            self.notes.leave(now);
+        }
+        let page = self.pages.state();
+        self.shell.apply_tweens(frame, now, page);
+        let usage_height = (!page.1 && page.0 == NotchView::AiUsage)
+            .then(|| crate::usage_view::expanded_height(self));
+        self.effects.sample_tweens(
+            (frame, (now, reduced)),
+            page,
+            (usage_height, &self.playback),
+        );
+        compact::sample_overlays(self, frame, now);
+        frame::sample_chrome(
+            (frame, now),
+            (&self.navigation, &self.controls, &mut self.update),
+            ((self.network_icon, &self.battery), &self.settings),
+        );
+        self.effects.sample_playback(
+            frame,
+            (now, reduced),
+            (self.pages.running(), &mut self.playback),
+        );
+        frame::sample_widgets(
+            (frame, now),
+            (&self.timer, &self.usage_motion),
+            (&self.system, &mut self.calendar),
+        );
     }
 }
 

@@ -429,6 +429,13 @@ impl SearchReplies<'_> {
             Reply::HistoryCleared(ok) => self.search.launcher().finish_history_clear(ok),
             Reply::Unavailable => self.search.launch.unavailable(self.search.model),
             _ if !self.search.shell.visibility.open || self.search.shell.visibility.closing => {}
+            other => self.reply_to_search(other, now)?,
+        }
+        Ok(())
+    }
+
+    fn reply_to_search(&mut self, response: Reply, now: f64) -> Result<()> {
+        match response {
             Reply::Refresh(g) if g == self.search.model.search.generation => self.search.query()?,
             Reply::Pinned(g, target, pinned) if g == self.search.model.search.generation => {
                 if self.search.model.apply_pin(
@@ -455,6 +462,13 @@ impl SearchReplies<'_> {
                     self.activate(action)?;
                 }
             }
+            other => self.handle_result_reply(other, now),
+        }
+        Ok(())
+    }
+
+    fn handle_result_reply(&mut self, response: Reply, now: f64) {
+        match response {
             Reply::Icon(g, key, image)
                 if g == self.search.model.search.generation
                     && self.search.model.search.rows.iter().any(|row| {
@@ -473,7 +487,6 @@ impl SearchReplies<'_> {
             }
             _ => {}
         }
-        Ok(())
     }
 
     pub(super) fn copy_result(&mut self, item: &Item) {

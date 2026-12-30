@@ -137,11 +137,11 @@ fn present(window: &mut Preview, frame: &Frame, pose: &FramePose, now: f64) -> R
             .ensure_topmost(true, desktop_layer::millis_i64(now));
     }
     window.panels.inspector_frame(frame_elapsed);
-publish_probe_page(window);
+    publish_probe_page(window);
     Ok(())
 }
 
-fn publish_probe_page(window:&Preview) {
+fn publish_probe_page(window: &Preview) {
     if window.probe {
         // SAFETY: Only the public view number is shared. Reserve zero for startup.
         unsafe {
@@ -152,7 +152,6 @@ fn publish_probe_page(window:&Preview) {
             )
         };
     }
-
 }
 
 fn paint_popups(window: &mut Preview, frame: &Frame, now: f64) -> Result<()> {
@@ -206,7 +205,7 @@ pub(super) fn prepare_frame(window: &mut Preview, now: f64) -> Result<Frame> {
 }
 
 fn finish_paint(window: &mut Preview, frame: &Frame, now: f64) -> Result<()> {
-sync_spotlight_bounds(window,frame);
+    sync_spotlight_bounds(window, frame);
     if !window.probe {
         let invisible = window.view.settings.invisible_mode;
         window.panels.tooltip.apply_invisible(invisible);
@@ -241,7 +240,7 @@ sync_spotlight_bounds(window,frame);
     Ok(())
 }
 
-fn sync_spotlight_bounds(window:&mut Preview, frame:&Frame) {
+fn sync_spotlight_bounds(window: &mut Preview, frame: &Frame) {
     if let Some(host) = &mut window.panels.spotlight {
         let island_t = frame
             .island_morph
@@ -252,7 +251,6 @@ fn sync_spotlight_bounds(window:&mut Preview, frame:&Frame) {
             bottom: frame.radius,
         }));
     }
-
 }
 
 fn update_frame(window: &mut Preview, now: f64) -> Result<Frame> {
@@ -283,7 +281,7 @@ pub(super) fn paint(window: &mut Preview, now: f64) -> Result<()> {
     if frame.notification.is_none() {
         window.banner_session().clear_banner();
     }
-let pose=sample_pose(window,&frame,offset,now);
+    let pose = sample_pose(window, &frame, offset, now);
     sync_glass(window, &frame, pose.center, now);
     let blocked = window.panels.notch.returning(now);
     WINDOW_INPUT.with(|input| input.handoff_blocked.set(blocked));
@@ -302,18 +300,13 @@ let pose=sample_pose(window,&frame,offset,now);
     finish_paint(window, &frame, now)
 }
 
-fn sample_pose(window:&Preview,frame:&Frame,offset:f64,now:f64)->FramePose {
-    let resting = FramePose::resting_center(
-        frame,
-        window.placement.center,
-        offset,
-        window.surface.scale,
-    );
-    let pose = FramePose::sample(
+fn sample_pose(window: &mut Preview, frame: &Frame, offset: f64, now: f64) -> FramePose {
+    let resting =
+        FramePose::resting_center(frame, window.placement.center, offset, window.surface.scale);
+    FramePose::sample(
         resting,
         (frame.height, window.surface.scale, window.view.island),
         window.desktop_layer.pose(now),
         window.visibility.pose(now),
-    );
-pose
+    )
 }
