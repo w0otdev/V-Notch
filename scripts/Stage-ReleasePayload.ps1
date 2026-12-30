@@ -119,7 +119,6 @@ foreach ($dllName in $requiredTranslationDlls) {
     }
 }
 
-# 4. ML native runtimes (ONNX Runtime, DirectML, LLamaSharp CPU avx2 + noavx).
 $stageMlScript = Resolve-RepoScript -RepoRoot $Root -ScriptName 'Stage-MlRuntime.ps1'
 & $stageMlScript -Root $Root -OutputDirectory $OutputDirectory -CacheDirectory $CacheDirectory
 

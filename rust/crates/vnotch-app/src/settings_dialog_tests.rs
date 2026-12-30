@@ -30,6 +30,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 #[test]
+fn only_explicit_smart_crop_enable_requests_the_runtime() {
+    use super::actions::enables_smart_crop;
+    let mut data = NotchSettings {
+        enable_smart_crop: false,
+        ..NotchSettings::default()
+    };
+    let toggle = Action::Toggle(|s| &mut s.enable_smart_crop);
+    assert!(enables_smart_crop(toggle, &mut data));
+    assert!(!enables_smart_crop(Action::Reset, &mut data));
+    assert!(!enables_smart_crop(
+        Action::Toggle(|s| &mut s.enable_subject_blur),
+        &mut data
+    ));
+    assert!(!data.enable_smart_crop);
+    data.enable_smart_crop = true;
+    assert!(!enables_smart_crop(toggle, &mut data));
+}
+
+#[test]
 fn display_change_discards_stale_discovery_and_keeps_the_draft() -> Result<()> {
     let mut view = super::super::MainView::new(crate::Layout {
         island: true,

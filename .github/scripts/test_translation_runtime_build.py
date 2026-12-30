@@ -27,6 +27,12 @@ RUNTIME_FILES = (
 
 
 class InstallerRuntimeTests(unittest.TestCase):
+    def test_smart_crop_runtime_is_not_staged(self):
+        script = (ROOT / "scripts/Stage-MlRuntime.ps1").read_text(encoding="utf-8")
+        for name in ("onnxruntime.dll", "DirectML.dll"):
+            self.assertNotIn(f"OutputPath  = '{name}'", script)
+        self.assertIn("LLamaSharp.Backend.Cpu", script)
+
     def test_local_and_artifact_installer_builds_stage_and_verify_translation(self):
         script = (ROOT / "scripts/b.ps1").read_text(encoding="utf-8")
         before_stage, sep, after_stage = script.rpartition("Stage-ReleasePayload.ps1")

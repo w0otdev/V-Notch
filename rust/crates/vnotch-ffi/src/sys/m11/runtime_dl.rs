@@ -20,7 +20,7 @@ use vnotch_core::security::paths::{
     SafeDeleteMode, has_blocked_reparse_point, safe_delete_path, validate_delete_path,
 };
 use vnotch_core::translation::currency::RateWindowInput;
-use vnotch_core::translation::policy::CT2_RUNTIME_ASSETS;
+use vnotch_core::translation::policy::{CT2_RUNTIME_ASSETS, ORT_DIRECTML_ASSETS};
 use vnotch_core::translation::{
     BUILTIN_GGUF_CATALOG, MAX_RUNTIME_NUPKG_BYTES, PromptKind, VULKAN_ASSETS,
     VULKAN_NUPKG_PREFIXES, convert_amount, extract_nupkg_assets, is_allowed_model_download_uri,
@@ -1417,6 +1417,126 @@ fn download_ct2_wheel(part: &Path, active: impl Fn() -> bool) -> Result<(), VnCo
     })
 }
 
+const ONNX_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg";
+const ONNX_ARCHIVE_SHA256: &str =
+    "57E9F11B73437BEF7A309496135D4C1F96B1A8E9DDBA60013FA27BFC1D788681";
+const ONNX_ARCHIVE_SIZE: usize = 12_458_649;
+
+async fn fetch_onnx_archive(mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, VnCoreError> {
+    let client = build_m11_http_client()?;
+    let mut response = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, client.get(ONNX_URL).send())
+        .await
+        .map_err(|_| VnCoreError::Failure("ONNX connection timed out".into()))?
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| VnCoreError::Failure(format!("ONNX download failed: {e}")))?;
+    let mut bytes = Vec::with_capacity(ONNX_ARCHIVE_SIZE);
+    while let Some(chunk) = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, response.chunk())
+        .await
+        .map_err(|_| VnCoreError::Failure("ONNX download timed out".into()))?
+        .map_err(|e| VnCoreError::Failure(format!("ONNX read failed: {e}")))?
+    {
+        if chunk.len() > ONNX_ARCHIVE_SIZE - bytes.len() {
+            return Err(VnCoreError::LimitExceeded(
+                "ONNX package exceeds expected size",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+        progress(bytes.len() as u64, ONNX_ARCHIVE_SIZE as u64);
+    }
+    vnotch_core::translation::policy::verify_sha256_hex(&bytes, ONNX_ARCHIVE_SHA256)?;
+    Ok(bytes)
+}
+
+fn publish_onnx(dir: &Path, bytes: &[u8], active: impl Fn() -> bool) -> Result<(), VnCoreError> {
+    let name = ORT_DIRECTML_ASSETS[0].name;
+    let dst = dir.join(name);
+    let (tmp, file) = open_checked_atomic_tmp(dir, &dst, name)?;
+    let _cleanup = StagedImportCleanup {
+        paths: vec![tmp.clone()],
+    };
+    let mut output = file;
+    output
+        .write_all(bytes)
+        .and_then(|()| output.sync_all())
+        .map_err(|e| VnCoreError::Failure(format!("ONNX write failed: {e}")))?;
+    drop(output);
+    if !active() {
+        return Err(VnCoreError::Translation(TranslationError::Cancelled));
+    }
+    if dst
+        .try_exists()
+        .map_err(|e| VnCoreError::Failure(format!("ONNX path check failed: {e}")))?
+    {
+        return Ok(());
+    }
+    crate::ml::ort_api::check_staged_onnx(&tmp)?;
+    if !active() {
+        return Err(VnCoreError::Translation(TranslationError::Cancelled));
+    }
+    match fs::hard_link(&tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(VnCoreError::Failure(format!("ONNX install failed: {e}"))),
+    }
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn has_onnx_runtime() -> bool {
+    crate::ml::current_module_dir().is_some_and(|dir| {
+        let name = ORT_DIRECTML_ASSETS[0].name;
+        dir.join(name).is_file() || dir.join("runtimes/win-x64/native").join(name).is_file()
+    })
+}
+
+#[doc(hidden)]
+pub fn download_onnx(
+    allowed: bool,
+    active: impl Fn() -> bool,
+    progress: impl FnMut(u64, u64),
+) -> Result<(), VnCoreError> {
+    if !allowed {
+        return Err(VnCoreError::Unauthorized(
+            "settings.enableSmartCrop.blocked",
+        ));
+    }
+    if !active() {
+        return Err(VnCoreError::Translation(TranslationError::Cancelled));
+    }
+    let dir = crate::ml::current_module_dir()
+        .ok_or_else(|| crate::ml::runtime_missing("module folder unknown"))?;
+    let asset = &ORT_DIRECTML_ASSETS[0];
+    let archive = crate::sys::runtime::shared_tokio_runtime()?.block_on(async {
+        let task = fetch_onnx_archive(progress);
+        tokio::pin!(task);
+        loop {
+            if !active() {
+                return Err(VnCoreError::Translation(TranslationError::Cancelled));
+            }
+            tokio::select! {
+                result = &mut task => return result,
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    })?;
+    let assets = extract_nupkg_assets(
+        std::io::Cursor::new(archive),
+        &["runtimes/win-x64/native/"],
+        std::slice::from_ref(asset),
+        17_328_152,
+    )?;
+    let bytes = assets
+        .get(asset.name)
+        .ok_or(VnCoreError::InvalidArg("missing ONNX DLL"))?;
+    if !active() {
+        return Err(VnCoreError::Translation(TranslationError::Cancelled));
+    }
+    if !has_onnx_runtime() {
+        publish_onnx(&dir, bytes, active)?;
+    }
+    crate::ml::ort_api::OrtRuntimeArc::acquire(Some(&dir)).map(drop)
+}
+
 fn install_ct2_assets(
     dir: &Path,
     part: &Path,
@@ -1500,6 +1620,36 @@ pub async fn download_and_extract_runtime_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_crop_install_preserves_an_existing_dll() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("vnotch-onnx-{}", csprng_hex_8()?));
+        fs::create_dir(&dir)?;
+        let path = dir.join("onnxruntime.dll");
+        fs::write(&path, b"existing")?;
+        publish_onnx(&dir, b"replacement", || true)?;
+        assert_eq!(fs::read(&path)?, b"existing");
+        fs::remove_file(&path)?;
+        assert!(publish_onnx(&dir, b"cancelled", || false).is_err());
+        assert!(!path.exists());
+        fs::remove_dir(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn smart_crop_download_requires_network_permission_and_an_active_request() {
+        for (allowed, active) in [(false, true), (true, false)] {
+            let result = download_onnx(allowed, || active, |_, _| unreachable!());
+            if allowed {
+                assert!(matches!(
+                    result,
+                    Err(VnCoreError::Translation(TranslationError::Cancelled))
+                ));
+            } else {
+                assert!(matches!(result, Err(VnCoreError::Unauthorized(_))));
+            }
+        }
+    }
 
     #[test]
     fn missing_lite_runtime_respects_offline_mode_and_cancellation() {

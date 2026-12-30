@@ -87,7 +87,52 @@ impl KeyboardState {
     }
 }
 
+pub(super) fn enables_smart_crop(action: Action, data: &mut NotchSettings) -> bool {
+    let Action::Toggle(field) = action else {
+        return false;
+    };
+    if data.enable_smart_crop {
+        return false;
+    }
+    let selected = &raw const *field(data);
+    std::ptr::eq(selected, &raw const data.enable_smart_crop)
+}
+
 impl PageActions<'_> {
+    fn prepare_smart_crop(&self) -> bool {
+        use super::super::dialogs_win32;
+        use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
+
+        let renderer = &self.input.ui.surface.renderer;
+        let loc = &renderer.locale;
+        let editor = &self.input.editor;
+        let allowed =
+            !editor.data.enable_local_only_mode && !editor.baseline().enable_local_only_mode;
+        let key = if allowed {
+            match dialogs_win32::smart_crop_download(
+                self.input.hwnd,
+                loc,
+                renderer.reduced_motion,
+                allowed,
+            ) {
+                Ok(enabled) => return enabled,
+                Err(error) => {
+                    crate::media::report(format_args!("Smart Crop runtime: {error}"));
+                    "settings.enableSmartCrop.failed"
+                }
+            }
+        } else {
+            "settings.enableSmartCrop.blocked"
+        };
+        dialogs_win32::message(
+            self.input.hwnd,
+            &loc.get("settings.enableSmartCrop"),
+            &loc.get(key),
+            MB_ICONERROR,
+        );
+        false
+    }
+
     pub(super) fn activate(
         &mut self,
         point: (f64, f64),
@@ -373,6 +418,13 @@ impl PageActions<'_> {
                 unsafe { SetCapture(self.input.hwnd) };
             }
             _ => {}
+        }
+        if !self.input.probe
+            && enables_smart_crop(action, &mut self.input.editor.data)
+            && !vnotch_rust::sys::m11::runtime_dl::has_onnx_runtime()
+            && !self.prepare_smart_crop()
+        {
+            return Ok(Effect::Paint);
         }
         let changed = self.apply_edit(action, (point, rect), store)?;
         if changed {

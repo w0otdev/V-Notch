@@ -15,11 +15,28 @@ use vnotch_rust::sys::m03::{
     Win32Clock, Win32CrossProcessLock, Win32FileReplacer, Win32SecretProtector,
 };
 use vnotch_rust::sys::m04::process_startup::PreviewStartup;
+use vnotch_rust::sys::m11::runtime_dl::has_onnx_runtime;
 use vnotch_rust::{clear_cache, notice_op};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_onnx_only_disables_smart_crop() {
+        let mut data = NotchSettings {
+            enable_local_only_mode: true,
+            enable_smart_crop: true,
+            enable_subject_blur: true,
+            ..NotchSettings::default()
+        };
+        let mut expected = data.clone_clean();
+        expected.enable_smart_crop = false;
+        constrain_smart_crop(&mut data, || false);
+        assert!(data.value_equals(&expected));
+        constrain_smart_crop(&mut data, || true);
+        assert!(data.value_equals(&expected));
+    }
 
     #[test]
     fn maintenance_only_clears_requested_preview_files() -> Result<()> {
@@ -836,6 +853,12 @@ fn save_settings(
     result
 }
 
+pub(crate) fn constrain_smart_crop(data: &mut NotchSettings, available: impl FnOnce() -> bool) {
+    if data.enable_smart_crop && !available() {
+        data.enable_smart_crop = false;
+    }
+}
+
 fn transfer_settings(
     store: &mut SettingsStoreCore,
     kind: Transfer,
@@ -858,8 +881,9 @@ fn transfer_settings(
             let json = settings_transfer::read(path)
                 .map_err(|e| VnCoreError::Failure(format!("Settings import: {e:?}")))?
                 .ok_or(VnCoreError::InvalidArg("Missing settings file"))?;
-            let (imported, restart) =
+            let (mut imported, restart) =
                 import_settings_from_string(&json, Some(data), ctx.protector)?;
+            constrain_smart_crop(&mut imported, has_onnx_runtime);
             save_settings(store, &imported)?;
             Ok(Some((Box::new(imported), restart)))
         }
@@ -1023,7 +1047,7 @@ fn apply_preset(
             recommended,
         })));
     };
-    let state = if id == PERF_SELECTION_BACKUP {
+    let mut state = if id == PERF_SELECTION_BACKUP {
         session.prepare_rollback(data, ctx.protector)
     } else {
         let params = PresetSelectParams {
@@ -1035,8 +1059,13 @@ fn apply_preset(
     };
     let applied = state
         .snapshot
-        .as_ref()
+        .as_mut()
         .ok_or(VnCoreError::InvalidArg("Missing preset backup"))?;
+    constrain_smart_crop(applied, has_onnx_runtime);
+    if id != PERF_SELECTION_BACKUP {
+        state.active_selection =
+            vnotch_core::perf::match_preset(vnotch_core::settings::to_perf_preset_state(applied));
+    }
     save_settings(store, applied)?;
     let session = store.preset_session_mut();
     if id == PERF_SELECTION_BACKUP {
@@ -1204,7 +1233,9 @@ impl Preferences {
         {
             super::media::report(format_args!("Importing WPF preferences: {error}"));
         }
-        Self::open_at(&path)
+        let (preferences, mut settings) = Self::open_at(&path)?;
+        constrain_smart_crop(&mut settings, has_onnx_runtime);
+        Ok((preferences, settings))
     }
 
     fn read_startup(settings: &mut NotchSettings) {

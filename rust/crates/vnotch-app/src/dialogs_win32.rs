@@ -975,6 +975,92 @@ fn cancel_progress(message: u32, key: usize) -> bool {
     matches!(message, CLOSE | WM_CLOSE) || message == WM_KEYDOWN && key == 27
 }
 
+pub(super) fn smart_crop_download(
+    owner: HWND,
+    loc: &LocaleService,
+    reduced: bool,
+    allowed: bool,
+) -> Result<bool> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::time::Duration;
+
+    let title = loc.get("settings.enableSmartCrop");
+    let label = loc.get("settings.enableSmartCrop.downloading");
+    let mut popup = Popup::new(owner, &title, PopupKind::Confirmation)?;
+    let mut view = ProgressView::with_title(popup.dpi, &title)?;
+    let mut clock = FrameClock::new()?;
+    let started = Instant::now();
+    clock.schedule(
+        started,
+        Duration::from_millis(u64::from(current_progress_timer_ms())),
+    );
+    view.draw_progress(&label, (None, None), (0.0, reduced))?;
+    popup.present(&view.image, false)?;
+    popup.announce(&label);
+    let active = Arc::new(AtomicBool::new(true));
+    let percent = Arc::new(AtomicU8::new(0));
+    let running = Arc::clone(&active);
+    let progress = Arc::clone(&percent);
+    let (sender, receiver) = crossbeam_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("smart-crop-download".into())
+        .spawn(move || {
+            let result = vnotch_rust::sys::m11::runtime_dl::download_onnx(
+                allowed,
+                || running.load(Ordering::Acquire),
+                |done, total| {
+                    let value = done
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or_default()
+                        .min(99);
+                    progress.store(u8::try_from(value).unwrap_or_default(), Ordering::Release);
+                },
+            );
+            let _ = sender.send(result);
+        })?;
+    let result = (|| -> Result<bool> {
+        while let Some(msg) = popup.next(&mut clock)? {
+            if cancel_progress(msg.message, msg.wParam) {
+                return Ok(false);
+            }
+            match msg.message {
+                WM_LBUTTONDOWN => popup.drag(),
+                REPOSITION => view = ProgressView::with_title(popup.dpi(), &title)?,
+                WM_TIMER => {}
+                _ => continue,
+            }
+            let complete = match receiver.try_recv() {
+                Ok(result) => {
+                    result?;
+                    true
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => false,
+                Err(error) => return Err(error.into()),
+            };
+            let value = if complete {
+                100
+            } else {
+                percent.load(Ordering::Acquire)
+            };
+            let amount = (value > 0).then(|| f64::from(value));
+            view.draw_progress(
+                &label,
+                (amount, amount),
+                (started.elapsed().as_secs_f64(), reduced),
+            )?;
+            popup.present(&view.image, false)?;
+            if complete {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
+    active.store(false, Ordering::Release);
+    result
+}
+
 impl ProgressWindow {
     pub fn apply_invisible(&mut self, enabled: bool) {
         if self.invisible != enabled {

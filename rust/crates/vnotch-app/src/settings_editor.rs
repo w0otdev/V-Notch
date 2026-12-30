@@ -4468,6 +4468,10 @@ impl Editor {
         self.accounts.clear_color_drafts();
         self.provider = 0;
         normalize::reset_editor_settings(&mut self.data);
+        crate::settings::constrain_smart_crop(
+            &mut self.data,
+            vnotch_rust::sys::m11::runtime_dl::has_onnx_runtime,
+        );
     }
 
     fn edit_control(&mut self, action: Action) -> bool {
