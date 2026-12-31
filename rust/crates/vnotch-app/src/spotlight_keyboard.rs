@@ -118,7 +118,7 @@ impl KeyboardFocus<'_> {
     }
 
     pub(super) fn can_open_menu(&self) -> bool {
-        let (selection_start, selection_end) = self.host.read().1;
+        let (selection_start, selection_end) = self.host.selection();
         let search = &self.model.search;
         selection_start == selection_end
             && selection_end >= search.query.encode_utf16().count()
@@ -253,7 +253,7 @@ impl SpotlightKeys<'_> {
             }
             VK_A if ctrl && !shift && in_input => {
                 self.input.shell.host.select_all();
-                self.input.model.selection = self.input.shell.host.read().1;
+                self.input.model.selection = self.input.shell.host.selection();
             }
             _ => return Ok(!in_input),
         }

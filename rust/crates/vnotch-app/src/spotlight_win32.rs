@@ -343,23 +343,27 @@ impl Host {
         }
     }
     pub fn read(&self) -> (String, (usize, usize)) {
-        // SAFETY: The edit is UI-thread bound. Buffers are live until each SendMessage returns.
-        unsafe {
+        // SAFETY: The edit is UI-thread bound and the buffer includes the trailing NUL.
+        let text = unsafe {
             let size = GetWindowTextLengthW(self.edit) + 1;
             let mut buf = vec![0; size.unsigned_abs() as usize];
             let n = GetWindowTextW(self.edit, buf.as_mut_ptr(), size);
-            let (mut start, mut end) = (0u32, 0u32);
+            String::from_utf16_lossy(&buf[..n.unsigned_abs() as usize])
+        };
+        (text, self.selection())
+    }
+    pub fn selection(&self) -> (usize, usize) {
+        let (mut start, mut end) = (0u32, 0u32);
+        // SAFETY: Both indices stay writable until the synchronous edit message returns.
+        unsafe {
             SendMessageW(
                 self.edit,
                 EM_GETSEL,
                 &raw mut start as usize,
                 &raw mut end as isize,
             );
-            (
-                String::from_utf16_lossy(&buf[..n.unsigned_abs() as usize]),
-                (start as usize, end as usize),
-            )
         }
+        (start as usize, end as usize)
     }
     pub fn copy_selection(&self) {
         // SAFETY: The editor remains live on the owner thread throughout dispatch.
@@ -626,7 +630,8 @@ mod tests {
         host.set("Tiếng Việt 🦀", true);
         assert_eq!(host.read(), ("Tiếng Việt 🦀".into(), (0, 13)));
         host.select(6, 10);
-        assert_eq!(host.read().1, (6, 10));
+        assert_eq!(host.selection(), (6, 10));
+        assert_eq!(host.read().1, host.selection());
         Ok(())
     }
 

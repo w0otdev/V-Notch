@@ -754,19 +754,21 @@ impl Frame<'_> {
 
     fn header(&mut self) -> Result<f64> {
         let (model, pose) = (self.model, self.pose);
-        let badge = if model.ai {
-            format!("TAB · {}", self.loc.get("spotlight.searchMode"))
-        } else {
-            "TAB · AI".into()
-        };
         let mut right = 720. - 54.;
         let badge_opacity = model.esc_badge.0.value_quad(self.now);
         if badge_opacity > 0.001 {
+            let translated;
+            let badge = if model.ai {
+                translated = format!("TAB · {}", self.loc.get("spotlight.searchMode"));
+                translated.as_str()
+            } else {
+                "TAB · AI"
+            };
             self.surface.target.opacity *= badge_opacity;
             let hover = model.header_hover.value(self.now);
             let press = model.header_press.value(self.now);
             let style = (11., [208, 208, 216], hover, press, model.liquid_glass());
-            right -= draw_badge_state(&mut self.surface, &badge, (right, 33.), style)?;
+            right -= draw_badge_state(&mut self.surface, badge, (right, 33.), style)?;
             self.surface.target.opacity = pose.content;
         }
         self.draw_mode_icon((720. - 30.5, 33.), self.mode_icon_size())?;
@@ -783,11 +785,15 @@ impl Frame<'_> {
         surface.target.clip.right = clip.right.min(pixel_bound(((x + limit) * scale).round()));
         surface.target.clip.left = clip.left.max(pixel_bound(((x + 23.) * scale).round()));
         let (selection_start, selection_end) = model.selection;
-        let start = advance(surface, &search.query, selection_start)?;
+        let label = (!search.query.is_empty())
+            .then(|| surface.font.private_label(&search.query, 20.))
+            .transpose()?;
+        let width = label.as_ref().map_or(0., |label| label.advance / scale);
+        let start = advance(surface, &search.query, selection_start, width)?;
         let end = if selection_start == selection_end {
             start
         } else {
-            advance(surface, &search.query, selection_end)?
+            advance(surface, &search.query, selection_end, width)?
         };
         let offset = (25. + end - limit + 2.).max(0.);
         let left = 27. - offset;
@@ -796,7 +802,7 @@ impl Frame<'_> {
             let (x0, x1) = (start.min(end), start.max(end));
             surface.fill([left + x0, 22., x1 - x0, 24.], 0., [89; 3]);
         }
-        self.query(offset, limit)?;
+        self.query(offset, limit, label)?;
         self.surface.target.clip = clip;
         if focused && selection_start == selection_end {
             self.caret(left + end);
@@ -826,15 +832,14 @@ impl Frame<'_> {
         }
     }
 
-    fn query(&mut self, offset: f64, limit: f64) -> Result<()> {
+    fn query(&mut self, offset: f64, limit: f64, label: Option<crate::text::Label>) -> Result<()> {
+        let Some(mut label) = label else {
+            return self.draw_placeholder(limit);
+        };
         let model = self.model;
         let search = &model.search;
-        if search.query.is_empty() {
-            return self.draw_placeholder(limit);
-        }
         let surface = &mut self.surface;
         let left = 27. - offset;
-        let mut label = surface.font.private_label(&search.query, 20.)?;
         let width = label.advance / surface.target.scale;
         if model.ai
             && !model.reduced
@@ -1110,10 +1115,13 @@ impl Frame<'_> {
     }
 }
 
-fn advance(surface: &mut Canvas<'_>, query: &str, column_index: usize) -> Result<f64> {
+fn advance(surface: &mut Canvas<'_>, query: &str, column_index: usize, width: f64) -> Result<f64> {
     let byte = super::chat_view::utf8_byte_at_utf16(query, column_index);
     if byte == 0 {
         return Ok(0.);
+    }
+    if byte == query.len() {
+        return Ok(width);
     }
     Ok(surface.font.private_label(&query[..byte], 20.)?.advance / surface.target.scale)
 }
@@ -1390,17 +1398,14 @@ impl Frame<'_> {
                 .menu_text(title, (72., title_y, 540.), (15., [230; 3]));
         }
         let mut x = 72.;
-        let chars: Vec<(usize, char)> = title.char_indices().collect();
-        let mut idx = 0;
-        while idx < chars.len() && x < 612. {
-            let start = idx;
-            let matched = mask[idx];
-            while idx < chars.len() && mask[idx] == matched {
-                idx += 1;
+        let mut chars = title.char_indices().zip(mask).peekable();
+        while let Some(((start, _), matched)) = chars.next() {
+            if x >= 612. {
+                break;
             }
-            let b0 = chars[start].0;
-            let b1 = chars.get(idx).map_or(title.len(), |&(b, _)| b);
-            let seg = &title[b0..b1];
+            while chars.next_if(|(_, hit)| *hit == matched).is_some() {}
+            let end = chars.peek().map_or(title.len(), |((byte, _), _)| *byte);
+            let seg = &title[start..end];
             let color = if matched { self.accent } else { [230; 3] };
             let adv = self.surface.font.label(seg, 15.)?.advance / self.surface.target.scale;
             self.surface
@@ -2718,9 +2723,11 @@ mod tests {
             },
             font: &mut view.font,
         };
-        let at_1 = advance(&mut canvas, "a🌱b", 1)?;
-        let at_2 = advance(&mut canvas, "a🌱b", 2)?;
-        let at_3 = advance(&mut canvas, "a🌱b", 3)?;
+        let width = canvas.font.private_label("a🌱b", 20.)?.advance / canvas.target.scale;
+        let at_1 = advance(&mut canvas, "a🌱b", 1, width)?;
+        let at_2 = advance(&mut canvas, "a🌱b", 2, width)?;
+        let at_3 = advance(&mut canvas, "a🌱b", 3, width)?;
+        assert!((advance(&mut canvas, "a🌱b", 4, width)? - width).abs() < f64::EPSILON);
         assert!((at_1 - at_2).abs() < f64::EPSILON);
         assert!(at_3 > at_1);
         Ok(())

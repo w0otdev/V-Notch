@@ -35,7 +35,7 @@ const FILE_QUERY_CACHE_TTL: Duration = Duration::from_secs(2);
 use crate::events::EventQueue;
 use crate::sys::m03::{Win32Clock, Win32FileReplacer};
 
-use super::dir_walk::{LocalWalkRequest, execute_local_walk};
+use super::dir_walk::{LocalWalkRequest, WalkCache, execute_cached_walk, shared_dir_cache};
 use super::events::SpotlightEvent;
 use super::everything_ipc::EverythingIpcClient;
 use super::shared_tokio_runtime;
@@ -209,6 +209,7 @@ pub struct SpotlightSearchEngine {
     everything: Arc<EverythingIpcClient>,
     wsearch: Arc<WSearchClient>,
     app_index: RwLock<Option<Arc<AppSearchIndex>>>,
+    walk_cache: Arc<WalkCache>,
     file_cache: Mutex<FileQueryCache>,
     state: RwLock<EngineState>,
     generation: AtomicU64,
@@ -234,6 +235,7 @@ impl SpotlightSearchEngine {
             everything,
             wsearch: Arc::new(WSearchClient::default()),
             app_index: RwLock::new(None),
+            walk_cache: shared_dir_cache(),
             file_cache: Mutex::new(FileQueryCache::default()),
             state: RwLock::new(state),
             generation: AtomicU64::new(0),
@@ -554,7 +556,7 @@ impl SpotlightSearchEngine {
         collect_file_provider_results(
             everything,
             self.query_windows_files(params, hidden_roots),
-            run_local_walk_fallback(query, hidden_roots, params.cap, &params.cancel_flag),
+            run_local_walk_fallback(params, hidden_roots, &self.walk_cache),
             |items| self.emit_partial_files(params, items),
         )
         .await
@@ -699,25 +701,25 @@ where
 }
 
 async fn run_local_walk_fallback(
-    query: &str,
+    params: &DeferredParams,
     hidden_roots: &[String],
-    cap: usize,
-    cancelled: &Arc<AtomicBool>,
+    cache: &Arc<WalkCache>,
 ) -> Vec<SpotlightSearchItem> {
     // Only disk traversal is debounced; indexed providers can answer immediately.
     tokio::time::sleep(Duration::from_millis(LOCAL_WALK_DEFER_DELAY_MS)).await;
-    if cancelled.load(Ordering::Acquire) {
+    if params.cancel_flag.load(Ordering::Acquire) {
         return Vec::new();
     }
     let local_req = LocalWalkRequest {
-        query: query.to_owned(),
+        query: params.raw_query.clone(),
         roots: Vec::new(),
         hidden_roots: hidden_roots.to_vec(),
-        limit: cap.saturating_mul(2).max(20),
+        limit: params.cap.saturating_mul(2).max(20),
         budget_ms: 1500,
     };
-    let walk_cancel = Arc::clone(cancelled);
-    tokio::task::spawn_blocking(move || execute_local_walk(&local_req, &walk_cancel))
+    let walk_cancel = Arc::clone(&params.cancel_flag);
+    let cache = Arc::clone(cache);
+    tokio::task::spawn_blocking(move || execute_cached_walk(&local_req, &walk_cancel, &cache))
         .await
         .map_or_else(|_| Vec::new(), |o| o.items)
 }

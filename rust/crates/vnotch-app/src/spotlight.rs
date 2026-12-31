@@ -596,7 +596,7 @@ impl WindowSession<'_> {
             return Ok(handled);
         }
         if self.shell.visibility.open && !self.shell.visibility.closing && msg.message != WM_TIMER {
-            let selection = self.shell.host.read().1;
+            let selection = self.shell.host.selection();
             if self.scene.model.selection != selection {
                 self.scene.model.blink_at = now;
                 self.scene.model.selection = selection;

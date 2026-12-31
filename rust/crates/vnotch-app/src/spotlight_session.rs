@@ -191,7 +191,7 @@ impl WindowSession<'_> {
             &value
         };
         self.shell.host.set(text, !text.is_empty());
-        self.scene.model.selection = self.shell.host.read().1;
+        self.scene.model.selection = self.shell.host.selection();
         let notch_pose = self.scene.frame.pose();
         if self.scene.frame.notch.is_some() && notch_pose.is_none() {
             self.scene.pointer.flags |= UI_DIFF_MON;

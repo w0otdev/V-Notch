@@ -36,7 +36,7 @@ impl PointerInput<'_> {
             }
         }
         self.host.select(self.pointer.drag.unwrap_or(i), i);
-        self.model.selection = self.host.read().1;
+        self.model.selection = self.host.selection();
         Ok(())
     }
 
