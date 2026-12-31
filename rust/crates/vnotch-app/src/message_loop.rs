@@ -91,10 +91,19 @@ fn coalesce_mouse_move(hwnd: HWND, msg: &mut MSG) {
     }
 }
 
+fn next_message(preview: &mut Preview, msg: &mut MSG) -> Result<bool> {
+    let popup = preview
+        .panels
+        .spotlight
+        .as_ref()
+        .and_then(super::spotlight::Spotlight::frame_deadline);
+    preview.clock.next_with_popup(preview.hwnd, msg, popup)
+}
+
 pub(super) fn pump_messages(preview: &mut Preview) -> Result<()> {
     let start = Instant::now();
     let mut msg = MSG::default();
-    while preview.clock.next(preview.hwnd, &mut msg)? {
+    while next_message(preview, &mut msg)? {
         // SAFETY: The owning thread checks the popup handle before destroying its window.
         if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(preview.hwnd) } == 0 {
             break;

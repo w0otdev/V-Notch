@@ -332,7 +332,9 @@ impl Spotlight {
         let mut host = Host::new(owner)?;
         super::apply_visibility(host.hwnd, settings.invisible_mode);
         host.configure(settings.enable_spotlight.then_some(false))?;
-        Ok(Self::initial(host, profile, settings, reduced))
+        let mut popup = Self::initial(host, profile, settings, reduced);
+        popup.shell.visibility.shared_clock = !owner.is_null();
+        Ok(popup)
     }
     fn now(&self) -> f64 {
         elapsed_ms(self.epoch)

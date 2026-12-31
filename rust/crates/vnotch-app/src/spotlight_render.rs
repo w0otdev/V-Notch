@@ -1,3 +1,4 @@
+use super::super::frame_clock::frame_period;
 use super::FrameUpdate;
 use super::PanelRender;
 use super::glass::GlassState;
@@ -7,6 +8,7 @@ use super::view::Model;
 use super::{Notch, Spotlight, ai};
 use crate::Result;
 use crate::canvas::pixel_bound;
+use std::time::{Duration, Instant};
 
 impl Model {
     fn interaction_moving(&self, now: f64, glass: &GlassState) -> bool {
@@ -134,14 +136,14 @@ impl PanelRender<'_> {
             || m.interaction_moving(now, self.glass)
     }
 
-    pub(super) fn next_timer_period(&self, now: f64) -> Option<u32> {
+    pub(super) fn next_timer_period(&self, now: f64) -> Option<Duration> {
         let m = &*self.model;
         let blink = m.input_focused() && m.selection.0 == m.selection.1;
+        let animation =
+            (self.animating(now) && !m.reduced).then(|| frame_period(self.frame.animation_fps));
+        let agent = (m.agent.is_some() && !m.reduced)
+            .then(|| frame_period(self.frame.animation_fps.min(60)));
         [
-            (self.animating(now) && !m.reduced)
-                .then(|| (1000 / self.frame.animation_fps.max(1)).max(1)),
-            (m.agent.is_some() && !m.reduced)
-                .then(|| (1000 / self.frame.animation_fps.clamp(1, 60)).max(1)),
             (blink && !m.reduced).then_some(65),
             (m.search.searching && now < m.search.grace)
                 .then(|| pixel_bound((m.search.grace - now).ceil())),
@@ -158,6 +160,9 @@ impl PanelRender<'_> {
         ]
         .into_iter()
         .flatten()
+        .map(|ms| Duration::from_millis(u64::from(ms.max(1))))
+        .chain(animation)
+        .chain(agent)
         .min()
     }
 
@@ -218,6 +223,7 @@ impl FrameUpdate<'_> {
         self.scene.model.chat_motion.prune(now);
     }
     fn render_panel(&mut self, now: f64) -> Result<()> {
+        let start = Instant::now();
         if self.scene.model.ai {
             self.sync_ai_panel(now)?;
         }
@@ -228,7 +234,9 @@ impl FrameUpdate<'_> {
         );
         self.presentation().render(now)?;
         let period = self.presentation().next_timer_period(now);
-        self.shell.visibility.schedule(self.shell.host.hwnd, period)
+        self.shell
+            .visibility
+            .schedule(self.shell.host.hwnd, start, period)
     }
 }
 

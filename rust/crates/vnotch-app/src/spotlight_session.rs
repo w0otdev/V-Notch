@@ -1,3 +1,4 @@
+use super::super::frame_clock::next_deadline;
 use super::WindowSession;
 use super::motion::{Motion, Phase};
 use super::pointer::{PointerState, UI_DIFF_MON};
@@ -7,12 +8,15 @@ use super::{Event, Spotlight, chat_view, solid_icons};
 use crate::Result;
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SW_HIDE, SetTimer, ShowWindow};
 
 #[derive(Default)]
 pub(super) struct Session {
     armed_timer_ms: Cell<Option<u32>>,
+    frame: Cell<Option<(Instant, Duration)>>,
+    pub(super) shared_clock: bool,
     pub(super) id: u64,
     pub(super) open: bool,
     pub(super) closing: bool,
@@ -34,6 +38,7 @@ impl Session {
             ShowWindow(host.hwnd, SW_HIDE);
         }
         self.armed_timer_ms.set(None);
+        self.frame.set(None);
         host.set("", false);
         host.restore_previous_foreground();
         self.open = false;
@@ -43,6 +48,7 @@ impl Session {
     fn begin_handoff(&mut self, hwnd: HWND, events: &mut VecDeque<Event>, now: f64) -> bool {
         events.push_back(Event::ReturnHandoff);
         self.handoff = Some(now + 500.);
+        self.frame.set(None);
         // SAFETY: Hide our HWND before returning the notch to its owner.
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
@@ -54,7 +60,30 @@ impl Session {
         true
     }
 
-    pub(super) fn schedule(&self, hwnd: HWND, period: Option<u32>) -> Result<()> {
+    pub(super) fn schedule(
+        &self,
+        hwnd: HWND,
+        start: Instant,
+        period: Option<Duration>,
+    ) -> Result<()> {
+        if let Some(step) = period
+            && self.shared_clock
+            && step <= Duration::from_millis(34)
+        {
+            let due = match self.frame.get() {
+                Some((due, previous)) if previous == step && start < due => due,
+                Some((due, previous)) if previous == step => next_deadline(due, step, start),
+                _ => start + step,
+            };
+            self.frame.set(Some((due, step)));
+            return self.set_timer(hwnd, None);
+        }
+        self.frame.set(None);
+        let millis = period.map(|step| u32::try_from(step.as_millis()).unwrap_or(u32::MAX));
+        self.set_timer(hwnd, millis)
+    }
+
+    fn set_timer(&self, hwnd: HWND, period: Option<u32>) -> Result<()> {
         if self.armed_timer_ms.get() == period {
             return Ok(());
         }
@@ -74,6 +103,11 @@ impl Session {
 }
 
 impl Spotlight {
+    pub(in super::super) fn frame_deadline(&self) -> Option<(HWND, Instant)> {
+        let (due, _) = self.shell.visibility.frame.get()?;
+        Some((self.shell.host.hwnd, due))
+    }
+
     pub fn close(&mut self) -> Result<()> {
         self.session().close()
     }
