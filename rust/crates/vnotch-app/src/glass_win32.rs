@@ -121,6 +121,12 @@ impl GlassSession {
         None
     }
 
+    pub(super) fn refresh_backdrop(&self) {
+        if let Some(worker) = &self.worker {
+            worker.refresh_backdrop();
+        }
+    }
+
     pub(super) fn release_worker(&mut self) {
         self.worker = None;
     }

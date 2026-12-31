@@ -135,6 +135,7 @@ struct State {
     request: Option<Request>,
     latest: Option<(Plate, Instant)>,
     generation: u64,
+    refresh: bool,
     closing: bool,
 }
 
@@ -203,6 +204,14 @@ impl Worker {
         !keep_plate
     }
 
+    pub(crate) fn refresh_backdrop(&self) {
+        let mut state = self.0.state.lock();
+        if state.request.is_some() && !state.refresh {
+            state.refresh = true;
+            self.0.changed.notify_one();
+        }
+    }
+
     pub fn receive(&self) -> Option<(Plate, Instant)> {
         self.0.events.drain_latest()?;
         self.0.state.lock().latest.take()
@@ -237,6 +246,7 @@ fn bgra_bytes_to_opaque_u32(src: &[u8], out: &mut Vec<u32>) {
 #[derive(Default)]
 struct MagnifierCapture {
     source: Option<Arc<MagnifierSource>>,
+    unchanged_since: Option<Instant>,
     ready: bool,
     fail_streak: u32,
     retry_at: Option<Instant>,
@@ -244,6 +254,17 @@ struct MagnifierCapture {
 }
 
 impl MagnifierCapture {
+    fn idle_floor(&self, now: Instant) -> Duration {
+        if self
+            .unchanged_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_secs(5))
+        {
+            Duration::from_millis(400)
+        } else {
+            Duration::ZERO
+        }
+    }
+
     fn stop(&mut self) {
         self.ready = false;
         if let Some(mag) = self.source.take() {
@@ -512,6 +533,7 @@ impl Capture {
     }
 
     fn render(&mut self, request: &Request) -> Result<Option<Plate>> {
+        let unchanged_since = self.mag.unchanged_since.take();
         if let Some(result) = self.try_gpu_direct(request) {
             return result;
         }
@@ -523,7 +545,11 @@ impl Capture {
         {
             self.captured_source = Some(request.plan.source);
             self.publication = 0;
-            return self.process(request);
+            let plate = self.process(request)?;
+            if plate.is_none() {
+                self.mag.unchanged_since = Some(unchanged_since.unwrap_or_else(Instant::now));
+            }
+            return Ok(plate);
         }
         self.pixels.resize(expected, 0);
         trim_oversized_vec(&mut self.pixels, 65_536);
@@ -588,15 +614,15 @@ impl Cadence {
         }
     }
 
-    fn wait(&self, shared: &Shared, request: &Request, start: Instant) {
+    fn wait(&self, shared: &Shared, request: &Request, start: Instant, floor: Duration) {
         let unchanged = i64::try_from(self.last_change.elapsed().as_millis()).unwrap_or(i64::MAX);
         let period = if self.failed {
             Duration::from_millis(250)
         } else {
-            request.period(unchanged, start.elapsed())
+            request.period(unchanged, start.elapsed()).max(floor)
         };
         let mut state = shared.state.lock();
-        if !state.closing && state.request.as_ref() == Some(request) {
+        if !state.closing && !state.refresh && state.request.as_ref() == Some(request) {
             shared
                 .changed
                 .wait_for(&mut state, period.saturating_sub(start.elapsed()));
@@ -627,6 +653,7 @@ fn run(shared: &Shared, hwnd: isize) {
         }
         if active_generation != state.generation {
             active_generation = state.generation;
+            state.refresh = true;
             let paused = state.request.is_none();
             drop(state);
             reset_capture(&mut capture, paused);
@@ -636,13 +663,17 @@ fn run(shared: &Shared, hwnd: isize) {
             shared.changed.wait(&mut state);
             continue;
         };
+        let refresh = std::mem::take(&mut state.refresh);
         drop(state);
         let start = Instant::now();
-        let result = capture
-            .get_or_insert_with(|| Capture::new(hwnd))
-            .render(&request);
+        let active = capture.get_or_insert_with(|| Capture::new(hwnd));
+        if refresh {
+            active.mag.unchanged_since = None;
+            cadence.last_change = start;
+        }
+        let result = active.render(&request);
         cadence.rendered(shared, (active_generation, start), result);
-        cadence.wait(shared, &request, start);
+        cadence.wait(shared, &request, start, active.mag.idle_floor(start));
     }
 }
 
@@ -859,6 +890,19 @@ mod tests {
     }
 
     #[test]
+    fn only_sustained_magnifier_cache_hits_extend_the_idle_period() {
+        let start = Instant::now();
+        let mut mag = MagnifierCapture::default();
+        let idle = start + Duration::from_secs(6);
+        assert_eq!(mag.idle_floor(idle), Duration::ZERO);
+        mag.unchanged_since = Some(start);
+        assert_eq!(mag.idle_floor(start), Duration::ZERO);
+        assert_eq!(mag.idle_floor(idle), Duration::from_millis(400));
+        mag.unchanged_since = None;
+        assert_eq!(mag.idle_floor(idle), Duration::ZERO);
+    }
+
+    #[test]
     fn static_desktop_reprocesses_when_request_changes() -> Result<()> {
         let mut req = request()?;
         let expected = req.plan.source_pixels()?;
@@ -951,7 +995,11 @@ mod tests {
             events: EventQueue::new(1, 0, 0),
         });
         let worker = Worker(shared);
+        worker.refresh_backdrop();
+        assert!(!worker.0.state.lock().refresh);
         assert!(worker.update(Some(req.clone())));
+        worker.refresh_backdrop();
+        assert!(worker.0.state.lock().refresh);
         req.config.blur_amount = 0.65;
         assert!(!worker.update(Some(req.clone())));
         req.plan.origin.0 -= 1920.0;

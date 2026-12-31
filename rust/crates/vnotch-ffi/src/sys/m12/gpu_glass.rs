@@ -2753,6 +2753,9 @@ impl GpuGlass {
     }
 
     fn capture_windows_into_target(&mut self, frame: &GpuFrame) -> WindowCaptureOutcome {
+        if super::window_backdrop::borderless_capture_unavailable() {
+            return WindowCaptureOutcome::Pending;
+        }
         let now = now_ms();
         if let Some(wb) = &self.window_backdrop
             && now < wb.retry_at_ms

@@ -63,10 +63,17 @@ pub fn ensure_mta() {
     INIT_RESULT.with(|_| {});
 }
 
+static BORDERLESS_RESULT: OnceLock<i32> = OnceLock::new();
+
+pub(super) fn borderless_capture_unavailable() -> bool {
+    BORDERLESS_RESULT
+        .get()
+        .is_some_and(|&hr| !borderless_hresult_allows_capture(hr))
+}
+
 /// Requests `Borderless` `GraphicsCapture` capability once per process; returns cached `HRESULT`.
 pub fn request_borderless_once() -> HRESULT {
-    static RESULT: OnceLock<i32> = OnceLock::new();
-    let code = *RESULT.get_or_init(|| {
+    let code = *BORDERLESS_RESULT.get_or_init(|| {
         if cfg!(miri) {
             return 1;
         }
@@ -1357,6 +1364,7 @@ mod tests {
         assert!(!borderless_hresult_allows_capture(1));
         assert!(!borderless_hresult_allows_capture(E_ACCESSDENIED.0));
         if !is_borderless_capture_supported() {
+            assert!(borderless_capture_unavailable());
             let mut cache = WindowCaptureCache::new();
             let area = rect(0, 0, 100, 40);
             assert!(cache.read_window(1, (area, area, area)).is_none());

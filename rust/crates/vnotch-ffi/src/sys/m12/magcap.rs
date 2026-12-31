@@ -309,11 +309,10 @@ impl FrameState {
         self.completed.shrink_to_fit();
     }
 
-    fn has_usable(&self, req: CaptureRect, filter_ver: i32) -> bool {
+    fn has_usable(&self, req: CaptureRect, vs: CaptureRect, filter_ver: i32) -> bool {
         if !self.has_completed || self.completed_filter_version != filter_ver {
             return false;
         }
-        let vs = virtual_screen_bounds();
         has_usable_frame(
             &self.completed,
             &MagnifierCheckInput {
@@ -629,9 +628,10 @@ impl MagnifierSource {
             return false;
         }
         self.signal_request();
+        let vs = virtual_screen_bounds();
         self.frame
             .lock()
-            .has_usable(req, self.filter_version.load(Ordering::Acquire))
+            .has_usable(req, vs, self.filter_version.load(Ordering::Acquire))
     }
 
     /// Triggers a capture request, waits briefly if stale/pending, and copies BGRA into `dst`.
@@ -649,7 +649,7 @@ impl MagnifierSource {
         let previous = self.record_requested_rect(req, vs);
         self.wait_for_fresh_frame_if_needed(previous);
         let st = self.frame.lock();
-        if !st.has_usable(req, self.filter_version.load(Ordering::Acquire)) {
+        if !st.has_usable(req, vs, self.filter_version.load(Ordering::Acquire)) {
             return false;
         }
         copy_crop(&st.completed, st.completed_rect, req, dst)

@@ -1527,6 +1527,7 @@ impl Preview {
             false
         };
         if batch.foreground_hwnd.is_some() || batch.topmost_obscured {
+            self.workers.glass.refresh_backdrop();
             self.z_order().apply_shell_events(batch, now_ms);
         }
         let probe_redraw = self.finish_pending_overlap_probe(now_ms);
