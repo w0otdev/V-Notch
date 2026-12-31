@@ -99,6 +99,12 @@ pub(super) fn enables_smart_crop(action: Action, data: &mut NotchSettings) -> bo
 }
 
 impl PageActions<'_> {
+    fn needs_smart_crop_download(&mut self, action: Action) -> bool {
+        !self.input.probe
+            && enables_smart_crop(action, &mut self.input.editor.data)
+            && !vnotch_rust::sys::m11::runtime_dl::has_onnx_runtime()
+    }
+
     fn prepare_smart_crop(&self) -> bool {
         use super::super::dialogs_win32;
         use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
@@ -111,8 +117,7 @@ impl PageActions<'_> {
         let key = if allowed {
             match dialogs_win32::smart_crop_download(
                 self.input.hwnd,
-                loc,
-                renderer.reduced_motion,
+                (loc, renderer.reduced_motion),
                 allowed,
             ) {
                 Ok(enabled) => return enabled,
@@ -419,11 +424,7 @@ impl PageActions<'_> {
             }
             _ => {}
         }
-        if !self.input.probe
-            && enables_smart_crop(action, &mut self.input.editor.data)
-            && !vnotch_rust::sys::m11::runtime_dl::has_onnx_runtime()
-            && !self.prepare_smart_crop()
-        {
+        if self.needs_smart_crop_download(action) && !self.prepare_smart_crop() {
             return Ok(Effect::Paint);
         }
         let changed = self.apply_edit(action, (point, rect), store)?;

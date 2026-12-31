@@ -1047,7 +1047,7 @@ fn apply_preset(
             recommended,
         })));
     };
-    let mut state = if id == PERF_SELECTION_BACKUP {
+    let state = if id == PERF_SELECTION_BACKUP {
         session.prepare_rollback(data, ctx.protector)
     } else {
         let params = PresetSelectParams {
@@ -1057,6 +1057,15 @@ fn apply_preset(
         };
         session.prepare_select(&params, ctx.protector, ctx.clock)?
     };
+    let state = save_preset(store, state, id)?;
+    Ok(Some(Box::new(Profile { state, recommended })))
+}
+
+fn save_preset(
+    store: &mut SettingsStoreCore,
+    mut state: PresetSessionState,
+    id: i32,
+) -> std::result::Result<PresetSessionState, VnCoreError> {
     let applied = state
         .snapshot
         .as_mut()
@@ -1073,7 +1082,7 @@ fn apply_preset(
     } else {
         session.commit_preset_applied(applied);
     }
-    Ok(Some(Box::new(Profile { state, recommended })))
+    Ok(state)
 }
 
 fn badge_id(baseline: &str, key: &str) -> String {
