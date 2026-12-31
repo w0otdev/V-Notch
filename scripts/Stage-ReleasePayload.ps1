@@ -31,7 +31,12 @@ function Copy-FileStrict([string]$SourcePath, [string]$DestinationPath) {
     Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force
 }
 
-function Copy-DirectoryFiles([string]$SourceRoot, [string]$DestinationRoot, [string[]]$AllowedExtensions = @()) {
+function Copy-DirectoryFiles(
+    [string]$SourceRoot,
+    [string]$DestinationRoot,
+    [string[]]$AllowedExtensions = @(),
+    [string[]]$ExcludedPaths = @()
+) {
     $normalizedRoot = $SourceRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
     $files = @(Get-ChildItem -LiteralPath $SourceRoot -Recurse -File)
     foreach ($file in $files) {
@@ -39,7 +44,15 @@ function Copy-DirectoryFiles([string]$SourceRoot, [string]$DestinationRoot, [str
             continue
         }
         $relativePath = $file.FullName.Substring($normalizedRoot.Length)
-        Copy-FileStrict -SourcePath $file.FullName -DestinationPath (Join-Path $DestinationRoot $relativePath)
+        $destination = Join-Path $DestinationRoot $relativePath
+        if ($ExcludedPaths -contains $relativePath.Replace('\', '/')) {
+            if ((Test-Path -LiteralPath $destination -PathType Leaf) -and
+                ![string]::Equals($file.FullName, (Resolve-FullPath $destination), [StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -LiteralPath $destination -Force
+            }
+            continue
+        }
+        Copy-FileStrict -SourcePath $file.FullName -DestinationPath $destination
     }
 }
 
@@ -145,7 +158,8 @@ if (Test-Path -LiteralPath $staleFont -PathType Leaf) {
 
 $translationAssetsSrc = Join-Path $Root 'Assets/Translation'
 if (Test-Path -LiteralPath $translationAssetsSrc -PathType Container) {
-    Copy-DirectoryFiles -SourceRoot $translationAssetsSrc -DestinationRoot (Join-Path $OutputDirectory 'Assets/Translation')
+    Copy-DirectoryFiles -SourceRoot $translationAssetsSrc -DestinationRoot (Join-Path $OutputDirectory 'Assets/Translation') `
+        -ExcludedPaths @('Licenses/LLamaSharp-Managed-Dependencies.txt')
 }
 
 $clickSfxSrc = Join-Path $Root 'Assets/SPL_CLICK_SFX.m4a'

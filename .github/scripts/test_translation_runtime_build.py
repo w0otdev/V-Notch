@@ -33,6 +33,12 @@ class InstallerRuntimeTests(unittest.TestCase):
             self.assertNotIn(f"OutputPath  = '{name}'", script)
         self.assertIn("LLamaSharp.Backend.Cpu", script)
 
+    def test_native_installer_excludes_only_the_retired_managed_notices(self):
+        staging = (ROOT / "scripts/Stage-ReleasePayload.ps1").read_text(encoding="utf-8")
+        self.assertIn("-ExcludedPaths @('Licenses/LLamaSharp-Managed-Dependencies.txt')", staging)
+        installer = (ROOT / "V-Notch-Setup.nsi").read_text(encoding="utf-8")
+        self.assertRegex(installer, r"SetCompress auto\s+File /oname=extract-payload\.exe")
+
     def test_local_and_artifact_installer_builds_stage_and_verify_translation(self):
         script = (ROOT / "scripts/b.ps1").read_text(encoding="utf-8")
         before_stage, sep, after_stage = script.rpartition("Stage-ReleasePayload.ps1")

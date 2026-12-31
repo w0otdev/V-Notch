@@ -70,9 +70,8 @@ Section "Install"
     InitPluginsDir
     !ifdef PACKED_PAYLOAD
     SetOutPath "$PLUGINSDIR"
-    SetCompress off
-    File /oname=extract-payload.exe "${PACKED_PAYLOAD}"
     SetCompress auto
+    File /oname=extract-payload.exe "${PACKED_PAYLOAD}"
     DetailPrint "Extracting V-Notch..."
     nsExec::Exec '"$PLUGINSDIR\extract-payload.exe" -y "-o$PLUGINSDIR\payload"'
     Pop $0
