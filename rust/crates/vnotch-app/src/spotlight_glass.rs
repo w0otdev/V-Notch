@@ -80,6 +80,7 @@ impl GlassState {
         (pose, origin): (Pose, POINT),
         (dpi, morphing): (u32, bool),
         (settings, animation_fps): (&NotchSettings, u32),
+        reduced: bool,
     ) -> Result<crate::glass::worker::Request> {
         let scale = f64::from(dpi) / 96.;
         let sx = f64::from(origin.x) + ((view::WIDTH - pose.width) * 0.5 + pose.x) * scale;
@@ -88,6 +89,7 @@ impl GlassState {
             width: pose.width,
             height: pose.height,
             radius: pose.radius,
+            content_alpha: pose.content,
             morphing,
             ..Default::default()
         };
@@ -97,14 +99,20 @@ impl GlassState {
             desktop: Self::virtual_desktop_rect(),
             island: pose.top_radius > 0.,
         };
-        let plan =
-            crate::glass::Plan::at_origin(&frame, &settings.liquid_glass, placement, (sx, sy))?;
+        let mut config = settings.liquid_glass.clone();
+        let expansion = if reduced {
+            config.distortion = 0.;
+            0.
+        } else {
+            ((pose.height - 66.) / 420.).clamp(0., 1.)
+        };
+        let plan = crate::glass::Plan::at_origin(&frame, &config, placement, (sx, sy))?;
         Ok(crate::glass::worker::Request {
             plan,
-            config: settings.liquid_glass.clone(),
+            config,
             input: crate::glass::interaction::LensInput::SHADER_DEFAULTS,
             interval_ms: 1000. / f64::from(animation_fps.max(1)),
-            expansion: ((pose.height - 66.) / 420.).clamp(0., 1.),
+            expansion,
             invisible_mode: false,
         })
     }
@@ -120,7 +128,10 @@ impl PanelRender<'_> {
         let Some(surface) = self.frame.surface.as_mut() else {
             return Ok(());
         };
-        if !glass_on || !self.visibility.open {
+        if !glass_on
+            || !self.visibility.open
+            || surface.renderer.glass_access != crate::glass::GlassAccess::Live
+        {
             self.glass.clear(Some(surface));
             return Ok(());
         }
@@ -129,6 +140,7 @@ impl PanelRender<'_> {
             (pose, self.frame.origin),
             (self.frame.dpi, self.frame.motion.moving(now)),
             (self.settings, self.frame.animation_fps),
+            self.model.reduced,
         )?;
         self.glass.submit(surface, &request);
         Ok(())

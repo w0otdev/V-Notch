@@ -515,7 +515,9 @@ fn deferred_event(msg: u32, w: WPARAM) -> Option<u32> {
             Some(RESUME)
         }
         WM_SETTINGCHANGE if w == SPI_SETWORKAREA as usize => Some(REPOSITION),
-        WM_SETTINGCHANGE => Some(WM_SETTINGCHANGE),
+        WM_SETTINGCHANGE
+        | windows_sys::Win32::UI::WindowsAndMessaging::WM_SYSCOLORCHANGE
+        | windows_sys::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED => Some(WM_SETTINGCHANGE),
         WM_DESTROYCLIPBOARD => Some(CLIPBOARD_RELEASE),
         windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE => Some(CLIPBOARD_CHANGED),
         WM_CAPTURECHANGED => Some(RELEASE),
@@ -1553,6 +1555,9 @@ impl Preview {
         self.reduced_motion = reduced;
         self.view.set_reduced(reduced);
         self.gestures.set_reduced(reduced);
+        if let Some(spotlight) = &mut self.panels.spotlight {
+            spotlight.set_reduced_motion(reduced);
+        }
         changed
     }
 }

@@ -125,6 +125,8 @@ impl SpotlightFrame {
         if self.surface.is_none() || self.dpi != dpi {
             self.surface = Some(Surface::new_spotlight(dpi, settings)?);
             self.dpi = dpi;
+        } else if let Some(surface) = &mut self.surface {
+            surface.renderer.glass_access = crate::glass::GlassAccess::system();
         }
         self.animation_fps = super::super::frame_clock::dialog_fps(settings, None);
         self.origin = origin;

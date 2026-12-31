@@ -40,8 +40,9 @@ use windows_sys::{
                 SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, WM_ACTIVATE,
                 WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPY,
                 WM_DISPLAYCHANGE, WM_DPICHANGED, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-                WM_NCDESTROY, WM_NCHITTEST, WM_PASTE, WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSW,
-                WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+                WM_NCDESTROY, WM_NCHITTEST, WM_PASTE, WM_SETCURSOR, WM_SETTINGCHANGE,
+                WM_SYSCOLORCHANGE, WM_THEMECHANGED, WNDCLASSW, WS_CHILD, WS_EX_LAYERED,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
             },
         },
     },
@@ -142,7 +143,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_CLOSE => DISMISS,
             WM_ACTIVATE if w.trailing_zeros() >= 16 => LOST,
             WM_CAPTURECHANGED => CAPTURE_LOST,
-            WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => SCALE,
+            WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE
+            | WM_THEMECHANGED => SCALE,
             WM_COMMAND if w >> 16 == EN_CHANGE as usize => INPUT,
             _ => return DefWindowProcW(hwnd, msg, w, l),
         };

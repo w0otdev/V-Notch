@@ -40,7 +40,7 @@ pub(crate) fn shader_frame(plan: &Plan, config: &LiquidGlassConfig, input: LensI
         map.refraction_d, map.f_power, config.noise, glow.clamp(0.0, 2.5),
         bias.clamp(0.0, 2.5), map.distortion.clamp(0.0, 2.0), 0.0, map.chromatic_aberration.clamp(0.0, 2.0),
         1.0 + config.saturation, config.brightness, input.pointer.0, input.pointer.1,
-        input.active, input.press, config.touch_light, 1.1,
+        input.active, input.press, config.touch_light, input.flex,
         input.light.0, input.light.1, bend, f64::from(u8::from(config.bevel_mode >= 1)),
     ];
     let mut lens = constants.map(|v| [scalar(v), 0.0, 0.0, 0.0]);
@@ -51,7 +51,7 @@ pub(crate) fn shader_frame(plan: &Plan, config: &LiquidGlassConfig, input: LensI
         y,
         width,
         height,
-        blur: scalar(blur_sigma(config.blur_amount, scale)),
+        blur: scalar(blur_sigma(plan.blur(config), scale)),
         // The worker already deduplicated the request, including material-only changes.
         refract: 1 | 2,
         lens,

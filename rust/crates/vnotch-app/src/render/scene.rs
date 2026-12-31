@@ -95,7 +95,8 @@ impl Scene<'_> {
             playback::compact_labels(renderer, frame, (top, Some(ink)), view)?;
         }
         if frame.idle_alpha > 0.0 && view.settings.idle_widget != "none" {
-            CalendarPass::bind(renderer).idle_widgets(frame, time, view)?;
+            let glass_ink = renderer.style.liquid_glass.then_some(ink);
+            CalendarPass::bind(renderer).idle_widgets(frame, time, view, glass_ink)?;
         }
         PrivacyLayer::bind(renderer).draw(frame, top, &view.settings.idle_widget);
         Ok(())
@@ -184,7 +185,15 @@ impl Scene<'_> {
     }
 
     fn draw_layers(&self, renderer: &mut Renderer) -> crate::Result<()> {
-        let Self { frame, top, .. } = *self;
+        let Self {
+            frame, top, view, ..
+        } = *self;
+        let ink = renderer.glass.as_ref().and_then(|_| {
+            let idle = view.settings.idle_widget != "none"
+                && view.settings.idle_opacity > 0.
+                && (!view.settings.idle_hover_only || view.hovered);
+            crate::glass::text_ink(frame, idle, renderer.style.compact_ink)
+        });
         let shadow = renderer.style.glass_enabled(renderer.glass.as_ref())
             && renderer.style.enable_shadow
             && !frame.morphing
@@ -201,7 +210,7 @@ impl Scene<'_> {
             renderer
                 .content_shadow
                 .capture(&renderer.surface, clip, renderer.scale)?;
-            ShellPainter::bind(renderer).paint_glass_backdrop(frame, top);
+            ShellPainter::bind(renderer).paint_glass_backdrop(frame, top, ink);
             renderer.content_shadow.compose(
                 &mut renderer.surface,
                 clip,
@@ -209,7 +218,7 @@ impl Scene<'_> {
             );
             return Ok(());
         }
-        ShellPainter::bind(renderer).paint_glass_backdrop(frame, top);
+        ShellPainter::bind(renderer).paint_glass_backdrop(frame, top, ink);
         self.draw_content(renderer)
     }
 

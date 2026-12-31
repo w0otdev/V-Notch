@@ -124,6 +124,11 @@ impl<'a> BackdropPainter<'a> {
         if let Some(image) = playback.video.visible_frame(frame.now, reduced) {
             let opacity = blend * playback.video.canvas_opacity(frame.now, reduced);
             let brightness = settings.spotify_canvas_brightness.clamp(0.2, 1.0);
+            let brightness = if self.glass && opacity > 0. {
+                crate::glass::canvas_brightness(image, brightness)
+            } else {
+                brightness
+            };
             self.widget_background(
                 frame,
                 area,

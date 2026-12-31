@@ -9,6 +9,7 @@ pub type Color = [u8; 3];
 pub type Rect = [f64; 4];
 pub const WHITE: Color = [255; 3];
 pub(crate) const DARK_INK: Color = [34, 37, 45];
+pub(crate) const MUTED_TEXT: Color = [153; 3];
 pub(crate) const HISTORY_SECONDARY: Color = [212, 215, 222];
 pub(crate) const HISTORY_SURFACE: Color = [24, 26, 30];
 

@@ -12,17 +12,21 @@ pub(super) struct SpectrumLayer<'a> {
     dirty: &'a mut Clip,
     region: &'a mut Option<SpectrumRegion>,
     fill: [u8; 3],
+    glass_ink: Option<crate::canvas::Color>,
     border: Option<[u8; 3]>,
 }
 
 impl<'a> SpectrumLayer<'a> {
     pub(super) fn bind(renderer: &'a mut super::Renderer) -> Self {
+        let adapt_ink = renderer.style.liquid_glass
+            && (renderer.style.compact_ink == crate::canvas::DARK_INK || !renderer.live_glass());
         Self {
             viewport: Viewport::from_renderer(renderer),
             surface: &mut renderer.surface,
             dirty: &mut renderer.dirty,
             region: &mut renderer.cache.spectrum,
             fill: renderer.style.fill,
+            glass_ink: adapt_ink.then_some(renderer.style.compact_ink),
             border: renderer.style.border,
         }
     }
@@ -86,7 +90,9 @@ impl<'a> SpectrumLayer<'a> {
             scale: self.viewport.scale,
             opacity,
         };
-        let color = frame.transport.palette.visualizer_ink;
+        let color = self
+            .glass_ink
+            .unwrap_or(frame.transport.palette.visualizer_ink);
         music.bars.draw(target, (axes, color), music.feedback())
     }
 

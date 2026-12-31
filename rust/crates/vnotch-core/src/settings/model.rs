@@ -149,13 +149,13 @@ impl Default for LiquidGlassConfig {
         Self {
             blur_amount: 0.3,
             refraction: 1.0,
-            edge_bend: 1.65,
-            chromatic_aberration: 0.56,
-            edge_highlight: 0.1,
-            touch_light: 0.9,
+            edge_bend: 1.50,
+            chromatic_aberration: 0.20,
+            edge_highlight: 0.24,
+            touch_light: 0.0,
             specular: 0.0,
             fresnel: 0.0,
-            distortion: 0.32,
+            distortion: 0.08,
             corner_radius: 20,
             z_radius: 0.23,
             opacity: 1.0,
@@ -172,7 +172,7 @@ impl Default for LiquidGlassConfig {
             refraction_c: 5.2,
             refraction_d: 6.9,
             f_power: 1.0,
-            noise: 0.066,
+            noise: 0.04,
             glow_weight: 0.692,
             glow_bias: -0.040,
             glow_edge0: 0.441,
@@ -1822,6 +1822,23 @@ mod tests {
             super::super::normalize::normalize_settings(&mut restored);
             assert_eq!(restored.control_center_order, expected);
         }
+    }
+
+    #[test]
+    fn new_glass_is_quiet_and_saved_optics_take_precedence() {
+        let defaults = NotchSettings::default().liquid_glass;
+        assert!(defaults.touch_light.abs() < f64::EPSILON);
+        assert!((defaults.chromatic_aberration - 0.20).abs() < f64::EPSILON);
+        assert!((defaults.distortion - 0.08).abs() < f64::EPSILON);
+        let saved = NotchSettings::from_plain_json_str(
+            r#"{"LiquidGlass":{"TouchLight":0.9,"EdgeBend":1.65,"Distortion":0.32},
+                "LiquidGlassCustom":{"TouchLight":0.75}}"#,
+        )
+        .unwrap();
+        assert!((saved.liquid_glass.touch_light - 0.9).abs() < f64::EPSILON);
+        assert!((saved.liquid_glass.edge_bend - 1.65).abs() < f64::EPSILON);
+        assert!((saved.liquid_glass.distortion - 0.32).abs() < f64::EPSILON);
+        assert!((saved.liquid_glass_custom.unwrap().touch_light - 0.75).abs() < f64::EPSILON);
     }
 
     #[test]

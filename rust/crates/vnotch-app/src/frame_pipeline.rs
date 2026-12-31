@@ -76,6 +76,7 @@ fn sync_monitor(window: &mut Preview) -> Result<()> {
 
 fn sync_glass(window: &mut Preview, frame: &Frame, center: POINT, now: f64) {
     if window.probe
+        || !window.surface.renderer.live_glass()
         || !window.visibility.visible_on_screen()
         || !window
             .view

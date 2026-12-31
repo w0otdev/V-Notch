@@ -191,7 +191,7 @@ impl WindowSession<'_> {
         self.frame_update().presentation().sync_visual_settings();
         let dark_dur = if self.scene.model.reduced { 0. } else { 360. };
         let dark_to = if self.frame_update().is_liquid_glass() {
-            0.64
+            1.
         } else {
             0.
         };

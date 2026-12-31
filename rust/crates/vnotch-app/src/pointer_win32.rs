@@ -22,6 +22,7 @@ impl PointerEvent<'_> {
         let Self { msg, now, .. } = *self;
         let data = &host.view.settings;
         if host.probe
+            || !host.surface.renderer.live_glass()
             || host.visibility.hidden()
             || !data.liquid_glass.use_gpu_refraction
             || !data.notch_style.eq_ignore_ascii_case("liquidglass")

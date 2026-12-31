@@ -6,6 +6,7 @@ pub struct LensInput {
     pub pointer: (f64, f64),
     pub active: f64,
     pub press: f64,
+    pub flex: f64,
     pub light: (f64, f64),
 }
 
@@ -15,6 +16,7 @@ impl LensInput {
         pointer: (0.5, 0.5),
         active: 0.0,
         press: 0.0,
+        flex: 1.1,
         light: (0.15, -0.15),
     };
 
@@ -108,7 +110,12 @@ impl Interaction {
                 self.last_ms = (!settled).then_some(now);
             }
         }
-        self.output
+        let mut sample = self.output;
+        if reduced_motion {
+            sample.press = 0.0;
+            sample.flex = 0.0;
+        }
+        sample
     }
 }
 
@@ -151,6 +158,10 @@ mod tests {
         interaction.press((0.9, 0.45), 0.0);
         let pressed = interaction.sample(1.0, true);
         assert_eq!(pressed.pointer, (0.9, 0.45));
+        assert!(pressed.flex.abs() < f64::EPSILON);
+        assert!(pressed.press.abs() < f64::EPSILON);
+        let restored = interaction.sample(1.5, false);
+        assert!(restored.flex > 0.0 && restored.press > 0.99);
         assert!((pressed.light.1 - 0.45).abs() < 1e-9);
         assert!(!interaction.animating());
         interaction.move_to((0.6, 0.6), false, 2.0);

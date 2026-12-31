@@ -6,6 +6,7 @@ use super::shell_rows::{ShellRow, plain_shell_paired};
 use super::viewport::Viewport;
 use crate::canvas::{Color, DARK_INK, WHITE};
 use crate::clock::Clip;
+use crate::glass::GlassAccess;
 use crate::motion::Frame;
 use image::RgbaImage;
 use vnotch_core::platform::NotchView;
@@ -20,6 +21,7 @@ pub(super) fn paint_plain_base(surface: &mut RgbaImage, clip: Clip) {
 }
 
 pub(super) struct ShellStyle {
+    pub(super) glass_access: GlassAccess,
     pub(super) liquid_glass: bool,
     pub(super) glass_style: (f64, f64, f64),
     pub(super) fill: [u8; 3],
@@ -32,6 +34,7 @@ pub(super) struct ShellStyle {
 impl Default for ShellStyle {
     fn default() -> Self {
         Self {
+            glass_access: GlassAccess::system(),
             liquid_glass: false,
             glass_style: (3.0, 20.0, 0.0),
             fill: [0; 3],
@@ -97,7 +100,7 @@ impl<'a> ShellPainter<'a> {
         now: f64,
     ) {
         let top = if self.viewport.island { 8.0 } else { 0.0 };
-        self.paint_glass_backdrop(frame, top);
+        self.paint_glass_backdrop(frame, top, Some((WHITE, 1.)));
         self.shell(frame, top);
         let center = f64::from(WIDTH) / 2.0;
         let clip = self
@@ -178,17 +181,63 @@ impl<'a> ShellPainter<'a> {
         }
     }
 
-    pub(super) fn paint_glass_backdrop(&mut self, frame: &Frame, top: f64) {
-        if let Some(plate) = self.glass {
-            plate.paint(self.surface, frame, (self.viewport.scale, top));
-            return;
-        }
-        if !self.style.liquid_glass {
+    pub(super) fn paint_glass_backdrop(
+        &mut self,
+        frame: &Frame,
+        top: f64,
+        ink: Option<(Color, f64)>,
+    ) {
+        if !self.style.glass_enabled(self.glass) {
             return;
         }
         let left = (f64::from(WIDTH) - frame.width) * 0.5;
         let clip = self.viewport.clip(left, top, (frame.width, frame.height));
-        paint_plain_base(self.surface, clip);
+        match (self.style.glass_access, self.glass) {
+            (GlassAccess::Live, Some(plate)) => {
+                plate.paint(self.surface, frame, (self.viewport.scale, top));
+                if let Some(text) = ink {
+                    let glow = super::shadow::radial_glow(frame.glow, 0.);
+                    plate.protect_text(self.surface, clip, text, glow);
+                }
+            }
+            (GlassAccess::Contrast { fill, ink }, _) => {
+                self.paint_contrast_base(frame, (clip, top), (fill, ink));
+            }
+            _ => paint_plain_base(self.surface, clip),
+        }
+    }
+
+    fn paint_contrast_base(
+        &mut self,
+        frame: &Frame,
+        (clip, top): (Clip, f64),
+        (fill, ink): (Color, Color),
+    ) {
+        let scale = self.viewport.scale;
+        let island = self.viewport.island_t(frame);
+        let power = self.style.glass_style.0;
+        let stride = self.surface.width() as usize;
+        let pixels = self.surface.as_mut().as_chunks_mut::<4>().0;
+        let border = [ink[0], ink[1], ink[2], 255];
+        for_each_shell_row(pixels, stride, clip.top..clip.bottom, |row, line| {
+            let y = (f64::from(row) + 0.5) / scale - top;
+            let span = &mut line[clip.left as usize..clip.right as usize];
+            if y.min(frame.height - y) < 1. {
+                span.fill(border);
+                return;
+            }
+            span.fill([fill[0], fill[1], fill[2], 255]);
+            let edge = |column| {
+                let x = (f64::from(column) + 0.5) / scale - f64::from(WIDTH) * 0.5;
+                crate::glass::inside(frame, island, power, (x, y)) < 1.
+            };
+            let cols = clip.left..clip.right;
+            let left = cols.clone().take_while(|&x| edge(x)).count();
+            let right = cols.rev().take_while(|&x| edge(x)).count();
+            let end = span.len() - right;
+            span[..left].fill(border);
+            span[end..].fill(border);
+        });
     }
 
     pub(super) fn glass_shell(
@@ -227,6 +276,10 @@ impl<'a> ShellPainter<'a> {
     pub(super) fn shell(&mut self, frame: &Frame, top: f64) {
         if let Some(plate) = self.glass {
             self.glass_shell(frame, top, (plate.power, plate.spread, plate.shadow));
+        } else if self.style.liquid_glass
+            && matches!(self.style.glass_access, GlassAccess::Contrast { .. })
+        {
+            self.glass_shell(&Frame { glow: 0., ..*frame }, top, self.style.glass_style);
         } else if self.style.liquid_glass {
             self.glass_shell(frame, top, self.style.glass_style);
         } else {

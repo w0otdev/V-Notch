@@ -1,17 +1,125 @@
 //! Liquid Glass capture geometry and optics shared with the WPF controller.
 use crate::Result;
+use crate::canvas::{Color, DARK_INK, HISTORY_SECONDARY, MUTED_TEXT, WHITE};
 use crate::motion::Frame;
+use material::LightRange;
 use vnotch_core::glass::{
     GlassMapOpticsExt, GlassMapParams, HorizontalBlurRegion, RefractGatherConfig,
     RefractionLutParams, SamplingMarginParams, VerticalBlurRegion, box_blur_horizontal_parallel,
     build_refraction_lut, build_refraction_rows_parallel_with_ext, clamp_capture_origin,
     compute_rim_width, compute_sampling_margin, gaussian_box_radii,
 };
+use vnotch_core::imaging::palette::{get_contrast_ratio, get_relative_luminance};
 use vnotch_core::platform::round_to_i32_ties_even;
 use vnotch_core::settings::LiquidGlassConfig;
 use vnotch_rust::simd::glass::{box_blur_vertical_parallel_fast, refract_gather_parallel_fast};
 
 type Rect = (i32, i32, i32, i32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlassAccess {
+    Live,
+    Opaque,
+    Contrast { fill: Color, ink: Color },
+}
+
+impl GlassAccess {
+    pub(crate) fn system() -> Self {
+        use vnotch_rust::sys::m12::cadence_registry::{
+            high_contrast_colors, read_system_transparency,
+        };
+
+        if cfg!(test) {
+            return Self::Live;
+        }
+        Self::from_preferences(read_system_transparency(), high_contrast_colors())
+    }
+
+    fn from_preferences(transparency: bool, contrast: Option<(Color, Color)>) -> Self {
+        if let Some((mut fill, mut ink)) = contrast {
+            if get_relative_luminance(fill) > get_relative_luminance(ink) {
+                std::mem::swap(&mut fill, &mut ink);
+            }
+            if get_contrast_ratio(fill, MUTED_TEXT) < 4.5 {
+                fill = [0; 3];
+            }
+            if get_contrast_ratio(fill, ink) < 4.5 {
+                ink = WHITE;
+            }
+            Self::Contrast { fill, ink }
+        } else if transparency {
+            Self::Live
+        } else {
+            Self::Opaque
+        }
+    }
+}
+
+fn panel_opacity(frame: &Frame) -> f64 {
+    frame
+        .content_alpha
+        .max(frame.nav_alpha)
+        .max(frame.mixer_alpha)
+        .max(frame.timer_alpha)
+        .max(frame.settings_alpha)
+        .max(frame.camera_alpha)
+        .max(frame.notes_alpha)
+        .max(frame.usage_alpha)
+        .max(frame.tray_alpha)
+}
+
+fn notice_opacity(frame: &Frame) -> f64 {
+    frame
+        .notification
+        .map_or(0., |pose| pose.alpha)
+        .max(frame.device.map_or(0., |pose| pose.alpha))
+}
+
+fn material_density(frame: &Frame) -> f64 {
+    let reading = frame
+        .notes_alpha
+        .max(frame.usage_alpha)
+        .max(frame.content_alpha * frame.lyrics_blend);
+    let compact = frame
+        .music
+        .map_or(0., |pose| pose.alpha)
+        .max(frame.volume.map_or(0., |pose| pose.alpha));
+    (panel_opacity(frame) * 0.65)
+        .max(frame.tray_alpha * 0.85)
+        .max(reading)
+        .max(notice_opacity(frame) * 0.55)
+        .max(compact * 0.15)
+        .clamp(0.0, 1.0)
+}
+
+pub(crate) fn text_ink(frame: &Frame, idle: bool, compact_ink: Color) -> Option<(Color, f64)> {
+    let notice = notice_opacity(frame);
+    let panel = panel_opacity(frame);
+    if notice > 0. || panel > 0. {
+        let media = frame.content_alpha > 0.
+            && notice <= 0.
+            && frame.notes_alpha <= 0.
+            && frame.usage_alpha <= 0.
+            && frame.tray_alpha <= 0.;
+        let ink = if media {
+            frame.transport.palette.artist_ink
+        } else {
+            MUTED_TEXT
+        };
+        return Some((ink, panel.max(notice)));
+    }
+    if let Some(volume) = frame.volume {
+        return Some((WHITE, volume.alpha));
+    }
+    let widget = if idle { frame.idle_alpha } else { 0. };
+    let opacity = widget.max(frame.music.map_or(0., |pose| pose.alpha));
+    (opacity > 0.).then_some((compact_ink, opacity))
+}
+
+pub(crate) fn canvas_brightness(image: &image::RgbaImage, requested: f64) -> f64 {
+    let shade = LightRange::sample(image).overlay(HISTORY_SECONDARY, 0)[3];
+    requested.min(f64::from(255 - shade) / 255.)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plan {
@@ -20,6 +128,7 @@ pub struct Plan {
     extent: (f64, f64),
     origin: (f64, f64),
     bleed: i32,
+    density: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,6 +328,10 @@ impl Region {
 }
 
 impl Plan {
+    fn blur(&self, config: &LiquidGlassConfig) -> f64 {
+        crate::motion::mix(config.blur_amount, 1.0, self.density * 0.32)
+    }
+
     pub fn new(frame: &Frame, config: &LiquidGlassConfig, placement: Placement) -> Result<Self> {
         Self::at_origin(frame, config, placement, placement.origin(frame))
     }
@@ -240,6 +353,7 @@ impl Plan {
         };
         let plan = Self {
             source: region.source,
+            density: material_density(frame),
             origin,
             bleed,
             map: region.map(frame, config, placement),
@@ -421,7 +535,7 @@ impl CpuLens {
         for (pixel, word) in self.pixels.as_chunks_mut::<4>().0.iter_mut().zip(source) {
             *pixel = word.to_le_bytes();
         }
-        self.blur(&map, config.blur_amount)?;
+        self.blur(&map, plan.blur(config))?;
         let count = map.out_w * map.out_h;
         self.output.resize(usize::try_from(count)? * 4, 0);
         refract_gather_parallel_fast(
@@ -505,6 +619,7 @@ struct GpuBackdrop {
 /// Premultiplied backdrop and material, without controls or the exterior shadow.
 pub struct Plate {
     pixels: image::RgbaImage,
+    light: LightRange,
     gpu: Option<GpuBackdrop>,
     pub power: f64,
     pub shadow: f64,
@@ -876,6 +991,7 @@ impl Plate {
             (pixels, backdrop)
         };
         Ok(Self {
+            light: LightRange::sample(&pixels),
             pixels,
             gpu: backdrop,
             power: config.power_factor,
@@ -972,10 +1088,50 @@ impl Plate {
             Some(&row_mat),
         );
         self.power = config.power_factor;
+        self.light = LightRange::sample(&self.pixels);
         self.shadow = config.shadow_opacity.clamp(0.0, 1.0);
         self.spread = f64::from(config.shadow_spread.clamp(0, 60));
         gpu.fitted = live.plan;
         gpu.lighting = config;
+    }
+
+    pub(crate) fn compact_ink(&self, frame: &Frame, previous: Color) -> Color {
+        let compact = frame.page == vnotch_core::platform::NotchView::Compact
+            && frame.volume.is_none()
+            && notice_opacity(frame) <= 0.
+            && panel_opacity(frame) <= 0.;
+        if compact && self.light.dark_ink(previous == DARK_INK) {
+            DARK_INK
+        } else {
+            WHITE
+        }
+    }
+
+    pub(crate) fn reading_shade(&self) -> f64 {
+        f64::from(self.light.overlay(MUTED_TEXT, 0)[3]) / 255.0
+    }
+
+    pub(crate) fn protect_text(
+        &self,
+        target: &mut image::RgbaImage,
+        clip: crate::clock::Clip,
+        (ink, opacity): (Color, f64),
+        peak_glow: f64,
+    ) {
+        let overlay = self
+            .light
+            .overlay(ink, crate::render::byte(peak_glow))
+            .map(|v| crate::render::byte(f64::from(v) * opacity.clamp(0., 1.)));
+        if overlay[3] == 0 {
+            return;
+        }
+        let stride = target.width() as usize;
+        let pixels = target.as_mut().as_chunks_mut::<4>().0;
+        for y in clip.top..clip.bottom {
+            let start = y as usize * stride;
+            let line = &mut pixels[start + clip.left as usize..start + clip.right as usize];
+            material::apply_interior_span(line, overlay, None);
+        }
     }
 
     pub fn paint(&self, target: &mut image::RgbaImage, frame: &Frame, (scale, top): (f64, f64)) {
@@ -1164,6 +1320,127 @@ mod tests {
     use crate::motion::MainView;
     use crate::render::{Renderer, WIDTH};
     use windows_sys::Win32::Foundation::SYSTEMTIME;
+
+    #[test]
+    fn glass_readability_switches_ink_with_hysteresis_and_protects_mixed_backgrounds() {
+        let image =
+            |gray| image::RgbaImage::from_pixel(100, 30, image::Rgba([gray, gray, gray, 255]));
+        let white = LightRange::sample(&image(255));
+        let black = LightRange::sample(&image(0));
+        let gray = LightRange::sample(&image(128));
+        assert!(white.dark_ink(false));
+        assert!(!black.dark_ink(true));
+        assert!(!gray.dark_ink(false));
+        assert!(gray.dark_ink(true));
+        let mut split = image(255);
+        for (x, _, pixel) in split.enumerate_pixels_mut() {
+            if x < 50 {
+                *pixel = image::Rgba([0, 0, 0, 255]);
+            }
+        }
+        let mixed = LightRange::sample(&split);
+        for (ink, background) in [(DARK_INK, [0; 3]), ([255; 3], [255; 3])] {
+            let mut px = [background[0], background[1], background[2], 255];
+            material::blend(&mut px, mixed.overlay(ink, 0));
+            assert!(get_contrast_ratio(ink, [px[0], px[1], px[2]]) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn bright_glass_uses_dark_compact_labels_and_shades_expanded_media() -> Result<()> {
+        let config = LiquidGlassConfig::default();
+        let plan = plan(&config)?;
+        let (w, h) = plan.output_size();
+        let src = image::RgbaImage::from_pixel(
+            u32::try_from(w)?,
+            u32::try_from(h)?,
+            image::Rgba([255; 4]),
+        );
+        let plate = Plate::from_rgba(&plan, &config, src, false)?;
+        let mut frame = Frame {
+            page: vnotch_core::platform::NotchView::Compact,
+            idle_alpha: 1.,
+            ..Default::default()
+        };
+        assert_eq!(plate.compact_ink(&frame, WHITE), DARK_INK);
+        assert!(text_ink(&frame, false, DARK_INK).is_none());
+        assert_eq!(text_ink(&frame, true, DARK_INK), Some((DARK_INK, 1.)));
+        frame.content_alpha = 1.;
+        assert_eq!(plate.compact_ink(&frame, DARK_INK), WHITE);
+        let ink = frame.transport.palette.artist_ink;
+        assert_eq!(text_ink(&frame, true, WHITE), Some((ink, 1.)));
+        let mut image = plate.pixels.clone();
+        let clip = crate::clock::Clip {
+            left: 0,
+            top: 0,
+            right: image.width(),
+            bottom: image.height(),
+        };
+        let original = image.clone();
+        plate.protect_text(&mut image, clip, (ink, 0.), 0.);
+        assert_eq!(image, original);
+        plate.protect_text(&mut image, clip, (ink, 1.), 0.);
+        let [r, g, b, _] = image.get_pixel(image.width() / 2, image.height() / 2).0;
+        assert!(get_contrast_ratio(ink, [r, g, b]) >= 4.5);
+        Ok(())
+    }
+
+    #[test]
+    fn glass_lyrics_limit_bright_video_and_keep_dark_frames_at_user_brightness() {
+        let video =
+            |gray| image::RgbaImage::from_pixel(64, 48, image::Rgba([gray, gray, gray, 255]));
+        assert!((canvas_brightness(&video(16), 0.7) - 0.7).abs() < f64::EPSILON);
+        assert!((canvas_brightness(&video(255), 0.2) - 0.2).abs() < f64::EPSILON);
+        let white = crate::render::byte(canvas_brightness(&video(255), 1.) * 255.);
+        assert!(get_contrast_ratio(HISTORY_SECONDARY, [white; 3]) >= 4.5);
+    }
+
+    #[test]
+    fn expanded_glass_softens_detail_without_rewriting_the_preset() -> Result<()> {
+        let config = LiquidGlassConfig::default();
+        let mut plan = plan(&config)?;
+        let compact = plan.blur(&config);
+        plan.density = material_density(&Frame {
+            content_alpha: 1.,
+            ..Frame::default()
+        });
+        let expanded = plan.blur(&config);
+        plan.density = material_density(&Frame {
+            notes_alpha: 1.,
+            ..Frame::default()
+        });
+        assert!(compact < expanded && expanded < plan.blur(&config));
+        let notes = plan.blur(&config);
+        plan.density = material_density(&Frame {
+            content_alpha: 1.,
+            lyrics_blend: 1.,
+            ..Frame::default()
+        });
+        assert!((plan.blur(&config) - notes).abs() < f64::EPSILON);
+        assert_eq!(config, LiquidGlassConfig::default());
+        Ok(())
+    }
+
+    #[test]
+    fn contrast_theme_uses_the_darker_system_swatch_for_light_content() {
+        let white = [255; 3];
+        let black = [0; 3];
+        for pair in [(black, white), (white, black)] {
+            let access = GlassAccess::from_preferences(true, Some(pair));
+            assert_eq!(
+                access,
+                GlassAccess::Contrast {
+                    fill: black,
+                    ink: white
+                }
+            );
+        }
+        assert_eq!(
+            GlassAccess::from_preferences(false, None),
+            GlassAccess::Opaque
+        );
+        assert_eq!(GlassAccess::from_preferences(true, None), GlassAccess::Live);
+    }
 
     #[test]
     fn fractional_glass_edges_use_complementary_coverage() {

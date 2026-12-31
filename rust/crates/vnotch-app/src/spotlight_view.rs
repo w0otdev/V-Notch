@@ -7,8 +7,9 @@ use super::{
 use crate::canvas::{layout_count, pixel_bound, tint};
 use crate::{
     Result,
-    canvas::{Canvas, Color, Target, WHITE},
+    canvas::{Canvas, Color, MUTED_TEXT, Target, WHITE},
     clock::Clip,
+    glass::GlassAccess,
     motion::{mix, progress, spline},
     settings_editor::SWATCHES,
     text::{Font, Weight},
@@ -525,6 +526,7 @@ pub struct View {
     pub limit: f64,
     pub damage_bottom: u32,
     previous_bottom: u32,
+    pub(super) glass_access: GlassAccess,
     glass: Option<crate::glass::Plate>,
 }
 impl View {
@@ -547,11 +549,12 @@ impl View {
             previous_bottom: 0,
             offset: 0.,
             limit: 620.,
+            glass_access: GlassAccess::system(),
             glass: None,
         })
     }
     pub fn set_glass(&mut self, plate: Option<crate::glass::Plate>) {
-        self.glass = plate;
+        self.glass = plate.filter(|_| self.glass_access == GlassAccess::Live);
     }
     pub fn align_glass(&mut self, req: &crate::glass::worker::Request) {
         if let Some(plate) = &mut self.glass {
@@ -623,7 +626,7 @@ impl View {
         if model.liquid_glass() {
             paint_glass_shell(
                 &mut self.image,
-                self.glass.as_ref(),
+                (self.glass_access, self.glass.as_ref()),
                 model,
                 (pose, x, y, scale),
             );
@@ -1214,7 +1217,7 @@ impl Frame<'_> {
                     &mut self.surface,
                     &text,
                     (row_width - 6., y),
-                    (10., [153; 3], self.model.liquid_glass()),
+                    (10., MUTED_TEXT, self.model.liquid_glass()),
                 )?;
             }
         }
@@ -1250,7 +1253,7 @@ impl Frame<'_> {
                     &mut self.surface,
                     &text,
                     (row_width - 6., y),
-                    (10., [153; 3], self.model.liquid_glass()),
+                    (10., MUTED_TEXT, self.model.liquid_glass()),
                 )?;
             }
         }
@@ -1580,9 +1583,9 @@ impl Frame<'_> {
         surface.menu_text(&info.display_title, (91., title_y, 550.), (14., [230; 3]))?;
         if !row.subtitle.is_empty() {
             let sub = Self::subtitle(self.loc, info.display_subtitle);
-            surface.menu_text(&sub, (91., 103., 550.), (11., [153; 3]))?;
+            surface.menu_text(&sub, (91., 103., 550.), (11., MUTED_TEXT))?;
         }
-        surface.label("← Esc", (686., 94.), (11., [153; 3]))?;
+        surface.label("← Esc", (686., 94.), (11., MUTED_TEXT))?;
         surface.control_fill(
             [15., 118., 690., 1.],
             0.,
@@ -2292,32 +2295,28 @@ fn glass_shadow_at(dx: f64, dy: f64, radius: f64) -> f64 {
     0.55 / (1. + (falloff * (1.596 + 0.071 * falloff * falloff)).exp())
 }
 
+struct GlassPaint {
+    fill: Option<[u8; 4]>,
+    shade: f64,
+    rim: Color,
+    rim_opacity: f64,
+    shadow: bool,
+}
+
 fn paint_glass_pixel(
     px: &mut [u8; 4],
     (inside, edge, shadow): (f64, f64, f64),
-    (dark, rim_on, has_plate): (f64, bool, bool),
+    paint: &GlassPaint,
 ) {
-    let mut rgb = if has_plate {
-        [f64::from(px[0]), f64::from(px[1]), f64::from(px[2])]
-    } else {
-        [11. * 0.78, 14. * 0.78, 18. * 0.78]
-    };
-    let mut a = if has_plate {
-        f64::from(px[3])
-    } else {
-        255. * 0.78
-    };
-    let keep = (1. - dark).clamp(0., 1.);
-    for ch in &mut rgb {
-        *ch *= keep;
-    }
-    a = (a + (255. - a) * dark).min(255.);
-    if rim_on && edge > 0. {
-        let r = edge * 0.28;
-        for ch in &mut rgb {
-            *ch = (*ch * (1. - r) + 255. * r).min(255.);
+    let [r, g, b, alpha] = paint.fill.unwrap_or(*px);
+    let mut rgb = [r, g, b].map(|v| f64::from(v) * (1. - paint.shade));
+    let mut a = mix(f64::from(alpha), 255., paint.shade);
+    if edge > 0. {
+        let amount = edge * paint.rim_opacity;
+        for (ch, ink) in rgb.iter_mut().zip(paint.rim) {
+            *ch = mix(*ch, f64::from(ink), amount);
         }
-        a = (a + (255. - a) * r).min(255.);
+        a = mix(a, 255., amount);
     }
     let out_a = (inside * a + (1. - inside) * shadow * 255.).clamp(0., 255.);
     for (dst, val) in px[..3].iter_mut().zip(rgb) {
@@ -2342,7 +2341,7 @@ fn paint_glass_row(
     image: &mut RgbaImage,
     (row, x0, x1): (u32, u32, u32),
     g: &GlassShellGeom,
-    (shadow_on, opts): (bool, (f64, bool, bool)),
+    paint: &GlassPaint,
 ) {
     let py = f64::from(row) + 0.5 - g.cy;
     let rad = if py < 0. {
@@ -2363,7 +2362,7 @@ fn paint_glass_row(
         };
         let res = rounded_rect_edge_superellipse(q, g.power);
         let cov = (res.inside + 0.5).clamp(0., 1.);
-        let sh = if shadow_on && cov < 1. {
+        let sh = if paint.shadow && cov < 1. {
             glass_shadow_at((px / g.scale).abs() - g.pose.width * 0.5 + rad, sh_dy, rad)
         } else {
             0.
@@ -2373,17 +2372,33 @@ fn paint_glass_row(
         } else {
             0.
         };
-        paint_glass_pixel(&mut image.get_pixel_mut(col, row).0, (cov, rim, sh), opts);
+        paint_glass_pixel(&mut image.get_pixel_mut(col, row).0, (cov, rim, sh), paint);
     }
 }
 
 fn paint_glass_shell(
     image: &mut RgbaImage,
-    plate: Option<&crate::glass::Plate>,
+    (access, plate): (GlassAccess, Option<&crate::glass::Plate>),
     model: &Model,
     (pose, x, y, scale): (Pose, f64, f64, f64),
 ) {
-    if let Some(p) = plate {
+    let mut paint = GlassPaint {
+        fill: Some([11, 14, 18, 255]),
+        shade: 0.,
+        rim: WHITE,
+        rim_opacity: 0.,
+        shadow: model.enable_shadow(),
+    };
+    if let GlassAccess::Contrast { fill, ink } = access {
+        paint.fill = Some([fill[0], fill[1], fill[2], 255]);
+        paint.rim = ink;
+        paint.rim_opacity = 1.;
+    } else if access == GlassAccess::Live
+        && let Some(p) = plate
+    {
+        paint.fill = None;
+        paint.shade = p.reading_shade() * model.glass_dark.max(pose.content).clamp(0., 1.);
+        paint.rim_opacity = if model.hide_glass_rims() { 0. } else { 0.28 };
         p.paint_at(
             image,
             (pose.width, pose.height),
@@ -2410,9 +2425,8 @@ fn paint_glass_shell(
     let x0 = pixel_bound((x - 24.) * scale);
     let x1 = pixel_bound(((x + pose.width + 24.) * scale).ceil()).min(image.width());
     let y1 = pixel_bound(((y + pose.height + 25.) * scale).ceil()).min(image.height());
-    let opts = (model.glass_dark, !model.hide_glass_rims(), plate.is_some());
     for row in 0..y1 {
-        paint_glass_row(image, (row, x0, x1), &geom, (model.enable_shadow(), opts));
+        paint_glass_row(image, (row, x0, x1), &geom, &paint);
     }
 }
 
@@ -2793,6 +2807,35 @@ mod tests {
         let mid = view.image.clone();
         view.draw(&model, pose, 320.)?;
         assert_ne!(mid, view.image);
+        Ok(())
+    }
+
+    #[test]
+    fn glass_accessibility_fills_spotlight_even_with_a_transparent_preset() -> Result<()> {
+        let mut view = View::new(96, "en")?;
+        let mut model = Model::default();
+        model.set_liquid_glass(true);
+        let pose = Pose {
+            height: 90.,
+            ..Default::default()
+        };
+        let fill = crate::canvas::HISTORY_SURFACE;
+        view.glass_access = crate::glass::GlassAccess::Contrast {
+            fill,
+            ink: crate::canvas::WHITE,
+        };
+        view.prepare(&model, pose, ((WIDTH - pose.width) * 0.5, SHELL_TOP));
+        let center = view.image.width() / 2;
+        assert_eq!(
+            view.image.get_pixel(center, pixel_bound(SHELL_TOP + 45.)).0,
+            [fill[0], fill[1], fill[2], 255]
+        );
+        view.glass_access = crate::glass::GlassAccess::Opaque;
+        view.prepare(&model, pose, ((WIDTH - pose.width) * 0.5, SHELL_TOP));
+        assert_eq!(
+            view.image.get_pixel(center, pixel_bound(SHELL_TOP + 45.))[3],
+            255
+        );
         Ok(())
     }
 

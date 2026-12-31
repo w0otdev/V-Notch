@@ -1,4 +1,5 @@
 //! Optical layers in the same paint order as `GlassMaterialClipHost` in `MainWindow.xaml`.
+use crate::canvas::{Color, DARK_INK};
 use crate::motion::mix;
 use crate::render::byte;
 use image::RgbaImage;
@@ -7,7 +8,90 @@ use vnotch_core::glass::{
     CpuRimOpacities, GlassMapParams, RoundedRectQuery, compute_cpu_rim_opacities,
     generate_micro_grain_pbgra32, rounded_rect_edge_superellipse,
 };
+use vnotch_core::imaging::palette::{get_contrast_ratio, get_relative_luminance};
 use vnotch_core::settings::LiquidGlassConfig;
+
+pub(super) struct LightRange {
+    mean: f64,
+    darkest: Color,
+    brightest: Color,
+}
+
+impl LightRange {
+    pub(super) fn sample(image: &RgbaImage) -> Self {
+        let (width, height) = image.dimensions();
+        let mut darkest = [255; 3];
+        let mut brightest = [0; 3];
+        let mut low = 1.0;
+        let mut high = 0.0;
+        let mut sum = 0.0;
+        let mut count = 0_u32;
+        let dx = (width / 32).max(1) as usize;
+        let dy = (height / 12).max(1) as usize;
+        for y in (height / 8..height - height / 8).step_by(dy) {
+            for x in (width / 16..width - width / 16).step_by(dx) {
+                let [r, g, b, a] = image.get_pixel(x, y).0;
+                let over_black = [r, g, b];
+                let over_white = over_black.map(|v| v.saturating_add(255 - a));
+                let min = get_relative_luminance(over_black);
+                let max = get_relative_luminance(over_white);
+                if min < low {
+                    low = min;
+                    darkest = over_black;
+                }
+                if max > high {
+                    high = max;
+                    brightest = over_white;
+                }
+                sum += f64::midpoint(min, max);
+                count += 1;
+            }
+        }
+        Self {
+            mean: sum / f64::from(count.max(1)),
+            darkest,
+            brightest,
+        }
+    }
+
+    pub(super) fn dark_ink(&self, previous: bool) -> bool {
+        self.mean > if previous { 0.18 } else { 0.28 }
+    }
+
+    pub(super) fn overlay(&self, ink: Color, glow: u8) -> [u8; 4] {
+        let lighten = ink == DARK_INK;
+        let [r, g, b] = if lighten {
+            self.darkest
+        } else {
+            self.brightest
+        };
+        let layer = |alpha| {
+            let gray = if lighten { alpha } else { 0 };
+            [gray, gray, gray, alpha]
+        };
+        let readable = |alpha| {
+            let mut pixel = [r, g, b, 255];
+            blend(&mut pixel, layer(alpha));
+            if !lighten && glow > 0 {
+                blend(&mut pixel, [glow; 4]);
+            }
+            get_contrast_ratio(ink, [pixel[0], pixel[1], pixel[2]]) >= 4.5
+        };
+        if readable(0) {
+            return [0; 4];
+        }
+        let (mut low, mut high) = (1_u8, 255_u8);
+        while low < high {
+            let mid = u8::midpoint(low, high);
+            if readable(mid) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        layer(high)
+    }
+}
 
 type Stop = (f64, u32);
 
@@ -98,7 +182,7 @@ fn div255_round(n: u16) -> u8 {
 }
 
 #[inline]
-fn blend(pixel: &mut [u8; 4], layer: [u8; 4]) {
+pub(super) fn blend(pixel: &mut [u8; 4], layer: [u8; 4]) {
     let keep = u16::from(255 - layer[3]);
     pixel[0] = layer[0] + div255_round(u16::from(pixel[0]) * keep);
     pixel[1] = layer[1] + div255_round(u16::from(pixel[1]) * keep);
@@ -275,7 +359,11 @@ fn blend_swar_pixel(px: [u8; 4], base_rb: u32, base_ga: u32, keep: u32) -> [u8; 
     (out_rb | out_ga).to_le_bytes()
 }
 
-fn apply_interior_span(line: &mut [[u8; 4]], base: [u8; 4], clip_lut: Option<&[u8; 256]>) {
+pub(super) fn apply_interior_span(
+    line: &mut [[u8; 4]],
+    base: [u8; 4],
+    clip_lut: Option<&[u8; 256]>,
+) {
     let keep = u32::from(255 - base[3]);
     let base_rb = u32::from(base[0]) | (u32::from(base[2]) << 16);
     let base_ga = u32::from(base[1]) | (u32::from(base[3]) << 16);

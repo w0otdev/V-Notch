@@ -36,6 +36,27 @@ fn make_glass_request(
 }
 
 #[test]
+fn glass_access_rejects_late_capture_and_draws_a_contrast_border() -> crate::Result<()> {
+    let mut view = make_test_view(true)?;
+    let frame = view.frame(0.0);
+    let mut ui = Renderer::new(96, false)?;
+    ui.configure(&view.settings);
+    let req = make_glass_request(&frame, &view.settings.liquid_glass, ui.scale)?;
+    let plate = crate::glass::Plate::synthetic_for_test(&req.plan, &req.config, true)?;
+    let fill = crate::canvas::HISTORY_SURFACE;
+    ui.style.glass_access = crate::glass::GlassAccess::Contrast {
+        fill,
+        ink: crate::canvas::WHITE,
+    };
+    ui.set_glass(Some(plate));
+    assert!(ui.glass.is_none());
+    ShellPainter::bind(&mut ui).paint_glass_backdrop(&frame, 0.0, None);
+    assert_eq!(ui.surface.get_pixel(WIDTH / 2, 0).0, [255; 4]);
+    assert_eq!(&ui.surface.get_pixel(WIDTH / 2, 10).0[..3], &fill);
+    Ok(())
+}
+
+#[test]
 fn glass_fallback_is_only_opaque_while_waiting_for_capture() -> crate::Result<()> {
     let mut view = make_test_view(true)?;
     view.settings.liquid_glass.opacity = 0.0;
@@ -44,15 +65,15 @@ fn glass_fallback_is_only_opaque_while_waiting_for_capture() -> crate::Result<()
     ui.configure(&view.settings);
     let center = (WIDTH / 2, crate::canvas::pixel_bound(frame.height * 0.5));
     let alpha = |ui: &Renderer| ui.surface.get_pixel(center.0, center.1)[3];
-    ShellPainter::bind(&mut ui).paint_glass_backdrop(&frame, 0.0);
+    ShellPainter::bind(&mut ui).paint_glass_backdrop(&frame, 0.0, None);
     assert_eq!(alpha(&ui), 255);
     let req = make_glass_request(&frame, &view.settings.liquid_glass, ui.scale)?;
     let plate = crate::glass::Plate::synthetic_for_test(&req.plan, &req.config, true)?;
     ui.set_glass(Some(plate));
-    ShellPainter::bind(&mut ui).paint_glass_backdrop(&frame, 0.0);
+    ShellPainter::bind(&mut ui).paint_glass_backdrop(&frame, 0.0, None);
     assert!(alpha(&ui) < 255);
     ui.set_glass(None);
-    ShellPainter::bind(&mut ui).paint_glass_backdrop(&frame, 0.0);
+    ShellPainter::bind(&mut ui).paint_glass_backdrop(&frame, 0.0, None);
     assert_eq!(alpha(&ui), 255);
     assert_eq!(ui.surface.get_pixel(0, 0)[3], 0);
     Ok(())

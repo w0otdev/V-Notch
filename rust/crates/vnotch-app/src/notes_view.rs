@@ -80,6 +80,38 @@ mod tests {
     }
 
     #[test]
+    fn glass_editor_keeps_the_same_reading_surface_over_white_and_black() -> Result<()> {
+        let locale = LocaleService::new(&[]);
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        "liquidglass".clone_into(&mut view.settings.notch_style);
+        view.notes.persistence.ready = true;
+        view.notes.activate(Hit::New, 0.);
+        let mut page = View::new(96)?;
+        page.sync(&mut view.notes, &locale, 500.)?;
+        for gray in [0, 255] {
+            let mut image = RgbaImage::from_pixel(600, 328, image::Rgba([gray, gray, gray, 255]));
+            let target = Target {
+                image: &mut image,
+                scale: 1.,
+                origin: (0., 0.),
+                opacity: 1.,
+                clip: Clip {
+                    left: 0,
+                    top: 0,
+                    right: 600,
+                    bottom: 328,
+                },
+            };
+            page.draw(target, (&view, &locale), 500.)?;
+            assert_eq!(&image.get_pixel(440, 200).0[..3], &HISTORY_SURFACE);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn editor_keeps_one_empty_line_and_scrolls_above_status_messages() -> Result<()> {
         let mut notes = Notes::default();
         notes.persistence.ready = true;
@@ -800,11 +832,11 @@ impl Panel<'_, '_> {
         let rect = scaled_rect([LEFT, y, LIST[2], ROW - 4.], scale);
         if hover > 0. && active < 1. {
             self.canvas.target.opacity = alpha * hover * (1. - active);
-            draw_history_card(&mut self.canvas, rect, false, (self.accent, self.glass));
+            draw_history_card(&mut self.canvas, rect, false, (self.accent, false));
         }
         if active > 0. {
             self.canvas.target.opacity = alpha * active;
-            draw_history_card(&mut self.canvas, rect, true, (self.accent, self.glass));
+            draw_history_card(&mut self.canvas, rect, true, (self.accent, false));
         }
         self.canvas.target.opacity = alpha;
         self.row_text(index, y)?;
@@ -858,7 +890,7 @@ impl Panel<'_, '_> {
         let (hover, focus, _) = notes.pose(hit, self.now);
         let base = HISTORY_SURFACE;
         self.canvas
-            .control_fill(EDITOR, 14., (tint(base, WHITE, 0.015 * hover), self.glass));
+            .fill(EDITOR, 14., tint(base, WHITE, 0.015 * hover));
         if focus > 0. {
             self.canvas
                 .rounded_ring(EDITOR, 14., (1., tint(base, self.accent, 0.42 * focus)));

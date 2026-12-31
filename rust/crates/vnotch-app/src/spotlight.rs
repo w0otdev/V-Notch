@@ -352,6 +352,19 @@ impl Spotlight {
         self.apply_settings_with_commit(settings, reduced, true)
     }
 
+    pub(super) fn set_reduced_motion(&mut self, reduced: bool) {
+        if reduced && !self.scene.model.reduced && self.scene.model.liquid_glass() {
+            let motion = &mut self.scene.frame.motion;
+            motion.duration = 0.;
+            motion.delay = 0.;
+            motion.ears = motion::EarAnim::default();
+            self.scene.glass.open_snapshot = None;
+            let shade = &mut self.scene.glass.readability;
+            shade.snap(shade.target());
+        }
+        self.scene.model.reduced = reduced;
+    }
+
     #[allow(
         clippy::fn_params_excessive_bools,
         reason = "Distinct reduced-motion and commit flags matching settings coordinator hook"
@@ -367,7 +380,7 @@ impl Spotlight {
         }
         self.scene.frame.animation_fps = super::frame_clock::dialog_fps(settings, None);
         self.settings = settings.clone();
-        self.scene.model.reduced = reduced;
+        self.set_reduced_motion(reduced);
         self.apply_invisible(settings.invisible_mode);
         self.session()
             .frame_update()

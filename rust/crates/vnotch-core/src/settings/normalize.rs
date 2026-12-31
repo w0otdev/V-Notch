@@ -72,13 +72,13 @@ pub fn normalize_liquid_glass(g: &mut LiquidGlassConfig) -> bool {
 fn normalize_glass_optics(g: &mut LiquidGlassConfig, changed: &mut bool) {
     clamp_f64(&mut g.blur_amount, (0.0, 1.0, 0.3), changed);
     clamp_f64(&mut g.refraction, (0.0, 1.5, 1.0), changed);
-    clamp_f64(&mut g.edge_bend, (0.0, 10.0, 1.65), changed);
-    clamp_f64(&mut g.chromatic_aberration, (0.0, 1.0, 0.56), changed);
-    clamp_f64(&mut g.edge_highlight, (0.0, 1.0, 0.1), changed);
-    clamp_f64(&mut g.touch_light, (0.0, 3.0, 0.9), changed);
+    clamp_f64(&mut g.edge_bend, (0.0, 10.0, 1.50), changed);
+    clamp_f64(&mut g.chromatic_aberration, (0.0, 1.0, 0.20), changed);
+    clamp_f64(&mut g.edge_highlight, (0.0, 1.0, 0.24), changed);
+    clamp_f64(&mut g.touch_light, (0.0, 3.0, 0.0), changed);
     clamp_f64(&mut g.specular, (0.0, 1.0, 0.0), changed);
     clamp_f64(&mut g.fresnel, (0.0, 1.0, 0.0), changed);
-    clamp_f64(&mut g.distortion, (0.0, 1.0, 0.32), changed);
+    clamp_f64(&mut g.distortion, (0.0, 1.0, 0.08), changed);
     clamp_i32(&mut g.corner_radius, 0, 50, changed);
     clamp_f64(&mut g.z_radius, (0.05, 0.60, 0.23), changed);
     clamp_f64(&mut g.opacity, (0.0, 1.0, 1.0), changed);
@@ -98,7 +98,7 @@ fn normalize_glass_refraction(g: &mut LiquidGlassConfig, changed: &mut bool) {
     clamp_f64(&mut g.refraction_c, (0.0, 20.0, 5.2), changed);
     clamp_f64(&mut g.refraction_d, (0.0, 20.0, 6.9), changed);
     clamp_f64(&mut g.f_power, (0.1, 10.0, 1.0), changed);
-    clamp_f64(&mut g.noise, (0.0, 1.0, 0.066), changed);
+    clamp_f64(&mut g.noise, (0.0, 1.0, 0.04), changed);
     clamp_f64(&mut g.glow_weight, (-2.0, 2.0, 0.692), changed);
     clamp_f64(&mut g.glow_bias, (-2.0, 2.0, -0.040), changed);
     clamp_f64(&mut g.glow_edge0, (-2.0, 2.0, 0.441), changed);

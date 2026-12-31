@@ -189,8 +189,8 @@ pub(super) fn compact_music(
 
 pub(super) fn labels_over_fill(renderer: &Renderer, frame: &Frame) -> bool {
     frame.page == vnotch_core::platform::NotchView::Compact
-        && renderer.style.fill != [0; 3]
-        && !renderer.style.glass_enabled(renderer.glass.as_ref())
+        && (renderer.style.liquid_glass
+            || (renderer.style.fill != [0; 3] && renderer.glass.is_none()))
 }
 
 pub(super) fn compact_labels(

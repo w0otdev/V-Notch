@@ -113,7 +113,21 @@ impl Renderer {
         })
     }
 
+    pub(crate) fn live_glass(&self) -> bool {
+        self.style.glass_access == crate::glass::GlassAccess::Live
+    }
+
+    pub(crate) fn refresh_glass_access(&mut self) {
+        let access = crate::glass::GlassAccess::system();
+        if self.style.glass_access != access {
+            self.style.glass_access = access;
+            self.set_glass(None);
+            self.cache.invalidate_overlays();
+        }
+    }
+
     pub fn set_glass(&mut self, plate: Option<crate::glass::Plate>) {
+        let plate = plate.filter(|_| self.live_glass());
         if self.glass.is_none() && plate.is_none() {
             return;
         }
@@ -193,6 +207,13 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, frame: &Frame, time: &SYSTEMTIME, view: &MainView) -> super::Result<()> {
+        if self.style.liquid_glass {
+            self.style.compact_ink = match (self.style.glass_access, self.glass.as_ref()) {
+                (crate::glass::GlassAccess::Contrast { ink, .. }, _) => ink,
+                (_, Some(plate)) => plate.compact_ink(frame, self.style.compact_ink),
+                _ => crate::canvas::WHITE,
+            };
+        }
         self.notices.sync_device_panel(
             self.dpi,
             &self.locale,

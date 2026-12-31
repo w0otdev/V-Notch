@@ -1026,6 +1026,19 @@ fn open_snapshot_drops_immediately_once_open_morph_finishes() -> Result<()> {
 }
 
 #[test]
+fn reduced_motion_stops_an_active_glass_transition() -> Result<()> {
+    let mut popup = test_popup(false)?;
+    popup.scene.model.set_liquid_glass(true);
+    popup.scene.frame.motion = Motion::open(0., 280., None, false);
+    popup.scene.glass.readability.set_cubic_in_out(1., 0., 360.);
+    popup.set_reduced_motion(true);
+    assert!(popup.scene.model.reduced);
+    assert!(!popup.scene.frame.motion.moving(20.));
+    assert!(!popup.scene.glass.readability.moving(20.));
+    popup.shutdown()
+}
+
+#[test]
 fn open_snapshot_skips_delay_under_reduced_motion() -> Result<()> {
     let mut popup = test_popup(true)?;
     popup.session().sync_surface()?;

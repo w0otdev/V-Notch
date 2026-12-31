@@ -1,6 +1,6 @@
 use super::{
     Frame, GLASS_FRAME, MainView, NotchSettings, RELEASE, Renderer, Result, Surface, frame_clock,
-    outside_shell, reduce_motion, visibility,
+    outside_shell, visibility,
 };
 use std::time::Instant;
 use windows_sys::Win32::{
@@ -24,7 +24,7 @@ impl GlassSession {
     ) -> Result<crate::glass::worker::Request> {
         let data = &view.settings;
         let mut config = data.liquid_glass.clone();
-        let reduced = reduce_motion(view);
+        let reduced = view.reduced();
         if !config.use_gpu_refraction {
             self.pointer.hide();
         }
@@ -111,6 +111,7 @@ impl GlassSession {
             .as_ref()
             .and_then(crate::glass::worker::Worker::receive)
             && !visibility.hidden()
+            && renderer.live_glass()
             && settings.notch_style.eq_ignore_ascii_case("liquidglass")
         {
             renderer.set_glass(Some(plate));

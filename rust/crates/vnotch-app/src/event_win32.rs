@@ -11,6 +11,7 @@ fn desktop_event(host: &mut Preview, msg: &MSG) -> Result<Option<bool>> {
     }
     if matches!(msg.message, WM_SETTINGCHANGE | super::TEXT_SCALE_CHANGED) {
         host.refresh_motion();
+        host.surface.renderer.refresh_glass_access();
         if msg.wParam == SPI_SETWORKAREA as usize
             || host.surface_dpi()? != host.surface.renderer.dpi
         {

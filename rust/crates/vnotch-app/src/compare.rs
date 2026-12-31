@@ -70,7 +70,7 @@ mod tests {
                         series == GlassSeries::Gpu
                     );
                     if *tag == "custom" {
-                        assert_eq!(settings.liquid_glass.edge_bend, 1.65);
+                        assert_eq!(settings.liquid_glass.edge_bend, 1.50);
                     }
                 }
                 assert_eq!(presets.len(), PRESETS.len());

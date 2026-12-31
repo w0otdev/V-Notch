@@ -57,6 +57,7 @@ impl<'a> CalendarPass<'a> {
         frame: &Frame,
         time: &SYSTEMTIME,
         view: &MainView,
+        ink: Option<crate::canvas::Color>,
     ) -> crate::Result<()> {
         let top = self.tiles.viewport.shell_top(frame);
         let restore_y = frame.completion_restore.map_or(0.0, |r| r.y);
@@ -80,6 +81,7 @@ impl<'a> CalendarPass<'a> {
         crate::widgets::Widgets::get(self.widgets, self.dpi)?.compact(
             target,
             frame,
+            ink,
             &Content {
                 time,
                 view,

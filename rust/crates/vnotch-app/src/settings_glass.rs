@@ -228,6 +228,9 @@ pub fn select_preset(data: &mut NotchSettings, index: usize) {
         _ => custom.clone(),
     };
     next.target_fps = current.target_fps;
+    if current.touch_light <= 0.0 && tag != "custom" {
+        next.touch_light = 0.0;
+    }
     next.use_gpu_refraction = current.use_gpu_refraction;
     next.use_ultimate_gpu = current.use_ultimate_gpu;
     next.hide_from_screen_capture = current.hide_from_screen_capture;
@@ -533,6 +536,7 @@ mod tests {
                 assert_eq!(selected, Some(index));
                 let config = &editor.data.liquid_glass;
                 assert_eq!(GlassField::Blur.read(config), expected);
+                assert_eq!(GlassField::TouchLight.read(config), 0);
                 assert_eq!(config.target_fps, 120);
                 assert!(config.hide_from_screen_capture && config.use_ultimate_gpu);
                 assert!(!config.use_gpu_refraction);
@@ -542,15 +546,7 @@ mod tests {
         }
         editor.edit(Action::Select(Choice::GlassPreset, 0), 0.0);
         assert_eq!(editor.data.liquid_glass_custom.as_ref(), Some(&custom));
-        // Returning from Clear changes the displayed bend from 150 to 165,
-        // so ElasticSlider snaps it to 170 without rewriting the custom slot.
-        assert_eq!(
-            editor.data.liquid_glass,
-            LiquidGlassConfig {
-                edge_bend: 1.7,
-                ..custom
-            }
-        );
+        assert_eq!(editor.data.liquid_glass, custom);
         assert!(initial.value_equals(&editor.cancel()));
     }
 
@@ -558,8 +554,8 @@ mod tests {
     fn glass_preset_snaps_changed_values_and_edit_preserves_hidden_curve() {
         let mut editor = Editor::new(&NotchSettings::default(), Section::Skins);
         editor.edit(Action::Select(Choice::Skin, 1), 0.0);
-        assert_eq!(GlassField::EdgeBend.read(&editor.data.liquid_glass), 165);
-        assert_eq!(GlassField::Grain.read(&editor.data.liquid_glass), 8);
+        assert_eq!(GlassField::EdgeBend.read(&editor.data.liquid_glass), 150);
+        assert_eq!(GlassField::Grain.read(&editor.data.liquid_glass), 4);
         editor.edit(Action::Select(Choice::GlassPreset, 1), 0.0);
         let frosted = &editor.data.liquid_glass;
         assert_eq!(GlassField::EdgeBend.read(frosted), 120);
@@ -573,6 +569,16 @@ mod tests {
         assert_eq!(editor.data.liquid_glass, expected);
         assert_eq!(editor.data.liquid_glass_custom, Some(expected));
         assert_eq!(editor.data.liquid_glass.variant, 1);
+    }
+
+    #[test]
+    fn touch_light_opt_in_round_trips_through_preset_changes() {
+        let mut data = NotchSettings::default();
+        GlassField::TouchLight.edit(&mut data, 75);
+        select_preset(&mut data, 1);
+        assert!(data.liquid_glass.touch_light > 0.);
+        select_preset(&mut data, 0);
+        assert_eq!(GlassField::TouchLight.read(&data.liquid_glass), 75);
     }
 
     #[test]
