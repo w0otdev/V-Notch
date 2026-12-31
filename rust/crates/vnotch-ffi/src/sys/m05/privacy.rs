@@ -926,9 +926,15 @@ impl ObsIncrementalLog {
 }
 
 fn wide_z_to_utf8_stack<'a>(wide: &[u16], out: &'a mut [u8; 512]) -> &'a str {
-    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
     let mut pos = 0usize;
-    for decoded in char::decode_utf16(wide[..end].iter().copied()) {
+    for (&unit, byte) in wide.iter().zip(out.iter_mut()) {
+        if unit == 0 || unit > 0x7f {
+            break;
+        }
+        *byte = unit.to_le_bytes()[0];
+        pos += 1;
+    }
+    for decoded in char::decode_utf16(wide[pos..].iter().copied().take_while(|&unit| unit != 0)) {
         let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
         let len = ch.len_utf8();
         if pos + len > out.len() {
@@ -940,23 +946,14 @@ fn wide_z_to_utf8_stack<'a>(wide: &[u16], out: &'a mut [u8; 512]) -> &'a str {
     std::str::from_utf8(&out[..pos]).unwrap_or("")
 }
 
-fn build_mic_needles_into(raw_names: &[String], display_names: &[String], out: &mut Vec<String>) {
-    out.clear();
-    if raw_names.is_empty() && display_names.is_empty() {
-        return;
-    }
-    for raw in raw_names {
-        let needle = decode_non_packaged_path(raw)
-            .as_deref()
-            .map_or_else(|| strip_exe_suffix(raw).to_owned(), extract_file_stem);
-        out.push(needle);
-    }
-    out.extend(display_names.iter().cloned());
+fn mic_executable_stem(raw: &str) -> String {
+    decode_non_packaged_path(raw)
+        .as_deref()
+        .map_or_else(|| strip_exe_suffix(raw).to_owned(), extract_file_stem)
 }
 
 #[derive(Default)]
 struct PrivacyPollScratch {
-    mic_needles: Vec<String>,
     mic_pids: Vec<u32>,
     clipping_host_pids: Vec<u32>,
     capture_tool_pids: Vec<u32>,
@@ -969,7 +966,6 @@ struct PrivacyPollScratch {
 
 impl PrivacyPollScratch {
     fn begin_tick(&mut self) {
-        self.mic_needles.clear();
         self.mic_pids.clear();
         self.clipping_host_pids.clear();
         self.capture_tool_pids.clear();
@@ -1019,7 +1015,6 @@ impl PrivacyPollScratch {
         shrink_vec_if_excess(&mut self.clipping_host_pids, MAX_SCRATCH_PID_CAP);
         shrink_vec_if_excess(&mut self.capture_tool_pids, MAX_SCRATCH_PID_CAP);
         shrink_vec_if_excess(&mut self.seen_ffmpeg_pids, MAX_SCRATCH_PID_CAP);
-        shrink_vec_if_excess(&mut self.mic_needles, MAX_SCRATCH_PID_CAP);
     }
 
     fn release_idle(&mut self) {
@@ -1038,6 +1033,7 @@ fn inspect_process_entry(
     pid: u32,
     recorders: &mut [bool; 3],
     scratch: &mut PrivacyPollScratch,
+    apps: &CollectedCapabilities,
 ) {
     if exe.eq_ignore_ascii_case("obs64.exe") || exe.eq_ignore_ascii_case("obs32.exe") {
         recorders[0] = true;
@@ -1058,17 +1054,20 @@ fn inspect_process_entry(
     } else if is_capture_process_name(stem) {
         scratch.capture_tool_pids.push(pid);
     }
-    if !scratch.mic_needles.is_empty()
-        && scratch
-            .mic_needles
-            .iter()
-            .any(|n| stem.eq_ignore_ascii_case(n) || contains_consumer_icase(stem, n))
+    if apps
+        .mic_stems
+        .iter()
+        .chain(&apps.mic_apps)
+        .any(|name| stem.eq_ignore_ascii_case(name) || contains_consumer_icase(stem, name))
     {
         scratch.mic_pids.push(pid);
     }
 }
 
-fn scan_recorders_and_mic_fast(scratch: &mut PrivacyPollScratch) -> [bool; 3] {
+fn scan_recorders_and_mic_fast(
+    scratch: &mut PrivacyPollScratch,
+    apps: &CollectedCapabilities,
+) -> [bool; 3] {
     let mut recorders = [false; 3];
     // SAFETY: `TH32CS_SNAPPROCESS` with pid `0` snapshots active process entries cleanly.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -1096,7 +1095,7 @@ fn scan_recorders_and_mic_fast(scratch: &mut PrivacyPollScratch) -> [bool; 3] {
     loop {
         let exe = wide_z_to_utf8_stack(&entry.szExeFile, &mut utf8_buf);
         if !exe.is_empty() {
-            inspect_process_entry(exe, entry.th32ProcessID, &mut recorders, scratch);
+            inspect_process_entry(exe, entry.th32ProcessID, &mut recorders, scratch, apps);
         }
         // SAFETY: `entry` remains valid for subsequent Toolhelp iterations.
         if unsafe { Process32NextW(handle.0, &raw mut entry) } == 0 {
@@ -1107,14 +1106,12 @@ fn scan_recorders_and_mic_fast(scratch: &mut PrivacyPollScratch) -> [bool; 3] {
 }
 
 fn poll_recorders_and_mic_fast(
-    raw_names: &[String],
-    display_names: &[String],
+    apps: &CollectedCapabilities,
     obs_log: &Mutex<ObsIncrementalLog>,
     scratch: &mut PrivacyPollScratch,
 ) -> RecorderPollResult {
     scratch.begin_tick();
-    build_mic_needles_into(raw_names, display_names, &mut scratch.mic_needles);
-    let [has_obs, has_bandicam, ffmpeg_recording] = scan_recorders_and_mic_fast(scratch);
+    let [has_obs, has_bandicam, ffmpeg_recording] = scan_recorders_and_mic_fast(scratch, apps);
     let bandicam_recording = has_bandicam && is_bandicam_recording_locked();
     let capture_overlay_visible =
         detect_capture_overlay_window_fast(&scratch.clipping_host_pids, &scratch.capture_tool_pids);
@@ -1350,8 +1347,9 @@ fn query_full_path_with_file_part(raw_wide: &[u16]) -> Option<String> {
 }
 
 struct OverlayEnumCtx<'a> {
-    screen_w: i32,
-    screen_h: i32,
+    screen_size: Option<(i32, i32)>,
+    class_wide: [u16; 128],
+    class_utf8: [u8; 512],
     clipping_host_pids: &'a [u32],
     capture_tool_pids: &'a [u32],
     found: bool,
@@ -1361,13 +1359,10 @@ fn detect_capture_overlay_window_fast(
     clipping_host_pids: &[u32],
     capture_tool_pids: &[u32],
 ) -> bool {
-    // SAFETY: Query primary screen dimensions via `GetSystemMetrics`.
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    // SAFETY: Query primary screen dimensions via `GetSystemMetrics`.
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let mut ctx = OverlayEnumCtx {
-        screen_w,
-        screen_h,
+        screen_size: None,
+        class_wide: [0; 128],
+        class_utf8: [0; 512],
         clipping_host_pids,
         capture_tool_pids,
         found: false,
@@ -1403,8 +1398,8 @@ fn enum_overlay_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
     1
 }
 
-fn is_capture_overlay_candidate(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
-    let mut cls_buf = [0u16; 128];
+fn is_capture_overlay_candidate(hwnd: HWND, ctx: &mut OverlayEnumCtx<'_>) -> bool {
+    let cls_buf = &mut ctx.class_wide;
     // SAFETY: `cls_buf` accepts up to 128 UTF-16 code units.
     let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), 128) };
     let Ok(cls_usize) = usize::try_from(cls_len) else {
@@ -1413,8 +1408,10 @@ fn is_capture_overlay_candidate(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
     if cls_usize == 0 {
         return false;
     }
-    let mut cls_utf8 = [0u8; 512];
-    let class_name = wide_z_to_utf8_stack(&cls_buf[..cls_usize.min(cls_buf.len())], &mut cls_utf8);
+    let class_name = wide_z_to_utf8_stack(
+        &cls_buf[..cls_usize.min(cls_buf.len())],
+        &mut ctx.class_utf8,
+    );
     if is_capture_overlay(class_name, "", false) {
         return true;
     }
@@ -1442,8 +1439,12 @@ fn is_window_uncloaked(hwnd: HWND) -> bool {
     !(hr >= 0 && cloaked != 0)
 }
 
-fn is_borderless_fullscreen(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
-    if ctx.screen_w <= 0 || ctx.screen_h <= 0 {
+fn is_borderless_fullscreen(hwnd: HWND, ctx: &mut OverlayEnumCtx<'_>) -> bool {
+    let (screen_w, screen_h) = *ctx.screen_size.get_or_insert_with(|| {
+        // SAFETY: Both constants query the primary screen dimensions.
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+    });
+    if screen_w <= 0 || screen_h <= 0 {
         return false;
     }
     let mut rc = RECT {
@@ -1454,8 +1455,8 @@ fn is_borderless_fullscreen(hwnd: HWND, ctx: &OverlayEnumCtx<'_>) -> bool {
     };
     // SAFETY: `rc` is a valid stack `RECT`.
     (unsafe { GetWindowRect(hwnd, &raw mut rc) } != 0)
-        && (rc.right - rc.left) >= ctx.screen_w - 4
-        && (rc.bottom - rc.top) >= ctx.screen_h - 4
+        && (rc.right - rc.left) >= screen_w - 4
+        && (rc.bottom - rc.top) >= screen_h - 4
 }
 
 struct PrivacyInner {
@@ -1475,7 +1476,7 @@ struct PrivacyInner {
 #[derive(Default)]
 struct CollectedCapabilities {
     mic_apps: Vec<String>,
-    mic_raw_names: Vec<String>,
+    mic_stems: Vec<String>,
     camera_apps: Vec<String>,
     screen_apps: Vec<String>,
     location_apps: Vec<String>,
@@ -1492,12 +1493,7 @@ impl PrivacyInner {
 
         let mut collected = self.collect_capability_apps(reg_changed, now_ms, now_ticks);
         let mut scratch = self.poll_scratch.lock();
-        let rec = poll_recorders_and_mic_fast(
-            &collected.mic_raw_names,
-            &collected.mic_apps,
-            &self.obs_log,
-            &mut scratch,
-        );
+        let rec = poll_recorders_and_mic_fast(&collected, &self.obs_log, &mut scratch);
         append_recorder_names(&mut collected.screen_apps, rec);
 
         let (mic_signal_active, _) = self.mic_probe.rebuild_and_sample(
@@ -1550,17 +1546,16 @@ impl PrivacyInner {
             return CollectedCapabilities::default();
         };
         let mic_apps = merge_capability_names(&slots[0]);
-        let mic_raw_names = if slots[0].is_empty() {
-            Vec::new()
-        } else {
-            slots[0].iter().map(|u| u.raw_name.clone()).collect()
-        };
+        let mic_stems = slots[0]
+            .iter()
+            .map(|usage| mic_executable_stem(&usage.raw_name))
+            .collect();
         let camera_apps = merge_capability_names(&slots[1]);
         let screen_apps = merge_screen_slots(&slots[2], &slots[3]);
         let location_apps = merge_capability_names(&slots[4]);
         CollectedCapabilities {
             mic_apps,
-            mic_raw_names,
+            mic_stems,
             camera_apps,
             screen_apps,
             location_apps,
@@ -1649,8 +1644,11 @@ impl PrivacyMonitorHost {
         self.inner.enabled.store(enabled, Ordering::Release);
         if enabled {
             self.inner.consent_cache.mark_dirty();
-            self.try_schedule_restart();
-            self.inner.wake.notify_one();
+            if self.worker_abort.lock().is_some() {
+                self.inner.wake.notify_one();
+            } else {
+                self.try_schedule_restart();
+            }
         } else {
             self.inner.mic_probe.clear();
             self.inner.obs_log.lock().reset();
@@ -1960,6 +1958,37 @@ pub fn utc_now_dotnet_ticks() -> i64 {
 #[cfg(test)]
 mod self_capture_tests {
     use super::{MAX_FFMPEG_PID_CACHE, PrivacyPollScratch, is_self_consumer_with_exe};
+
+    #[test]
+    fn privacy_names_stop_at_nul_and_keep_non_ascii_characters() {
+        let mut out = [0u8; 512];
+        for name in ["obs64.exe", "Máy🎤.exe", "ScreenClippingHost", ""] {
+            let wide: Vec<_> = name.encode_utf16().chain([0, 65]).collect();
+            assert_eq!(super::wide_z_to_utf8_stack(&wide, &mut out), name);
+        }
+        assert_eq!(
+            super::wide_z_to_utf8_stack(&[65, 0xd800, 66], &mut out),
+            "A\u{fffd}B"
+        );
+        let mut long = [65u16; 512];
+        long[511] = 0x20ac;
+        assert_eq!(super::wide_z_to_utf8_stack(&long, &mut out).len(), 511);
+    }
+
+    #[test]
+    fn mic_detection_matches_both_executable_stems_and_display_names() {
+        let apps = super::CollectedCapabilities {
+            mic_stems: vec![super::mic_executable_stem("C:#Apps#VoiceApp.EXE")],
+            mic_apps: vec!["Studio".to_owned()],
+            ..Default::default()
+        };
+        let mut scratch = PrivacyPollScratch::default();
+        let mut recorders = [false; 3];
+        for (exe, pid) in [("voiceapp.exe", 1), ("MyStudio.exe", 2), ("other.exe", 3)] {
+            super::inspect_process_entry(exe, pid, &mut recorders, &mut scratch, &apps);
+        }
+        assert_eq!(scratch.mic_pids, [1, 2]);
+    }
 
     #[test]
     fn self_consumer_excludes_current_vnotch_executable_only() {
