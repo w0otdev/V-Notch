@@ -64,19 +64,22 @@ impl MainAtlas {
             vnotch_core::platform::round_to_i32_ties_even(ICON * ATLAS_SCALE).cast_unsigned();
         let full_w = rgba.width() + height * 2;
         let mut atlas = GrayImage::new(full_w, rgba.height());
-        for y in 0..rgba.height() {
-            for x in 0..rgba.width() {
-                let pixel = rgba.get_pixel(x, y);
-                let luma = byte(f64::from(pixel[0]) * f64::from(pixel[3]) / 255.0);
-                atlas.put_pixel(x, y, image::Luma([luma]));
-            }
-        }
         let mut icon_alpha = GrayImage::new(full_w, height);
-        for y in 0..height {
-            for x in 0..rgba.width() {
-                icon_alpha.put_pixel(x, y, image::Luma([rgba.get_pixel(x, y)[3]]));
+        let mut alpha_rows = icon_alpha.as_mut().chunks_exact_mut(full_w as usize);
+        let pixels = rgba.as_raw().as_chunks::<4>().0;
+        let rows = pixels.chunks_exact(rgba.width() as usize);
+        for (src, dst) in rows.zip(atlas.as_mut().chunks_exact_mut(full_w as usize)) {
+            for (pixel, out) in src.iter().zip(dst) {
+                let product = u16::from(pixel[0]) * u16::from(pixel[3]);
+                *out = u8::try_from((product + 127) / 255).unwrap_or(u8::MAX);
+            }
+            if let Some(alpha) = alpha_rows.next() {
+                for (pixel, out) in src.iter().zip(alpha) {
+                    *out = pixel[3];
+                }
             }
         }
+        drop(rgba);
         rasterize_play_glyph(&mut atlas, &mut icon_alpha, PLAY_ICON * height);
         rasterize_notes_glyph(&mut atlas, &mut icon_alpha, height)?;
         playback_shadow(&mut icon_alpha)?;
@@ -516,33 +519,38 @@ fn play_glyph_polygon() -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn point_in_polygon((px, py): (f64, f64), poly: &[(f64, f64)]) -> bool {
-    let mut inside = false;
+fn play_glyph_crossings(poly: &[(f64, f64)], py: f64, crossings: &mut Vec<f64>) {
+    crossings.clear();
     let mut j = poly.len().saturating_sub(1);
     for i in 0..poly.len() {
         let (xi, yi) = poly[i];
         let (xj, yj) = poly[j];
-        if ((yi > py) != (yj > py)) && px < (xj - xi) * (py - yi) / (yj - yi) + xi {
-            inside = !inside;
+        if (yi > py) != (yj > py) {
+            crossings.push((xj - xi) * (py - yi) / (yj - yi) + xi);
         }
         j = i;
     }
-    inside
+    crossings.sort_unstable_by(f64::total_cmp);
 }
 
 fn rasterize_play_glyph(atlas: &mut GrayImage, icon_alpha: &mut GrayImage, origin_x: u32) {
+    const SPAN: std::ops::Range<u32> = 42..102;
     let poly = play_glyph_polygon();
     let samples = [0.125, 0.375, 0.625, 0.875];
-    for y in 42..102_u32 {
-        for x in 42..102_u32 {
-            let mut hits = 0_u32;
-            for sy in samples {
-                for sx in samples {
-                    if point_in_polygon((f64::from(x) + sx, f64::from(y) + sy), &poly) {
-                        hits += 1;
+    let mut crossings = Vec::new();
+    for y in SPAN {
+        let mut coverage = [0_u8; (SPAN.end - SPAN.start) as usize];
+        for sy in samples {
+            play_glyph_crossings(&poly, f64::from(y) + sy, &mut crossings);
+            for &[left, right] in crossings.as_chunks::<2>().0 {
+                for (x, hits) in SPAN.zip(&mut coverage) {
+                    for sx in samples {
+                        *hits += u8::from((left..right).contains(&(f64::from(x) + sx)));
                     }
                 }
             }
+        }
+        for (x, hits) in SPAN.zip(coverage) {
             if hits > 0 {
                 let cov = byte(f64::from(hits) * 255.0 / 16.0);
                 atlas.put_pixel(origin_x + x, y, image::Luma([cov]));
