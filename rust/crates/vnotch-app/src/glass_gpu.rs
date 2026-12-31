@@ -8,6 +8,7 @@ use vnotch_core::glass::{UiBatchBuilder, UiBatchStats, compute_rim_width};
 use vnotch_core::settings::LiquidGlassConfig;
 use vnotch_rust::sys::m12::gpu_glass::{GpuFrame, GpuGlass};
 use vnotch_rust::sys::m12::gpu_ui_batch::{GpuDriverKind, GpuUiBatchRenderer, GpuUiDrawReport};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
 
 #[allow(
     clippy::cast_possible_truncation,
@@ -68,10 +69,11 @@ fn source_as_le_bytes(source: &[u32]) -> &[u8] {
 
 const E_PENDING_HR: i32 = -2_147_483_638;
 
-pub(super) enum WindowGpuOutcome {
+pub(super) enum CaptureOutcome {
     Ready(Vec<u8>),
     Unchanged,
-    Unsupported,
+    Pending,
+    DesktopUnsupported,
 }
 
 fn validate_glass_readback(bgra: &[u8]) -> Result<()> {
@@ -101,7 +103,7 @@ impl GpuLens {
         &mut self,
         request: &super::worker::Request,
         force: bool,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<CaptureOutcome> {
         let plan = &request.plan;
         let mut frame = shader_frame(plan, &request.config, request.input);
         if !force {
@@ -111,8 +113,12 @@ impl GpuLens {
         let (w, h) = plan.output_size();
         self.uploaded_len = 0;
         match self.device.render_desktop(&frame) {
-            0 => self.read_frame(w, h).map(Some),
-            1 => Ok(None),
+            0 => self.read_frame(w, h).map(CaptureOutcome::Ready),
+            1 => Ok(CaptureOutcome::Unchanged),
+            E_PENDING_HR => Ok(CaptureOutcome::Pending),
+            hr if hr == DXGI_ERROR_UNSUPPORTED.0 && self.device.capture_backend() == 0 => {
+                Ok(CaptureOutcome::DesktopUnsupported)
+            }
             result => Err(format!("D3D11 desktop glass failed ({result:#010x})").into()),
         }
     }
@@ -121,7 +127,7 @@ impl GpuLens {
         &mut self,
         request: &super::worker::Request,
         force: bool,
-    ) -> Result<WindowGpuOutcome> {
+    ) -> Result<CaptureOutcome> {
         let plan = &request.plan;
         let mut frame = shader_frame(plan, &request.config, request.input);
         if !force {
@@ -131,9 +137,9 @@ impl GpuLens {
         let (w, h) = plan.output_size();
         self.uploaded_len = 0;
         match self.device.render_windows(&frame) {
-            0 => self.read_frame(w, h).map(WindowGpuOutcome::Ready),
-            1 => Ok(WindowGpuOutcome::Unchanged),
-            E_PENDING_HR => Ok(WindowGpuOutcome::Unsupported),
+            0 => self.read_frame(w, h).map(CaptureOutcome::Ready),
+            1 => Ok(CaptureOutcome::Unchanged),
+            E_PENDING_HR => Ok(CaptureOutcome::Pending),
             result => Err(format!("D3D11 window glass failed ({result:#010x})").into()),
         }
     }

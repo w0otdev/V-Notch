@@ -1,6 +1,6 @@
 //! At most one pending request and one rendered backdrop. All capture and lens work stays off the UI thread.
 use crate::Result;
-use crate::glass::gpu::{GpuLens, WindowGpuOutcome};
+use crate::glass::gpu::{CaptureOutcome, GpuLens};
 use crate::glass::{CpuLens, Plan, Plate};
 use crate::media::report;
 use parking_lot::{Condvar, Mutex};
@@ -140,23 +140,21 @@ struct State {
 
 impl State {
     fn same_viewport(&self, next: Option<&Request>) -> bool {
-        self.request
-            .as_ref()
-            .zip(next)
-            .is_some_and(|(old, new)| old.plan.same_viewport(&new.plan))
+        self.request.as_ref().zip(next).is_some_and(|(old, new)| {
+            old.invisible_mode == new.invisible_mode && old.plan.same_viewport(&new.plan)
+        })
     }
 
     fn update(&mut self, request: Option<Request>) -> bool {
         if self.request == request {
             return false;
         }
-        let same_material =
-            self.request
+        let same_material = self.same_viewport(request.as_ref())
+            && self
+                .request
                 .as_ref()
                 .zip(request.as_ref())
-                .is_some_and(|(old, new)| {
-                    old.config == new.config && old.plan.same_viewport(&new.plan)
-                });
+                .is_some_and(|(old, new)| old.config == new.config);
         if !same_material {
             self.generation = self.generation.wrapping_add(1);
             self.latest = None;
@@ -339,6 +337,7 @@ struct Capture {
     pixels: Vec<u32>,
     captured_source: Option<(i32, i32, i32, i32)>,
     publication: u64,
+    retry_desktop: Option<(Instant, u64)>,
     retry_gpu: Option<Instant>,
     retry_gpu_secs: u64,
 }
@@ -359,6 +358,7 @@ impl Capture {
             pixels: Vec::new(),
             captured_source: None,
             publication: 0,
+            retry_desktop: None,
             retry_gpu: None,
             retry_gpu_secs: 5,
         }
@@ -403,6 +403,7 @@ impl Capture {
     ) -> Result<Option<Plate>> {
         let plate = Plate::from_bgra(&request.plan, &request.lighting(), pixels, true)?;
         self.note_gpu_success();
+        self.retry_desktop = None;
         self.publication = 0;
         self.pipeline.previous.clear();
         self.pipeline.last = Some(request.clone());
@@ -410,39 +411,30 @@ impl Capture {
     }
 
     fn unchanged_gpu_frame(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
-        // S_FALSE can also mean capture is still starting. Let the compositor
-        // supply a frame unless the current lens can actually be reused.
         if !self.pipeline.last.as_ref()?.same_render_inputs(request) {
             return None;
         }
         self.note_gpu_success();
+        self.retry_desktop = None;
         Some(Ok(None))
     }
 
-    fn try_gpu_desktop(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
-        if self.gpu_backed_off() {
-            return None;
-        }
-        let force = !self
-            .pipeline
-            .last
-            .as_ref()
-            .is_some_and(|prev| prev.same_render_inputs(request));
-        match self
-            .ensure_gpu()
-            .and_then(|gpu| gpu.render_desktop(request, force))
-        {
-            Ok(Some(pixels)) => Some(self.finish_gpu_direct_plate(request, pixels)),
-            Ok(None) => self.unchanged_gpu_frame(request),
-            Err(error) => {
-                self.note_gpu_failure(&error);
-                None
-            }
-        }
+    fn defer_desktop(&mut self, now: Instant) {
+        let delay = self
+            .retry_desktop
+            .map_or(5, |(_, previous)| next_gpu_retry_secs(previous));
+        self.retry_desktop = Some((now + Duration::from_secs(delay), delay));
     }
 
-    fn try_gpu_windows(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
-        if self.gpu_backed_off() {
+    fn try_gpu_direct(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
+        if !request.config.use_gpu_refraction || self.gpu_backed_off() {
+            return None;
+        }
+        if request.invisible_mode
+            && self
+                .retry_desktop
+                .is_some_and(|(until, _)| Instant::now() < until)
+        {
             return None;
         }
         let force = !self
@@ -450,15 +442,22 @@ impl Capture {
             .last
             .as_ref()
             .is_some_and(|prev| prev.same_render_inputs(request));
-        match self
-            .ensure_gpu()
-            .and_then(|gpu| gpu.render_windows(request, force))
-        {
-            Ok(WindowGpuOutcome::Ready(pixels)) => {
+        match self.ensure_gpu().and_then(|gpu| {
+            if request.invisible_mode {
+                gpu.render_desktop(request, force)
+            } else {
+                gpu.render_windows(request, force)
+            }
+        }) {
+            Ok(CaptureOutcome::Ready(pixels)) => {
                 Some(self.finish_gpu_direct_plate(request, pixels))
             }
-            Ok(WindowGpuOutcome::Unchanged) => self.unchanged_gpu_frame(request),
-            Ok(WindowGpuOutcome::Unsupported) => None,
+            Ok(CaptureOutcome::Unchanged) => self.unchanged_gpu_frame(request),
+            Ok(CaptureOutcome::Pending) => None,
+            Ok(CaptureOutcome::DesktopUnsupported) => {
+                self.defer_desktop(Instant::now());
+                None
+            }
             Err(error) => {
                 self.note_gpu_failure(&error);
                 None
@@ -510,17 +509,6 @@ impl Capture {
                 .last
                 .as_ref()
                 .is_some_and(|prev| prev.same_render_inputs(request))
-    }
-
-    fn try_gpu_direct(&mut self, request: &Request) -> Option<Result<Option<Plate>>> {
-        if !request.config.use_gpu_refraction {
-            return None;
-        }
-        if request.invisible_mode {
-            self.try_gpu_desktop(request)
-        } else {
-            self.try_gpu_windows(request)
-        }
     }
 
     fn render(&mut self, request: &Request) -> Result<Option<Plate>> {
@@ -621,6 +609,7 @@ fn reset_capture(capture: &mut Option<Capture>, paused: bool) {
         drop(capture.take());
     } else if let Some(current) = capture {
         current.pipeline.last = None;
+        current.retry_desktop = None;
     }
 }
 
@@ -864,6 +853,37 @@ mod tests {
         req.expansion = 0.5;
         assert!(capture.can_reuse_static(&req, expected));
         assert!(capture.process(&req)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn ghost_capture_backoff_survives_a_successful_pixel_upload() {
+        let mut capture = Capture::new(0);
+        let now = Instant::now();
+        capture.defer_desktop(now);
+        capture.note_gpu_success();
+        assert_eq!(
+            capture.retry_desktop,
+            Some((now + Duration::from_secs(5), 5))
+        );
+        capture.defer_desktop(now + Duration::from_secs(5));
+        assert_eq!(
+            capture.retry_desktop,
+            Some((now + Duration::from_secs(15), 10))
+        );
+        assert!(!capture.gpu_backed_off());
+    }
+
+    #[test]
+    fn ghost_switch_rejects_the_previous_capture_generation() -> Result<()> {
+        let mut req = request()?;
+        let mut state = State::default();
+        state.update(Some(req.clone()));
+        let generation = state.generation;
+        req.invisible_mode = true;
+        assert!(!state.same_viewport(Some(&req)));
+        state.update(Some(req));
+        assert_ne!(generation, state.generation);
         Ok(())
     }
 

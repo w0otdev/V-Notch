@@ -1275,6 +1275,15 @@ impl GpuGlass {
     }
 
     fn handle_capture_wait_timeout(&mut self) -> i32 {
+        let layered = self.presentation_device.is_none();
+        if layered
+            && self.capture_backend() == 0
+            && self.track.capture_result == DXGI_ERROR_UNSUPPORTED.0
+        {
+            self.cap.capture_wait_started_ms = 0;
+            self.track.retry_at_ms = 0;
+            return DXGI_ERROR_UNSUPPORTED.0;
+        }
         let now = now_ms();
         if self.cap.capture_wait_started_ms == 0 {
             self.cap.capture_wait_started_ms = now;
@@ -1287,7 +1296,7 @@ impl GpuGlass {
             }
             return ERROR_TIMEOUT_HR;
         }
-        S_FALSE.0
+        if layered { E_PENDING_HR.0 } else { S_FALSE.0 }
     }
 
     /// Renders opaque top-level windows directly on the GPU using `WindowBackdropGpu`.
@@ -1942,11 +1951,11 @@ impl GpuGlass {
         {
             return true;
         }
-        self.reset_capture();
         let now = now_ms();
         if now < self.track.retry_at_ms {
             return false;
         }
+        self.reset_capture();
         self.track.retry_at_ms = now + 1000;
         self.try_open_dxgi_or_wgc(wanted)
     }
@@ -3351,13 +3360,14 @@ fn duplicate_dxgi_output(
     let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
     if let Ok(out5) = out.cast::<IDXGIOutput5>() {
         // SAFETY: requests B8G8R8A8 desktop duplication on `out5`.
-        return match unsafe { out5.DuplicateOutput1(device, 0, &formats) } {
+        match unsafe { out5.DuplicateOutput1(device, 0, &formats) } {
             Ok(d) => {
                 *duplication = Some(d);
-                S_OK
+                return S_OK;
             }
-            Err(e) => e.code(),
-        };
+            Err(e) if e.code() == DXGI_ERROR_UNSUPPORTED => {}
+            Err(e) => return e.code(),
+        }
     }
     let Ok(out1) = out.cast::<IDXGIOutput1>() else {
         return E_NOINTERFACE;
