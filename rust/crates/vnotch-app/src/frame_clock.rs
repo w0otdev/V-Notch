@@ -127,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn glass_wake_leaves_room_for_wheel_input_before_an_overdue_frame() -> Result<()> {
+    fn glass_and_canvas_wakes_leave_room_for_input_before_an_overdue_frame() -> Result<()> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEWHEEL};
         let mut msg = MSG::default();
         let mut clock = FrameClock::new()?;
@@ -135,13 +135,22 @@ mod tests {
         unsafe {
             PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_REMOVE);
             assert_ne!(PostMessageW(null_mut(), super::super::GLASS_FRAME, 0, 0), 0);
+            assert_ne!(
+                PostMessageW(null_mut(), super::super::CANVAS_FRAME, 0, 0),
+                0
+            );
             assert_ne!(PostMessageW(null_mut(), WM_MOUSEWHEEL, 0, 0), 0);
         }
         clock.schedule(
             Instant::now() - Duration::from_secs(1),
             Duration::from_millis(8),
         );
-        for expected in [super::super::GLASS_FRAME, WM_MOUSEWHEEL, WM_TIMER] {
+        for expected in [
+            super::super::GLASS_FRAME,
+            super::super::CANVAS_FRAME,
+            WM_MOUSEWHEEL,
+            WM_TIMER,
+        ] {
             assert!(clock.next(null_mut(), &mut msg)?);
             assert_eq!(msg.message, expected);
         }
@@ -456,6 +465,7 @@ impl FrameClock {
     ) -> bool {
         view.navigation.animating(now)
             || view.controls.animating(now)
+            || view.playback.video.frame_pending()
             || view.playback.moving(now)
             || view.target() != super::NotchView::Compact && view.battery.animating(now)
             || view.needs_high_fps_timer()
@@ -615,8 +625,9 @@ impl FrameClock {
             let should_peek = !self.input_serviced || now < deadline;
             // SAFETY: Peek processes synchronous sends before waiting on this thread's queue.
             if should_peek && unsafe { PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
-                self.input_serviced =
-                    msg.hwnd != hwnd || msg.message != super::GLASS_FRAME || !self.animating();
+                self.input_serviced = msg.hwnd != hwnd
+                    || !matches!(msg.message, super::GLASS_FRAME | super::CANVAS_FRAME)
+                    || !self.animating();
                 return Ok(msg.message != WM_QUIT);
             }
             let check = if should_peek { Instant::now() } else { now };

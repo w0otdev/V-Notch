@@ -259,6 +259,7 @@ fn sync_spotlight_bounds(window: &mut Preview, frame: &Frame) {
 
 fn update_frame(window: &mut Preview, now: f64) -> Result<Frame> {
     window.receive_glass();
+    window.view.playback.receive_canvas(now);
     window.panels.last_now = now;
     sync_monitor(window)?;
     window.workers.media.tick(&mut window.view, now);

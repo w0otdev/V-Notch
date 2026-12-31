@@ -19,6 +19,11 @@ fn desktop_event(host: &mut Preview, msg: &MSG) -> Result<Option<bool>> {
         }
         return Ok(Some(true));
     }
+    if msg.message == super::CANVAS_FRAME {
+        return Ok(Some(
+            !host.clock.animating() && host.view.playback.video.frame_pending(),
+        ));
+    }
     if msg.message == GLASS_FRAME {
         if host.clock.animating() {
             host.workers.glass.mark_dirty();

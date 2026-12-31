@@ -2274,6 +2274,12 @@ impl Playback {
             .map_or(self.snapshot.is_playing, |(target, _)| target)
     }
 
+    pub(super) fn receive_canvas(&mut self, now: f64) {
+        if self.video.receive(now) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(super) fn sync_video(&mut self, presentation: crate::lyrics::Presentation, hwnd: isize) {
         let visible = presentation.expanded && self.lyrics.active();
         let url = self.lyrics.canvas_url.as_deref();
@@ -3190,9 +3196,6 @@ impl Player {
         }
         if let Some(loader) = &self.loader {
             loader.drain(&mut playback.artwork, now);
-        }
-        if playback.video.receive(now) {
-            playback.revision = playback.revision.wrapping_add(1);
         }
     }
 

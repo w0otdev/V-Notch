@@ -198,6 +198,7 @@ const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const OUTSIDE_CLICK: u32 = WM_APP + 6;
 const GLASS_FRAME: u32 = WM_APP + 14;
+pub(crate) const CANVAS_FRAME: u32 = WM_APP + 27;
 const QUOTA_PREVIEW: u32 = WM_APP + 15;
 const RESUME: u32 = WM_APP + 17;
 const SESSION_CHANGE: u32 = WM_APP + 18;
