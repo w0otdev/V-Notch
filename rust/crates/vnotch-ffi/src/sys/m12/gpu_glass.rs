@@ -1306,6 +1306,7 @@ impl GpuGlass {
         if self.state.has(FrameRenderState::PENDING) {
             return S_FALSE.0;
         }
+        self.cap.capture_wait_started_ms = 0;
         if !self.upload.has(UploadTracking::ACTIVE) {
             self.reset_capture();
             self.upload.set(UploadTracking::ACTIVE, true);
@@ -1332,10 +1333,11 @@ impl GpuGlass {
         if self.state.has(FrameRenderState::PENDING) {
             return S_FALSE.0;
         }
-        if !self.upload.has(UploadTracking::ACTIVE) {
+        let desktop_pending =
+            self.presentation_device.is_none() && self.cap.capture_wait_started_ms != 0;
+        if !desktop_pending && !self.upload.has(UploadTracking::ACTIVE) {
             self.reset_capture();
         }
-        self.upload.set(UploadTracking::ACTIVE, true);
         self.maybe_shrink_work_targets(frame);
         let Some(stride_u32) = u32::try_from(stride).ok() else {
             return E_FAIL.0;
@@ -1343,7 +1345,23 @@ impl GpuGlass {
         if !self.prepare_and_upload_pixels(frame, pixels, (stride, stride_u32)) {
             return E_FAIL.0;
         }
-        self.finish_pixel_upload(frame)
+        self.upload.set(UploadTracking::ACTIVE, true);
+        if !desktop_pending {
+            return self.finish_pixel_upload(frame);
+        }
+        let texture = self.cap.desktop_texture.take();
+        let view = self.cap.desktop_view.take();
+        let output = self.output_desc;
+        let capture_result = self.track.capture_result;
+        let result = self.finish_pixel_upload(frame);
+        self.cap.desktop_texture = texture;
+        self.cap.desktop_view = view;
+        self.output_desc = output;
+        self.track.capture_result = capture_result;
+        self.upload.set(UploadTracking::ACTIVE, false);
+        self.state.set(FrameRenderState::HAS_RENDERED, false);
+        self.state.set(FrameRenderState::SOURCE_DIRTY, true);
+        result
     }
 
     fn prepare_and_upload_pixels(
@@ -3626,6 +3644,36 @@ mod tests {
             );
         }
         assert_eq!(resets, 2);
+    }
+
+    #[test]
+    fn ghost_fallback_keeps_the_pending_desktop_source() -> windows::core::Result<()> {
+        // SAFETY: DXGI returns an owned factory and WARP adapter for the requested interfaces.
+        let adapter =
+            unsafe { super::CreateDXGIFactory1::<super::IDXGIFactory4>()?.EnumWarpAdapter()? };
+        let mut glass = super::GpuGlass::on_adapter(adapter, None, (128, 96), true)?;
+        glass.cap.capture_wait_started_ms = 1;
+        glass.track.capture_result = super::DXGI_ERROR_WAIT_TIMEOUT.0;
+        glass.output_desc.DesktopCoordinates.left = -1920;
+        glass.cap.copied_box.right = 320;
+        let mut frame = super::zero_gpu_frame();
+        frame.width = 32;
+        frame.height = 16;
+        assert_eq!(
+            glass.render_pixels(&frame, &[255; 32 * 16 * 4], 128),
+            S_OK.0
+        );
+        assert_eq!(glass.cap.capture_wait_started_ms, 1);
+        assert_eq!(glass.track.capture_result, super::DXGI_ERROR_WAIT_TIMEOUT.0);
+        assert_eq!(glass.output_desc.DesktopCoordinates.left, -1920);
+        assert_eq!(glass.cap.copied_box.right, 320);
+        assert!(glass.cap.desktop_texture.is_none());
+        assert!(glass.cap.desktop_view.is_none());
+        assert!(!glass.upload.has(super::UploadTracking::ACTIVE));
+        assert!(glass.state.has(super::FrameRenderState::PENDING));
+        assert!(glass.state.has(super::FrameRenderState::SOURCE_DIRTY));
+        assert!(!glass.state.has(super::FrameRenderState::HAS_RENDERED));
+        Ok(())
     }
 
     #[test]
