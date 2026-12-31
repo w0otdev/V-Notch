@@ -1,7 +1,7 @@
 #[path = "settings_dropdown.rs"]
 mod dropdown;
 #[path = "settings_entrance.rs"]
-mod entrance;
+pub(crate) mod entrance;
 #[path = "settings_feedback.rs"]
 mod feedback;
 #[path = "settings_changelog.rs"]
@@ -94,6 +94,54 @@ pub fn contains([x, y, w, h]: Rect, point: (f64, f64)) -> bool {
 mod tests {
     use super::*;
     use vnotch_core::settings::NotchSettings;
+
+    #[test]
+    fn personalization_turn_keeps_the_previous_page_until_the_wave_passes() -> Result<()> {
+        let editor = Editor::new(&NotchSettings::default(), Section::Appearance);
+        let mut view = SettingsView::personalization(96, Personalization::Intro)?;
+        view.draw(&editor)?;
+        let previous = view.image.clone();
+        view.show_question(Personalization::Developer, true);
+        view.advance_page(&editor, 0.0)?;
+        assert_eq!(view.image.get_pixel(100, 255), previous.get_pixel(100, 255));
+        view.advance_page(&editor, 1.0)?;
+        assert_ne!(view.image.get_pixel(100, 255), previous.get_pixel(100, 255));
+        assert!(view.question_visible());
+        Ok(())
+    }
+
+    #[test]
+    fn personalization_footer_aligns_with_the_title_at_each_step() -> Result<()> {
+        let data = NotchSettings {
+            language: "vi".into(),
+            ..Default::default()
+        };
+        let editor = Editor::new(&data, Section::Appearance);
+        for dpi in [96, 120, 144] {
+            for page in [
+                Personalization::Intro,
+                Personalization::Developer,
+                Personalization::Extras,
+            ] {
+                let mut view = SettingsView::personalization(dpi, page)?;
+                view.draw(&editor)?;
+                let (primary, _) = view.find_hit(|a| matches!(a, Action::Save(true))).unwrap();
+                assert_eq!(primary[0] + primary[2], SettingsView::PANEL_WIDTH - 39.0);
+                if page == Personalization::Intro {
+                    assert_eq!(primary[0], 39.0);
+                }
+                if page != Personalization::Intro {
+                    let (secondary, _) =
+                        view.find_hit(|a| matches!(a, Action::Save(false))).unwrap();
+                    assert_eq!(secondary[0], 39.0);
+                    assert_eq!(secondary[2], primary[2]);
+                    assert_eq!(secondary[1], primary[1]);
+                    assert_eq!(secondary[0] + secondary[2] + 12.0, primary[0]);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn donate_qr_cache_evicts_cleanly_and_redecodes_identically() -> Result<()> {
@@ -2349,7 +2397,15 @@ impl FrameFlags {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Personalization {
+    Intro,
+    Developer,
+    Extras,
+}
+
 pub struct SettingsView {
+    personalization: Option<Personalization>,
     pub image: RgbaImage,
     feedback: feedback::Feedback,
     pub navigation: sidebar::Navigation,
@@ -2386,6 +2442,8 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
+    pub(crate) const PANEL_WIDTH: f64 = 516.0;
+    pub(crate) const PANEL_HEIGHT: f64 = 308.0;
     pub const WIDTH: f64 = 880.0;
     pub const HEIGHT: f64 = 710.4;
 
@@ -2398,15 +2456,26 @@ impl SettingsView {
     pub fn new(dpi: u32) -> Result<Self> {
         let scale = f64::from(dpi) / 96.0;
         let (w, h) = Self::image_size(scale)?;
-        let (background, shadow) = shell_background(w, h, scale);
+        let (background, shadow) = shell_background(w, h, scale, (Self::WIDTH, Self::HEIGHT));
         Self::from_shell(dpi, scale, (background, shadow))
     }
+    pub(crate) fn personalization(dpi: u32, page: Personalization) -> Result<Self> {
+        let scale = f64::from(dpi) / 96.0;
+        let size = (Self::PANEL_WIDTH, Self::PANEL_HEIGHT);
+        let w = u32::try_from(round_to_i32_ties_even(size.0 * scale))?;
+        let h = u32::try_from(round_to_i32_ties_even(size.1 * scale))?;
+        let mut view = Self::from_shell(dpi, scale, shell_background(w, h, scale, size))?;
+        view.personalization = Some(page);
+        Ok(view)
+    }
+
     fn from_shell(
         dpi: u32,
         scale: f64,
         (background, shadow): (RgbaImage, Vec<ShadowPixel>),
     ) -> Result<Self> {
         Ok(Self {
+            personalization: None,
             image: RgbaImage::new(background.width(), background.height()),
             feedback: feedback::Feedback::default(),
             navigation: sidebar::Navigation::new(Section::Appearance),
@@ -2987,6 +3056,11 @@ impl SettingsView {
     fn draw_frame(&mut self, editor: &Editor) -> Result<()> {
         let follow_lyrics = self.lyrics_focused(editor);
         self.advance_shadow(0.0, editor.data.enable_shadow && !self.closing());
+        if self.personalization.is_some() {
+            self.draw_page(editor)?;
+            self.compose_entrance();
+            return Ok(());
+        }
         self.sync_section(editor)?;
         self.draw_page(editor)?;
         self.measure_card(editor)?;
@@ -3132,6 +3206,21 @@ impl SettingsView {
             caret_visible: self.caret_visible,
             main_thumb_state,
         };
+        if let Some(page) = self.personalization {
+            ui.top = 0.0;
+            ui.turn = self.turn.as_mut();
+            if let Some(turn) = &mut ui.turn {
+                turn.begin_frame();
+            }
+            ui.personalization(page)?;
+            if let Some(turn) = &mut ui.turn {
+                turn.paint_wave(&mut ui.canvas.target);
+            }
+            if let Some(turn) = &mut ui.turn && turn.finish_frame()? {
+                return self.draw_page(editor);
+            }
+            return Ok(());
+        }
         ui.chrome(self.turn.as_ref(), &self.header_icon)?;
         ui.turn = self.turn.as_mut();
         if !showing_history {
@@ -3177,13 +3266,13 @@ pub fn dialog_palette(name: &str) -> [Color; 3] {
     [accent, hover, INK]
 }
 
-fn shell_background(w: u32, h: u32, scale: f64) -> (RgbaImage, Vec<ShadowPixel>) {
+fn shell_background(w: u32, h: u32, scale: f64, size: (f64, f64)) -> (RgbaImage, Vec<ShadowPixel>) {
     let mut shadow = Vec::new();
     let background = RgbaImage::from_fn(w, h, |x, y| {
         let (color, bare) = shell(
             (f64::from(x) + 0.5) / scale,
             (f64::from(y) + 0.5) / scale,
-            scale,
+            scale, size,
         );
         if bare != color[3] {
             shadow.push(ShadowPixel {
@@ -3320,9 +3409,9 @@ fn settings_icons() -> Result<&'static GrayImage> {
     Ok(SETTINGS_ICONS.get_or_init(|| decoded))
 }
 
-fn shell(x: f64, y: f64, scale: f64) -> (Rgba<u8>, u8) {
-    let dx = (x - 440.0).abs() - 398.0;
-    let dy = (y - 355.2).abs() - 313.2;
+fn shell(x: f64, y: f64, scale: f64, (w, h): (f64, f64)) -> (Rgba<u8>, u8) {
+    let dx = (x - w / 2.0).abs() - (w / 2.0 - 42.0);
+    let dy = (y - h / 2.0).abs() - (h / 2.0 - 42.0);
     let edge = if dx > 0.0 && dy > 0.0 {
         (dx * dx + dy * dy).sqrt()
     } else {
@@ -3330,15 +3419,15 @@ fn shell(x: f64, y: f64, scale: f64) -> (Rgba<u8>, u8) {
     } - 24.0;
     let alpha = (0.5 - edge * scale).clamp(0.0, 1.0);
     let shadow = 0.207 * (-0.08 * edge.max(0.0) - 0.0039 * edge.max(0.0).powi(2)).exp();
-    let width = SettingsView::WIDTH - 36.0;
-    let height = SettingsView::HEIGHT - 36.0;
+    let width = w - 36.0;
+    let height = h - 36.0;
     let t = ((x - 18.0) * width + (y - 18.0) * height) / (width * width + height * height);
     let mut base = if t < 0.55 {
         9.0 - 6.0 * t / 0.55
     } else {
         3.0 * (1.0 - t) / 0.45
     };
-    if x < 209.0 && y < 624.4 {
+    if w == SettingsView::WIDTH && x < 209.0 && y < 624.4 {
         base += 4.0;
     }
     let border = (0.5 + (edge + 1.0) * scale).clamp(0.0, 1.0);
@@ -3817,6 +3906,185 @@ impl Ui<'_> {
         self.canvas.target.draw_label(label, (center, y), color)
     }
 
+    fn feature_icon(&mut self, key: &str, x: f64, y: f64) -> Result<()> {
+        match key {
+            "nav.aiUsage" => {
+                let icons = crate::usage_view::provider_icons()?;
+                self.canvas
+                    .icon((icons, 0), (x - 22.0, y), (1.8, 0.0, WHITE));
+                self.canvas
+                    .icon((icons, 1), (x + 22.0, y), (1.8, 0.0, self.strong));
+            }
+            "nav.audio" => {
+                for (offset, level) in [(-14.0, -5.0), (0.0, 7.0), (14.0, -9.0)] {
+                    let cx = x + offset;
+                    self.canvas
+                        .fill([cx - 1.0, y - 16.0, 2.0, 32.0], 1.0, MUTED);
+                    self.canvas
+                        .fill([cx - 1.0, y + level, 2.0, 16.0 - level], 1.0, self.strong);
+                    self.canvas.glass_pill(
+                        [cx - 5.0, y + level - 3.0, 10.0, 6.0],
+                        3.0,
+                        (WHITE, 1.0),
+                    );
+                }
+            }
+            _ => {
+                let target = &mut self.canvas.target;
+                let mut clock = crate::clock::ClockCanvas {
+                    image: target.image,
+                    clip: target.clip,
+                    center: (
+                        (target.origin.0 + x) * target.scale,
+                        (target.origin.1 + y) * target.scale,
+                    ),
+                    scale: target.scale,
+                    opacity: target.opacity,
+                };
+                crate::clock::ClockFace::new(44.0, false)?.paint(
+                    &mut clock,
+                    &windows_sys::Win32::Foundation::SYSTEMTIME {
+                        wHour: 10,
+                        wMinute: 10,
+                        wSecond: 32,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn personalization(&mut self, page: Personalization) -> Result<()> {
+        let width = SettingsView::PANEL_WIDTH;
+        let margin = 39.0;
+        let content = width - 2.0 * margin;
+        let intro = page == Personalization::Intro;
+        let title = match page {
+            Personalization::Intro => "personalize.title",
+            Personalization::Developer => "personalize.developer",
+            Personalization::Extras => "personalize.extras",
+        };
+        let heading = self.locale.get(title);
+        let available = if intro { content } else { content - 48.0 };
+        let mut size = 20.0;
+        let mut lines = self.wrap_lines(&heading, available, size)?;
+        if lines.len() > 2 {
+            size = 16.0;
+            lines = self.wrap_lines(&heading, available, size)?;
+        }
+        if lines.len() == 2 {
+            let measured =
+                self.canvas.font.label(&heading, size)?.advance / self.canvas.target.scale;
+            let balanced = self.wrap_lines(&heading, available.min(measured * 0.56), size)?;
+            if balanced.len() == 2 {
+                lines = balanced;
+            }
+        }
+        self.reveal((30.0, 64.0), false, |ui| {
+            let y = if lines.len() > 1 { 50.0 } else { 62.0 };
+            ui.draw_colored_lines(&lines, (margin, y), (size, 24.0), TEXT)?;
+            if !intro {
+                let step = if page == Personalization::Developer {
+                    "1/2"
+                } else {
+                    "2/2"
+                };
+                let step_width = ui.canvas.font.label(step, 13.0)?.advance / ui.canvas.target.scale;
+                ui.line(step, width - margin - step_width, y, 13.0)?;
+            }
+            Ok(())
+        })?;
+        self.reveal((100.0, 120.0), false, |ui| {
+            if intro {
+                let text = ui.locale.get("personalize.privacy");
+                let lines = ui.wrap_lines(&text, content - 40.0, 13.0)?;
+                let y = 153.0 - (crate::canvas::layout_count(lines.len()) - 1.0) * 9.0;
+                for (i, line) in lines.iter().enumerate() {
+                    ui.canvas.label(
+                        line,
+                        (width / 2.0, y + crate::canvas::layout_count(i) * 18.0),
+                        (13.0, TEXT),
+                    )?;
+                }
+                return Ok(());
+            }
+            let hint = ui.locale.get("personalize.later");
+            let lines = ui.wrap_lines(&hint, content, 12.0)?;
+            let height = 88.0 - (crate::canvas::layout_count(lines.len()) - 1.0) * 16.0;
+            let features: &[&str] = if page == Personalization::Developer {
+                &["nav.aiUsage"]
+            } else {
+                &["nav.audio", "nav.timer"]
+            };
+            let stride = content / crate::canvas::layout_count(features.len());
+            for (i, &key) in features.iter().enumerate() {
+                let center = margin + (crate::canvas::layout_count(i) + 0.5) * stride;
+                let y = 88.0 + height / 2.0;
+                ui.feature_icon(key, center, y)?;
+                let label = ui.locale.get(key);
+                let available = stride - 12.0;
+                let measured = ui.canvas.font.label(&label, 14.0)?.advance / ui.canvas.target.scale;
+                let x = center - measured.min(available) / 2.0;
+                ui.canvas
+                    .menu_text(&label, (x, y + 34.0, available), (14.0, TEXT))?;
+            }
+            for (i, line) in lines.iter().enumerate() {
+                let y = 116.0 + height + crate::canvas::layout_count(i) * 16.0;
+                ui.canvas.label(line, (width / 2.0, y), (12.0, MUTED))?;
+            }
+            Ok(())
+        })?;
+        self.footer(
+            width,
+            SettingsView::PANEL_HEIGHT,
+            if intro {
+                "setup.btn.continue"
+            } else {
+                "personalize.yes"
+            },
+            (!intro).then_some("personalize.no"),
+        )
+    }
+
+    fn footer(
+        &mut self,
+        width: f64,
+        height: f64,
+        primary: &str,
+        secondary: Option<&str>,
+    ) -> Result<()> {
+        self.canvas
+            .fill([19.0, height - 86.0, width - 38.0, 1.0], 0.0, [18; 3]);
+        let minimum = if width == SettingsView::PANEL_WIDTH {
+            let content = width - 2.0 * 39.0;
+            if secondary.is_some() {
+                (content - 12.0) / 2.0
+            } else {
+                content
+            }
+        } else {
+            96.0
+        };
+        let save = self.button_width(primary, minimum, 18.0)?;
+        let y = height - 71.0;
+        if let Some(key) = secondary {
+            let apply = self.button_width(key, minimum, 18.0)?;
+            self.button(
+                [width - 51.0 - save - apply, y, apply, 36.0],
+                key,
+                Action::Save(false),
+                false,
+            )?;
+        }
+        self.button(
+            [width - 39.0 - save, y, save, 36.0],
+            primary,
+            Action::Save(true),
+            true,
+        )
+    }
+
     fn button_width(&mut self, key: &str, minimum: f64, padding: f64) -> Result<f64> {
         let label = self.locale.get(key);
         let width = self.canvas.font.label(&label, 13.0)?.advance / self.canvas.target.scale;
@@ -3824,7 +4092,11 @@ impl Ui<'_> {
     }
 
     fn button(&mut self, rect: Rect, key: &str, action: Action, primary: bool) -> Result<()> {
-        self.component(rect[1], rect[3], |ui| {
+        let slide = !matches!(
+            key,
+            "personalize.yes" | "personalize.no" | "setup.btn.continue"
+        );
+        self.reveal((rect[1], rect[3]), slide, |ui| {
             ui.draw_button(rect, key, action, primary)
         })
     }
@@ -4026,28 +4298,9 @@ impl Ui<'_> {
         self.canvas.target.opacity = 1.0;
         self.draw_close_button()?;
         self.navigation()?;
-        self.canvas.fill([19.0, 624.4, 842.0, 1.0], 0.0, [18; 3]);
         let reset = self.button_width("settings.btn.reset", 80.0, 12.0)?;
-        let apply = self.button_width("settings.btn.apply", 96.0, 18.0)?;
-        let save = self.button_width("settings.btn.save", 96.0, 18.0)?;
-        self.button(
-            [41.0, 639.4, reset, 36.0],
-            "settings.btn.reset",
-            Action::Reset,
-            false,
-        )?;
-        self.button(
-            [829.0 - save - apply, 639.4, apply, 36.0],
-            "settings.btn.apply",
-            Action::Save(false),
-            false,
-        )?;
-        self.button(
-            [841.0 - save, 639.4, save, 36.0],
-            "settings.btn.save",
-            Action::Save(true),
-            true,
-        )?;
+        self.button([41.0, 639.4, reset, 36.0],"settings.btn.reset",Action::Reset,false)?;
+        self.footer(SettingsView::WIDTH,SettingsView::HEIGHT,"settings.btn.save",Some("settings.btn.apply"))?;
         if self.top > 100.0 {
             self.banner()?;
         }

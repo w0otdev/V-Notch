@@ -1074,11 +1074,12 @@ impl StartupState {
     }
 
     fn finish(&mut self, now: f64, reduced: bool) {
-        if self
-            .animation
-            .as_ref()
-            .is_some_and(|animation| reduced || animation.finished(now))
-        {
+        let Some(animation) = &mut self.animation else {
+            return;
+        };
+        let skip = reduced && animation.reduce();
+        animation.advance(now);
+        if skip || animation.finished(now) {
             self.animation = None;
             self.hold_until = now + 3000.0;
         }

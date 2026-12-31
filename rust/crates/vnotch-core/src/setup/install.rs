@@ -186,6 +186,7 @@ pub fn initialize_settings_file(settings_path: &Path, language: &str) -> Result<
     }
     let settings = NotchSettings {
         language: language.to_owned(),
+        personalization_pending: true,
         settings_version: CURRENT_SETTINGS_VERSION,
         ..NotchSettings::default()
     };

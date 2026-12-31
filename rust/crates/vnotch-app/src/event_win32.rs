@@ -88,6 +88,68 @@ fn system_or_banner(host: &mut Preview, msg: &MSG, now: f64, ms: i64) -> Result<
     Ok(None)
 }
 
+fn greeting_input(host: &mut Preview, msg: &MSG, now: f64) -> Result<bool> {
+    use super::{
+        CursorKind, RELEASE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WindowInput,
+    };
+    if !matches!(
+        msg.message,
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | RELEASE
+    ) {
+        return Ok(false);
+    }
+    let Some(startup) = host.startup.animation.as_mut() else {
+        return Ok(false);
+    };
+    startup.advance(now);
+    let point = (!matches!(msg.message, WM_MOUSELEAVE | RELEASE)).then(|| {
+        host.surface.notch_point(
+            msg.lParam,
+            crate::settings_view::SettingsView::PANEL_WIDTH,
+            false,
+        )
+    });
+    if msg.message == RELEASE && !super::release_pointer(host.hwnd, false) {
+        return Ok(false);
+    }
+    let Some(survey) = startup.interactive(point) else {
+        return Ok(false);
+    };
+    if msg.message == WM_MOUSEMOVE {
+        WindowInput::track_window_leave(host.hwnd)?;
+    }
+    let hit = survey.hover(point);
+    WindowInput::sync_cursor(
+        if hit {
+            CursorKind::Hand
+        } else {
+            CursorKind::Arrow
+        },
+        point.is_some(),
+    );
+    match msg.message {
+        WM_LBUTTONDOWN if hit => {
+            survey.press();
+            // SAFETY: This UI thread owns the live notch window receiving the press.
+            unsafe { super::SetCapture(host.hwnd) };
+        }
+        WM_LBUTTONUP | RELEASE => {
+            if msg.message == WM_LBUTTONUP {
+                super::release_pointer(host.hwnd, true);
+            }
+            WindowInput::sync_cursor(CursorKind::Arrow, point.is_some());
+            if let Some((developer, extras)) = survey.release(now) {
+                let mut settings = host.view.settings.clone_clean();
+                crate::settings::personalize(&mut settings, developer, extras);
+                host.preferences.save_personalization(developer, extras)?;
+                host.view.load_settings(&settings);
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
 pub(super) fn event(host: &mut Preview, msg: &MSG, elapsed: Duration) -> Result<bool> {
     if let Some(changed) = desktop_event(host, msg)? {
         return Ok(changed);
@@ -100,7 +162,10 @@ pub(super) fn event(host: &mut Preview, msg: &MSG, elapsed: Duration) -> Result<
             host, msg.wParam, now, ms,
         ));
     }
-    if host.startup.blocks_input(msg, now) || handle_ime(host, msg) {
+    if host.startup.blocks_input(msg, now) {
+        return greeting_input(host, msg, now);
+    }
+    if handle_ime(host, msg) {
         return Ok(false);
     }
     let ticks = i64::try_from(elapsed.as_nanos() / 100)?;

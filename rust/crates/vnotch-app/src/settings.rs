@@ -506,6 +506,28 @@ mod tests {
     }
 
     #[test]
+    fn personalization_is_only_pending_for_new_profiles() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("VNotch-Personalize-{}", std::process::id()));
+        let path = root.join("settings.json");
+        let (writer, data) = Preferences::open_at(&path)?;
+        assert!(data.personalization_pending);
+        writer.save_personalization(true, false)?;
+        drop(writer);
+        let (writer, saved) = Preferences::open_at(&path)?;
+        assert!(!saved.personalization_pending);
+        assert!(saved.visible_nav_tabs.contains("AiUsage"));
+        assert!(!saved.visible_nav_tabs.contains("AudioMixer"));
+        assert!(!saved.visible_nav_tabs.contains("Timer"));
+        drop(writer);
+        std::fs::write(&path, r#"{"Language":"vi","VisibleNavTabs":"Media,Timer"}"#)?;
+        let (writer, legacy) = Preferences::open_at(&path)?;
+        assert!(!legacy.personalization_pending);
+        drop(writer);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn privacy_shortcut_saves_only_the_toggle_after_a_drop_and_before_cancel() -> Result<()> {
         use crate::settings_editor::{Editor, Section};
         let root = std::env::temp_dir().join(format!("VNotch-Invisible-{}", std::process::id()));
@@ -926,7 +948,28 @@ pub fn apply_inspector(data: &mut NotchSettings, position: Option<(f64, f64)>, c
     }
 }
 
+pub(crate) fn personalize(data: &mut NotchSettings, developer: bool, extras: bool) {
+    use vnotch_core::platform::nav_tabs::{SUPPORTED_NAV_TAB_KEYS, parse_unique_tokens};
+    use vnotch_core::settings::normalize::toggle_navigation_tab;
+
+    for (index, key) in SUPPORTED_NAV_TAB_KEYS.iter().enumerate() {
+        let enabled = match *key {
+            "AiUsage" => developer,
+            "Timer" | "AudioMixer" => extras,
+            _ => continue,
+        };
+        let visible = parse_unique_tokens(&data.visible_nav_tabs)
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(key));
+        if visible != enabled {
+            toggle_navigation_tab(data, index);
+        }
+    }
+    data.personalization_pending = false;
+}
+
 enum Change {
+    Personalize(bool, bool),
     Version,
     Widget(&'static str),
     Inspector(Option<(f64, f64)>, bool),
@@ -940,6 +983,7 @@ impl Change {
     fn save(self, store: &mut SettingsStoreCore) -> Result<()> {
         let mut data = store.load(&context()).settings;
         match self {
+            Self::Personalize(developer, extras) => personalize(&mut data, developer, extras),
             Self::Version => data.last_run_version = env!("CARGO_PKG_VERSION").into(),
             Self::Widget(widget) => widget.clone_into(&mut data.expanded_widget),
             Self::Order(order) => order.apply(&mut data),
@@ -1507,6 +1551,10 @@ impl Preferences {
 
     pub fn save_inspector(&self, position: Option<(f64, f64)>, close: bool) -> Result<()> {
         self.change(Change::Inspector(position, close))
+    }
+
+    pub fn save_personalization(&self, developer: bool, extras: bool) -> Result<()> {
+        self.change(Change::Personalize(developer, extras))
     }
 
     pub fn save_invisible(&self, enabled: bool) -> Result<()> {

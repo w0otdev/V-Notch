@@ -560,6 +560,9 @@ pub struct NotchSettings {
     /// Ordered comma-separated navigation tabs.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub nav_tab_order: String,
+    /// A fresh profile is waiting for its initial navigation choices.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub personalization_pending: bool,
     /// Visible comma-separated navigation tabs.
     #[serde(deserialize_with = "deserialize_null_default")]
     pub visible_nav_tabs: String,
@@ -787,6 +790,7 @@ impl Default for NotchSettings {
             track_claude_usage: true,
             codex_usage_executable: String::new(),
             nav_tab_order: crate::platform::DEFAULT_NAV_TABS.to_owned(),
+            personalization_pending: false,
             visible_nav_tabs: crate::platform::DEFAULT_NAV_TABS.to_owned(),
             clock_page_style: "analog".to_owned(),
             process_priority: "Normal".to_owned(),
@@ -1249,6 +1253,7 @@ impl NotchSettings {
         str_bytes_eq(&self.codex_usage_executable, &o.codex_usage_executable)
             && str_bytes_eq(&self.control_center_order, &o.control_center_order)
             && str_bytes_eq(&self.nav_tab_order, &o.nav_tab_order)
+            && self.personalization_pending == o.personalization_pending
             && str_bytes_eq(&self.visible_nav_tabs, &o.visible_nav_tabs)
             && str_bytes_eq(&self.clock_page_style, &o.clock_page_style)
             && str_bytes_eq(&self.process_priority, &o.process_priority)

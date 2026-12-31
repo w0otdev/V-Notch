@@ -111,10 +111,13 @@ fn sync_glass(window: &mut Preview, frame: &Frame, center: POINT, now: f64) {
 fn present(window: &mut Preview, frame: &Frame, pose: &FramePose, now: f64) -> Result<()> {
     let started = Instant::now();
     window.workers.glass.presented();
-    if let Some(startup) = &window.startup.animation
+    if let Some(startup) = &mut window.startup.animation
         && startup.blocked(now)
     {
-        window.surface.renderer.draw_greeting(frame, startup, now);
+        window
+            .surface
+            .renderer
+            .draw_greeting(frame, startup, now, &window.view.settings)?;
         let dirty = window.surface.renderer.dirty;
         window
             .surface
@@ -302,8 +305,32 @@ pub(super) fn paint(window: &mut Preview, now: f64) -> Result<()> {
 }
 
 fn sample_pose(window: &mut Preview, frame: &Frame, offset: f64, now: f64) -> FramePose {
-    let resting =
-        FramePose::resting_center(frame, window.placement.center, offset, window.surface.scale);
+    let scale = window.surface.scale;
+    let mut resting = FramePose::resting_center(frame, window.placement.center, offset, scale);
+    let progress = window
+        .startup
+        .animation
+        .as_ref()
+        .map_or(0.0, |startup| startup.panel_progress(now));
+    if progress > 0.0
+        && let Some(display) = &window.placement.display
+    {
+        let size = windows_sys::Win32::Foundation::SIZE {
+            cx: round_to_i32_ties_even(frame.width * scale),
+            cy: round_to_i32_ties_even(frame.height * scale),
+        };
+        let origin = super::settings_win32::placement(display.work, size, None);
+        let interpolate = |start: i32, end: i32| {
+            round_to_i32_ties_even(crate::motion::mix(
+                f64::from(start),
+                f64::from(end),
+                progress,
+            ))
+        };
+        resting.x = interpolate(resting.x, origin.x + size.cx / 2);
+        let inset = round_to_i32_ties_even(crate::settings_view::entrance::INSET * scale);
+        resting.y = interpolate(resting.y - inset, origin.y);
+    }
     FramePose::sample(
         resting,
         (frame.height, window.surface.scale, window.view.island),

@@ -161,6 +161,7 @@ pub fn export_settings_to_string(
 ) -> Result<String, VnCoreError> {
     let mut clone = settings.clone_clean();
     clone.settings_version = CURRENT_SETTINGS_VERSION;
+    clone.personalization_pending = false;
     clone.enable_ai_usage_monitoring = false;
     clone.spotify_canvas_consent_version = 0;
     clone.enable_spotify_canvas = false;
@@ -198,6 +199,9 @@ pub fn import_settings_from_string(
     let cleaned = extract_import_payload_json(raw_json)?;
     let mut settings = migrate_json_str(&cleaned, protector)?.settings;
     restore_local_secrets(&mut settings, current);
+    if let Some(profile) = current {
+        settings.personalization_pending = profile.personalization_pending;
+    }
     settings.spotify_canvas_consent_version = 0;
     settings.enable_spotify_canvas = false;
     settings.allow_online_canvas = false;
@@ -814,6 +818,7 @@ impl SettingsStoreCore {
         self.load_failed = false;
         let defaults = NotchSettings {
             settings_version: CURRENT_SETTINGS_VERSION,
+            personalization_pending: true,
             ..NotchSettings::default()
         };
         let warnings = match self.initialize_if_missing(&defaults, ctx) {

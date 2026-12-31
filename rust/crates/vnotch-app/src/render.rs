@@ -201,9 +201,33 @@ impl Renderer {
         self.fonts.trim_idle();
     }
 
-    pub fn draw_greeting(&mut self, frame: &Frame, startup: &crate::greeting::Startup, now: f64) {
+    pub fn draw_greeting(
+        &mut self,
+        frame: &Frame,
+        startup: &mut crate::greeting::Startup,
+        now: f64,
+        settings: &vnotch_core::settings::NotchSettings,
+    ) -> crate::Result<()> {
         self.cache.begin_greeting(&mut self.surface);
-        ShellPainter::bind(self).draw_greeting(frame, startup, now);
+        if let Some(panel) = startup.panel_mut() {
+            let image = panel.draw(self.dpi, settings, now)?;
+            let left = (self.surface.width() - image.width()) / 2;
+            layers::blit_subimage(&mut self.surface, (left, 0), image);
+            let bounds = Clip {
+                left,
+                top: 0,
+                right: left + image.width(),
+                bottom: image.height(),
+            };
+            self.dirty = self
+                .cache
+                .last_bounds
+                .map_or(bounds, |old| viewport::union_dirty(old, bounds));
+            self.cache.last_bounds = Some(bounds);
+        } else {
+            ShellPainter::bind(self).draw_greeting(frame, startup, now);
+        }
+        Ok(())
     }
 
     pub fn draw(&mut self, frame: &Frame, time: &SYSTEMTIME, view: &MainView) -> super::Result<()> {

@@ -142,7 +142,7 @@ fn prepare_first_frame(host: &mut Preview, settings: &NotchSettings) {
     host.view.mixer.configure(&host.view.settings);
     if !host.probe {
         host.view.enable_live_shimmer(true);
-        if !reduce_motion(&host.view) {
+        if settings.personalization_pending || !reduce_motion(&host.view) {
             match Startup::new(settings) {
                 Ok(startup) => host.startup.animation = Some(startup),
                 Err(error) => crate::media::report(format_args!("Startup animation: {error}")),
