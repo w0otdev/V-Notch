@@ -305,6 +305,13 @@ impl Display {
         })
     }
 
+    pub(crate) fn work_size(&self) -> (f64, f64) {
+        (
+            f64::from(self.work.right) - f64::from(self.work.left),
+            f64::from(self.work.bottom) - f64::from(self.work.top),
+        )
+    }
+
     pub fn notification_area(&self, anchor_y: i32, scale: f64, island: bool) -> (f64, f64) {
         let width = f64::from(self.work.right) - f64::from(self.work.left);
         let height = f64::from(self.work.bottom) - f64::from(anchor_y.max(self.work.top));

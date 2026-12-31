@@ -9,9 +9,11 @@ fn desktop_event(host: &mut Preview, msg: &MSG) -> Result<Option<bool>> {
     if msg.message == DEFERRED_STARTUP {
         return DeferredStartup::handle(host, msg.wParam).map(Some);
     }
-    if msg.message == WM_SETTINGCHANGE {
+    if matches!(msg.message, WM_SETTINGCHANGE | super::TEXT_SCALE_CHANGED) {
         host.refresh_motion();
-        if msg.wParam == SPI_SETWORKAREA as usize {
+        if msg.wParam == SPI_SETWORKAREA as usize
+            || host.surface_dpi()? != host.surface.renderer.dpi
+        {
             reposition(host, true)?;
         }
         return Ok(Some(true));
@@ -124,18 +126,24 @@ fn reposition(host: &mut Preview, cancel_drag: bool) -> Result<()> {
     if cancel_drag {
         host.placement.cancel_drag(host.hwnd);
     }
-    host.gesture_input().cancel_gesture();
-    host.panels.tooltip.hide_now();
-    host.workers.glass.stop();
-    host.close_system_menu();
-    host.status_menus().close_status_menus();
-    host.banner_session().clear_banner();
-    host.workers.session_unlock.discard_backup();
-    host.surface = Surface::new(host.hwnd, host.view.island)?;
-    host.surface.renderer.configure(&host.view.settings);
-    host.view.mixer.configure(&host.view.settings);
-    host.select_display(&host.view.settings.clone_clean());
-    Ok(())
+    host.select_display(&host.view.settings.clone_clean(), true)
+}
+
+impl Preview {
+    pub(super) fn replace_surface(&mut self, dpi: u32) -> Result<()> {
+        let mut surface = Surface::new(dpi, self.view.island)?;
+        surface.renderer.configure(&self.view.settings);
+        self.gesture_input().cancel_gesture();
+        self.panels.tooltip.hide_now();
+        self.workers.glass.stop();
+        self.close_system_menu();
+        self.status_menus().close_status_menus();
+        self.banner_session().clear_banner();
+        self.workers.session_unlock.discard_backup();
+        self.surface = surface;
+        self.view.mixer.configure(&self.view.settings);
+        Ok(())
+    }
 }
 
 fn handle_resume(host: &mut Preview) -> Result<()> {

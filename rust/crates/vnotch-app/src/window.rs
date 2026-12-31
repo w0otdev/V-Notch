@@ -60,7 +60,7 @@ use startup_win32::DeferredStartup;
 pub use startup_win32::run;
 #[path = "surface_win32.rs"]
 mod surface_win32;
-use surface_win32::Surface;
+use surface_win32::{Surface, TextScale};
 #[path = "desktop_layer.rs"]
 mod desktop_layer;
 #[path = "dialogs_win32.rs"]
@@ -202,6 +202,7 @@ const QUOTA_PREVIEW: u32 = WM_APP + 15;
 const RESUME: u32 = WM_APP + 17;
 const SESSION_CHANGE: u32 = WM_APP + 18;
 const DEFERRED_STARTUP: u32 = WM_APP + 24;
+const TEXT_SCALE_CHANGED: u32 = WM_APP + 26;
 const POWER_CHANGED: u32 = WM_APP + 7;
 const CLIPBOARD_CHANGED: u32 = WM_APP + 8;
 const CLIPBOARD_RELEASE: u32 = WM_APP + 5;
@@ -1105,6 +1106,7 @@ struct Preview {
     hwnd: HWND,
     view: MainView,
     surface: Surface,
+    text_scale: Option<TextScale>,
     notifications: notification_win32::Session,
     quotas: notification_win32::Quotas,
     placement: placement::State,
@@ -1121,6 +1123,9 @@ fn create_preview(
     preferences: super::settings::Preferences,
     probe: bool,
 ) -> Result<Preview> {
+    let mut placement = placement::State::default();
+    let text_scale = TextScale::watch(hwnd);
+    let dpi = TextScale::dpi(hwnd, placement.select(&view.settings), text_scale.as_ref())?;
     Ok(Preview {
         reduced_motion: reduce_motion(&view),
         startup: StartupState::default(),
@@ -1142,10 +1147,11 @@ fn create_preview(
         #[cfg(any(test, feature = "frame-compare"))]
         trace: PresentTrace::from_environment(probe),
         hwnd,
-        surface: Surface::new(hwnd, view.island)?,
+        surface: Surface::new(dpi, view.island)?,
+        text_scale,
         notifications: notification_win32::Session::default(),
         quotas: notification_win32::Quotas::default(),
-        placement: placement::State::default(),
+        placement,
         gestures: gestures::Gestures::new()?,
         saved_gpu: crate::settings_editor::effective_gpu(&view.settings),
         startup_preferences: crate::settings_editor::restart_endpoint(&view.settings),
@@ -1176,8 +1182,26 @@ fn step_ime_state(composing: &mut bool, message: u32, wparam: WPARAM) -> bool {
 }
 
 impl Preview {
-    fn select_display(&mut self, data: &NotchSettings) {
-        if let Some(screen) = self.placement.select(data) {
+    fn surface_dpi(&self) -> Result<u32> {
+        TextScale::dpi(
+            self.hwnd,
+            self.placement.display.as_ref(),
+            self.text_scale.as_ref(),
+        )
+    }
+
+    fn select_display(&mut self, data: &NotchSettings, rebuild: bool) -> Result<()> {
+        let display = self.placement.select(data);
+        let dpi = TextScale::dpi(self.hwnd, display, self.text_scale.as_ref())?;
+        if rebuild || dpi != self.surface.renderer.dpi {
+            self.replace_surface(dpi)?;
+        }
+        self.sync_display();
+        Ok(())
+    }
+
+    fn sync_display(&mut self) {
+        if let Some(screen) = &self.placement.display {
             let width = screen.tray_width(self.surface.scale);
             let categories = self
                 .surface

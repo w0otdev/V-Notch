@@ -414,19 +414,22 @@ mod tests {
             let mut image = image::RgbaImage::new(160, 66);
             view.paint_compact_title(
                 frame,
-                crate::canvas::Target {
-                    image: &mut image,
-                    opacity: 1.0,
-                    scale: 1.0,
-                    origin: (0.0, 0.0),
-                    clip: crate::clock::Clip {
-                        left: 0,
-                        top: 0,
-                        right: 160,
-                        bottom: 66,
+                crate::canvas::Canvas {
+                    font: &mut font,
+                    target: crate::canvas::Target {
+                        image: &mut image,
+                        opacity: 1.0,
+                        scale: 1.0,
+                        origin: (0.0, 0.0),
+                        clip: crate::clock::Clip {
+                            left: 0,
+                            top: 0,
+                            right: 160,
+                            bottom: 66,
+                        },
                     },
                 },
-                &mut font,
+                crate::canvas::WHITE,
             )?;
             Ok(image)
         };
@@ -1245,8 +1248,8 @@ impl MainView {
     pub fn paint_compact_title(
         &self,
         frame: &Frame,
-        target: crate::canvas::Target<'_>,
-        font: &mut crate::text::Font,
+        canvas: crate::canvas::Canvas<'_>,
+        ink: crate::canvas::Color,
     ) -> crate::Result<()> {
         let Some(pose) = frame
             .music
@@ -1257,7 +1260,7 @@ impl MainView {
         self.music.paint_title(
             (frame, pose),
             (self.island, &self.playback.snapshot.track),
-            (target, font),
+            (canvas, ink),
         )
     }
 
@@ -1308,8 +1311,9 @@ impl Music {
         &self,
         (frame, pose): (&Frame, Pose),
         (island, track): (bool, &str),
-        (mut target, font): (crate::canvas::Target<'_>, &mut crate::text::Font),
+        (canvas, ink): (crate::canvas::Canvas<'_>, crate::canvas::Color),
     ) -> crate::Result<()> {
+        let crate::canvas::Canvas { mut target, font } = canvas;
         let inset = if island { 12.0 } else { 8.0 };
         let width = frame.width - inset * 2.0;
         if width <= 0.0 {
@@ -1326,10 +1330,10 @@ impl Music {
         } else {
             pose.alpha
         };
-        target.opacity *= frame.compact_hover.info_alpha * base_alpha * (238.0 / 255.0);
+        target.opacity *= frame.compact_hover.info_alpha * base_alpha;
         let fade = compact_marquee_fade(hover.marquee_fade, hover.marquee_x, (text_width, width));
         let cx = inset + hover.marquee_x + text_width * 0.5;
-        target.draw_label_faded(label, ((cx, top + 8.0 * sy), fade), crate::canvas::WHITE)
+        target.draw_label_faded(label, ((cx, top + 8.0 * sy), fade), ink)
     }
 
     fn begin_peek(&mut self, now: f64) -> bool {

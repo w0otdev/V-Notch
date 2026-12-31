@@ -4,6 +4,7 @@ use super::layers::{clear_outside, clear_outside_dirty, for_each_shell_row};
 use super::shadow::{GlassShadow, ShadowRow};
 use super::shell_rows::{ShellRow, plain_shell_paired};
 use super::viewport::Viewport;
+use crate::canvas::{Color, DARK_INK, WHITE};
 use crate::clock::Clip;
 use crate::motion::Frame;
 use image::RgbaImage;
@@ -22,6 +23,7 @@ pub(super) struct ShellStyle {
     pub(super) liquid_glass: bool,
     pub(super) glass_style: (f64, f64, f64),
     pub(super) fill: [u8; 3],
+    pub(super) compact_ink: Color,
     pub(super) active_fill: [u8; 3],
     pub(super) border: Option<[u8; 3]>,
     pub(super) enable_shadow: bool,
@@ -33,6 +35,7 @@ impl Default for ShellStyle {
             liquid_glass: false,
             glass_style: (3.0, 20.0, 0.0),
             fill: [0; 3],
+            compact_ink: WHITE,
             active_fill: [0; 3],
             border: None,
             enable_shadow: true,
@@ -59,6 +62,11 @@ impl ShellStyle {
         self.enable_shadow = data.enable_shadow;
         let appearance = data.notch_appearance();
         self.fill = color(&appearance.fill).unwrap_or_default();
+        self.compact_ink = if appearance.dark_ink {
+            vnotch_core::imaging::palette::ensure_contrast(DARK_INK, self.fill, 4.5)
+        } else {
+            WHITE
+        };
         self.active_fill = color(&appearance.active_fill).unwrap_or_default();
         self.border = color(&appearance.border).filter(|_| data.enable_notch_border);
     }

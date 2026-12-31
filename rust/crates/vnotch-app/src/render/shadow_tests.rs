@@ -493,6 +493,7 @@ fn seek_hover_blurs_transport_icons_only_when_blur_effects_enabled() -> crate::R
     assert!(ui.surface != sharp);
     let sharp_peak = peak_rgb(&sharp, 455..472, 114..130)[0];
     let blur_peak = peak_rgb(&ui.surface, 455..472, 114..130)[0];
+    assert!(sharp_peak > 150);
     assert!(blur_peak < sharp_peak);
     assert_eq!(ui.surface.get_pixel(390, 38), sharp.get_pixel(390, 38));
     Ok(())

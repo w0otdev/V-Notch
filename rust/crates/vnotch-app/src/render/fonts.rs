@@ -1,6 +1,8 @@
 use super::atlas::ATLAS_SCALE;
 use crate::text::Font;
 
+const GREETING_WIDTH: f64 = 136.0;
+
 #[derive(Default)]
 pub(super) struct RenderFonts {
     pub(super) media: Option<Font>,
@@ -16,43 +18,6 @@ impl RenderFonts {
         }
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "DirectWrite uses f32 font sizes; greeting em size is <= 10 DIPs"
-    )]
-    fn draw_fitted_greeting(
-        canvas: &mut crate::canvas::Canvas<'_>,
-        text: &str,
-        (right_x, y, max_cx): (f64, f64, f64),
-        (base_adv, scale): (f64, f64),
-    ) -> crate::Result<()> {
-        let font_scale = canvas.font.scale();
-        let fit = (136.0 / base_adv).clamp(0.82, 1.0);
-        let fit_em = (10.0 * fit) as f32;
-        {
-            let label = canvas.font.label(text, fit_em)?;
-            let fit_adv = label.advance / font_scale;
-            if fit_adv <= 136.0 {
-                let cx = (right_x - fit_adv * 0.5 * scale).min(max_cx);
-                return canvas
-                    .target
-                    .draw_label_scaled(label, (cx, y), (scale, [255; 3]));
-            }
-        }
-        let Some(label) =
-            canvas
-                .font
-                .trimmed_label_overflow(text, 136.0 * canvas.target.scale, fit_em)?
-        else {
-            return Ok(());
-        };
-        let fit_w = label.advance / font_scale;
-        let cx = (right_x - fit_w * 0.5 * scale).min(max_cx);
-        canvas
-            .target
-            .draw_label_scaled(label, (cx, y), (scale, [255; 3]))
-    }
-
     pub(super) fn draw_digital_greeting(
         canvas: &mut crate::canvas::Canvas<'_>,
         text: &str,
@@ -60,17 +25,19 @@ impl RenderFonts {
         scale: f64,
     ) -> crate::Result<()> {
         let font_scale = canvas.font.scale();
-        let base_adv = {
-            let label = canvas.font.label(text, 10.0)?;
-            let adv = label.advance / font_scale;
-            if adv <= 94.0 {
-                return canvas
-                    .target
-                    .draw_label_scaled(label, (center_x, y), (scale, [255; 3]));
-            }
-            adv
+        let label = canvas.font.label(text, 10.0)?;
+        let width = label.advance / font_scale;
+        if width > GREETING_WIDTH {
+            return Ok(());
+        }
+        let cx = if width <= 94.0 {
+            center_x
+        } else {
+            (right_x - width * 0.5 * scale).min(center_x)
         };
-        Self::draw_fitted_greeting(canvas, text, (right_x, y, center_x), (base_adv, scale))
+        canvas
+            .target
+            .draw_label_scaled(label, (cx, y), (scale, crate::canvas::WHITE))
     }
 
     pub(super) fn draw_calendar_greeting(
@@ -80,19 +47,20 @@ impl RenderFonts {
         scale: f64,
     ) -> crate::Result<()> {
         let font_scale = canvas.font.scale();
-        let base_adv = {
-            let label = canvas.font.label(text, 10.0)?;
-            let adv = label.advance / font_scale;
-            if adv <= 90.0 {
-                return canvas.target.draw_label_scaled(
-                    label,
-                    (left_x + adv * 0.5 * scale, y),
-                    (scale, [255; 3]),
-                );
-            }
-            adv
+        let label = canvas.font.label(text, 10.0)?;
+        let width = label.advance / font_scale;
+        if width > GREETING_WIDTH {
+            return Ok(());
+        }
+        let half = width * 0.5 * scale;
+        let cx = if width <= 90.0 {
+            left_x + half
+        } else {
+            right_x - half
         };
-        Self::draw_fitted_greeting(canvas, text, (right_x, y, right_x), (base_adv, scale))
+        canvas
+            .target
+            .draw_label_scaled(label, (cx, y), (scale, crate::canvas::WHITE))
     }
 
     pub(super) fn media(&mut self, dpi: u32) -> crate::Result<&mut Font> {

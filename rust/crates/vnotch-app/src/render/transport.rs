@@ -64,13 +64,13 @@ impl<'a> TransportPainter<'a> {
         (opacity, playing, blur_effects): (f64, bool, bool),
         pose: &crate::media::TransportPose,
     ) {
-        let alpha = opacity * (1.0 - 0.55 * pose.seek_hover);
+        let alpha = opacity * (1.0 - 0.30 * pose.seek_hover);
         if alpha <= 0.0 {
             return;
         }
         if blur_effects && pose.seek_hover > 0.01 {
             let mut radii = [0; 3];
-            let sigma = (4.0 * pose.seek_hover * self.viewport.scale) / 3.0;
+            let sigma = 1.1 * pose.seek_hover * self.viewport.scale;
             if vnotch_core::glass::gaussian_box_radii(sigma, 3, &mut radii).is_ok()
                 && radii.iter().any(|&r| r > 0)
             {

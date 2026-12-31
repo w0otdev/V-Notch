@@ -58,12 +58,7 @@ impl Scene<'_> {
     }
 
     fn draw_full(&self, renderer: &mut Renderer, scene: Option<StaticScene>) -> crate::Result<()> {
-        let Self {
-            frame,
-            top,
-            time,
-            view,
-        } = *self;
+        let Self { frame, top, .. } = *self;
         renderer.cache.tray_shell = None;
         renderer.cache.clear_previous_shell(&mut renderer.surface);
         renderer.active_clip =
@@ -74,10 +69,7 @@ impl Scene<'_> {
         renderer.active_clip = None;
         result?;
         ShellPainter::bind(renderer).shell(frame, top);
-        if frame.idle_alpha > 0.0 && view.settings.idle_widget != "none" {
-            CalendarPass::bind(renderer).idle_widgets(frame, time, view)?;
-        }
-        PrivacyLayer::bind(renderer).draw(frame, top, &view.settings.idle_widget);
+        self.draw_foreground(renderer)?;
         self.capture_tray_shell(renderer);
         if !renderer
             .panels
@@ -88,6 +80,24 @@ impl Scene<'_> {
         {
             renderer.cache.previous = scene;
         }
+        Ok(())
+    }
+
+    fn draw_foreground(&self, renderer: &mut Renderer) -> crate::Result<()> {
+        let Self {
+            frame,
+            top,
+            time,
+            view,
+        } = *self;
+        let ink = renderer.style.compact_ink;
+        if playback::labels_over_fill(renderer, frame) {
+            playback::compact_labels(renderer, frame, (top, Some(ink)), view)?;
+        }
+        if frame.idle_alpha > 0.0 && view.settings.idle_widget != "none" {
+            CalendarPass::bind(renderer).idle_widgets(frame, time, view)?;
+        }
+        PrivacyLayer::bind(renderer).draw(frame, top, &view.settings.idle_widget);
         Ok(())
     }
 

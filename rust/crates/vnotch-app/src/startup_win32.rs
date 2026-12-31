@@ -129,7 +129,7 @@ fn start_desktop(host: &mut Preview, settings: &NotchSettings) -> Result<()> {
 }
 
 fn prepare_first_frame(host: &mut Preview, settings: &NotchSettings) {
-    host.select_display(settings);
+    host.sync_display();
     if host.view.settings.invisible_mode {
         apply_visibility(host.hwnd, true);
         host.panels.tooltip.apply_invisible(true);

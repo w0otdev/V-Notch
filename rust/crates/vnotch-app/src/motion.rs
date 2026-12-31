@@ -40,6 +40,7 @@ use vnotch_core::settings::NotchSettings;
 use vnotch_rust::sys::m05::ai_usage::AiUsageMonitorHost;
 
 const SHELL_DURATION: f64 = 500.0;
+pub(crate) const MIXER_WIDTH: f64 = 720.0;
 
 pub struct MainView {
     pub update: Option<crate::control_center::UpdateBadge>,

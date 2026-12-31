@@ -5,12 +5,86 @@ use super::{
 use std::cell::Cell;
 use std::io;
 use std::ptr::null_mut;
+use windows::Foundation::TypedEventHandler;
+use windows::UI::ViewManagement::UISettings;
 use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, SelectObject,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, ULW_ALPHA, UpdateLayeredWindow};
+
+pub(super) struct TextScale {
+    settings: UISettings,
+    cookie: Option<i64>,
+}
+
+impl TextScale {
+    pub(super) fn watch(hwnd: HWND) -> Option<Self> {
+        let settings = UISettings::new()
+            .inspect_err(|error| {
+                crate::media::report(format_args!("Opening Windows text size settings: {error}"));
+            })
+            .ok()?;
+        let handle = hwnd as isize;
+        let cookie = settings
+            .TextScaleFactorChanged(&TypedEventHandler::new(move |_, _| {
+                // SAFETY: The callback posts a pointer-free notification to the owning UI thread.
+                if unsafe { PostMessageW(handle as HWND, super::TEXT_SCALE_CHANGED, 0, 0) } == 0 {
+                    crate::media::report(format_args!(
+                        "Posting text size change: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                Ok(())
+            }))
+            .inspect_err(|error| {
+                crate::media::report(format_args!("Watching Windows text size: {error}"));
+            })
+            .ok();
+        Some(Self { settings, cookie })
+    }
+
+    pub(super) fn dpi(
+        hwnd: HWND,
+        display: Option<&crate::devices::Display>,
+        scale: Option<&Self>,
+    ) -> Result<u32> {
+        // SAFETY: The calling message loop owns this live window.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let (Some(display), Some(scale)) = (display, scale) else {
+            return Ok(dpi);
+        };
+        let factor = scale.settings.TextScaleFactor().unwrap_or_else(|error| {
+            crate::media::report(format_args!("Reading Windows text size: {error}"));
+            1.0
+        });
+        Ok(notch_dpi(dpi, factor, display.work_size()))
+    }
+}
+
+impl Drop for TextScale {
+    fn drop(&mut self) {
+        if let Some(cookie) = self.cookie
+            && let Err(error) = self.settings.RemoveTextScaleFactorChanged(cookie)
+        {
+            crate::media::report(format_args!("Removing text size listener: {error}"));
+        }
+    }
+}
+
+fn notch_dpi(dpi: u32, factor: f64, (width, height): (f64, f64)) -> u32 {
+    if !factor.is_finite() || factor <= 1.0 {
+        return dpi;
+    }
+    let fit = (width / crate::motion::MIXER_WIDTH).min(height / f64::from(crate::render::HEIGHT));
+    let requested = f64::from(dpi) * factor;
+    let fitted = requested.min((fit * 96.0).floor()).max(f64::from(dpi));
+    round_to_i32_ties_even(fitted).unsigned_abs()
+}
 
 pub(super) struct Surface<R = Renderer> {
     pub(super) renderer: R,
@@ -286,12 +360,7 @@ fn frame_dib_bottom(frame: &Frame, island: bool, scale: f64, full_cy: i32) -> i3
 }
 
 impl Surface {
-    pub(super) fn new(hwnd: HWND, island: bool) -> Result<Self> {
-        // SAFETY: The calling message loop owns this live window.
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
-        if dpi == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+    pub(super) fn new(dpi: u32, island: bool) -> Result<Self> {
         let renderer = Renderer::new(dpi, island)?;
         let scale = f64::from(dpi) / 96.0;
         let full_cy = i32::try_from(renderer.surface.height())?;
@@ -353,6 +422,31 @@ mod tests {
     use super::super::{DestroyWindow, Layout, power_win32};
     use super::*;
     use windows_sys::core::w;
+
+    #[test]
+    fn text_scale_compounds_with_monitor_dpi_and_fits_the_work_area() {
+        let desktop = (1920.0, 1080.0);
+        assert_eq!(notch_dpi(96, 1.0, desktop), 96);
+        assert_eq!(notch_dpi(144, 1.5, desktop), 216);
+        assert_eq!(notch_dpi(96, 2.0, desktop), 192);
+        assert_eq!(notch_dpi(144, 2.0, (1080.0, 1920.0)), 144);
+        assert_eq!(notch_dpi(96, 2.0, (1280.0, 624.0)), 144);
+        assert_eq!(notch_dpi(144, 1.0, (800.0, 480.0)), 144);
+        assert_eq!(notch_dpi(120, f64::NAN, desktop), 120);
+    }
+
+    #[test]
+    fn enlarged_notch_uses_one_scale_for_text_and_pointer_coordinates() -> Result<()> {
+        let dpi = notch_dpi(96, 1.5, (1920.0, 1080.0));
+        let surface = Surface::new(dpi, true)?;
+        let font = crate::text::Font::new(surface.renderer.dpi)?;
+        assert_eq!(font.scale(), 1.5);
+        assert_eq!(surface.scale, font.scale());
+        let center_x = isize::try_from(surface.size.cx / 2)?;
+        let point = (36_isize << 16) | center_x;
+        assert_eq!(surface.notch_point(point, 480.0, true), (240.0, 16.0));
+        Ok(())
+    }
 
     #[test]
     fn frame_region_preserves_padding_until_padded_upload_clears_it() -> Result<()> {
@@ -450,7 +544,8 @@ mod tests {
             w!(""),
         )?;
         let res = (|| -> Result<()> {
-            let mut main_surface = Surface::new(hwnd, false)?;
+            let dpi = TextScale::dpi(hwnd, None, None)?;
+            let mut main_surface = Surface::new(dpi, false)?;
             let view = MainView::new(Layout {
                 island: false,
                 widget: true,

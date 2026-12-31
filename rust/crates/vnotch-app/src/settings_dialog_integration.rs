@@ -488,7 +488,7 @@ impl Preview {
         if banner_layout_changed(&self.view.settings, data) {
             self.banner_session().clear_banner();
         }
-        self.apply_settings(data, now);
+        self.apply_settings(data, now)?;
         self.close_settings_after_change(close_after, now)?;
         self.update_host().configure_updates(now, committed)?;
         let spotlight_data = effective_spotlight_settings(data, baseline, committed);
@@ -599,13 +599,13 @@ impl Preview {
         }
     }
 
-    fn apply_settings(&mut self, data: &NotchSettings, now: f64) {
+    fn apply_settings(&mut self, data: &NotchSettings, now: f64) -> Result<()> {
         self.status_menus().close_status_menus();
         if self.view.settings.monitor_device_id != data.monitor_device_id
             || self.view.settings.monitor_index != data.monitor_index
             || self.view.settings.custom_notch_position != data.custom_notch_position
         {
-            self.select_display(data);
+            self.select_display(data, false)?;
         }
         let old = &self.view.settings;
         let inspector_changed = inspector_settings_changed(old, data);
@@ -629,6 +629,7 @@ impl Preview {
             self.view.navigate(NotchView::Compact, now);
         }
         self.surface.renderer.configure(data);
+        Ok(())
     }
 }
 

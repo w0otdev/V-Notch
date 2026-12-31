@@ -3,7 +3,7 @@ use super::fonts::{RenderFonts, cached_bold_font};
 use super::redraw::TextStrip;
 use super::viewport::{CoverBounds, Viewport};
 use super::{Renderer, WIDTH};
-use crate::canvas::Target;
+use crate::canvas::{Canvas, Color, Target, WHITE};
 use crate::media::TRACK_WIDTH;
 use crate::motion::{Frame, MainView};
 use image::RgbaImage;
@@ -36,7 +36,7 @@ impl<'a> MediaLabels<'a> {
         &mut self,
         frame: &Frame,
         (left, top): (f64, f64),
-        view: &MainView,
+        (view, ink): (&MainView, Option<Color>),
     ) -> crate::Result<()> {
         if frame.compact_hover.info_alpha <= 0.001 {
             return Ok(());
@@ -48,16 +48,16 @@ impl<'a> MediaLabels<'a> {
             clip,
             origin: (left, top),
             scale: self.viewport.scale,
-            opacity: 1.0,
+            opacity: if ink.is_some() { 1.0 } else { 238.0 / 255.0 },
         };
-        view.paint_compact_title(frame, target, font)
+        view.paint_compact_title(frame, Canvas { target, font }, ink.unwrap_or(WHITE))
     }
 
     pub(super) fn copied_label(
         &mut self,
         frame: &Frame,
         (top, x): (f64, f64),
-        peek: crate::compact_music::PeekPose,
+        (peek, ink): (crate::compact_music::PeekPose, Color),
     ) -> crate::Result<()> {
         let clip = self.viewport.clip(
             (f64::from(WIDTH) - frame.width) * 0.5,
@@ -82,7 +82,7 @@ impl<'a> MediaLabels<'a> {
             scale: self.viewport.scale,
             opacity: peek.text_alpha,
         }
-        .draw_label(label, (center, y), [255; 3])
+        .draw_label(label, (center, y), ink)
     }
 
     pub(super) fn draw_pip_badge(&mut self, bounds: CoverBounds, opacity: f64, zoom: f64) {

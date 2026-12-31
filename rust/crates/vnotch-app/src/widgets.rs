@@ -1745,7 +1745,11 @@ impl Widgets {
         if (a.hover_only && !view.hovered) || a.widget_opacity <= 0.0 {
             return Ok(());
         }
-        let color = if a.dark_ink { [34, 37, 45] } else { WHITE };
+        let color = if a.dark_ink {
+            crate::canvas::DARK_INK
+        } else {
+            WHITE
+        };
         let mut runs = Vec::with_capacity(3);
         if a.show_time {
             let text = time_text(content.time, (a.show_seconds, a.show_date))?;

@@ -147,6 +147,55 @@ fn draw_frame(ui: &mut Renderer, view: &mut MainView, now: f64) -> super::super:
 }
 
 #[test]
+fn compact_music_ink_meets_contrast_on_custom_fills() {
+    let mut settings = vnotch_core::settings::NotchSettings::default();
+    let mut style = super::shell::ShellStyle::default();
+    for fill in [
+        "#000000", "#676767", "#777777", "#FFFF00", "#F0F0F0", "#FFFFFF",
+    ] {
+        fill.clone_into(&mut settings.notch_fill_color);
+        style.configure_appearance(&settings);
+        let contrast =
+            vnotch_core::imaging::palette::get_contrast_ratio(style.compact_ink, style.fill);
+        assert!(contrast >= 4.5, "{fill} has contrast {contrast}");
+    }
+}
+
+#[test]
+fn compact_labels_stay_legible_on_light_fills() -> crate::Result<()> {
+    for (island, fill) in [(false, "#FFFFFF"), (true, "#F0F0F0")] {
+        let mut view = compact_music_view(island, "Compact Music")?;
+        fill.clone_into(&mut view.settings.notch_fill_color);
+        let mut ui = Renderer::new(96, island)?;
+        ui.configure(&view.settings);
+        view.frame(1000.0);
+        view.music.set_thumbnail_hovered(true, 1000.0);
+        let frame = view.frame(1500.0);
+        ui.draw(&frame, &SYSTEMTIME::default(), &view)?;
+        let top = super::viewport::Viewport::from_renderer(&ui).shell_top(&frame);
+        let row = crate::compact_music::compact_row_top(&frame, island, 1.0);
+        let y = crate::canvas::pixel_bound(top + row + if island { 32.0 } else { 38.0 });
+        let left = crate::canvas::pixel_bound((f64::from(WIDTH) - frame.width) * 0.5);
+        let has_ink = |image: &RgbaImage, x, y| {
+            (y..y + 12).any(|row| (x..x + 48).any(|col| image.get_pixel(col, row)[0] < 100))
+        };
+        assert!(has_ink(&ui.surface, left + 20, y));
+        assert!(view.clipboard_peek(1600.0));
+        let copied = view.frame(2100.0);
+        assert!(copied.peek.is_some_and(|peek| peek.text_alpha > 0.99));
+        ui.draw(&copied, &SYSTEMTIME::default(), &view)?;
+        let left = crate::canvas::pixel_bound((f64::from(WIDTH) - copied.width) * 0.5);
+        let center = crate::compact_music::compact_row_center_y(&copied, island, 1.0);
+        assert!(has_ink(
+            &ui.surface,
+            left + 14,
+            crate::canvas::pixel_bound(top + center - 5.0)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_music_draws_and_clips_hovered_title_for_notch_and_island() -> super::super::Result<()> {
     let cover = RgbaImage::from_pixel(32, 32, Rgba([240, 40, 40, 255]));
     let pb = crate::canvas::pixel_bound;
@@ -982,6 +1031,32 @@ fn widget_day_renders_full_bright_matching_month_header() -> super::super::Resul
         .max()
         .unwrap_or(0);
     assert!(peak >= 245, "widget day peak brightness {peak} is too dim");
+    Ok(())
+}
+
+#[test]
+fn oversized_greeting_is_hidden_on_both_clock_widgets() -> crate::Result<()> {
+    let mut font = Font::new(144)?;
+    let text = "This greeting is too long for the available widget width";
+    let mut image = RgbaImage::new(240, 60);
+    let mut canvas = crate::canvas::Canvas {
+        font: &mut font,
+        target: crate::canvas::Target {
+            image: &mut image,
+            clip: crate::clock::Clip {
+                left: 0,
+                top: 0,
+                right: 240,
+                bottom: 60,
+            },
+            origin: (0.0, 0.0),
+            scale: 1.5,
+            opacity: 1.0,
+        },
+    };
+    super::fonts::RenderFonts::draw_calendar_greeting(&mut canvas, text, (50.0, 138.0, 10.0), 1.0)?;
+    super::fonts::RenderFonts::draw_digital_greeting(&mut canvas, text, (90.0, 138.0, 30.0), 1.0)?;
+    assert_eq!(region_peak(&image, 0..240, 0..60), 0);
     Ok(())
 }
 

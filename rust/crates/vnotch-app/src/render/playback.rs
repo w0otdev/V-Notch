@@ -160,24 +160,24 @@ pub(super) fn compact_music(
     if pose.alpha <= 0.0 && pose.cover_alpha <= 0.0 && bars_alpha <= 0.0 {
         return Ok(());
     }
-    let top = top + frame.completion_restore.map_or(0.0, |r| r.y);
+    let music_top = top + frame.completion_restore.map_or(0.0, |r| r.y);
     let Some(geom) = crate::compact_music::compact_geometry(frame, renderer.island) else {
         return Ok(());
     };
     let (scale_x, scale_y) = geom.axes;
     let left = (f64::from(WIDTH) - frame.width) * 0.5;
-    let y = top + crate::compact_music::compact_row_center_y(frame, renderer.island, scale_y);
+    let y = music_top + crate::compact_music::compact_row_center_y(frame, renderer.island, scale_y);
     CoverPainter::bind(renderer).compact_layer(
         frame,
         (&view.playback.artwork, view.settings.enable_blur_effects),
-        (CoverBounds::compact(frame, top, geom), left, top),
+        (
+            CoverBounds::compact(frame, music_top, geom),
+            left,
+            music_top,
+        ),
     );
-    if pose.alpha > 0.0 {
-        if let Some(peek) = frame.peek.filter(|peek| peek.text_alpha > 0.0) {
-            let x = left + (geom.inset + peek.text_x) * peek.axes.0;
-            MediaLabels::bind(renderer).copied_label(frame, (top, x), peek)?;
-        }
-        MediaLabels::bind(renderer).compact_title(frame, (left, top), view)?;
+    if !labels_over_fill(renderer, frame) {
+        compact_labels(renderer, frame, (top, None), view)?;
     }
     let x = left + frame.width - (geom.inset + 16.0) * scale_x;
     SpectrumLayer::bind(renderer).compact_bars(
@@ -185,4 +185,31 @@ pub(super) fn compact_music(
         (&view.music, &view.playback.artwork),
         ((x, y), (scale_x, scale_y), bars_alpha),
     )
+}
+
+pub(super) fn labels_over_fill(renderer: &Renderer, frame: &Frame) -> bool {
+    frame.page == vnotch_core::platform::NotchView::Compact
+        && renderer.style.fill != [0; 3]
+        && !renderer.style.glass_enabled(renderer.glass.as_ref())
+}
+
+pub(super) fn compact_labels(
+    renderer: &mut Renderer,
+    frame: &Frame,
+    (top, ink): (f64, Option<crate::canvas::Color>),
+    view: &MainView,
+) -> crate::Result<()> {
+    if frame.music.is_none_or(|pose| pose.alpha <= 0.0) {
+        return Ok(());
+    }
+    let top = top + frame.completion_restore.map_or(0.0, |r| r.y);
+    let left = (f64::from(WIDTH) - frame.width) * 0.5;
+    if let Some(peek) = frame.peek.filter(|peek| peek.text_alpha > 0.0)
+        && let Some(geom) = crate::compact_music::compact_geometry(frame, renderer.island)
+    {
+        let x = left + (geom.inset + peek.text_x) * peek.axes.0;
+        let color = ink.unwrap_or(crate::canvas::WHITE);
+        MediaLabels::bind(renderer).copied_label(frame, (top, x), (peek, color))?;
+    }
+    MediaLabels::bind(renderer).compact_title(frame, (left, top), (view, ink))
 }

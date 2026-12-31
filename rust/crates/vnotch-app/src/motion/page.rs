@@ -142,7 +142,7 @@ pub(super) fn bounds(
         NotchView::Notes => crate::notes_view::SIZE,
         NotchView::AiUsage => (480.0, usage_height()),
         NotchView::Timer => (600.0, 376.0),
-        NotchView::AudioMixer => (720.0, mixer.height(now)),
+        NotchView::AudioMixer => (super::MIXER_WIDTH, mixer.height(now)),
         _ => (from.expanded_width(), if island { 154.0 } else { 147.0 }),
     }
 }

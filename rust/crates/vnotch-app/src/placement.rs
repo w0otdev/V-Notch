@@ -83,7 +83,7 @@ enum DragEvent {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) center: POINT,
-    display: Option<crate::devices::Display>,
+    pub(super) display: Option<crate::devices::Display>,
     drag: Option<Drag>,
 }
 
@@ -220,7 +220,6 @@ impl Preview {
             self.preferences.save_placement(position.cloned())?;
         }
         Placement::apply(position, &mut self.view.settings);
-        self.select_display(&self.view.settings.clone_clean());
-        Ok(())
+        self.select_display(&self.view.settings.clone_clean(), false)
     }
 }
