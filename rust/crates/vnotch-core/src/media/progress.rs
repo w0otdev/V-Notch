@@ -960,7 +960,7 @@ impl ProgressEngine {
     /// Processes a new SMTC/browser progress snapshot at `now_utc_ticks`.
     pub fn on_media_snapshot(&mut self, snapshot: ProgressSnapshot, now_utc_ticks: i64) {
         let snap_ts = snapshot.timestamp_utc_ticks;
-        let effective_pos = Self::effective_snapshot_pos(snapshot, snap_ts, now_utc_ticks);
+        let effective_pos = self.effective_snapshot_pos(snapshot, snap_ts, now_utc_ticks);
         if self.is_snapshot_stale_or_duplicate(snapshot, snap_ts)
             || self.is_anomalous_backward_jump(snapshot, effective_pos, now_utc_ticks)
         {
@@ -982,7 +982,7 @@ impl ProgressEngine {
             now_utc_ticks,
         ) {
         } else if !snapshot.is_playing {
-            self.handle_paused_snapshot(snapshot, now_utc_ticks);
+            self.handle_paused_snapshot(snapshot, prev_snap.0, now_utc_ticks);
         } else if !self.handle_resume_snapshot(snapshot, effective_pos, now_utc_ticks)
             && now_utc_ticks >= self.seek_debounce_end_utc_ticks
         {
@@ -1120,7 +1120,12 @@ impl ProgressEngine {
         }
     }
 
-    fn effective_snapshot_pos(snapshot: ProgressSnapshot, snap_ts: i64, now_utc_ticks: i64) -> i64 {
+    fn effective_snapshot_pos(
+        &self,
+        snapshot: ProgressSnapshot,
+        snap_ts: i64,
+        now_utc_ticks: i64,
+    ) -> i64 {
         let indet = MediaTimelinePolicy::is_indeterminate(
             snapshot.duration_ticks,
             snapshot.is_indeterminate,
@@ -1128,7 +1133,8 @@ impl ProgressEngine {
         effective_snapshot_position(EffectiveSnapshotParams {
             position_ticks: snapshot.position_ticks,
             duration_ticks: snapshot.duration_ticks,
-            is_playing: snapshot.is_playing,
+            is_playing: snapshot.is_playing
+                && (self.is_playing || snap_ts > self.base_time_utc_ticks),
             is_youtube: snapshot.is_youtube,
             is_indeterminate_effective: indet,
             playback_rate: snapshot.playback_rate,
@@ -1181,7 +1187,8 @@ impl ProgressEngine {
         effective_pos: i64,
         now_utc_ticks: i64,
     ) -> bool {
-        if self.has_timeline_mode_changed(snapshot)
+        if !snapshot.is_playing
+            || self.has_timeline_mode_changed(snapshot)
             || self.is_indeterminate
             || self.base_time_utc_ticks <= 0
             || !self.is_playing
@@ -1233,7 +1240,10 @@ impl ProgressEngine {
         );
         self.is_seek_enabled = snapshot.is_seek_enabled;
         self.is_youtube = snapshot.is_youtube;
-        self.playback_rate = normalize_playback_rate(snapshot.playback_rate, snapshot.is_youtube);
+        if snapshot.is_playing {
+            self.playback_rate =
+                normalize_playback_rate(snapshot.playback_rate, snapshot.is_youtube);
+        }
         if snapshot.is_playing && self.pending_pause_confirmation {
             self.pending_pause_confirmation = false;
             self.pending_pause_started_utc_ticks = 0;
@@ -1302,7 +1312,12 @@ impl ProgressEngine {
         false
     }
 
-    fn handle_paused_snapshot(&mut self, snapshot: ProgressSnapshot, now_utc_ticks: i64) {
+    fn handle_paused_snapshot(
+        &mut self,
+        snapshot: ProgressSnapshot,
+        previous_ts: i64,
+        now_utc_ticks: i64,
+    ) {
         let in_seek = now_utc_ticks < self.seek_debounce_end_utc_ticks
             || now_utc_ticks < self.seek_pause_grace_until_utc_ticks;
         if in_seek && self.state == ProgressState::Seeking {
@@ -1315,7 +1330,10 @@ impl ProgressEngine {
             return;
         }
         let mut paused_pos = self.clamp_pos(snapshot.position_ticks);
-        if !self.is_indeterminate && self.process_pending_pause(&mut paused_pos, now_utc_ticks) {
+        if !self.is_indeterminate
+            && snapshot.timestamp_utc_ticks <= previous_ts
+            && self.process_pending_pause(&mut paused_pos, now_utc_ticks)
+        {
             return;
         }
         self.is_playing = false;
@@ -1399,7 +1417,7 @@ impl ProgressEngine {
         in_seek_debounce: bool,
     ) -> i64 {
         let mut start_pos = self.clamp_pos(effective_pos);
-        if matches!(self.state, ProgressState::Paused | ProgressState::Seeking)
+        if self.base_time_utc_ticks > 0
             && start_pos
                 < self
                     .base_position_ticks
@@ -1412,7 +1430,7 @@ impl ProgressEngine {
             && !in_seek_debounce
             && self.duration_ticks > 0
             && snapshot.position_ticks < 5 * TICKS_PER_SECOND
-            && start_pos > (self.duration_ticks * 8) / 10
+            && effective_pos > (self.duration_ticks * 8) / 10
         {
             return self.clamp_pos(snapshot.position_ticks);
         }
@@ -1823,6 +1841,102 @@ mod tests {
         let frame = engine.ui_frame(t0 + TICKS_PER_SECOND);
         assert!(frame.position_ticks >= 30 * TICKS_PER_SECOND);
         assert_eq!(frame.state, ProgressState::Playing);
+    }
+
+    fn playing_snapshot(timestamp_utc_ticks: i64) -> ProgressSnapshot {
+        ProgressSnapshot {
+            position_ticks: 30 * TICKS_PER_SECOND,
+            duration_ticks: 180 * TICKS_PER_SECOND,
+            is_playing: true,
+            is_youtube: true,
+            playback_rate: 1.0,
+            is_seek_enabled: true,
+            is_indeterminate: false,
+            timestamp_utc_ticks,
+            sequence_number: 0,
+        }
+    }
+
+    #[test]
+    fn pause_with_a_stale_timeline_freezes_the_playing_clock_until_resume() {
+        let start = 100 * TICKS_PER_SECOND;
+        let pause_at = start + 3 * TICKS_PER_SECOND;
+        for is_youtube in [false, true] {
+            let mut engine = ProgressEngine::new();
+            let mut snapshot = playing_snapshot(start);
+            snapshot.is_youtube = is_youtube;
+            snapshot.playback_rate = 1.5;
+            engine.on_media_snapshot(snapshot, start);
+            let frozen = engine.current_position_ticks(pause_at);
+            snapshot.is_playing = false;
+            snapshot.playback_rate = 0.0;
+            engine.on_media_snapshot(snapshot, pause_at);
+            assert!(!engine.requires_updates());
+            assert_eq!(engine.peek_ui_frame(pause_at).state, ProgressState::Paused);
+            let resume_at = pause_at + 4 * TICKS_PER_SECOND;
+            assert_eq!(engine.peek_ui_frame(resume_at).position_ticks, frozen);
+            snapshot.is_playing = true;
+            snapshot.playback_rate = 1.5;
+            engine.on_media_snapshot(snapshot, resume_at);
+            assert_eq!(engine.ui_frame(resume_at).position_ticks, frozen);
+            assert_eq!(
+                engine.current_position_ticks(resume_at + 2 * TICKS_PER_SECOND),
+                frozen + 3 * TICKS_PER_SECOND
+            );
+        }
+    }
+
+    #[test]
+    fn stale_zero_at_pause_does_not_restart_a_browser_track_on_resume() {
+        let mut engine = ProgressEngine::new();
+        let start = 200 * TICKS_PER_SECOND;
+        let mut snapshot = playing_snapshot(start - 150 * TICKS_PER_SECOND);
+        snapshot.position_ticks = 0;
+        engine.on_media_snapshot(snapshot, start);
+        snapshot.is_playing = false;
+        engine.on_media_snapshot(snapshot, start + TICKS_PER_SECOND);
+        let resume_at = start + 5 * TICKS_PER_SECOND;
+        assert_eq!(
+            engine.ui_frame(resume_at).position_ticks,
+            151 * TICKS_PER_SECOND
+        );
+        snapshot.is_playing = true;
+        engine.on_media_snapshot(snapshot, resume_at);
+        assert_eq!(
+            engine.current_position_ticks(resume_at),
+            151 * TICKS_PER_SECOND
+        );
+    }
+
+    #[test]
+    fn delayed_pause_uses_the_new_player_position_and_excludes_paused_time_on_resume() {
+        let mut engine = ProgressEngine::new();
+        let start = 100 * TICKS_PER_SECOND;
+        let mut playing = playing_snapshot(start);
+        playing.playback_rate = 1.5;
+        engine.on_media_snapshot(playing, start);
+        let paused = ProgressSnapshot {
+            position_ticks: 33 * TICKS_PER_SECOND,
+            timestamp_utc_ticks: start + 2 * TICKS_PER_SECOND,
+            is_playing: false,
+            ..playing
+        };
+        engine.on_media_snapshot(paused, start + 3 * TICKS_PER_SECOND);
+        let resume_at = start + 8 * TICKS_PER_SECOND;
+        let frame = engine.ui_frame(resume_at);
+        assert_eq!(frame.state, ProgressState::Paused);
+        assert_eq!(frame.position_ticks, paused.position_ticks);
+        engine.on_media_snapshot(
+            ProgressSnapshot {
+                is_playing: true,
+                ..paused
+            },
+            resume_at,
+        );
+        assert_eq!(
+            engine.current_position_ticks(resume_at + 2 * TICKS_PER_SECOND),
+            36 * TICKS_PER_SECOND
+        );
     }
 
     #[test]

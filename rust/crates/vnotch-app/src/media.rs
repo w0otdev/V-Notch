@@ -571,6 +571,40 @@ mod tests {
     }
 
     #[test]
+    fn pending_pause_holds_progress_and_lyrics_until_confirmation_or_timeout() {
+        for reduced in [false, true] {
+            let mut player = Playback::default();
+            let mut song = MediaSnapshot {
+                track: "Title".into(),
+                duration_ticks: 100 * TICKS_PER_SECOND,
+                position_ticks: 10 * TICKS_PER_SECOND,
+                is_playing: true,
+                ..Default::default()
+            };
+            player.update(song.clone());
+            player.lyrics.set_active_for_test(true);
+            let toggle = TransportAction::TogglePlayPause;
+            assert!(player.activate_button(toggle, 100.0, reduced).is_some());
+            song.position_ticks += 300 * TICKS_PER_MILLISECOND;
+            player.update_animated(song.clone(), 400.0, reduced);
+            player.apply_host_progress(song.position_ticks + TICKS_PER_MILLISECOND);
+            player.sample(&mut crate::motion::Frame::default(), 420.0, false);
+            assert_eq!(player.position, 10 * TICKS_PER_SECOND);
+            assert_eq!(player.lyrics.position, player.position);
+
+            player.set_now(100.0 + PENDING_PLAY_TIMEOUT_MS);
+            player.apply_host_progress(song.position_ticks);
+            assert_eq!(player.position, song.position_ticks);
+            assert!(player.activate_button(toggle, 1100.0, reduced).is_some());
+            song.is_playing = false;
+            song.position_ticks += 50 * TICKS_PER_MILLISECOND;
+            player.update_animated(song.clone(), 1200.0, reduced);
+            assert_eq!(player.position, song.position_ticks);
+            assert!(player.pending_play.is_none());
+        }
+    }
+
+    #[test]
     fn reduced_motion_settles_active_transport_text_pin_and_seek() {
         let mut player = Playback::default();
         let mut song = MediaSnapshot {
@@ -1995,9 +2029,10 @@ impl Playback {
             }
             self.seek_hover.duration = 0.0;
             self.snap_seek(self.fraction());
-            self.play_morph =
-                ValueTween::snap(f64::from(self.snapshot.is_playing), Curve::QuadInOut);
-            self.pending_play = None;
+            self.play_morph = ValueTween::snap(
+                f64::from(self.effective_playing(self.last_now)),
+                Curve::QuadInOut,
+            );
             self.text.rows[0].snap(&self.snapshot.track);
             self.text.rows[1].snap(&self.snapshot.artist);
             self.palette.sync(self.artwork.tint(), self.last_now, true);
@@ -2274,6 +2309,11 @@ impl Playback {
             .map_or(self.snapshot.is_playing, |(target, _)| target)
     }
 
+    fn pause_pending(&self) -> bool {
+        self.pending_play
+            .is_some_and(|(playing, until)| !playing && self.last_now < until)
+    }
+
     pub(super) fn receive_canvas(&mut self, now: f64) {
         if self.video.receive(now) {
             self.revision = self.revision.wrapping_add(1);
@@ -2448,6 +2488,7 @@ impl Playback {
             self.reset_track_state();
         }
         if self.held != Some(TransportAction::Seek)
+            && !(snapshot.is_playing && self.pause_pending())
             && !self.is_stale_backward_snapshot(&snapshot, track_changed)
             && (track_changed || !self.is_guarded_stale_seek(snapshot.position_ticks, true))
         {
@@ -2480,7 +2521,7 @@ impl Playback {
         (was_active, track_changed): (bool, bool),
         (now, reduced): (f64, bool),
     ) {
-        if !was_active || reduced {
+        if !was_active {
             self.pending_play = None;
             return;
         }
@@ -2497,7 +2538,8 @@ impl Playback {
             }
         }
         self.pending_play = None;
-        self.play_morph.set(next_playing, now, 180.0);
+        self.play_morph
+            .set(next_playing, now, if reduced { 0.0 } else { 180.0 });
     }
 
     pub fn update_animated(&mut self, snapshot: MediaSnapshot, now: f64, reduced: bool) {
@@ -2653,6 +2695,9 @@ impl Playback {
     }
 
     fn apply_host_progress(&mut self, position_ticks: i64) {
+        if self.pause_pending() {
+            return;
+        }
         if self.position.abs_diff(position_ticks) < EXTERNAL_SEEK_THRESHOLD_TICKS {
             self.apply_progress_tick(position_ticks);
             return;
@@ -2902,7 +2947,7 @@ impl Playback {
             TransportAction::Next => self.skip_start[1] = (!reduced).then_some(now),
             TransportAction::TogglePlayPause => {
                 let target = !self.effective_playing(now);
-                self.pending_play = (!reduced).then_some((target, now + PENDING_PLAY_TIMEOUT_MS));
+                self.pending_play = Some((target, now + PENDING_PLAY_TIMEOUT_MS));
                 self.play_morph
                     .set(f64::from(target), now, if reduced { 0.0 } else { 180.0 });
             }
