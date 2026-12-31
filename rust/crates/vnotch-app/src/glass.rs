@@ -610,10 +610,24 @@ impl Span {
 // border. Never resample a previously scaled or tinted presentation.
 struct GpuBackdrop {
     source: image::RgbaImage,
+    spare: std::sync::Weak<parking_lot::Mutex<Vec<u8>>>,
     submitted: Plan,
     fitted: Plan,
     lighting: LiquidGlassConfig,
     align_columns: Vec<(u32, u32, u32)>,
+}
+
+impl Drop for GpuBackdrop {
+    fn drop(&mut self) {
+        const MAX_SPARE_BYTES: usize = 4 * 1024 * 1024;
+        if self.source.as_raw().capacity() <= MAX_SPARE_BYTES
+            && let Some(spare) = self.spare.upgrade()
+            && let Some(mut slot) = spare.try_lock()
+            && slot.is_empty()
+        {
+            *slot = std::mem::replace(&mut self.source, image::RgbaImage::new(0, 0)).into_raw();
+        }
+    }
 }
 
 /// Premultiplied backdrop and material, without controls or the exterior shadow.
@@ -983,6 +997,7 @@ impl Plate {
             );
             let backdrop = gpu.then_some(GpuBackdrop {
                 source,
+                spare: std::sync::Weak::new(),
                 submitted: *plan,
                 fitted: *plan,
                 lighting: config.clone(),

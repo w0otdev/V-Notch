@@ -1,8 +1,10 @@
 //! Native D3D11 lens. The same shader registers are packed in
 //! LiquidGlassController.ProcessDesktopGpuFrame for the WPF presenter.
 use super::interaction::LensInput;
-use super::{Plan, blur_sigma};
+use super::{Plan, Plate, blur_sigma};
 use crate::Result;
+use parking_lot::Mutex;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use vnotch_core::glass::{UiBatchBuilder, UiBatchStats, compute_rim_width};
 use vnotch_core::settings::LiquidGlassConfig;
@@ -70,10 +72,38 @@ fn source_as_le_bytes(source: &[u32]) -> &[u8] {
 const E_PENDING_HR: i32 = -2_147_483_638;
 
 pub(super) enum CaptureOutcome {
-    Ready(Vec<u8>),
+    Ready(Readback),
     Unchanged,
     Pending,
     DesktopUnsupported,
+}
+
+pub(super) struct Readback {
+    pub(super) pixels: Vec<u8>,
+    spare: Weak<Mutex<Vec<u8>>>,
+}
+
+impl Readback {
+    pub(super) fn new(spare: &Arc<Mutex<Vec<u8>>>, w: i32, h: i32) -> Result<Self> {
+        let len = usize::try_from(w)?
+            .checked_mul(usize::try_from(h)?)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or("invalid glass readback size")?;
+        let mut pixels = std::mem::take(&mut *spare.lock());
+        pixels.resize(len, 0);
+        Ok(Self {
+            pixels,
+            spare: Arc::downgrade(spare),
+        })
+    }
+
+    pub(super) fn into_plate(self, request: &super::worker::Request) -> Result<Plate> {
+        let mut plate = Plate::from_bgra(&request.plan, &request.lighting(), self.pixels, true)?;
+        if let Some(backdrop) = &mut plate.gpu {
+            backdrop.spare = self.spare;
+        }
+        Ok(plate)
+    }
 }
 
 fn validate_glass_readback(bgra: &[u8]) -> Result<()> {
@@ -88,6 +118,7 @@ fn validate_glass_readback(bgra: &[u8]) -> Result<()> {
 pub(super) struct GpuLens {
     device: GpuGlass,
     uploaded_len: usize,
+    spare: Arc<Mutex<Vec<u8>>>,
 }
 
 impl GpuLens {
@@ -96,6 +127,7 @@ impl GpuLens {
         Ok(Self {
             device,
             uploaded_len: 0,
+            spare: Arc::default(),
         })
     }
 
@@ -149,7 +181,7 @@ impl GpuLens {
         request: &super::worker::Request,
         source: &[u32],
         same_pixels: bool,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Readback>> {
         let plan = &request.plan;
         if source.len() != plan.source_pixels()? {
             return Err("glass GPU input size does not match capture".into());
@@ -177,17 +209,17 @@ impl GpuLens {
         self.read_frame(w, h).map(Some)
     }
 
-    fn read_frame(&mut self, w: i32, h: i32) -> Result<Vec<u8>> {
-        let mut output = vec![0; usize::try_from(w)? * usize::try_from(h)? * 4];
+    fn read_frame(&mut self, w: i32, h: i32) -> Result<Readback> {
+        let mut output = Readback::new(&self.spare, w, h)?;
         let deadline = Instant::now() + Duration::from_millis(100);
         loop {
             let wait = self.device.wait_ready(4);
             if wait < 0 {
                 return Err(format!("D3D11 glass fence failed ({wait:#010x})").into());
             }
-            match self.device.read_bgra(w, h, &mut output) {
+            match self.device.read_bgra(w, h, &mut output.pixels) {
                 0 => {
-                    validate_glass_readback(&output)?;
+                    validate_glass_readback(&output.pixels)?;
                     return Ok(output);
                 }
                 1 if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),

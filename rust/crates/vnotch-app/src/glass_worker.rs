@@ -1,6 +1,6 @@
 //! At most one pending request and one rendered backdrop. All capture and lens work stays off the UI thread.
 use crate::Result;
-use crate::glass::gpu::{CaptureOutcome, GpuLens};
+use crate::glass::gpu::{CaptureOutcome, GpuLens, Readback};
 use crate::glass::{CpuLens, Plan, Plate};
 use crate::media::report;
 use parking_lot::{Condvar, Mutex};
@@ -119,7 +119,7 @@ impl Pipeline {
                 }
                 return Ok(None);
             };
-            Plate::from_bgra(plan, &request.lighting(), pixels, true)?
+            pixels.into_plate(request)?
         } else {
             self.gpu = None;
             let bgra = self.cpu.render_bgra(plan, config, source)?;
@@ -399,9 +399,9 @@ impl Capture {
     fn finish_gpu_direct_plate(
         &mut self,
         request: &Request,
-        pixels: Vec<u8>,
+        pixels: Readback,
     ) -> Result<Option<Plate>> {
-        let plate = Plate::from_bgra(&request.plan, &request.lighting(), pixels, true)?;
+        let plate = pixels.into_plate(request)?;
         self.note_gpu_success();
         self.retry_desktop = None;
         self.publication = 0;
@@ -695,6 +695,25 @@ mod tests {
         request.plan.origin.0 -= 1920.0;
         state.update(Some(request));
         assert_ne!(state.generation, generation);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_readback_becomes_reusable_only_after_the_plate_is_released() -> Result<()> {
+        let request = request()?;
+        let (w, h) = request.plan.output_size();
+        let spare = Arc::new(Mutex::new(Vec::new()));
+        let mut readback = Readback::new(&spare, w, h)?;
+        readback.pixels.fill(255);
+        let address = readback.pixels.as_ptr();
+        let plate = readback.into_plate(&request)?;
+        assert!(spare.lock().is_empty());
+        let other = Readback::new(&spare, w, h)?;
+        assert_ne!(other.pixels.as_ptr(), address);
+        drop(plate);
+        let reused = Readback::new(&spare, w, h)?;
+        assert_eq!(reused.pixels.as_ptr(), address);
+        assert_eq!(reused.pixels.len(), other.pixels.len());
         Ok(())
     }
 
