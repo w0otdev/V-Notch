@@ -2744,6 +2744,12 @@ impl GpuGlass {
     }
 
     fn capture_windows_into_target(&mut self, frame: &GpuFrame) -> WindowCaptureOutcome {
+        let now = now_ms();
+        if let Some(wb) = &self.window_backdrop
+            && now < wb.retry_at_ms
+        {
+            return WindowCaptureOutcome::Pending;
+        }
         let mut wb = if let Some(wb) = self.window_backdrop.take() {
             wb
         } else {
@@ -2761,11 +2767,9 @@ impl GpuGlass {
         };
         let eligible =
             enumerate_window_snapshot_into(area, &mut wb.enum_state, &mut wb.snap_scratch);
-        let now = now_ms();
         let snap = core::mem::take(&mut wb.snap_scratch);
-        let outcome = if let Some((ready, mut changed)) = (now >= wb.retry_at_ms)
-            .then(|| update_wb_validation(&mut wb, eligible, (area, &snap), now))
-            .flatten()
+        let outcome = if let Some((ready, mut changed)) =
+            update_wb_validation(&mut wb, eligible, (area, &snap), now)
             && (!ready
                 || self
                     .submit_window_composition(&mut wb, (frame, area), (&snap, &mut changed))
