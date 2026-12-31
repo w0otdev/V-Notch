@@ -1422,6 +1422,25 @@ const ONNX_ARCHIVE_SHA256: &str =
     "57E9F11B73437BEF7A309496135D4C1F96B1A8E9DDBA60013FA27BFC1D788681";
 const ONNX_ARCHIVE_SIZE: usize = 12_458_649;
 
+fn download_onnx_archive(
+    active: impl Fn() -> bool,
+    progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, VnCoreError> {
+    crate::sys::runtime::shared_tokio_runtime()?.block_on(async {
+        let task = fetch_onnx_archive(progress);
+        tokio::pin!(task);
+        loop {
+            if !active() {
+                return Err(VnCoreError::Translation(TranslationError::Cancelled));
+            }
+            tokio::select! {
+                result = &mut task => return result,
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    })
+}
+
 async fn fetch_onnx_archive(mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, VnCoreError> {
     let client = build_m11_http_client()?;
     let mut response = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, client.get(ONNX_URL).send())
@@ -1506,19 +1525,7 @@ pub fn download_onnx(
     let dir = crate::ml::current_module_dir()
         .ok_or_else(|| crate::ml::runtime_missing("module folder unknown"))?;
     let asset = &ORT_DIRECTML_ASSETS[0];
-    let archive = crate::sys::runtime::shared_tokio_runtime()?.block_on(async {
-        let task = fetch_onnx_archive(progress);
-        tokio::pin!(task);
-        loop {
-            if !active() {
-                return Err(VnCoreError::Translation(TranslationError::Cancelled));
-            }
-            tokio::select! {
-                result = &mut task => return result,
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
-        }
-    })?;
+    let archive = download_onnx_archive(&active, progress)?;
     let assets = extract_nupkg_assets(
         std::io::Cursor::new(archive),
         &["runtimes/win-x64/native/"],
