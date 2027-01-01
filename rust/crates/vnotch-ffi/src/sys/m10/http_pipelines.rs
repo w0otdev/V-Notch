@@ -194,9 +194,12 @@ struct ReconcileState {
     missing_duration_since_utc: Option<i64>,
     timeline_pending_poll_utc: i64,
     last_winner_stamp: i64,
+    last_winner_position: i64,
+    spotify_sync_since: Option<i64>,
+    spotify_provisional_start: Option<i64>,
     tidal_page: String,
     tidal_stamp: i64,
-    tidal_wait_since: Option<i64>,
+    track_clock_wait_since: Option<i64>,
     edge_seek_poll_utc: i64,
     last_stable_track: String,
     last_stable_source: String,
@@ -884,6 +887,9 @@ impl MediaEngineHost {
         }
         rec.clear_transient_timers();
         rec.current_session_key.clear();
+        rec.spotify_sync_since = None;
+        rec.spotify_provisional_start = None;
+        rec.track_clock_wait_since = None;
         rec.last_stable_track.clear();
         rec.missing_duration_since_utc = None;
         drop(rec);
@@ -966,20 +972,54 @@ impl MediaEngineHost {
         let (track_changed, same_session_switch) =
             self.session_transition_flags(winner, &clean_title, &clean_artist, &yt_id);
         let mut reset_stale_clock = same_session_switch;
+        let provisional_start;
         {
             let mut rec = self.reconcile.lock();
-            if plat == MediaPlatform::Tidal && is_tidal_preview_duration(winner.duration_ticks) {
-                // Metadata may arrive before Chromium replaces the previous clip clock.
-                if same_session_switch
-                    && rec.tidal_stamp > 0
-                    && winner.last_updated_utc_ticks == rec.tidal_stamp
-                {
-                    let since = *rec.tidal_wait_since.get_or_insert(now_ticks);
-                    if now_ticks.saturating_sub(since) < TICKS_PER_SECOND {
-                        rec.timeline_pending_poll_utc = now_ticks + TICKS_PER_SECOND / 10;
-                        return;
-                    }
+            let tidal_preview =
+                plat == MediaPlatform::Tidal && is_tidal_preview_duration(winner.duration_ticks);
+            let old_tidal_clock = tidal_preview
+                && rec.tidal_stamp > 0
+                && winner.last_updated_utc_ticks == rec.tidal_stamp;
+            let spotify = is_playing_spotify_desktop(winner, plat);
+            let early_spotify_clock = spotify
+                && !track_changed
+                && winner.last_updated_utc_ticks > rec.last_winner_stamp
+                && winner.position_ticks < rec.last_winner_position
+                && rec.spotify_provisional_start.is_none()
+                && {
+                    let progress = self.progress_mirror.read();
+                    progress.seeking_position_ticks().is_none()
+                        && winner.duration_ticks != progress.peek_ui_frame(now_ticks).duration_ticks
+                };
+            let repeated_spotify_clock = spotify
+                && rec.last_winner_stamp > 0
+                && winner.last_updated_utc_ticks == rec.last_winner_stamp
+                && winner.position_ticks > 5 * TICKS_PER_SECOND
+                && winner.position_ticks == rec.last_winner_position;
+            if track_changed || !repeated_spotify_clock {
+                rec.spotify_provisional_start = None;
+            }
+            if (same_session_switch && (old_tidal_clock || repeated_spotify_clock))
+                || early_spotify_clock
+            {
+                let since = *rec.track_clock_wait_since.get_or_insert(now_ticks);
+                let retry = TICKS_PER_SECOND / 10;
+                let wait = if repeated_spotify_clock {
+                    retry
                 } else {
+                    TICKS_PER_SECOND
+                };
+                if now_ticks.saturating_sub(since) < wait {
+                    rec.timeline_pending_poll_utc = now_ticks.saturating_add(retry);
+                    return;
+                }
+                if repeated_spotify_clock {
+                    rec.spotify_provisional_start = Some(since);
+                }
+            }
+            provisional_start = rec.spotify_provisional_start;
+            if tidal_preview {
+                if !same_session_switch || !old_tidal_clock {
                     // A new clip stamp can predate the metadata notification by several seconds.
                     reset_stale_clock = false;
                 }
@@ -998,7 +1038,7 @@ impl MediaEngineHost {
                 rec.tidal_page.clear();
                 rec.tidal_stamp = 0;
             }
-            rec.tidal_wait_since = None;
+            rec.track_clock_wait_since = None;
             // Chromium can publish the new playback clock seconds before the song metadata.
             if plat == MediaPlatform::YouTubeMusic
                 && rec.last_winner_stamp > 0
@@ -1006,13 +1046,17 @@ impl MediaEngineHost {
             {
                 reset_stale_clock = false;
             }
-            rec.last_winner_stamp = winner.last_updated_utc_ticks;
         }
         let (is_indeterminate, is_timeline_pending) =
             self.classify_and_init_sync(winner, (plat, &clean_title, track_changed), now_ticks);
+        let mut progress = build_progress_snapshot(winner, plat, is_indeterminate);
+        if let Some(start) = provisional_start {
+            progress.position_ticks = now_ticks.saturating_sub(start);
+            progress.timestamp_utc_ticks = 0;
+        }
         let solved_pos = self.sync_progress_for_winner(
-            winner,
-            (plat, track_changed, reset_stale_clock, is_indeterminate),
+            progress,
+            (plat, track_changed, reset_stale_clock),
             now_ticks,
         );
         let is_pinned = self.update_pin_on_winner(winner, same_session_switch);
@@ -1052,16 +1096,10 @@ impl MediaEngineHost {
     #[cfg(all(windows, not(miri)))]
     fn sync_progress_for_winner(
         &self,
-        winner: &SmtcRawSession,
-        (plat, track_changed, reset_stale_clock, is_indeterminate): (
-            MediaPlatform,
-            bool,
-            bool,
-            bool,
-        ),
+        mut ps: ProgressSnapshot,
+        (plat, track_changed, reset_stale_clock): (MediaPlatform, bool, bool),
         now_ticks: i64,
     ) -> i64 {
-        let mut ps = build_progress_snapshot(winner, plat, is_indeterminate);
         if reset_stale_clock
             && ps.is_youtube
             && ps.timestamp_utc_ticks > 0
@@ -1074,11 +1112,11 @@ impl MediaEngineHost {
             if track_changed {
                 prog.reset();
             }
-            prog.on_media_snapshot(ps, now_ticks);
+            prog.on_platform_snapshot(ps, now_ticks, plat);
             (!track_changed)
                 .then(|| prog.seeking_position_ticks())
                 .flatten()
-                .filter(|&pos| pos > winner.position_ticks)
+                .filter(|&pos| pos > ps.position_ticks)
                 .unwrap_or_else(|| prog.current_position_ticks(now_ticks))
         })
     }
@@ -1159,18 +1197,31 @@ impl MediaEngineHost {
         now_ticks: i64,
     ) -> (bool, bool) {
         let mut rec = self.reconcile.lock();
-        if rec.startup_sync_until_utc == 0 {
+        let spotify = is_playing_spotify_desktop(winner, plat);
+        let spotify_switch = track_changed && spotify;
+        if rec.startup_sync_until_utc == 0 || spotify_switch {
             rec.startup_sync_until_utc = now_ticks.saturating_add(5 * TICKS_PER_SECOND);
         }
         if track_changed {
             rec.missing_duration_since_utc = None;
             rec.edge_seek_poll_utc = 0;
+            rec.spotify_sync_since = spotify_switch.then_some(now_ticks);
+        } else if !spotify
+            || now_ticks >= rec.startup_sync_until_utc
+            || (winner.last_updated_utc_ticks > rec.last_winner_stamp
+                && winner.position_ticks > rec.last_winner_position)
+        {
+            rec.spotify_sync_since = None;
         }
+        rec.last_winner_stamp = winner.last_updated_utc_ticks;
+        rec.last_winner_position = winner.position_ticks;
         if !MediaTimelinePolicy::has_finite_duration(winner.duration_ticks) {
             return Self::classify_missing_duration(&mut rec, plat, now_ticks);
         }
         rec.missing_duration_since_utc = None;
-        rec.timeline_pending_poll_utc = 0;
+        rec.timeline_pending_poll_utc = rec.spotify_sync_since.map_or(0, |since| {
+            next_timeline_pending_poll_utc(now_ticks, since, 5 * TICKS_PER_SECOND)
+        });
         if !can_platform_be_live(plat) {
             rec.classifier.reset();
             return (false, false);
@@ -1735,6 +1786,11 @@ fn eval_switch_hold(
         best_has_fresh_timeline: fresh_tl,
         pending_elapsed_seconds: elapsed_secs,
     })
+}
+
+#[cfg(all(windows, not(miri)))]
+fn is_playing_spotify_desktop(winner: &SmtcRawSession, plat: MediaPlatform) -> bool {
+    plat == MediaPlatform::Spotify && winner.is_playing && !is_browser_app(&winner.source_app_id)
 }
 
 #[cfg(all(windows, not(miri)))]
@@ -2335,6 +2391,203 @@ mod tests {
         junk.title = "Advertisement".into();
         host.apply_winner_snapshot(&junk, &[], t0);
         assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), t0), None);
+    }
+
+    #[test]
+    fn spotify_track_switch_rechecks_and_uses_the_first_advancing_clock() -> Result<(), VnCoreError>
+    {
+        let host = MediaEngineHost::new(0, &[])?;
+        let start = 638_700_000_000_000_000;
+        let mut song = mk_raw("Spotify.exe|1", 160, 180, 0);
+        song.last_updated_utc_ticks = start;
+        host.apply_winner_snapshot(&song, &[], start);
+
+        let switch = start + 15 * TICKS_PER_SECOND;
+        song.title = "Next song".into();
+        song.position_ticks = 0;
+        song.last_updated_utc_ticks = switch;
+        host.apply_winner_snapshot(&song, &[], switch);
+        assert!(compute_reconcile_delay(&host.reconcile.lock(), switch).is_some());
+
+        let elapsed = TICKS_PER_SECOND / 5;
+        song.position_ticks = TICKS_PER_SECOND + elapsed;
+        song.last_updated_utc_ticks = switch + elapsed;
+        host.apply_winner_snapshot(&song, &[], switch + elapsed);
+        assert_eq!(host.snapshot.read().position_ticks, song.position_ticks);
+        let later = switch + 2 * TICKS_PER_SECOND;
+        host.clear_expired_poll_timers(later);
+        host.apply_winner_snapshot(&song, &[], later);
+        assert_eq!(
+            host.progress_tick(-later).position_ticks,
+            3 * TICKS_PER_SECOND
+        );
+        assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), later), None);
+        Ok(())
+    }
+
+    #[test]
+    fn spotify_crossfade_rechecks_a_repeated_clock_until_the_next_update() -> Result<(), VnCoreError>
+    {
+        let start = 638_700_000_000_000_000;
+        for correction in [-1, 1] {
+            let host = MediaEngineHost::new(0, &[])?;
+            let mut song = mk_raw("Spotify.exe|1", 330, 339, 0);
+            song.last_updated_utc_ticks = start;
+            host.apply_winner_snapshot(&song, &[], start);
+
+            let switch = start + 3 * TICKS_PER_SECOND;
+            song.title = "Next song".into();
+            song.duration_ticks = 240 * TICKS_PER_SECOND;
+            song.position_ticks = 6 * TICKS_PER_SECOND;
+            song.last_updated_utc_ticks = switch;
+            host.apply_winner_snapshot(&song, &[], switch);
+
+            let poll = switch + TICKS_PER_SECOND;
+            host.clear_expired_poll_timers(poll);
+            host.apply_winner_snapshot(&song, &[], poll);
+            assert_eq!(
+                host.progress_tick(-poll).position_ticks,
+                7 * TICKS_PER_SECOND
+            );
+            assert!(compute_reconcile_delay(&host.reconcile.lock(), poll).is_some());
+
+            let elapsed = 9 * TICKS_PER_SECOND / 2;
+            song.last_updated_utc_ticks += elapsed;
+            song.position_ticks += elapsed + correction * TICKS_PER_SECOND;
+            let now = switch + elapsed;
+            host.clear_expired_poll_timers(now);
+            host.apply_winner_snapshot(&song, &[], now);
+            assert_eq!(host.progress_tick(-now).position_ticks, song.position_ticks);
+            assert_eq!(compute_reconcile_delay(&host.reconcile.lock(), now), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spotify_title_arriving_before_the_clock_does_not_inherit_the_previous_track()
+    -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let start = 638_700_000_000_000_000;
+        let mut song = mk_raw("Spotify.exe|1", 175, 180, 0);
+        song.last_updated_utc_ticks = start;
+        host.apply_winner_snapshot(&song, &[], start);
+        song.title = "Next song".into();
+        let switch = start + 2 * TICKS_PER_SECOND;
+        host.apply_winner_snapshot(&song, &[], switch);
+        assert!(compute_reconcile_delay(&host.reconcile.lock(), switch).is_some());
+
+        song.position_ticks = 0;
+        song.last_updated_utc_ticks = switch - TICKS_PER_SECOND;
+        let now = switch + TICKS_PER_SECOND / 5;
+        host.apply_winner_snapshot(&song, &[], now);
+        assert_eq!(host.snapshot.read().track, song.title);
+        assert_eq!(
+            host.progress_tick(-now).position_ticks,
+            now - song.last_updated_utc_ticks
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spotify_stale_clock_timeout_never_publishes_the_old_position_for_the_new_title()
+    -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let start = 638_700_000_000_000_000;
+        let mut song = mk_raw("Spotify.exe|1", 175, 180, 0);
+        song.last_updated_utc_ticks = start;
+        host.apply_winner_snapshot(&song, &[], start);
+
+        let switch = start + TICKS_PER_SECOND;
+        song.title = "Next song".into();
+        host.apply_winner_snapshot(&song, &[], switch);
+        for elapsed in [TICKS_PER_SECOND / 5, TICKS_PER_SECOND, 2 * TICKS_PER_SECOND] {
+            let now = switch + elapsed;
+            host.clear_expired_poll_timers(now);
+            host.apply_winner_snapshot(&song, &[], now);
+            assert_eq!(host.snapshot.read().track, song.title);
+            assert_eq!(host.progress_tick(-now).position_ticks, now - switch);
+        }
+
+        song.last_updated_utc_ticks = switch + 3 * TICKS_PER_SECOND;
+        song.position_ticks = 4 * TICKS_PER_SECOND;
+        host.apply_winner_snapshot(&song, &[], song.last_updated_utc_ticks);
+        assert_eq!(
+            host.progress_tick(-song.last_updated_utc_ticks)
+                .position_ticks,
+            song.position_ticks
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spotify_title_accepts_a_new_clock_already_six_seconds_into_the_song()
+    -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let start = 638_700_000_000_000_000;
+        let mut song = mk_raw("Spotify.exe|1", 330, 339, 0);
+        song.last_updated_utc_ticks = start;
+        host.apply_winner_snapshot(&song, &[], start);
+
+        let switch = start + 3 * TICKS_PER_SECOND;
+        song.duration_ticks = 240 * TICKS_PER_SECOND;
+        song.position_ticks = 6 * TICKS_PER_SECOND;
+        song.last_updated_utc_ticks = switch;
+        host.apply_winner_snapshot(&song, &[], switch);
+        assert_eq!(
+            host.progress_tick(-switch).position_ticks,
+            333 * TICKS_PER_SECOND
+        );
+
+        let now = switch + TICKS_PER_SECOND / 5;
+        song.title = "Next song".into();
+        host.apply_winner_snapshot(&song, &[], now);
+        assert_eq!(host.snapshot.read().track, song.title);
+        assert_eq!(
+            host.progress_tick(-now).position_ticks,
+            song.position_ticks + (now - switch)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spotify_crossfade_clock_can_precede_the_new_title() -> Result<(), VnCoreError> {
+        let host = MediaEngineHost::new(0, &[])?;
+        let start = 638_700_000_000_000_000;
+        let mut song = mk_raw("Spotify.exe|1", 175, 180, 0);
+        song.last_updated_utc_ticks = start;
+        host.apply_winner_snapshot(&song, &[], start);
+
+        let switch = start + 2 * TICKS_PER_SECOND;
+        song.position_ticks = TICKS_PER_SECOND;
+        song.last_updated_utc_ticks = switch;
+        host.apply_winner_snapshot(&song, &[], switch);
+        song.title = "Next song".into();
+        let now = switch + TICKS_PER_SECOND;
+        host.apply_winner_snapshot(&song, &[], now);
+        assert_eq!(host.snapshot.read().track, song.title);
+        assert_eq!(
+            host.progress_tick(-now).position_ticks,
+            2 * TICKS_PER_SECOND
+        );
+
+        let elapsed = TICKS_PER_SECOND / 5;
+        let updated = now + elapsed;
+        song.position_ticks = TICKS_PER_SECOND + elapsed;
+        song.last_updated_utc_ticks = updated;
+        host.apply_winner_snapshot(&song, &[], updated);
+        assert_eq!(host.snapshot.read().position_ticks, song.position_ticks);
+        assert_eq!(
+            host.progress_tick(-updated).position_ticks,
+            song.position_ticks
+        );
+
+        let later = updated + 3 * TICKS_PER_SECOND;
+        host.apply_winner_snapshot(&song, &[], later);
+        assert_eq!(
+            host.progress_tick(-later).position_ticks,
+            song.position_ticks + 3 * TICKS_PER_SECOND
+        );
+        Ok(())
     }
 
     #[test]
