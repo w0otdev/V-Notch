@@ -1,5 +1,7 @@
 //! Timeline position solver, progress prediction engine, and transport seek helpers.
 
+use super::platform::MediaPlatform;
+
 /// Windows `TimeSpan` / `.NET` ticks per millisecond (`10_000`).
 pub const TICKS_PER_MILLISECOND: i64 = 10_000;
 /// Windows `TimeSpan` / `.NET` ticks per second (`10_000_000`).
@@ -22,6 +24,8 @@ const PAUSE_BACKSTEP_TOLERANCE_TICKS: i64 = 450 * TICKS_PER_MILLISECOND;
 const RESUME_BACKSTEP_TOLERANCE_TICKS: i64 = 350 * TICKS_PER_MILLISECOND;
 const IGNORE_CORRECTION_TICKS: i64 = 60 * TICKS_PER_MILLISECOND;
 const SMOOTH_CORRECTION_TICKS: i64 = 2 * TICKS_PER_SECOND;
+const SPOTIFY_SYNC_TICKS: i64 = 500 * TICKS_PER_MILLISECOND;
+const SPOTIFY_TRACK_START_TICKS: i64 = 15 * TICKS_PER_SECOND;
 const DURATION_CHANGE_SEEK_TICKS: i64 = 650 * TICKS_PER_MILLISECOND;
 const USER_SEEK_DEBOUNCE_TICKS: i64 = 2_500 * TICKS_PER_MILLISECOND;
 const USER_SEEK_PAUSE_GRACE_TICKS: i64 = 3_200 * TICKS_PER_MILLISECOND;
@@ -236,11 +240,15 @@ pub struct EffectiveSnapshotParams {
 
 /// Compensates a reported SMTC snapshot position forward to `now_utc_ticks` (`ProgressEngine.cpp`).
 #[must_use]
+pub fn effective_snapshot_position(params: EffectiveSnapshotParams) -> i64 {
+    compensate_snapshot_age(params, 100 * TICKS_PER_MILLISECOND)
+}
+
 #[allow(
     clippy::cast_precision_loss,
     reason = "Tick spans <= 30d stay exact within f64 53-bit mantissa"
 )]
-pub fn effective_snapshot_position(params: EffectiveSnapshotParams) -> i64 {
+fn compensate_snapshot_age(params: EffectiveSnapshotParams, min_age: i64) -> i64 {
     let future_limit = params
         .now_utc_ticks
         .saturating_add(250 * TICKS_PER_MILLISECOND);
@@ -252,7 +260,7 @@ pub fn effective_snapshot_position(params: EffectiveSnapshotParams) -> i64 {
         return params.position_ticks;
     }
     let age_ticks = params.now_utc_ticks - params.snapshot_ts_ticks;
-    if age_ticks <= 100 * TICKS_PER_MILLISECOND {
+    if age_ticks <= min_age {
         return params.position_ticks;
     }
     let max_win = calculate_max_compensation_window_ticks(params.is_youtube, params.duration_ticks);
@@ -959,10 +967,25 @@ impl ProgressEngine {
 
     /// Processes a new SMTC/browser progress snapshot at `now_utc_ticks`.
     pub fn on_media_snapshot(&mut self, snapshot: ProgressSnapshot, now_utc_ticks: i64) {
+        self.on_platform_snapshot(snapshot, now_utc_ticks, MediaPlatform::Unknown);
+    }
+
+    /// Reconciles a timeline update using the selected player's clock behavior.
+    pub fn on_platform_snapshot(
+        &mut self,
+        snapshot: ProgressSnapshot,
+        now_utc_ticks: i64,
+        platform: MediaPlatform,
+    ) {
         let snap_ts = snapshot.timestamp_utc_ticks;
-        let effective_pos = self.effective_snapshot_pos(snapshot, snap_ts, now_utc_ticks);
-        if self.is_snapshot_stale_or_duplicate(snapshot, snap_ts)
-            || self.is_anomalous_backward_jump(snapshot, effective_pos, now_utc_ticks)
+        if self.is_snapshot_stale_or_duplicate(snapshot, snap_ts) {
+            return;
+        }
+        let spotify = platform == MediaPlatform::Spotify && !snapshot.is_youtube;
+        let effective_pos = self.effective_snapshot_pos(snapshot, spotify, now_utc_ticks);
+        let sync_spotify =
+            spotify && self.should_sync_spotify_clock(snapshot, effective_pos, now_utc_ticks);
+        if !sync_spotify && self.is_anomalous_backward_jump(snapshot, effective_pos, now_utc_ticks)
         {
             return;
         }
@@ -983,13 +1006,12 @@ impl ProgressEngine {
         ) {
         } else if !snapshot.is_playing {
             self.handle_paused_snapshot(snapshot, prev_snap.0, now_utc_ticks);
-        } else if !self.handle_resume_snapshot(snapshot, effective_pos, now_utc_ticks)
-            && now_utc_ticks >= self.seek_debounce_end_utc_ticks
-        {
-            self.finish_seek_debounce();
+        } else if sync_spotify {
+            self.set_clock_position(self.clamp_pos(effective_pos), now_utc_ticks);
+        } else if !self.handle_resume_snapshot(snapshot, effective_pos, now_utc_ticks) {
             self.apply_drift_correction(
                 (effective_pos, now_utc_ticks),
-                (snapshot.position_ticks, snap_ts),
+                (snapshot, spotify),
                 prev_snap,
             );
         }
@@ -1123,14 +1145,15 @@ impl ProgressEngine {
     fn effective_snapshot_pos(
         &self,
         snapshot: ProgressSnapshot,
-        snap_ts: i64,
+        spotify: bool,
         now_utc_ticks: i64,
     ) -> i64 {
+        let snap_ts = snapshot.timestamp_utc_ticks;
         let indet = MediaTimelinePolicy::is_indeterminate(
             snapshot.duration_ticks,
             snapshot.is_indeterminate,
         );
-        effective_snapshot_position(EffectiveSnapshotParams {
+        let params = EffectiveSnapshotParams {
             position_ticks: snapshot.position_ticks,
             duration_ticks: snapshot.duration_ticks,
             is_playing: snapshot.is_playing
@@ -1140,7 +1163,12 @@ impl ProgressEngine {
             playback_rate: snapshot.playback_rate,
             snapshot_ts_ticks: snap_ts,
             now_utc_ticks,
-        })
+        };
+        if spotify {
+            compensate_snapshot_age(params, 0)
+        } else {
+            effective_snapshot_position(params)
+        }
     }
 
     fn is_snapshot_stale_or_duplicate(&self, snapshot: ProgressSnapshot, snap_ts: i64) -> bool {
@@ -1437,30 +1465,72 @@ impl ProgressEngine {
         start_pos
     }
 
+    fn should_sync_spotify_clock(
+        &self,
+        snapshot: ProgressSnapshot,
+        effective_pos: i64,
+        now_utc_ticks: i64,
+    ) -> bool {
+        if !self.is_playing
+            || !snapshot.is_playing
+            || self.state != ProgressState::Playing
+            || self.is_indeterminate
+            || snapshot.timestamp_utc_ticks <= self.last_snapshot_ts_utc_ticks
+            || (self.last_snapshot_ts_utc_ticks > 0
+                && snapshot.position_ticks <= self.last_snapshot_position_ticks)
+        {
+            return false;
+        }
+        let observed = self.clamp_pos(effective_pos);
+        let drift = observed - self.current_position_ticks(now_utc_ticks);
+        if self.last_snapshot_position_ticks <= SPOTIFY_TRACK_START_TICKS
+            && snapshot.timestamp_utc_ticks.abs_diff(now_utc_ticks)
+                <= SMOOTH_CORRECTION_TICKS as u64
+        {
+            return drift.abs() >= IGNORE_CORRECTION_TICKS;
+        }
+        (SPOTIFY_SYNC_TICKS..SMOOTH_CORRECTION_TICKS).contains(&drift)
+    }
+
     fn apply_drift_correction(
         &mut self,
         (effective_pos, now_utc_ticks): (i64, i64),
-        raw_snap: (i64, i64),
+        (snapshot, spotify): (ProgressSnapshot, bool),
         prev_snap: (i64, i64),
     ) {
-        let observed = self.clamp_pos(effective_pos);
-        let predicted = self.clamp_pos(self.predict_pos(now_utc_ticks));
-        if is_video_buffering_stall(predicted, raw_snap, prev_snap) {
-            self.base_position_ticks = predicted;
-            self.base_time_utc_ticks = now_utc_ticks;
-            self.rate_multiplier = 0.0;
-            self.rate_converge_until_utc_ticks =
-                now_utc_ticks.saturating_add(BUFFER_HOLD_WINDOW_TICKS);
+        if now_utc_ticks < self.seek_debounce_end_utc_ticks {
             return;
         }
+        self.finish_seek_debounce();
+        let observed = self.clamp_pos(effective_pos);
+        let predicted = self.current_position_ticks(now_utc_ticks);
+        let raw_snap = (snapshot.position_ticks, snapshot.timestamp_utc_ticks);
+        if is_video_buffering_stall(predicted, raw_snap, prev_snap) {
+            if !spotify {
+                self.base_position_ticks = predicted;
+                self.base_time_utc_ticks = now_utc_ticks;
+                self.rate_multiplier = 0.0;
+                self.rate_converge_until_utc_ticks =
+                    now_utc_ticks.saturating_add(BUFFER_HOLD_WINDOW_TICKS);
+            }
+            return;
+        }
+        self.correct_clock_drift(observed, predicted, now_utc_ticks);
+    }
+
+    fn set_clock_position(&mut self, position: i64, now_utc_ticks: i64) {
+        self.base_position_ticks = position;
+        self.base_time_utc_ticks = now_utc_ticks;
+        self.rate_multiplier = 1.0;
+        self.rate_converge_until_utc_ticks = 0;
+    }
+
+    fn correct_clock_drift(&mut self, observed: i64, predicted: i64, now_utc_ticks: i64) {
         let diff = observed - predicted;
         let abs_diff = diff.unsigned_abs();
         if abs_diff < IGNORE_CORRECTION_TICKS as u64 {
             if self.rate_multiplier < 0.01 {
-                self.base_position_ticks = predicted;
-                self.base_time_utc_ticks = now_utc_ticks;
-                self.rate_multiplier = 1.0;
-                self.rate_converge_until_utc_ticks = 0;
+                self.set_clock_position(predicted, now_utc_ticks);
             }
             return;
         }
@@ -1468,10 +1538,7 @@ impl ProgressEngine {
             self.apply_pll_velocity_convergence(predicted, diff, now_utc_ticks);
             return;
         }
-        self.base_position_ticks = observed;
-        self.base_time_utc_ticks = now_utc_ticks;
-        self.rate_multiplier = 1.0;
-        self.rate_converge_until_utc_ticks = 0;
+        self.set_clock_position(observed, now_utc_ticks);
         self.state = ProgressState::Playing;
         self.seek_debounce_end_utc_ticks = now_utc_ticks.saturating_add(LARGE_SNAP_DEBOUNCE_TICKS);
         self.seek_pause_grace_until_utc_ticks = 0;
@@ -1854,6 +1921,137 @@ mod tests {
             is_indeterminate: false,
             timestamp_utc_ticks,
             sequence_number: 0,
+        }
+    }
+
+    #[test]
+    fn repeated_spotify_position_does_not_hold_the_lyrics_clock_for_video_buffering() {
+        let mut engine = ProgressEngine::new();
+        let start = 100 * TICKS_PER_SECOND;
+        let mut snapshot = playing_snapshot(start);
+        snapshot.is_youtube = false;
+        engine.on_platform_snapshot(snapshot, start, MediaPlatform::Spotify);
+
+        snapshot.timestamp_utc_ticks += 400 * TICKS_PER_MILLISECOND;
+        engine.on_platform_snapshot(
+            snapshot,
+            snapshot.timestamp_utc_ticks,
+            MediaPlatform::Spotify,
+        );
+        let later = start + 2 * TICKS_PER_SECOND;
+        assert_eq!(
+            engine.peek_ui_frame(later).position_ticks,
+            32 * TICKS_PER_SECOND
+        );
+    }
+
+    #[test]
+    fn spotify_crossfade_uses_the_player_timestamp_for_each_fresh_sample() {
+        let start = 100 * TICKS_PER_SECOND;
+        let mut engine = ProgressEngine::new();
+        let mut snapshot = playing_snapshot(start);
+        snapshot.is_youtube = false;
+        for (stamp_ms, position_ms, age_ms) in [
+            (0, 16, 337),
+            (3_135, 3_151, 47),
+            (7_646, 7_662, 46),
+            (12_160, 12_176, 47),
+        ] {
+            snapshot.timestamp_utc_ticks = start + stamp_ms * TICKS_PER_MILLISECOND;
+            snapshot.position_ticks = position_ms * TICKS_PER_MILLISECOND;
+            let now = snapshot.timestamp_utc_ticks + age_ms * TICKS_PER_MILLISECOND;
+            engine.on_platform_snapshot(snapshot, now, MediaPlatform::Spotify);
+            assert_eq!(
+                engine.peek_ui_frame(now).position_ticks,
+                (position_ms + age_ms) * TICKS_PER_MILLISECOND
+            );
+        }
+    }
+
+    #[test]
+    fn spotify_crossfade_follows_a_late_first_update_and_respects_a_user_seek() {
+        let start = 100 * TICKS_PER_SECOND;
+        let mut engine = ProgressEngine::new();
+        let mut snapshot = playing_snapshot(start);
+        snapshot.is_youtube = false;
+        snapshot.position_ticks = 6 * TICKS_PER_SECOND;
+        engine.on_platform_snapshot(snapshot, start, MediaPlatform::Spotify);
+
+        let updated = start + 4_510 * TICKS_PER_MILLISECOND;
+        snapshot.timestamp_utc_ticks = updated;
+        snapshot.position_ticks = 11_510 * TICKS_PER_MILLISECOND;
+        let now = updated + 80 * TICKS_PER_MILLISECOND;
+        engine.on_platform_snapshot(snapshot, now, MediaPlatform::Spotify);
+        assert_eq!(
+            engine.peek_ui_frame(now).position_ticks,
+            11_590 * TICKS_PER_MILLISECOND
+        );
+
+        engine.notify_user_seek(10 * TICKS_PER_SECOND, Some(true), now);
+        let after_seek = now + 200 * TICKS_PER_MILLISECOND;
+        snapshot.timestamp_utc_ticks = after_seek;
+        snapshot.position_ticks += 280 * TICKS_PER_MILLISECOND;
+        engine.on_platform_snapshot(snapshot, after_seek, MediaPlatform::Spotify);
+        assert_eq!(
+            engine.peek_ui_frame(after_seek).position_ticks,
+            10_200 * TICKS_PER_MILLISECOND
+        );
+    }
+
+    #[test]
+    fn spotify_crossfade_correction_requires_an_advancing_desktop_clock() {
+        let start = 100 * TICKS_PER_SECOND;
+        let updated = start + TICKS_PER_SECOND / 5;
+        for (is_web, initial_seconds, advance) in [
+            (true, 1, TICKS_PER_SECOND / 5),
+            (false, 1, 0),
+            (false, 30, TICKS_PER_SECOND / 5),
+        ] {
+            let mut engine = ProgressEngine::new();
+            let mut snapshot = playing_snapshot(start - TICKS_PER_SECOND);
+            snapshot.is_youtube = is_web;
+            snapshot.position_ticks = initial_seconds * TICKS_PER_SECOND;
+            engine.on_platform_snapshot(snapshot, start, MediaPlatform::Spotify);
+
+            let predicted = engine.current_position_ticks(updated);
+            snapshot.timestamp_utc_ticks = updated;
+            snapshot.position_ticks += advance;
+            engine.on_platform_snapshot(snapshot, updated, MediaPlatform::Spotify);
+            assert_eq!(engine.peek_ui_frame(updated).position_ticks, predicted);
+        }
+    }
+
+    #[test]
+    fn fresh_spotify_position_corrects_a_late_clock_even_during_track_startup() {
+        let start = 100 * TICKS_PER_SECOND;
+        for initial_seconds in [0, 30] {
+            let mut engine = ProgressEngine::new();
+            let mut snapshot = playing_snapshot(start);
+            snapshot.is_youtube = false;
+            snapshot.position_ticks = initial_seconds * TICKS_PER_SECOND;
+            engine.on_platform_snapshot(snapshot, start, MediaPlatform::Spotify);
+
+            let elapsed = 200 * TICKS_PER_MILLISECOND;
+            snapshot.timestamp_utc_ticks += elapsed;
+            snapshot.position_ticks += elapsed + TICKS_PER_SECOND;
+            engine.on_platform_snapshot(
+                snapshot,
+                snapshot.timestamp_utc_ticks,
+                MediaPlatform::Spotify,
+            );
+            assert_eq!(
+                engine
+                    .peek_ui_frame(snapshot.timestamp_utc_ticks)
+                    .position_ticks,
+                snapshot.position_ticks
+            );
+
+            let later = snapshot.timestamp_utc_ticks + 3 * TICKS_PER_SECOND;
+            engine.on_platform_snapshot(snapshot, later, MediaPlatform::Spotify);
+            assert_eq!(
+                engine.current_position_ticks(later),
+                snapshot.position_ticks + 3 * TICKS_PER_SECOND
+            );
         }
     }
 
