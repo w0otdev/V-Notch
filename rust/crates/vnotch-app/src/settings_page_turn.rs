@@ -779,8 +779,7 @@ impl Wave {
         let mut ui = Ui {
             feedback: &mut feedback,
             control_right: 805.2,
-            // #F0080808 composited on the wave's opaque backdrop.
-            card_fill: [9; 3],
+            card_fill: crate::settings_view::pages::card_color(),
             card_height: view.card_height,
             canvas: Canvas {
                 font: &mut font,

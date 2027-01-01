@@ -418,13 +418,13 @@ pub(in crate::settings_view) fn badge_for_action(action: Action) -> Option<&'sta
             (Control::UsageChoices(flag, _), Action::Choose(field, _)) => {
                 std::ptr::fn_addr_eq(flag.write, field)
             }
-            (Control::Select(a), Action::Dropdown(b)) => a == b,
+            (Control::Select(a), Action::Dropdown(b) | Action::Select(b, _)) => a == b,
             (Control::Input(a), Action::Focus(b)) => a == b,
             (Control::Color(a), Action::Swatch(b, _)) => a == b,
             (Control::Canvas, Action::Canvas)
             | (Control::UltimateGpu, Action::UltimateGpu)
             | (Control::Tabs, Action::Tab(_))
-            | (Control::Skin, Action::Dropdown(Choice::Skin))
+            | (Control::Skin, Action::Dropdown(Choice::Skin) | Action::Select(Choice::Skin, _))
             | (Control::Presets, Action::Preset(_)) => true,
             _ => false,
         };
@@ -1430,10 +1430,10 @@ impl Ui<'_> {
                 self.text(key, 254.0, y + 31.8, width - 80.0, 14.0, TEXT)?;
                 self.switch(
                     key,
-                    self.control_right - 26.0,
+                    self.control_right - 30.0,
                     y + 30.0,
                     data.enable_spotify_canvas && data.allow_online_canvas,
-                );
+                )?;
                 self.hits
                     .push(([254.0, y + 12.0, width, 36.0], Action::Canvas));
                 self.render_lines(&row.lines, (254.0, y + 62.0), 12.0, 18.0)?;

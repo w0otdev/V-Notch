@@ -462,8 +462,12 @@ impl DialogMouse<'_> {
                 unsafe { SetCapture(self.input.hwnd) };
                 return Ok(Effect::Paint);
             }
-            if matches!(action, Action::Swatch(..) | Action::Choose(..)) {
+            if matches!(
+                action,
+                Action::Swatch(..) | Action::Choose(..) | Action::Select(..)
+            ) {
                 self.input.editor.input.keyboard_focus = Some(rect);
+                self.input.ui.surface.renderer.pointer_focus(rect);
             }
             self.input.ui.pointer.pressed = Some(rect);
             // SAFETY: The event runs on the UI thread that owns this live capture window.
@@ -585,20 +589,33 @@ impl DialogMouse<'_> {
     }
 
     fn released_control(&mut self, msg: &MSG, point: (f64, f64)) -> bool {
-        if let Some(rect) = self.input.ui.pointer.pressed.take()
-            && msg.message == WM_LBUTTONUP
-            && crate::settings_view::contains(rect, point)
-            && self
-                .input
-                .ui
-                .surface
-                .renderer
-                .hit(point)
-                .is_some_and(|(current, _)| crate::canvas::same_rect(rect, current))
-        {
-            return true;
+        let Some(rect) = self.input.ui.pointer.pressed.take() else {
+            return false;
+        };
+        if msg.message != WM_LBUTTONUP {
+            return false;
         }
-        false
+        let view = &self.input.ui.surface.renderer;
+        let Some((current, action)) = view.hit(point) else {
+            return false;
+        };
+        if crate::canvas::same_rect(rect, current) {
+            return view.thumb_release(rect, point).unwrap_or(true);
+        }
+        let same_group = match (view.focus_hit(rect), action) {
+            (Some(Action::Choose(a, _)), Action::Choose(b, _)) => {
+                std::ptr::fn_addr_eq(a, b) && rect[1] == current[1]
+            }
+            (Some(Action::Select(a, _)), Action::Select(b, _)) => {
+                a == b && self.input.editor.input.dropdown.is_none()
+            }
+            _ => false,
+        };
+        if same_group {
+            self.input.editor.input.keyboard_focus = Some(current);
+            self.input.ui.surface.renderer.pointer_focus(current);
+        }
+        same_group
     }
 
     pub(super) fn button_down(

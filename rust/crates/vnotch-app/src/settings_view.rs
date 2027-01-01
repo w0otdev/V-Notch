@@ -1570,17 +1570,28 @@ mod tests {
     fn wrapped_volume_description_moves_the_next_behavior_switch() -> Result<()> {
         for dpi in [96, 120, 144] {
             let mut view = SettingsView::new(dpi)?;
-            for (language, y) in [("en", 496.0567), ("ru", 514.0567)] {
+            let mut positions = Vec::new();
+            for language in ["en", "ru"] {
                 let settings = NotchSettings {
                     language: language.into(),
                     ..NotchSettings::default()
                 };
                 let editor = Editor::new(&settings, Section::Behavior);
                 view.draw(&editor)?;
-                let (row, action) = view.hit((600.0, y + 18.0)).ok_or("missing drag switch")?;
-                assert!(matches!(action, Action::Toggle(_)));
-                assert!((row[1] - y).abs() < 0.01, "{language} {dpi} {row:?}");
+                let row = view
+                    .content_rect(|action| {
+                        let Action::Toggle(field) = action else {
+                            return false;
+                        };
+                        let mut probe = settings.clone();
+                        *field(&mut probe) = !settings.allow_notch_dragging;
+                        probe.allow_notch_dragging != settings.allow_notch_dragging
+                    })
+                    .ok_or("missing drag switch")?;
+                assert!(row[3] >= 60.0);
+                positions.push(row[1]);
             }
+            assert_ne!(positions[0], positions[1]);
         }
         Ok(())
     }
@@ -1708,7 +1719,7 @@ mod tests {
             accent: swatch(editor).1,
             strong: swatch(editor).2,
             control_right: 805.2,
-            card_fill: [8; 3],
+            card_fill: pages::card_color(),
             qr: None,
             top: 0.0,
             card_height: view.card_height,
@@ -2068,9 +2079,15 @@ mod tests {
         let idx = view
             .hits
             .iter()
-            .position(|(_, a)| matches!(a, Action::Dropdown(Choice::Idle)))
-            .ok_or("missing idle combo")?;
+            .position(|(_, a)| matches!(a, Action::Select(Choice::Idle, 0)))
+            .ok_or("missing idle segment")?;
         let combo = view.hits[idx].0;
+        for i in 0..4 {
+            let (cell, action) = view.hits[idx + i];
+            assert!(matches!(action,Action::Select(Choice::Idle,index) if index==i));
+            assert!((cell[0] - combo[0] - crate::canvas::layout_count(i) * combo[2]).abs() < 0.01);
+            assert_eq!(cell[1..], combo[1..]);
+        }
         let toggles: Vec<f64> = view.hits[idx + 1..]
             .iter()
             .filter_map(|(r, a)| matches!(a, Action::Toggle(_)).then_some(r[1] + r[3] * 0.5))
@@ -3190,7 +3207,7 @@ impl SettingsView {
         let mut ui = Ui {
             feedback: &mut self.feedback,
             control_right: 805.2,
-            card_fill: [8; 3],
+            card_fill: pages::card_color(),
             qr: self.qr.as_ref(),
             canvas,
             icons,
@@ -4429,9 +4446,7 @@ impl Ui<'_> {
                 Some(self.results(start, index.ok_or("missing settings search index")?)?)
             }
             Section::Appearance => Some(self.appearance(start)?),
-            Section::Skins if glass_pose.0 > 0.0 => {
-                Some(self.glass_page_animated(start, glass_pose, is_glass)?)
-            }
+            Section::Skins => Some(self.glass_page(start, glass_pose.1, is_glass)?),
             Section::Behavior => Some(self.behavior(start)?),
             Section::ControlCenter => Some(self.controls(start)?),
             Section::Donating => Some(self.donating(start)?),

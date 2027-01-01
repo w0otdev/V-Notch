@@ -1,11 +1,9 @@
 //! SettingsWindow.ToggleMotion and the standard and primary button templates.
 use super::{Action, Color, Rect, SettingsView, contains};
 use crate::canvas::same_rect;
-use crate::motion::{mix, progress, spline};
+use crate::motion::{SpringState, mix, progress, spline};
 use crate::settings_editor::{Editor, Section, Slider, color};
-use vnotch_core::foundation::math::{
-    MotionMode, SettingsSwitchInput, elastic_slider_overscroll, settings_switch_motion,
-};
+use vnotch_core::foundation::math::{MotionMode, elastic_slider_overscroll};
 
 #[cfg(test)]
 mod tests {
@@ -64,26 +62,93 @@ mod tests {
 
     #[test]
     fn switch_reverses_from_the_displayed_pose_and_preserves_the_press() {
-        let mut motion = Switch::new(false);
-        motion.target((false, true), false);
+        let mut motion = Thumb::new(0.0, 20.0);
+        motion.target(0.0, true, None, false);
         motion.advance(0.130);
-        let pressed = motion.pose();
-        assert_eq!(pressed, [1.8, 1.15, 0.94, 0.0]);
-        motion.target((true, false), false);
-        assert_eq!(motion.pose(), pressed);
+        assert!(motion.lift.value > 0.9);
+        motion.target(20.0, false, None, false);
         motion.advance(0.075);
-        let halfway = motion.pose();
-        assert_eq!(&halfway[1..3], &[1.08, 0.96]);
-        assert!((1.8..26.0).contains(&halfway[0]));
-        assert!((0.0..1.0).contains(&halfway[3]));
-        motion.target((false, false), false);
-        assert_eq!(motion.pose(), halfway);
-        motion.advance(0.250);
-        assert_eq!(motion.pose(), [0.0, 1.0, 1.0, 0.0]);
+        let halfway = motion.position;
+        assert!((0.0..20.0).contains(&halfway.value));
+        assert!(halfway.velocity > 0.0);
+        motion.target(0.0, false, None, false);
+        assert_eq!(motion.position.value, halfway.value);
+        assert_eq!(motion.position.velocity, halfway.velocity);
+        motion.advance(2.0);
+        assert_eq!(motion.position.value, 0.0);
         assert!(!motion.moving());
-        motion.target((true, true), true);
-        assert_eq!(motion.pose(), [26.0, 1.0, 1.0, 1.0]);
+        motion.target(20.0, true, None, true);
+        assert_eq!(motion.position.value, 20.0);
         assert!(!motion.moving());
+    }
+
+    #[test]
+    fn pointer_focus_does_not_draw_a_second_segment_outline() {
+        let mut feedback = Feedback::default();
+        let cell = [100.0, 20.0, 100.0, 34.0];
+        feedback.begin(Some(cell), false);
+        feedback.pointer_focus = Some(cell);
+        assert!(!feedback.segment_focus());
+        feedback.begin(Some([200.0, 20.0, 100.0, 34.0]), false);
+        assert!(feedback.segment_focus());
+        feedback.begin(Some(cell), false);
+        assert!(feedback.segment_focus());
+    }
+
+    #[test]
+    fn skin_selector_keeps_geometry_and_motion_when_reversed() -> crate::Result<()> {
+        use crate::settings_editor::Choice;
+        let mut editor = Editor::new(&NotchSettings::default(), Section::Skins);
+        editor.edit(Action::Select(Choice::Skin, 0), 0.0);
+        let mut view = SettingsView::new(120)?;
+        view.draw(&editor)?;
+        let selector = |view: &SettingsView| {
+            view.find_hit(|a| matches!(a, Action::Select(Choice::Skin, 1)))
+                .map(|hit| hit.0)
+        };
+        let original = selector(&view).ok_or("missing skin selector")?;
+        for index in [1, 0, 1] {
+            editor.edit(Action::Select(Choice::Skin, index), 0.0);
+            view.draw(&editor)?;
+            view.advance_page(&editor, 0.075)?;
+            assert_eq!(selector(&view), Some(original));
+            let thumb = view
+                .feedback
+                .controls
+                .iter()
+                .find(|c| c.key == "combo.skin")
+                .and_then(|c| c.switch.as_ref())
+                .ok_or("missing skin thumb")?;
+            assert!((0.0..original[2]).contains(&thumb.position.value));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn segment_drag_tracks_the_pointer_then_returns_to_selection() {
+        let mut thumb = Thumb::new(100.0, 100.0);
+        thumb.target(100.0, true, Some(42.0), false);
+        thumb.advance(0.18);
+        assert!((thumb.position.value - 42.0).abs() < 0.1);
+        assert!(thumb.lift.value > 0.9);
+        thumb.target(100.0, false, None, false);
+        thumb.advance(2.0);
+        assert_eq!(thumb.position.value, 100.0);
+        assert!(!thumb.moving());
+    }
+
+    #[test]
+    fn switch_drag_changes_only_when_crossing_the_midpoint() -> crate::Result<()> {
+        let mut view = SettingsView::new(96)?;
+        let rect = [10.0, 10.0, 120.0, 40.0];
+        let center = (100.0, 30.0);
+        view.feedback.begin(None, false);
+        view.feedback.switch("toggle", center, false);
+        view.control_input(Some((90.0, 30.0)), Some(rect));
+        assert_eq!(view.thumb_release(rect, (90.0, 30.0)), None);
+        assert_eq!(view.thumb_release(rect, (95.0, 30.0)), Some(false));
+        assert_eq!(view.thumb_release(rect, (110.0, 30.0)), Some(true));
+        Ok(())
     }
 
     #[test]
@@ -128,6 +193,7 @@ mod tests {
         assert!((view.max_scroll - original - (10.0 + 108.0 * 0.25)).abs() < 0.01);
         view.advance_page(&editor, 0.180)?;
         assert!((view.max_scroll - original).abs() < 0.01);
+        view.advance_page(&editor, 2.0)?;
         assert!(!view.controls_moving());
         view.reduced_motion = true;
         editor.data.enable_notch_border = true;
@@ -169,6 +235,8 @@ mod tests {
             view.advance_page(&editor, 0.21)?;
             assert!(view.controls_moving());
             view.advance_page(&editor, 0.21)?;
+            assert_eq!(view.feedback.flash_remaining, 0.0);
+            view.advance_page(&editor, 2.0)?;
             assert!(!view.controls_moving());
             let mut settled = SettingsView::new(dpi)?;
             settled.draw(&editor)?;
@@ -244,7 +312,7 @@ mod tests {
         resized.resume_motion(&mut view);
         resized.draw(&editor)?;
         assert!(resized.controls_moving());
-        resized.advance_page(&editor, 0.175)?;
+        resized.advance_page(&editor, 2.0)?;
         assert!(!resized.controls_moving());
         let mut settled = SettingsView::new(144)?;
         settled.draw(&editor)?;
@@ -270,7 +338,8 @@ mod tests {
         view.draw(&editor)?;
         assert!(view.controls_moving());
         assert!(!view.sidebar_only());
-        view.advance_entrance(&editor, 0.26)?;
+        view.advance_entrance(&editor, 2.0)?;
+        view.advance_page(&editor, 2.0)?;
         assert!(!view.controls_moving());
         Ok(())
     }
@@ -310,7 +379,7 @@ mod tests {
                 assert!(view.image != hovered);
                 assert!(view.control_input(None, None));
                 view.draw(&editor)?;
-                view.advance_page(&editor, 0.3)?;
+                view.advance_page(&editor, 2.0)?;
                 assert!(!view.controls_moving());
                 assert!(view.image == idle);
                 editor.input.keyboard_focus = Some(rect);
@@ -818,100 +887,92 @@ impl StarPulse {
 }
 
 #[derive(Clone)]
-struct Switch {
-    checked: bool,
-    pressed: bool,
-    from: [f64; 3],
-    to: [f64; 3],
-    elapsed: f64,
-    duration: f64,
-    track: Fade,
+struct Thumb {
+    position: SpringState,
+    lift: SpringState,
+    chase: SpringState,
+    home: f64,
+    step: f64,
+    held: bool,
+    drag: Option<f64>,
 }
 
-impl Switch {
-    fn new(checked: bool) -> Self {
-        let pose = [if checked { 26.0 } else { 0.0 }, 1.0, 1.0];
+impl Thumb {
+    fn new(home: f64, step: f64) -> Self {
         Self {
-            checked,
-            pressed: false,
-            from: pose,
-            to: pose,
-            elapsed: 0.0,
-            duration: 0.0,
-            track: Fade {
-                to: f64::from(checked),
-                ..Default::default()
-            },
+            position: SpringState::rest(home),
+            lift: SpringState::default(),
+            chase: SpringState::default(),
+            home,
+            step,
+            held: false,
+            drag: None,
         }
     }
 
-    fn target(&mut self, (checked, pressed): (bool, bool), reduced: bool) {
+    fn target(&mut self, home: f64, held: bool, drag: Option<f64>, reduced: bool) {
         if reduced {
-            *self = Self::new(checked);
+            *self = Self::new(home, self.step);
             return;
         }
-        if checked == self.checked && pressed == self.pressed {
-            return;
+        if home != self.home && self.lift.value < 0.3 && self.position.velocity == 0.0 {
+            self.lift.value = 0.31;
         }
-        let changed = checked != self.checked;
-        let [x, sx, sy, _] = self.pose();
-        self.from = [x, sx, sy];
-        self.elapsed = 0.0;
-        self.checked = checked;
-        self.pressed = pressed && !changed;
-        let motion = settings_switch_motion(&SettingsSwitchInput {
-            track_width: 52.0,
-            thumb_width: 22.0,
-            margin_x: 2.0,
-            is_checked: checked,
-            is_pressed: self.pressed,
-            motion_mode: MotionMode::Normal,
-        });
-        self.to = [
-            motion.target_x + motion.press_shift_x,
-            motion.press_scale_x,
-            motion.press_scale_y,
-        ];
-        self.duration = if changed {
-            f64::from(motion.duration_ms.max(180)) / 1000.0
-        } else {
-            0.130
-        };
-        self.track.target(f64::from(checked), 0.180, apple);
-    }
-
-    fn pose(&self) -> [f64; 4] {
-        let t = if self.elapsed >= self.duration {
-            1.0
-        } else {
-            apple(self.elapsed / self.duration)
-        };
-        let scale = |axis: usize, peak| {
-            if self.duration <= 0.130 {
-                return mix(self.from[axis], self.to[axis], t);
-            }
-            // The cap has its own keyframes in AnimateSettingsSwitchThumbLiquidMorph.
-            if self.elapsed < 0.075 {
-                mix(self.from[axis], peak, cubic(self.elapsed / 0.075))
-            } else {
-                mix(peak, 1.0, apple(progress(self.elapsed - 0.075, 0.115)))
-            }
-        };
-        [
-            mix(self.from[0], self.to[0], t),
-            scale(1, 1.08),
-            scale(2, 0.96),
-            self.track.value(apple),
-        ]
-    }
-
-    fn advance(&mut self, seconds: f64) {
-        self.elapsed += seconds;
-        self.track.elapsed += seconds;
+        self.home = home;
+        self.held = held;
+        self.drag = drag;
     }
 
     fn moving(&self) -> bool {
-        self.elapsed < self.duration || self.track.elapsed < self.track.duration
+        self.position.value != self.drag.unwrap_or(self.home)
+            || self.position.velocity != 0.0
+            || self.lift.value != f64::from(self.held)
+            || self.lift.velocity != 0.0
+            || self.chase.velocity != 0.0
+            || self.chase.value != 0.0
+    }
+
+    fn advance(&mut self, seconds: f64) {
+        let mut remaining = seconds.clamp(0.0, 3.0);
+        let (response, damping) = if self.drag.is_some() {
+            (0.13, 0.90)
+        } else if self.step == 20.0 {
+            (0.30, 0.82)
+        } else {
+            (0.36, 0.80)
+        };
+        let target = self.drag.unwrap_or(self.home);
+        while remaining > 0.0 && self.moving() {
+            let dt = remaining.min(1.0 / 120.0);
+            remaining -= dt;
+            self.position.step(target, response, damping, dt);
+            let far = (self.position.value - target).abs() > self.step.max(36.0) * 0.18;
+            if self.held || (far && self.lift.value > 0.3) {
+                self.lift.step(1.0, 0.27, 0.72, dt);
+            } else {
+                self.lift.step(0.0, 0.36, 0.76, dt);
+            }
+            self.chase
+                .step(self.position.velocity.abs(), 0.628, 0.5, dt);
+            if self.position.velocity == 0.0
+                && self.chase.velocity.abs() + self.chase.value.abs() * 10.0 < 1.0
+            {
+                self.chase = SpringState::default();
+            }
+        }
+    }
+
+    fn pose(&self) -> [f64; 4] {
+        let lift = self.lift.value.max(0.0);
+        let acceleration = if self.step == 20.0 { 2400.0 } else { 3200.0 };
+        let stretch =
+            1.0 + 0.159 * (self.chase.velocity / acceleration).tanh() * (0.2 + 0.8 * lift.min(1.0));
+        [
+            self.position.value,
+            stretch,
+            lift,
+            (self.position.value / self.step).clamp(0.0, 1.0),
+        ]
     }
 }
 
@@ -923,7 +984,7 @@ struct Control {
     hover: Fade,
     press: Fade,
     state: Option<Fade>,
-    switch: Option<Switch>,
+    switch: Option<Thumb>,
     slider: Option<SliderMotion>,
 }
 
@@ -932,7 +993,7 @@ impl Control {
         self.hover.moving()
             || self.press.moving()
             || self.state.is_some_and(Fade::moving)
-            || self.switch.as_ref().is_some_and(Switch::moving)
+            || self.switch.as_ref().is_some_and(Thumb::moving)
             || self.slider.as_ref().is_some_and(SliderMotion::moving)
     }
 }
@@ -1616,6 +1677,8 @@ pub(super) struct Feedback {
     controls: Vec<Control>,
     star: StarPulse,
     slider_drag: Option<SliderDrag>,
+    pointer_focus: Option<Rect>,
+    grab: Option<f64>,
     pointer: Option<(f64, f64)>,
     hovered: Option<Rect>,
     pressed: Option<Rect>,
@@ -1625,6 +1688,9 @@ pub(super) struct Feedback {
 
 impl Feedback {
     pub(super) fn begin(&mut self, focused: Option<Rect>, reduced: bool) {
+        if focused != self.pointer_focus {
+            self.pointer_focus = None;
+        }
         self.focused = focused;
         self.reduced = reduced;
         if reduced {
@@ -2121,6 +2187,48 @@ impl Feedback {
         control
     }
 
+    fn thumb_drag(&self, center: (f64, f64), step: f64, span: f64, held: bool) -> Option<f64> {
+        let start = self.grab?;
+        let x = self.pointer?.0;
+        let limit = if step == 20.0 { 5.0 } else { 8.0 };
+        if !held
+            || (start - center.0).abs() > (span + step.max(40.0)) * 0.5
+            || (x - start).abs() < 3.0
+        {
+            return None;
+        }
+        let raw = x - center.0 + span * 0.5;
+        let bounded = raw.clamp(0.0, span);
+        Some(bounded + crate::motion::rubber_band(raw - bounded, limit))
+    }
+
+    pub(super) fn segment_focus(&self) -> bool {
+        self.focused.is_some() && self.pointer_focus.is_none()
+    }
+
+    pub(super) fn segment(
+        &mut self,
+        key: &str,
+        center: (f64, f64),
+        step: f64,
+        span: f64,
+        home: f64,
+    ) -> [f64; 4] {
+        let held = self.pressed.is_some_and(|rect| {
+            contains(rect, (self.grab.unwrap_or(center.0), center.1))
+                && (rect[0] + rect[2] * 0.5 - center.0).abs() <= span * 0.5 + 0.01
+        });
+        let drag = self.thumb_drag(center, step, span, held);
+        let reduced = self.reduced;
+        let control = self.control(key, center);
+        let thumb = control.switch.get_or_insert_with(|| Thumb::new(home, step));
+        if thumb.step != step {
+            *thumb = Thumb::new(home, step);
+        }
+        thumb.target(home, held, drag, reduced);
+        thumb.pose()
+    }
+
     pub(super) fn switch(
         &mut self,
         key: &str,
@@ -2130,7 +2238,8 @@ impl Feedback {
         let reduced = self.reduced;
         let focused = self.focused.is_some_and(|rect| contains(rect, center));
         let hover = self.hovered.is_some_and(|rect| contains(rect, center));
-        let pressed = hover && self.pressed == self.hovered;
+        let pressed = self.pressed.is_some_and(|rect| contains(rect, center));
+        let drag = self.thumb_drag(center, 20.0, 20.0, pressed);
         let control = self.control(key, center);
         let duration = if reduced {
             0.0
@@ -2140,8 +2249,9 @@ impl Feedback {
             0.200
         };
         control.hover.target(f64::from(hover), duration, cubic);
-        let switch = control.switch.get_or_insert_with(|| Switch::new(checked));
-        switch.target((checked, pressed), reduced);
+        let home = f64::from(checked) * 20.0;
+        let switch = control.switch.get_or_insert_with(|| Thumb::new(home, 20.0));
+        switch.target(home, pressed, drag, reduced);
         (switch.pose(), control.hover.value(cubic), focused)
     }
 
@@ -2431,6 +2541,27 @@ impl SettingsView {
         self.feedback.release_slider_drag()
     }
 
+    pub(crate) fn pointer_focus(&mut self, rect: Rect) {
+        self.feedback.pointer_focus = Some(rect);
+    }
+
+    pub(crate) fn thumb_release(&self, rect: Rect, point: (f64, f64)) -> Option<bool> {
+        let start = self.feedback.grab?;
+        if (point.0 - start).abs() < 3.0 {
+            return None;
+        }
+        let control = self
+            .feedback
+            .controls
+            .iter()
+            .find(|c| c.visible && c.switch.is_some() && contains(rect, c.center))?;
+        let thumb = control.switch.as_ref()?;
+        if thumb.step != 20.0 || (start - control.center.0).abs() > 30.0 {
+            return None;
+        }
+        Some((point.0 > control.center.0) != (thumb.home > 0.0))
+    }
+
     pub fn tracking_pointer(&self) -> bool {
         self.feedback.pointer.is_some()
     }
@@ -2463,9 +2594,13 @@ impl SettingsView {
     }
 
     pub fn control_input(&mut self, point: Option<(f64, f64)>, pressed: Option<Rect>) -> bool {
-        self.feedback.pointer = point;
+        let previous = std::mem::replace(&mut self.feedback.pointer, point);
         let pressed = pressed.filter(|r| self.feedback.bound(*r));
-        let changed = self.feedback.pressed != pressed;
+        let changed = self.feedback.pressed != pressed
+            || (pressed.is_some() && previous != point && !self.reduced_motion);
+        if self.feedback.pressed != pressed {
+            self.feedback.grab = pressed.and(point).map(|p| p.0);
+        }
         self.feedback.pressed = pressed;
         self.refresh_hover() || changed
     }

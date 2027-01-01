@@ -533,8 +533,15 @@ mod tests {
         };
         let mut editor = Editor::new(&NotchSettings::default(), Section::Behavior);
         let mut view = crate::settings_view::SettingsView::new(96)?;
-        editor.scroll = 1200.0;
         view.draw(&editor)?;
+        view.focus_matching(&mut editor, |action| {
+            let Action::Toggle(field) = action else {
+                return false;
+            };
+            let mut probe = NotchSettings::default();
+            *field(&mut probe) = true;
+            probe.enable_idle_auto_hide
+        })?;
         assert!(slider_for(&view, Slider::IdleDelay).is_none());
         let (rect, idle_toggle) = toggle_for(&view, |s| s.enable_idle_auto_hide).unwrap();
         assert!(matches!(

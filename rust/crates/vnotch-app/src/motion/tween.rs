@@ -84,6 +84,51 @@ pub(super) fn back_out(t: f64) -> f64 {
     back_out_amp(t, 0.22)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SpringState {
+    pub(crate) value: f64,
+    pub(crate) velocity: f64,
+}
+
+impl SpringState {
+    const SETTLING_EPSILON: f64 = 0.001;
+
+    pub(crate) fn step(&mut self, target: f64, response: f64, damping: f64, dt: f64) {
+        *self = self.advance(target, dt, std::f64::consts::TAU / response, damping);
+        if (self.value - target).abs() < Self::SETTLING_EPSILON && self.velocity.abs() < 0.01 {
+            *self = Self::rest(target);
+        }
+    }
+
+    pub(crate) fn rest(value: f64) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+        }
+    }
+
+    fn advance(self, target: f64, seconds: f64, omega: f64, ratio: f64) -> Self {
+        if seconds <= 0.0 {
+            return self;
+        }
+        let displacement = self.value - target;
+        let decay = ratio * omega;
+        let frequency = omega * (1.0 - ratio * ratio).sqrt();
+        let (sin, cos) = (frequency * seconds).sin_cos();
+        let envelope = (-decay * seconds).exp();
+        let position_sine = (self.velocity + decay * displacement) / frequency;
+        let velocity_sine = (omega * omega * displacement + decay * self.velocity) / frequency;
+        Self {
+            value: target + envelope * (displacement * cos + position_sine * sin),
+            velocity: envelope * (self.velocity * cos - velocity_sine * sin),
+        }
+    }
+}
+
+pub fn rubber_band(distance: f64, limit: f64) -> f64 {
+    distance * limit / (limit + distance.abs())
+}
+
 pub fn haptic_bounce(t: f64) -> f64 {
     if t <= 0.0 {
         return 0.0;

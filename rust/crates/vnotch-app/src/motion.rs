@@ -18,6 +18,7 @@ pub use tween::{
     Curve, HoverFade, PressBounce, SoftSpring, ValueTween, back_out_amp, blend_rgb, exponential,
     haptic_bounce, mix, progress, quad_in_out, spline, spring_scale_ease,
 };
+pub(crate) use tween::{SpringState, rubber_band};
 
 use crate::Layout;
 use crate::media::Playback;
