@@ -252,6 +252,30 @@ struct StreamRenderer {
 }
 
 impl StreamRenderer {
+    fn render_plate(
+        &mut self,
+        ctx: &Context,
+        encoder: &mut wgpu::CommandEncoder,
+        (content, target): (&wgpu::TextureView, &wgpu::Texture),
+        (g, changed, scene): (LensGeometry, bool, &Scene),
+    ) {
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render(
+            ctx,
+            encoder,
+            (
+                liquid_rust::Frame {
+                    content,
+                    target: &view,
+                    size: g.source,
+                    scale: g.scale,
+                    content_changed: changed,
+                },
+                scene,
+            ),
+        );
+    }
+
     fn render(
         &mut self,
         ctx: &Context,
@@ -267,6 +291,7 @@ impl StreamRenderer {
 
 /// One capture stream, with its own content pyramid and retained output textures.
 pub struct LiquidLens {
+    menu_composition: bool,
     context: Arc<Context>,
     renderer: Arc<std::sync::Mutex<StreamRenderer>>,
     optics: Optics,
@@ -279,6 +304,7 @@ pub struct LiquidLens {
 /// A complete submission retained until presentation or software handoff.
 #[derive(Clone)]
 pub struct CompositionFrame {
+    deferred: Option<Arc<std::sync::atomic::AtomicBool>>,
     context: Arc<Context>,
     renderer: Arc<std::sync::Mutex<StreamRenderer>>,
     target: Arc<wgpu::Texture>,
@@ -417,6 +443,7 @@ impl LiquidLens {
     fn with_context(context: Arc<Context>) -> Result<Self> {
         let renderer = context.renderer()?;
         Ok(Self {
+            menu_composition: false,
             uploads: wgpu::util::StagingBelt::new(context.device.clone(), 512 * 1024),
             context,
             renderer,
@@ -425,6 +452,11 @@ impl LiquidLens {
             captures: Vec::new(),
             pool: Vec::new(),
         })
+    }
+
+    /// Lets a morphing menu render the captured texture at its final viewport.
+    pub const fn set_menu_composition(&mut self, enabled: bool) {
+        self.menu_composition = enabled;
     }
 
     /// Invalidates content after a capture interruption.
@@ -860,22 +892,20 @@ impl LiquidLens {
         let material = self.configure_optics(g, config);
         let ctx = &self.context;
         let content = self.input.as_ref().ok_or(E_FAIL)?;
-        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut renderer = self.renderer.lock().map_err(failure)?;
-        renderer.render(
-            ctx,
-            &mut encoder,
-            (
-                liquid_rust::Frame {
-                    content,
-                    target: &view,
-                    size: g.source,
-                    scale: g.scale,
-                    content_changed: changed,
-                },
-                &self.optics.scene,
-            ),
-        );
+        let defer = self.menu_composition && g.contact.is_none() && !self.optics.moving;
+        if defer {
+            if changed {
+                renderer.content = None;
+            }
+        } else {
+            renderer.render_plate(
+                ctx,
+                &mut encoder,
+                (content, &target),
+                (g, changed, &self.optics.scene),
+            );
+        }
         #[cfg(test)]
         tests::mark(&mut encoder, 1);
         match bridge {
@@ -883,6 +913,7 @@ impl LiquidLens {
             None => ctx.submit(encoder.finish())?,
         }
         Ok(CompositionFrame {
+            deferred: defer.then(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
             context: Arc::clone(ctx),
             renderer: Arc::clone(&self.renderer),
             target,
@@ -905,6 +936,39 @@ fn index(origin: f32, offset: u32, limit: u32) -> u32 {
 }
 
 impl CompositionFrame {
+    fn ensure_plate(&self, renderer: &mut StreamRenderer) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let Some(pending) = &self.deferred else {
+            return Ok(());
+        };
+        if !pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut optics = Optics::new();
+        optics.scene.appearance = self.appearance;
+        optics.scene.physics = false;
+        optics.update(self.geometry, self.material);
+        let ctx = &self.context;
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        renderer.render_plate(
+            ctx,
+            &mut encoder,
+            (&self.capture, &self.target),
+            (self.geometry, false, &optics.scene),
+        );
+        ctx.submit(encoder.finish())?;
+        pending.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn prepare_readback(&self) -> Result<()> {
+        if self.deferred.is_some() {
+            let mut renderer = self.renderer.lock().map_err(failure)?;
+            self.ensure_plate(&mut renderer)?;
+        }
+        Ok(())
+    }
+
     /// Samples the rendered glass at the same points as the software handoff.
     ///
     /// # Errors
@@ -935,6 +999,7 @@ impl CompositionFrame {
     }
 
     fn read_rows(&self, top: u32, dy: u32, rows: u32) -> Result<(u32, wgpu::BufferView)> {
+        self.prepare_readback()?;
         let g = self.geometry;
         let (w, h) = g.source;
         let stride = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -1007,6 +1072,7 @@ impl CompositionFrame {
     }
 
     fn read_texture(&self) -> Result<(u32, wgpu::BufferView)> {
+        self.prepare_readback()?;
         let ctx = &self.context;
         let g = self.geometry;
         let (w, h) = g.source;
@@ -1498,6 +1564,7 @@ impl CompositionPresenter {
                 .any(|(a, b)| (a - b).abs() > 0.01)
             || (geometry.scale - layout.scale).abs() > f32::EPSILON;
         if !changed && trigger.is_none() {
+            frame.ensure_plate(commands.1)?;
             return self.bindings(&frame.target, &frame.capture);
         }
         geometry.rect = rect;
@@ -2091,6 +2158,40 @@ mod tests {
 
     #[test]
     #[ignore = "requires DX12"]
+    fn deferred_menu_matches_the_original_lens_at_handoff() -> Result<()> {
+        let mut lens = LiquidLens::new()?;
+        let g = LensGeometry {
+            source: (416, 256),
+            output: (416, 256),
+            rect: [10., 8., 380., 232.],
+            bleed: 0.,
+            scale: 2.,
+            radii: [14.; 2],
+            angle: 0.,
+            contact: None,
+            spotlight: false,
+        };
+        let pixels: Vec<_> = (0..416u32 * 256)
+            .flat_map(|i| {
+                let [x, y, z, _] = i.to_le_bytes();
+                [x, y, z, 255]
+            })
+            .collect();
+        let config = LiquidGlassConfig::default();
+        let expected = lens.render(g, &config, (&pixels, 0..256))?.read_rgba()?;
+        lens.set_menu_composition(true);
+        let retained = lens.render(g, &config, (&pixels, 0..256))?;
+        assert!(retained.deferred.is_some());
+        let other = vec![80; pixels.len()];
+        let next = lens.render(g, &config, (&other, 0..256))?;
+        assert!(next.read_rgba()? != expected);
+        assert!(retained.read_rgba()? == expected);
+        assert!(retained.read_rgba()? == expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires DX12"]
     fn closed_menus_reuse_the_renderer_only_after_the_last_frame_drops() -> Result<()> {
         let context = LiquidLens::context_for(None)?;
         let lens = LiquidLens::with_context(Arc::clone(&context))?;
@@ -2431,6 +2532,7 @@ mod tests {
                 }
                 let context = Arc::clone(&lens.context);
                 let upload = std::env::var_os("GLASS_UPLOAD").is_some();
+                lens.set_menu_composition(std::env::var_os("GLASS_MENU").is_some());
                 let mut produce = |i: usize, pixels: &[u8]| -> Result<CompositionFrame> {
                     if let Some(gpu) = &mut capture {
                         if upload {

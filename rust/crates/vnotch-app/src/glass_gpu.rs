@@ -218,6 +218,7 @@ impl GpuLens {
     }
 
     fn capture_frame(&mut self, request: &super::worker::Request, force: bool) -> GpuFrame {
+        self.renderer.set_menu_composition(self.composition && request.plan.menu);
         let mut frame = shader_frame(&request.plan, &request.lighting(), request.input);
         frame.blur = 0.;
         frame.refract = if force { 2 } else { 0 };
@@ -285,6 +286,7 @@ impl GpuLens {
         dirty: std::ops::Range<u32>,
     ) -> Result<Readback> {
         let g = geometry(request)?;
+        self.renderer.set_menu_composition(self.composition && request.plan.menu);
         let frame = self.renderer.render_backdrop(
             g,
             &request.lighting(),
