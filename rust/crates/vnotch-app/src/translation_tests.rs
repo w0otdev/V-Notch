@@ -550,6 +550,22 @@ fn dismiss_clears_dropdown_and_hover_and_redraws_before_exit_glide() -> Result<(
 }
 
 #[test]
+fn runtime_progress_only_updates_the_current_translation() -> Result<()> {
+    let mut host = test_host(true)?;
+    let (tx, rx) = crossbeam_channel::bounded(4);
+    host.output.request_state.backend.events = rx;
+    host.output.request_state.active = Some(2);
+    tx.send((2, Update::RuntimeProgress(42)))?;
+    tx.send((1, Update::RuntimeProgress(91)))?;
+    host.output.updates(Instant::now());
+    assert!(host.output.update_timeout());
+    assert!(host.output.panel.status.contains("42"));
+    host.output.cancel_request();
+    assert!(!host.output.panel.status.contains("LLamaSharp"));
+    Ok(())
+}
+
+#[test]
 fn request_resets_loading_phase_independently_of_popup_opened_time() -> Result<()> {
     let mut host = test_host(false)?;
     host.output.motion.opened = Instant::now() - Duration::from_secs(5);

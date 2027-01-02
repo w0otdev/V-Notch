@@ -27,6 +27,14 @@ RUNTIME_FILES = (
 
 
 class InstallerRuntimeTests(unittest.TestCase):
+    def test_cpu_runtime_is_published_separately(self):
+        staging = (ROOT / "scripts/Stage-ReleasePayload.ps1").read_text(encoding="utf-8")
+        workflow = (ROOT / ".github/workflows/llama-runtime.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Stage-MlRuntime.ps1", staging)
+        self.assertIn("Stage-MlRuntime.ps1", workflow)
+        self.assertIn("gh release upload", workflow)
+        self.assertIn("'avx2', 'noavx'", workflow)
+
     def test_smart_crop_runtime_is_not_staged(self):
         script = (ROOT / "scripts/Stage-MlRuntime.ps1").read_text(encoding="utf-8")
         for name in ("onnxruntime.dll", "DirectML.dll"):

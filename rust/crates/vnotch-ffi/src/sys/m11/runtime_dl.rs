@@ -20,7 +20,9 @@ use vnotch_core::security::paths::{
     SafeDeleteMode, has_blocked_reparse_point, safe_delete_path, validate_delete_path,
 };
 use vnotch_core::translation::currency::RateWindowInput;
-use vnotch_core::translation::policy::{CT2_RUNTIME_ASSETS, ORT_DIRECTML_ASSETS};
+use vnotch_core::translation::policy::{
+    CPU_AVX2_ASSETS, CPU_NOAVX_ASSETS, CT2_RUNTIME_ASSETS, ORT_DIRECTML_ASSETS,
+};
 use vnotch_core::translation::{
     BUILTIN_GGUF_CATALOG, MAX_RUNTIME_NUPKG_BYTES, PromptKind, VULKAN_ASSETS,
     VULKAN_NUPKG_PREFIXES, convert_amount, extract_nupkg_assets, is_allowed_model_download_uri,
@@ -53,6 +55,9 @@ fn is_allowed_frankfurter_uri(url: &reqwest::Url) -> bool {
 }
 
 fn redirect_target_allowed(initial: &reqwest::Url, target: &reqwest::Url) -> bool {
+    if initial.as_str() == cpu_release_url("avx2") || initial.as_str() == cpu_release_url("noavx") {
+        return vnotch_core::updater::is_trusted_release_redirect(target.as_str());
+    }
     let (is_s, is_u, is_d, is_h) = url_uri_parts(initial);
     let (ts, tu, td, th) = url_uri_parts(target);
     if is_allowed_model_download_uri(is_s, is_u, is_d, is_h) {
@@ -1422,12 +1427,11 @@ const ONNX_ARCHIVE_SHA256: &str =
     "57E9F11B73437BEF7A309496135D4C1F96B1A8E9DDBA60013FA27BFC1D788681";
 const ONNX_ARCHIVE_SIZE: usize = 12_458_649;
 
-fn download_onnx_archive(
+fn await_archive<T>(
     active: impl Fn() -> bool,
-    progress: impl FnMut(u64, u64),
-) -> Result<Vec<u8>, VnCoreError> {
+    task: impl std::future::Future<Output = Result<T, VnCoreError>>,
+) -> Result<T, VnCoreError> {
     crate::sys::runtime::shared_tokio_runtime()?.block_on(async {
-        let task = fetch_onnx_archive(progress);
         tokio::pin!(task);
         loop {
             if !active() {
@@ -1441,29 +1445,123 @@ fn download_onnx_archive(
     })
 }
 
-async fn fetch_onnx_archive(mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>, VnCoreError> {
+async fn fetch_runtime_archive(
+    url: &str,
+    limit: usize,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, VnCoreError> {
     let client = build_m11_http_client()?;
-    let mut response = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, client.get(ONNX_URL).send())
+    let mut response = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, client.get(url).send())
         .await
-        .map_err(|_| VnCoreError::Failure("ONNX connection timed out".into()))?
+        .map_err(|_| VnCoreError::Failure("Runtime connection timed out".into()))?
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| VnCoreError::Failure(format!("ONNX download failed: {e}")))?;
-    let mut bytes = Vec::with_capacity(ONNX_ARCHIVE_SIZE);
+        .map_err(|e| {
+            VnCoreError::Failure(format!("Runtime download failed: {}", e.without_url()))
+        })?;
+    let total = response.content_length().unwrap_or(limit as u64);
+    let mut bytes = Vec::with_capacity(limit);
     while let Some(chunk) = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, response.chunk())
         .await
-        .map_err(|_| VnCoreError::Failure("ONNX download timed out".into()))?
-        .map_err(|e| VnCoreError::Failure(format!("ONNX read failed: {e}")))?
+        .map_err(|_| VnCoreError::Failure("Runtime download timed out".into()))?
+        .map_err(|e| VnCoreError::Failure(format!("Runtime read failed: {}", e.without_url())))?
     {
-        if chunk.len() > ONNX_ARCHIVE_SIZE - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return Err(VnCoreError::LimitExceeded(
-                "ONNX package exceeds expected size",
+                "Runtime package exceeds expected size",
             ));
         }
         bytes.extend_from_slice(&chunk);
-        progress(bytes.len() as u64, ONNX_ARCHIVE_SIZE as u64);
+        progress(bytes.len() as u64, total);
     }
-    vnotch_core::translation::policy::verify_sha256_hex(&bytes, ONNX_ARCHIVE_SHA256)?;
     Ok(bytes)
+}
+
+fn cpu_release_url(variant: &str) -> String {
+    format!(
+        "https://github.com/w0otdev/V-Notch/releases/download/v{}/V-Notch-Runtime-{variant}.zip",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+const CPU_NUGET_URL: &str = "https://api.nuget.org/v3-flatcontainer/llamasharp.backend.cpu/0.27.0/llamasharp.backend.cpu.0.27.0.nupkg";
+
+async fn fetch_cpu_archive(
+    variant: &str,
+    active: &impl Fn() -> bool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<(Vec<u8>, String), VnCoreError> {
+    let url = cpu_release_url(variant);
+    match fetch_runtime_archive(&url, 2 * 1024 * 1024, &mut progress).await {
+        Ok(bytes) => Ok((bytes, String::new())),
+        Err(release_error) => {
+            if !active() {
+                return Err(VnCoreError::Translation(TranslationError::Cancelled));
+            }
+            let bytes = fetch_runtime_archive(CPU_NUGET_URL, 36_337_071, progress)
+                .await
+                .map_err(|e| {
+                    VnCoreError::Failure(format!("GGUF release: {release_error}, NuGet: {e}"))
+                })?;
+            Ok((
+                bytes,
+                format!("LLamaSharpRuntimes/win-x64/native/{variant}/"),
+            ))
+        }
+    }
+}
+
+/// Ensures the GGUF CPU backend is available before loading a model.
+///
+/// # Errors
+/// Returns an error on blocked downloads, cancellation, invalid assets or installation failure.
+pub fn ensure_cpu_runtime(
+    runtime_dir: &Path,
+    allowed: bool,
+    active: impl Fn() -> bool,
+    progress: impl FnMut(u64, u64),
+) -> Result<(), VnCoreError> {
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    crate::ml::validate_allowed_runtime_dir(runtime_dir, true)?;
+    if crate::ml::llama_qwen::cpu_runtime_available(runtime_dir, avx2) {
+        return Ok(());
+    }
+    if !allowed {
+        return Err(VnCoreError::Unauthorized("translation.downloadBlocked"));
+    }
+    if !active() {
+        return Err(VnCoreError::Translation(TranslationError::Cancelled));
+    }
+    let (variant, specs) = if avx2 {
+        ("avx2", &CPU_AVX2_ASSETS)
+    } else {
+        ("noavx", &CPU_NOAVX_ASSETS)
+    };
+    let dir = runtime_dir.join(variant);
+    crate::ml::validate_non_reparse_local_path(&dir)?;
+    let (archive, prefix) = await_archive(&active, fetch_cpu_archive(variant, &active, progress))?;
+    let assets = extract_nupkg_assets(
+        std::io::Cursor::new(archive),
+        &[&prefix],
+        specs,
+        4 * 1024 * 1024,
+    )?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| VnCoreError::Failure(format!("Create GGUF runtime directory: {e}")))?;
+    for spec in specs {
+        if !active() {
+            return Err(VnCoreError::Translation(TranslationError::Cancelled));
+        }
+        let bytes = assets
+            .get(spec.name)
+            .ok_or(VnCoreError::InvalidArg("missing GGUF DLL"))?;
+        if crate::ml::open_locked_non_reparse_dll(&dir.join(spec.name))
+            .and_then(|mut file| crate::ml::verify_locked_dll_sha256(&mut file, spec.sha256_hex))
+            .is_err()
+        {
+            write_asset_atomic(&dir, spec.name, bytes)?;
+        }
+    }
+    Ok(())
 }
 
 fn publish_onnx(dir: &Path, bytes: &[u8], active: impl Fn() -> bool) -> Result<(), VnCoreError> {
@@ -1525,7 +1623,11 @@ pub fn download_onnx(
     let dir = crate::ml::current_module_dir()
         .ok_or_else(|| crate::ml::runtime_missing("module folder unknown"))?;
     let asset = &ORT_DIRECTML_ASSETS[0];
-    let archive = download_onnx_archive(&active, progress)?;
+    let archive = await_archive(
+        &active,
+        fetch_runtime_archive(ONNX_URL, ONNX_ARCHIVE_SIZE, progress),
+    )?;
+    vnotch_core::translation::policy::verify_sha256_hex(&archive, ONNX_ARCHIVE_SHA256)?;
     let assets = extract_nupkg_assets(
         std::io::Cursor::new(archive),
         &["runtimes/win-x64/native/"],
@@ -1627,6 +1729,36 @@ pub async fn download_and_extract_runtime_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_runtime_targets_the_matching_release_and_limits_redirects() {
+        let url = reqwest::Url::parse(&cpu_release_url("avx2")).unwrap();
+        assert!(url.path().ends_with("/V-Notch-Runtime-avx2.zip"));
+        let cdn = reqwest::Url::parse("https://release-assets.githubusercontent.com/file").unwrap();
+        assert!(redirect_target_allowed(&url, &cdn));
+        let other = reqwest::Url::parse("https://example.org/file").unwrap();
+        assert!(!redirect_target_allowed(&url, &other));
+    }
+
+    #[test]
+    fn missing_cpu_runtime_respects_local_only_and_cancellation() {
+        let dir = crate::ml::current_module_dir()
+            .unwrap()
+            .join(format!("vn-gguf-{}", std::process::id()));
+        if crate::ml::llama_qwen::cpu_runtime_available(&dir, std::is_x86_feature_detected!("avx2"))
+        {
+            return;
+        }
+        assert!(matches!(
+            ensure_cpu_runtime(&dir, false, || true, |_, _| unreachable!()),
+            Err(VnCoreError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            ensure_cpu_runtime(&dir, true, || false, |_, _| unreachable!()),
+            Err(VnCoreError::Translation(TranslationError::Cancelled))
+        ));
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn smart_crop_install_preserves_an_existing_dll() -> Result<(), Box<dyn std::error::Error>> {

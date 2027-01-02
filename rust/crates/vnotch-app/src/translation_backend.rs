@@ -318,6 +318,7 @@ impl Answer {
 
 pub enum Update {
     Ready,
+    RuntimeProgress(u8),
     Stage(&'static str),
     Currencies(String, String),
     Preview(String),
@@ -710,7 +711,7 @@ pub fn options(s: &NotchSettings) -> TranslationOptions {
     }
 }
 
-fn vulkan_runtime_dir(profile: &Path) -> PathBuf {
+pub(super) fn vulkan_runtime_dir(profile: &Path) -> PathBuf {
     profile.join("runtime").join("vulkan")
 }
 
@@ -795,10 +796,8 @@ impl Session {
             .is_none_or(|(name, options, _)| name != id || *options != budget)
         {
             self.engine = None;
-            if id == super::LITE.id {
-                Self::ensure_lite_runtime(work)?;
-            }
             let runtime = vulkan_runtime_dir(profile);
+            Self::ensure_model_runtime(work, &runtime)?;
             let config = json!({"modelsRoot":models,"runtimeDir":runtime,"modelId":id,
                 "cacheDir":profile.join("currency-rates")});
             let engine = TranslationEngine::create(&config.to_string())?;
@@ -811,14 +810,36 @@ impl Session {
             .ok_or_else(|| "translation.failed".into())
     }
 
-    fn ensure_lite_runtime(work: &Work) -> Result<()> {
+    fn ensure_model_runtime(work: &Work, runtime: &Path) -> Result<()> {
+        use vnotch_rust::sys::m11::runtime_dl::{ensure_cpu_runtime, ensure_lite_runtime};
         let data = &work.settings;
         work.ticket
             .emit(Update::Stage("translation.loadingElapsed"));
-        vnotch_rust::sys::m11::runtime_dl::ensure_lite_runtime(
-            !data.enable_local_only_mode,
-            || work.ticket.active(),
-        )
+        let allowed = !data.enable_local_only_mode;
+        let active = || work.ticket.active();
+        if data.translation_model_id == super::LITE.id {
+            ensure_lite_runtime(allowed, active)
+        } else {
+            let mut last = None;
+            let result = ensure_cpu_runtime(runtime, allowed, active, |done, total| {
+                let percent = done
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or_default()
+                    .min(99);
+                let percent = u8::try_from(percent).unwrap_or_default();
+                if last != Some(percent) && work.preparation.is_none() && work.ticket.tx.is_empty()
+                {
+                    work.ticket.emit(Update::RuntimeProgress(percent));
+                    last = Some(percent);
+                }
+            });
+            if last.is_some() {
+                work.ticket
+                    .emit(Update::Stage("translation.loadingElapsed"));
+            }
+            result
+        }
         .map_err(|error| {
             crate::media::report(format_args!("Translation runtime: {error}"));
             if data.enable_local_only_mode {

@@ -47,6 +47,7 @@ pub(super) struct RequestState {
     pub(super) backend: Backend,
     pub(super) idle: IdleRelease,
     stage: &'static str,
+    runtime_percent: Option<u8>,
     pub(super) loading_started: Option<Instant>,
     pub(super) active: Option<u64>,
     pub(super) started: Instant,
@@ -59,6 +60,7 @@ impl RequestState {
             backend,
             idle: IdleRelease::default(),
             stage: "translation.waitingElapsed",
+            runtime_percent: None,
             loading_started: None,
             active: None,
             started: now,
@@ -80,8 +82,15 @@ impl RequestState {
                 self.backend.cancel();
                 panel.status(locale, "translation.timedOut");
                 changed = true;
-            } else if seconds > 0 {
-                let status = locale.get(self.stage).replace("{0}", &seconds.to_string());
+            } else if seconds > 0 || self.runtime_percent.is_some() {
+                let status = if let Some(percent) = self.runtime_percent {
+                    let label = locale
+                        .get("update.downloadingPercent")
+                        .replace("{0}", &percent.to_string());
+                    format!("LLamaSharp · {label}")
+                } else {
+                    locale.get(self.stage).replace("{0}", &seconds.to_string())
+                };
                 changed |= panel.status != status;
                 panel.status = status;
                 panel.status_key = None;
@@ -106,6 +115,7 @@ impl RequestState {
         };
         panel.status(locale, key);
         self.stage = "translation.waitingElapsed";
+        self.runtime_percent = None;
         let now = Instant::now();
         self.started = now;
         self.loading_started = Some(now);
@@ -225,6 +235,7 @@ impl TranslationOutput {
 
     pub(super) fn preview(&mut self, text: String, now: Instant) {
         self.request_state.stage = "translation.workingElapsed";
+        self.request_state.runtime_percent = None;
         if self.panel.streaming_size.is_none() {
             let long = self.panel.activity.summarizing
                 || text.encode_utf16().count() >= 400
@@ -242,7 +253,13 @@ impl TranslationOutput {
         while let Some(event) = self.request_state.next_event() {
             match event {
                 Update::Ready => {}
-                Update::Stage(key) => self.request_state.stage = key,
+                Update::Stage(key) => {
+                    self.request_state.stage = key;
+                    self.request_state.runtime_percent = None;
+                }
+                Update::RuntimeProgress(percent) => {
+                    self.request_state.runtime_percent = Some(percent)
+                }
                 Update::Currencies(a, b) => {
                     self.panel.input.currencies = Some((a, b));
                     changed = true;

@@ -132,9 +132,6 @@ foreach ($dllName in $requiredTranslationDlls) {
     }
 }
 
-$stageMlScript = Resolve-RepoScript -RepoRoot $Root -ScriptName 'Stage-MlRuntime.ps1'
-& $stageMlScript -Root $Root -OutputDirectory $OutputDirectory -CacheDirectory $CacheDirectory
-
 # 5. Reviewed YOLOX-Nano model & provenance/license metadata.
 foreach ($modelRel in @(
     'Models/yolox_nano.onnx',
