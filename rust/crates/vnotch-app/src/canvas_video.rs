@@ -5,9 +5,7 @@ use crossbeam_channel::RecvTimeoutError;
 use image::RgbaImage;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vnotch_rust::events::{
-    EventQueue, LatestReceiver, LatestSender, WM_VNOTCH_WAKE, latest_channel,
-};
+use vnotch_rust::events::{EventQueue, LatestReceiver, LatestSender, latest_channel};
 use vnotch_rust::sys::download::{DownloadConfig, DownloadRequest};
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
@@ -344,14 +342,21 @@ impl Video {
         fade_in || fade_out || blur_in
     }
 
+    pub(crate) fn frame_pending(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|active| active.output.is_wake_pending())
+    }
+
     pub fn receive(&mut self, now: f64) -> bool {
-        let Some(active) = &self.stream else {
-            return false;
-        };
-        if !active.output.is_wake_pending() {
+        if !self.frame_pending() {
             return false;
         }
-        let Some(frame) = active.output.drain_latest() else {
+        let Some(frame) = self
+            .stream
+            .as_ref()
+            .and_then(|stream| stream.output.drain_latest())
+        else {
             return false;
         };
         if self.frame.is_none() && frame.is_some() {
@@ -387,7 +392,7 @@ impl Stream {
             timeout_ms: 12_000,
             max_bytes: 16 * 1024 * 1024,
         })?);
-        let output = Arc::new(EventQueue::new(2, hwnd, WM_VNOTCH_WAKE));
+        let output = Arc::new(EventQueue::new(2, hwnd, crate::window::CANVAS_FRAME));
         let (control, commands) = latest_channel();
         let frames = Arc::clone(&output);
         let request = Arc::clone(&download);

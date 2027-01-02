@@ -1,7 +1,7 @@
-//! Called from the trusted setup startup branch, after package verification.
 use super::super::{
+    clipboard_win32,
     frame_clock::{FrameClock, dialog_fps},
-    tray_win32,
+    keyboard_win32,
 };
 use vnotch_core::settings::NotchSettings;
 use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
@@ -57,7 +57,7 @@ fn handle_path_char(
         *surrogate = None;
         return Some(Action::None);
     }
-    let ch = tray_win32::decode_character(surrogate, wparam)?;
+    let ch = keyboard_win32::decode_character(surrogate, wparam)?;
     wizard.edit_path(&ch.to_string());
     Some(Action::None)
 }
@@ -246,7 +246,6 @@ impl SetupWindow<'_> {
         {
             self.clock.animation_period(self.settings)
         } else if self.wizard.installing() {
-            // Fallback drain if a Win32 modal loop (drag/resize/MessageBox) swallows WAKE.
             std::time::Duration::from_millis(250)
         } else {
             self.wizard
@@ -297,7 +296,6 @@ impl SetupWindow<'_> {
     }
 
     fn advance_before_input(&mut self) -> Result<(Option<i32>, bool)> {
-        // Charge idle time to the old page before input or a job starts a new turn.
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f64();
         let previous = self.wizard.page();
@@ -310,7 +308,6 @@ impl SetupWindow<'_> {
         let mut changed =
             previous != self.wizard.page() || (was_turning && !self.wizard.transitioning());
         if changed {
-            // Rebuild hit targets before handling input on the final frame.
             self.view.draw(&mut self.wizard)?;
         } else {
             changed |= self.step_scroll(dt);
@@ -329,7 +326,6 @@ impl SetupWindow<'_> {
             if let Some(code) = self.dispatch(action)? {
                 return Ok(Some(code));
             }
-            // Drain events queued while a modal dialog (e.g., MessageBoxW) ran its own loop.
             let _ = self.drain();
         } else if !changed {
             return Ok(None);
@@ -555,6 +551,7 @@ impl SetupWindow<'_> {
             return Ok(None);
         }
         self.wizard.pressed = hit;
+        self.wizard.drag_button(point);
         self.wizard.focus = hit;
         if hit == Some(Control::Path) {
             self.wizard.reset_caret_blink();
@@ -591,7 +588,7 @@ impl SetupWindow<'_> {
             self.view.drag_scroll(&mut self.wizard, point.1 - offset);
         } else if self.wizard.pressed == Some(Control::Path) {
             self.view.place_path(&mut self.wizard, point.0, true)?;
-        } else if self.wizard.hover == hit && !thumb_changed {
+        } else if !self.wizard.drag_button(point) && self.wizard.hover == hit && !thumb_changed {
             return Ok(None);
         }
         self.wizard.hover = hit;
@@ -697,10 +694,10 @@ impl SetupWindow<'_> {
 
     fn path_clipboard(&mut self, key: usize) -> Result<()> {
         if key == 86 {
-            let text = tray_win32::paste(self.popup.hwnd)?;
+            let text = clipboard_win32::paste(self.popup.hwnd)?;
             self.wizard.edit_path(text.trim_end_matches(['\r', '\n']));
         } else if !self.wizard.selected_path().is_empty() {
-            tray_win32::copy_text(self.popup.hwnd, self.wizard.selected_path())?;
+            clipboard_win32::copy_text(self.popup.hwnd, self.wizard.selected_path())?;
             if key == 88 {
                 self.wizard.edit_path("\u{7f}");
             }
@@ -808,7 +805,6 @@ mod tests {
         }
         assert_eq!(wizard.directory(), r"D:\Thư mục\V-Notch");
         assert_eq!(surrogate, Some(0xd83d));
-        // Committed characters (including surrogate pairs) still pass through while composing.
         assert_eq!(
             handle_path_char(&mut wizard, &mut surrogate, true, 0xdcc1),
             Some(Action::None)

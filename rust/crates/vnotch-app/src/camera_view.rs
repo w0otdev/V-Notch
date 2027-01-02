@@ -86,6 +86,7 @@ impl CameraView {
         let camera = &view.camera;
         let mut pose = camera.pose(frame.camera_time);
         let feedback = camera.feedback(frame.camera_time);
+        let button = camera.overlay_transform(frame.camera_time);
         if !view.settings.enable_blur_effects {
             pose.blur = 0.0;
         }
@@ -97,13 +98,13 @@ impl CameraView {
             &mut canvas,
             &mut self.buffers,
             (camera, height, pose),
-            (feedback.0, feedback.1, glass),
+            (feedback.0, feedback.1, glass, button.radius(16.0)),
         )?;
         paint_overlay(
             &mut canvas,
             (&self.error, &self.retry),
             (camera.failed, height * 0.5, pose.overlay),
-            feedback,
+            (feedback.0, button),
         )
     }
 }
@@ -112,21 +113,31 @@ fn paint_overlay(
     canvas: &mut Canvas<'_>,
     (error, retry): (&str, &str),
     (failed, mid, overlay): (bool, f64, f64),
-    (hover, press_scale): (f64, f64),
+    (hover, transform): (f64, crate::motion::ButtonTransform),
 ) -> Result<()> {
     if failed {
         let icons = camera_icons()?;
-        let icon_scale = (1.0 + 0.06 * hover) * press_scale;
+        let icon_scale = transform.scale;
         let ink = blend_rgb([190; 3], WHITE, hover);
-        canvas.icon((icons, 1), (244.0, mid - 15.0), (icon_scale, 0.0, ink));
+        canvas.morph_icon(
+            1.0,
+            (icons, 1),
+            transform.point((244.0, mid - 15.0)),
+            (icon_scale, 0.0, ink),
+        );
         canvas.label(error, (244.0, mid + 4.0), (11.0, WHITE))?;
         canvas.label(retry, (244.0, mid + 18.0), (10.5, [153; 3]))?;
     } else if overlay > 0.0 {
         let icons = camera_icons()?;
         canvas.target.opacity *= overlay;
-        let icon_scale = 1.4 * (1.0 + 0.08 * hover) * press_scale;
+        let icon_scale = transform.scale;
         let ink = blend_rgb([85; 3], [155; 3], hover);
-        canvas.icon((icons, 0), (244.0, mid - 1.0), (icon_scale, 0.0, ink));
+        canvas.morph_icon(
+            1.4,
+            (icons, 0),
+            transform.point((244.0, mid - 1.0)),
+            (icon_scale, 0.0, ink),
+        );
     }
     Ok(())
 }
@@ -135,19 +146,19 @@ fn paint_surface(
     canvas: &mut Canvas<'_>,
     buffers: &mut CameraBuffers,
     (camera, height, mut pose): (&super::camera::Camera, f64, Pose),
-    (hover, press_scale, glass): (f64, f64, bool),
+    (hover, press_scale, glass, radius): (f64, f64, bool, f64),
 ) -> Result<()> {
     if pose.alpha > 0.0
         && let Some(image) = camera.image()
     {
         pose.zoom *= 1.0 + (1.0 - press_scale) * 0.6;
-        return paint_image(&mut canvas.target, buffers, image, (height, pose));
+        return paint_image(&mut canvas.target, buffers, image, (height, pose, radius));
     }
     buffers.release();
     if glass {
         canvas.glass_box(
             [0.0, 0.0, 488.0, height],
-            16.0,
+            radius,
             (0.20 + 0.06 * hover, 0.15 + 0.12 * hover),
         );
         return Ok(());
@@ -157,12 +168,16 @@ fn paint_surface(
     if hover > 0.0 {
         canvas.fill(
             [0.0, 0.0, 488.0, height],
-            16.0,
+            radius,
             blend_rgb(idle, [68; 3], hover),
         );
-        canvas.fill([1.0, 1.0, 486.0, (height - 2.0).max(0.0)], 15.0, fill);
+        canvas.fill(
+            [1.0, 1.0, 486.0, (height - 2.0).max(0.0)],
+            radius - 1.0,
+            fill,
+        );
     } else {
-        canvas.fill([0.0, 0.0, 488.0, height], 16.0, fill);
+        canvas.fill([0.0, 0.0, 488.0, height], radius, fill);
     }
     Ok(())
 }
@@ -280,7 +295,7 @@ fn paint_image(
     target: &mut Target<'_>,
     buffers: &mut CameraBuffers,
     (bgra, (w, h)): (&[u8], (u32, u32)),
-    (height, pose): (f64, Pose),
+    (height, pose, radius): (f64, Pose, f64),
 ) -> Result<()> {
     let factor = (488.0 / f64::from(w)).max(height / f64::from(h)) * pose.zoom;
     let sigma = pose.blur * target.scale / 3.0;
@@ -289,13 +304,13 @@ fn paint_image(
             target,
             buffers,
             (bgra, (w, h)),
-            (height, factor, pose, sigma),
+            (height, factor, pose, sigma, radius),
         );
     }
     sample_rows(
         target,
         (bgra, (w, h)),
-        (height, factor, pose),
+        (height, factor, pose, radius),
         &mut buffers.columns,
     );
     Ok(())
@@ -355,7 +370,7 @@ fn sample_columns_into(
 fn downsample_panel(
     target: &Target<'_>,
     (src, (w, h)): (&[u8], (u32, u32)),
-    (height, factor, pose): (f64, f64, Pose),
+    (height, factor, pose, radius): (f64, f64, Pose, f64),
     buffers: &mut CameraBuffers,
 ) -> (u32, u32) {
     let clip = clipped_rect(target);
@@ -365,7 +380,7 @@ fn downsample_panel(
         return (0, 0);
     }
     let pixels = src.as_chunks::<4>().0;
-    let r = 16.0_f64.min(height * 0.5);
+    let r = radius.min(height * 0.5);
     let offset_x = (f64::from(w) * factor / pose.zoom - 488.0) * 0.5;
     let offset_y = (f64::from(h) * factor / pose.zoom - height) * 0.5;
     let color_map = fade_table(pose.alpha);
@@ -419,14 +434,14 @@ fn paint_blurred_panel(
     target: &mut Target<'_>,
     buffers: &mut CameraBuffers,
     source: (&[u8], (u32, u32)),
-    (height, factor, pose, sigma): (f64, f64, Pose, f64),
+    (height, factor, pose, sigma, radius): (f64, f64, Pose, f64, f64),
 ) -> Result<()> {
-    let (cw, ch) = downsample_panel(target, source, (height, factor, pose), buffers);
+    let (cw, ch) = downsample_panel(target, source, (height, factor, pose, radius), buffers);
     if cw == 0 || ch == 0 {
         return Ok(());
     }
     blur_in_place((cw, ch), sigma, buffers)?;
-    let r = 16.0_f64.min(height * 0.5);
+    let r = radius.min(height * 0.5);
     composite_panel(
         target,
         (&buffers.blur_out, cw as usize),
@@ -439,14 +454,14 @@ fn paint_blurred_panel(
 fn sample_rows(
     target: &mut Target<'_>,
     (src, (w, h)): (&[u8], (u32, u32)),
-    (height, factor, pose): (f64, f64, Pose),
+    (height, factor, pose, radius): (f64, f64, Pose, f64),
     columns: &mut Vec<Column>,
 ) {
     let pixels = src.as_chunks::<4>().0;
     let mut previous = None;
     let scale = target.scale;
     let clip = clipped_rect(target);
-    let r = 16.0_f64.min(height * 0.5);
+    let r = radius.min(height * 0.5);
     // WPF arranges the oversized Image at the leading edge of its Grid.
     // Zoom is around the image centre, while clipping is in the parent panel.
     let offset_x = (f64::from(w) * factor / pose.zoom - 488.0) * 0.5;
@@ -511,10 +526,11 @@ mod tests {
             let height = 64.5;
             let factor = 488.0 * zoom / 19.0;
             let mut columns = Vec::new();
+            let radius = crate::motion::ButtonTransform::scaled(zoom).radius(16.0);
             sample_rows(
                 &mut target,
                 (&input, (19, 11)),
-                (height, factor, pose),
+                (height, factor, pose, radius),
                 &mut columns,
             );
 
@@ -527,8 +543,11 @@ mod tests {
                 for x in clip.left..clip.right {
                     let dx = (f64::from(x) + 0.5) / scale - target.origin.0 - 244.0;
                     let col = sample(dx / factor + 9.0, 19, 4);
-                    let dist = corner_distance(dx.abs() - 228.0, dy.abs() - height * 0.5 + 16.0);
-                    let coverage = (0.5 + (16.0 - dist) * scale).clamp(0.0, 1.0);
+                    let dist = corner_distance(
+                        dx.abs() - 244.0 + radius,
+                        dy.abs() - height * 0.5 + radius,
+                    );
+                    let coverage = (0.5 + (radius - dist) * scale).clamp(0.0, 1.0);
                     let color = [2, 1, 0]
                         .map(|channel| table[interpolate(&input, col, row, channel) as usize]);
                     target.blend((x, y), color, coverage);
@@ -583,7 +602,12 @@ mod tests {
             blur: 0.0,
         };
         let mut buffers = CameraBuffers::default();
-        paint_image(&mut target, &mut buffers, (&bgra, (4, 1)), (276.0, pose))?;
+        paint_image(
+            &mut target,
+            &mut buffers,
+            (&bgra, (4, 1)),
+            (276.0, pose, 16.0),
+        )?;
         assert_eq!(&image.get_pixel(422, 138).0[..3], &[200, 8, 1]);
         assert_eq!(image.get_pixel(0, 0).0, [0; 4]);
         assert_eq!(image.get_pixel(12, 138).0, [0; 4]);
@@ -625,10 +649,20 @@ mod tests {
             )
         };
         let mut buffers = CameraBuffers::default();
-        paint_image(&mut target, &mut buffers, (&bgra, (32, 18)), (276.0, pose))?;
+        paint_image(
+            &mut target,
+            &mut buffers,
+            (&bgra, (32, 18)),
+            (276.0, pose, 16.0),
+        )?;
         let first = caps(&buffers);
         assert!(first.0 > 0 && first.1 > 0 && first.2 > 0);
-        paint_image(&mut target, &mut buffers, (&bgra, (32, 18)), (276.0, pose))?;
+        paint_image(
+            &mut target,
+            &mut buffers,
+            (&bgra, (32, 18)),
+            (276.0, pose, 16.0),
+        )?;
         assert_eq!(caps(&buffers), first);
         assert_eq!(image.get_pixel(0, 0).0, [0; 4]);
         assert_eq!(&image.get_pixel(244, 138).0[..3], &[225, 19, 5]);

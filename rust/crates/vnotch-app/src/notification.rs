@@ -794,11 +794,12 @@ impl Banner {
         (
             mix(self.from.0, self.target.0, w),
             mix(self.from.1, self.target.1, h),
-            mix(
-                self.from.2,
-                self.target.2,
+            crate::motion::liquid_bounds(
+                self.from,
+                self.target,
                 exponential(progress(age, duration), 6.0),
-            ),
+            )
+            .2,
         )
     }
 

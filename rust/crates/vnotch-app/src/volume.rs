@@ -147,8 +147,9 @@ mod tests {
         let amount = exponential(0.5, 6.0);
         let peak = frame.volume.unwrap();
         assert!(peak.scale.0 > 1.0 && peak.scale.1 > 1.0);
-        assert!((frame.width - mix(196.0, 240.0, amount)).abs() < 1e-6);
-        assert!((frame.radius - mix(14.0, 26.0, amount)).abs() < 1e-6);
+        assert!(frame.width > mix(196.0, 240.0, amount) && frame.width < 240.0);
+        assert!(frame.height < mix(32.0, 52.0, amount));
+        assert!(frame.radius > base.radius && frame.radius <= frame.height * 0.5);
         hud.set(1.1, 400.0);
         hud.apply(&mut frame, 620.0, motion);
         assert_eq!(frame.volume.unwrap().icon_scale, 1.0);
@@ -390,8 +391,8 @@ mod tests {
         let mut mid_shell = base;
         hud.apply(&mut mid_shell, 300.0, motion);
         let t = exponential(0.5, 6.0);
-        assert!((mid_shell.width - mix(262.0, 274.0, t)).abs() < 1e-5);
-        assert!((mid_shell.height - mix(70.0, 54.0, t)).abs() < 1e-5);
+        assert!(mid_shell.width > mix(262.0, 274.0, t) && mid_shell.width < 274.0);
+        assert!(mid_shell.height > mix(70.0, 54.0, t) && mid_shell.height < 70.0);
         assert!((mid_shell.music.unwrap().cover_scale - 0.76).abs() < 1e-6);
         let mut done = base;
         hud.apply(&mut done, 500.0, motion);
@@ -1045,9 +1046,15 @@ impl HudMotion<'_> {
             .map_or((frame.width, frame.height, frame.radius), |(w, h, r, _)| {
                 (w, h, r)
             });
-        frame.width = mix(ow, target.target_width, shape);
-        frame.height = mix(oh, target.target_height, shape);
-        frame.radius = mix(or, target.target_corner_radius, shape);
+        (frame.width, frame.height, frame.radius) = crate::motion::liquid_bounds(
+            (ow, oh, or),
+            (
+                target.target_width,
+                target.target_height,
+                target.target_corner_radius,
+            ),
+            shape,
+        );
     }
 
     fn overscroll(&self, pose: &mut Pose, (dt, over): (f64, VolumeHudOverscroll), track: f64) {

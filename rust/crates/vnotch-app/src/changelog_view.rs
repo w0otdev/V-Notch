@@ -3,7 +3,7 @@ use super::{
     text::{Document, NoteOverlay},
 };
 use crate::canvas::{Canvas, Color, WHITE, tint};
-use crate::dialogs::{ButtonMotion, PointerFlags, canvas, glass_button_lit, pixels, scaled_rect};
+use crate::dialogs::{ButtonMotion, PointerFlags, canvas, glass_button_lit, pixels};
 use crate::text::{Font, Weight};
 use image::{Rgba, RgbaImage};
 use std::time::Duration;
@@ -142,11 +142,14 @@ mod tests {
         )?;
         assert!((view.controls.back.hover - 1.0).abs() < 1e-9);
         h.pressed = Some(Hit::Back);
+        view.drag_button(&Hit::Back, (15.0, 16.0), false);
+        assert!(view.drag_button(&Hit::Back, (25.0, 16.0), false));
         view.draw(
             &mut h,
             (&loc, [216, 219, 224]),
-            (Duration::from_millis(70), 0.070, true),
+            (Duration::from_millis(220), 0.220, true),
         )?;
+        assert!(view.controls.back.offset().0 > 0.0);
         assert!((view.controls.back.scale(0.93) - 0.93).abs() < 1e-9);
         Ok(())
     }
@@ -888,6 +891,22 @@ impl HistoryView {
             reveal.tick(dt);
         }
     }
+    pub fn drag_button(&mut self, hit: &Hit, point: (f64, f64), reduced: bool) -> bool {
+        let motion = match hit {
+            Hit::Back => &mut self.controls.back,
+            Hit::Older => &mut self.controls.older,
+            Hit::Version(i) => {
+                let Some(row) = self.controls.rows.get_mut(*i) else {
+                    return false;
+                };
+                row
+            }
+            Hit::Link(_) => return false,
+        };
+        motion.spring.set(true, true, (motion.now, reduced));
+        motion.spring.drag(point)
+    }
+
     fn advance_controls(&mut self, history: &History, dt: f64, animate: bool) {
         let flags = |target: &Hit| PointerFlags {
             hovered: history.hover.as_ref() == Some(target),
@@ -1179,14 +1198,14 @@ impl HistoryView {
         rect: Rect,
         (loading, motion): (bool, ButtonMotion),
     ) -> Result<()> {
+        let rect = motion.spring.transform(motion.now, 0.986).rect(rect);
         if !loading && (motion.hover_alpha() > 0.0 || motion.press_alpha() > 0.0) {
-            let drawn = scaled_rect(rect, motion.scale(0.986));
             let bg = tint(
                 tint([26; 3], [40; 3], motion.hover_alpha()),
                 [20; 3],
                 motion.press_alpha(),
             );
-            glass_button_lit(surface, drawn, bg, motion.hover_alpha());
+            glass_button_lit(surface, rect, bg, motion.hover_alpha());
         }
         let key = if loading {
             "changelog.loading"
@@ -1240,27 +1259,29 @@ impl HistoryView {
         let RowKind::Version(idx) = row.kind else {
             Self::draw_older(surface, loc, row.rect, (history.loading(), controls.older))?;
             if history.keyboard_focus == Some(Focus::Older) && history.can_load_older() {
-                draw_focus_rim(surface, row.rect);
+                let button = controls.older.spring.transform(controls.older.now, 0.986);
+                let rect = button.rect(row.rect);
+                draw_focus_rim(surface, rect, button.radius(6.0));
             }
             return Ok(());
         };
         let i = idx as usize;
         let selected = i == history.selected;
+        let motion = controls.rows.get(i).copied().unwrap_or_default();
+        let button = motion.spring.transform(motion.now, 0.98);
+        let rect = button.rect(row.rect);
+        let radius = button.radius(6.0);
         if selected && history.keyboard_focus == Some(Focus::Version) {
-            draw_focus_rim(surface, row.rect);
+            draw_focus_rim(surface, rect, radius);
         } else if !selected {
-            draw_row_hover(
-                surface,
-                row.rect,
-                controls.rows.get(i).copied().unwrap_or_default(),
-            );
+            draw_row_hover(surface, rect, radius, motion);
         }
         Version {
             entry: &history.entries[i],
             loc,
             selected,
         }
-        .draw(surface, row.rect, (arena, version_lines[i]))
+        .draw(surface, rect, (arena, version_lines[i]))
     }
     fn draw_notes(&mut self, history: &mut History, loc: &LocaleService) -> Result<()> {
         let entry = &history.entries[history.selected];
@@ -1479,9 +1500,10 @@ fn focus_rank(focus: Focus) -> (u8, usize) {
 }
 
 fn draw_back_button(surface: &mut Canvas<'_>, back: ButtonMotion) -> Result<()> {
-    let scale = back.scale(0.93);
-    let rect = scaled_rect(BACK_RECT, scale);
-    let radius = 8.0 * scale;
+    let button = back.spring.transform(back.now, 0.93);
+    let scale = button.scale;
+    let rect = button.rect(BACK_RECT);
+    let radius = button.radius(8.0);
     surface.fill(rect, radius, [42; 3]);
     surface.fill(
         [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 2.0, rect[3] - 2.0],
@@ -1501,23 +1523,23 @@ fn draw_back_button(surface: &mut Canvas<'_>, back: ButtonMotion) -> Result<()> 
         reason = "DirectWrite takes font sizes in f32 DIPs"
     )]
     let font_size = (22.0 * scale) as f32;
-    let cx = BACK_RECT[0] + BACK_RECT[2] * 0.5;
-    let cy = BACK_RECT[1] + BACK_RECT[3] * 0.5 - 1.0 * scale;
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5 - scale;
     surface.label("‹", (cx, cy), (font_size, ink))
 }
 
-fn draw_focus_rim(surface: &mut Canvas<'_>, rect: Rect) {
-    crate::menu_motion::draw_curved_rim(surface, rect, (6.0, 1.5), ([112, 184, 255], 0.92));
+fn draw_focus_rim(surface: &mut Canvas<'_>, rect: Rect, radius: f64) {
+    crate::menu_motion::draw_curved_rim(surface, rect, (radius, 1.5), ([112, 184, 255], 0.92));
 }
 
-fn draw_row_hover(surface: &mut Canvas<'_>, rect: Rect, m: ButtonMotion) {
+fn draw_row_hover(surface: &mut Canvas<'_>, rect: Rect, radius: f64, m: ButtonMotion) {
     if m.hover_alpha() > 0.0 || m.press_alpha() > 0.0 {
         let hover_bg = tint(
             tint([22, 22, 23], [39, 39, 40], m.hover_alpha()),
             [30, 30, 32],
             m.press_alpha(),
         );
-        surface.fill(rect, 6.0, hover_bg);
+        surface.fill(rect, radius, hover_bg);
     }
 }
 

@@ -17,6 +17,48 @@ pub const PRESETS: [&str; 9] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlassField {
+    Dim,
+    Clear,
+    Dark,
+    Adaptive,
+    AdaptContent,
+    Contrast,
+    ReduceTransparency,
+    ReduceMotion,
+    LightAngle,
+    LightTravel,
+    RimShade,
+    Hairline,
+    OuterEdge,
+    LightPower,
+    ShadowOffset,
+    TintStrength,
+    TintRed,
+    TintGreen,
+    TintBlue,
+    LightLift,
+    LightLuminance,
+    LightLuminanceMix,
+    LightLighten,
+    LightDarkenTo,
+    LightDarken,
+    DarkLift,
+    DarkLuminance,
+    DarkLuminanceMix,
+    DarkLighten,
+    DarkDarkenTo,
+    DarkDarken,
+    PowerFactor,
+    RefractionA,
+    RefractionB,
+    RefractionC,
+    RefractionD,
+    FPower,
+    GlowWeight,
+    GlowBias,
+    GlowEdge0,
+    GlowEdge1,
+    Tint,
     Blur,
     Refraction,
     EdgeBend,
@@ -37,7 +79,9 @@ pub enum GlassField {
     TargetFps,
 }
 
-pub const FIELDS: [GlassField; 18] = [
+pub const FIELDS: [GlassField; 60] = [
+    GlassField::Tint,
+    GlassField::Dim,
     GlassField::Blur,
     GlassField::Refraction,
     GlassField::EdgeBend,
@@ -56,11 +100,93 @@ pub const FIELDS: [GlassField; 18] = [
     GlassField::ShadowSpread,
     GlassField::BevelMode,
     GlassField::TargetFps,
+    GlassField::Clear,
+    GlassField::Dark,
+    GlassField::Adaptive,
+    GlassField::AdaptContent,
+    GlassField::Contrast,
+    GlassField::ReduceTransparency,
+    GlassField::ReduceMotion,
+    GlassField::LightAngle,
+    GlassField::LightTravel,
+    GlassField::RimShade,
+    GlassField::Hairline,
+    GlassField::OuterEdge,
+    GlassField::LightPower,
+    GlassField::ShadowOffset,
+    GlassField::TintStrength,
+    GlassField::TintRed,
+    GlassField::TintGreen,
+    GlassField::TintBlue,
+    GlassField::LightLift,
+    GlassField::LightLuminance,
+    GlassField::LightLuminanceMix,
+    GlassField::LightLighten,
+    GlassField::LightDarkenTo,
+    GlassField::LightDarken,
+    GlassField::DarkLift,
+    GlassField::DarkLuminance,
+    GlassField::DarkLuminanceMix,
+    GlassField::DarkLighten,
+    GlassField::DarkDarkenTo,
+    GlassField::DarkDarken,
+    GlassField::PowerFactor,
+    GlassField::RefractionA,
+    GlassField::RefractionB,
+    GlassField::RefractionC,
+    GlassField::RefractionD,
+    GlassField::FPower,
+    GlassField::GlowWeight,
+    GlassField::GlowBias,
+    GlassField::GlowEdge0,
+    GlassField::GlowEdge1,
 ];
 
 impl GlassField {
     pub fn key(self) -> &'static str {
         match self {
+            Self::Tint => "settings.glass.tint",
+            Self::Dim => "settings.glass.dim",
+            Self::Clear => "settings.glass.clear",
+            Self::Dark => "settings.glass.dark",
+            Self::Adaptive => "settings.glass.adaptive",
+            Self::AdaptContent => "settings.glass.adaptContent",
+            Self::Contrast => "settings.glass.contrast",
+            Self::ReduceTransparency => "settings.glass.reduceTransparency",
+            Self::ReduceMotion => "settings.glass.reduceMotion",
+            Self::LightAngle => "settings.glass.lightAngle",
+            Self::LightTravel => "settings.glass.lightTravel",
+            Self::RimShade => "settings.glass.rimShade",
+            Self::Hairline => "settings.glass.hairline",
+            Self::OuterEdge => "settings.glass.outerEdge",
+            Self::LightPower => "settings.glass.lightPower",
+            Self::ShadowOffset => "settings.glass.shadowOffset",
+            Self::TintStrength => "settings.glass.tintStrength",
+            Self::TintRed => "settings.glass.tintRed",
+            Self::TintGreen => "settings.glass.tintGreen",
+            Self::TintBlue => "settings.glass.tintBlue",
+            Self::LightLift => "settings.glass.lightLift",
+            Self::LightLuminance => "settings.glass.lightLuminance",
+            Self::LightLuminanceMix => "settings.glass.lightLuminanceMix",
+            Self::LightLighten => "settings.glass.lightLighten",
+            Self::LightDarkenTo => "settings.glass.lightDarkenTo",
+            Self::LightDarken => "settings.glass.lightDarken",
+            Self::DarkLift => "settings.glass.darkLift",
+            Self::DarkLuminance => "settings.glass.darkLuminance",
+            Self::DarkLuminanceMix => "settings.glass.darkLuminanceMix",
+            Self::DarkLighten => "settings.glass.darkLighten",
+            Self::DarkDarkenTo => "settings.glass.darkDarkenTo",
+            Self::DarkDarken => "settings.glass.darkDarken",
+            Self::PowerFactor => "settings.glass.powerFactor",
+            Self::RefractionA => "settings.glass.refractionA",
+            Self::RefractionB => "settings.glass.refractionB",
+            Self::RefractionC => "settings.glass.refractionC",
+            Self::RefractionD => "settings.glass.refractionD",
+            Self::FPower => "settings.glass.fPower",
+            Self::GlowWeight => "settings.glass.glowWeight",
+            Self::GlowBias => "settings.glass.glowBias",
+            Self::GlowEdge0 => "settings.glass.glowEdge0",
+            Self::GlowEdge1 => "settings.glass.glowEdge1",
             Self::Blur => "settings.glass.blur",
             Self::Refraction => "settings.glass.refraction",
             Self::EdgeBend => "settings.glass.edgeBend",
@@ -84,6 +210,46 @@ impl GlassField {
 
     pub fn range(self) -> (i32, i32, i32) {
         match self {
+            Self::LightAngle => (-180, 180, 1),
+            Self::LightTravel => (0, 180, 1),
+            Self::ShadowOffset => (-40, 40, 1),
+            Self::TintRed | Self::TintGreen | Self::TintBlue => (0, 255, 1),
+            Self::Clear
+            | Self::Dark
+            | Self::Adaptive
+            | Self::AdaptContent
+            | Self::Contrast
+            | Self::ReduceTransparency
+            | Self::ReduceMotion => (0, 1, 1),
+            Self::Tint
+            | Self::Dim
+            | Self::RimShade
+            | Self::Hairline
+            | Self::OuterEdge
+            | Self::LightPower
+            | Self::TintStrength
+            | Self::LightLift
+            | Self::LightLuminance
+            | Self::LightLuminanceMix
+            | Self::LightLighten
+            | Self::LightDarkenTo
+            | Self::LightDarken
+            | Self::DarkLift
+            | Self::DarkLuminance
+            | Self::DarkLuminanceMix
+            | Self::DarkLighten
+            | Self::DarkDarkenTo
+            | Self::DarkDarken => (0, 100, 1),
+            Self::PowerFactor => (50, 1000, 1),
+            Self::RefractionA => (0, 2000, 1),
+            Self::RefractionB => (0, 2000, 1),
+            Self::RefractionC => (0, 2000, 1),
+            Self::RefractionD => (0, 2000, 1),
+            Self::FPower => (10, 1000, 1),
+            Self::GlowWeight => (-200, 200, 1),
+            Self::GlowBias => (-200, 200, 1),
+            Self::GlowEdge0 => (-200, 200, 1),
+            Self::GlowEdge1 => (-200, 200, 1),
             Self::Blur | Self::Opacity | Self::ShadowOpacity => (0, 100, 5),
             Self::Chrom
             | Self::EdgeHighlight
@@ -103,15 +269,62 @@ impl GlassField {
         }
     }
 
+    pub fn visible(self, gpu: bool) -> bool {
+        match self {
+            Self::Tint
+            | Self::Blur
+            | Self::Refraction
+            | Self::EdgeBend
+            | Self::Chrom
+            | Self::EdgeHighlight
+            | Self::ZRadius
+            | Self::Opacity
+            | Self::ShadowOpacity
+            | Self::ShadowSpread
+            | Self::TargetFps => true,
+            Self::TouchLight
+            | Self::Specular
+            | Self::Fresnel
+            | Self::Distortion
+            | Self::Grain
+            | Self::Saturation
+            | Self::Brightness
+            | Self::BevelMode
+            | Self::PowerFactor
+            | Self::RefractionA
+            | Self::RefractionB
+            | Self::RefractionC
+            | Self::RefractionD
+            | Self::FPower
+            | Self::GlowWeight
+            | Self::GlowBias
+            | Self::GlowEdge0
+            | Self::GlowEdge1 => !gpu,
+            _ => gpu,
+        }
+    }
+
     pub fn enabled(self, data: &NotchSettings) -> bool {
         match self {
-            Self::ShadowOpacity | Self::ShadowSpread => data.enable_shadow,
+            Self::ShadowOpacity | Self::ShadowSpread | Self::ShadowOffset => data.enable_shadow,
             _ => true,
         }
     }
 
     pub fn unit(self) -> &'static str {
         match self {
+            Self::LightAngle | Self::LightTravel => "°",
+            Self::Clear
+            | Self::Dark
+            | Self::Adaptive
+            | Self::AdaptContent
+            | Self::Contrast
+            | Self::ReduceTransparency
+            | Self::ReduceMotion
+            | Self::TintRed
+            | Self::TintGreen
+            | Self::TintBlue => "",
+            Self::ShadowOffset => " pt",
             Self::TargetFps => " fps",
             Self::BevelMode => "",
             Self::ShadowSpread => " px",
@@ -120,7 +333,80 @@ impl GlassField {
     }
 
     pub fn read(self, config: &LiquidGlassConfig) -> i32 {
+        let advanced = &config.advanced;
+        let base = if config.variant == 1 {
+            liquid_rust::Material::clear()
+        } else {
+            liquid_rust::Material::regular()
+        };
+        let percent = |value: f32| round_to_i32_ties_even(f64::from(value) * 100.);
         match self {
+            Self::Dim => config.dim_percent(true),
+            Self::Clear => config.variant,
+            Self::Dark => i32::from(advanced.dark_face.unwrap_or(true)),
+            Self::Adaptive => i32::from(advanced.adaptive.unwrap_or(base.adaptive)),
+            Self::AdaptContent => i32::from(advanced.adapt_to_content.unwrap_or(true)),
+            Self::Contrast => i32::from(advanced.increase_contrast.unwrap_or(false)),
+            Self::ReduceTransparency => i32::from(advanced.reduce_transparency.unwrap_or(false)),
+            Self::ReduceMotion => i32::from(advanced.reduce_motion.unwrap_or(false)),
+            Self::LightAngle => advanced.light_angle.unwrap_or(0),
+            Self::LightTravel => advanced.light_travel.unwrap_or(18),
+            Self::RimShade => advanced.rim_shade.unwrap_or(percent(base.rim_shade)),
+            Self::Hairline => advanced.hairline.unwrap_or(percent(base.hairline)),
+            Self::OuterEdge => advanced.outer_edge.unwrap_or(percent(
+                base.edge + crate::glass::gpu::scalar(config.fresnel * 0.25),
+            )),
+            Self::LightPower => advanced.light_power.unwrap_or(percent(
+                (base.specular + crate::glass::gpu::scalar(config.specular)).min(1.),
+            )),
+            Self::ShadowOffset => advanced.shadow_offset.unwrap_or(0),
+            Self::TintStrength => advanced.tint_strength.unwrap_or(0),
+            Self::TintRed => advanced.tint_red.unwrap_or(255),
+            Self::TintGreen => advanced.tint_green.unwrap_or(255),
+            Self::TintBlue => advanced.tint_blue.unwrap_or(255),
+            Self::LightLift => advanced.light_lift.unwrap_or(percent(base.light_tone.lift)),
+            Self::LightLuminance => advanced
+                .light_luminance
+                .unwrap_or(percent(base.light_tone.luminance)),
+            Self::LightLuminanceMix => advanced
+                .light_luminance_mix
+                .unwrap_or(percent(base.light_tone.luminance_mix)),
+            Self::LightLighten => advanced
+                .light_lighten
+                .unwrap_or(percent(base.light_tone.lighten)),
+            Self::LightDarkenTo => advanced
+                .light_darken_to
+                .unwrap_or(percent(base.light_tone.darken_to)),
+            Self::LightDarken => advanced
+                .light_darken
+                .unwrap_or(percent(base.light_tone.darken)),
+            Self::DarkLift => advanced.dark_lift.unwrap_or(percent(base.dark_tone.lift)),
+            Self::DarkLuminance => advanced
+                .dark_luminance
+                .unwrap_or(percent(base.dark_tone.luminance)),
+            Self::DarkLuminanceMix => advanced
+                .dark_luminance_mix
+                .unwrap_or(percent(base.dark_tone.luminance_mix)),
+            Self::DarkLighten => advanced
+                .dark_lighten
+                .unwrap_or(percent(base.dark_tone.lighten)),
+            Self::DarkDarkenTo => advanced
+                .dark_darken_to
+                .unwrap_or(percent(base.dark_tone.darken_to)),
+            Self::DarkDarken => advanced
+                .dark_darken
+                .unwrap_or(percent(base.dark_tone.darken)),
+            Self::PowerFactor => round_to_i32_ties_even(config.power_factor * 100.),
+            Self::RefractionA => round_to_i32_ties_even(config.refraction_a * 100.),
+            Self::RefractionB => round_to_i32_ties_even(config.refraction_b * 100.),
+            Self::RefractionC => round_to_i32_ties_even(config.refraction_c * 100.),
+            Self::RefractionD => round_to_i32_ties_even(config.refraction_d * 100.),
+            Self::FPower => round_to_i32_ties_even(config.f_power * 100.),
+            Self::GlowWeight => round_to_i32_ties_even(config.glow_weight * 100.),
+            Self::GlowBias => round_to_i32_ties_even(config.glow_bias * 100.),
+            Self::GlowEdge0 => round_to_i32_ties_even(config.glow_edge0 * 100.),
+            Self::GlowEdge1 => round_to_i32_ties_even(config.glow_edge1 * 100.),
+            Self::Tint => round_to_i32_ties_even(config.glass_tint * 100.0),
             Self::Blur => round_to_i32_ties_even(config.blur_amount * 100.0),
             Self::Refraction => round_to_i32_ties_even(config.refraction * 100.0),
             Self::EdgeBend => round_to_i32_ties_even(config.edge_bend * 100.0),
@@ -145,6 +431,51 @@ impl GlassField {
     fn write(self, config: &mut LiquidGlassConfig, value: i32) {
         let ratio = f64::from(value) / 100.0;
         match self {
+            Self::Tint => config.glass_tint = ratio,
+            Self::Dim => config.advanced.dim = Some(value),
+            Self::Clear => {
+                config.variant = value;
+                config.custom_regular = value == 0;
+            }
+            Self::Dark => config.advanced.dark_face = Some(value != 0),
+            Self::Adaptive => config.advanced.adaptive = Some(value != 0),
+            Self::AdaptContent => config.advanced.adapt_to_content = Some(value != 0),
+            Self::Contrast => config.advanced.increase_contrast = Some(value != 0),
+            Self::ReduceTransparency => config.advanced.reduce_transparency = Some(value != 0),
+            Self::ReduceMotion => config.advanced.reduce_motion = Some(value != 0),
+            Self::LightAngle => config.advanced.light_angle = Some(value),
+            Self::LightTravel => config.advanced.light_travel = Some(value),
+            Self::RimShade => config.advanced.rim_shade = Some(value),
+            Self::Hairline => config.advanced.hairline = Some(value),
+            Self::OuterEdge => config.advanced.outer_edge = Some(value),
+            Self::LightPower => config.advanced.light_power = Some(value),
+            Self::ShadowOffset => config.advanced.shadow_offset = Some(value),
+            Self::TintStrength => config.advanced.tint_strength = Some(value),
+            Self::TintRed => config.advanced.tint_red = Some(value),
+            Self::TintGreen => config.advanced.tint_green = Some(value),
+            Self::TintBlue => config.advanced.tint_blue = Some(value),
+            Self::LightLift => config.advanced.light_lift = Some(value),
+            Self::LightLuminance => config.advanced.light_luminance = Some(value),
+            Self::LightLuminanceMix => config.advanced.light_luminance_mix = Some(value),
+            Self::LightLighten => config.advanced.light_lighten = Some(value),
+            Self::LightDarkenTo => config.advanced.light_darken_to = Some(value),
+            Self::LightDarken => config.advanced.light_darken = Some(value),
+            Self::DarkLift => config.advanced.dark_lift = Some(value),
+            Self::DarkLuminance => config.advanced.dark_luminance = Some(value),
+            Self::DarkLuminanceMix => config.advanced.dark_luminance_mix = Some(value),
+            Self::DarkLighten => config.advanced.dark_lighten = Some(value),
+            Self::DarkDarkenTo => config.advanced.dark_darken_to = Some(value),
+            Self::DarkDarken => config.advanced.dark_darken = Some(value),
+            Self::PowerFactor => config.power_factor = ratio,
+            Self::RefractionA => config.refraction_a = ratio,
+            Self::RefractionB => config.refraction_b = ratio,
+            Self::RefractionC => config.refraction_c = ratio,
+            Self::RefractionD => config.refraction_d = ratio,
+            Self::FPower => config.f_power = ratio,
+            Self::GlowWeight => config.glow_weight = ratio,
+            Self::GlowBias => config.glow_bias = ratio,
+            Self::GlowEdge0 => config.glow_edge0 = ratio,
+            Self::GlowEdge1 => config.glow_edge1 = ratio,
             Self::Blur => config.blur_amount = ratio,
             Self::Refraction => config.refraction = ratio,
             Self::EdgeBend => config.edge_bend = ratio,
@@ -167,20 +498,23 @@ impl GlassField {
     }
 
     pub fn edit(self, data: &mut NotchSettings, value: i32) {
+        let (min, max, _) = self.range();
+        let value = value.clamp(min, max);
         if !self.enabled(data) || self.read(&data.liquid_glass) == value {
             return;
+        }
+        if data.liquid_glass_preset != "custom" {
+            data.liquid_glass.custom_regular = data.liquid_glass.variant == 0;
         }
         self.write(&mut data.liquid_glass, value);
         "custom".clone_into(&mut data.liquid_glass_preset);
         data.liquid_glass_custom = Some(data.liquid_glass.clone());
     }
 
-    // ElasticSlider snaps on ValueChanged only. An unchanged value such as
-    // the initial 165% edge bend stays between the two surrounding ticks.
-    fn load_value(self, previous: Option<i32>, next: &mut LiquidGlassConfig) {
+    fn load_value(self, previous: Option<i32>, next: &mut LiquidGlassConfig, custom: bool) {
         let value = self.read(next);
         let (min, max, step) = self.range();
-        let displayed = if Some(value) == previous {
+        let displayed = if custom || Some(value) == previous {
             value.clamp(min, max)
         } else {
             let metrics = elastic_slider_compute_metrics(
@@ -191,17 +525,28 @@ impl GlassField {
             );
             round_to_i32_ties_even(metrics.snapped_value)
         };
-        self.write(next, displayed);
+        if displayed != value {
+            self.write(next, displayed);
+        }
     }
 }
 
 pub fn load_controls(data: &mut NotchSettings) {
+    if data.liquid_glass_preset != "custom" {
+        data.liquid_glass = resolved(data);
+    } else if data.liquid_glass_custom.is_none() {
+        data.liquid_glass = crate::glass::shell_config(data);
+    }
     data.liquid_glass_custom
         .get_or_insert_with(|| data.liquid_glass.clone());
     for field in FIELDS {
         // The initial XAML edge bend is the only non-tick default.
         let previous = (field == GlassField::EdgeBend).then_some(165);
-        field.load_value(previous, &mut data.liquid_glass);
+        field.load_value(
+            previous,
+            &mut data.liquid_glass,
+            data.liquid_glass_preset == "custom",
+        );
     }
 }
 
@@ -212,284 +557,93 @@ pub fn select_preset(data: &mut NotchSettings, index: usize) {
     if data.liquid_glass_preset == tag {
         return;
     }
+    data.liquid_glass_custom
+        .get_or_insert_with(|| data.liquid_glass.clone());
+    tag.clone_into(&mut data.liquid_glass_preset);
+    data.liquid_glass = resolved(data);
+}
+
+pub(crate) fn resolved(data: &NotchSettings) -> LiquidGlassConfig {
     let current = &data.liquid_glass;
-    let custom = data
-        .liquid_glass_custom
-        .get_or_insert_with(|| current.clone());
+    let tag = data.liquid_glass_preset.as_str();
     let mut next = match tag {
-        "frosted" => frosted(),
-        "dark" => dark(),
-        "ultrathin" => ultrathin(),
-        "thin" => thin(),
+        "frosted" => LiquidGlassConfig {
+            blur_amount: 0.25,
+            glass_tint: 0.60,
+            ..regular()
+        },
+        "dark" => LiquidGlassConfig {
+            dark_glass: true,
+            glass_tint: 0.75,
+            ..regular()
+        },
+        "ultrathin" => LiquidGlassConfig {
+            blur_amount: 0.05,
+            glass_tint: 0.,
+            z_radius: 0.18,
+            ..clear()
+        },
+        "thin" => LiquidGlassConfig {
+            blur_amount: 0.10,
+            glass_tint: 0.25,
+            z_radius: 0.22,
+            ..clear()
+        },
         "regular" => regular(),
-        "thick" => thick(),
-        "ultrathick" => ultrathick(),
+        "thick" => LiquidGlassConfig {
+            glass_tint: 0.70,
+            z_radius: 0.30,
+            ..regular()
+        },
+        "ultrathick" => LiquidGlassConfig {
+            blur_amount: 0.20,
+            glass_tint: 0.90,
+            z_radius: 0.34,
+            ..regular()
+        },
         "clear" => clear(),
-        _ => custom.clone(),
+        "custom" => data.liquid_glass_custom.as_ref().unwrap_or(current).clone(),
+        _ => return current.clone(),
     };
     next.target_fps = current.target_fps;
+    if current.touch_light <= 0.0 && tag != "custom" {
+        next.touch_light = 0.0;
+    }
     next.use_gpu_refraction = current.use_gpu_refraction;
     next.use_ultimate_gpu = current.use_ultimate_gpu;
     next.hide_from_screen_capture = current.hide_from_screen_capture;
     next.corner_radius = current.corner_radius;
     next.extension_data.clone_from(&current.extension_data);
-    for field in FIELDS {
-        field.load_value(Some(field.read(current)), &mut next);
-    }
-    tag.clone_into(&mut data.liquid_glass_preset);
-    data.liquid_glass = next;
+    next
 }
 
-// Match the preset factories in SettingsWindow.GlassSettings.cs before
-// applying the slider ranges. The hidden refraction curves are persisted too.
-fn frosted() -> LiquidGlassConfig {
+pub(crate) fn regular() -> LiquidGlassConfig {
     LiquidGlassConfig {
-        blur_amount: 0.20,
-        refraction: 0.50,
-        edge_bend: 1.15,
-        chromatic_aberration: 0.08,
-        edge_highlight: 0.42,
-        touch_light: 0.95,
-        specular: 0.22,
-        fresnel: 0.58,
-        distortion: 0.08,
-        z_radius: 0.38,
-        opacity: 1.0,
-        saturation: -0.10,
-        brightness: 0.06,
-        shadow_opacity: 0.52,
-        shadow_spread: 18,
-        bevel_mode: 0,
-        variant: 0,
-        power_factor: 3.0,
-        refraction_a: 0.55,
-        refraction_b: 2.0,
-        refraction_c: 4.6,
-        refraction_d: 5.0,
-        f_power: 1.0,
-        noise: 0.16,
-        glow_weight: 0.60,
-        glow_bias: 0.15,
-        glow_edge0: 0.08,
-        glow_edge1: -0.40,
-        ..LiquidGlassConfig::default()
-    }
-}
-
-fn dark() -> LiquidGlassConfig {
-    LiquidGlassConfig {
-        blur_amount: 0.25,
-        refraction: 1.05,
-        edge_bend: 1.65,
-        chromatic_aberration: 0.26,
-        edge_highlight: 0.22,
-        touch_light: 0.90,
-        specular: 0.48,
-        fresnel: 0.32,
-        distortion: 0.10,
-        z_radius: 0.44,
-        opacity: 1.0,
-        saturation: -0.28,
-        brightness: -0.22,
-        shadow_opacity: 0.85,
-        shadow_spread: 30,
-        bevel_mode: 1,
-        variant: 0,
-        power_factor: 3.0,
-        refraction_a: 0.45,
-        refraction_b: 2.7,
-        refraction_c: 4.2,
-        refraction_d: 4.8,
-        f_power: 1.2,
-        noise: 0.06,
-        glow_weight: 0.55,
-        glow_bias: 0.10,
-        glow_edge0: 0.10,
-        glow_edge1: -0.35,
-        ..LiquidGlassConfig::default()
-    }
-}
-
-fn ultrathin() -> LiquidGlassConfig {
-    LiquidGlassConfig {
-        blur_amount: 0.10,
-        refraction: 0.32,
-        edge_bend: 1.05,
-        chromatic_aberration: 0.04,
-        edge_highlight: 0.30,
-        touch_light: 0.85,
-        specular: 0.38,
-        fresnel: 0.18,
-        distortion: 0.015,
-        noise: 0.02,
-        z_radius: 0.10,
-        opacity: 0.96,
-        saturation: 0.04,
-        brightness: 0.02,
-        shadow_opacity: 0.30,
-        shadow_spread: 10,
-        bevel_mode: 0,
-        variant: 0,
-        power_factor: 3.0,
-        refraction_a: 0.80,
-        refraction_b: 1.8,
-        refraction_c: 5.6,
-        refraction_d: 9.2,
-        f_power: 1.0,
-        ..LiquidGlassConfig::default()
-    }
-}
-
-fn thin() -> LiquidGlassConfig {
-    LiquidGlassConfig {
-        blur_amount: 0.20,
-        refraction: 0.55,
-        edge_bend: 1.28,
-        chromatic_aberration: 0.10,
-        edge_highlight: 0.28,
-        touch_light: 0.90,
-        specular: 0.36,
-        fresnel: 0.28,
-        distortion: 0.03,
-        noise: 0.04,
-        z_radius: 0.18,
-        opacity: 1.0,
-        saturation: -0.02,
-        brightness: 0.0,
-        shadow_opacity: 0.50,
-        shadow_spread: 15,
-        bevel_mode: 0,
-        variant: 0,
-        power_factor: 3.0,
-        refraction_a: 0.70,
-        refraction_b: 2.1,
-        refraction_c: 5.2,
-        refraction_d: 7.6,
-        f_power: 1.0,
-        ..LiquidGlassConfig::default()
-    }
-}
-
-fn regular() -> LiquidGlassConfig {
-    LiquidGlassConfig {
-        blur_amount: 0.20,
-        refraction: 0.80,
-        edge_bend: 1.48,
-        chromatic_aberration: 0.18,
-        edge_highlight: 0.34,
-        touch_light: 0.95,
-        specular: 0.45,
-        fresnel: 0.38,
-        distortion: 0.05,
-        z_radius: 0.28,
-        opacity: 1.0,
-        saturation: 0.08,
-        brightness: -0.02,
-        shadow_opacity: 0.65,
-        shadow_spread: 20,
-        bevel_mode: 0,
-        variant: 0,
-        power_factor: 3.0,
-        refraction_a: 0.60,
-        refraction_b: 2.4,
-        refraction_c: 5.0,
-        refraction_d: 6.2,
-        f_power: 1.1,
-        noise: 0.05,
-        glow_weight: 0.692,
-        glow_bias: 0.12,
-        glow_edge0: 0.05,
-        glow_edge1: -0.474,
-        ..LiquidGlassConfig::default()
-    }
-}
-
-fn thick() -> LiquidGlassConfig {
-    LiquidGlassConfig {
-        blur_amount: 0.35,
-        refraction: 1.15,
-        edge_bend: 1.95,
-        chromatic_aberration: 0.38,
-        edge_highlight: 0.42,
-        touch_light: 1.05,
-        specular: 0.56,
-        fresnel: 0.60,
-        distortion: 0.15,
-        noise: 0.09,
-        z_radius: 0.48,
-        opacity: 1.0,
-        saturation: -0.14,
-        brightness: -0.10,
-        shadow_opacity: 0.78,
-        shadow_spread: 26,
-        bevel_mode: 1,
-        variant: 0,
-        power_factor: 2.6,
-        refraction_a: 0.40,
-        refraction_b: 2.9,
-        refraction_c: 4.0,
-        refraction_d: 4.2,
-        f_power: 1.35,
-        ..LiquidGlassConfig::default()
-    }
-}
-
-fn ultrathick() -> LiquidGlassConfig {
-    LiquidGlassConfig {
-        blur_amount: 0.50,
-        refraction: 1.40,
-        edge_bend: 2.40,
-        chromatic_aberration: 0.55,
-        edge_highlight: 0.52,
-        touch_light: 1.20,
-        specular: 0.72,
-        fresnel: 0.78,
-        distortion: 0.26,
-        noise: 0.14,
-        z_radius: 0.60,
-        opacity: 1.0,
-        saturation: -0.22,
-        brightness: -0.16,
-        shadow_opacity: 0.90,
-        shadow_spread: 34,
-        bevel_mode: 1,
-        variant: 0,
-        power_factor: 2.4,
-        refraction_a: 0.30,
-        refraction_b: 3.3,
-        refraction_c: 3.6,
-        refraction_d: 3.5,
-        f_power: 1.65,
+        touch_light: 0.40,
+        glow_weight: 0.30,
+        glow_bias: 0.0,
+        glow_edge0: 0.06,
+        glow_edge1: 0.0,
         ..LiquidGlassConfig::default()
     }
 }
 
 fn clear() -> LiquidGlassConfig {
     LiquidGlassConfig {
-        blur_amount: 0.05,
-        refraction: 0.88,
-        edge_bend: 1.45,
-        chromatic_aberration: 0.12,
-        edge_highlight: 0.46,
-        touch_light: 1.10,
-        specular: 0.68,
-        fresnel: 0.26,
-        distortion: 0.01,
-        noise: 0.0,
-        z_radius: 0.16,
-        opacity: 1.0,
-        saturation: 0.16,
-        brightness: 0.05,
-        shadow_opacity: 0.22,
-        shadow_spread: 10,
-        bevel_mode: 0,
+        touch_light: 0.45,
+        saturation: 0.0,
+        shadow_opacity: 0.25,
+        shadow_spread: 12,
         variant: 1,
-        power_factor: 3.0,
-        refraction_a: 0.65,
-        refraction_b: 2.6,
-        refraction_c: 5.2,
-        refraction_d: 7.2,
-        f_power: 1.0,
+        refraction_a: 0.992,
+        refraction_b: 2.332,
+        refraction_c: 4.544,
+        refraction_d: 6.923,
+        f_power: 1.779,
+        glow_weight: 0.0,
+        glow_bias: 0.0,
+        glow_edge0: 0.06,
+        glow_edge1: 0.0,
         ..LiquidGlassConfig::default()
     }
 }
@@ -509,18 +663,20 @@ mod tests {
         let locale = LocaleService::new(&[]);
         let mut editor = Editor::new(&initial, Section::Skins);
         editor.edit(Action::Select(Choice::Skin, 1), 0.0);
-        editor.edit(Action::Slider(Slider::Glass(GlassField::Blur)), 0.4);
+        editor.edit(Action::Slider(Slider::Glass(GlassField::Blur)), 0.43);
         editor.edit(
             Action::Slider(Slider::Glass(GlassField::Refraction)),
             70.0 / 150.0,
         );
         editor.edit(Action::Slider(Slider::Glass(GlassField::TargetFps)), 0.5);
         let custom = editor.data.liquid_glass.clone();
-        assert_eq!(GlassField::Blur.read(&custom), 40);
+        assert_eq!(GlassField::Blur.read(&custom), 43);
         assert_eq!(GlassField::Refraction.read(&custom), 70);
         assert_eq!(custom.target_fps, 120);
 
-        for (index, expected) in [40, 20, 25, 10, 20, 20, 35, 50, 5]
+        load_controls(&mut editor.data);
+        assert_eq!(editor.data.liquid_glass, custom);
+        for (index, expected) in [43, 25, 15, 5, 10, 15, 15, 20, 15]
             .into_iter()
             .enumerate()
             .skip(1)
@@ -533,38 +689,66 @@ mod tests {
                 assert_eq!(selected, Some(index));
                 let config = &editor.data.liquid_glass;
                 assert_eq!(GlassField::Blur.read(config), expected);
+                assert_eq!(GlassField::TouchLight.read(config), 0);
                 assert_eq!(config.target_fps, 120);
                 assert!(config.hide_from_screen_capture && config.use_ultimate_gpu);
                 assert!(!config.use_gpu_refraction);
-                assert_eq!(config.variant, i32::from(PRESETS[index] == "clear"));
+                assert_eq!(
+                    config.variant,
+                    i32::from(matches!(PRESETS[index], "clear" | "thin" | "ultrathin"))
+                );
+                assert_eq!(
+                    GlassField::Tint.read(config),
+                    [50, 60, 75, 0, 25, 50, 70, 90, 50][index]
+                );
+                assert_eq!(config.dark_glass, PRESETS[index] == "dark");
             }
             assert_eq!(editor.data.liquid_glass_custom.as_ref(), Some(&custom));
         }
         editor.edit(Action::Select(Choice::GlassPreset, 0), 0.0);
         assert_eq!(editor.data.liquid_glass_custom.as_ref(), Some(&custom));
-        // Returning from Clear changes the displayed bend from 150 to 165,
-        // so ElasticSlider snaps it to 170 without rewriting the custom slot.
-        assert_eq!(
-            editor.data.liquid_glass,
-            LiquidGlassConfig {
-                edge_bend: 1.7,
-                ..custom
-            }
-        );
+        assert_eq!(editor.data.liquid_glass, custom);
         assert!(initial.value_equals(&editor.cancel()));
+    }
+
+    #[test]
+    fn regular_and_clear_keep_neutral_plates_and_refract_the_edges() {
+        let mut data = NotchSettings::default();
+        let defaults = data.liquid_glass.clone();
+        select_preset(&mut data, 5);
+        let regular = data.liquid_glass.clone();
+        select_preset(&mut data, 8);
+        let clear = &data.liquid_glass;
+        for glass in [&defaults, &regular, clear] {
+            assert_eq!(GlassField::Brightness.read(glass), 0);
+            assert_eq!(GlassField::Grain.read(glass), 0);
+            assert_eq!(GlassField::Distortion.read(glass), 0);
+            assert!(glass.refraction >= 1. && glass.edge_bend >= 1.5);
+            assert!(glass.z_radius >= 0.20 && glass.chromatic_aberration <= 0.16);
+            assert!(glass.shadow_opacity <= 0.4);
+        }
+        assert_eq!(GlassField::Blur.read(&defaults), 15);
+        assert_eq!(GlassField::Blur.read(&regular), 15);
+        assert_eq!(GlassField::Blur.read(clear), 15);
+        assert_eq!(GlassField::Saturation.read(clear), 0);
+        assert_eq!(clear.edge_bend, regular.edge_bend);
+        assert_eq!(regular.f_power, 1.0);
+        assert_eq!(regular.glow_weight, 0.30);
+        assert_eq!(clear.f_power, 1.779);
+        assert_eq!(clear.glow_weight, 0.0);
     }
 
     #[test]
     fn glass_preset_snaps_changed_values_and_edit_preserves_hidden_curve() {
         let mut editor = Editor::new(&NotchSettings::default(), Section::Skins);
         editor.edit(Action::Select(Choice::Skin, 1), 0.0);
-        assert_eq!(GlassField::EdgeBend.read(&editor.data.liquid_glass), 165);
-        assert_eq!(GlassField::Grain.read(&editor.data.liquid_glass), 8);
+        assert_eq!(GlassField::EdgeBend.read(&editor.data.liquid_glass), 150);
+        assert_eq!(GlassField::Grain.read(&editor.data.liquid_glass), 0);
         editor.edit(Action::Select(Choice::GlassPreset, 1), 0.0);
         let frosted = &editor.data.liquid_glass;
-        assert_eq!(GlassField::EdgeBend.read(frosted), 120);
-        assert_eq!(GlassField::ShadowOpacity.read(frosted), 50);
-        assert_eq!(GlassField::Brightness.read(frosted), 5);
+        assert_eq!(GlassField::EdgeBend.read(frosted), 150);
+        assert_eq!(GlassField::ShadowOpacity.read(frosted), 35);
+        assert_eq!(GlassField::Brightness.read(frosted), 0);
         editor.edit(Action::Select(Choice::GlassPreset, 8), 0.0);
         let mut expected = editor.data.liquid_glass.clone();
         expected.brightness = -0.25;
@@ -573,6 +757,70 @@ mod tests {
         assert_eq!(editor.data.liquid_glass, expected);
         assert_eq!(editor.data.liquid_glass_custom, Some(expected));
         assert_eq!(editor.data.liquid_glass.variant, 1);
+    }
+
+    #[test]
+    fn saved_preset_and_tint_edits_use_the_same_native_material() {
+        let mut data = NotchSettings::default();
+        data.liquid_glass_preset = "regular".into();
+        data.liquid_glass.blur_amount = 0.75;
+        load_controls(&mut data);
+        assert_eq!(GlassField::Blur.read(&data.liquid_glass), 15);
+        GlassField::Tint.edit(&mut data, 80);
+        let native = crate::glass::shell_config(&data);
+        assert_eq!(native.variant, 0);
+        assert_eq!(GlassField::Tint.read(&native), 80);
+        select_preset(&mut data, 8);
+        select_preset(&mut data, 0);
+        assert_eq!(data.liquid_glass, native);
+    }
+
+    #[test]
+    fn touch_light_opt_in_round_trips_through_preset_changes() {
+        let mut data = NotchSettings::default();
+        GlassField::TouchLight.edit(&mut data, 75);
+        select_preset(&mut data, 1);
+        assert!(data.liquid_glass.touch_light > 0.);
+        select_preset(&mut data, 0);
+        assert_eq!(GlassField::TouchLight.read(&data.liquid_glass), 75);
+    }
+
+    #[test]
+    fn glass_controls_match_the_renderer() {
+        assert!(GlassField::Dim.visible(true));
+        assert!(!GlassField::Dim.visible(false));
+        assert!(GlassField::RefractionA.visible(false));
+        assert!(!GlassField::RefractionA.visible(true));
+        for gpu in [false, true] {
+            assert!(GlassField::Blur.visible(gpu));
+            assert!(GlassField::ShadowSpread.visible(gpu));
+        }
+    }
+
+    #[test]
+    fn advanced_glass_survives_preset_switch_and_reload() {
+        let mut data = NotchSettings::default();
+        select_preset(&mut data, 8);
+        assert_eq!(GlassField::Dim.read(&data.liquid_glass), 35);
+        for (field, value) in [
+            (GlassField::Dim, 0),
+            (GlassField::Dark, 0),
+            (GlassField::Clear, 0),
+            (GlassField::Hairline, 32),
+            (GlassField::DarkLift, 17),
+            (GlassField::TintRed, 127),
+            (GlassField::LightAngle, -65),
+        ] {
+            field.edit(&mut data, value);
+        }
+        let saved = data.liquid_glass.clone();
+        select_preset(&mut data, 5);
+        select_preset(&mut data, 0);
+        load_controls(&mut data);
+        assert_eq!(data.liquid_glass, saved);
+        assert_eq!(crate::glass::shell_config(&data).variant, 0);
+        assert_eq!(GlassField::Dim.read(&saved), 0);
+        assert_eq!(GlassField::Dark.read(&saved), 0);
     }
 
     #[test]

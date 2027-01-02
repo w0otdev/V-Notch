@@ -266,7 +266,7 @@ if ($exeVersion -ne $installerVersion -or $publishedVersion.ProductVersion -cne 
 if (-not (Test-Path -LiteralPath "$publishDir\uninstall.exe")) {
     throw 'Staged uninstall.exe is missing from the release output directory.'
 }
-foreach ($name in @('VNotch.Translation.dll', 'ctranslate2.dll', 'libiomp5md.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+foreach ($name in @('VNotch.Translation.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $publishDir "translation/$name") -PathType Leaf)) {
         throw "Staged translation runtime is missing $name."
     }

@@ -18,6 +18,7 @@ frame-compare = []
 [dependencies]
 crossbeam-channel.workspace = true
 image.workspace = true
+liquid-rust = "=0.2.6"
 parking_lot.workspace = true
 postcard.workspace = true
 rayon.workspace = true
@@ -27,7 +28,7 @@ serde_json.workspace = true
 tokio.workspace = true
 vnotch-core = { path = "../vnotch-core" }
 vnotch-ffi = { path = "../vnotch-ffi" }
-windows = { workspace = true, features = ["Win32_Graphics_DirectWrite", "Devices_Power"] }
+windows = { workspace = true, features = ["Win32_Graphics_DirectWrite", "Devices_Power", "UI_ViewManagement"] }
 windows-core.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_System_Time", "Win32_UI_Controls_Dialogs"] }
 zeroize.workspace = true

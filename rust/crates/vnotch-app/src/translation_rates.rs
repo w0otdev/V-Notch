@@ -1,4 +1,3 @@
-//! Currency consent and transport. Only M11's validated ISO pair URL leaves this process.
 use super::backend::{Answer, Update, Work};
 use crate::Result;
 use std::path::Path;
@@ -7,7 +6,7 @@ use vnotch_core::translation::{
     self as tr,
     currency_rates::{Rate, RateRequest},
 };
-use vnotch_rust::exports::m11::rates_abi::RateStore;
+use vnotch_rust::sys::m11::RateStore;
 use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SINTLSYMBOL};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
@@ -26,8 +25,8 @@ pub struct Conversion {
 
 fn local_dollar() -> String {
     let mut buffer = [0u16; 4];
-    // SAFETY: Null requests the user's locale. An ISO code plus NUL fits in four units.
     let len =
+        // SAFETY: The local buffer holds four UTF-16 units and remains writable for the call.
         unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_SINTLSYMBOL, buffer.as_mut_ptr(), 4) };
     if len != 4 {
         return String::new();

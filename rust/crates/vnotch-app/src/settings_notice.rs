@@ -280,14 +280,16 @@ impl Ui<'_> {
             (827.8 - join, join, "settings.discordBanner.join", true),
         ] {
             let bounds = [left, center - 19.0, w, 38.0];
-            let ink = if join {
-                self.draw_discord_cta(bounds, key);
-                super::WHITE
+            let (ink, transform) = if join {
+                (super::WHITE, self.draw_discord_cta(bounds, key)?)
             } else {
-                self.draw_discord_ghost(bounds, key)
+                self.draw_discord_ghost(bounds, key)?
             };
-            self.canvas
-                .label(&self.locale.get(key), (left + w / 2.0, center), (12.5, ink))?;
+            self.canvas.label(
+                &self.locale.get(key),
+                transform.point((left + w / 2.0, center)),
+                (12.5, ink),
+            )?;
             if prompt.requested {
                 self.hits.push((bounds, Action::Discord(join)));
             }

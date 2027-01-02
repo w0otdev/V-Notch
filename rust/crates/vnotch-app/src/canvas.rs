@@ -1,4 +1,3 @@
-//! Shared drawing primitives for the layered window, in device independent pixels.
 use super::Result;
 use super::clock::Clip;
 use super::render::byte;
@@ -9,9 +8,11 @@ use vnotch_core::glass::{DEFAULT_GLOW_FALLOFF, UiBatchBuilder, UiBatchStats, srg
 pub type Color = [u8; 3];
 pub type Rect = [f64; 4];
 pub const WHITE: Color = [255; 3];
+pub(crate) const DARK_INK: Color = [34, 37, 45];
+pub(crate) const MUTED_TEXT: Color = [153; 3];
+pub(crate) const HISTORY_SECONDARY: Color = [212, 215, 222];
+pub(crate) const HISTORY_SURFACE: Color = [24, 26, 30];
 
-// Callers choose floor, ceil or round per edge. Negative coordinates fall
-// outside the drawable surface and clip to its first pixel.
 #[inline]
 pub fn pixel_bound(value: f64) -> u32 {
     vnotch_core::platform::round_to_i32_ties_even(value.trunc())
@@ -19,7 +20,6 @@ pub fn pixel_bound(value: f64) -> u32 {
         .unsigned_abs()
 }
 
-// Native surfaces and lists use 32-bit dimensions even on x64.
 pub fn layout_count(value: usize) -> f64 {
     f64::from(u32::try_from(value).unwrap_or(u32::MAX))
 }
@@ -41,6 +41,74 @@ pub struct Target<'a> {
 pub struct Canvas<'a> {
     pub target: Target<'a>,
     pub font: &'a mut Font,
+}
+
+pub(crate) fn private_line(
+    surface: &mut Canvas<'_>,
+    value: &str,
+    (x, cy, width): (f64, f64, f64),
+    (size, color): (f32, Color),
+) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let scale = surface.target.scale;
+    let label = fitted_private_label(surface, value, width, size)?;
+    surface
+        .target
+        .draw_label(&label, (x + label.advance / (2. * scale), cy), color)
+}
+
+pub(crate) fn fitted_private_label(
+    surface: &mut Canvas<'_>,
+    value: &str,
+    width: f64,
+    size: f32,
+) -> Result<super::text::Label> {
+    let scale = surface.target.scale;
+    let font = &mut *surface.font;
+    let mut label = font.private_label(value, size)?;
+    if label.advance > width * scale {
+        let available = width - font.private_label("…", size)?.advance / scale;
+        let units = font
+            .clusters(value, size)?
+            .into_iter()
+            .take_while(|(_, advance)| *advance <= available)
+            .last()
+            .map_or(0, |(end, _)| end);
+        let mut prefix = zeroize::Zeroizing::new(String::new());
+        let mut remaining = units;
+        for ch in value.chars() {
+            if ch.len_utf16() > remaining {
+                break;
+            }
+            prefix.push(ch);
+            remaining -= ch.len_utf16();
+        }
+        prefix.push('…');
+        label = font.private_label(&prefix, size)?;
+    }
+    Ok(label)
+}
+
+pub(crate) fn draw_history_card(
+    surface: &mut Canvas<'_>,
+    rect: [f64; 4],
+    current: bool,
+    (accent, glass): (Color, bool),
+) {
+    if current {
+        let [x, y, w, h] = rect;
+        if glass {
+            surface.glass_control(rect, 10., (HISTORY_SURFACE, [0x45, 0x49, 0x52]));
+        } else {
+            surface.fill(rect, 10., [0x45, 0x49, 0x52]);
+            surface.fill([x + 1., y + 1., w - 2., h - 2.], 9., HISTORY_SURFACE);
+        }
+        surface.fill([x + 4., y + 9., 2., (h - 18.).max(4.)], 1., accent);
+    } else {
+        surface.control_fill(rect, 10., (HISTORY_SURFACE, glass));
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +227,32 @@ mod tests {
     }
 
     #[test]
+    fn lens_interpolates_a_subpixel_edge() -> Result<()> {
+        let mut font = Font::new(96)?;
+        let mut image = RgbaImage::from_fn(60, 34, |x, _| {
+            image::Rgba([if x < 54 { 0 } else { 255 }, 0, 0, 255])
+        });
+        let mut canvas = Canvas {
+            target: Target {
+                clip: Clip {
+                    left: 0,
+                    top: 0,
+                    right: 60,
+                    bottom: 34,
+                },
+                image: &mut image,
+                origin: (0.0, 0.0),
+                scale: 1.0,
+                opacity: 1.0,
+            },
+            font: &mut font,
+        };
+        canvas.lens([0.0, 0.0, 60.0, 34.0], 1.0, |_| Ok(()))?;
+        assert!((48..56).any(|x| (1..255).contains(&image.get_pixel(x, 16)[0])));
+        Ok(())
+    }
+
+    #[test]
     fn glass_pill_never_modifies_pixels_outside_its_sdf_at_any_dpi() -> Result<()> {
         let rect = [24.0, 18.0, 110.0, 36.0];
         let bg = [12, 14, 18, 255];
@@ -183,6 +277,12 @@ mod tests {
                 font: &mut font,
             };
             canvas.glass_pill(rect, rect[3] * 0.5, ([20; 3], 1.0));
+            canvas.lens(rect, 1.0, |surface| {
+                surface.fill(rect, 0.0, WHITE);
+                Ok(())
+            })?;
+            assert_eq!(canvas.target.clip.left, clip.left);
+            assert_eq!(canvas.target.clip.right, clip.right);
             let edges = [
                 rect[0] * scale,
                 rect[1] * scale,
@@ -348,34 +448,41 @@ mod tests {
             right: 48,
             bottom: 44,
         };
-        let mut fast = RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]));
-        let mut reference = fast.clone();
-        let target_cfg = (clip, (5.25, 3.75), 1.25, 0.8);
-        let mut canvas = Canvas {
-            target: Target {
+        for zoom in [1.0, 0.8] {
+            let mut fast = RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]));
+            let mut reference = fast.clone();
+            let target_cfg = (clip, (5.25, 3.75), 1.25, 0.8);
+            let mut canvas = Canvas {
+                target: Target {
+                    clip: target_cfg.0,
+                    image: &mut fast,
+                    origin: target_cfg.1,
+                    scale: target_cfg.2,
+                    opacity: target_cfg.3,
+                },
+                font: &mut font,
+            };
+            if zoom == 1.0 {
+                canvas.icon((&atlas, 1), (20.3, 18.7), (1.6, 0.0, WHITE));
+            } else {
+                canvas.morph_icon(1.6, (&atlas, 1), (20.3, 18.7), (zoom, 0.0, WHITE));
+            }
+            let mut ref_target = Target {
                 clip: target_cfg.0,
-                image: &mut fast,
+                image: &mut reference,
                 origin: target_cfg.1,
                 scale: target_cfg.2,
                 opacity: target_cfg.3,
-            },
-            font: &mut font,
-        };
-        canvas.icon((&atlas, 1), (20.3, 18.7), (1.6, 0.0, WHITE));
-        let mut ref_target = Target {
-            clip: target_cfg.0,
-            image: &mut reference,
-            origin: target_cfg.1,
-            scale: target_cfg.2,
-            opacity: target_cfg.3,
-        };
-        let geom = (
-            (5.25 + 20.3) * 1.25,
-            (3.75 + 18.7) * 1.25,
-            4.0 / (1.6 * 1.25),
-        );
-        icon_rotated(&mut ref_target, (&atlas, 1), clip, (geom, 0.0, WHITE));
-        assert_eq!(fast, reference);
+            };
+            let (sx, sy) = crate::motion::liquid_axes(zoom);
+            let geom = (
+                (5.25 + 20.3) * 1.25,
+                (3.75 + 18.7) * 1.25,
+                (4.0 / (1.6 * 1.25 * sx), 4.0 / (1.6 * 1.25 * sy)),
+            );
+            icon_rotated(&mut ref_target, (&atlas, 1), clip, (geom, 0.0, WHITE));
+            assert_eq!(fast, reference);
+        }
         Ok(())
     }
 
@@ -615,6 +722,23 @@ mod tests {
     }
 
     #[test]
+    fn glass_overlay_retains_coverage_for_dark_ink_and_translucent_controls() {
+        let mut glyph = [[0; 4]; 3];
+        let mut icon = [0; 4];
+        {
+            let _overlay = GlassOverlay::begin();
+            blit_int_row(&mut glyph, &[0, 128, 255], (0, opacity_q24(1.), [153; 3]));
+            assert_eq!(glyph, [[0; 4], [77, 77, 77, 128], [153, 153, 153, 255]]);
+            blend_pixel_unchecked(&mut icon, [0; 3], 0.5);
+            assert_eq!(icon, [0, 0, 0, 128]);
+            blend_rgb_q16(&mut icon, [255; 3], 32_768);
+            assert_eq!(icon, [128, 128, 128, 192]);
+        }
+        blend_pixel_unchecked(&mut icon, [0; 3], 1.);
+        assert_eq!(icon, [0, 0, 0, 192]);
+    }
+
+    #[test]
     fn swar_blend_rgb_q16_and_blit_rows_match_scalar_bit_for_bit() {
         for ink in [[255, 255, 255], [0, 0, 0], [215, 117, 72], [38, 190, 240]] {
             for w in [0_u32, 1, 255, 1024, 32_768, 65_535, 65_536, 70_000] {
@@ -781,6 +905,33 @@ const GROUP_SCRATCH_CAP: usize = 256 * 1024;
 
 thread_local! {
     static GROUP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static GLASS_OVERLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[must_use]
+pub(crate) struct GlassOverlay(bool);
+
+impl GlassOverlay {
+    pub(crate) fn active() -> bool {
+        GLASS_OVERLAY.get()
+    }
+
+    pub(crate) fn begin() -> Self {
+        Self(GLASS_OVERLAY.replace(true))
+    }
+}
+
+impl Drop for GlassOverlay {
+    fn drop(&mut self) {
+        GLASS_OVERLAY.set(self.0);
+    }
+}
+
+#[inline]
+fn overlay_coverage(pixel: &mut [u8; 4], weight: f64) {
+    if pixel[3] != 255 && GLASS_OVERLAY.get() {
+        pixel[3] = byte(f64::from(pixel[3]) + f64::from(255 - pixel[3]) * weight);
+    }
 }
 
 #[inline]
@@ -791,6 +942,7 @@ fn blend_pixel_unchecked(pixel: &mut [u8; 4], ink: Color, factor: f64) {
     pixel[0] = byte(b0 + (f64::from(ink[0]) - b0) * factor);
     pixel[1] = byte(b1 + (f64::from(ink[1]) - b1) * factor);
     pixel[2] = byte(b2 + (f64::from(ink[2]) - b2) * factor);
+    overlay_coverage(pixel, factor);
 }
 
 #[allow(
@@ -856,7 +1008,7 @@ fn icon_unrotated(
     target: &mut Target<'_>,
     (icons, index): (&image::GrayImage, u32),
     bounds: Clip,
-    (cx, cy, inv_unit, ink): (f64, f64, f64, Color),
+    (cx, cy, inv, ink): (f64, f64, (f64, f64), Color),
 ) {
     let stride = icons.width() as usize;
     let atlas_x = index as usize * 80;
@@ -868,12 +1020,12 @@ fn icon_unrotated(
     let mut col_buf = [([0usize; 4], 0usize); 64];
     let col_cache = (span <= col_buf.len()).then(|| {
         for (i, col) in (bounds.left..bounds.right).enumerate() {
-            col_buf[i] = icon_axis_samples(col, cx, inv_unit);
+            col_buf[i] = icon_axis_samples(col, cx, inv.0);
         }
         &col_buf[..span]
     });
     for row in bounds.top..bounds.bottom {
-        let (v_coords, v_count) = icon_axis_samples(row, cy, inv_unit);
+        let (v_coords, v_count) = icon_axis_samples(row, cy, inv.1);
         if v_count == 0 {
             continue;
         }
@@ -882,7 +1034,7 @@ fn icon_unrotated(
             line,
             (raw, stride, atlas_x),
             ((bounds.left, bounds.right), &v_coords[..v_count], col_cache),
-            (cx, inv_unit, ink, opacity),
+            (cx, inv.0, ink, opacity),
         );
     }
 }
@@ -895,15 +1047,15 @@ fn icon_unrotated(
 fn sample_icon_rotated(
     (icons, index): (&image::GrayImage, u32),
     (col, row): (u32, u32),
-    (cx, cy, inv_unit): (f64, f64, f64),
+    (cx, cy, inv): (f64, f64, (f64, f64)),
     (sin, cos): (f64, f64),
 ) -> u32 {
     let mut sum = 0;
     for sy in ICON_SUBPIXELS {
-        let dy = (f64::from(row) + sy - cy) * inv_unit;
+        let dy = (f64::from(row) + sy - cy) * inv.1;
         let (dy_sin, dy_cos) = (dy * sin, dy * cos);
         for sx in ICON_SUBPIXELS {
-            let dx = (f64::from(col) + sx - cx) * inv_unit;
+            let dx = (f64::from(col) + sx - cx) * inv.0;
             let u = 40.0 + dx * cos + dy_sin;
             let v = 40.0 + dy_cos - dx * sin;
             if (0.0..80.0).contains(&u) && (0.0..80.0).contains(&v) {
@@ -918,7 +1070,7 @@ fn icon_rotated(
     target: &mut Target<'_>,
     atlas: (&image::GrayImage, u32),
     bounds: Clip,
-    (geom, angle, ink): ((f64, f64, f64), f64, Color),
+    (geom, angle, ink): ((f64, f64, (f64, f64)), f64, Color),
 ) {
     let trig = angle.sin_cos();
     for row in bounds.top..bounds.bottom {
@@ -1019,28 +1171,39 @@ impl Canvas<'_> {
         (x, y): (f64, f64),
         (size, angle, ink): (f64, f64, Color),
     ) {
+        self.morph_icon(size, atlas, (x, y), (1.0, angle, ink));
+    }
+
+    pub fn morph_icon(
+        &mut self,
+        size: f64,
+        atlas: (&image::GrayImage, u32),
+        (x, y): (f64, f64),
+        (zoom, angle, ink): (f64, f64, Color),
+    ) {
         let target = &mut self.target;
         let unit = size * target.scale;
-        if target.opacity <= 0.0 || unit <= 0.0 {
+        if target.opacity <= 0.0 || unit <= 0.0 || zoom <= 0.0 {
             return;
         }
         let cx = (target.origin.0 + x) * target.scale;
         let cy = (target.origin.1 + y) * target.scale;
-        let half = 10.0 * unit;
+        let (sx, sy) = crate::motion::liquid_axes(zoom);
+        let (half_x, half_y) = (10.0 * unit * sx, 10.0 * unit * sy);
         let bounds = Clip {
-            left: pixel_bound(cx - half).max(target.clip.left),
-            top: pixel_bound(cy - half).max(target.clip.top),
-            right: pixel_bound((cx + half).ceil())
+            left: pixel_bound(cx - half_x).max(target.clip.left),
+            top: pixel_bound(cy - half_y).max(target.clip.top),
+            right: pixel_bound((cx + half_x).ceil())
                 .min(target.clip.right)
                 .min(target.image.width()),
-            bottom: pixel_bound((cy + half).ceil())
+            bottom: pixel_bound((cy + half_y).ceil())
                 .min(target.clip.bottom)
                 .min(target.image.height()),
         };
         if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
             return;
         }
-        let inv_unit = 4.0 / unit;
+        let inv_unit = (4.0 / (unit * sx), 4.0 / (unit * sy));
         if angle.abs() < 1e-6 {
             icon_unrotated(target, atlas, bounds, (cx, cy, inv_unit, ink));
         } else {
@@ -1086,8 +1249,8 @@ impl Canvas<'_> {
         let solid = colors.0 == colors.1 && colors.1 == colors.2;
         let opacity = target.opacity;
         let area = (last - first) as usize * rows.len();
-        let solid_lut =
-            (solid && opacity < 1.0 && area >= 256).then(|| BlendLut::new(colors.0, opacity));
+        let solid_lut = (solid && opacity < 1.0 && area >= 256 && !GLASS_OVERLAY.get())
+            .then(|| BlendLut::new(colors.0, opacity));
         let stride = target.image.width() as usize;
         for row in rows {
             let py = f64::from(row) + 0.5;
@@ -1102,7 +1265,6 @@ impl Canvas<'_> {
                     tint(colors.1, colors.2, fraction * 2.0 - 1.0)
                 }
             };
-            // The full straight edge has uniform coverage between the corner arcs.
             let inset = if dy <= 0.0 { 0.5 } else { r.max(0.5) };
             let start = ((left + inset).ceil() as u32).clamp(first, last);
             let end = ((right - inset) as u32).clamp(start, last);
@@ -1134,6 +1296,73 @@ impl Canvas<'_> {
         }
     }
 
+    pub(crate) fn lens(
+        &mut self,
+        rect: Rect,
+        lift: f64,
+        draw: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let (edges, [left, top, right, bottom]) = pixel_edges(&self.target, rect);
+        if left >= right || top >= bottom || self.target.opacity <= 0.0 {
+            return Ok(());
+        }
+        let clip = self.target.clip;
+        let snapshot = |image: &RgbaImage| {
+            image::imageops::crop_imm(image, left, top, right - left, bottom - top).to_image()
+        };
+        let behind = snapshot(self.target.image);
+        self.target.clip.left = left;
+        self.target.clip.right = right;
+        self.target.clip.top = top;
+        self.target.clip.bottom = bottom;
+        let result = draw(self);
+        self.target.clip = clip;
+        result?;
+        let lift = lift.clamp(0.0, 1.0);
+        let face = (lift > 0.0).then(|| snapshot(self.target.image));
+        let radius = rect[3].min(rect[2]) * self.target.scale * 0.5;
+        let axis_start = edges[0] + radius;
+        let axis_end = (edges[2] - radius).max(axis_start);
+        let cy = (edges[1] + edges[3]) * 0.5;
+        for y in top..bottom {
+            for x in left..right {
+                let px = f64::from(x) + 0.5;
+                let py = f64::from(y) + 0.5;
+                let distance = rounded_sdf((px, py), edges, radius);
+                let coverage = (0.5 - distance).clamp(0.0, 1.0);
+                if coverage >= 1.0 && face.is_none() {
+                    continue;
+                }
+                let pixel = self.target.image.get_pixel_mut(x, y);
+                if let Some(layer) = &face
+                    && coverage > 0.0
+                    && distance > -radius * 0.55
+                {
+                    let edge = (1.0 + distance / (radius * 0.55)).clamp(0.0, 1.0);
+                    let bend = lift * 0.24 * edge * edge * (3.0 - 2.0 * edge);
+                    let dx = (px.clamp(axis_start, axis_end) - px) * bend;
+                    let dy = (cy - py) * bend;
+                    let u = (px - f64::from(left) + dx) / f64::from(layer.width());
+                    let v = (py - f64::from(top) + dy) / f64::from(layer.height());
+                    let ([r, g, b], alpha) =
+                        crate::shell_icon_cache::sample_rgba_bilinear(layer, u, v);
+                    *pixel = image::Rgba([r, g, b, byte(alpha * 255.0)]);
+                }
+                if coverage < 1.0 {
+                    let old = behind.get_pixel(x - left, y - top);
+                    for channel in 0..4 {
+                        pixel[channel] = byte(
+                            f64::from(old[channel]) * (1.0 - coverage)
+                                + f64::from(pixel[channel]) * coverage,
+                        );
+                    }
+                }
+            }
+        }
+        self.glass_outline(rect, rect[3] * 0.5, [80; 3]);
+        Ok(())
+    }
+
     pub fn glass_pill(&mut self, rect: Rect, radius: f64, (base, rim_opacity): (Color, f64)) {
         let target = &mut self.target;
         let (edges, [first, y0, last, y1]) = pixel_edges(target, rect);
@@ -1152,7 +1381,6 @@ impl Canvas<'_> {
             self.fill(rect, radius, color);
             return;
         }
-        // Recover an overlay from the control's appearance on the default black shell.
         let peak = color[0].max(color[1]).max(color[2]);
         if peak == 0 {
             return;
@@ -1167,7 +1395,6 @@ impl Canvas<'_> {
 
     pub fn neutral_fill(&mut self, rect: Rect, radius: f64, (gray, glass): (u8, bool)) {
         if glass {
-            // Match the original gray on black while letting the backdrop show through.
             let saved = self.target.opacity;
             self.target.opacity *= f64::from(gray) / 255.0;
             self.fill(rect, radius, WHITE);
@@ -1187,21 +1414,31 @@ impl Canvas<'_> {
         if border[0] == border[1] && border[1] == border[2] {
             self.glass_box(rect, radius, (0.0, f64::from(border[0]) / 255.0));
         } else {
-            // Preserve the timer's edit and error accents without filling the field.
             self.rounded_ring(rect, radius, (1.0, border));
         }
     }
 
     pub fn glass_box(&mut self, rect: Rect, radius: f64, (shade_alpha, rim_alpha): (f64, f64)) {
+        self.glass_box_rows(rect, radius, rim_alpha, |_| shade_alpha);
+    }
+
+    pub fn glass_box_rows(
+        &mut self,
+        rect: Rect,
+        radius: f64,
+        rim_alpha: f64,
+        shade_at: impl Fn(f64) -> f64,
+    ) {
         let target = &mut self.target;
         let (edges, [first, y0, last, y1]) = pixel_edges(target, rect);
         if first >= last || y0 >= y1 || target.opacity <= 0.0 || rect[2] <= 0.0 || rect[3] <= 0.0 {
             return;
         }
         let r = target.scale * radius.min(rect[2] * 0.5).min(rect[3] * 0.5);
-        let shade = (shade_alpha * target.opacity).clamp(0.0, 1.0);
         let rim = (rim_alpha * target.opacity).clamp(0.0, 1.0);
         for row in y0..y1 {
+            let y = (f64::from(row) + 0.5) / target.scale - target.origin.1;
+            let shade = (shade_at(y) * target.opacity).clamp(0.0, 1.0);
             paint_glass_box_row(target, row, (edges, [first, last], r), (shade, rim));
         }
     }
@@ -1803,6 +2040,9 @@ fn blend_rgb_q16(pixel: &mut [u8; 4], ink: Color, weight: u32) {
     pixel[0] = (rb >> 16) as u8;
     pixel[1] = ((u32::from(pixel[1]) * inv + u32::from(ink[1]) * w + 32_768) >> 16) as u8;
     pixel[2] = (rb >> 48) as u8;
+    if pixel[3] != 255 && GLASS_OVERLAY.get() {
+        pixel[3] = ((u32::from(pixel[3]) * inv + 255 * w + 32_768) >> 16) as u8;
+    }
 }
 
 #[inline]
@@ -1909,6 +2149,7 @@ fn blend_faded_pixel(
 fn blit_int_row(line: &mut [[u8; 4]], mask: &[u8], (col_start, op_q24, ink): (usize, u64, Color)) {
     let scale_q24 = op_q24 as u32;
     let full_opaque = scale_q24 == 65_793;
+    let overlay = GLASS_OVERLAY.get();
     let rb_ink = u64::from(ink[0]) | (u64::from(ink[2]) << 32);
     let g_ink = u32::from(ink[1]);
     for (dst, &cov) in line.iter_mut().zip(&mask[col_start..]) {
@@ -1919,6 +2160,9 @@ fn blit_int_row(line: &mut [[u8; 4]], mask: &[u8], (col_start, op_q24, ink): (us
             dst[0] = ink[0];
             dst[1] = ink[1];
             dst[2] = ink[2];
+            if overlay {
+                dst[3] = 255;
+            }
             continue;
         }
         let w = ((u32::from(cov) * scale_q24 + 128) >> 8).min(65_536);
@@ -1928,6 +2172,9 @@ fn blit_int_row(line: &mut [[u8; 4]], mask: &[u8], (col_start, op_q24, ink): (us
         dst[0] = (rb >> 16) as u8;
         dst[1] = ((u32::from(dst[1]) * inv + g_ink * w + 32_768) >> 16) as u8;
         dst[2] = (rb >> 48) as u8;
+        if overlay {
+            dst[3] = ((u32::from(dst[3]) * inv + 255 * w + 32_768) >> 16) as u8;
+        }
     }
 }
 
@@ -2254,6 +2501,16 @@ impl Target<'_> {
         let offset = row as usize * self.image.width() as usize;
         let (pixels, _) = self.image.as_mut().as_chunks_mut::<4>();
         let line = &mut pixels[offset + span.start as usize..offset + span.end as usize];
+        if GLASS_OVERLAY.get() {
+            if weight >= 1.0 {
+                line.fill([color[0], color[1], color[2], 255]);
+            } else {
+                for pixel in line {
+                    blend_pixel_unchecked(pixel, color, weight);
+                }
+            }
+            return;
+        }
         if weight >= 1.0 {
             for pixel in line {
                 pixel[0] = color[0];
@@ -2424,6 +2681,7 @@ impl Target<'_> {
                 let base = f64::from(pixel[channel]);
                 pixel[channel] = byte(base + (f64::from(value) - base) * coverage * self.opacity);
             }
+            overlay_coverage(&mut pixel.0, coverage * self.opacity);
         }
     }
 }
@@ -2445,24 +2703,17 @@ const fn u32_f32(value: u32) -> f32 {
     value as f32
 }
 
-/// Lightweight physical coordinate transform extracted from [`Target`] for GPU UI batch recording.
 #[derive(Clone, Copy)]
 #[allow(
     dead_code,
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 pub struct BatchTransform {
-    /// Physical clip rectangle in target pixels.
     pub clip: Clip,
-    /// Surface width clamp in physical pixels.
     pub surface_width: u32,
-    /// Surface height clamp in physical pixels.
     pub surface_height: u32,
-    /// Logical origin offset in DIPs.
     pub origin: (f64, f64),
-    /// DPI scale factor (`dpi / 96.0`).
     pub scale: f64,
-    /// Group opacity multiplier (`0.0..=1.0`).
     pub opacity: f64,
 }
 
@@ -2471,7 +2722,6 @@ pub struct BatchTransform {
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 impl BatchTransform {
-    /// Projects a DIP `[x, y, width, height]` rectangle into physical `[left, top, right, bottom]`.
     #[must_use]
     pub fn pixel_rect(&self, [x, y, width, height]: Rect) -> [f32; 4] {
         let left = (x + self.origin.0) * self.scale;
@@ -2484,7 +2734,6 @@ impl BatchTransform {
         ]
     }
 
-    /// Returns the active clip intersected with the target surface bounds in physical pixels.
     #[must_use]
     pub fn pixel_clip(&self) -> [f32; 4] {
         [
@@ -2495,7 +2744,6 @@ impl BatchTransform {
         ]
     }
 
-    /// Records a solid rounded rectangle into `batch`.
     pub fn record_fill(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2510,7 +2758,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a 3-stop vertical gradient rounded rectangle into `batch`.
     pub fn record_gradient(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2529,7 +2776,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a curved liquid-glass pill into `batch`.
     pub fn record_glass_pill(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2548,7 +2794,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a translucent glass box into `batch`.
     pub fn record_glass_box(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2567,7 +2812,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records an analytical rounded-rectangle ring outline into `batch`.
     pub fn record_rounded_ring(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2586,7 +2830,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a smooth radial glow / soft shadow into `batch`.
     pub fn record_radial_glow(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2604,7 +2847,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records an atlas-backed textured quad (icon or glyph) into `batch`.
     pub fn record_textured_quad(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2618,7 +2860,6 @@ impl BatchTransform {
         )
     }
 
-    /// Records a horizontal-strip icon cell (`index` of `atlas_cols`) into `batch`.
     pub fn record_icon_quad(
         &self,
         batch: &mut UiBatchBuilder,
@@ -2642,7 +2883,6 @@ impl BatchTransform {
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 impl Target<'_> {
-    /// Extracts the current physical coordinate transform for GPU batch recording.
     #[must_use]
     pub fn batch_transform(&self) -> BatchTransform {
         BatchTransform {
@@ -2656,16 +2896,12 @@ impl Target<'_> {
     }
 }
 
-/// Additive GPU batch recorder attached to a [`Canvas`], leaving [`Canvas`] and [`Target`]
-/// struct layouts and CPU rasterization untouched.
 #[allow(
     dead_code,
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 pub struct BatchedCanvas<'a, 'b> {
-    /// Borrowed parent canvas providing transform state (and optional CPU fallback).
     pub canvas: &'a mut Canvas<'b>,
-    /// Reusable per-frame GPU batch builder collecting instanced primitives.
     pub batch: &'a mut UiBatchBuilder,
     mirror_cpu: bool,
 }
@@ -2675,7 +2911,6 @@ pub struct BatchedCanvas<'a, 'b> {
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 impl<'a> Canvas<'a> {
-    /// Attaches a [`UiBatchBuilder`] to record GPU SDF/atlas primitives without CPU rasterization.
     pub fn with_batch<'b>(&'b mut self, batch: &'b mut UiBatchBuilder) -> BatchedCanvas<'b, 'a> {
         BatchedCanvas {
             canvas: self,
@@ -2684,7 +2919,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Attaches a [`UiBatchBuilder`] that records GPU primitives while mirroring exact CPU output.
     pub fn with_batch_and_cpu<'b>(
         &'b mut self,
         batch: &'b mut UiBatchBuilder,
@@ -2702,7 +2936,6 @@ impl<'a> Canvas<'a> {
     reason = "Additive GPU batching surface for render.rs callers and GPU pipeline tests"
 )]
 impl BatchedCanvas<'_, '_> {
-    /// Records (and optionally CPU-mirrors) a solid rounded rectangle.
     pub fn fill(&mut self, rect: Rect, radius: f64, color: Color) {
         self.canvas
             .target
@@ -2713,7 +2946,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a 3-stop vertical gradient rounded rectangle.
     pub fn gradient(&mut self, rect: Rect, radius: f64, colors: (Color, Color, Color)) {
         self.canvas
             .target
@@ -2724,7 +2956,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a curved liquid-glass pill.
     pub fn glass_pill(&mut self, rect: Rect, radius: f64, style: (Color, f64)) {
         self.canvas
             .target
@@ -2735,7 +2966,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a translucent glass box.
     pub fn glass_box(&mut self, rect: Rect, radius: f64, alpha: (f64, f64)) {
         self.canvas
             .target
@@ -2746,7 +2976,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a rounded ring outline.
     pub fn rounded_ring(&mut self, rect: Rect, radius: f64, style: (f64, Color)) {
         self.canvas
             .target
@@ -2757,7 +2986,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records (and optionally CPU-mirrors) a radial shadow / ambient glow.
     pub fn radial_glow(&mut self, center: (f64, f64), radius: f64, color: Color) {
         self.canvas.target.batch_transform().record_radial_glow(
             self.batch,
@@ -2769,7 +2997,6 @@ impl BatchedCanvas<'_, '_> {
         }
     }
 
-    /// Records an atlas-backed textured quad (glyph or premultiplied sprite).
     pub fn textured_quad(
         &mut self,
         rect: Rect,
@@ -2783,7 +3010,6 @@ impl BatchedCanvas<'_, '_> {
         )
     }
 
-    /// Records an icon atlas cell quad.
     pub fn icon_quad(
         &mut self,
         atlas: (u32, u32, u32),
@@ -2797,19 +3023,16 @@ impl BatchedCanvas<'_, '_> {
         )
     }
 
-    /// Returns recorded draw-call and instance statistics for the current frame.
     #[must_use]
     pub fn stats(&self) -> UiBatchStats {
         self.batch.stats()
     }
 
-    /// Returns the number of instanced GPU draw calls currently queued.
     #[must_use]
     pub fn draw_calls(&self) -> usize {
         self.batch.draw_call_count()
     }
 
-    /// Returns the number of visible primitives currently queued.
     #[must_use]
     pub fn instance_count(&self) -> usize {
         self.batch.instance_count()

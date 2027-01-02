@@ -854,6 +854,14 @@ fn lock_sibling_directml(dll_path: &Path) -> Option<SiblingDml> {
 }
 
 #[cfg(windows)]
+pub(crate) fn check_staged_onnx(path: &Path) -> Result<(), VnCoreError> {
+    let (handle, _) = try_load_ort_dll(path)
+        .ok_or_else(|| ort_fail("staged ONNX Runtime could not be loaded"))?;
+    free_library_handle(handle);
+    Ok(())
+}
+
+#[cfg(windows)]
 fn try_load_ort_dll(dll_path: &Path) -> Option<(usize, OrtVtable)> {
     let mut ort_lock = open_locked_non_reparse_dll(dll_path).ok()?;
     if !verify_ort_or_microsoft_signature(&mut ort_lock, dll_path, "onnxruntime.dll") {

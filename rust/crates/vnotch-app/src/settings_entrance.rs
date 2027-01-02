@@ -280,11 +280,13 @@ mod tests {
     }
 }
 
-const INSET: f64 = 18.0;
+pub(crate) const INSET: f64 = 18.0;
 const CENTER: f64 = SettingsView::WIDTH / 2.0;
+const HEADER_DELAY_MS: f64 = 180.0;
 const EXPAND_MS: f64 = 640.0;
 const FOOTER_END_MS: f64 = 800.0;
-const CLOSE_MS: f64 = 520.0;
+pub(crate) const MORPH_MS: f64 = FOOTER_END_MS;
+pub(crate) const CLOSE_MS: f64 = 520.0;
 const EXIT_ITEM_MS: f64 = 380.0;
 const EXIT_BANNER_MS: f64 = 220.0;
 const EXIT_SLIDE_Y: f64 = -8.0;
@@ -333,8 +335,33 @@ impl Slide {
     }
 }
 
+fn panel_layers(ms: f64) -> [Slide; 3] {
+    [
+        Slide::item(ms - HEADER_DELAY_MS),
+        Slide::item(ms - 260.0),
+        Slide::item(ms - 300.0),
+    ]
+}
+
+fn closing_layers([header, card, footer]: [Slide; 3], ms: f64) -> [Slide; 3] {
+    [
+        Slide::exit(header, ms),
+        Slide::exit(card, ms - 60.0),
+        Slide::exit(footer, ms - 160.0),
+    ]
+}
+
+fn expansion(ms: f64) -> f64 {
+    exponential(progress(ms, EXPAND_MS), 7.0)
+}
+
+pub(crate) fn contraction(ms: f64) -> f64 {
+    ease_in_exp(progress(ms, CLOSE_MS), 7.0)
+}
+
 #[derive(Clone, Copy)]
 struct Pose {
+    radius: f64,
     sx: f64,
     sy: f64,
     dx: f64,
@@ -347,6 +374,7 @@ struct Pose {
 
 impl Pose {
     const REST: Self = Self {
+        radius: 24.0,
         sx: 1.0,
         sy: 1.0,
         dx: 0.0,
@@ -358,25 +386,28 @@ impl Pose {
     };
 
     fn new([x, y, width, height]: Rect, ms: f64) -> Self {
-        let t = exponential(progress(ms, EXPAND_MS), 7.0);
+        let t = expansion(ms);
+        let (tx, ty) = crate::motion::liquid_progress(t);
+        let [header, card, footer] = panel_layers(ms);
         let offset = |v: f64| mix(v.clamp(-INSET, INSET), 0.0, t);
         Self {
+            radius: mix((height * 0.5).min(24.0), 24.0, t),
             sx: mix(
                 (width / (SettingsView::WIDTH - 2.0 * INSET)).max(0.02),
                 1.0,
-                t,
+                tx,
             ),
             sy: mix(
                 (height / (SettingsView::HEIGHT - 2.0 * INSET)).max(0.02),
                 1.0,
-                t,
+                ty,
             ),
             dx: if x.abs() < 0.5 { 0.0 } else { offset(x) },
             dy: offset(y),
-            header: Slide::item(ms - 180.0),
+            header,
             nav: Slide::item(ms - 220.0),
-            card: Slide::item(ms - 260.0),
-            footer: Slide::item(ms - 300.0),
+            card,
+            footer,
         }
     }
 
@@ -470,7 +501,6 @@ struct ExitPose {
     banner: Slide,
     win_dx: f64,
     win_dy: f64,
-    corner_radius: f64,
 }
 
 pub(super) struct Exit {
@@ -505,7 +535,10 @@ impl Exit {
 
     fn pose(&self) -> ExitPose {
         let ms = self.elapsed;
-        let t = ease_in_exp(progress(ms, CLOSE_MS), 7.0);
+        let t = contraction(ms);
+        let (tx, ty) = crate::motion::liquid_progress(t);
+        let [header, card, footer] =
+            closing_layers([self.start.header, self.start.card, self.start.footer], ms);
         let end_scale_x = (self.notch[2] / (SettingsView::WIDTH - 2.0 * INSET)).max(0.02);
         let end_scale_y = (self.notch[3] / (SettingsView::HEIGHT - 2.0 * INSET)).max(0.02);
         let reset = |v: f64| if v.abs() >= 0.5 { mix(v, 0.0, t) } else { 0.0 };
@@ -517,19 +550,19 @@ impl Exit {
         let r_t = ease_in_exp(progress(ms, CLOSE_MS), 6.0);
         ExitPose {
             shell: Pose {
-                sx: mix(self.start.sx.max(0.02), end_scale_x, t),
-                sy: mix(self.start.sy.max(0.02), end_scale_y, t),
+                radius: mix(self.start.radius, self.notch_radius.max(12.0), r_t),
+                sx: mix(self.start.sx.max(0.02), end_scale_x, tx),
+                sy: mix(self.start.sy.max(0.02), end_scale_y, ty),
                 dx: reset(self.start.dx),
                 dy: reset(self.start.dy),
-                header: Slide::exit(self.start.header, ms),
+                header,
                 nav: Slide::exit(self.start.nav, ms - 120.0),
-                card: Slide::exit(self.start.card, ms - 60.0),
-                footer: Slide::exit(self.start.footer, ms - 160.0),
+                card,
+                footer,
             },
             banner: Slide::exit_opacity(self.start_banner, ms - 40.0),
             win_dx: mix(0.0, end_win_x, t),
             win_dy: mix(0.0, self.notch[1] - INSET, t),
-            corner_radius: mix(24.0, self.notch_radius.max(12.0), r_t),
         }
     }
 }
@@ -537,6 +570,7 @@ impl Exit {
 impl SettingsView {
     /// The offsets refer to the notch centre and top in dialog DIPs.
     pub fn open_from(&mut self, notch: Rect) -> Result<()> {
+        let notch = self.notch_for_shell(notch);
         self.exit = None;
         self.enable_animated_sections();
         if self.reduced_motion {
@@ -549,7 +583,16 @@ impl SettingsView {
         Ok(())
     }
 
+    fn notch_for_shell(&self, mut notch: Rect) -> Rect {
+        if self.personalization.is_some() {
+            notch[2] *= (Self::WIDTH - 2.0 * INSET) / (Self::PANEL_WIDTH - 2.0 * INSET);
+            notch[3] *= (Self::HEIGHT - 2.0 * INSET) / (Self::PANEL_HEIGHT - 2.0 * INSET);
+        }
+        notch
+    }
+
     pub fn close_to(&mut self, notch: Rect, notch_radius: f64) {
+        let notch = self.notch_for_shell(notch);
         let start = self
             .entrance
             .take()
@@ -615,7 +658,7 @@ impl SettingsView {
 
     #[cfg(test)]
     pub fn exit_corner_radius(&self) -> Option<f64> {
-        self.exit.as_ref().map(|exit| exit.pose().corner_radius)
+        self.exit.as_ref().map(|exit| exit.pose().shell.radius)
     }
 
     #[cfg(test)]
@@ -716,8 +759,15 @@ impl SettingsView {
         };
         entry.elapsed += seconds * 1000.0;
         let reached_shell = entry.elapsed >= EXPAND_MS;
-        if entry.done() {
+        if entry.done() || (self.personalization.is_some() && entry.elapsed >= FOOTER_END_MS) {
             self.entrance = None;
+        }
+        if self.personalization.is_some() {
+            if reached_shell {
+                self.frame_flags.set(super::FrameFlags::ENTERED, true);
+                self.advance_shadow(seconds, editor.data.enable_shadow);
+            }
+            return self.draw(editor);
         }
         let turning = self.turning_page();
         if turning {
@@ -773,7 +823,14 @@ impl SettingsView {
             entry.frame = RgbaImage::new(w, h);
         }
         let mut painter = Painter::new(&mut entry.frame, &self.image, self.scale, pose);
-        painter.paint(&self.background, entry.elapsed);
+        if self.personalization.is_some() {
+            painter.paint_personalization(&self.background, entry.elapsed);
+        } else {
+            painter.paint(&self.background, entry.elapsed);
+        }
+        if entry.elapsed < EXPAND_MS {
+            painter.mask_corners(pose.radius);
+        }
     }
 
     pub(crate) fn compose_exit(&mut self) {
@@ -790,9 +847,14 @@ impl SettingsView {
         }
         let pose = exit.pose();
         let mut painter = Painter::new(&mut exit.frame, &self.image, self.scale, pose.shell);
+        if self.personalization.is_some() {
+            painter.paint_personalization(&self.background, 0.0);
+            painter.mask_corners(pose.shell.radius);
+            return;
+        }
         painter.paint_exit(
             &self.background,
-            (pose.banner, pose.corner_radius),
+            (pose.banner, pose.shell.radius),
             exit.regions,
         );
     }
@@ -841,12 +903,20 @@ struct Painter<'a> {
     src: &'a [Pixel],
     dst: &'a mut [Pixel],
     columns: Vec<Sample>,
+    center: f64,
+    panel_height: f64,
 }
 
 impl<'a> Painter<'a> {
     fn new(target: &'a mut RgbaImage, image: &'a RgbaImage, scale: f64, pose: Pose) -> Self {
         let (width, height) = image.dimensions();
-        let origin = (CENTER * (1.0 - pose.sx) + pose.dx) * scale;
+        let (center, panel_height) =
+            if width == round_to_i32_ties_even(SettingsView::PANEL_WIDTH * scale).unsigned_abs() {
+                (SettingsView::PANEL_WIDTH / 2.0, SettingsView::PANEL_HEIGHT)
+            } else {
+                (CENTER, SettingsView::HEIGHT)
+            };
+        let origin = (center * (1.0 - pose.sx) + pose.dx) * scale;
         let columns = (0..width)
             .map(|x| Sample::new((f64::from(x) + 0.5 - origin) / pose.sx - 0.5, width))
             .collect();
@@ -858,7 +928,29 @@ impl<'a> Painter<'a> {
             src: image.as_raw().as_chunks::<4>().0,
             dst: target.as_mut().as_chunks_mut::<4>().0,
             columns,
+            center,
+            panel_height,
         }
+    }
+
+    fn paint_personalization(&mut self, background: &RgbaImage, ms: f64) {
+        let right = SettingsView::PANEL_WIDTH - INSET;
+        let bottom = SettingsView::PANEL_HEIGHT - INSET;
+        let footer = SettingsView::PANEL_HEIGHT - 87.0;
+        let base = background.as_raw().as_chunks::<4>().0;
+        if ms < EXPAND_MS {
+            self.dst.fill([0; 4]);
+            self.layer(base, [INSET, INSET, right, bottom], Slide::REST);
+        } else {
+            self.dst.copy_from_slice(base);
+        }
+        self.layer(self.src, [25.0, 30.0, right - 7.0, 92.0], self.pose.header);
+        self.layer(self.src, [25.0, 100.0, right - 7.0, footer], self.pose.card);
+        self.layer(
+            self.src,
+            [19.0, footer, right - 1.0, bottom - 10.0],
+            self.pose.footer,
+        );
     }
 
     fn paint(&mut self, background: &RgbaImage, ms: f64) {
@@ -921,13 +1013,13 @@ impl<'a> Painter<'a> {
             }
         }
         self.layer(self.src, [25.0, 30.0, 850.0, 91.0], pose.header);
-        self.mask_exit_corners(corner_radius);
+        self.mask_corners(corner_radius);
     }
 
-    fn mask_exit_corners(&mut self, radius: f64) {
+    fn mask_corners(&mut self, radius: f64) {
         let (w, h) = (
-            (862.0 - INSET) * self.pose.sx,
-            (692.4 - INSET) * self.pose.sy,
+            (self.center - INSET) * 2.0 * self.pose.sx,
+            (self.panel_height - 2.0 * INSET) * self.pose.sy,
         );
         let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
         if (self.pose.sx - 1.0).abs() <= 1e-6
@@ -936,7 +1028,7 @@ impl<'a> Painter<'a> {
         {
             return;
         }
-        let (cx, cy) = (CENTER + self.pose.dx, INSET + self.pose.dy + h * 0.5);
+        let (cx, cy) = (self.center + self.pose.dx, INSET + self.pose.dy + h * 0.5);
         let (ix, iy, s) = (w * 0.5 - r, h * 0.5 - r, self.scale);
         let clamp = |v: f64, limit: u32| {
             round_to_i32_ties_even(v * s)
@@ -973,7 +1065,7 @@ impl<'a> Painter<'a> {
         let scale = self.scale;
         let pose = self.pose;
         let x = |u: f64| {
-            round_to_i32_ties_even((CENTER + pose.dx + (u - CENTER) * pose.sx) * scale)
+            round_to_i32_ties_even((self.center + pose.dx + (u - self.center) * pose.sx) * scale)
                 .max(0)
                 .unsigned_abs()
                 .min(self.width) as usize

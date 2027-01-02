@@ -301,11 +301,15 @@ impl Motion {
             Phase::Exit => 1. - (1. - progress(t, close)).powi(3),
             _ => eased,
         };
+        let bounds = |pose: Pose, radius| (pose.width, pose.height, radius);
+        let shape =
+            |a, b| crate::motion::liquid_bounds(bounds(start_pose, a), bounds(end_pose, b), eased);
+        let (width, height, radius) = shape(start_pose.radius, end_pose.radius);
         Pose {
-            width: mix(start_pose.width, end_pose.width, eased),
-            height: mix(start_pose.height, end_pose.height, eased),
-            radius: mix(start_pose.radius, end_pose.radius, eased),
-            top_radius: mix(start_pose.top_radius, end_pose.top_radius, eased),
+            width,
+            height,
+            radius,
+            top_radius: shape(start_pose.top_radius, end_pose.top_radius).2,
             x: mix(start_pose.x, end_pose.x, eased),
             y: mix(start_pose.y, end_pose.y, eased),
             opacity: mix(start_pose.opacity, end_pose.opacity, eased),
@@ -451,6 +455,7 @@ impl Scalar {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Glide {
     pub y: Scalar,
+    trailing_y: Scalar,
     pub height: Scalar,
     pub alpha: Scalar,
     pub pressed: Scalar,
@@ -459,6 +464,7 @@ impl Glide {
     pub fn snap_to(&mut self, rect: Option<(f64, f64)>) {
         if let Some((y, height)) = rect {
             self.y.snap(y);
+            self.trailing_y.snap(y);
             self.height.snap(height);
             self.alpha.snap(1.);
         } else {
@@ -467,22 +473,43 @@ impl Glide {
         self.pressed.snap(0.);
     }
     pub fn track(&mut self, rect: Option<(f64, f64)>, now: f64, reduced: bool) {
-        if let Some((y, height)) = rect {
-            let visible = self.alpha.value(now) > 0.01;
-            let move_ms = if reduced || !visible { 0. } else { 145. };
-            self.y.set(y, now, move_ms);
-            self.height.set(height, now, move_ms);
-            self.alpha.set(1., now, if reduced { 0. } else { 100. });
-        } else {
-            self.alpha.set(0., now, if reduced { 0. } else { 160. });
-            self.pressed.set(0., now, if reduced { 0. } else { 120. });
+        if reduced {
+            self.snap_to(rect);
+            return;
         }
+        if let Some((y, height)) = rect {
+            if self.alpha.value(now) > 0.01 {
+                self.y.set(y, now, 145.);
+                self.trailing_y.set_quad(y, now, 145.);
+                self.height.set(height, now, 145.);
+            } else {
+                self.y.snap(y);
+                self.trailing_y.snap(y);
+                self.height.snap(height);
+            }
+            self.alpha.set(1., now, 100.);
+        } else {
+            self.alpha.set(0., now, 160.);
+            self.pressed.set(0., now, 120.);
+        }
+    }
+    pub fn span(&self, now: f64, radius: f64) -> (f64, f64, f64) {
+        let y = self.y.value(now);
+        let height = self.height.value(now);
+        let lag = self.trailing_y.value_quad(now) - y;
+        let stretch = crate::motion::rubber_band(lag, height.max(1.) * 0.25);
+        (
+            y + stretch.min(0.),
+            height + stretch.abs(),
+            radius + 0.25 * stretch.abs(),
+        )
     }
     pub fn press(&mut self, down: bool, now: f64, duration: f64) {
         self.pressed.set(if down { 1. } else { 0. }, now, duration);
     }
     pub fn moving(&self, now: f64) -> bool {
         self.y.moving(now)
+            || self.trailing_y.moving(now)
             || self.height.moving(now)
             || self.alpha.moving(now)
             || self.pressed.moving(now)
@@ -495,6 +522,7 @@ impl Glide {
 #[derive(Clone, Copy, Debug)]
 struct ButtonState {
     id: usize,
+    spring: crate::motion::ButtonSpring,
     hover: Scalar,
     press: Scalar,
 }
@@ -516,6 +544,7 @@ impl ButtonPool {
             if !self.items.iter().any(|item| item.id == id) {
                 let mut state = ButtonState {
                     id,
+                    spring: crate::motion::ButtonSpring::default(),
                     hover: Scalar::default(),
                     press: Scalar::default(),
                 };
@@ -540,9 +569,23 @@ impl ButtonPool {
         } else {
             160.
         };
+        item.spring.set(th > 0., tp > 0., (now, reduced));
         item.hover.set(th, now, h_ms);
         item.press.set(tp, now, if reduced { 0. } else { 120. });
     }
+    pub fn drag(&mut self, point: (f64, f64)) {
+        for item in &mut self.items {
+            item.spring.drag(point);
+        }
+    }
+
+    pub fn transform(&self, id: usize, now: f64) -> crate::motion::ButtonTransform {
+        self.items
+            .iter()
+            .find(|item| item.id == id)
+            .map_or_else(Default::default, |item| item.spring.transform(now, 0.955))
+    }
+
     pub fn sample(&self, id: usize, now: f64) -> (f64, f64) {
         self.items
             .iter()
@@ -550,13 +593,14 @@ impl ButtonPool {
             .map_or((0., 0.), |s| (s.hover.value(now), s.press.value(now)))
     }
     pub fn moving(&self, now: f64) -> bool {
-        self.items
-            .iter()
-            .any(|item| item.hover.moving(now) || item.press.moving(now))
+        self.items.iter().any(|item| {
+            item.spring.animating(now) || item.hover.moving(now) || item.press.moving(now)
+        })
     }
     pub fn prune(&mut self, now: f64) {
         self.items.retain(|item| {
-            item.hover.moving(now)
+            item.spring.animating(now)
+                || item.hover.moving(now)
                 || item.press.moving(now)
                 || item.hover.target() > 0.
                 || item.press.target() > 0.
@@ -568,6 +612,7 @@ impl ButtonPool {
 pub struct NavAnim {
     pub hover: Scalar,
     pub press: Scalar,
+    pub spring: crate::motion::ButtonSpring,
     pub mark_w: Scalar,
     pub mark_a: Scalar,
 }
@@ -576,6 +621,7 @@ impl Default for NavAnim {
         Self {
             hover: Scalar::new(0.),
             press: Scalar::new(0.),
+            spring: crate::motion::ButtonSpring::default(),
             mark_w: Scalar::new(4.),
             mark_a: Scalar::new(0.2),
         }
@@ -601,12 +647,14 @@ impl NavAnim {
         };
         self.hover.set_quad(if hover { 1. } else { 0. }, now, ms);
         self.press.set_quad(if pressed { 1. } else { 0. }, now, ms);
+        self.spring.set(hover, pressed, (now, ms <= 0.));
         self.mark_w.set_quad(mark_w, now, ms);
         self.mark_a.set_quad(mark_a, now, ms);
     }
     pub fn moving(&self, now: f64) -> bool {
         self.hover.moving(now)
             || self.press.moving(now)
+            || self.spring.animating(now)
             || self.mark_w.moving(now)
             || self.mark_a.moving(now)
     }
@@ -616,7 +664,7 @@ impl NavAnim {
 pub struct ChipAnim {
     pub hover: Scalar,
     pub press: Scalar,
-    pub scale: Scalar,
+    pub spring: crate::motion::ButtonSpring,
     pub lift: Scalar,
 }
 impl Default for ChipAnim {
@@ -624,7 +672,7 @@ impl Default for ChipAnim {
         Self {
             hover: Scalar::new(0.),
             press: Scalar::new(0.),
-            scale: Scalar::new(1.),
+            spring: crate::motion::ButtonSpring::default(),
             lift: Scalar::new(0.),
         }
     }
@@ -632,15 +680,7 @@ impl Default for ChipAnim {
 impl ChipAnim {
     pub fn update(&mut self, (hover, pressed): (bool, bool), now: f64, reduced: bool) {
         let ms = if reduced { 0. } else { 180. };
-        let scale = if reduced {
-            1.
-        } else if pressed {
-            0.985
-        } else if hover {
-            1.015
-        } else {
-            1.
-        };
+        self.spring.set(hover, pressed, (now, reduced));
         let lift = if !reduced && hover && !pressed {
             -2.
         } else {
@@ -649,13 +689,12 @@ impl ChipAnim {
         self.hover
             .set(if hover && !pressed { 1. } else { 0. }, now, ms);
         self.press.set(if pressed { 1. } else { 0. }, now, ms);
-        self.scale.set(scale, now, ms);
         self.lift.set(lift, now, ms);
     }
     pub fn moving(&self, now: f64) -> bool {
         self.hover.moving(now)
             || self.press.moving(now)
-            || self.scale.moving(now)
+            || self.spring.animating(now)
             || self.lift.moving(now)
     }
 }
@@ -664,36 +703,27 @@ impl ChipAnim {
 pub struct StopAnim {
     pub hover: Scalar,
     pub press: Scalar,
-    pub scale: Scalar,
+    pub spring: crate::motion::ButtonSpring,
 }
 impl Default for StopAnim {
     fn default() -> Self {
         Self {
             hover: Scalar::new(0.),
             press: Scalar::new(0.),
-            scale: Scalar::new(1.),
+            spring: crate::motion::ButtonSpring::default(),
         }
     }
 }
 impl StopAnim {
     pub fn update(&mut self, (hover, pressed): (bool, bool), now: f64, reduced: bool) {
         let ms = if reduced { 0. } else { 160. };
-        let scale = if reduced {
-            1.
-        } else if pressed {
-            0.97
-        } else if hover {
-            1.03
-        } else {
-            1.
-        };
+        self.spring.set(hover, pressed, (now, reduced));
         self.hover
             .set(if hover && !pressed { 1. } else { 0. }, now, ms);
         self.press.set(if pressed { 1. } else { 0. }, now, ms);
-        self.scale.set(scale, now, ms);
     }
     pub fn moving(&self, now: f64) -> bool {
-        self.hover.moving(now) || self.press.moving(now) || self.scale.moving(now)
+        self.hover.moving(now) || self.press.moving(now) || self.spring.animating(now)
     }
 }
 #[cfg(test)]
@@ -704,6 +734,9 @@ mod tests {
         let mut motion = Motion::open(0., 66., None, false);
         motion.resize_content(600., 368., true);
         assert!(motion.moving(620.) && (motion.duration - 310.).abs() < 1e-9);
+        let resizing = motion.sample(650.);
+        assert!(resizing.radius > motion.to.radius);
+        assert_eq!(resizing.top_radius, resizing.radius);
         motion.resize_content(1200., 426., true);
         assert!(motion.moving(1250.) && (motion.duration - 310.).abs() < 1e-9);
         assert_eq!(motion.sample(1510.).height, 426.);
@@ -772,6 +805,19 @@ mod tests {
     }
 
     #[test]
+    fn glide_reversal_keeps_both_edges_continuous_and_reduced_motion_snaps() {
+        let mut glide = Glide::default();
+        glide.snap_to(Some((0., 54.)));
+        glide.track(Some((116., 54.)), 0., false);
+        let before = glide.span(45., 8.);
+        glide.track(Some((0., 54.)), 45., false);
+        assert_eq!(glide.span(45., 8.), before);
+        glide.track(Some((0., 54.)), 55., true);
+        assert_eq!(glide.span(55., 8.), (0., 54., 8.));
+        assert!(!glide.moving(55.));
+    }
+
+    #[test]
     fn scalar_and_glide_progress_smoothly_and_settle_to_idle() {
         let mut glide = Glide::default();
         assert!(!glide.moving(0.) && glide.alpha.value(0.) == 0.);
@@ -781,6 +827,9 @@ mod tests {
         glide.track(Some((116., 54.)), 120., false);
         let mid = glide.y.value(180.);
         assert!(glide.moving(180.) && mid > 0. && mid < 116.);
+        let (top, height, radius) = glide.span(180., 8.);
+        assert!(top < mid && height > 54. && radius > 8.);
+        assert_eq!(glide.span(270., 8.), (116., 54., 8.));
         assert!(!glide.moving(270.) && (glide.y.value(270.) - 116.).abs() < 1e-9);
         glide.track(None, 300., false);
         assert!(glide.moving(380.) && glide.alpha.value(380.) > 0.);
@@ -792,16 +841,19 @@ mod tests {
         let mut nav = NavAnim::default();
         nav.update((false, true, false), 0., 130.);
         assert!(nav.moving(65.) && nav.mark_w.value_quad(65.) > 4.);
-        assert!(!nav.moving(130.) && (nav.mark_w.value_quad(130.) - 14.).abs() < 1e-9);
+        assert!(!nav.moving(170.) && (nav.mark_w.value_quad(130.) - 14.).abs() < 1e-9);
         nav.update((true, false, true), 130., 130.);
-        assert!(!nav.moving(260.) && (nav.mark_w.value_quad(260.) - 8.).abs() < 1e-9);
+        assert!(!nav.moving(350.) && (nav.mark_w.value_quad(260.) - 8.).abs() < 1e-9);
         let mut chip = ChipAnim::default();
         chip.update((true, false), 0., false);
         assert!(chip.moving(90.) && chip.lift.value(90.) < 0.);
-        assert!(!chip.moving(180.) && (chip.scale.value(180.) - 1.015).abs() < 1e-9);
+        assert!(
+            !chip.moving(180.)
+                && (chip.spring.scale_with_lift(180., 0.985, 0.015) - 1.015).abs() < 1e-9
+        );
         let mut stop = StopAnim::default();
         stop.update((true, true), 0., false);
-        assert!(!stop.moving(160.) && (stop.scale.value(160.) - 0.97).abs() < 1e-9);
+        assert!(!stop.moving(220.) && (stop.spring.scale(220., 0.97) - 0.97).abs() < 1e-9);
         let mut pool = ButtonPool::default();
         pool.update((Some(3), None), 0., false);
         assert!(pool.moving(60.) && pool.sample(3, 60.).0 > 0.);
@@ -809,6 +861,14 @@ mod tests {
         assert!(!pool.moving(300.));
         pool.prune(300.);
         assert_eq!(pool.sample(3, 300.), (0., 0.));
+        pool.update((Some(3), Some(3)), 310., false);
+        pool.drag((0., 0.));
+        pool.drag((20., 0.));
+        assert!(pool.transform(3, 400.).offset.0 > 0.);
+        pool.update((None, None), 400., false);
+        assert!(pool.moving(580.));
+        pool.prune(620.);
+        assert_eq!(pool.transform(3, 620.), Default::default());
         assert!(mode_pop(75.) < 0.9 && mode_pop(210.) > 1.1 && mode_pop(380.) == 1.);
     }
 }

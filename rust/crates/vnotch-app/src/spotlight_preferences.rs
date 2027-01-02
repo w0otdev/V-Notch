@@ -3,7 +3,7 @@ use super::{
     Host, Item, Prefs, Result, Surface,
     motion::{Scalar, caret},
     view::{
-        ContextAction, ContextItem, ContextMenu, draw_bitmap_icon, draw_rim, rrect_sdf, scale_rect,
+        ContextAction, ContextItem, ContextMenu, draw_bitmap_icon, draw_rim, rrect_sdf,
         scrollbar_thumb,
     },
     win32::{self, CursorKind},
@@ -106,6 +106,7 @@ fn localized_app_title(item: &Item, loc: &LocaleService) -> String {
 struct PrefMotion {
     hover: Option<usize>,
     pressed: Option<usize>,
+    springs: [crate::motion::ButtonSpring; 4],
     ctrl_hover: [Scalar; 4],
     ctrl_press: [Scalar; 4],
     ctrl_focus: [Scalar; 4],
@@ -119,6 +120,7 @@ impl PrefMotion {
         Self {
             hover: None,
             pressed: None,
+            springs: Default::default(),
             ctrl_hover: [Scalar::new(0.); 4],
             ctrl_press: [Scalar::new(0.); 4],
             ctrl_focus: [
@@ -137,6 +139,7 @@ impl PrefMotion {
         self.hover = target;
         for (i, anim) in self.ctrl_hover.iter_mut().enumerate() {
             let active = target == Some(i);
+            self.springs[i].set(active, self.pressed == Some(i), (now, reduced));
             let dur = match (reduced, active) {
                 (true, _) => 0.,
                 (false, true) => 130.,
@@ -150,6 +153,11 @@ impl PrefMotion {
         let active = self.pressed.filter(|&id| hit == Some(id));
         let dur = if reduced { 0. } else { 110. };
         for (i, anim) in self.ctrl_press.iter_mut().enumerate() {
+            self.springs[i].set(
+                self.hover == Some(i),
+                self.pressed == Some(i),
+                (now, reduced),
+            );
             anim.set(if active == Some(i) { 1. } else { 0. }, now, dur);
         }
     }
@@ -170,7 +178,8 @@ impl PrefMotion {
     }
 
     fn moving(&self, now: f64) -> bool {
-        self.ctrl_hover.iter().any(|s| s.moving(now))
+        self.springs.iter().any(|s| s.animating(now))
+            || self.ctrl_hover.iter().any(|s| s.moving(now))
             || self.ctrl_press.iter().any(|s| s.moving(now))
             || self.ctrl_focus.iter().any(|s| s.moving(now))
             || self.typed_at.is_some_and(|t| now - t < 140.)
@@ -201,6 +210,7 @@ pub struct Dialog {
     started: f64,
     closing: Option<(f64, f64, Option<Change>)>,
     reduced: bool,
+    liquid: bool,
     prefs: Prefs,
     item: Option<Item>,
     focus: usize,
@@ -211,6 +221,7 @@ pub struct Dialog {
     scroll_drag: Option<(f64, usize)>,
     click_streak: (f64, i32, i32, u8),
     context_menu: Option<ContextMenu>,
+    closing_context: Option<(ContextMenu, f64, f64)>,
     motion: PrefMotion,
 }
 
@@ -322,30 +333,32 @@ impl Panel {
         surface: &mut Canvas<'_>,
         icons: &mut Font,
         (hover, press, focus): (f64, f64, f64),
+        transform: crate::motion::ButtonTransform,
     ) -> Result<()> {
         let active = hover.max(press).max(focus);
-        let rect = scale_rect([451., 39., 32., 32.], 1. - 0.06 * press);
+        let rect = transform.rect([451., 39., 32., 32.]);
+        let radius = transform.radius(12.);
         if active > 0.001 {
             let [x, y, w, bh] = rect;
             let old = surface.target.opacity;
             surface.target.opacity = old * active;
-            surface.fill(rect, 12., tint([58; 3], [68; 3], press));
+            surface.fill(rect, radius, tint([58; 3], [68; 3], press));
             surface.fill(
                 [x + 1., y + 1., w - 2., bh - 2.],
-                11.,
+                radius - 1.,
                 tint([29; 3], [38; 3], press),
             );
             surface.target.opacity = old;
-            draw_rim(surface, rect, 12., (WHITE, 0.5 * active));
+            draw_rim(surface, rect, radius, (WHITE, 0.5 * active));
         }
         if focus > 0.001 {
-            draw_rim(surface, rect, 12., ([210; 3], 1.3 * focus));
+            draw_rim(surface, rect, radius, ([210; 3], 1.3 * focus));
         }
         let size = 12. - 0.72 * f32::from(crate::render::byte(press * 100.)) / 100.;
         let ink = tint([184; 3], [234, 236, 239], active);
         surface
             .with_font(icons)
-            .label("\u{e8bb}", (467., 55.), (size, ink))
+            .label("\u{e8bb}", transform.point((467., 55.)), (size, ink))
     }
 
     fn draw_app_card(&mut self, offset: f64, app: &Item) -> Result<()> {
@@ -393,7 +406,12 @@ impl Panel {
             motion.ctrl_press[3].value(now),
             motion.ctrl_focus[3].value(now),
         );
-        Self::draw_close(&mut surface, &mut self.icons, close)?;
+        Self::draw_close(
+            &mut surface,
+            &mut self.icons,
+            close,
+            motion.springs[3].transform(now, 0.94),
+        )?;
         if let Some(app) = item {
             self.draw_app_card(offset, app)?;
         }
@@ -449,7 +467,9 @@ impl Panel {
         let p = motion.ctrl_press[index].value(now);
         let f = motion.ctrl_focus[index].value(now);
         let active = h.max(f);
-        let rect = scale_rect([x, bottom - 79., 96., 42.], 1. - 0.04 * p);
+        let rect = motion.springs[index]
+            .transform(now, 0.96)
+            .rect([x, bottom - 79., 96., 42.]);
         let radius = rect[3] * 0.5;
         let (base, ink, label) = if primary {
             let idle = tint(self.accent, WHITE, 0.14 * active);
@@ -595,7 +615,7 @@ impl Dialog {
     pub fn new(
         owner: HWND,
         (prefs, item, icon): (Prefs, Option<Item>, Option<RgbaImage>),
-        (loc, accent): (&LocaleService, Color),
+        (loc, accent, liquid): (&LocaleService, Color, bool),
         (now, reduced): (f64, bool),
     ) -> Result<Self> {
         let host = Host::editor(owner, item.is_none())?;
@@ -616,6 +636,7 @@ impl Dialog {
             started: now,
             closing: None,
             reduced,
+            liquid,
             focus: 0,
             scroll: 0,
             wheel_remainder: 0,
@@ -624,6 +645,7 @@ impl Dialog {
             scroll_drag: None,
             click_streak: (-1000., 0, 0, 0),
             context_menu: None,
+            closing_context: None,
             motion: PrefMotion::new(now),
         };
         dialog.center();
@@ -731,17 +753,25 @@ impl Dialog {
     }
 
     fn draw_context_menu(&mut self, now: f64) -> Result<()> {
-        let Some(menu) = &mut self.context_menu else {
+        ContextMenu::advance_exit(&mut self.closing_context, now);
+        if let Some(menu) = &mut self.context_menu {
+            menu.advance(now, self.reduced);
+        }
+        let Some(menu) = self
+            .context_menu
+            .as_ref()
+            .or_else(|| self.closing_context.as_ref().map(|v| &v.0))
+        else {
             return Ok(());
         };
-        menu.advance(now, self.reduced);
         let r = &mut self.panel.renderer;
         let mut surface = crate::dialogs::canvas(&mut r.image, &mut r.font, r.scale);
         menu.draw(&mut surface, r.accent, now)
     }
 
     fn schedule_timer(&self, now: f64, opacity: f64, collapsed: bool) -> Result<()> {
-        let moving = self.context_menu.as_ref().is_some_and(|m| m.moving(now));
+        let moving = self.closing_context.is_some()
+            || self.context_menu.as_ref().is_some_and(|m| m.moving(now));
         let period = if moving && !self.reduced {
             Some(16)
         } else {
@@ -897,16 +927,22 @@ impl Dialog {
         ];
         let mx = x.clamp(24., 520. - 180.);
         let my = y.clamp(24., (self.panel.renderer.bottom() - 120.).max(24.));
-        self.context_menu = Some(ContextMenu::open_at(
-            (mx, my),
-            items,
-            156.,
-            (now, self.reduced),
-        ));
+        self.closing_context = None;
+        self.context_menu = Some(
+            ContextMenu::open_at((mx, my), items, 156., (now, self.reduced))
+                .with_glass(self.liquid),
+        );
+    }
+
+    fn dismiss_context(&mut self, now: f64) {
+        self.closing_context = self
+            .context_menu
+            .take()
+            .and_then(|menu| menu.closing(now, self.reduced));
     }
 
     fn run_context_action(&mut self, action: ContextAction, now: f64) {
-        self.context_menu = None;
+        self.dismiss_context(now);
         match action {
             ContextAction::Copy => self.host.copy_selection(),
             ContextAction::Paste => {
@@ -927,6 +963,9 @@ impl Dialog {
             return false;
         };
         let hit = menu.hit(x, y);
+        if message == WM_MOUSEMOVE {
+            menu.buttons.drag((x, y));
+        }
         self.host.set_cursor(if hit.is_some() {
             CursorKind::Hand
         } else {
@@ -936,10 +975,11 @@ impl Dialog {
             WM_LBUTTONDOWN if hit.is_some() => {
                 menu.set_focus(hit, now, reduced);
                 menu.set_pressed(hit, now, reduced);
+                menu.buttons.drag((x, y));
                 // SAFETY: Capture tracks release of context menu item on UI thread.
                 unsafe { SetCapture(self.host.hwnd) };
             }
-            WM_LBUTTONDOWN | WM_RBUTTONUP if !menu.contains(x, y) => self.context_menu = None,
+            WM_LBUTTONDOWN | WM_RBUTTONUP if !menu.contains(x, y) => self.dismiss_context(now),
             WM_MOUSEMOVE => menu.set_focus(hit, now, reduced),
             WM_LBUTTONUP => {
                 let act = hit
@@ -1112,7 +1152,12 @@ impl Dialog {
         let hit = self.control_hit((x, y));
         self.update_cursor(hit, x);
         let hover_changed = self.track_hover(hit, now)?;
-        if self.mouse_actions(msg, (x, y), (hit, loc, now))? {
+        let handled = self.mouse_actions(msg, (x, y), (hit, loc, now))?;
+        let dragged = self
+            .motion
+            .pressed
+            .is_some_and(|index| self.motion.springs[index].drag((x, y)));
+        if handled || dragged {
             return Ok(true);
         }
         if let Some(start) = self.anchor {
@@ -1143,7 +1188,7 @@ impl Dialog {
                     self.run_context_action(act, now);
                 }
             }
-            VK_ESCAPE => self.context_menu = None,
+            VK_ESCAPE => self.dismiss_context(now),
             _ => {}
         }
         true
@@ -1404,7 +1449,12 @@ mod tests {
         assert_no_bleed(&p.image, [41., top, 479., top + 168.], 12.);
         p.image.fill(0);
         let mut c = crate::dialogs::canvas(&mut p.image, &mut p.heading, 1.);
-        Panel::draw_close(&mut c, &mut p.icons, (1., 0., 0.))?;
+        Panel::draw_close(
+            &mut c,
+            &mut p.icons,
+            (1., 0., 0.),
+            crate::motion::ButtonTransform::default(),
+        )?;
         assert_no_bleed(&p.image, [451., 39., 483., 71.], 12.);
         Ok(())
     }
@@ -1449,6 +1499,8 @@ mod tests {
         motion.set_pressed(Some(3), 500., false);
         assert!(motion.ctrl_press[3].value(540.) > 0.);
         motion.update_press_visual(None, 550., false);
+        motion.set_pressed(None, 570., false);
+        assert!(motion.springs[3].scale(635., 0.94) > 1.);
         motion.set_hover(None, 600., false);
         assert_eq!(motion.timer_period(800., (1., false), (false, false)), None);
     }

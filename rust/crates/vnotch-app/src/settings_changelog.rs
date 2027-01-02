@@ -157,7 +157,12 @@ impl SettingsView {
         let link_changed = pane.view.hover_link(local);
         let hover = local.and_then(|pt| pane.view.hit(pt));
         let next_pressed = pressed.filter(|hit| hover.as_ref() == Some(*hit)).cloned();
+        let dragged = next_pressed
+            .as_ref()
+            .zip(local)
+            .is_some_and(|(hit, point)| pane.view.drag_button(hit, point, self.reduced_motion));
         let changed = bar_changed
+            || dragged
             || link_changed
             || pane.history.hover != hover
             || pane.history.pressed != next_pressed;

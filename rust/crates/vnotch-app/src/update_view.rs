@@ -37,6 +37,10 @@ pub struct ProgressView {
 
 impl ProgressView {
     pub fn new(dpi: u32, loc: &LocaleService) -> Result<Self> {
+        Self::with_title(dpi, &loc.get("update.installingTitle"))
+    }
+
+    pub(crate) fn with_title(dpi: u32, title: &str) -> Result<Self> {
         let scale = f64::from(dpi) / 96.0;
         let mut base = Panel {
             size: (400.0, 140.0),
@@ -50,11 +54,7 @@ impl ProgressView {
         let mut semibold = Font::animated(dpi, Weight::Semibold)?;
         let mut c = canvas(&mut base, &mut semibold, scale);
         c.fill([37.0, 41.055, 8.0, 8.0], 4.0, GREEN);
-        c.menu_text(
-            &loc.get("update.installingTitle"),
-            (53.0, 45.055, 310.0),
-            (13.5, [229; 3]),
-        )?;
+        c.menu_text(title, (53.0, 45.055, 310.0), (13.5, [229; 3]))?;
         Ok(Self {
             image: base.clone(),
             base,

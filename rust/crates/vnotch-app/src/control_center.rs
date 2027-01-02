@@ -1,7 +1,6 @@
 //! Status bar hit testing and independent drag slots from MainWindow.ControlCenterDrag.cs.
 use crate::motion::{
-    Curve, Frame, PressBounce, SoftSpring, ValueTween, back_out_amp, exponential, mix, progress,
-    spline,
+    Curve, Frame, PressBounce, SoftSpring, ValueTween, exponential, mix, progress, rubber_band,
 };
 use crate::settings_editor::{CONTROLS, List, control_offsets, order};
 use vnotch_core::platform::NotchView;
@@ -438,6 +437,13 @@ mod tests {
         assert!(badge.hover(true, 500.0));
         assert!(badge.hover_animating(550.0));
         assert!(!badge.hover_animating(700.0));
+        badge.bounce.hold(700.0, 0.88, false);
+        badge.bounce.drag((40.0, 14.0));
+        badge.bounce.drag((60.0, 14.0));
+        let down = badge.sample(&mut current, 780.0);
+        assert!(down.offset.0 > 0.0 && down.scale < 1.0);
+        assert!(!down.hit((down.x + 17.0, down.y)));
+        badge.bounce.release(780.0);
         badge.begin_exit(800.0);
         assert!(badge.transition_animating(900.0));
         assert!(!badge.exit_finished(900.0));
@@ -495,25 +501,22 @@ mod tests {
     }
 
     #[test]
-    fn network_press_and_status_hover_curves_match_wpf() -> crate::Result<()> {
+    fn every_status_button_springs_on_hover_and_press() -> crate::Result<()> {
         let mut controls = Controls::new()?;
         let data = NotchSettings::default();
         let current = frame();
-        for id in [0, 1, 3] {
+        for id in 0..5 {
             controls.trigger_press(id, 100.0, false);
-            assert!(controls.pose(175.0).press[id].abs() < 1e-9);
+            assert!(controls.pose(180.0).press[id] < 0.0);
+            assert!(controls.pose(280.0).press[id] > 0.0);
+            assert_eq!(controls.pose(430.0).press[id], 0.0);
         }
-        controls.trigger_press(2, 100.0, false);
-        assert!((controls.pose(175.0).press[2] + 0.10).abs() < 1e-6);
-        assert!(controls.pose(290.0).press[2] > 0.0);
-        assert!(controls.pose(340.0).press[2].abs() < 1e-9);
         let disp_x = current.width - control_offsets(&data)[3].unwrap();
         assert!(controls.hover((&data, &current), Some((disp_x, 14.0)), (400.0, false)));
-        assert!((controls.pose(490.0).scale_delta[3] - 0.06).abs() < 1e-6);
+        assert!(controls.pose(480.0).scale_delta[3] > 0.12);
         let bt_x = current.width - control_offsets(&data)[0].unwrap();
         assert!(controls.hover((&data, &current), Some((bt_x, 14.0)), (700.0, false)));
-        let bt_mid = controls.pose(790.0).scale_delta[0];
-        assert!(bt_mid > 0.06 && bt_mid < 0.12);
+        assert!(controls.pose(780.0).scale_delta[0] > 0.12);
         Ok(())
     }
 }
@@ -533,6 +536,7 @@ pub fn width(id: usize) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UpdatePose {
     shift: [f64; 5],
+    pub offset: (f64, f64),
     pub x: f64,
     pub y: f64,
     pub alpha: f64,
@@ -545,13 +549,6 @@ impl UpdatePose {
     }
 }
 
-#[derive(Default)]
-struct BadgeHover {
-    hovered: bool,
-    changed: Option<f64>,
-    from: f64,
-}
-
 pub struct UpdateBadge {
     offset: f64,
     battery_spacing: f64,
@@ -561,7 +558,8 @@ pub struct UpdateBadge {
     pub pressed: bool,
     pub started: Option<f64>,
     exit_started: Option<f64>,
-    hover: BadgeHover,
+    hover: ValueTween,
+    pub bounce: PressBounce,
 }
 
 impl UpdateBadge {
@@ -598,7 +596,8 @@ impl UpdateBadge {
             pressed: false,
             started: Some(0.0),
             exit_started: None,
-            hover: BadgeHover::default(),
+            hover: ValueTween::default(),
+            bounce: PressBounce::default(),
         }
     }
 
@@ -609,42 +608,19 @@ impl UpdateBadge {
         self.battery_spacing = next.battery_spacing;
     }
 
-    fn hover_progress(&self, now: f64) -> f64 {
-        let to = f64::from(self.hover.hovered);
-        let Some(changed) = self.hover.changed else {
-            return to;
-        };
-        if self.reduced {
-            return to;
-        }
-        let duration = if self.hover.hovered { 180.0 } else { 220.0 };
-        let t = progress(now - changed, duration);
-        let u = 1.0 - t;
-        let eased = if self.hover.hovered {
-            1.0 - u.powi(3) + 0.2 * u * (u * std::f64::consts::PI).sin()
-        } else {
-            1.0 - u * u
-        };
-        self.hover.from + (to - self.hover.from) * eased
-    }
-
     pub fn hover(&mut self, value: bool, now: f64) -> bool {
-        if self.hover.hovered == value {
-            return false;
-        }
-        self.hover.from = self.hover_progress(now);
-        self.hover.hovered = value;
-        self.hover.changed = Some(now);
-        true
+        let duration = if self.reduced {
+            0.0
+        } else if value {
+            180.0
+        } else {
+            220.0
+        };
+        self.hover.set_button(f64::from(value), now, duration)
     }
 
     pub fn hover_animating(&self, now: f64) -> bool {
-        let duration = if self.hover.hovered { 180.0 } else { 220.0 };
-        !self.reduced
-            && self
-                .hover
-                .changed
-                .is_some_and(|changed| now - changed < duration)
+        !self.reduced && (self.bounce.animating(now) || self.hover.animating(now))
     }
 
     pub fn is_exiting(&self) -> bool {
@@ -722,14 +698,23 @@ impl UpdateBadge {
         } else {
             (0.0, 1.0 - frame.tray_alpha)
         };
-        let hover = self.hover_progress(now);
+        let hover = self.hover.value(now);
         let (enter, exit) = self.entrance_exit(now);
         UpdatePose {
             shift: self.shift,
             x: frame.width - self.offset - self.battery_spacing * frame.battery.extra() + dx,
             y: 14.0 + frame.update_y + f64::from(usage) - 4.0 * (1.0 - enter),
             alpha: frame.update_alpha * alpha * self.pulse(now) * 0.45 * enter * exit,
-            scale: 1.0 + hover * 0.10,
+            scale: if self.reduced {
+                1.0
+            } else {
+                self.bounce.scale(now, 1.0 + hover * 0.10)
+            },
+            offset: if self.reduced {
+                (0.0, 0.0)
+            } else {
+                self.bounce.offset(now)
+            },
         }
     }
 }
@@ -739,6 +724,7 @@ pub struct Positions {
     pub dx: [f64; 5],
     pub hover: [f64; 5],
     pub press: [f64; 5],
+    pub pull: [(f64, f64); 5],
     pub scale_delta: [f64; 5],
     pub settings_spin: f64,
     pub raised: Option<usize>,
@@ -763,41 +749,11 @@ fn hover_scale_duration(id: usize, entering: bool) -> f64 {
     }
 }
 
-fn hover_scale_ease(id: usize, entering: bool, t: f64) -> f64 {
-    match (id, entering) {
-        (0, _) => spline(t, (0.23, 1.0), (0.32, 1.0)),
-        (1, true) => back_out_amp(t, 0.40),
-        (2 | 4, true) => back_out_amp(t, 0.32),
-        (3, _) => t,
-        (4, false) => back_out_amp(t, 0.18),
-        (1 | 2, false) => exponential(t, 5.0),
-        (_, true) => back_out_amp(t, 0.22),
-        (_, false) => 1.0 - (1.0 - t).powi(2),
-    }
-}
-
-fn network_press_delta(start: Option<f64>, now: f64) -> f64 {
-    let Some(at) = start else {
-        return 0.0;
-    };
-    let dt = now - at;
-    if dt <= 0.0 || dt >= 240.0 {
-        return 0.0;
-    }
-    let scale = if dt < 75.0 {
-        let t = progress(dt, 75.0);
-        mix(1.0, 0.90, 1.0 - (1.0 - t).powi(2))
-    } else {
-        0.90 + 0.10 * back_out_amp(progress(dt - 75.0, 165.0), 0.32)
-    };
-    scale - 1.0
-}
-
 #[derive(Clone, Copy, Default)]
 struct IconHover {
     hovered: bool,
     reduced: bool,
-    from_scale: f64,
+    scale: ValueTween,
     from_spin: f64,
     changed: Option<f64>,
 }
@@ -807,36 +763,18 @@ impl IconHover {
         if self.hovered == hovered && self.reduced == reduced {
             return false;
         }
-        self.from_scale = self.scale_delta(id, now);
+        if reduced {
+            self.scale = ValueTween::default();
+        } else {
+            let target = if hovered { hover_scale_target(id) } else { 0.0 };
+            self.scale
+                .set_button(target, now, hover_scale_duration(id, hovered));
+        }
         self.from_spin = self.spin(now);
         self.hovered = hovered;
         self.reduced = reduced;
         self.changed = Some(now);
         true
-    }
-
-    fn scale_delta(self, id: usize, now: f64) -> f64 {
-        if self.reduced {
-            return 0.0;
-        }
-        let target = if self.hovered {
-            hover_scale_target(id)
-        } else {
-            0.0
-        };
-        let Some(start) = self.changed else {
-            return target;
-        };
-        let duration = hover_scale_duration(id, self.hovered);
-        let t = progress(now - start, duration);
-        if t >= 1.0 {
-            return target;
-        }
-        mix(
-            self.from_scale,
-            target,
-            hover_scale_ease(id, self.hovered, t),
-        )
     }
 
     fn spin(self, now: f64) -> f64 {
@@ -924,7 +862,7 @@ impl Drag {
         clippy::too_many_lines,
         reason = "Update constraints and anchor within one drag step"
     )]
-    fn drag_to(&mut self, x: f64) -> Option<[f64; 5]> {
+    fn drag_to(&mut self, x: f64, reduced: bool) -> Option<[f64; 5]> {
         let delta = x - self.anchor;
         if self.entering_menu
             || self.slots.len() < 2
@@ -937,12 +875,16 @@ impl Drag {
         let (last, right) = self.slots[self.slots.len() - 1];
         let raw = self.start + delta;
         let first_move = self.shift.is_none();
-        self.shift = Some(
-            raw.clamp(
-                left - self.width(first) * 0.5 + half,
-                right + self.width(last) * 0.5 - half,
-            ) - self.center,
+        let edge = raw.clamp(
+            left - self.width(first) * 0.5 + half,
+            right + self.width(last) * 0.5 - half,
         );
+        let stretch = if reduced {
+            0.0
+        } else {
+            rubber_band(raw - edge, half * 0.65)
+        };
+        self.shift = Some(edge + stretch - self.center);
         let target = self
             .slots
             .iter()
@@ -973,8 +915,7 @@ pub struct Controls {
     started: [Option<f64>; 5],
     hover_fades: [ValueTween; 5],
     icon_hovers: [IconHover; 5],
-    network_press: Option<f64>,
-    settings_press: PressBounce,
+    presses: [PressBounce; 5],
     duration: f64,
 }
 
@@ -989,8 +930,7 @@ impl Controls {
             started: [None; 5],
             hover_fades: [ValueTween::snap(0.0, Curve::AppleOut); 5],
             icon_hovers: [IconHover::default(); 5],
-            network_press: None,
-            settings_press: PressBounce::default(),
+            presses: [PressBounce::default(); 5],
             duration: 350.0,
         })
     }
@@ -1001,6 +941,7 @@ impl Controls {
         self.target = [0.0; 5];
         self.hover_fades = [ValueTween::snap(0.0, Curve::AppleOut); 5];
         self.icon_hovers = [IconHover::default(); 5];
+        self.presses = [PressBounce::default(); 5];
     }
 
     pub fn cancel_drag(&mut self, now: f64) -> bool {
@@ -1067,11 +1008,25 @@ impl Controls {
         Some((frame.width - offset - usage + frame.controls.dx[id], y))
     }
 
+    pub fn hold_button(&mut self, point: (f64, f64), now: f64) {
+        let id = self.drag.as_ref().map_or(4, |drag| drag.id);
+        self.presses[id].hold(now, if id == 4 { 0.84 } else { 0.90 }, self.reduced);
+        self.presses[id].drag(point);
+    }
+
+    pub fn drag_button(&mut self, point: (f64, f64)) -> bool {
+        self.presses.iter_mut().any(|button| button.drag(point))
+    }
+
+    pub fn release_button(&mut self, now: f64) {
+        for button in &mut self.presses {
+            button.release(now);
+        }
+    }
+
     pub fn trigger_press(&mut self, id: usize, now: f64, reduced: bool) {
-        match id {
-            2 => self.network_press = (!reduced).then_some(now),
-            4 => self.settings_press.trigger(now, 0.84, reduced),
-            _ => {}
+        if let Some(button) = self.presses.get_mut(id) {
+            button.trigger(now, if id == 4 { 0.84 } else { 0.90 }, reduced);
         }
     }
 
@@ -1144,8 +1099,7 @@ impl Controls {
                 .iter()
                 .enumerate()
                 .any(|(id, hover)| hover.animating(id, now))
-            || (!self.reduced && self.network_press.is_some_and(|at| now < at + 240.0))
-            || self.settings_press.animating(now)
+            || (!self.reduced && self.presses.iter().any(|button| button.animating(now)))
     }
 
     pub fn status_hit(data: &NotchSettings, frame: &Frame, point: (f64, f64), id: usize) -> bool {
@@ -1217,7 +1171,11 @@ impl Controls {
 
     pub fn move_to(&mut self, x: f64, now: f64) {
         let before = self.pose(now);
-        if let Some(next) = self.drag.as_mut().and_then(|drag| drag.drag_to(x)) {
+        if let Some(next) = self
+            .drag
+            .as_mut()
+            .and_then(|drag| drag.drag_to(x, self.reduced))
+        {
             for (id, &shift) in next.iter().enumerate() {
                 // A new boundary retargets only the neighbors that crossed it.
                 if (self.target[id] - shift).abs() > 0.01 || self.duration > 350.0 {
@@ -1231,18 +1189,21 @@ impl Controls {
     }
 
     pub fn pose(&self, now: f64) -> Positions {
-        let mut press = [0.0; 5];
-        press[2] = if self.reduced {
-            0.0
+        let press = if self.reduced {
+            [0.0; 5]
         } else {
-            network_press_delta(self.network_press, now)
+            self.presses.map(|button| button.scale(now, 1.0) - 1.0)
         };
-        press[4] = self.settings_press.scale(now, 1.0) - 1.0;
         let mut result = Positions {
             dx: self.target,
             hover: std::array::from_fn(|id| self.hover_fades[id].value(now)),
             press,
-            scale_delta: std::array::from_fn(|id| self.icon_hovers[id].scale_delta(id, now)),
+            pull: if self.reduced {
+                [(0.0, 0.0); 5]
+            } else {
+                self.presses.map(|button| button.offset(now))
+            },
+            scale_delta: std::array::from_fn(|id| self.icon_hovers[id].scale.value(now)),
             settings_spin: self.icon_hovers[4].spin(now),
             raised: None,
         };
@@ -1258,6 +1219,7 @@ impl Controls {
             && let Some(shift) = drag.shift
         {
             result.raised = Some(drag.id);
+            result.pull[drag.id] = (0.0, 0.0);
             result.dx[drag.id] = shift;
         }
         result
@@ -1287,6 +1249,7 @@ impl Controls {
             // A coalesced WM_MOUSEMOVE can lag behind the final button-up coordinates.
             self.move_to(x, now);
         }
+        self.release_button(now);
         let pose = self.pose(now);
         let Some(drag) = self.drag.take() else {
             return Release::Cancel;
@@ -1322,6 +1285,7 @@ impl Controls {
         self.drag = None;
         self.hover_fades = [ValueTween::snap(0.0, Curve::AppleOut); 5];
         self.icon_hovers = [IconHover::default(); 5];
+        self.presses = [PressBounce::default(); 5];
         self.target = [0.0; 5];
         if self.reduced {
             self.from = [0.0; 5];

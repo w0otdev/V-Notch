@@ -1,9 +1,10 @@
-//! Top-center screen anchor and pointer capture from `MainWindow.Gestures`.
 use super::{Frame, Preview, RELEASE, Result, WM_MOUSELEAVE};
 use crate::devices::{Placement, displays};
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
-use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, WM_CANCELMODE, WM_LBUTTONUP, WM_MOUSEMOVE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, MSG, SM_CXSCREEN, WM_CANCELMODE, WM_LBUTTONUP, WM_MOUSEMOVE,
+};
 
 #[cfg(test)]
 mod tests {
@@ -42,7 +43,7 @@ mod tests {
     }
 }
 
-pub(super) struct Drag {
+struct Drag {
     start: POINT,
     origin: POINT,
     anchor: POINT,
@@ -74,59 +75,127 @@ impl Drag {
     }
 }
 
-impl Preview {
-    pub(super) fn fit_anchor(&mut self, frame: &Frame) -> Result<()> {
-        if let Some(drag) = &self.notch_drag {
-            self.monitor_center = drag.anchor;
-        } else if let Some(screen) = &self.display_bounds {
-            let top = if self.view.island { 8.0 } else { 0.0 };
-            self.monitor_center = screen.place(
-                &self.view.settings,
-                (frame.width, frame.height + top),
-                self.surface.scale,
-            )?;
+enum DragEvent {
+    Handled(bool),
+    Released(Drag),
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) center: POINT,
+    pub(super) display: Option<crate::devices::Display>,
+    drag: Option<Drag>,
+}
+
+impl State {
+    pub(super) fn select(
+        &mut self,
+        data: &super::NotchSettings,
+    ) -> Option<&crate::devices::Display> {
+        let screens = displays();
+        self.display = crate::devices::resolve(&screens, data).cloned();
+        if let Some(screen) = &self.display {
+            self.center = screen.anchor();
+        } else {
+            self.center = POINT {
+                // SAFETY: The primary display metric is available without an HWND.
+                x: unsafe { GetSystemMetrics(SM_CXSCREEN) } / 2,
+                y: 0,
+            };
+        }
+        self.display.as_ref()
+    }
+
+    pub(super) fn monitor_top(&self) -> i32 {
+        self.display
+            .as_ref()
+            .map_or(self.center.y, |screen| screen.anchor().y)
+    }
+
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub(super) fn notification_area(&self, scale: f64, island: bool) -> (f64, f64) {
+        self.display
+            .as_ref()
+            .map_or((f64::INFINITY, f64::INFINITY), |screen| {
+                screen.notification_area(self.center.y, scale, island)
+            })
+    }
+
+    pub(super) fn fit_anchor(
+        &mut self,
+        frame: &Frame,
+        view: &super::MainView,
+        scale: f64,
+    ) -> Result<()> {
+        if let Some(drag) = &self.drag {
+            self.center = drag.anchor;
+        } else if let Some(screen) = &self.display {
+            let top = if view.island { 8.0 } else { 0.0 };
+            self.center = screen.place(&view.settings, (frame.width, frame.height + top), scale)?;
         }
         Ok(())
     }
 
-    pub(super) fn begin_drag(&mut self, point: POINT) {
-        self.hover_due = None;
-        // SAFETY: A primary button press on this UI thread starts the capture.
+    pub(super) fn begin_drag(&mut self, hwnd: HWND, point: POINT) {
+        // SAFETY: The event runs on the UI thread that owns this live capture window.
         unsafe {
-            SetCapture(self.hwnd);
-            if GetCapture() == self.hwnd {
-                self.notch_drag = Some(Drag::start(point, self.monitor_center));
+            SetCapture(hwnd);
+            if GetCapture() == hwnd {
+                self.drag = Some(Drag::start(point, self.center));
             }
         }
     }
 
-    pub(super) fn drag_event(&mut self, msg: &MSG, now: f64) -> Result<Option<bool>> {
-        let Some(drag) = &mut self.notch_drag else {
-            return Ok(None);
-        };
+    fn drag_event(&mut self, hwnd: HWND, msg: &MSG) -> Option<DragEvent> {
+        let drag = self.drag.as_mut()?;
         match msg.message {
-            WM_MOUSEMOVE => return Ok(Some(drag.update(msg.pt))),
-            WM_MOUSELEAVE => return Ok(Some(false)),
+            WM_MOUSEMOVE => return Some(DragEvent::Handled(drag.update(msg.pt))),
+            WM_MOUSELEAVE => return Some(DragEvent::Handled(false)),
             WM_LBUTTONUP | RELEASE | WM_CANCELMODE => {}
-            _ => return Ok(None),
+            _ => return None,
         }
-        // SAFETY: Never revoke a newer capture on a delayed WM_CAPTURECHANGED.
+        // SAFETY: The UI thread checks the capture owner before changing mouse capture.
         unsafe {
-            if GetCapture() == self.hwnd {
+            if GetCapture() == hwnd {
                 if msg.message == RELEASE {
-                    return Ok(Some(false));
+                    return Some(DragEvent::Handled(false));
                 }
                 ReleaseCapture();
             }
         }
-        let Some(drag) = self.notch_drag.take() else {
-            return Ok(None);
+        let drag = self.drag.take()?;
+        Some(DragEvent::Released(drag))
+    }
+
+    pub(super) fn cancel_drag(&mut self, hwnd: HWND) {
+        if self.drag.take().is_some() {
+            // SAFETY: The UI thread checks the capture owner before changing mouse capture.
+            unsafe {
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+            }
+        }
+    }
+}
+
+impl Preview {
+    pub(super) fn drag_event(&mut self, msg: &MSG, now: f64) -> Result<Option<bool>> {
+        let drag = match self.placement.drag_event(self.hwnd, msg) {
+            None => return Ok(None),
+            Some(DragEvent::Handled(changed)) => return Ok(Some(changed)),
+            Some(DragEvent::Released(drag)) => drag,
         };
         if msg.message == WM_LBUTTONUP {
             if !drag.moved {
-                self.view
-                    .background_click(now, (self.inspector_locked(), self.panels.double_click));
-            } else if self.view.settings.allow_notch_dragging || self.inspector_drag() {
+                self.view.background_click(
+                    now,
+                    (self.panels.inspector_locked(), self.page_input.double_click),
+                );
+            } else if self.view.settings.allow_notch_dragging || self.panels.inspector_drag() {
                 self.store_position(drag.anchor)?;
             }
         }
@@ -151,7 +220,6 @@ impl Preview {
             self.preferences.save_placement(position.cloned())?;
         }
         Placement::apply(position, &mut self.view.settings);
-        self.select_display(&self.view.settings.clone_clean());
-        Ok(())
+        self.select_display(&self.view.settings.clone_clean(), false)
     }
 }

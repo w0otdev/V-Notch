@@ -1,4 +1,4 @@
-use super::{Confirmation, Hit, Icon, Panel, canvas, inside, pixels, scaled_rect};
+use super::{Confirmation, Hit, Icon, Panel, canvas, inside, pixels};
 #[path = "dialogs_icons.rs"]
 mod icons;
 use crate::Result;
@@ -101,8 +101,11 @@ impl Content {
             y += 21.0;
         }
         if !self.detail.is_empty() {
-            let [x, top, w, h] = self.card;
             let motion = dialog.button_motion(Hit::Link);
+            let button = motion.spring.transform(motion.now, 0.985);
+            let card = button.rect(self.card);
+            let [x, top, w, h] = card;
+            let radius = button.radius(14.0);
             let glow = if dialog.link().is_some() {
                 motion.hover_alpha().max(motion.press_alpha())
             } else {
@@ -110,14 +113,15 @@ impl Content {
             };
             let border = tint([17; 3], [48, 52, 60], glow);
             let fill = tint([8; 3], [14, 15, 18], glow);
-            surface.fill(self.card, 14.0, border);
-            surface.fill([x + 1.0, top + 1.0, w - 2.0, h - 2.0], 13.0, fill);
+            surface.fill(card, radius, border);
+            surface.fill([x + 1.0, top + 1.0, w - 2.0, h - 2.0], radius - 1.0, fill);
             if dialog.focus == Some(Hit::Link) {
-                draw_curved_rim(surface, self.card, (14.0, 1.5), ([112, 184, 255], 0.92));
+                draw_curved_rim(surface, card, (radius, 1.5), ([112, 184, 255], 0.92));
             }
+            let (left, top) = button.point((76.0, self.card[1]));
             let mut y = top + 13.0 + 11.5 * 0.5967;
             for line in &self.detail {
-                surface.menu_text(line, (76.0, y, 408.0), (11.5, [140, 149, 158]))?;
+                surface.menu_text(line, (left, y, 408.0), (11.5, [140, 149, 158]))?;
                 y += 16.0;
             }
         }
@@ -139,9 +143,10 @@ impl Content {
         for (i, hit) in [Hit::Cancel, Hit::Confirm].into_iter().enumerate() {
             let motion = dialog.button_motion(hit);
             let (color, ink) = self.colors(dialog, hit);
-            let [x, y, w, h] = self.actions[i];
-            let scale = motion.scale(0.985);
-            let rect = scaled_rect(self.actions[i], scale);
+            let button = motion.spring.transform(motion.now, 0.985);
+            let scale = button.scale;
+            let rect = button.rect(self.actions[i]);
+            let [x, y, w, h] = rect;
             glass_button_lit(surface, rect, color, motion.hover_alpha());
             if dialog.focus == Some(hit) {
                 let rim = if hit == Hit::Confirm && dialog.options.danger {
@@ -238,7 +243,7 @@ impl DialogView {
         transform(
             &self.panel,
             &mut self.image,
-            (pose.scale, (offset.0 * self.scale, offset.1 * self.scale)),
+            (pose.scale, self.scale, pose.offset),
             pose.opacity,
         );
         let mut scaled;
@@ -282,16 +287,26 @@ pub(crate) fn glass_button_lit(surface: &mut Canvas<'_>, rect: Rect, base: Color
     }
 }
 
-fn transform(src: &RgbaImage, dst: &mut RgbaImage, placement: (f64, (f64, f64)), alpha: f64) {
+fn transform(src: &RgbaImage, dst: &mut RgbaImage, (zoom, dpi, dy): (f64, f64, f64), alpha: f64) {
+    let (sx, sy) = crate::motion::liquid_axes(zoom);
+    let offset = (
+        280.0 * (1.0 - sx) * dpi,
+        f64::from(src.height()) * (1.0 - sy) * 0.5 + dy * dpi,
+    );
     let opacity = u32::from(byte(alpha * 255.0));
     let fade = |value: u8| u32::from(value) * opacity / 255;
-    super::scale_layer(src, dst, placement, |[ink, base, front, shadow]| {
-        let base = fade(base);
-        let front = fade(front);
-        let rear = base + fade(shadow) * (255 - base) / 255;
-        let coverage = front + (rear * (255 - front) + 127) / 255;
-        [ink, ink, ink, coverage.to_le_bytes()[0]]
-    });
+    super::scale_layer(
+        src,
+        dst,
+        ((sx, sy), offset),
+        |[ink, base, front, shadow]| {
+            let base = fade(base);
+            let front = fade(front);
+            let rear = base + fade(shadow) * (255 - base) / 255;
+            let coverage = front + (rear * (255 - front) + 127) / 255;
+            [ink, ink, ink, coverage.to_le_bytes()[0]]
+        },
+    );
 }
 
 #[cfg(test)]
@@ -355,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn pressed_button_scales_rect_and_label_uniformly_to_0_985() -> Result<()> {
+    fn pressed_button_morphs_the_border_while_the_label_scales_to_0_985() -> Result<()> {
         let locale = LocaleService::new(&[]);
         let palette = [[255, 255, 255], [229, 229, 229], [0, 0, 0]];
         let mut dialog = Confirmation::new(
@@ -371,8 +386,13 @@ mod tests {
         view.draw(&dialog)?;
         let hovered = view.image.clone();
         dialog.pressed = Some(Hit::Confirm);
-        dialog.advance(0.10);
-        assert!((dialog.button_motion(Hit::Confirm).scale(0.985) - 0.985).abs() < 1e-9);
+        dialog.advance(0.22);
+        let motion = dialog.button_motion(Hit::Confirm);
+        let button = motion.spring.transform(motion.now, 0.985);
+        assert!((button.scale - 0.985).abs() < 1e-9);
+        let rect = view.content.actions[1];
+        let drawn = button.rect(rect);
+        assert!(drawn[2] / rect[2] > drawn[3] / rect[3]);
         view.draw(&dialog)?;
         assert_ne!(view.image, hovered);
         Ok(())

@@ -254,14 +254,23 @@ pub(super) fn paint(
     (x, y): (f64, f64),
     (size, units, color, fill): (f64, f64, super::Color, FillRule),
 ) {
+    paint_rect(target, shape, [x, y, size, size], (units, color, fill));
+}
+
+pub(super) fn paint_rect(
+    target: &mut Target<'_>,
+    shape: &[Vec<f64>],
+    [x, y, width, height]: super::Rect,
+    (units, color, fill): (f64, super::Color, FillRule),
+) {
     let scale = target.scale;
-    let unit = size * scale / units;
+    let (unit_x, unit_y) = (width * scale / units, height * scale / units);
     let left = x * scale;
     let top = y * scale;
     let x0 = crate::canvas::pixel_bound(left.floor()).max(target.clip.left);
-    let x1 = crate::canvas::pixel_bound(((x + size) * scale).ceil()).min(target.clip.right);
+    let x1 = crate::canvas::pixel_bound(((x + width) * scale).ceil()).min(target.clip.right);
     let y0 = crate::canvas::pixel_bound(top.floor()).max(target.clip.top);
-    let y1 = crate::canvas::pixel_bound(((y + size) * scale).ceil()).min(target.clip.bottom);
+    let y1 = crate::canvas::pixel_bound(((y + height) * scale).ceil()).min(target.clip.bottom);
     if x0 >= x1 || y0 >= y1 || target.opacity <= 0.0 {
         return;
     }
@@ -270,8 +279,8 @@ pub(super) fn paint(
     for row in y0..y1 {
         alpha.fill(0.0);
         for sub in 0..4 {
-            let y = (f64::from(row) + (f64::from(sub) + 0.5) / 4.0 - top) / unit;
-            scanline(shape, y, (left, unit), &mut crossings);
+            let y = (f64::from(row) + (f64::from(sub) + 0.5) / 4.0 - top) / unit_y;
+            scanline(shape, y, (left, unit_x), &mut crossings);
             cover_scanline(&mut alpha, (x0, x1), &crossings, fill);
         }
         for (x, &coverage) in (x0..x1).zip(&alpha) {

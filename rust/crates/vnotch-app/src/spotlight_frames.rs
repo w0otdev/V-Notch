@@ -1,4 +1,3 @@
-//! Test-only driver for the isolated SpotlightFrameTests capture and compare.rs metric.
 use super::{
     Host, Instant, Item, Kind, Model, Motion, NotchSettings, PathBuf, Pose, Result,
     SearchCompleteness, Spotlight, View, search,
@@ -231,8 +230,6 @@ fn apply_chat_phase(
 impl FrameReport {
     fn compare_dpi(&mut self, dpi: u32, phases: &[(String, usize)]) -> Result<()> {
         let mut view = View::new(dpi, "en")?;
-        // RenderTargetBitmap uses the rounded HWND viewport, including any
-        // fractional DIP from the desktop monitor that hosts the WPF test.
         let (w, h) = viewport(&self.dir, dpi)?;
         assert!(view.image.width().abs_diff(w) <= 1 && view.image.height().abs_diff(h) <= 1);
         fs::write(
@@ -349,7 +346,6 @@ fn bench() -> Result<()> {
     let m = Model::default();
     for dpi in [96, 120, 144] {
         let mut view = View::new(dpi, "en")?;
-        // The benchmark starts in a fresh process without the capture mapping.
         let size = fs::read_to_string(dir.join(format!("viewport-{dpi}.txt")))?;
         let (width, height) = size.split_once(',').ok_or("Invalid WPF viewport")?;
         let (w, h) = (width.parse()?, height.parse()?);
@@ -395,18 +391,18 @@ fn measure_caret(dir: &std::path::Path, output: &mut fs::File) -> Result<()> {
         ..Default::default()
     };
     let mut popup = Spotlight::new(std::ptr::null_mut(), dir.join("profile"), &settings, false)?;
-    popup.sync_surface()?;
-    popup.visibility.open = true;
-    popup.model.focus = true;
-    popup.draw()?;
+    popup.session().sync_surface()?;
+    popup.shell.visibility.open = true;
+    popup.scene.model.focus = true;
+    popup.session().draw()?;
     let cpu = process()?.0;
     let start = Instant::now();
     let mut frames = 0;
     while start.elapsed() < Duration::from_secs(2) {
         let mut message = MSG::default();
-        // SAFETY: Only this fixture's hidden HWND and children are dispatched.
+        // SAFETY: The test pumps its own popup on the UI thread using a writable MSG and zero wait handles.
         unsafe {
-            if PeekMessageW(&raw mut message, popup.host.hwnd, 0, 0, PM_REMOVE) == 0 {
+            if PeekMessageW(&raw mut message, popup.shell.host.hwnd, 0, 0, PM_REMOVE) == 0 {
                 MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 70, QS_TIMER);
                 continue;
             }

@@ -24,34 +24,7 @@ $cacheRoot = if ([string]::IsNullOrWhiteSpace($CacheDirectory)) {
 
 # Pinned NuGet packages (versions + Base64 SHA-512 contentHash from packages.lock.json)
 # and per-DLL SHA-256 digests matching rust/crates/vnotch-core/src/translation/policy.rs.
-# Output paths match LoadLibraryExW probing in rust/crates/vnotch-ffi/src/ml/{ort_api,llama_qwen}.rs.
 $packages = @(
-    @{
-        Id          = 'Microsoft.ML.OnnxRuntime.DirectML'
-        LowerId     = 'microsoft.ml.onnxruntime.directml'
-        Version     = '1.24.4'
-        ContentHash = 'rXEy9biJdgr55TdDaHrhl35K0FRXRCbvyRUv4S4C3jTxyxrqSh8YcEp5bzw4S9UlcqQKNfpb3sE+VWvO2DZY6A=='
-        Files       = @(
-            @{
-                ArchivePath = 'runtimes/win-x64/native/onnxruntime.dll'
-                OutputPath  = 'onnxruntime.dll'
-                Sha256      = 'E7EEDEC6A6F26DC39DC948276A75EF6D2BEE3FFF944D874CEED0BBD3B97BFF40'
-            }
-        )
-    },
-    @{
-        Id          = 'Microsoft.AI.DirectML'
-        LowerId     = 'microsoft.ai.directml'
-        Version     = '1.15.4'
-        ContentHash = 'UblWBtQxcXcxwcn+jh0pfbq4zv2b6w7ThJ35qUV9gd8niGofrFWzVqZ6yqYDMiE+IJf8LRpG+H1cZpswceOeiA=='
-        Files       = @(
-            @{
-                ArchivePath = 'bin/x64-win/DirectML.dll'
-                OutputPath  = 'DirectML.dll'
-                Sha256      = '9C9E6D822561C6C41B90E6994B3E8857CF1D66DBFB1E0C4C799C7C89B4E92DA1'
-            }
-        )
-    },
     @{
         Id          = 'LLamaSharp.Backend.Cpu'
         LowerId     = 'llamasharp.backend.cpu'

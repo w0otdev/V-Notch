@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -121,8 +121,18 @@ fn poll_change_handle(state: &mut Win32DirWatchState) -> bool {
     false
 }
 
-static SHARED_DIR_CACHE: LazyLock<Mutex<DirectoryCache<Win32DirChangeProbe>>> =
-    LazyLock::new(|| Mutex::new(DirectoryCache::new(Win32DirChangeProbe)));
+pub(super) type WalkCache = Mutex<DirectoryCache<Win32DirChangeProbe>>;
+
+pub(super) fn shared_dir_cache() -> Arc<WalkCache> {
+    static SHARED: Mutex<Weak<WalkCache>> = Mutex::new(Weak::new());
+    let mut shared = SHARED.lock();
+    if let Some(cache) = shared.upgrade() {
+        return cache;
+    }
+    let cache = Arc::new(Mutex::new(DirectoryCache::new(Win32DirChangeProbe)));
+    *shared = Arc::downgrade(&cache);
+    cache
+}
 
 /// Parameters controlling a bounded round-robin local directory walk.
 #[derive(Debug, Clone)]
@@ -149,9 +159,18 @@ pub struct LocalWalkOutcome {
 }
 
 /// Cancellable stateful local file search session (shared by ABI 2.2 engine and ABI 2.1 shims).
-#[derive(Default)]
 pub struct LocalFileSearchSession {
     cancelled: AtomicBool,
+    cache: Arc<WalkCache>,
+}
+
+impl Default for LocalFileSearchSession {
+    fn default() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            cache: shared_dir_cache(),
+        }
+    }
 }
 
 impl LocalFileSearchSession {
@@ -175,13 +194,21 @@ impl LocalFileSearchSession {
                 partial: false,
             };
         }
-        execute_local_walk(req, &self.cancelled)
+        execute_cached_walk(req, &self.cancelled, &self.cache)
     }
 }
 
-/// Runs a bounded round-robin walk against `SHARED_DIR_CACHE` honoring `cancelled`.
+/// Runs a bounded round-robin walk sharing directory watches with active searches.
 #[must_use]
 pub fn execute_local_walk(req: &LocalWalkRequest, cancelled: &AtomicBool) -> LocalWalkOutcome {
+    execute_cached_walk(req, cancelled, &shared_dir_cache())
+}
+
+pub(super) fn execute_cached_walk(
+    req: &LocalWalkRequest,
+    cancelled: &AtomicBool,
+    cache: &WalkCache,
+) -> LocalWalkOutcome {
     let trimmed = trim_quotes(&req.query).replace('/', "\\");
     if trimmed.len() < 2 || trimmed.len() > 256 || trimmed.starts_with("\\\\") {
         return empty_walk();
@@ -211,6 +238,7 @@ pub fn execute_local_walk(req: &LocalWalkRequest, cancelled: &AtomicBool) -> Loc
         &mut queues,
         &WalkTurnCtx {
             req,
+            cache,
             query: &trimmed,
             cap,
             cancelled,
@@ -220,6 +248,7 @@ pub fn execute_local_walk(req: &LocalWalkRequest, cancelled: &AtomicBool) -> Loc
 
 struct WalkTurnCtx<'a> {
     req: &'a LocalWalkRequest,
+    cache: &'a WalkCache,
     query: &'a str,
     cap: usize,
     cancelled: &'a AtomicBool,
@@ -405,7 +434,7 @@ fn step_volume_queue(
             }
             true
         };
-        let ticket = SHARED_DIR_CACHE.lock().read(&dir);
+        let ticket = ctx.cache.lock().read(&dir);
         if let Some(entries) = &ticket.entries {
             if !entries.chunks(LOCAL_WALK_ENTRIES_PER_TURN).all(&mut scan) {
                 return false;
@@ -442,9 +471,7 @@ fn step_volume_queue(
             if entries.is_empty() {
                 processed += 1;
             }
-            SHARED_DIR_CACHE
-                .lock()
-                .publish_arc(&ticket, Arc::new(entries));
+            ctx.cache.lock().publish_arc(&ticket, Arc::new(entries));
         }
         if items.len() >= ctx.cap {
             break;
@@ -648,6 +675,16 @@ fn is_ready_local_root(root: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_sessions_share_directory_watches_until_the_walk_finishes() {
+        let first = LocalFileSearchSession::new();
+        let second = LocalFileSearchSession::new();
+        let walk = Arc::clone(&second.cache);
+        assert!(Arc::ptr_eq(&first.cache, &walk));
+        drop((first, second));
+        assert!(Arc::ptr_eq(&walk, &shared_dir_cache()));
+    }
 
     #[test]
     fn cancelled_enumeration_never_yields_a_publishable_directory() {

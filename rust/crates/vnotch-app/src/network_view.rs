@@ -1,10 +1,10 @@
 //! `StatusBarMenuHostStyle` and `StatusBarMenuItemStyle` in MainWindow.xaml.
 use crate::Result;
-use crate::canvas::{Canvas, Color, Target, WHITE, tint};
+use crate::canvas::{Canvas, Color, GlassOverlay, HISTORY_SECONDARY, Target, WHITE, tint};
 use crate::clock::Clip;
 use crate::menu_motion::{
     CheckedFades, Highlight, HoverMap, PanelHeight, PressState, SCROLL, Scrollbar, stable_key,
-    with_scale,
+    with_button,
 };
 use crate::network::{Action, Icon, Page, Row, Snapshot};
 use crate::power_view::{LEFT, TOP, divider, shell};
@@ -118,6 +118,93 @@ mod tests {
         view.advance_menu(&menu, 0.060, false);
         assert_eq!(view.hover.value(0), 0.0);
         assert_eq!(view.hover.value(1), 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_hover_reuses_measurements_and_refresh_updates_both_labels() -> Result<()> {
+        let locale = LocaleService::new(&[]);
+        let mut menu = Menu::new(Page::Adapters, &crate::network::sample(), &locale, true);
+        let _overlay = GlassOverlay::begin();
+        let mut view = View::new(120)?;
+        view.draw(&menu, &locale, "default")?;
+        let width = view.width;
+        let detail = view.measurements[1].detail_width;
+        menu.focus = Some(1);
+        view.advance_menu(&menu, 1. / 120., false);
+        view.draw(&menu, &locale, "default")?;
+        assert_eq!(view.width, width);
+        assert_eq!(view.measurements[1].detail_width, detail);
+
+        menu.rows[1].detail = String::new();
+        menu.rows[1].title = "Ethernet".repeat(20);
+        view.measure(&menu)?;
+        assert_eq!(view.measurements[1].detail_width, 0.);
+        assert_eq!(view.measurements[1].title, menu.rows[1].title);
+        let mut fresh = View::new(120)?;
+        fresh.measure(&menu)?;
+        assert_eq!(view.width, fresh.width);
+        menu.rows.truncate(1);
+        view.measure(&menu)?;
+        assert_eq!(view.measurements.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn glass_submenus_fit_the_highlight_and_reserve_space_for_checks() {
+        let locale = LocaleService::new(&[]);
+        let data = crate::network::sample();
+        let mut wifi = Menu::new(Page::Wifi, &data, &locale, true);
+        let toggle = wifi.rows.pop().unwrap();
+        wifi.rows = vec![toggle];
+        assert_eq!(wifi.detail_inset(), 38.);
+        let _overlay = GlassOverlay::begin();
+        assert_eq!(wifi.detail_inset(), BADGE_CENTER - BADGE_SIZE / 2.);
+        let adapters = Menu::new(Page::Adapters, &data, &locale, true);
+        assert_eq!(adapters.detail_inset(), 38. - Highlight::INSET);
+    }
+
+    #[test]
+    fn glass_adapter_selection_has_matching_top_and_bottom_corners() -> Result<()> {
+        let locale = LocaleService::new(&[]);
+        let mut menu = Menu::new(Page::Adapters, &crate::network::sample(), &locale, true);
+        menu.rows[0].checked = true;
+        let mut view = View::new(96)?;
+        let _overlay = GlassOverlay::begin();
+        view.draw(&menu, &locale, "default")?;
+        let x = u32::try_from(round(LEFT + Highlight::INSET + 3.))?;
+        let y = u32::try_from(round(TOP + menu.top(0) + 1.))?;
+        let bottom = y + u32::try_from(round(ROW_FILL_HEIGHT))? - 1;
+        let alpha = |row| view.image.get_pixel(x, row)[3];
+        assert!(alpha(y + 3) > 0);
+        for offset in 0..8 {
+            assert_eq!(alpha(y + offset), alpha(bottom - offset));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glass_adapter_action_uses_readable_secondary_ink() -> Result<()> {
+        let locale = LocaleService::new(&[]);
+        let menu = Menu::new(Page::Adapters, &crate::network::sample(), &locale, true);
+        let mut view = View::new(96)?;
+        let _overlay = GlassOverlay::begin();
+        view.draw(&menu, &locale, "default")?;
+        let row = &menu.rows[1];
+        let right = LEFT + view.width - menu.detail_inset();
+        let width = advance(&mut view.font, &row.detail, 11., view.scale)?.min(185.);
+        let top = TOP + menu.top(1);
+        let brightest = view
+            .image
+            .enumerate_pixels()
+            .filter(|(x, y, _)| {
+                (right - width..right).contains(&f64::from(*x))
+                    && (top..top + row.height()).contains(&f64::from(*y))
+            })
+            .map(|(_, _, px)| px[0])
+            .max()
+            .unwrap_or_default();
+        assert!(brightest > crate::canvas::MUTED_TEXT[0]);
         Ok(())
     }
 
@@ -262,6 +349,14 @@ mod tests {
 }
 
 const HEADER: f64 = 28.513_333;
+const ROW_FILL_HEIGHT: f64 = 34.;
+const DETAIL_INSET: f64 = 38.;
+const CHECK_INSET: f64 = 25.;
+pub(crate) const HOVER_SECONDS: f64 = 0.070;
+pub(crate) const BADGE_SIZE: f64 = 24.;
+pub(crate) const BADGE_CENTER: f64 = 30.;
+pub(crate) const ARROW_INSET: f64 = 25.5;
+
 pub struct Menu {
     pub page: Page,
     pub rows: Vec<Row>,
@@ -383,6 +478,17 @@ impl Menu {
         self.set_scroll(self.scroll + top.min(0.0) + (bottom - self.viewport()).max(0.0));
     }
 
+    fn detail_inset(&self) -> f64 {
+        if !GlassOverlay::active() {
+            return DETAIL_INSET;
+        }
+        match self.page {
+            Page::Wifi if self.rows.len() == 1 => BADGE_CENTER - BADGE_SIZE / 2.,
+            Page::Adapters => DETAIL_INSET - Highlight::INSET,
+            _ => DETAIL_INSET,
+        }
+    }
+
     pub fn selected(&self) -> Option<&Action> {
         self.focus
             .and_then(|i| self.rows.get(i))
@@ -476,7 +582,16 @@ pub(crate) fn atlas_initialized() -> bool {
     NETWORK_ICONS.get().is_some()
 }
 
+#[derive(Default)]
+struct RowMeasurement {
+    title: String,
+    title_width: f64,
+    detail: String,
+    detail_width: f64,
+}
+
 pub struct View {
+    measurements: Vec<RowMeasurement>,
     size: PanelHeight,
     highlight: Highlight,
     hover: HoverMap<usize>,
@@ -496,13 +611,14 @@ fn advance(font: &mut Font, text: &str, size: f32, scale: f64) -> Result<f64> {
     if text.is_empty() {
         return Ok(0.0);
     }
-    let short = text.chars().take(96).collect::<String>();
-    Ok(font.label(&short, size)?.advance / scale)
+    let end = text.char_indices().nth(96).map_or(text.len(), |(i, _)| i);
+    Ok(font.label(&text[..end], size)?.advance / scale)
 }
 
 impl View {
     pub fn new(dpi: u32) -> Result<Self> {
         Ok(Self {
+            measurements: Vec::new(),
             size: PanelHeight::default(),
             highlight: Highlight::settings_hover(),
             hover: HoverMap::default(),
@@ -519,12 +635,28 @@ impl View {
         })
     }
 
+    pub(crate) fn switch_submenu(&mut self, menu: &Menu) -> Result<()> {
+        self.measure(menu)?;
+        self.highlight = Highlight::settings_hover();
+        self.hover.snap(None);
+        self.press.snap_clear();
+        self.checked_fade = CheckedFades::default();
+        self.checked_opacity = CheckedFades::default();
+        self.enabled_fade = CheckedFades::default();
+        self.initialized = false;
+        Ok(())
+    }
+
     pub fn set_morphing(&mut self, morphing: bool) {
         self.size.set_bypass(morphing);
     }
 
     pub fn set_highlight_latch(&mut self, latched: bool) -> bool {
         self.highlight.set_latch(latched)
+    }
+
+    pub fn drag_button(&mut self, point: (f64, f64)) -> bool {
+        self.press.drag(point)
     }
 
     pub fn set_pressed(&mut self, index: Option<usize>) {
@@ -577,23 +709,44 @@ impl View {
         });
         self.highlight.select(target, keyboard);
         if keyboard || !self.initialized {
+            self.press.hover(None);
             self.hover.snap(menu.focus);
         } else {
-            self.hover.select(menu.focus, 0.070);
+            self.hover.select(menu.focus, HOVER_SECONDS);
+            self.press.hover(menu.focus);
         }
+    }
+
+    fn measure_rows(&mut self, menu: &Menu) -> Result<f64> {
+        let mut width: f64 = if menu.page == Page::Network {
+            314.0
+        } else {
+            220.0
+        };
+        self.measurements
+            .resize_with(menu.rows.len(), RowMeasurement::default);
+        for (row, measured) in menu.rows.iter().zip(&mut self.measurements) {
+            if measured.title != row.title {
+                measured.title_width =
+                    advance(&mut self.font, &row.title, 13.0, self.scale)?.min(215.0);
+                measured.title.clone_from(&row.title);
+            }
+            if measured.detail != row.detail {
+                measured.detail_width =
+                    advance(&mut self.font, &row.detail, 11.0, self.scale)?.min(185.0);
+                measured.detail.clone_from(&row.detail);
+            }
+            let padding = if row.icon == Icon::None { 56.0 } else { 102.0 };
+            width = width.max(measured.title_width + measured.detail_width + padding);
+        }
+        Ok(width)
     }
 
     pub fn measure(&mut self, menu: &Menu) -> Result<()> {
         let main = menu.page == Page::Network;
-        let mut width: f64 = if main { 314.0 } else { 220.0 };
+        let width = self.measure_rows(menu)?;
         // WPF measures the host once, then fixes its width while snapshots hydrate.
         if !main || self.width == 0.0 {
-            for row in &menu.rows {
-                let title = advance(&mut self.font, &row.title, 13.0, self.scale)?.min(215.0);
-                let detail = advance(&mut self.font, &row.detail, 11.0, self.scale)?.min(185.0);
-                let padding = if row.icon == Icon::None { 56.0 } else { 102.0 };
-                width = width.max(title + detail + padding);
-            }
             self.width = width + if menu.max_scroll() > 0.0 { SCROLL } else { 0.0 };
         }
         let height = 12.0 + menu.header() + menu.viewport();
@@ -663,7 +816,11 @@ impl View {
         } else {
             self.width
         };
-        self.highlight.draw(&mut canvas, row_width, menu.scroll);
+        self.highlight.draw(
+            &mut canvas,
+            (row_width, menu.scroll),
+            self.press.highlight(),
+        );
         let mut y = TOP + 6.0;
         if menu.page == Page::Network {
             canvas.menu_text(
@@ -680,7 +837,9 @@ impl View {
             .unwrap_or(&SWATCHES[0]);
         let style = Style {
             icons: network_icons()?,
+            measurements: &self.measurements,
             width: row_width,
+            detail_inset: menu.detail_inset(),
             accent: swatch.1,
             strong: swatch.2,
             hover: &self.hover,
@@ -714,7 +873,9 @@ impl View {
 
 struct Style<'a> {
     icons: &'a GrayImage,
+    measurements: &'a [RowMeasurement],
     width: f64,
+    detail_inset: f64,
     accent: Color,
     strong: Color,
     hover: &'a HoverMap<usize>,
@@ -734,9 +895,17 @@ impl Style<'_> {
         let check_t = self.checked.value(key, row.checked);
         let check_alpha = self.checked_opacity.value(key, row.checked);
         let enabled_t = self.enabled.value(key, row.enabled());
-        let (press_scale, press_alpha) = self.press.pose(index);
-        let result = with_scale(canvas, (w * 0.5, cy), press_scale, |canvas| {
-            self.background(canvas, row, (y, press_alpha, check_t, check_alpha));
+        let (button_transform, press_alpha) = self.press.visual(index);
+        self.background(
+            canvas,
+            (row, button_transform),
+            (y, press_alpha, check_t, check_alpha),
+        );
+        if row.icon != Icon::None {
+            canvas.target.opacity = (0.4 + 0.6 * enabled_t) * press_alpha;
+            self.badge(canvas, (row, button_transform), (cy, hover_t, check_t));
+        }
+        let result = with_button(canvas, (w * 0.5, cy), button_transform, |canvas| {
             if row.icon == Icon::None {
                 canvas.target.opacity = press_alpha;
                 return canvas.menu_text(
@@ -746,86 +915,121 @@ impl Style<'_> {
                 );
             }
             canvas.target.opacity = (0.4 + 0.6 * enabled_t) * press_alpha;
-            self.badge(canvas, row, (cy, hover_t, check_t));
-            self.labels(canvas, row, (cy, check_t))
+            self.labels(canvas, row, (index, cy, hover_t, check_t))
         });
         canvas.target.opacity = 1.0;
         result
     }
 
-    fn badge(&self, canvas: &mut Canvas<'_>, row: &Row, (cy, hover_t, check_t): (f64, f64, f64)) {
+    fn badge(
+        &self,
+        canvas: &mut Canvas<'_>,
+        (row, button): (&Row, crate::motion::ButtonTransform),
+        (cy, hover_t, check_t): (f64, f64, f64),
+    ) {
         let w = self.width;
-        let radius = 12.0 * (1.0 + 0.06 * check_t);
+        let zoom = button.scale * (1.0 + 0.06 * check_t);
+        let (rect, center) =
+            crate::menu_motion::row_badge(button, (w * 0.5, BADGE_CENTER, cy), (BADGE_SIZE, zoom));
         let opacity = canvas.target.opacity;
         let badge_alpha = 32.0 / 255.0 + (1.0 - 32.0 / 255.0) * check_t;
         canvas.target.opacity = opacity * badge_alpha;
         canvas.fill(
-            [30.0 - radius, cy - radius, radius * 2.0, radius * 2.0],
-            radius,
+            rect,
+            rect[2].min(rect[3]) * 0.5,
             tint(WHITE, self.accent, check_t),
         );
         let color = tint(WHITE, [28, 30, 35], check_t);
         let icon_alpha = (0.45 + 0.55 * hover_t) * (1.0 - check_t) + check_t;
         canvas.target.opacity = opacity * icon_alpha;
-        canvas.icon(
+        canvas.morph_icon(
+            1.0,
             (self.icons, row.icon as u32),
-            (30.0, cy),
-            (radius / 12.0, 0.0, color),
+            center,
+            (zoom, 0.0, color),
         );
         canvas.target.opacity = opacity;
         if matches!(row.action, Action::Open(_)) || row.icon == Icon::Dns && !row.enabled() {
             let nudge = if row.enabled() { 1.5 * hover_t } else { 0.0 };
-            canvas.icon(
+            let sx = crate::motion::liquid_axes(button.scale).0;
+            canvas.morph_icon(
+                1.0,
                 (self.icons, Icon::Arrow as u32),
-                (w - 25.5 + nudge, cy),
-                (1.0, 0.0, WHITE),
+                button.point((w * 0.5 + (w * 0.5 - ARROW_INSET + nudge) * sx, cy)),
+                (button.scale, 0.0, WHITE),
             );
         }
     }
 
-    fn labels(&self, canvas: &mut Canvas<'_>, row: &Row, (cy, check_t): (f64, f64)) -> Result<()> {
+    fn labels(
+        &self,
+        canvas: &mut Canvas<'_>,
+        row: &Row,
+        (index, cy, hover_t, check_t): (usize, f64, f64, f64),
+    ) -> Result<()> {
         let w = self.width;
-        let detail = advance(canvas.font, &row.detail, 11.0, canvas.target.scale)?
-            .min(185.0)
-            .min(w - 117.0);
+        let detail = self.measurements[index].detail_width.min(w - 117.0);
         canvas.menu_text(
             &row.title,
             (52.0, cy, (w - 102.0 - detail).min(215.0)),
             (13.0, WHITE),
         )?;
-        canvas.target.opacity *= 0.45 + 0.25 * check_t;
-        canvas.menu_text(&row.detail, (w - 38.0 - detail, cy, detail), (11.0, WHITE))?;
+        let ink = if GlassOverlay::active() {
+            tint(HISTORY_SECONDARY, WHITE, hover_t.max(check_t))
+        } else {
+            canvas.target.opacity *= 0.45 + 0.25 * check_t;
+            WHITE
+        };
+        canvas.menu_text(
+            &row.detail,
+            (w - self.detail_inset - detail, cy, detail),
+            (11.0, ink),
+        )?;
         Ok(())
     }
 
     fn background(
         &self,
         canvas: &mut Canvas<'_>,
-        row: &Row,
+        (row, button): (&Row, crate::motion::ButtonTransform),
         (y, alpha, check_t, check_alpha): (f64, f64, f64, f64),
     ) {
         let w = self.width;
         if check_t > 1e-4 {
-            // The selected border and accent must both let the moving highlight through.
-            let rect = [6.0, y + 1.0, w - 12.0, 34.0];
-            canvas.target.opacity = alpha * check_t * 34.0 / 255.0;
-            canvas.group(rect, |canvas| {
-                canvas.fill(rect, 8.0, WHITE);
-                // Canvas::group uses 8-bit fixed point. Preserve the original
-                // premultiplied AccentSubtleBrush values on black.
-                let tint_rgb = self.accent.map(|v| {
-                    let ink = (f64::from(v) * 30.0 / 255.0).round();
-                    byte(ink * 256.0 / 34.0)
+            let rect = button.rect([6.0, y + 1.0, w - 12.0, ROW_FILL_HEIGHT]);
+            let radius = button.radius(Highlight::ROW_RADIUS);
+            if GlassOverlay::active() {
+                canvas.target.opacity = alpha * check_t * 30. / 255.;
+                canvas.fill(rect, radius, self.accent);
+            } else {
+                let [left, top, width, height] = rect;
+                canvas.target.opacity = alpha * check_t * 34.0 / 255.0;
+                canvas.group(rect, |canvas| {
+                    canvas.fill(rect, radius, WHITE);
+                    // Canvas::group uses 8-bit fixed point. Preserve the original
+                    // premultiplied AccentSubtleBrush values on black.
+                    let tint_rgb = self.accent.map(|v| {
+                        let ink = (f64::from(v) * 30.0 / 255.0).round();
+                        byte(ink * 256.0 / 34.0)
+                    });
+                    canvas.fill(
+                        [left + 1.0, top + 1.0, width - 2.0, height - 2.0],
+                        radius - 1.0,
+                        tint_rgb,
+                    );
                 });
-                canvas.fill([7.0, y + 2.0, w - 14.0, 32.0], 7.0, tint_rgb);
-            });
+            }
         }
         if check_alpha > 1e-4 {
             canvas.target.opacity = alpha * check_alpha;
-            canvas.icon(
+            canvas.morph_icon(
+                1.0,
                 (self.icons, Icon::Check as u32),
-                (w - 25.0, y + row.height() / 2.0),
-                (0.7 + 0.3 * check_t, 0.0, self.strong),
+                button.point((
+                    w - CHECK_INSET + (DETAIL_INSET - self.detail_inset),
+                    y + row.height() / 2.0,
+                )),
+                ((0.7 + 0.3 * check_t) * button.scale, 0.0, self.strong),
             );
         }
     }

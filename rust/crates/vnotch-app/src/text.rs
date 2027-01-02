@@ -1,5 +1,3 @@
-//! Native grayscale glyph masks for text on a transparent layered window.
-
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -543,7 +541,6 @@ pub struct Label {
 }
 
 impl Label {
-    // A mirrored parent reverses the layout, but text must retain its reading order.
     fn mirror_glyphs(&mut self) -> Result<()> {
         if self.width != 0 {
             self.left = -self.left - f64::from(u32::try_from(self.width)?);
@@ -555,7 +552,6 @@ impl Label {
     }
 
     fn enhance(&mut self) {
-        // Animated grayscale text in WPF has higher midtone coverage.
         static LUT: OnceLock<[u8; 256]> = OnceLock::new();
         let lut = LUT.get_or_init(|| {
             std::array::from_fn(|i| {
@@ -826,9 +822,6 @@ impl SharedDWrite {
         face: &IDWriteFontFace,
         kind: FaceKind,
     ) -> Result<SharedCollection> {
-        // DirectWrite skips font fallback for PUA codepoints when the base collection
-        // only has our 12 KB subset segmdl2.ttf, so bind Icons fallback to the full
-        // system Segoe icon family while embedded glyphs still take the fast face path.
         if matches!(kind, FaceKind::Icons)
             && let Some(sys) = Self::system_icon_collection(factory)
         {
@@ -1228,8 +1221,6 @@ impl Font {
         Self::load(dpi, FaceKind::Text, true)
     }
 
-    // A RenderTargetBitmap can have a fractional DPI. Share the DirectWrite
-    // face while keeping its device-pixel masks separate from the window's.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "DirectWrite uses f32 scales"
@@ -1262,7 +1253,6 @@ impl Font {
 
     pub fn menu(dpi: u32, weight: Weight) -> Result<Self> {
         let mut font = Self::animated(dpi, weight)?;
-        // At fractional scale WPF resamples the menu's shadow intermediate surface.
         if (font.scale * 2.0).fract() != 0.0 {
             font.filter = Filter::Menu;
         }
@@ -1342,8 +1332,6 @@ impl Font {
         }
     }
 
-    /// Drops stale wrap/projected caches and oversized shaping scratch while keeping
-    /// hot compact glyph widths and recent label size buckets warm.
     pub fn trim_idle(&mut self) {
         self.trim_scratch();
         self.wrap_cache.clear_and_shrink();
@@ -1412,7 +1400,6 @@ impl Font {
         }
     }
 
-    // Line breaking only needs advances. Keep word measurements out of the glyph mask cache.
     fn word_advance(&mut self, word: &str, size: f32) -> Result<f64> {
         if let Some(&(cached_size, width)) = self.word_widths.get(word)
             && cached_size == size.to_bits()
@@ -1514,15 +1501,30 @@ impl Font {
             .clusters_into(self, (text, size), out)
     }
 
-    /// Sensitive text must never become a key in the long-lived label cache.
     pub fn private_lines<'a>(
         &mut self,
         text: &'a str,
         size: f32,
         width: f64,
     ) -> Result<Vec<&'a str>> {
-        self.fallback_family()?
-            .line_slices(self, text, (size, width * f64::from(self.scale)))
+        self.fallback_family()?.line_slices(
+            (self, text),
+            (size, width * f64::from(self.scale)),
+            true,
+        )
+    }
+
+    pub(crate) fn editor_lines<'a>(
+        &mut self,
+        text: &'a str,
+        size: f32,
+        width: f64,
+    ) -> Result<Vec<&'a str>> {
+        self.fallback_family()?.line_slices(
+            (self, text),
+            (size, width * f64::from(self.scale)),
+            false,
+        )
     }
 
     pub(crate) fn private_line_spans(
@@ -1647,8 +1649,6 @@ impl Font {
             let mut label = self.rasterize(text, size * self.scale, offset)?;
             if self.mirrored_parent {
                 label.mirror_glyphs()?;
-                // The mask already contains +offset. Mirroring negates it, so reflect
-                // around the same fractional origin as the unmirrored text.
                 label.left += 2.0 * f64::from(offset);
             }
             if matches!(self.filter, Filter::Menu) {
@@ -1656,7 +1656,6 @@ impl Font {
             } else if matches!(self.filter, Filter::Animated) {
                 label.enhance();
             }
-            // Viewbox scaling can generate many distinct fractional em sizes; evict oldest only.
             self.cache
                 .get_by_index_mut(bucket_idx)
                 .ok_or("missing label bucket")?

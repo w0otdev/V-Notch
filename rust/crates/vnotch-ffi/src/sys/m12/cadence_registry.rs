@@ -126,6 +126,37 @@ pub fn display_cadence_get_refresh_rate(hwnd_raw: isize) -> Option<i32> {
     (24..=1000).contains(&hz).then_some(hz)
 }
 
+/// Returns the window and text colors when a Windows contrast theme is active.
+#[must_use]
+pub fn high_contrast_colors() -> Option<([u8; 3], [u8; 3])> {
+    use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor};
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+
+    let mut setting = HIGHCONTRASTW {
+        cbSize: u32::try_from(size_of::<HIGHCONTRASTW>()).ok()?,
+        ..Default::default()
+    };
+    // SAFETY: The writable HIGHCONTRASTW and its size match SPI_GETHIGHCONTRAST.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            setting.cbSize,
+            (&raw mut setting).cast(),
+            0,
+        )
+    };
+    if ok == 0 || setting.dwFlags & HCF_HIGHCONTRASTON == 0 {
+        return None;
+    }
+    let rgb = |index| {
+        // SAFETY: Both indices are documented system color constants.
+        let [r, g, b, _] = unsafe { GetSysColor(index) }.to_le_bytes();
+        [r, g, b]
+    };
+    Some((rgb(COLOR_WINDOW), rgb(COLOR_WINDOWTEXT)))
+}
+
 /// Reads Windows personalization `EnableTransparency` (`true` on query failure, matching C++).
 #[must_use]
 pub fn read_system_transparency() -> bool {

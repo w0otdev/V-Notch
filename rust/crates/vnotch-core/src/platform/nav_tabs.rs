@@ -4,16 +4,17 @@ use crate::error::VnCoreError;
 use crate::platform::geometry::round_to_i32_ties_even;
 
 /// Default comma-separated navigation tab order.
-pub const DEFAULT_NAV_TABS: &str = "Media,Secondary,Timer,AudioMixer,Camera,AiUsage";
+pub const DEFAULT_NAV_TABS: &str = "Media,Secondary,Timer,AudioMixer,Camera,AiUsage,Notes";
 
 /// Canonical supported navigation tab keys in default order.
-pub const SUPPORTED_NAV_TAB_KEYS: [&str; 6] = [
+pub const SUPPORTED_NAV_TAB_KEYS: [&str; 7] = [
     "Media",
     "Secondary",
     "Timer",
     "AudioMixer",
     "Camera",
     "AiUsage",
+    "Notes",
 ];
 
 const HYSTERESIS_BAND_FACTOR: f64 = 0.55;

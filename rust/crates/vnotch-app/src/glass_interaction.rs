@@ -6,6 +6,7 @@ pub struct LensInput {
     pub pointer: (f64, f64),
     pub active: f64,
     pub press: f64,
+    pub flex: f64,
     pub light: (f64, f64),
 }
 
@@ -15,6 +16,7 @@ impl LensInput {
         pointer: (0.5, 0.5),
         active: 0.0,
         press: 0.0,
+        flex: 1.1,
         light: (0.15, -0.15),
     };
 
@@ -74,10 +76,29 @@ impl Interaction {
         self.last_ms.get_or_insert(now);
     }
 
+    pub fn notch_press(&mut self, point: (f64, f64), compact: bool, now: f64) {
+        if compact {
+            self.press(point, now);
+        } else {
+            self.move_to(point, false, now);
+            self.state.press = 0.;
+            self.state.press_velocity = 0.;
+            self.output.press = 0.;
+        }
+    }
+
     pub fn press(&mut self, point: (f64, f64), now: f64) {
         self.move_to(point, true, now);
+        self.state.x = self.state.target_x;
+        self.state.y = self.state.target_y;
+        self.state.velocity_x = 0.;
+        self.state.velocity_y = 0.;
+        self.state.active = 1.;
+        self.state.active_velocity = 0.;
         self.state.press_target = 1.0;
         self.state.press = 0.7;
+        self.state.press_velocity = 0.;
+        self.output.update(&self.state, true);
     }
 
     pub fn release(&mut self, inside: bool, now: f64) {
@@ -108,13 +129,42 @@ impl Interaction {
                 self.last_ms = (!settled).then_some(now);
             }
         }
-        self.output
+        let mut sample = self.output;
+        if reduced_motion {
+            sample.press = 0.0;
+            sample.flex = 0.0;
+        }
+        sample
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_controls_do_not_press_the_lens() {
+        let mut interaction = Interaction::default();
+        interaction.notch_press((0.85, 0.25), false, 40.);
+        interaction.move_to((0.8, 0.3), true, 48.);
+        assert_eq!(interaction.sample(56., false).press, 0.);
+        interaction.notch_press((0.5, 0.5), true, 80.);
+        assert!(interaction.sample(80., false).press > 0.);
+        interaction.notch_press((0.4, 0.6), false, 90.);
+        assert_eq!(interaction.sample(90., false).press, 0.);
+    }
+
+    #[test]
+    fn click_between_frames_starts_at_the_contact_point() {
+        let mut interaction = Interaction::default();
+        interaction.press((0.85, 0.25), 40.);
+        let hit = interaction.sample(40., false);
+        assert_eq!(hit.pointer, (0.85, 0.25));
+        assert!(hit.active * hit.press > 0.5);
+        interaction.release(true, 42.);
+        let released = interaction.sample(58., false);
+        assert!(released.press > 0. && released.press < hit.press);
+    }
 
     #[test]
     fn drag_release_and_leave_return_to_exact_rest_without_an_idle_timer() {
@@ -124,10 +174,10 @@ mod tests {
         assert!(!interaction.animating());
         interaction.press((0.75, 0.25), 6000.0);
         let pressed = interaction.sample(6016.0, false);
-        assert!(pressed.press > 0.7 && pressed.pointer.0 < 0.75);
-        // The first x displacement is below the WPF lens upload threshold.
+        assert!(pressed.press > 0.7);
+        assert_eq!(pressed.pointer, (0.75, 0.25));
         assert!(interaction.state.light_x > rest.light.0);
-        assert_eq!(pressed.light.0, rest.light.0);
+        assert!(pressed.light.0 > rest.light.0);
         assert!(pressed.light.1 > rest.light.1);
         assert!(interaction.sample(6032.0, false).light.0 > rest.light.0);
         interaction.move_to((1.25, -0.25), false, 6036.0);
@@ -151,6 +201,10 @@ mod tests {
         interaction.press((0.9, 0.45), 0.0);
         let pressed = interaction.sample(1.0, true);
         assert_eq!(pressed.pointer, (0.9, 0.45));
+        assert!(pressed.flex.abs() < f64::EPSILON);
+        assert!(pressed.press.abs() < f64::EPSILON);
+        let restored = interaction.sample(1.5, false);
+        assert!(restored.flex > 0.0 && restored.press > 0.99);
         assert!((pressed.light.1 - 0.45).abs() < 1e-9);
         assert!(!interaction.animating());
         interaction.move_to((0.6, 0.6), false, 2.0);

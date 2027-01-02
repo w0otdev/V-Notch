@@ -3,7 +3,7 @@ use crate::Result;
 use crate::canvas::{Canvas, Color, Target, WHITE, tint};
 use crate::clock::Clip;
 use crate::menu_motion::{
-    Highlight, HoverMap, PanelHeight, PressState, SCROLL, Scrollbar, Tween, with_scale,
+    Highlight, HoverMap, PanelHeight, PressState, SCROLL, Scrollbar, Tween, with_button,
 };
 use crate::power::{Snapshot, summary};
 use crate::render::byte;
@@ -17,6 +17,7 @@ use vnotch_core::power::BatterySnapshot;
 pub const WIDTH: f64 = 274.0;
 pub const LEFT: f64 = 24.0;
 pub const TOP: f64 = 20.0;
+pub(crate) const SHADOW_OFFSET: i32 = 5;
 const LINE: f64 = 15.513_333;
 const ROW: f64 = 36.0;
 const DIVIDER: f64 = 15.0;
@@ -26,6 +27,20 @@ pub const PLAN_VIEWPORT: f64 = 220.0;
 mod tests {
     use super::*;
     use crate::power::Plan;
+
+    #[test]
+    fn glass_menu_controls_start_on_a_clear_surface_after_a_skin_change() {
+        let mut image = RgbaImage::new(320, 200);
+        shell(&mut image, 250., 140., 1.);
+        assert_eq!(image.get_pixel(100, 60)[3], 255);
+        {
+            let _overlay = crate::canvas::GlassOverlay::begin();
+            shell(&mut image, 250., 140., 1.);
+            assert!(image.as_raw().iter().all(|&v| v == 0));
+        }
+        shell(&mut image, 250., 140., 1.);
+        assert_eq!(image.get_pixel(100, 60)[3], 255);
+    }
 
     #[test]
     fn fractional_menu_background_covers_the_inside_of_the_rim() {
@@ -448,6 +463,10 @@ impl View {
         self.highlight.set_latch(latched)
     }
 
+    pub fn drag_button(&mut self, point: (f64, f64)) -> bool {
+        self.press.drag(point)
+    }
+
     pub fn set_pressed(&mut self, action: Option<Action>) {
         self.press.set(action, (0.985, 0.70));
     }
@@ -487,9 +506,11 @@ impl View {
             .map(|(cy, _)| (cy - ROW / 2.0 - TOP - 5.0, ROW - 2.0));
         self.highlight.select(target, keyboard);
         if keyboard || !self.initialized {
+            self.press.hover(None);
             self.hover.snap(focus);
         } else {
             self.hover.select(focus, 0.140);
+            self.press.hover(focus);
         }
     }
 
@@ -660,8 +681,11 @@ impl View {
         } else {
             WIDTH
         };
-        self.highlight
-            .draw(&mut canvas, if in_list { plan_width } else { WIDTH }, 0.0);
+        self.highlight.draw(
+            &mut canvas,
+            (if in_list { plan_width } else { WIDTH }, 0.0),
+            self.press.highlight(),
+        );
         canvas.target.clip = clip;
         for line in lines {
             canvas.left(&line, (16.0, y + LINE / 2.0, 242.0), (13.0, [178; 3]))?;
@@ -745,22 +769,19 @@ impl RowStyle<'_> {
     fn draw_badge(
         &self,
         canvas: &mut Canvas<'_>,
-        (cy, icon): (f64, u32),
+        (cy, icon, button): (f64, u32, crate::motion::ButtonTransform),
         (opacity, check_t, hover_t): (f64, f64, f64),
     ) {
-        let badge_scale = 1.0 + 0.06 * check_t;
-        let radius = 12.0 * badge_scale;
+        let badge_scale = button.scale * (1.0 + 0.06 * check_t);
+        let (rect, center) =
+            crate::menu_motion::row_badge(button, (WIDTH * 0.5, 30.0, cy), (24.0, badge_scale));
         let badge_alpha = (32.0 / 255.0) + (1.0 - 32.0 / 255.0) * check_t;
         let badge_color = tint(WHITE, self.accent, check_t);
         canvas.target.opacity = opacity * badge_alpha;
-        canvas.fill(
-            [30.0 - radius, cy - radius, 2.0 * radius, 2.0 * radius],
-            radius,
-            badge_color,
-        );
+        canvas.fill(rect, rect[2].min(rect[3]) * 0.5, badge_color);
         canvas.target.opacity = opacity * (0.45 + 0.55 * hover_t.max(check_t));
         let color = tint(WHITE, [28, 30, 35], check_t);
-        canvas.icon((self.icons, icon), (30.0, cy), (badge_scale, 0.0, color));
+        canvas.morph_icon(1.0, (self.icons, icon), center, (badge_scale, 0.0, color));
     }
 
     #[expect(
@@ -780,7 +801,7 @@ impl RowStyle<'_> {
             Action::Settings => 0.0,
         };
         let hover_t = self.hover.value(action);
-        let (press_scale, press_alpha) = self.press.pose(action);
+        let (button_transform, press_alpha) = self.press.visual(action);
         let base_opacity = if action == Action::Settings {
             1.0
         } else {
@@ -788,8 +809,12 @@ impl RowStyle<'_> {
         };
         let opacity = base_opacity * press_alpha;
         let cy = y + ROW / 2.0;
-        let result = with_scale(canvas, (WIDTH * 0.5, cy), press_scale, |canvas| {
-            self.draw_badge(canvas, (cy, icon), (opacity, check_t, hover_t));
+        self.draw_badge(
+            canvas,
+            (cy, icon, button_transform),
+            (opacity, check_t, hover_t),
+        );
+        let result = with_button(canvas, (WIDTH * 0.5, cy), button_transform, |canvas| {
             canvas.target.opacity = opacity;
             let inset = if action != Action::Settings && self.menu.max_scroll() > 0.0 {
                 SCROLL
@@ -817,12 +842,17 @@ pub fn divider(canvas: &mut Canvas<'_>, width: f64, y: f64) -> f64 {
 // WPF draws the 1 DIP translucent rim around the black interior, then
 // composites both over the 22 DIP shadow displaced 5 DIP downwards.
 pub fn shell(image: &mut RgbaImage, width: f64, height: f64, scale: f64) {
-    draw_shell(image, (width, height), scale, Shell::Status);
+    draw_shell(
+        image,
+        (width, height),
+        scale,
+        Shell::Status { radius: 12.0 },
+    );
 }
 
 #[derive(Clone, Copy)]
 pub enum Shell {
-    Status,
+    Status { radius: f64 },
     Taskbar { origin: (f64, f64), opacity: u8 },
 }
 
@@ -830,16 +860,23 @@ impl Shell {
     fn rim(self, dy: f64, half: f64) -> f64 {
         match self {
             Self::Taskbar { .. } => 36.0,
-            Self::Status if dy < 0.0 => 22.0 - dy * 34.0 / half,
-            Self::Status => 22.0 - dy * 9.0 / half,
+            Self::Status { .. } if dy < 0.0 => 22.0 - dy * 34.0 / half,
+            Self::Status { .. } => 22.0 - dy * 9.0 / half,
         }
     }
 }
 
 pub fn draw_shell(image: &mut RgbaImage, (width, height): (f64, f64), scale: f64, shell: Shell) {
-    let (origin, opaque) = match shell {
-        Shell::Status => ((LEFT, TOP), true),
-        Shell::Taskbar { origin, opacity } => (origin, opacity == 255),
+    if crate::canvas::GlassOverlay::active() {
+        image.as_mut().fill(0);
+        return;
+    }
+    let (origin, opaque, radius) = match shell {
+        Shell::Status { radius } => ((LEFT, TOP), true, radius),
+        Shell::Taskbar { origin, opacity } => {
+            let t = f64::from(opacity) / 255.0;
+            (origin, opacity == 255, 12.0 * (1.0 + t * (1.0 - t)))
+        }
     };
     let half = height / 2.0;
     for (y, row) in (0_u32..).zip(image.rows_mut()) {
@@ -848,13 +885,13 @@ pub fn draw_shell(image: &mut RgbaImage, (width, height): (f64, f64), scale: f64
         let rim = shell.rim(dy, half);
         for (x, pixel) in (0_u32..).zip(row) {
             let px = (f64::from(x) + 0.5) / scale - origin.0;
-            let dx = (px - width / 2.0).abs() - width / 2.0 + 12.0;
-            let v = dy.abs() - half + 12.0;
+            let dx = (px - width / 2.0).abs() - width / 2.0 + radius;
+            let v = dy.abs() - half + radius;
             let d = if dx > 0.0 && v > 0.0 {
                 dx.hypot(v)
             } else {
                 dx.max(v)
-            } - 12.0;
+            } - radius;
             if opaque && d < -1.0 - 0.5 / scale {
                 pixel.0 = [0, 0, 0, 255];
                 continue;
@@ -864,7 +901,10 @@ pub fn draw_shell(image: &mut RgbaImage, (width, height): (f64, f64), scale: f64
             // fractional DPI the two coverage masks overlap in one pixel.
             let border = (0.5 - d * scale).clamp(0.0, 1.0) - black;
             let white = border * rim * (1.0 - black);
-            let shadow = shadow(dx - 11.0, (dy - 5.0).abs() - half + 1.0);
+            let shadow = shadow(
+                dx - (radius - 1.0),
+                (dy - f64::from(SHADOW_OFFSET)).abs() - half + 1.0,
+            );
             pixel.0 = shell.compose(black, white, shadow);
         }
     }
@@ -893,16 +933,16 @@ impl Shell {
 // corner both edges attenuate the shadow, even inside the radius.
 fn shadow(horizontal: f64, vertical: f64) -> f64 {
     let corner = (14.0 - horizontal.abs()).max(0.0) * (14.0 - vertical.abs()).max(0.0);
-    122.4 * blur(horizontal) * blur(vertical) * (1.0 - corner / 480.0)
+    122.4 * shadow_blur(horizontal, 22.) * shadow_blur(vertical, 22.) * (1.0 - corner / 480.0)
 }
 
-fn blur(distance: f64) -> f64 {
-    if distance < -22.0 {
+pub(crate) fn shadow_blur(distance: f64, spread: f64) -> f64 {
+    if distance < -spread {
         return 1.0;
     }
-    if distance > 22.0 {
+    if distance > spread {
         return 0.0;
     }
-    let x = distance / (22.0 / 3.0);
+    let x = distance / (spread / 3.0);
     1.0 / (1.0 + (1.5976 * x + 0.07056 * x * x * x).exp())
 }

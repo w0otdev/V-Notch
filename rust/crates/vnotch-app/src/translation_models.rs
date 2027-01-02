@@ -281,6 +281,7 @@ pub enum Operation {
 #[derive(Default)]
 struct Signal {
     stop: AtomicBool,
+    runtime_percent: AtomicU8,
     progress: AtomicU8,
 }
 
@@ -364,8 +365,12 @@ impl Job {
     pub fn cancel(&self) {
         self.signal.stop.store(true, Ordering::Release);
     }
-    pub fn percent(&self) -> u8 {
-        self.signal.progress.load(Ordering::Relaxed)
+    pub fn progress(&self) -> (u8, bool) {
+        let runtime = self.signal.runtime_percent.load(Ordering::Relaxed);
+        if runtime > 0 {
+            return (runtime, true);
+        }
+        (self.signal.progress.load(Ordering::Relaxed), false)
     }
 }
 
@@ -567,6 +572,25 @@ fn download(spec: &ModelStoreFsRequest, signal: &Signal) -> Result<()> {
     let root = Path::new(&spec.root)
         .parent()
         .ok_or("Missing models root")?;
+    if spec.repository != LITE.repo_id {
+        let profile = root.parent().ok_or("Missing translation profile")?;
+        vnotch_rust::sys::m11::runtime_dl::ensure_cpu_runtime(
+            &backend::vulkan_runtime_dir(profile),
+            true,
+            || !signal.stop.load(Ordering::Acquire),
+            |done, total| {
+                let percent = done
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or_default()
+                    .clamp(1, 99);
+                signal
+                    .runtime_percent
+                    .store(u8::try_from(percent).unwrap_or(1), Ordering::Relaxed);
+            },
+        )?;
+        signal.runtime_percent.store(0, Ordering::Relaxed);
+    }
     let json = serde_json::to_string(spec)?;
     let request = BuiltinModelDownloadReq {
         models_root: root,

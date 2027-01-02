@@ -1,5 +1,4 @@
-//! Control Center wireless list and Bluetooth radio page.
-use super::{Frame, HIT_AREA, NotchView, Preview, Result, Surface, power_win32 as panel};
+use super::{Frame, HIT_AREA, NotchView, Result, StatusMenus, Surface, power_win32 as panel};
 use crate::bluetooth::{Action, Menu};
 use crate::bluetooth_view::View;
 use crate::bluetooth_worker::Worker;
@@ -52,6 +51,7 @@ mod tests {
             handoff: None,
             outgoing: None,
             morph: StatusMenuMorph::default(),
+            glass: Default::default(),
             closing: None,
             last_bounds: None,
             last: 0.0,
@@ -152,8 +152,75 @@ pub(super) struct Session {
 }
 
 impl Session {
-    // MainWindow.WirelessBattery starts reading when the status bar appears.
-    // Keep the last readings for the first paint and release the idle worker on collapse.
+    pub(super) fn begin_close(&mut self, now: f64, instant: bool) -> bool {
+        if instant || self.popup.as_ref().is_none_or(|p| p.last_bounds.is_none()) {
+            return false;
+        }
+        if let Some(popup) = &mut self.popup
+            && popup.closing.is_none()
+        {
+            popup.end_drag();
+            popup.closing = Some(panel::CloseFade::start(popup.pose, now));
+            if !popup.menu.wireless
+                && self.strip.is_some()
+                && let Some(worker) = &mut self.worker
+            {
+                worker.select(Some(true));
+            }
+        }
+        true
+    }
+
+    fn step_view(
+        &mut self,
+        (now, reduced): (f64, bool),
+        locale: &vnotch_core::i18n::LocaleService,
+        accent: &str,
+    ) -> Result<Option<(f64, f64, bool)>> {
+        let Some(popup) = &mut self.popup else {
+            return Ok(None);
+        };
+        let active = !popup.flag(BT_SETTLED) || popup.morph.moving();
+        let dt = if active {
+            (now - popup.last) / 1000.0
+        } else {
+            0.0
+        };
+        popup.last = now;
+        let scroll_done = popup.step_scroll(dt, reduced);
+        let dirty = popup.flag(BT_DIRTY) || popup.view.moving();
+        popup.set_flag(BT_DIRTY, dirty);
+        popup.view.advance(dt, reduced);
+        popup
+            .view
+            .set_morphing(popup.glass.enabled() || popup.morph.moving());
+        if popup.flag(BT_DIRTY) {
+            let _overlay = popup
+                .glass
+                .enabled()
+                .then(crate::canvas::GlassOverlay::begin);
+            popup.view.draw(&popup.menu, locale, accent)?;
+        }
+        let anchor = if popup.menu.wireless { 71.0 } else { 123.0 };
+        Ok(Some((dt, anchor, scroll_done)))
+    }
+
+    pub(super) fn close(&mut self) -> bool {
+        if let Some(mut popup) = self.popup.take() {
+            popup.end_drag();
+            if self.strip.is_none() {
+                self.worker = None;
+            } else if popup.closing.is_none()
+                && !popup.menu.wireless
+                && let Some(worker) = &mut self.worker
+            {
+                worker.select(Some(true));
+            }
+            return true;
+        }
+        false
+    }
+
     pub(super) fn sync(&mut self, hwnd: HWND, visible: bool) -> Result<()> {
         if visible == self.strip.is_some() {
             return Ok(());
@@ -197,7 +264,11 @@ impl Session {
     }
     pub(super) fn moving(&self) -> bool {
         self.popup.as_ref().is_some_and(|p| {
-            p.closing.is_some() || !p.flag(BT_SETTLED) || p.morph.moving() || p.scroll_moving()
+            p.closing.is_some()
+                || !p.flag(BT_SETTLED)
+                || p.morph.moving()
+                || p.glass.moving()
+                || p.scroll_moving()
         })
     }
     pub(super) fn open(&self) -> bool {
@@ -277,6 +348,7 @@ struct Popup {
     handoff: Option<StatusMenuHandoff>,
     outgoing: Option<panel::OutgoingWindow>,
     morph: StatusMenuMorph,
+    glass: super::glass_win32::MenuGlass,
     closing: Option<panel::CloseFade>,
     last_bounds: Option<RECT>,
     last: f64,
@@ -289,7 +361,7 @@ struct Popup {
 impl Drop for Popup {
     fn drop(&mut self) {
         if !self.hwnd.is_null() {
-            // SAFETY: Both windows belong to the current UI thread.
+            // SAFETY: The owning UI thread tears down its popup while its window state is still live.
             unsafe {
                 if IsWindow(self.hwnd) != 0 {
                     DestroyWindow(self.hwnd);
@@ -300,6 +372,98 @@ impl Drop for Popup {
 }
 
 impl Popup {
+    fn show_surface(
+        &mut self,
+        (frame, offset, scale): (&Frame, f64, f64),
+        current: &mut Option<RECT>,
+        (anchor, work, changed): (f64, RECT, bool),
+    ) -> Result<()> {
+        let target = (self.menu.width(), self.view.height);
+        self.morph.retarget_size(target);
+        let mut pose = self.pose;
+        let (dx, dy) = self.morph.offset();
+        pose.x += dx;
+        pose.y += dy;
+        let size = self.morph.current_size(target);
+        let mut pos = bluetooth_pos(frame, offset, (anchor, pose), scale);
+        let bounds = panel::fit_panel(
+            &mut pos,
+            work,
+            (pose.scale_x * scale, pose.scale_y * scale),
+            size,
+        );
+        if self.glass.enabled() {
+            let first = self.surface.is_none();
+            let redraw = self.flag(BT_DIRTY);
+            let shown = self.glass.present(
+                (self.hwnd, &mut self.surface),
+                (&self.view.image, redraw),
+                (bounds, (LEFT, TOP)),
+            )?;
+            self.set_flag(BT_DIRTY, false);
+            self.last_bounds = Some(shown);
+            *current = Some(shown);
+            if first {
+                panel::show(self.hwnd);
+                self.outgoing = None;
+            }
+            return Ok(());
+        }
+        if !changed && current.is_some_and(|b| b.left == bounds.left && b.top == bounds.top) {
+            return Ok(());
+        }
+        self.last_bounds = Some(bounds);
+        *current = Some(bounds);
+        self.upload_surface((pos, target), (pose, scale), changed)
+    }
+
+    fn upload_surface(
+        &mut self,
+        (pos, target): (POINT, (f64, f64)),
+        (pose, scale): (MenuSurfaceMotionState, f64),
+        changed: bool,
+    ) -> Result<()> {
+        let composed = self.morph.compose(&self.view.image, target, scale);
+        let source = composed.unwrap_or(&self.view.image);
+        let first = changed && panel::upload(&mut self.surface, source, pose, scale)?;
+        self.set_flag(BT_DIRTY, false);
+        let surface = self.surface.as_ref().ok_or("Missing Bluetooth surface")?;
+        surface.show_at(self.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
+        if first {
+            panel::show(self.hwnd);
+            self.outgoing = None;
+        }
+        Ok(())
+    }
+
+    fn seed_handoff(
+        &mut self,
+        (frame, scale): (&Frame, f64),
+        (reduced, blur): (bool, bool),
+        ((offset, anchor, now), work): ((f64, f64, f64), RECT),
+    ) -> bool {
+        let Some(handoff) = self.handoff.take() else {
+            return false;
+        };
+        let mut target = bluetooth_pos(frame, offset, (anchor, panel::initial_motion(true)), scale);
+        let rect = panel::fit_panel(
+            &mut target,
+            work,
+            (scale, scale),
+            (self.menu.width(), self.view.height),
+        );
+        let ctx = panel::switch_context(rect, (scale, now), (blur, reduced));
+        self.morph.start(&handoff, ctx);
+        self.pose = if reduced {
+            panel::initial_motion(true)
+        } else {
+            handoff.pose
+        };
+        self.last = now;
+        self.set_flag(BT_SETTLED, reduced);
+        true
+    }
+
     fn new(
         hwnd: HWND,
         view: View,
@@ -321,6 +485,7 @@ impl Popup {
             handoff,
             outgoing,
             morph: StatusMenuMorph::default(),
+            glass: Default::default(),
             closing: None,
             last_bounds: None,
             last,
@@ -359,7 +524,8 @@ impl Popup {
     fn capture_handoff(&self, scale: f64) -> Option<StatusMenuHandoff> {
         let bounds = self.closing.is_none().then_some(self.last_bounds?)?;
         Some(panel::capture_handoff(
-            self.morph.presented(&self.view.image),
+            self.glass
+                .handoff_controls(self.morph.presented(&self.view.image)),
             (bounds, scale),
             self.pose,
             self.morph.velocity(),
@@ -524,6 +690,7 @@ impl Popup {
             WM_LBUTTONDOWN => {
                 self.pressed = hit.filter(|a| !matches!(a, Action::Device(_)));
                 self.view.set_pressed(self.pressed, self.menu.wireless);
+                self.view.drag_button(point);
             }
             WM_LBUTTONUP => {
                 self.view.set_pressed(None, self.menu.wireless);
@@ -532,6 +699,9 @@ impl Popup {
             WM_MOUSEMOVE if self.pressed.is_some() => {
                 self.view
                     .set_pressed(self.pressed.filter(|a| Some(*a) == hit), self.menu.wireless);
+                if self.view.drag_button(point) {
+                    self.set_flag(BT_DIRTY, true);
+                }
             }
             _ => {}
         }
@@ -606,170 +776,48 @@ fn bluetooth_pos(
     }
 }
 
-impl Preview {
-    pub(super) fn close_bluetooth(&mut self) {
-        if let Some(mut popup) = self.bluetooth.popup.take() {
-            popup.end_drag();
-            if self.bluetooth.strip.is_none() {
-                self.bluetooth.worker = None;
-            } else if popup.closing.is_none()
-                && !popup.menu.wireless
-                && let Some(worker) = &mut self.bluetooth.worker
-            {
-                worker.select(Some(true));
-            }
-            self.clicks.popup = None;
-        }
-    }
-
-    pub(super) fn dismiss_bluetooth(&mut self, now: f64) {
-        if self.bluetooth.open() {
-            self.status_menu_closed(now);
-        }
-        if self.probe
-            || self.reduced_motion
-            || self
-                .bluetooth
-                .popup
-                .as_ref()
-                .is_none_or(|p| p.last_bounds.is_none())
+impl Session {
+    fn present_menu(
+        &mut self,
+        context @ panel::MenuFrame {
+            frame,
+            offset,
+            now,
+            reduced,
+            center,
+            scale,
+            settings,
+            locale,
+            live,
+        }: panel::MenuFrame<'_>,
+        bounds: &mut Option<RECT>,
+    ) -> Result<()> {
+        let work = panel::work_area(center)?;
+        if let Some(popup) = &mut self.popup
+            && popup.glass.sync(
+                (popup.hwnd, scale, now),
+                (settings, reduced, live),
+                context.button(panel::StatusMenu::Bluetooth),
+                &mut popup.handoff,
+            )?
         {
-            self.close_bluetooth();
-            return;
+            popup.morph = StatusMenuMorph::default();
+            popup.pose = panel::initial_motion(true);
+            popup.set_flag(BT_DIRTY, true);
         }
-        if let Some(popup) = &mut self.bluetooth.popup
-            && popup.closing.is_none()
-        {
-            popup.end_drag();
-            popup.closing = Some(panel::CloseFade::start(popup.pose, now));
-            if !popup.menu.wireless
-                && self.bluetooth.strip.is_some()
-                && let Some(worker) = &mut self.bluetooth.worker
-            {
-                worker.select(Some(true));
-            }
-        }
-        self.clicks.popup = None;
-    }
-
-    pub(super) fn toggle_bluetooth(&mut self, now: f64) -> Result<()> {
-        if !self.view.settings.show_bluetooth_indicator {
-            return Ok(());
-        }
-        if self.bluetooth.open() {
-            self.dismiss_bluetooth(now);
-            return Ok(());
-        }
-        let (handoff, outgoing) = self.begin_status_switch(0);
-        if !self.probe && self.bluetooth.worker.is_none() {
-            let mut worker = Worker::start(self.hwnd as isize)?;
-            worker.select(Some(true));
-            self.bluetooth.worker = Some(worker);
-        }
-        let view = View::new(self.surface.renderer.dpi)?;
-        let menu = self.bluetooth.wireless_menu(self.probe);
-        let hwnd = panel::create(
-            self.hwnd,
-            self.monitor_center,
-            w!("VNotchNativeBluetooth"),
-            w!("V-Notch Bluetooth"),
-        )?;
-        super::apply_visibility(hwnd, self.view.settings.invisible_mode);
-        let (pose, pending) = panel::opening_handoff(handoff, self.reduced_motion);
-        self.bluetooth.popup = Some(Popup::new(
-            hwnd,
-            view,
-            menu,
-            (pose, pending, outgoing, now, self.reduced_motion),
-        ));
-        Ok(())
-    }
-
-    fn paint_bluetooth_closing(&mut self, now: f64) -> Result<bool> {
-        let Some(popup) = &mut self.bluetooth.popup else {
-            return Ok(false);
-        };
-        let Some(fade) = popup.closing else {
-            return Ok(false);
-        };
-        if fade.step(&mut popup.pose, now) {
-            self.close_bluetooth();
-            return Ok(true);
-        }
-        if let Some(bounds) = popup.last_bounds {
-            panel::paint_closing(
-                popup.hwnd,
-                &mut popup.surface,
-                popup.morph.presented(&popup.view.image),
-                (bounds, popup.pose, self.surface.scale),
-            )?;
-        } else {
-            self.close_bluetooth();
-        }
-        Ok(true)
-    }
-
-    pub(super) fn paint_bluetooth(&mut self, frame: &Frame, now: f64) -> Result<()> {
-        if self.paint_bluetooth_closing(now)? || self.bluetooth.popup.is_none() {
-            return Ok(());
-        }
-        let offsets = crate::settings_editor::control_offsets(&self.view.settings);
-        let Some(offset) = frame.battery.offset(&offsets, 0) else {
-            self.close_bluetooth();
+        let Some((dt, anchor, scroll_done)) =
+            self.step_view((now, reduced), locale, &settings.accent_color)?
+        else {
             return Ok(());
         };
-        if self.view.target() == NotchView::Compact
-            || self.view.running()
-            || self.visibility.hidden()
-            || self.view.controls.dragging()
-        {
-            if self.visibility.hidden() || self.view.controls.dragging() {
-                self.close_bluetooth();
-            } else {
-                self.dismiss_bluetooth(now);
-            }
-            return Ok(());
-        }
-        self.present_bluetooth(frame, offset, now)
-    }
-
-    fn step_bluetooth_view(&mut self, now: f64) -> Result<Option<(f64, f64, bool)>> {
-        let reduced = self.reduced_motion;
-        let Some(popup) = &mut self.bluetooth.popup else {
-            return Ok(None);
-        };
-        let active = !popup.flag(BT_SETTLED) || popup.morph.moving();
-        let dt = if active {
-            (now - popup.last) / 1000.0
-        } else {
-            0.0
-        };
-        popup.last = now;
-        let scroll_done = popup.step_scroll(dt, reduced);
-        let dirty = popup.flag(BT_DIRTY) || popup.view.moving();
-        popup.set_flag(BT_DIRTY, dirty);
-        popup.view.advance(dt, reduced);
-        popup.view.set_morphing(popup.morph.moving());
-        if popup.flag(BT_DIRTY) {
-            let accent = &self.view.settings.accent_color;
-            popup
-                .view
-                .draw(&popup.menu, &self.surface.renderer.locale, accent)?;
-        }
-        let anchor = if popup.menu.wireless { 71.0 } else { 123.0 };
-        Ok(Some((dt, anchor, scroll_done)))
-    }
-
-    fn present_bluetooth(&mut self, frame: &Frame, offset: f64, now: f64) -> Result<()> {
-        let reduced = self.reduced_motion;
-        let work = panel::work_area(self.monitor_center)?;
-        let Some((dt, anchor, scroll_done)) = self.step_bluetooth_view(now)? else {
+        let Some(popup) = &mut self.popup else {
             return Ok(());
         };
-        let seeded = self.seed_bluetooth_handoff(frame, (offset, anchor, now), work);
-        let Some(popup) = &mut self.bluetooth.popup else {
-            return Ok(());
-        };
+        let seeded = popup.seed_handoff(
+            (frame, scale),
+            (reduced, settings.enable_blur_effects),
+            ((offset, anchor, now), work),
+        );
         let changed =
             popup.flag(BT_DIRTY) || !popup.flag(BT_SETTLED) || seeded || popup.morph.moving();
         let step_dt = if seeded { 0.0 } else { dt };
@@ -778,103 +826,81 @@ impl Preview {
             && !popup.view.moving()
             && scroll_done;
         popup.set_flag(BT_SETTLED, settled);
-        self.show_bluetooth_surface(frame, offset, (anchor, work, changed))
+        popup.show_surface((frame, offset, scale), bounds, (anchor, work, changed))
     }
+}
 
-    fn seed_bluetooth_handoff(
-        &mut self,
-        frame: &Frame,
-        (offset, anchor, now): (f64, f64, f64),
-        work: RECT,
-    ) -> bool {
-        let scale = self.surface.scale;
-        let reduced = self.reduced_motion;
-        let Some(popup) = &mut self.bluetooth.popup else {
-            return false;
-        };
-        let Some(handoff) = popup.handoff.take() else {
-            return false;
-        };
-        let mut target = bluetooth_pos(frame, offset, (anchor, panel::initial_motion(true)), scale);
-        let rect = panel::fit_panel(
-            &mut target,
-            work,
-            (scale, scale),
-            (popup.menu.width(), popup.view.height),
-        );
-        let ctx = panel::switch_context(rect, (scale, now), self);
-        let Some(popup) = &mut self.bluetooth.popup else {
-            return false;
-        };
-        popup.morph.start(&handoff, ctx);
-        popup.pose = if reduced {
-            panel::initial_motion(true)
-        } else {
-            handoff.pose
-        };
-        popup.last = now;
-        popup.set_flag(BT_SETTLED, reduced);
-        true
-    }
-
-    fn upload_bluetooth_surface(
-        popup: &mut Popup,
-        (pos, target): (POINT, (f64, f64)),
-        (pose, scale): (MenuSurfaceMotionState, f64),
-        changed: bool,
-    ) -> Result<()> {
-        let composed = popup.morph.compose(&popup.view.image, target, scale);
-        let source = composed.unwrap_or(&popup.view.image);
-        let first = changed && panel::upload(&mut popup.surface, source, pose, scale)?;
-        popup.set_flag(BT_DIRTY, false);
-        let surface = popup.surface.as_ref().ok_or("Missing Bluetooth surface")?;
-        surface.show_at(popup.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
-        if first {
-            panel::show(popup.hwnd);
-            popup.outgoing = None;
+impl StatusMenus<'_> {
+    pub(super) fn toggle_bluetooth(&mut self, now: f64) -> Result<()> {
+        if !self.view.settings.show_bluetooth_indicator {
+            return Ok(());
         }
+        if self.status.bluetooth.open() {
+            panel::StatusMenu::Bluetooth.dismiss(self, now);
+            return Ok(());
+        }
+        let (handoff, outgoing) = panel::StatusMenu::Bluetooth.begin_switch(self);
+        if !self.probe && self.status.bluetooth.worker.is_none() {
+            let mut worker = Worker::start(self.hwnd as isize)?;
+            worker.select(Some(true));
+            self.status.bluetooth.worker = Some(worker);
+        }
+        let view = View::new(self.surface.renderer.dpi)?;
+        let menu = self.status.bluetooth.wireless_menu(self.probe);
+        let hwnd = panel::create(
+            self.hwnd,
+            self.center,
+            w!("VNotchNativeBluetooth"),
+            w!("V-Notch Bluetooth"),
+        )?;
+        super::apply_visibility(hwnd, self.view.settings.invisible_mode);
+        let (pose, pending) = panel::opening_handoff(handoff, self.reduced_motion);
+        self.status.bluetooth.popup = Some(Popup::new(
+            hwnd,
+            view,
+            menu,
+            (pose, pending, outgoing, now, self.reduced_motion),
+        ));
         Ok(())
     }
 
-    fn show_bluetooth_surface(
-        &mut self,
-        frame: &Frame,
-        offset: f64,
-        (anchor, work, changed): (f64, RECT, bool),
-    ) -> Result<()> {
-        let scale = self.surface.scale;
-        let Some(popup) = &mut self.bluetooth.popup else {
+    pub(super) fn paint_bluetooth(&mut self, frame: &Frame, now: f64) -> Result<()> {
+        let Some(popup) = &mut self.status.bluetooth.popup else {
             return Ok(());
         };
-        let target = (popup.menu.width(), popup.view.height);
-        popup.morph.retarget_size(target);
-        let mut pose = popup.pose;
-        let (dx, dy) = popup.morph.offset();
-        pose.x += dx;
-        pose.y += dy;
-        let size = popup.morph.current_size(target);
-        let mut pos = bluetooth_pos(frame, offset, (anchor, pose), scale);
-        let bounds = panel::fit_panel(
-            &mut pos,
-            work,
-            (pose.scale_x * scale, pose.scale_y * scale),
-            size,
-        );
-        if !changed
-            && self
-                .clicks
-                .popup
-                .is_some_and(|b| b.left == bounds.left && b.top == bounds.top)
-        {
+        if let Some(fade) = popup.closing {
+            let done = if popup.glass.enabled() {
+                popup
+                    .glass
+                    .close((popup.hwnd, &mut popup.surface), &popup.view.image, now)?
+            } else {
+                fade.paint(
+                    (&mut popup.pose, popup.last_bounds),
+                    (popup.hwnd, &mut popup.surface),
+                    ((&popup.morph, &popup.view.image), (now, self.surface.scale)),
+                )?
+            };
+            if done {
+                panel::StatusMenu::Bluetooth.close(self);
+            }
             return Ok(());
         }
-        popup.last_bounds = Some(bounds);
-        self.clicks.popup = Some(bounds);
-        Self::upload_bluetooth_surface(popup, (pos, target), (pose, scale), changed)
+        let Some(offset) = panel::StatusMenu::Bluetooth.presentation_offset(self, frame, now)
+        else {
+            return Ok(());
+        };
+        let context = self.surface.menu_frame(
+            (frame, offset, now),
+            self.center,
+            (&self.view.settings, self.reduced_motion),
+        );
+        self.status
+            .bluetooth
+            .present_menu(context, &mut self.clicks.popup)
     }
 
     fn bluetooth_settings(&mut self, now: f64) {
-        self.dismiss_bluetooth(now);
+        panel::StatusMenu::Bluetooth.dismiss(self, now);
         if self.probe {
             return;
         }
@@ -901,7 +927,7 @@ impl Preview {
         let reduced = self.reduced_motion || self.probe;
         let scale = self.surface.scale;
         let (redraw, schedule) = {
-            let Some(popup) = &mut self.bluetooth.popup else {
+            let Some(popup) = &mut self.status.bluetooth.popup else {
                 return false;
             };
             let delta = super::coalesce_wheel_delta(popup.hwnd, msg);
@@ -909,7 +935,7 @@ impl Preview {
             popup.apply_wheel(delta, point, (now, reduced))
         };
         if schedule {
-            self.schedule(now);
+            self.needs_schedule = true;
         }
         redraw
     }
@@ -919,12 +945,12 @@ impl Preview {
         reason = "Route the same menu actions from mouse and keyboard on the UI thread"
     )]
     pub(super) fn bluetooth_event(&mut self, msg: &MSG, now: f64) -> Result<bool> {
-        let Some(popup) = &mut self.bluetooth.popup else {
+        let Some(popup) = &mut self.status.bluetooth.popup else {
             return Ok(false);
         };
         if popup.closing.is_some() {
             if !panel::is_status_input(msg.message) {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
             }
             return Ok(false);
         }
@@ -933,11 +959,11 @@ impl Preview {
         }
         let key = u16::try_from(msg.wParam).ok();
         if msg.message == WM_KEYDOWN && key == Some(VK_ESCAPE) {
-            self.escape_status_menu(0, now);
+            panel::StatusMenu::Bluetooth.escape(self, now);
             return Ok(true);
         }
         if msg.message == WM_CLOSE {
-            self.dismiss_bluetooth(now);
+            panel::StatusMenu::Bluetooth.dismiss(self, now);
             return Ok(true);
         }
         let previous = popup.menu.focus;
@@ -958,7 +984,7 @@ impl Preview {
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
                 popup.view.set_keyboard(false);
                 if msg.message == WM_MOUSEMOVE && !popup.flag(BT_TRACK_LEAVE) {
-                    Self::track_window_leave(popup.hwnd)?;
+                    super::WindowInput::track_window_leave(popup.hwnd)?;
                     popup.set_flag(BT_TRACK_LEAVE, true);
                 }
                 popup.pointer(msg, self.surface.scale)
@@ -974,7 +1000,7 @@ impl Preview {
                 None
             }
             _ => {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, self.clipboard, msg);
                 return Ok(false);
             }
         };
@@ -990,7 +1016,7 @@ impl Preview {
             {
                 popup.handoff = popup.capture_handoff(self.surface.scale);
             }
-            popup.change(action, self.bluetooth.worker.as_mut(), self.probe);
+            popup.change(action, self.status.bluetooth.worker.as_mut(), self.probe);
             if !self.probe {
                 let cue = match action {
                     Action::Radio if popup.menu.radio => InteractionCue::ToggleOn,

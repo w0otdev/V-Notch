@@ -594,39 +594,6 @@ fn validate_map_params(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CornerShape {
-    Circle,
-    Squircle,
-    General { n: f64, inv_n: f64 },
-}
-
-impl CornerShape {
-    #[inline]
-    fn from_power_factor(power_factor: f64) -> Self {
-        let n = normalize_power_factor(power_factor);
-        if (n - 2.0).abs() < 0.01 {
-            Self::Circle
-        } else if (n - 3.0).abs() < 0.01 {
-            Self::Squircle
-        } else {
-            Self::General { n, inv_n: 1.0 / n }
-        }
-    }
-
-    #[inline]
-    fn corner_inside(self, r: f64, qx: f64, qy: f64) -> f64 {
-        match self {
-            Self::Circle => r - (qx * qx + qy * qy).sqrt().max(1e-12),
-            Self::Squircle => r - (qx * qx * qx + qy * qy * qy).max(1e-4).cbrt(),
-            Self::General { n, inv_n } => {
-                let (clamped_x, clamped_y) = (qx.max(1e-4), qy.max(1e-4));
-                r - (clamped_x.powf(n) + clamped_y.powf(n)).powf(inv_n)
-            }
-        }
-    }
-}
-
 struct RowBuildCtx {
     out_w: i32,
     src_w: i32,
@@ -650,10 +617,12 @@ struct RowBuildCtx {
     lift: f64,
     dome_pull: f64,
     lever: f64,
+    lut_scale: f64,
+    power_factor: f64,
+    snell_lip_width: f64,
+    profile_scale: f64,
     inv_half_x: f64,
     inv_half_y: f64,
-    lut_scale: f64,
-    corner_shape: CornerShape,
     anchor_top_center_distortion: bool,
 }
 
@@ -677,8 +646,6 @@ impl RowBuildCtx {
         let min_half = half_x.min(half_y).max(0.0);
         let top_r = (p.top_corner_radius * p.out_scale).clamp(0.0, min_half);
         let (rim, dome_pull, lever) = Self::rim_and_bend(p, min_half);
-        #[allow(clippy::cast_precision_loss, reason = "lut_len fits in f64")]
-        let lut_scale = (lut_len - 1) as f64;
         Self {
             out_w: p.out_w,
             src_w: p.src_w,
@@ -704,8 +671,11 @@ impl RowBuildCtx {
             lever,
             inv_half_x: 1.0 / half_x.max(0.5),
             inv_half_y: 1.0 / half_y.max(0.5),
-            lut_scale,
-            corner_shape: CornerShape::from_power_factor(ext.power_factor),
+            snell_lip_width: 0.0,
+            profile_scale: 0.0,
+            #[allow(clippy::cast_precision_loss, reason = "lut_len fits in f64")]
+            lut_scale: (lut_len - 1) as f64,
+            power_factor: ext.power_factor,
             anchor_top_center_distortion: ext.anchor_top_center_distortion,
         }
     }
@@ -817,24 +787,26 @@ impl RowBuildCtx {
     fn eval_rim_span(
         &self,
         rim_lut: RimLut<'_>,
-        (r, qy, ly, row_base_y, row_off_bytes): (f64, f64, f64, f64, i32),
+        (ly, row_base_y, row_off_bytes): (f64, f64, i32),
         dst: &mut RimSpanDst<'_>,
     ) {
-        let bx_minus_r = self.half_x - r;
         let max_x_i64 = i64::from(self.max_x);
         let base_x_delta = self.margin - self.shift_x;
         for (rel, cell) in dst.span.iter_mut().enumerate() {
             let x = (dst.start + rel) as i32;
             let lx = f64::from(x) - self.cx;
-            let qx = lx.abs() - bx_minus_r;
-            let inside = if qx > 0.0 && qy > 0.0 {
-                self.corner_shape.corner_inside(r, qx, qy)
-            } else if qx > qy {
-                r - qx
-            } else {
-                r - qy
-            };
-            if inside <= 0.0 || inside >= self.rim {
+            let edge = rounded_rect_edge_superellipse(
+                RoundedRectQuery {
+                    px: lx,
+                    py: ly + self.lift,
+                    bx: self.half_x,
+                    by: self.half_y + self.lift,
+                    top_radius: self.top_r,
+                    bottom_radius: self.bottom_r,
+                },
+                self.power_factor,
+            );
+            if edge.inside <= 0.0 || edge.inside >= self.rim {
                 let ix = (i64::from(x) + self.x_delta_i64).clamp(0, max_x_i64) as i32;
                 let off = row_off_bytes + ix * 4;
                 *cell = [off, 0, off, 0, off, 0];
@@ -842,7 +814,7 @@ impl RowBuildCtx {
                 let base_x = f64::from(x) + base_x_delta;
                 self.build_rim_cell(
                     rim_lut,
-                    (inside, (lx, ly), (base_x, row_base_y)),
+                    (edge, (lx, ly), (base_x, row_base_y)),
                     (dst.noise, cell),
                 );
             }
@@ -855,20 +827,21 @@ impl RowBuildCtx {
         meta: (f64, f64, f64, f64, i32),
         cells: &mut [[i32; 6]],
     ) {
-        let (r, qy, ly, _, row_off_bytes) = meta;
+        let (r, qy, ly, row_base_y, row_off_bytes) = meta;
+        let row = (ly, row_base_y, row_off_bytes);
         let (outer_l, outer_r) = self.compute_outer_span(cells.len());
         let (inner_l, inner_r) = self.compute_inner_span(r, qy, (outer_l, outer_r));
         let mut noise = self.make_row_noise(ly);
         self.fill_passthrough_span(&mut cells[..outer_l], 0, row_off_bytes);
         if inner_l < inner_r {
             let mut left = RimSpanDst::new(&mut cells[outer_l..inner_l], outer_l, &mut noise);
-            self.eval_rim_span(rim_lut, meta, &mut left);
+            self.eval_rim_span(rim_lut, row, &mut left);
             self.fill_passthrough_span(&mut cells[inner_l..inner_r], inner_l, row_off_bytes);
             let mut right = RimSpanDst::new(&mut cells[inner_r..outer_r], inner_r, &mut noise);
-            self.eval_rim_span(rim_lut, meta, &mut right);
+            self.eval_rim_span(rim_lut, row, &mut right);
         } else {
             let mut full = RimSpanDst::new(&mut cells[outer_l..outer_r], outer_l, &mut noise);
-            self.eval_rim_span(rim_lut, meta, &mut full);
+            self.eval_rim_span(rim_lut, row, &mut full);
         }
         self.fill_passthrough_span(&mut cells[outer_r..], outer_r, row_off_bytes);
     }
@@ -903,37 +876,82 @@ impl RowBuildCtx {
     fn build_rim_cell(
         &self,
         rim_lut: RimLut<'_>,
-        geom: (f64, (f64, f64), (f64, f64)),
+        geom: (GlassEdge, (f64, f64), (f64, f64)),
         (noise, cell): (
             &mut Option<(RowNoiseSampler, RowNoiseSampler)>,
             &mut [i32; 6],
         ),
     ) {
-        let (inside, local, base) = geom;
-        let depth = inside * self.inv_rim;
+        let (edge, local, base) = geom;
+        let depth = edge.inside * self.inv_rim;
         let one_minus_dist = (1.0 - depth).max(0.0);
         let grazing = one_minus_dist * one_minus_dist;
-        let pos = depth * depth * self.lut_scale;
+        let (distance, rate) = if self.snell_lip_width > 0.0 {
+            (depth * self.profile_scale, self.profile_scale)
+        } else {
+            (depth * depth, 2.0 * depth)
+        };
+        let pos = distance * self.lut_scale;
         let (a, b, idx) = rim_lut.sample_pair(pos);
         #[allow(clippy::cast_precision_loss, reason = "idx < lut.len() fits in f64")]
-        let ray = lerp_f64(a, b, pos - (idx as f64)) - grazing * self.dome_pull;
-        let factor = ray.clamp(0.05, 1.25);
-        let axis = (-local.0 * self.inv_half_x, -local.1 * self.inv_half_y);
-        let travel = (1.0 - factor) * self.lever * one_minus_dist;
-        let (mut sx, mut sy) = (base.0 + axis.0 * travel, base.1 + axis.1 * travel);
+        let curve = lerp_f64(a, b, pos - (idx as f64));
+        let curve_slope = (b - a) * self.lut_scale * rate;
+        let derivative = curve_slope + 2.0 * one_minus_dist * self.dome_pull;
+        let ray = curve - grazing * self.dome_pull;
+        let position = (local.0 * self.inv_half_x, local.1 * self.inv_half_y);
+        let (axis, shift, radial_step, split) = if self.snell_lip_width > 0.0 {
+            let (travel, step, split) = self.snell_ray(depth, 1.0 - ray, derivative);
+            let axis = liquid_glass_axis(edge, position, depth);
+            let scale = self.lever / self.profile_scale;
+            let loss = (1.0 - curve).min(0.5);
+            let pull = scale * loss * grazing;
+            let shift = (
+                axis.0 * travel - position.0 * pull,
+                axis.1 * travel - position.1 * pull,
+            );
+            let slope = if curve > 0.5 { curve_slope } else { 0.0 };
+            let falloff = scale * self.inv_rim * (slope * grazing + 2.0 * loss * one_minus_dist);
+            let projection = axis.0 * position.0 + axis.1 * position.1;
+            let shrink = axis.0 * axis.0 * self.inv_half_x + axis.1 * axis.1 * self.inv_half_y;
+            let radial_step = step + projection * falloff - pull * shrink;
+            (axis, shift, radial_step, split)
+        } else {
+            let factor = ray.clamp(0.05, 1.25);
+            let axis = (-position.0, -position.1);
+            let travel = (1.0 - factor) * self.lever * one_minus_dist;
+            let slope = if (ray - factor).abs() == 0.0 {
+                derivative
+            } else {
+                0.0
+            };
+            let step = 1.0 - self.lever * self.inv_rim * (1.0 - factor + one_minus_dist * slope);
+            let shift = (axis.0 * travel, axis.1 * travel);
+            (axis, shift, step, (self.u_chroma * 2.0).min(3.0) * grazing)
+        };
+        let (mut sx, mut sy) = (base.0 + shift.0, base.1 + shift.1);
         if let Some((noise_x, noise_y)) = noise.as_mut() {
             let px = local.0 * 0.055;
             let ds = self.distort * 5.0 * grazing;
             sx += (noise_x.sample(px) * 2.0 - 1.0) * ds;
             sy += (noise_y.sample(px + 19.7) * 2.0 - 1.0) * ds;
         }
-        let slope = if (ray - factor).abs() == 0.0 {
-            (b - a) * self.lut_scale * (2.0 * depth) + 2.0 * one_minus_dist * self.dome_pull
-        } else {
-            0.0
-        };
-        let radial_step = 1.0 - self.lever * self.inv_rim * (1.0 - factor + one_minus_dist * slope);
-        self.write_rim_cell(cell, ((sx, sy), axis), (grazing, radial_step));
+        self.write_rim_cell(cell, ((sx, sy), axis), (split, radial_step));
+    }
+
+    #[inline]
+    fn snell_ray(&self, depth: f64, bend: f64, derivative: f64) -> (f64, f64, f64) {
+        const ETA: f64 = 1.0 / 1.5;
+        let (sin_i, falloff) =
+            liquid_glass_slope(depth, bend, derivative, self.rim / self.snell_lip_width);
+        let incident_cos = (1.0 - sin_i * sin_i).sqrt();
+        let transmitted_cos = (1.0 - ETA * ETA * sin_i * sin_i).sqrt();
+        let tangent = sin_i * (transmitted_cos - ETA * incident_cos)
+            / (incident_cos * transmitted_cos + ETA * sin_i * sin_i);
+        let path = self.lever * (1.0 + tangent * tangent);
+        let step =
+            1.0 - path * self.inv_rim * falloff * (1.0 / incident_cos - ETA / transmitted_cos);
+        let split = (0.05 * self.u_chroma * path * ETA * ETA * sin_i / transmitted_cos).min(3.0);
+        (self.lever * tangent, step, split)
     }
 
     #[inline]
@@ -948,8 +966,7 @@ impl RowBuildCtx {
         optics: (f64, f64),
     ) {
         let (sample, axis) = geom;
-        let (grazing, radial_step) = optics;
-        let ca_s = (self.u_chroma * 2.0).min(3.0) * grazing;
+        let (ca_s, radial_step) = optics;
         if radial_step.abs() > 1.5 {
             let spread = (radial_step.abs() - 1.0) * 0.25;
             let (dx, dy) = (axis.0 * spread, axis.1 * spread);
@@ -1039,16 +1056,82 @@ pub fn build_refraction_rows_parallel_with_ext(
     out_map: &mut [i32],
 ) -> Result<(), VnCoreError> {
     validate_map_params(params, lut.len(), out_map.len())?;
+    let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
+    build_map_rows(params, &ctx, lut, out_map);
+    Ok(())
+}
+
+/// Builds the live lens with Snell refraction along the superellipse normal.
+///
+/// # Errors
+/// Returns `InvalidArg` on invalid geometry, non-finite parameters or short buffers.
+pub fn build_liquid_glass_map(
+    params: &GlassMapParams,
+    optics: GlassMapOpticsExt,
+    lut: &[f64],
+    out_map: &mut [i32],
+) -> Result<(), VnCoreError> {
+    validate_map_params(params, lut.len(), out_map.len())?;
+    let mut ctx = RowBuildCtx::from_params(params, lut.len(), optics);
+    ctx.lift = 0.0;
+    ctx.rim = ctx.rim.min(0.65 * ctx.half_x.min(ctx.half_y));
+    ctx.inv_rim = 1.0 / ctx.rim.max(1.0);
+    ctx.profile_scale = (ctx.rim / ctx.half_x.min(ctx.half_y).max(1.0)).max(0.5);
+    ctx.snell_lip_width = (ctx.rim * if params.bevel_mode >= 1 { 0.18 } else { 0.12 }).max(1.5);
+    let bevel = if params.bevel_mode >= 1 { 0.36 } else { 0.16 };
+    ctx.dome_pull = bevel * (params.refraction_b * 0.45).clamp(0.0, 1.0);
+    let strength = params.refraction.clamp(0.0, 3.0);
+    let gain = if strength > 1e-4 {
+        0.25 + 0.95 * strength
+    } else {
+        0.0
+    };
+    let bend = params.edge_bend.max(0.0) * gain;
+    ctx.lever = ctx.rim * (bend / (1.0 + bend));
+    build_map_rows(params, &ctx, lut, out_map);
+    Ok(())
+}
+
+/// Projects the centerward curvature onto the edge tangent for both optical rays.
+#[must_use]
+pub fn liquid_glass_axis(edge: GlassEdge, position: (f64, f64), depth: f64) -> (f64, f64) {
+    let tangent = (-edge.inward_y, edge.inward_x);
+    let along = position.0 * tangent.0 + position.1 * tangent.1;
+    let pull = 0.85 * along * (1.0 - depth);
+    let length = (1.0 + pull * pull).sqrt();
+    (
+        (edge.inward_x - tangent.0 * pull) / length,
+        (edge.inward_y - tangent.1 * pull) / length,
+    )
+}
+
+/// Returns the sine of incidence and its inward falloff for the rolled glass edge.
+#[must_use]
+pub fn liquid_glass_slope(depth: f64, bend: f64, derivative: f64, roll_scale: f64) -> (f64, f64) {
+    let height = 0.68 + 0.28 * bend.clamp(0.0, 1.0);
+    let envelope = (1.0 - depth).powi(2);
+    let mut falloff = 2.0 * (1.0 - depth) * height;
+    if bend > 0.0 && bend < 1.0 {
+        falloff += 0.28 * envelope * derivative;
+    }
+    let shoulder = envelope * height;
+    let roll = (1.0 - depth * roll_scale).max(0.0);
+    let sin_i = shoulder + (0.99 - shoulder) * roll * roll;
+    falloff = falloff * (1.0 - roll * roll) + (0.99 - shoulder) * 2.0 * roll * roll_scale;
+    (sin_i, falloff)
+}
+
+fn build_map_rows(params: &GlassMapParams, ctx: &RowBuildCtx, lut: &[f64], out_map: &mut [i32]) {
+    let rim_lut = RimLut {
+        lut,
+        all_finite: lut.iter().all(|v| v.is_finite()),
+    };
+    let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
+    let total_ints = usize::try_from(params.out_h).unwrap_or(0) * row_ints;
+    let out_map = &mut out_map[..total_ints];
     #[cfg(not(miri))]
     if params.out_h >= MAP_PAR_THRESHOLD_ROWS {
-        let ctx = RowBuildCtx::from_params(params, lut.len(), ext);
-        let rim_lut = RimLut {
-            lut,
-            all_finite: lut.iter().all(|v| v.is_finite()),
-        };
-        let row_ints = usize::try_from(ctx.out_w).unwrap_or(0) * 6;
-        let total_ints = usize::try_from(params.out_h).unwrap_or(0) * row_ints;
-        out_map[..total_ints]
+        out_map
             .par_chunks_mut(MAP_PAR_STRIPE_ROWS * row_ints)
             .enumerate()
             .for_each(|(stripe_idx, stripe)| {
@@ -1058,10 +1141,12 @@ pub fn build_refraction_rows_parallel_with_ext(
                     ctx.build_row(rim_lut, y, dst_row);
                 }
             });
-        return Ok(());
+        return;
     }
     let _ = (MAP_PAR_THRESHOLD_ROWS, MAP_PAR_STRIPE_ROWS);
-    build_refraction_rows_with_ext((params, ext), lut, (0, params.out_h), out_map)
+    for (y, row) in (0..params.out_h).zip(out_map.chunks_exact_mut(row_ints)) {
+        ctx.build_row(rim_lut, y, row);
+    }
 }
 
 type RowNoisePair = (RowNoiseSampler, RowNoiseSampler);
@@ -1488,6 +1573,19 @@ mod tests {
 
     use super::*;
     use crate::glass::miri_safe_proptest_config;
+
+    #[test]
+    fn rolled_glass_flattens_before_the_middle_and_has_a_continuous_slope() {
+        let slope = |depth| liquid_glass_slope(depth, 0.4, 0., 1. / 0.12);
+        assert!(slope(0.).0 > 0.98);
+        assert!(slope(0.25).0 > 2. * slope(0.5).0);
+        assert_eq!(slope(1.), (0., 0.));
+        let step = 1e-6;
+        for depth in [0.05, 0.12, 0.25, 0.5, 0.9] {
+            let derivative = (slope(depth - step).0 - slope(depth + step).0) / (2. * step);
+            assert!((slope(depth).1 - derivative).abs() < 1e-4);
+        }
+    }
 
     #[test]
     fn superellipse_corner_extends_beyond_circular_arc() {

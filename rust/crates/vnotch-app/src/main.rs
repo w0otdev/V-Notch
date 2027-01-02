@@ -1,13 +1,4 @@
-//! Standalone Win32 V-Notch desktop. Run with --island for the floating shape.
-//! --no-widget shows the narrow layout without clock or system indicators.
-//! Click the pill to open Media, the clock for Timer, the speaker for Mixer, or Home to return.
-//! Drag a tab or status icon horizontally to reorder it. The order is saved in the native preview profile.
-//! Click Clipboard for the preview's own history. Ctrl+V imports rich text, images or files. Right click a card for actions.
-//! Open the Camera tab and click its panel to start or stop a local preview.
-//! Click the background to collapse. Right-click the preview or tray icon to open the app menu.
-//! --benchmark <directory> times the same draws without image encoding or comparison.
-//! --compare <directory> consumes the WPF test's frames in <directory>/wpf.
-
+//! Windows desktop entry point for the V-Notch application.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![cfg_attr(
     test,
@@ -88,6 +79,9 @@ mod navigation;
 mod network;
 mod network_view;
 mod network_worker;
+mod notes;
+mod notes_store;
+mod notes_view;
 mod notification;
 mod notification_view;
 mod onboarding;
@@ -106,6 +100,7 @@ mod sounds;
 mod system_monitor;
 mod system_tray;
 mod text;
+mod text_field;
 mod timer;
 mod timer_view;
 mod translation_models;

@@ -417,21 +417,25 @@ impl LlamaApi {
         Ok(api)
     }
 
-    fn try_load_cpu_dir(dir: &Path) -> Result<Self, VnCoreError> {
+    fn lock_cpu_dir(dir: &Path) -> Result<Vec<File>, VnCoreError> {
         let is_avx2 = dir
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("avx2"));
         let is_noavx = dir
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("noavx"));
-        let cpu_locks = if is_avx2 {
-            Self::lock_and_verify_manifest(dir, &CPU_AVX2_ASSETS)?
+        if is_avx2 {
+            Self::lock_and_verify_manifest(dir, &CPU_AVX2_ASSETS)
         } else if is_noavx {
-            Self::lock_and_verify_manifest(dir, &CPU_NOAVX_ASSETS)?
+            Self::lock_and_verify_manifest(dir, &CPU_NOAVX_ASSETS)
         } else {
             Self::lock_and_verify_manifest(dir, &CPU_AVX2_ASSETS)
-                .or_else(|_| Self::lock_and_verify_manifest(dir, &CPU_NOAVX_ASSETS))?
-        };
+                .or_else(|_| Self::lock_and_verify_manifest(dir, &CPU_NOAVX_ASSETS))
+        }
+    }
+
+    fn try_load_cpu_dir(dir: &Path) -> Result<Self, VnCoreError> {
+        let cpu_locks = Self::lock_cpu_dir(dir)?;
         let mut deps = Vec::with_capacity(3);
         for req in ["ggml-base.dll", "ggml-cpu.dll", "ggml.dll"] {
             let p = dir.join(req);
@@ -546,6 +550,11 @@ fn collect_runtime_candidates(runtime_dir: &Path, avx2: bool) -> (Vec<PathBuf>, 
         push_unique_path(&mut bundled, mod_dir);
     }
     collect_runtime_candidates_with_bundled(runtime_dir, &bundled, avx2)
+}
+
+pub(crate) fn cpu_runtime_available(runtime_dir: &Path, avx2: bool) -> bool {
+    let (_, dirs) = collect_runtime_candidates(runtime_dir, avx2);
+    dirs.iter().any(|dir| LlamaApi::lock_cpu_dir(dir).is_ok())
 }
 
 static LLAMA_API: Mutex<Option<(PathBuf, bool, Arc<LlamaApi>)>> = Mutex::new(None);

@@ -1,5 +1,3 @@
-//! Native playback model and the same M10 media engine used by the WPF player.
-
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -37,10 +35,10 @@ mod tests {
         assert!((player.pin.sample(120.0) - middle).abs() < 1e-9);
         assert!(player.pin.sample(280.0).abs() < 1e-9);
         player.hover(Some((138.0, 122.0)), 300.0, false);
-        assert!(player.buttons[0].sample(450.0) > 0.99);
+        assert!(player.buttons[0].value(450.0) > 0.99);
         player.hover(Some((285.0, 122.0)), 450.0, false);
-        assert!(player.buttons[0].sample(650.0).abs() < 1e-9);
-        assert!(player.buttons[2].sample(650.0) > 0.99);
+        assert!(player.buttons[0].value(650.0).abs() < 1e-9);
+        assert!(player.buttons[2].value(650.0) > 0.99);
         player.update(MediaSnapshot::default());
         assert!(!player.snapshot.is_pinned);
     }
@@ -91,6 +89,21 @@ mod tests {
     }
 
     #[test]
+    fn transport_pull_follows_only_the_captured_button_and_cancels_outside() {
+        let mut player = Playback::default();
+        assert!(player.press_at((211.0, 122.0), 0.0, false));
+        assert!(player.hover(Some((285.0, 122.0)), 90.0, false));
+        let mut frame = crate::motion::Frame::default();
+        player.sample(&mut frame, 450.0, false);
+        assert!(frame.transport.offsets[1].0 > 0.0);
+        assert_eq!(frame.transport.offsets[2], (0.0, 0.0));
+        assert!(player.release_at((285.0, 122.0), 450.0, false).is_none());
+        player.sample(&mut frame, 750.0, false);
+        assert_eq!(frame.transport.offsets, [(0.0, 0.0); 3]);
+        assert!(!player.moving(750.0));
+    }
+
+    #[test]
     fn transport_press_morph_skip_and_seek_hover_settle_to_idle() {
         let mut player = Playback::default();
         player.update(MediaSnapshot {
@@ -102,7 +115,7 @@ mod tests {
         assert!(player.press_at((211.0, 122.0), 100.0, false));
         let mut frame = crate::motion::Frame::default();
         player.sample(&mut frame, 180.0, false);
-        assert!((frame.transport.scales[1] - 0.82).abs() < 0.01);
+        assert!((0.82..0.85).contains(&frame.transport.scales[1]));
         assert!(player.release_at((211.0, 122.0), 190.0, false).is_some());
         player.sample(&mut frame, 280.0, false);
         assert!(frame.transport.play_morph > 0.1 && frame.transport.play_morph < 0.9);
@@ -264,7 +277,6 @@ mod tests {
         assert_eq!(track_a.as_ptr(), row_track.as_ptr());
         assert_eq!(artist_a.as_ptr(), row_artist.as_ptr());
 
-        // Progress-only updates reuse the same Arc<str> allocations with identical pointers.
         song.position_ticks = 5 * TICKS_PER_SECOND;
         playback.replace_snapshot(song, Some((100.0, false)));
         let (track_b, artist_b) = playback.metadata_snapshot();
@@ -380,25 +392,21 @@ mod tests {
             ..Default::default()
         };
         player.update(song.clone());
-        // Normal 1s progress step does not animate an external seek.
         song.position_ticks = 3601 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 100.0, false);
         assert!(!player.seek_tween.animating(120.0));
         assert_eq!(player.position, 3601 * TICKS_PER_SECOND);
-        // External +15s seek on a 2h track (fraction delta ~0.002 < 0.035) must still animate.
         song.position_ticks = 3616 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 200.0, false);
         assert!(player.seek_tween.animating(260.0));
         let mid = player.active_fraction(260.0);
         assert!(mid > 3601.0 / 7200.0 && mid < 3616.0 / 7200.0);
         assert!(!player.seek_tween.animating(500.0));
-        // Backward external -10s seek also animates smoothly.
         song.position_ticks = 3606 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 600.0, false);
         let back = player.active_fraction(660.0);
         assert!(player.seek_tween.animating(660.0));
         assert!(back < 3616.0 / 7200.0 && back > 3606.0 / 7200.0);
-        // Incoming external seek snapshot while actively dragging must not clobber the drag.
         assert!(player.press_at((150.0, 85.735), 1000.0, false));
         player.drag_at(211.5, 1020.0);
         assert!(player.is_seek_dragging());
@@ -408,7 +416,6 @@ mod tests {
         assert!(player.is_seek_dragging());
         assert_eq!(player.position, dragged);
         assert!(!player.seek_tween.animating(1060.0));
-        // Track change cancels active drag and rewinds toward the new track position.
         song.track = "Episode 2".into();
         song.position_ticks = 0;
         player.update_animated(song, 1100.0, false);
@@ -556,30 +563,60 @@ mod tests {
         assert!(player.press_at((211.5, 114.0), 90.0, false));
         assert!(player.release_at((211.5, 114.0), 100.0, false).is_some());
 
-        // Stale SMTC tick carrying old is_playing=true must not reverse the morph.
         player.update_animated(song.clone(), 150.0, false);
         assert!(player.play_morph.value(200.0) < 0.5);
 
-        // After 180ms morph finishes, slow SMTC must keep Play icon without snapping back.
         let mut late_frame = crate::motion::Frame::default();
         player.sample(&mut late_frame, 350.0, false);
         assert!((late_frame.transport.play_morph - 0.0).abs() < 1e-6);
         assert!(late_frame.transport.play_morph_animating);
 
-        // Confirmation clears pending_play smoothly without restarting animation.
         song.is_playing = false;
         player.update_animated(song, 400.0, false);
         assert!(player.pending_play.is_none());
         assert!(!player.play_morph.animating(410.0));
         assert!((player.play_morph.value(410.0) - 0.0).abs() < 1e-6);
 
-        // If a toggle is never confirmed, set_now past timeout smoothly animates back.
         assert!(player.press_at((211.5, 114.0), 690.0, false));
         assert!(player.release_at((211.5, 114.0), 700.0, false).is_some());
         player.set_now(1600.0);
         assert!(player.pending_play.is_none());
         assert!(player.play_morph.animating(1650.0));
         assert!((player.play_morph.value(1780.0) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pending_pause_holds_progress_and_lyrics_until_confirmation_or_timeout() {
+        for reduced in [false, true] {
+            let mut player = Playback::default();
+            let mut song = MediaSnapshot {
+                track: "Title".into(),
+                duration_ticks: 100 * TICKS_PER_SECOND,
+                position_ticks: 10 * TICKS_PER_SECOND,
+                is_playing: true,
+                ..Default::default()
+            };
+            player.update(song.clone());
+            player.lyrics.set_active_for_test(true);
+            let toggle = TransportAction::TogglePlayPause;
+            assert!(player.activate_button(toggle, 100.0, reduced).is_some());
+            song.position_ticks += 300 * TICKS_PER_MILLISECOND;
+            player.update_animated(song.clone(), 400.0, reduced);
+            player.apply_host_progress(song.position_ticks + TICKS_PER_MILLISECOND);
+            player.sample(&mut crate::motion::Frame::default(), 420.0, false);
+            assert_eq!(player.position, 10 * TICKS_PER_SECOND);
+            assert_eq!(player.lyrics.position, player.position);
+
+            player.set_now(100.0 + PENDING_PLAY_TIMEOUT_MS);
+            player.apply_host_progress(song.position_ticks);
+            assert_eq!(player.position, song.position_ticks);
+            assert!(player.activate_button(toggle, 1100.0, reduced).is_some());
+            song.is_playing = false;
+            song.position_ticks += 50 * TICKS_PER_MILLISECOND;
+            player.update_animated(song.clone(), 1200.0, reduced);
+            assert_eq!(player.position, song.position_ticks);
+            assert!(player.pending_play.is_none());
+        }
     }
 
     #[test]
@@ -762,19 +799,15 @@ mod tests {
         };
         player.update_animated(song.clone(), 0.0, false);
         player.apply_progress_tick(25 * TICKS_PER_SECOND);
-        // Same stale SMTC anchor timestamp should not roll live position back.
         song.is_pinned = true;
         player.update_animated(song.clone(), 100.0, false);
         assert_eq!(player.position, 25 * TICKS_PER_SECOND);
-        // Small backward lag (< 2s) while playing should also be ignored.
         song.position_ticks = 24 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 200.0, false);
         assert_eq!(player.position, 25 * TICKS_PER_SECOND);
-        // Genuine backward seek jump (>= 2s with a new timestamp) is accepted.
         song.position_ticks = 5 * TICKS_PER_SECOND;
         player.update_animated(song.clone(), 300.0, false);
         assert_eq!(player.position, 5 * TICKS_PER_SECOND);
-        // Paused snapshot always updates position.
         player.apply_progress_tick(20 * TICKS_PER_SECOND);
         song.is_playing = false;
         song.position_ticks = 19 * TICKS_PER_SECOND;
@@ -1193,7 +1226,7 @@ const EXTERNAL_SEEK_THRESHOLD_TICKS: u64 = 2 * TICKS_PER_SECOND.unsigned_abs();
 const PREV_CONSECUTIVE_WINDOW_MS: f64 = DEFAULT_CONSECUTIVE_REWIND_MS as f64;
 const PREV_REWIND_GUARD_MS: f64 = 5000.0;
 const USER_SEEK_GUARD_MS: f64 = 1500.0;
-type Command = (TransportAction, i64);
+pub(crate) type Command = (TransportAction, i64);
 
 enum Work {
     Transport(Command, String),
@@ -1244,27 +1277,27 @@ struct Fade {
     from: f64,
     target: bool,
     duration: f64,
-    exponent: i32,
+    curve: Curve,
 }
 
 impl Fade {
     fn sample(&self, now: f64) -> f64 {
         let to = f64::from(self.target);
-        if self.duration <= 0.0 {
+        if self.duration <= 0.0 || now >= self.start + self.duration {
             return to;
         }
         let t = crate::motion::progress(now - self.start, self.duration);
-        to + (self.from - to) * (1.0 - t).powi(self.exponent)
+        self.from + (to - self.from) * self.curve.sample(t)
     }
 
-    fn set(&mut self, target: bool, now: f64, (duration, exponent): (f64, i32)) -> bool {
+    fn set(&mut self, target: bool, now: f64, (duration, curve): (f64, Curve)) -> bool {
         if self.target == target {
             return false;
         }
         self.from = self.sample(now);
         self.target = target;
         self.duration = duration;
-        self.exponent = exponent;
+        self.curve = curve;
         self.start = now;
         true
     }
@@ -1714,6 +1747,7 @@ impl Default for MediaText {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransportPose {
     pub scales: [f64; 3],
+    pub offsets: [(f64, f64); 3],
     pub play_morph: f64,
     pub play_morph_animating: bool,
     pub skip: [f64; 2],
@@ -1731,6 +1765,7 @@ impl Default for TransportPose {
     fn default() -> Self {
         Self {
             scales: [1.0; 3],
+            offsets: [(0.0, 0.0); 3],
             play_morph: 0.0,
             play_morph_animating: false,
             skip: [0.0; 2],
@@ -1892,7 +1927,7 @@ pub struct Playback {
     pub video: crate::canvas_video::Video,
     pub lyrics: crate::lyrics::Lyrics,
     pin: Fade,
-    buttons: [Fade; 3],
+    buttons: [ValueTween; 3],
     presses: [PressBounce; 3],
     play_morph: ValueTween,
     pending_play: Option<(bool, f64)>,
@@ -1962,6 +1997,40 @@ fn skip_progress(start: Option<f64>, now: f64) -> f64 {
 }
 
 impl Playback {
+    pub(super) fn leave_page(&mut self, now: f64, reduced: bool) {
+        self.cancel_press(now);
+        self.lyrics.hide_at(now);
+        self.video.hide_at(now, reduced);
+    }
+
+    pub(super) fn advance_artwork(
+        &mut self,
+        settings: &NotchSettings,
+        (now, reduced): (f64, bool),
+        media_visible: bool,
+    ) -> f64 {
+        self.video.advance(now, reduced);
+        self.lyrics.advance_hide(now);
+        let expanded = media_visible && self.lyrics.active() && self.video.frame.is_none();
+        self.artwork.sync_lyrics(
+            settings,
+            crate::lyrics::Presentation {
+                expanded,
+                reduced: self.lyrics.reduced,
+            },
+            now,
+        );
+        self.artwork.advance(now)
+    }
+
+    pub fn needs_high_fps(&self, now: f64) -> bool {
+        self.snapshot.is_playing
+            || self.seeking
+            || self.artwork.animating()
+            || self.lyrics.moving()
+            || self.moving(now)
+    }
+
     pub fn set_reduced(&mut self, reduced: bool) {
         self.lyrics.reduced = reduced;
         if self.reduced == reduced {
@@ -1973,13 +2042,14 @@ impl Playback {
             self.presses = Default::default();
             self.skip_start = [None; 2];
             for button in &mut self.buttons {
-                button.duration = 0.0;
+                *button = ValueTween::snap(button.value(f64::INFINITY), Curve::Button);
             }
             self.seek_hover.duration = 0.0;
             self.snap_seek(self.fraction());
-            self.play_morph =
-                ValueTween::snap(f64::from(self.snapshot.is_playing), Curve::QuadInOut);
-            self.pending_play = None;
+            self.play_morph = ValueTween::snap(
+                f64::from(self.effective_playing(self.last_now)),
+                Curve::QuadInOut,
+            );
             self.text.rows[0].snap(&self.snapshot.track);
             self.text.rows[1].snap(&self.snapshot.artist);
             self.palette.sync(self.artwork.tint(), self.last_now, true);
@@ -1995,8 +2065,11 @@ impl Playback {
         } else {
             160.0
         };
-        self.pin
-            .set(pinned, animate_at.unwrap_or_default(), (duration, 3));
+        self.pin.set(
+            pinned,
+            animate_at.unwrap_or_default(),
+            (duration, Curve::CubicOut),
+        );
         self.snapshot.is_pinned = pinned;
     }
 
@@ -2025,7 +2098,12 @@ impl Playback {
             } else {
                 200.0
             };
-            changed |= button.set(active, now, (duration, 2));
+            changed |= button.set_button(f64::from(active), now, duration);
+        }
+        if let Some(index) = self.held.and_then(button_index)
+            && let Some(point) = point
+        {
+            changed |= self.presses[index].drag(point);
         }
         let seek =
             hovered == Some(TransportAction::Seek) || self.held == Some(TransportAction::Seek);
@@ -2064,7 +2142,7 @@ impl Playback {
             .iter()
             .any(|row| row.moving(now, self.text.mode));
         self.pin.moving(now)
-            || self.buttons.iter().any(|fade| fade.moving(now))
+            || self.buttons.iter().any(|button| button.animating(now))
             || self.presses.iter().any(|bounce| bounce.animating(now))
             || self.play_morph.animating(now)
             || self
@@ -2168,19 +2246,10 @@ impl Playback {
     }
 
     fn button_scales(&self, now: f64, hover: [f64; 3]) -> [f64; 3] {
-        let actions = [
-            TransportAction::Previous,
-            TransportAction::TogglePlayPause,
-            TransportAction::Next,
-        ];
-        std::array::from_fn(|i| {
-            let rest = 1.0 + 0.18 * hover[i];
-            if self.held == Some(actions[i]) && !self.presses[i].animating(now) {
-                0.86
-            } else {
-                self.presses[i].scale(now, rest)
-            }
-        })
+        if self.reduced {
+            return [1.0; 3];
+        }
+        std::array::from_fn(|i| self.presses[i].scale(now, 1.0 + 0.18 * hover[i]))
     }
 
     fn transport_pose(&self, now: f64, hover: [f64; 3]) -> TransportPose {
@@ -2190,6 +2259,7 @@ impl Playback {
         let text_animating = self.text.rows.iter().any(|row| row.moving(now, mode));
         TransportPose {
             scales: self.button_scales(now, hover),
+            offsets: self.presses.map(|press| press.offset(now)),
             play_morph: self.play_morph.value(now),
             play_morph_animating: self.play_morph.animating(now)
                 || self.pending_play.is_some_and(|(_, until)| now < until),
@@ -2254,6 +2324,17 @@ impl Playback {
         self.pending_play
             .filter(|&(_, until)| now < until)
             .map_or(self.snapshot.is_playing, |(target, _)| target)
+    }
+
+    fn pause_pending(&self) -> bool {
+        self.pending_play
+            .is_some_and(|(playing, until)| !playing && self.last_now < until)
+    }
+
+    pub(super) fn receive_canvas(&mut self, now: f64) {
+        if self.video.receive(now) {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub(super) fn sync_video(&mut self, presentation: crate::lyrics::Presentation, hwnd: isize) {
@@ -2334,7 +2415,7 @@ impl Playback {
             transition || self.reduced || self.lyrics.reduced,
         );
         frame.pin = self.pin.sample(now);
-        frame.button_hover = std::array::from_fn(|i| self.buttons[i].sample(now));
+        frame.button_hover = std::array::from_fn(|i| self.buttons[i].value(now));
         frame.transport = self.transport_pose(now, frame.button_hover);
     }
 
@@ -2368,7 +2449,7 @@ impl Playback {
         if self.is_seeking() {
             self.seek_hover.set(false, (self.last_now, self.reduced));
         }
-        self.held = None;
+        self.release_transport(self.last_now);
         self.seek_origin = None;
         self.set_seek_dragging(false);
         self.snap_seek(0.0);
@@ -2389,7 +2470,6 @@ impl Playback {
             return false;
         }
         if position_ticks.abs_diff(target) < EXTERNAL_SEEK_THRESHOLD_TICKS {
-            // Only clear on a real SMTC snapshot so queued pre-seek events cannot slip in after a local tick.
             if confirm_on_match {
                 self.seek_guard = None;
             }
@@ -2425,6 +2505,7 @@ impl Playback {
             self.reset_track_state();
         }
         if self.held != Some(TransportAction::Seek)
+            && !(snapshot.is_playing && self.pause_pending())
             && !self.is_stale_backward_snapshot(&snapshot, track_changed)
             && (track_changed || !self.is_guarded_stale_seek(snapshot.position_ticks, true))
         {
@@ -2432,7 +2513,8 @@ impl Playback {
         }
         self.lyrics.now = self.last_now;
         self.lyrics.new_track(&self.snapshot, &snapshot);
-        self.pin.set(snapshot.is_pinned, 0.0, (0.0, 3));
+        self.pin
+            .set(snapshot.is_pinned, 0.0, (0.0, Curve::CubicOut));
         self.play_morph = ValueTween::snap(f64::from(snapshot.is_playing), Curve::QuadInOut);
         if &*self.shared_track != snapshot.track.as_str() {
             self.shared_track = share_str(snapshot.track.as_str());
@@ -2457,7 +2539,7 @@ impl Playback {
         (was_active, track_changed): (bool, bool),
         (now, reduced): (f64, bool),
     ) {
-        if !was_active || reduced {
+        if !was_active {
             self.pending_play = None;
             return;
         }
@@ -2474,7 +2556,8 @@ impl Playback {
             }
         }
         self.pending_play = None;
-        self.play_morph.set(next_playing, now, 180.0);
+        self.play_morph
+            .set(next_playing, now, if reduced { 0.0 } else { 180.0 });
     }
 
     pub fn update_animated(&mut self, snapshot: MediaSnapshot, now: f64, reduced: bool) {
@@ -2488,7 +2571,6 @@ impl Playback {
         if entering_pending {
             self.rewind_duration_ticks = self.snapshot.duration_ticks;
         }
-        // A title update during the same rewind must not restart its clock.
         let rewind = (self.snapshot.is_timeline_pending && self.seek_tween.animating(now))
             .then_some(self.seek_tween);
         let prev_play = (self.play_morph, self.pending_play);
@@ -2631,11 +2713,13 @@ impl Playback {
     }
 
     fn apply_host_progress(&mut self, position_ticks: i64) {
+        if self.pause_pending() {
+            return;
+        }
         if self.position.abs_diff(position_ticks) < EXTERNAL_SEEK_THRESHOLD_TICKS {
             self.apply_progress_tick(position_ticks);
             return;
         }
-        // The host tick can report a seek before the matching snapshot arrives.
         let previous = (self.position, self.active_fraction(self.last_now));
         self.apply_progress_tick(position_ticks);
         self.update_animated_progress(
@@ -2757,7 +2841,8 @@ impl Playback {
         }
         if let Some(action) = self.held {
             if let Some(index) = button_index(action) {
-                self.presses[index].trigger(now, 0.82, reduced);
+                self.presses[index].hold(now, 0.82, reduced);
+                self.presses[index].drag(point);
             } else if action == TransportAction::Seek {
                 self.seek_hover.set(true, (now, reduced));
                 self.seek_spring = prev_spring;
@@ -2815,8 +2900,16 @@ impl Playback {
         self.drag(x);
     }
 
+    fn release_transport(&mut self, now: f64) -> Option<TransportAction> {
+        let action = self.held.take()?;
+        if let Some(index) = button_index(action) {
+            self.presses[index].release(now);
+        }
+        Some(action)
+    }
+
     pub fn cancel_press(&mut self, now: f64) {
-        self.held = None;
+        self.release_transport(now);
         self.set_seek_dragging(false);
         self.seek_guard = None;
         if let Some((_, position)) = self.seek_origin.take() {
@@ -2832,7 +2925,7 @@ impl Playback {
         }
         self.seek_origin = None;
         self.set_seek_dragging(false);
-        let action = self.held.take()?;
+        let action = self.release_transport(now)?;
         if action == TransportAction::Seek {
             if !self.can_seek() {
                 return None;
@@ -2881,7 +2974,7 @@ impl Playback {
             TransportAction::Next => self.skip_start[1] = (!reduced).then_some(now),
             TransportAction::TogglePlayPause => {
                 let target = !self.effective_playing(now);
-                self.pending_play = (!reduced).then_some((target, now + PENDING_PLAY_TIMEOUT_MS));
+                self.pending_play = Some((target, now + PENDING_PLAY_TIMEOUT_MS));
                 self.play_morph
                     .set(f64::from(target), now, if reduced { 0.0 } else { 180.0 });
             }
@@ -2901,7 +2994,6 @@ impl Playback {
                 let _ = self.prepare_previous_track(now, self.reduced);
             }
             TransportAction::Next => {
-                // Only animate progress back to zero after the session actually switches tracks.
                 self.last_prev_rewind = None;
                 self.rewind_guard_until = None;
                 self.seek_guard = None;
@@ -2921,7 +3013,6 @@ fn current_utc_dotnet_ticks() -> i64 {
     UNIX_EPOCH_DOTNET_TICKS.saturating_add(ticks)
 }
 
-// The settings worker owns the writer so shutdown drains pending entries.
 static LOG: std::sync::Mutex<std::sync::Weak<RuntimeLogEngine>> =
     std::sync::Mutex::new(std::sync::Weak::new());
 
@@ -2966,7 +3057,6 @@ pub(super) fn report(message: std::fmt::Arguments<'_>) {
     if let Some(monitor) = diagnostics {
         let line = message.to_string();
         let category = line.split([' ', ':']).next().unwrap_or("NativePreview");
-        // The monitor rate-limits its own ring independently of the file log.
         let _ = monitor.push_log(vnotch_core::perf::PerfHealthLevel::Warning, category, &line);
     }
     let logger = LOG
@@ -2999,7 +3089,6 @@ pub struct Player {
     transport: parking_lot::Mutex<Option<(Sender<Work>, JoinHandle<()>)>>,
 }
 
-// Revocation takes effect during preview. Enabling requires Save or restoring a saved value.
 fn apply_inspection(host: &MediaEngineHost, settings: &NotchSettings, committed: bool) {
     if committed || !settings.enable_browser_url_inspection {
         host.set_browser_url_inspection(settings.enable_browser_url_inspection);
@@ -3091,8 +3180,6 @@ impl Player {
         if guard.is_none() {
             let (sender, receiver) = bounded::<Work>(4);
             let transport = Arc::clone(&self.host);
-            // MediaEngineHost::transport waits for the system session to answer.
-            // Spawn lazily on first media control click off the UI thread.
             match thread::Builder::new()
                 .name("preview-transport".into())
                 .stack_size(512 * 1024)
@@ -3182,9 +3269,6 @@ impl Player {
         if let Some(loader) = &self.loader {
             loader.drain(&mut playback.artwork, now);
         }
-        if playback.video.receive(now) {
-            playback.revision = playback.revision.wrapping_add(1);
-        }
     }
 
     pub fn tick(&self, playback: &mut Playback) {
@@ -3213,7 +3297,6 @@ impl Drop for Player {
         self.host.stop();
         if let Some((sender, worker)) = transport {
             drop(sender);
-            // An unresponsive external COM server must not hold the UI thread on exit.
             if worker.is_finished() && worker.join().is_err() {
                 report(format_args!(
                     "Media transport thread terminated unexpectedly"

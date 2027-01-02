@@ -5,6 +5,7 @@ use crate::clock::ClockCanvas;
 use crate::motion::{Frame, exponential, mix, progress};
 use vnotch_core::settings::NotchSettings;
 
+use crate::settings_view::entrance::MORPH_MS;
 const APPEAR: f64 = 400.0;
 const WRITE: f64 = APPEAR + 600.0;
 const HOLD: f64 = 1500.0;
@@ -28,6 +29,62 @@ const XIN_CHAO: [(f64, f64); 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_launch_uses_settings_controls_then_replays_hello() -> Result<()> {
+        let data = NotchSettings {
+            personalization_pending: true,
+            ..Default::default()
+        };
+        let mut greeting = Startup::new(&data)?;
+        greeting.advance(0.0);
+        assert!(greeting.panel().is_some());
+        assert!(greeting.handwriting_time(WRITE + HOLD) < WRITE);
+        let mut answer = None;
+        for (now, yes) in [(10000.0, true), (12000.0, false), (14000.0, true)] {
+            greeting.advance(now);
+            let survey = greeting.survey.as_mut().unwrap();
+            survey.draw(96, &data, now)?;
+            survey.draw(96, &data, now + 1000.0)?;
+            let view = &survey.ui.as_ref().unwrap().view;
+            let (rect, _) = view
+                .find_hit(|action| matches!(action, Action::Save(value) if value == yes))
+                .unwrap();
+            let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            assert!(survey.ready());
+            assert!(survey.hover(Some(point)));
+            survey.press();
+            survey.hover(None);
+            assert!(survey.release(now + 1000.0).is_none());
+            assert!(survey.hover(Some(point)));
+            survey.press();
+            answer = survey.release(now + 1000.0);
+        }
+        assert_eq!(answer, Some((false, true)));
+        let replay = 15000.0 + entrance::CLOSE_MS;
+        assert!(greeting.panel_progress(15000.0 + entrance::CLOSE_MS / 2.0) > 0.9);
+        greeting.advance(replay);
+        assert!(greeting.panel().is_none());
+        let mut frame = Frame::default();
+        let (width, height, radius) = Frame::initial_bounds(false, &data);
+        assert!(greeting.apply(&mut frame, (&data, false), replay));
+        assert_eq!(
+            (frame.width, frame.height, frame.radius),
+            (width, height, radius)
+        );
+        assert!(frame.morphing);
+        let writing = replay + MORPH_MS;
+        assert!(greeting.apply(&mut frame, (&data, false), replay + MORPH_MS / 2.0));
+        assert!(frame.width > (width + frame.expanded_width()) / 2.0);
+        assert!(frame.width < frame.expanded_width());
+        assert!(greeting.apply(&mut frame, (&data, false), writing));
+        assert!((frame.width - frame.expanded_width()).abs() < 1e-8);
+        assert!(!frame.morphing);
+        assert_eq!(greeting.handwriting_time(writing), WRITE);
+        assert!(greeting.blocked(16000.0));
+        assert!(greeting.finished(24000.0));
+        Ok(())
+    }
 
     #[test]
     fn handwriting_uses_all_xaml_strokes_and_restores_input_after_collapse() -> Result<()> {
@@ -203,7 +260,139 @@ impl Stroke {
     }
 }
 
+use crate::settings_editor::{Action, Editor, Section};
+use crate::settings_view::{Personalization, SettingsView, entrance};
+
+struct SurveyUi {
+    view: SettingsView,
+    editor: Editor,
+    dpi: u32,
+    last_draw: f64,
+}
+
+pub(crate) struct Survey {
+    page: Personalization,
+    closing_at: Option<f64>,
+    visible: bool,
+    developer: bool,
+    reduced: bool,
+    pointer: Option<(f64, f64)>,
+    pressed: Option<(crate::canvas::Rect, bool)>,
+    ui: Option<Box<SurveyUi>>,
+}
+
+impl Survey {
+    fn new() -> Self {
+        Self {
+            page: Personalization::Intro,
+            closing_at: None,
+            visible: true,
+            developer: false,
+            reduced: false,
+            pointer: None,
+            pressed: None,
+            ui: None,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.visible
+            && self.closing_at.is_none()
+            && self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| !ui.view.entering() && ui.view.question_visible())
+    }
+
+    fn resting(&self) -> bool {
+        self.ready()
+            && self.ui.as_ref().is_some_and(|ui| {
+                !ui.view.turning_page() && !ui.view.controls_moving() && !ui.view.shadow_moving()
+            })
+    }
+
+    fn hit(&self) -> Option<(crate::canvas::Rect, bool)> {
+        let view = &self.ui.as_ref()?.view;
+        let (rect, Action::Save(yes)) = view.hit(view.entrance_point(self.pointer?)?)? else {
+            return None;
+        };
+        Some((rect, yes))
+    }
+
+    pub fn hover(&mut self, point: Option<(f64, f64)>) -> bool {
+        self.pointer = point;
+        self.hit().is_some()
+    }
+
+    pub fn press(&mut self) {
+        self.pressed = self.hit();
+    }
+
+    pub fn release(&mut self, now: f64) -> Option<(bool, bool)> {
+        let (_, yes) = self.pressed.take().filter(|hit| Some(*hit) == self.hit())?;
+        let ui = self.ui.as_mut()?;
+        self.pointer = None;
+        self.page = match self.page {
+            Personalization::Intro => Personalization::Developer,
+            Personalization::Developer => {
+                self.developer = yes;
+                Personalization::Extras
+            }
+            Personalization::Extras => {
+                self.closing_at = Some(now);
+                return Some((self.developer, yes));
+            }
+        };
+        ui.view
+            .show_question(self.page, ui.editor.data.enable_blur_effects);
+        ui.last_draw = now;
+        None
+    }
+
+    fn replay_at(&self) -> f64 {
+        self.closing_at
+            .map_or(f64::INFINITY, |start| start + entrance::CLOSE_MS)
+    }
+
+    pub fn draw(&mut self, dpi: u32, data: &NotchSettings, now: f64) -> Result<&image::RgbaImage> {
+        let (width, height, radius) = Frame::initial_bounds(data.enable_dynamic_island_mode, data);
+        if self.ui.as_ref().is_none_or(|ui| ui.dpi != dpi) {
+            let mut view = SettingsView::personalization(dpi, self.page)?;
+            let editor = Editor::new(data, Section::Appearance);
+            view.reduced_motion = self.reduced;
+            view.open_from([0.0, -SettingsView::PANEL_HEIGHT, width, height])?;
+            view.draw(&editor)?;
+            self.ui = Some(Box::new(SurveyUi {
+                view,
+                editor,
+                dpi,
+                last_draw: 0.0,
+            }));
+        }
+        let ui = self.ui.as_mut().ok_or("Missing personalization view")?;
+        let dt = (now - ui.last_draw).max(0.0) / 1000.0;
+        ui.last_draw = now;
+        let view = &mut ui.view;
+        view.reduced_motion = self.reduced;
+        if let Some(start) = self.closing_at {
+            if !view.closing() {
+                view.close_to([0.0, 0.0, width, height], radius);
+                view.advance_close((now - start).max(0.0) / 1000.0);
+            } else {
+                view.advance_close(dt);
+            }
+        } else if view.entering() {
+            view.advance_entrance(&ui.editor, dt)?;
+        } else {
+            view.control_input(self.pointer, self.pressed.map(|(rect, _)| rect));
+            view.advance_page(&ui.editor, dt)?;
+        }
+        Ok(view.presented())
+    }
+}
+
 pub struct Startup {
+    survey: Option<Survey>,
     strokes: Vec<Stroke>,
     vietnamese: bool,
     written: f64,
@@ -219,7 +408,7 @@ impl Startup {
         };
         let mut strokes = Vec::new();
         let mut written = WRITE;
-        if data.enable_hello_greeting {
+        if data.enable_hello_greeting || data.personalization_pending {
             for (i, &(delay, duration)) in paths.iter().enumerate() {
                 strokes.push(Stroke::from_xaml(
                     &format!("{name}{}", i + 1),
@@ -228,11 +417,61 @@ impl Startup {
                 written = WRITE + delay + duration;
             }
         }
+        let survey = data.personalization_pending.then(Survey::new);
         Ok(Self {
+            survey,
             strokes,
             vietnamese,
             written,
         })
+    }
+
+    pub fn advance(&mut self, now: f64) {
+        if let Some(survey) = &mut self.survey {
+            survey.visible = now < survey.replay_at();
+        }
+    }
+
+    pub fn reduce(&mut self) -> bool {
+        let Some(survey) = &mut self.survey else {
+            return true;
+        };
+        survey.reduced = true;
+        survey.closing_at.is_some()
+    }
+
+    pub fn interactive(&mut self, point: Option<(f64, f64)>) -> Option<&mut Survey> {
+        let survey = self.survey.as_mut()?;
+        survey.pointer = point;
+        survey.ready().then_some(survey)
+    }
+
+    pub fn panel_progress(&self, now: f64) -> f64 {
+        self.panel().map_or(0.0, |survey| {
+            survey
+                .closing_at
+                .map_or(1.0, |start| 1.0 - entrance::contraction(now - start))
+        })
+    }
+
+    pub fn panel(&self) -> Option<&Survey> {
+        self.survey.as_ref().filter(|survey| survey.visible)
+    }
+
+    pub fn panel_mut(&mut self) -> Option<&mut Survey> {
+        self.survey.as_mut().filter(|survey| survey.visible)
+    }
+
+    fn handwriting_time(&self, now: f64) -> f64 {
+        let Some(survey) = &self.survey else {
+            return now;
+        };
+        let elapsed = (now - survey.replay_at()).max(0.0);
+        if elapsed < MORPH_MS {
+            mix(APPEAR, WRITE, elapsed / MORPH_MS)
+        } else {
+            WRITE + (elapsed - MORPH_MS)
+        }
     }
 
     pub fn alpha(now: f64) -> f64 {
@@ -240,12 +479,21 @@ impl Startup {
     }
 
     pub fn pause(&self, now: f64) -> Option<f64> {
+        if self.panel().is_some() {
+            return self.survey.as_ref().filter(|s| s.resting()).map(|_| HOLD);
+        }
+
+        let now = self.handwriting_time(now);
         (!self.strokes.is_empty() && (self.written..self.written + HOLD).contains(&now))
             .then_some(self.written + HOLD - now)
     }
 
     fn restore(&self) -> f64 {
-        self.written + HOLD + FADE + COLLAPSE
+        let offset = self
+            .survey
+            .as_ref()
+            .map_or(0.0, |survey| survey.replay_at() + MORPH_MS - WRITE);
+        offset + self.written + HOLD + FADE + COLLAPSE
     }
 
     pub fn blocked(&self, now: f64) -> bool {
@@ -283,27 +531,55 @@ impl Startup {
             return false;
         }
         let collapse = self.restore() - COLLAPSE;
+        let elapsed = self.handwriting_time(now);
         let amount = |open, close| {
             if now < collapse {
-                exponential(progress(now - APPEAR, open), 6.0)
+                if self.survey.is_some() {
+                    crate::motion::Curve::AppleOut
+                        .sample(progress(elapsed - APPEAR, WRITE - APPEAR))
+                } else {
+                    exponential(progress(elapsed - APPEAR, open), 6.0)
+                }
             } else {
                 1.0 - exponential(progress(now - collapse, close), 6.0)
             }
         };
         let (width, height, radius) = Frame::initial_bounds(island, data);
-        let size = amount(600.0, COLLAPSE);
+        if self.panel().is_some() {
+            *frame = Frame {
+                width: SettingsView::PANEL_WIDTH,
+                height: SettingsView::PANEL_HEIGHT,
+                widget: frame.widget,
+                island_morph: Some(0.0),
+                ..Default::default()
+            };
+            return true;
+        }
+        let (width, height, radius) = crate::motion::liquid_bounds(
+            (width, height, radius),
+            (
+                frame.expanded_width(),
+                if island { 154.0 } else { 147.0 },
+                24.0,
+            ),
+            amount(600.0, COLLAPSE),
+        );
         *frame = Frame {
-            width: mix(width, frame.expanded_width(), size),
-            height: mix(height, if island { 154.0 } else { 147.0 }, size),
-            radius: mix(radius, 24.0, amount(400.0, 350.0)),
+            width,
+            height,
+            radius,
             widget: frame.widget,
-            morphing: now < WRITE || now >= collapse,
+            morphing: elapsed < WRITE || now >= collapse,
             ..Default::default()
         };
         true
     }
 
     pub fn paint(&self, canvas: &mut ClockCanvas<'_>, width: f64, now: f64) {
+        if self.panel().is_some() {
+            return;
+        }
+        let now = self.handwriting_time(now);
         if now <= WRITE || now >= self.written + HOLD + FADE {
             return;
         }

@@ -1,4 +1,3 @@
-//! The optional Performance Inspector is owned by the main window's message loop.
 use super::{NotchSettings, NotchView, Preview, Result, Surface, settings_win32};
 use crate::canvas::{Canvas, Rect, Target};
 use crate::clock::Clip;
@@ -21,11 +20,10 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, HTCAPTION, KillTimer, MSG, PostMessageW, SW_HIDE,
     SW_SHOWNOACTIVATE, SendMessageW, SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_TIMER,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_TIMER,
 };
 
-// Distinct from `window::REPOSITION` (`WM_APP + 1`), `settings_win32::CANCEL` (`WM_APP + 10`),
-// and main-window messages (`WM_APP + 1..=24`).
+const BUTTON_TIMER: usize = 2;
 const INSPECTOR_PING: u32 = WM_APP + 25;
 
 #[cfg(test)]
@@ -351,13 +349,11 @@ mod tests {
     fn frame_meter_reports_true_render_duration_instead_of_inverse_fps() {
         let mut meter = FrameMeter::default();
         assert_eq!(meter.metrics(0.5), (0.0, 0.0, 0.0));
-        // 1 frame in 0.5 s = 2 FPS, with 0.8 ms actual render+present duration (NOT 500.0 ms).
         meter.add(Duration::from_micros(800));
         let (fps, frame_time_ms, max_ms) = meter.metrics(0.5);
         assert!((fps - 2.0).abs() < 1e-6);
         assert!((frame_time_ms - 0.8).abs() < 1e-6);
         assert!((max_ms - 0.8).abs() < 1e-6);
-        // True low-FPS idle frame duration must not trigger false FPS-drop alerts.
         let monitor = PerfMonitorHost::new(false);
         let _ = monitor.tick(&PerfSampleInput {
             fps,
@@ -371,7 +367,6 @@ mod tests {
                 .iter()
                 .all(|e| e.category != "BOTTLENECK-FPS")
         );
-        // Second frame updates average and tracks peak duration.
         meter.add(Duration::from_micros(1_200));
         let (fps2, avg2, max2) = meter.metrics(0.5);
         assert!((fps2 - 4.0).abs() < 1e-6);
@@ -727,7 +722,7 @@ pub(super) fn shutdown_runtime_log() {
     }
 }
 
-const VIEWS: [&str; 9] = [
+const VIEWS: [&str; 10] = [
     "debug.currentView",
     "debug.mediaPlayer",
     "nav.clipboard",
@@ -737,6 +732,7 @@ const VIEWS: [&str; 9] = [
     "debug.collapsed",
     "nav.camera",
     "nav.aiUsage",
+    "nav.notes",
 ];
 const FILTERS: [&str; 11] = [
     "debug.allCategories",
@@ -847,6 +843,10 @@ struct State {
     view: usize,
     filter: usize,
     menu: Option<Menu>,
+    liquid: bool,
+    menu_progress: f64,
+    menu_start: Option<f64>,
+    closing_menu: Option<(Menu, f64, f64)>,
     collapsed: [bool; 4],
     flags: Flags,
     test_toast_seq: u32,
@@ -856,11 +856,46 @@ struct State {
 
 impl State {
     fn from_settings(data: &NotchSettings) -> Self {
-        let mut state = Self::default();
+        let mut state = Self {
+            liquid: data.notch_style.eq_ignore_ascii_case("liquidglass"),
+            menu_progress: 1.,
+            ..Self::default()
+        };
         state
             .flags
             .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
         state
+    }
+
+    fn advance_menu(&mut self, now: f64, reduced: bool) -> bool {
+        if !self.liquid || reduced {
+            self.menu_progress = 1.;
+            self.menu_start = None;
+            self.closing_menu = None;
+            return false;
+        }
+        if let Some((_, start, from)) = self.closing_menu {
+            self.menu_progress =
+                from * crate::menu_motion::menu_progress((now - start) / 1000., true);
+            if self.menu_progress <= 0. {
+                self.closing_menu = None;
+            }
+        } else if let Some(start) = self.menu_start {
+            self.menu_progress = crate::menu_motion::menu_progress((now - start) / 1000., false);
+            if self.menu_progress >= 1. {
+                self.menu_start = None;
+            }
+        }
+        self.menu_start.is_some() || self.closing_menu.is_some()
+    }
+
+    fn dismiss_menu(&mut self, now: f64) -> bool {
+        let Some(menu) = self.menu.take() else {
+            return false;
+        };
+        self.menu_start = None;
+        self.closing_menu = self.liquid.then_some((menu, now, self.menu_progress));
+        true
     }
 
     fn entries(&self, service: bool) -> impl DoubleEndedIterator<Item = &DiagnosticLogEntry> {
@@ -917,6 +952,7 @@ fn select_view(view: &mut crate::motion::MainView, index: usize, now: f64) {
         5 | 6 => NotchView::Compact,
         7 => NotchView::Camera,
         8 => NotchView::AiUsage,
+        9 => NotchView::Notes,
         _ => return,
     };
     view.navigate(page, now);
@@ -1047,6 +1083,7 @@ struct Panel {
     font: Font,
     locale: LocaleService,
     hits: Vec<(Rect, Action)>,
+    buttons: crate::motion::ButtonSprings<Action>,
     scale: f64,
 }
 
@@ -1067,6 +1104,7 @@ impl Panel {
             scale,
             locale,
             hits: Vec::new(),
+            buttons: Default::default(),
         })
     }
 
@@ -1100,9 +1138,15 @@ impl Panel {
             _ => self.locale.get(key),
         };
         let [x, y, w, h] = rect;
-        let mut surface = self.canvas();
-        surface.fill(rect, 3.0, [49, 49, 56]);
-        surface.left(&label, (x + 4.0, y + h / 2.0, w - 6.0), (10.5, TEXT))
+        let transform = self.buttons.transform(&action, 0.955);
+        self.canvas()
+            .fill(transform.rect(rect), transform.radius(3.0), [49, 49, 56]);
+        crate::menu_motion::with_button(
+            &mut self.canvas(),
+            (x + w * 0.5, y + h * 0.5),
+            transform,
+            |surface| surface.left(&label, (x + 4.0, y + h / 2.0, w - 6.0), (10.5, TEXT)),
+        )
     }
 
     fn metric(&mut self, y: f64, title: &str, (value, percent): (&str, f64)) -> Result<()> {
@@ -1333,14 +1377,15 @@ impl Panel {
         action: Action,
     ) -> Result<()> {
         let label = self.locale.get(key);
+        let button = self.buttons.transform(&action, 0.88);
         self.canvas().fill(
-            [x, y + 4.0, 14.0, 14.0],
+            button.rect([x, y + 4.0, 14.0, 14.0]),
             2.0,
             if checked { BLUE } else { [70; 3] },
         );
         if checked {
             self.canvas()
-                .label("✓", (x + 7.0, y + 11.0), (10.0, [12; 3]))?;
+                .label("✓", button.point((x + 7.0, y + 11.0)), (10.0, [12; 3]))?;
         }
         self.canvas()
             .left(&label, (x + 18.0, y + 11.0, w - 18.0), (10.5, TEXT))?;
@@ -1437,10 +1482,12 @@ impl Panel {
             let label = self.locale.get(key);
             let arrow = if state.collapsed[i] { "▸" } else { "▾" };
             let rect = [10.0, y, 330.0, 20.0];
-            self.canvas().fill(rect, 3.0, [28, 43, 58]);
+            let button = self.buttons.transform(&Action::Toggle(i), 0.98);
+            self.canvas()
+                .fill(button.rect(rect), button.radius(3.0), [28, 43, 58]);
             self.canvas().left(
                 &format!("{arrow}  {label}"),
-                (16.0, y + 10.0, 315.0),
+                (16.0 + button.offset.0, y + 10.0 + button.offset.1, 315.0),
                 (10.5, BLUE),
             )?;
             self.hits.push((rect, Action::Toggle(i)));
@@ -1510,14 +1557,31 @@ impl Panel {
             Menu::Filter => (368.0, 56.0, 260.0, &FILTERS[..], state.filter),
         };
         let total_h = f64::from(u32::try_from(items.len()).unwrap_or_default()) * 22.0;
-        self.canvas().fill(
-            [x - 1.0, top - 1.0, w + 2.0, total_h + 2.0],
-            4.0,
-            [74, 74, 86],
-        );
+        let t = if state.liquid {
+            state.menu_progress
+        } else {
+            1.
+        };
+        top -= 22. * (1. - t);
+        let bounds = [
+            x - 1.,
+            top - 1.,
+            w + 2.,
+            crate::motion::mix(22., total_h, t) + 2.,
+        ];
+        if state.liquid {
+            crate::glass::inline_menu(&mut self.canvas().target, bounds, 4.)?;
+        } else {
+            self.canvas().fill(bounds, 4., [74, 74, 86]);
+        }
         for (i, item) in items.iter().enumerate() {
             let rect = [x, top, w, 22.0];
-            self.hits.push((rect, Action::Select(menu, i)));
+            if top + 22. > bounds[1] + bounds[3] {
+                break;
+            }
+            if state.menu.is_some() {
+                self.hits.push((rect, Action::Select(menu, i)));
+            }
             let label = match *item {
                 "×" | "Spotify" => (*item).to_owned(),
                 _ => self.locale.get(item),
@@ -1527,9 +1591,19 @@ impl Panel {
             } else {
                 [38, 38, 44]
             };
+            let button = self.buttons.transform(&Action::Select(menu, i), 0.98);
             let mut surface = self.canvas();
-            surface.fill(rect, 2.0, bg);
-            surface.left(&label, (x + 6.0, top + 11.0, w - 10.0), (10.5, TEXT))?;
+            surface.target.opacity *= t;
+            surface.control_fill(button.rect(rect), button.radius(2.0), (bg, state.liquid));
+            surface.left(
+                &label,
+                (
+                    x + 6.0 + button.offset.0,
+                    top + 11.0 + button.offset.1,
+                    w - 10.0,
+                ),
+                (10.5, TEXT),
+            )?;
             top += 22.0;
         }
         Ok(())
@@ -1542,7 +1616,10 @@ impl Panel {
         self.sections(state)?;
         self.performance(state)?;
         self.service_logs(state)?;
-        if let Some(menu) = state.menu {
+        if let Some(menu) = state
+            .menu
+            .or_else(|| state.closing_menu.map(|(menu, _, _)| menu))
+        {
             self.draw_menu(state, menu)?;
         }
         Ok(())
@@ -1721,6 +1798,7 @@ pub(super) struct Inspector {
     ui_latency: UiLatencyMeter,
     sampled: Instant,
     pressed: Option<Action>,
+    button_timer: bool,
     wheel_remainder: [i32; 2],
 }
 
@@ -1795,6 +1873,7 @@ impl Inspector {
             ui_latency: UiLatencyMeter::default(),
             sampled: Instant::now(),
             pressed: None,
+            button_timer: false,
             wheel_remainder: [0; 2],
         };
         let position = Self::initial_position(data, inspector.surface.scale, origin);
@@ -1838,15 +1917,20 @@ impl Inspector {
         }
         self.hidden = hidden;
         self.pressed = None;
+        self.surface.renderer.buttons = Default::default();
+        self.button_timer = false;
         self.state.menu = None;
+        self.state.menu_start = None;
+        self.state.closing_menu = None;
         self.reset_meters();
         if hidden {
             self.worker = None;
             self.monitor = None;
             trim_service_logs();
-            // SAFETY: `self.hwnd` and timer ID 1 belong to this UI thread.
+            // SAFETY: The inspector window and both timers belong to this UI thread.
             unsafe {
                 KillTimer(self.hwnd, 1);
+                KillTimer(self.hwnd, BUTTON_TIMER);
                 ShowWindow(self.hwnd, SW_HIDE);
             }
             return;
@@ -1868,6 +1952,7 @@ impl Inspector {
 
     fn sync_settings(&mut self, data: &NotchSettings, hidden: bool) {
         self.surface.renderer.locale.set_language(&data.language);
+        self.state.liquid = data.notch_style.eq_ignore_ascii_case("liquidglass");
         self.state
             .flags
             .set(Flags::ISLAND_MODE, data.enable_dynamic_island_mode);
@@ -2032,10 +2117,27 @@ impl Inspector {
         Ok(())
     }
 
-    fn hit(&self, msg: &MSG) -> Option<Action> {
-        let scale = self.surface.scale;
-        let point = super::unpack(msg.lParam.cast_unsigned());
-        let p = (f64::from(point.x) / scale, f64::from(point.y) / scale);
+    fn button_tick(&mut self, now: f64, reduced: bool) -> Result<()> {
+        self.surface.renderer.buttons.step(now, reduced);
+        let menu_moving = self.state.advance_menu(now, reduced);
+        let moving = self.surface.renderer.buttons.moving() || menu_moving;
+        if moving == self.button_timer {
+            return Ok(());
+        }
+        if moving {
+            // SAFETY: The timer belongs to the live inspector on its UI thread.
+            if unsafe { SetTimer(self.hwnd, BUTTON_TIMER, 16, None) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        } else {
+            // SAFETY: Only the inspector's button animation timer is stopped here.
+            unsafe { KillTimer(self.hwnd, BUTTON_TIMER) };
+        }
+        self.button_timer = moving;
+        Ok(())
+    }
+
+    fn hit(&self, p: (f64, f64)) -> Option<Action> {
         self.surface
             .renderer
             .hits
@@ -2081,7 +2183,7 @@ impl Inspector {
     fn copy_logs(&mut self, service: bool) -> Result<()> {
         let text = self.state.log_text(service);
         if !text.is_empty() {
-            super::tray_win32::copy_text(self.hwnd, &text)?;
+            super::clipboard_win32::copy_text(self.hwnd, &text)?;
             self.state.copied = Some((service, Instant::now()));
         }
         Ok(())
@@ -2114,6 +2216,98 @@ fn open_data_dir(owner: HWND) {
     }
 }
 
+impl super::Panels {
+    fn test_toast(&mut self) -> vnotch_rust::sys::m05::AppNotificationEventPayload {
+        let seq = self.inspector.as_mut().map_or(1, |i| {
+            i.state.test_toast_seq = i.state.test_toast_seq.wrapping_add(1);
+            i.state.test_toast_seq
+        });
+        vnotch_rust::sys::m05::AppNotificationEventPayload {
+            notification_id: seq,
+            creation_unix_ms: 0,
+            app_id: "VNotch.Debug".into(),
+            normalized_app: "V-Notch Debug".into(),
+            normalized_title: format!("Debug Notification #{seq}"),
+            normalized_body: "Live preview triggered from Performance Inspector.".into(),
+        }
+    }
+
+    fn test_charge(&mut self) -> crate::battery::Charge {
+        let high = self
+            .inspector
+            .as_mut()
+            .is_some_and(|i| i.state.flags.toggle(Flags::TEST_CHARGE_HIGH));
+        crate::battery::Charge::new(&vnotch_core::power::BatterySnapshot {
+            has_battery: true,
+            is_charging: true,
+            percentage: if high { 92 } else { 85 },
+            has_power_rate: true,
+            power_watts: if high { 18.5 } else { 45.0 },
+            ..Default::default()
+        })
+    }
+
+    fn test_bluetooth(&mut self) -> crate::device_notice::Connection {
+        let connected = self
+            .inspector
+            .as_mut()
+            .is_none_or(|i| i.state.flags.toggle(Flags::TEST_BT_CONNECTED));
+        crate::device_notice::Connection {
+            name: "AirPods Pro".into(),
+            icon: 0,
+            connected,
+        }
+    }
+
+    pub(super) fn set_inspector_hidden(&mut self, hidden: bool) {
+        if let Some(inspector) = &mut self.inspector {
+            inspector.set_hidden(hidden);
+        }
+    }
+
+    pub(super) fn inspector_active_at(&self, point: POINT) -> bool {
+        self.inspector.as_ref().is_some_and(|i| i.active_at(point))
+    }
+
+    pub(super) fn inspector_locked(&self) -> bool {
+        self.inspector
+            .as_ref()
+            .is_some_and(|i| !i.hidden && i.state.flags.has(Flags::LOCKED))
+    }
+
+    pub(super) fn inspector_drag(&self) -> bool {
+        self.inspector
+            .as_ref()
+            .is_some_and(|i| !i.hidden && i.state.flags.has(Flags::DRAGGABLE))
+    }
+
+    pub(super) fn inspector_reduced_motion(&self) -> bool {
+        self.inspector
+            .as_ref()
+            .is_some_and(|i| i.state.flags.has(Flags::REDUCED_MOTION))
+    }
+
+    pub(super) fn inspector_visible(&self) -> bool {
+        self.inspector.as_ref().is_some_and(|i| !i.hidden)
+    }
+
+    pub(super) fn inspector_frame(&mut self, duration: Duration) {
+        if let Some(inspector) = &mut self.inspector
+            && !inspector.hidden
+        {
+            inspector.frames.add(duration);
+        }
+    }
+
+    pub(super) fn inspector_turn(&mut self, duration: Duration) {
+        if let Some(inspector) = &mut self.inspector
+            && !inspector.hidden
+        {
+            inspector.ui_latency.record_turn(duration);
+        }
+    }
+}
+
 impl Preview {
     pub(super) fn sync_inspector(&mut self) {
         let data = &self.view.settings;
@@ -2135,62 +2329,8 @@ impl Preview {
         }
     }
 
-    pub(super) fn set_inspector_hidden(&mut self, hidden: bool) {
-        if let Some(inspector) = &mut self.panels.inspector {
-            inspector.set_hidden(hidden);
-        }
-    }
-
-    pub(super) fn inspector_active_at(&self, point: POINT) -> bool {
-        self.panels
-            .inspector
-            .as_ref()
-            .is_some_and(|i| i.active_at(point))
-    }
-
-    pub(super) fn inspector_locked(&self) -> bool {
-        self.panels
-            .inspector
-            .as_ref()
-            .is_some_and(|i| !i.hidden && i.state.flags.has(Flags::LOCKED))
-    }
-
-    pub(super) fn inspector_drag(&self) -> bool {
-        self.panels
-            .inspector
-            .as_ref()
-            .is_some_and(|i| !i.hidden && i.state.flags.has(Flags::DRAGGABLE))
-    }
-
-    pub(super) fn inspector_reduced_motion(&self) -> bool {
-        self.panels
-            .inspector
-            .as_ref()
-            .is_some_and(|i| i.state.flags.has(Flags::REDUCED_MOTION))
-    }
-
-    pub(super) fn inspector_visible(&self) -> bool {
-        self.panels.inspector.as_ref().is_some_and(|i| !i.hidden)
-    }
-
-    pub(super) fn inspector_frame(&mut self, duration: Duration) {
-        if let Some(inspector) = &mut self.panels.inspector
-            && !inspector.hidden
-        {
-            inspector.frames.add(duration);
-        }
-    }
-
-    pub(super) fn inspector_turn(&mut self, duration: Duration) {
-        if let Some(inspector) = &mut self.panels.inspector
-            && !inspector.hidden
-        {
-            inspector.ui_latency.record_turn(duration);
-        }
-    }
-
     pub(super) fn reset_inspector_turn_after_modal(&mut self) {
-        self.frame_start = Instant::now();
+        self.clock.begin_frame();
         if let Some(inspector) = &mut self.panels.inspector {
             inspector.ui_latency.cancel_ping();
             inspector.post_ping();
@@ -2231,105 +2371,56 @@ impl Preview {
         Ok(Some(false))
     }
 
-    fn preview_test_toast(&mut self, now: f64, ms: i64) -> Result<bool> {
-        let seq = self.panels.inspector.as_mut().map_or(1, |i| {
-            i.state.test_toast_seq = i.state.test_toast_seq.wrapping_add(1);
-            i.state.test_toast_seq
-        });
-        let item = vnotch_rust::sys::m05::AppNotificationEventPayload {
-            notification_id: seq,
-            creation_unix_ms: 0,
-            app_id: "VNotch.Debug".into(),
-            normalized_app: "V-Notch Debug".into(),
-            normalized_title: format!("Debug Notification #{seq}"),
-            normalized_body: "Live preview triggered from Performance Inspector.".into(),
-        };
-        let prev = self.view.settings.show_system_notifications;
-        self.view.settings.show_system_notifications = true;
-        let shown = self.present_notification(&item, now, ms)?;
-        self.view.settings.show_system_notifications = prev;
-        if !shown {
-            log_service(
-                PerfHealthLevel::Nominal,
-                "SYSTEM",
-                "Switch view to Collapsed/Compact to preview toast banner",
-            );
-        }
-        Ok(shown)
-    }
-
-    fn preview_test_charge(&mut self, now: f64) -> Result<bool> {
-        let high = self
-            .panels
-            .inspector
-            .as_mut()
-            .is_some_and(|i| i.state.flags.toggle(Flags::TEST_CHARGE_HIGH));
-        let charge = crate::battery::Charge::new(&vnotch_core::power::BatterySnapshot {
-            has_battery: true,
-            is_charging: true,
-            percentage: if high { 92 } else { 85 },
-            has_power_rate: true,
-            power_watts: if high { 18.5 } else { 45.0 },
-            ..Default::default()
-        });
-        let shown = self
-            .surface
-            .renderer
-            .show_charge(&mut self.view, charge, now)?;
-        if !shown {
-            log_service(
-                PerfHealthLevel::Nominal,
-                "BATTERY",
-                "Switch view to Collapsed/Compact to preview charging pill",
-            );
-        }
-        Ok(shown)
-    }
-
-    fn preview_test_bluetooth(&mut self, now: f64) -> Result<bool> {
-        let connected = self
-            .panels
-            .inspector
-            .as_mut()
-            .is_none_or(|i| i.state.flags.toggle(Flags::TEST_BT_CONNECTED));
-        let shown = self.surface.renderer.show_device(
-            &mut self.view,
-            crate::device_notice::Connection {
-                name: "AirPods Pro".into(),
-                icon: 0,
-                connected,
-            },
-            now,
-        )?;
-        if !shown {
-            log_service(
-                PerfHealthLevel::Nominal,
-                "BLUETOOTH",
-                "Switch view to Collapsed/Compact to preview Bluetooth pill",
-            );
-        }
-        Ok(shown)
-    }
-
     fn preview_inspector_overlay(&mut self, action: Action, now: f64) -> Result<bool> {
         let ms = super::desktop_layer::millis_i64(now);
-        match action {
-            Action::TestToast => self.preview_test_toast(now, ms),
-            Action::TestCopy => {
-                let peeked = self.view.clipboard_peek(now);
-                if !peeked {
-                    log_service(
-                        PerfHealthLevel::Nominal,
-                        "SYSTEM",
-                        "Switch view to Collapsed/Compact to preview Copied animation",
-                    );
-                }
-                Ok(peeked)
+        let (shown, category, message) = match action {
+            Action::TestToast => {
+                let item = self.panels.test_toast();
+                let prev = self.view.settings.show_system_notifications;
+                self.view.settings.show_system_notifications = true;
+                let shown = self.present_notification(&item, now, ms)?;
+                self.view.settings.show_system_notifications = prev;
+                (
+                    shown,
+                    "SYSTEM",
+                    "Switch view to Collapsed/Compact to preview toast banner",
+                )
             }
-            Action::TestCharge => self.preview_test_charge(now),
-            Action::TestBluetooth => self.preview_test_bluetooth(now),
-            _ => Ok(false),
+            Action::TestCopy => (
+                self.view.clipboard_peek(now),
+                "SYSTEM",
+                "Switch view to Collapsed/Compact to preview Copied animation",
+            ),
+            Action::TestCharge => self.charge_preview(now)?,
+            Action::TestBluetooth => self.bluetooth_preview(now)?,
+            _ => return Ok(false),
+        };
+        if !shown {
+            log_service(PerfHealthLevel::Nominal, category, message);
         }
+        Ok(shown)
+    }
+
+    fn charge_preview(&mut self, now: f64) -> Result<(bool, &'static str, &'static str)> {
+        let charge = self.panels.test_charge();
+        Ok((
+            self.surface
+                .renderer
+                .show_charge(&mut self.view, charge, now)?,
+            "BATTERY",
+            "Switch view to Collapsed/Compact to preview charging pill",
+        ))
+    }
+
+    fn bluetooth_preview(&mut self, now: f64) -> Result<(bool, &'static str, &'static str)> {
+        let device = self.panels.test_bluetooth();
+        Ok((
+            self.surface
+                .renderer
+                .show_device(&mut self.view, device, now)?,
+            "BLUETOOTH",
+            "Switch view to Collapsed/Compact to preview Bluetooth pill",
+        ))
     }
 
     fn toggle_inspector_island(&mut self, now: f64) {
@@ -2364,21 +2455,15 @@ impl Preview {
                 );
                 Ok(false)
             }
-            Action::ToggleIsland | Action::ToggleReducedMotion => {
-                self.toggle_inspector_flag(action, now);
+            Action::ToggleIsland => {
+                self.toggle_inspector_island(now);
+                Ok(true)
+            }
+            Action::ToggleReducedMotion => {
+                let _ = self.refresh_motion();
                 Ok(true)
             }
             _ => Ok(false),
-        }
-    }
-
-    fn toggle_inspector_flag(&mut self, action: Action, now: f64) {
-        match action {
-            Action::ToggleIsland => self.toggle_inspector_island(now),
-            Action::ToggleReducedMotion => {
-                let _ = self.refresh_motion();
-            }
-            _ => {}
         }
     }
 
@@ -2400,10 +2485,21 @@ impl Preview {
             self.apply_placement(None)?;
             return Ok(Some(true));
         }
+        inspector.state.dismiss_menu(now);
         inspector.activate(action, language)?;
+        if inspector.state.liquid {
+            if inspector.state.menu.is_some() {
+                inspector.state.menu_start = Some(now);
+                inspector.state.closing_menu = None;
+            }
+            inspector.button_tick(
+                now,
+                self.reduced_motion || inspector.state.flags.has(Flags::REDUCED_MOTION),
+            )?;
+        }
         if let Action::Select(Menu::View, index) = action {
             select_view(&mut self.view, index, now);
-            self.hover_due = None;
+            self.hover.cancel();
             redraw = true;
         } else {
             redraw |= self.apply_inspector_dev_action(action, now)?;
@@ -2427,19 +2523,58 @@ impl Preview {
             return Ok(Some(false));
         }
         let hwnd = inspector.hwnd;
-        let hit = inspector.hit(msg);
         let scale = inspector.surface.scale;
+        let point = super::unpack(msg.lParam.cast_unsigned());
+        let point = (f64::from(point.x) / scale, f64::from(point.y) / scale);
+        let hit = inspector.hit(point);
+        let reduced = self.reduced_motion || inspector.state.flags.has(Flags::REDUCED_MOTION);
         match msg.message {
             WM_LBUTTONDOWN if hit.is_none() && inspector.state.menu.is_none() => {
                 return self.move_inspector(hwnd, scale);
             }
-            WM_LBUTTONDOWN => {
-                inspector.pressed = hit;
-                if hit.is_none() {
-                    inspector.state.menu = None;
+            WM_MOUSEMOVE
+            | super::WM_MOUSELEAVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | super::RELEASE => {
+                if msg.message == WM_MOUSEMOVE {
+                    super::WindowInput::track_window_leave(hwnd)?;
+                }
+                if msg.message == WM_LBUTTONDOWN {
+                    inspector.pressed = hit;
+                    if hit.is_some() {
+                        // SAFETY: This inspector owns the pointer until release or cancellation.
+                        unsafe { super::SetCapture(hwnd) };
+                    } else {
+                        inspector.state.dismiss_menu(now);
+                    }
+                }
+                let released = matches!(msg.message, WM_LBUTTONUP | super::RELEASE);
+                if released && !super::release_pointer(hwnd, msg.message == WM_LBUTTONUP) {
+                    return Ok(Some(false));
+                }
+                let hover = if matches!(msg.message, super::WM_MOUSELEAVE | super::RELEASE) {
+                    None
+                } else {
+                    hit
+                };
+                let buttons = &mut inspector.surface.renderer.buttons;
+                buttons.step(now, reduced);
+                buttons.sync(
+                    hover.as_ref(),
+                    inspector.pressed.as_ref().filter(|_| !released),
+                    reduced,
+                );
+                let dragged =
+                    matches!(msg.message, WM_LBUTTONDOWN | WM_MOUSEMOVE) && buttons.drag(point);
+                inspector.button_tick(now, reduced)?;
+                if released {
+                    return self.release_inspector(hover, now);
+                }
+                if msg.message != WM_LBUTTONDOWN && !dragged {
+                    return Ok(Some(false));
                 }
             }
-            WM_LBUTTONUP => return self.release_inspector(hit, now),
             WM_MOUSEWHEEL => inspector.wheel(msg)?,
             _ => {
                 // SAFETY: Only messages targeting the owned window reach this point.
@@ -2477,10 +2612,19 @@ impl Preview {
                 return Ok(Some(true));
             }
             WM_KEYDOWN if msg.wParam == 27 => {
-                if inspector.state.menu.take().is_none() {
+                if !inspector.state.dismiss_menu(now) {
                     self.inspector_change(None, true)?;
                     return Ok(Some(true));
                 }
+                inspector.button_tick(
+                    now,
+                    self.reduced_motion || inspector.state.flags.has(Flags::REDUCED_MOTION),
+                )?;
+            }
+            WM_TIMER if msg.wParam == BUTTON_TIMER => {
+                let reduced =
+                    self.reduced_motion || inspector.state.flags.has(Flags::REDUCED_MOTION);
+                inspector.button_tick(now, reduced)?;
             }
             WM_TIMER if msg.wParam == 1 => {
                 inspector.refresh(self.clock.refresh.cast_signed())?;

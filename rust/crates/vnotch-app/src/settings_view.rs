@@ -1,8 +1,8 @@
-//! SettingsWindow.xaml, measured in DIPs. Draw and hit-test the same rectangles.
 #[path = "settings_dropdown.rs"]
 mod dropdown;
+pub(crate) use dropdown::TextMenu;
 #[path = "settings_entrance.rs"]
-mod entrance;
+pub(crate) mod entrance;
 #[path = "settings_feedback.rs"]
 mod feedback;
 #[path = "settings_changelog.rs"]
@@ -13,12 +13,9 @@ mod icon;
 pub(crate) fn paint_media_pin(
     target: &mut Target<'_>,
     shape: &[Vec<f64>],
-    center: (f64, f64),
-    size: f64,
+    [left, top, width, height]: Rect,
 ) {
-    let (left, top) = (center.0 - size * 0.5, center.1 - size * 0.5);
     let opacity = target.opacity;
-    // Sample the 3 DIP WPF shadow one DIP below the pin.
     for (x, y, weight) in [
         (0.0, 0.0, 0.32),
         (-1.0, 0.0, 0.12),
@@ -27,19 +24,19 @@ pub(crate) fn paint_media_pin(
         (0.0, 1.0, 0.12),
     ] {
         target.opacity = opacity * weight;
-        icon::paint(
+        icon::paint_rect(
             target,
             shape,
-            (left + x, top + 1.0 + y),
-            (size, 24.0, [0; 3], icon::FillRule::NonZero),
+            [left + x, top + 1.0 + y, width, height],
+            (24.0, [0; 3], icon::FillRule::NonZero),
         );
     }
     target.opacity = opacity;
-    icon::paint(
+    icon::paint_rect(
         target,
         shape,
-        (left, top),
-        (size, 24.0, WHITE, icon::FillRule::NonZero),
+        [left, top, width, height],
+        (24.0, WHITE, icon::FillRule::NonZero),
     );
 }
 
@@ -49,13 +46,13 @@ pub(crate) fn paint_update_notification(
     center: (f64, f64),
     scale: f64,
 ) {
-    let half = 8.0 * scale;
-    icon::paint(
-        target,
-        path,
-        (center.0 - half, center.1 - half),
-        (2.0 * half, 512.0, WHITE, icon::FillRule::EvenOdd),
-    );
+    let rect = crate::motion::ButtonTransform::scaled(scale).rect([
+        center.0 - 8.0,
+        center.1 - 8.0,
+        16.0,
+        16.0,
+    ]);
+    icon::paint_rect(target, path, rect, (512.0, WHITE, icon::FillRule::EvenOdd));
 }
 #[path = "settings_notice.rs"]
 mod notice;
@@ -96,6 +93,54 @@ pub fn contains([x, y, w, h]: Rect, point: (f64, f64)) -> bool {
 mod tests {
     use super::*;
     use vnotch_core::settings::NotchSettings;
+
+    #[test]
+    fn personalization_turn_keeps_the_previous_page_until_the_wave_passes() -> Result<()> {
+        let editor = Editor::new(&NotchSettings::default(), Section::Appearance);
+        let mut view = SettingsView::personalization(96, Personalization::Intro)?;
+        view.draw(&editor)?;
+        let previous = view.image.clone();
+        view.show_question(Personalization::Developer, true);
+        view.advance_page(&editor, 0.0)?;
+        assert_eq!(view.image.get_pixel(100, 255), previous.get_pixel(100, 255));
+        view.advance_page(&editor, 1.0)?;
+        assert_ne!(view.image.get_pixel(100, 255), previous.get_pixel(100, 255));
+        assert!(view.question_visible());
+        Ok(())
+    }
+
+    #[test]
+    fn personalization_footer_aligns_with_the_title_at_each_step() -> Result<()> {
+        let data = NotchSettings {
+            language: "vi".into(),
+            ..Default::default()
+        };
+        let editor = Editor::new(&data, Section::Appearance);
+        for dpi in [96, 120, 144] {
+            for page in [
+                Personalization::Intro,
+                Personalization::Developer,
+                Personalization::Extras,
+            ] {
+                let mut view = SettingsView::personalization(dpi, page)?;
+                view.draw(&editor)?;
+                let (primary, _) = view.find_hit(|a| matches!(a, Action::Save(true))).unwrap();
+                assert_eq!(primary[0] + primary[2], SettingsView::PANEL_WIDTH - 39.0);
+                if page == Personalization::Intro {
+                    assert_eq!(primary[0], 39.0);
+                }
+                if page != Personalization::Intro {
+                    let (secondary, _) =
+                        view.find_hit(|a| matches!(a, Action::Save(false))).unwrap();
+                    assert_eq!(secondary[0], 39.0);
+                    assert_eq!(secondary[2], primary[2]);
+                    assert_eq!(secondary[1], primary[1]);
+                    assert_eq!(secondary[0] + secondary[2] + 12.0, primary[0]);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn donate_qr_cache_evicts_cleanly_and_redecodes_identically() -> Result<()> {
@@ -1159,7 +1204,7 @@ mod tests {
 
     #[test]
     fn search_localizes_unaccented_input_clips_rows_and_clears_the_empty_state() -> Result<()> {
-        use crate::settings_editor::{Choice, Entry};
+        use crate::settings_editor::Choice;
         let settings = NotchSettings {
             language: "vi".into(),
             has_seen_cpp26_notice: true,
@@ -1180,7 +1225,7 @@ mod tests {
         assert!(view.max_scroll > 240.0);
         assert!(matches!(
             view.hit((350.0, 600.0)),
-            Some((_, Action::Focus(Entry::ClipboardHotkey)))
+            Some((_, Action::Record(crate::tray_hotkey::Shortcut::Clipboard)))
         ));
         assert!(view.hit((350.0, 618.0)).is_none());
         editor.scroll = view.max_scroll;
@@ -1524,24 +1569,35 @@ mod tests {
     fn wrapped_volume_description_moves_the_next_behavior_switch() -> Result<()> {
         for dpi in [96, 120, 144] {
             let mut view = SettingsView::new(dpi)?;
-            for (language, y) in [("en", 496.0567), ("ru", 514.0567)] {
+            let mut positions = Vec::new();
+            for language in ["en", "ru"] {
                 let settings = NotchSettings {
                     language: language.into(),
                     ..NotchSettings::default()
                 };
                 let editor = Editor::new(&settings, Section::Behavior);
                 view.draw(&editor)?;
-                let (row, action) = view.hit((600.0, y + 18.0)).ok_or("missing drag switch")?;
-                assert!(matches!(action, Action::Toggle(_)));
-                assert!((row[1] - y).abs() < 0.01, "{language} {dpi} {row:?}");
+                let row = view
+                    .content_rect(|action| {
+                        let Action::Toggle(field) = action else {
+                            return false;
+                        };
+                        let mut probe = settings.clone();
+                        *field(&mut probe) = !settings.allow_notch_dragging;
+                        probe.allow_notch_dragging != settings.allow_notch_dragging
+                    })
+                    .ok_or("missing drag switch")?;
+                assert!(row[3] >= 60.0);
+                positions.push(row[1]);
             }
+            assert_ne!(positions[0], positions[1]);
         }
         Ok(())
     }
 
     #[test]
-    fn behavior_scroll_exposes_the_entire_clipboard_shortcut_and_hint() -> Result<()> {
-        use crate::settings_editor::Entry;
+    fn behavior_scroll_exposes_all_shortcut_recorders() -> Result<()> {
+        use crate::tray_hotkey::Shortcut;
         for dpi in [96, 120, 144, 192] {
             let mut view = SettingsView::new(dpi)?;
             for language in ["en", "vi"] {
@@ -1553,20 +1609,19 @@ mod tests {
                 view.draw(&editor)?;
                 editor.scroll = view.max_scroll;
                 view.draw(&editor)?;
-                let (rect, action) = view
-                    .hit((530.0, CONTENT_END - 85.0))
-                    .ok_or("missing shortcut input")?;
-                assert!(matches!(action, Action::Focus(Entry::ClipboardHotkey)));
-                assert!((rect[3] - 44.0).abs() < 0.01);
-                assert!((CONTENT_END - rect[1] - rect[3] - 79.0).abs() < 0.01);
-                editor.edit(action, 0.0);
-                editor.insert_text("Ctrl+Alt+");
-                editor.edit(Action::Search, 0.0);
-                assert_eq!(editor.hotkey_hint(), "clipboard.invalidHotkey");
-                editor.edit(action, 0.0);
-                editor.character('V');
-                assert_eq!(editor.entry_text(Entry::ClipboardHotkey), "Ctrl+Alt+V");
-                assert_eq!(editor.hotkey_hint(), "settings.clipboardHotkey.hint");
+                for shortcut in Shortcut::ALL {
+                    let rect = view
+                        .focus_matching(
+                            &mut editor,
+                            |a| matches!(a, Action::Record(s) if s == shortcut),
+                        )?
+                        .ok_or("missing shortcut recorder")?;
+                    assert!((rect[3] - 44.0).abs() < 0.01);
+                    assert!(rect[1] + rect[3] <= CONTENT_END);
+                    assert!(
+                        matches!(view.focus_hit(rect), Some(Action::Record(s)) if s == shortcut)
+                    );
+                }
             }
         }
         Ok(())
@@ -1662,7 +1717,7 @@ mod tests {
             accent: swatch(editor).1,
             strong: swatch(editor).2,
             control_right: 805.2,
-            card_fill: [8; 3],
+            card_fill: pages::card_color(),
             qr: None,
             top: 0.0,
             card_height: view.card_height,
@@ -2022,9 +2077,15 @@ mod tests {
         let idx = view
             .hits
             .iter()
-            .position(|(_, a)| matches!(a, Action::Dropdown(Choice::Idle)))
-            .ok_or("missing idle combo")?;
+            .position(|(_, a)| matches!(a, Action::Select(Choice::Idle, 0)))
+            .ok_or("missing idle segment")?;
         let combo = view.hits[idx].0;
+        for i in 0..4 {
+            let (cell, action) = view.hits[idx + i];
+            assert!(matches!(action,Action::Select(Choice::Idle,index) if index==i));
+            assert!((cell[0] - combo[0] - crate::canvas::layout_count(i) * combo[2]).abs() < 0.01);
+            assert_eq!(cell[1..], combo[1..]);
+        }
         let toggles: Vec<f64> = view.hits[idx + 1..]
             .iter()
             .filter_map(|(r, a)| matches!(a, Action::Toggle(_)).then_some(r[1] + r[3] * 0.5))
@@ -2081,6 +2142,7 @@ struct Popup {
 
 #[derive(Default)]
 struct DropdownOverlay {
+    text: Option<TextMenu>,
     active: Option<Popup>,
     closing: Option<Popup>,
     main_thumb: dropdown::ThumbState,
@@ -2088,11 +2150,20 @@ struct DropdownOverlay {
 }
 
 impl SettingsView {
+    pub(crate) fn open_text_menu(&mut self, point: (f64, f64), items: [(usize, String, bool); 8]) {
+        let local = self.entrance_point(point).unwrap_or(point);
+        self.dropdowns.text = Some(TextMenu::new(local, items, self.reduced_motion));
+    }
+
+    pub(crate) fn text_menu(&mut self) -> Option<&mut TextMenu> {
+        self.dropdowns.text.as_mut().filter(|menu| !menu.closing)
+    }
+
     pub fn set_dropdown_from_keyboard(&mut self, from_keyboard: bool) {
         self.dropdowns.from_keyboard = from_keyboard;
     }
 
-    fn retire_dropdown(&mut self) {
+    fn retire_dropdown(&mut self) -> Result<()> {
         self.dropdowns.from_keyboard = false;
         if let Some(mut old) = self.dropdowns.active.take()
             && !self.reduced_motion
@@ -2100,15 +2171,20 @@ impl SettingsView {
             old.surface.begin_close(false);
             self.dropdowns.closing = Some(old);
         }
-        if let Some(closing) = &self.dropdowns.closing {
+        if let Some(closing) = &mut self.dropdowns.closing {
             if closing.surface.close_finished() {
                 self.dropdowns.closing = None;
-            } else {
+            } else if closing
+                .surface
+                .composite_glass(&mut self.image, closing.anchor, true)?
+                .is_none()
+            {
                 closing
                     .surface
                     .composite_faded(&mut self.image, closing.surface.close_alpha());
             }
         }
+        Ok(())
     }
 
     fn sync_popup(
@@ -2144,16 +2220,14 @@ impl SettingsView {
 
     fn draw_dropdown(&mut self, editor: &Editor) -> Result<()> {
         let Some(state) = editor.input.dropdown else {
-            self.retire_dropdown();
-            return Ok(());
+            return self.retire_dropdown();
         };
         let Some(&(anchor, _)) = self
             .hits
             .iter()
             .find(|(_, action)| matches!(action, Action::Dropdown(kind) if *kind == state.kind))
         else {
-            self.retire_dropdown();
-            return Ok(());
+            return self.retire_dropdown();
         };
         self.dropdowns.closing = None;
         let (items, _) = state.kind.options(editor, &self.locale);
@@ -2171,14 +2245,20 @@ impl SettingsView {
     }
 
     pub fn closing_dropdown_moving(&self) -> bool {
-        self.dropdowns
-            .closing
-            .as_ref()
-            .is_some_and(|p| !p.surface.close_finished())
+        self.dropdowns.text.as_ref().is_some_and(|menu| menu.moving)
+            || self
+                .dropdowns
+                .closing
+                .as_ref()
+                .is_some_and(|p| !p.surface.close_finished())
     }
 
-    // A full page redraw will reposition and composite this menu at its new anchor.
     fn tick_dropdown(&mut self, seconds: f64) {
+        if let Some(menu) = &mut self.dropdowns.text
+            && !menu.advance(seconds, self.reduced_motion)
+        {
+            self.dropdowns.text = None;
+        }
         if let Some(popup) = &mut self.dropdowns.active {
             popup.surface.advance(seconds, self.reduced_motion);
         }
@@ -2221,7 +2301,7 @@ impl SettingsView {
         self.dropdowns
             .active
             .as_ref()
-            .is_some_and(|p| contains(p.surface.bounds, point))
+            .is_some_and(|p| contains(p.surface.visible_bounds(), point))
     }
 
     pub fn update_dropdown(
@@ -2236,11 +2316,19 @@ impl SettingsView {
         };
         popup.state = state;
         let surface = &mut popup.surface;
+        surface.set_glass(
+            popup.anchor,
+            editor.data.notch_style.eq_ignore_ascii_case("liquidglass"),
+            self.reduced_motion,
+        );
         surface.retarget(state, self.reduced_motion);
         if seconds > 0.0 {
             surface.advance(seconds, self.reduced_motion);
         }
         surface.render(state, &popup.items, (&mut self.font, accent))?;
+        if let Some(clip) = surface.composite_glass(&mut self.image, popup.anchor, full)? {
+            return Ok(Some(clip));
+        }
         surface.composite(&mut self.image, full);
         Ok(Some(surface.clip))
     }
@@ -2352,7 +2440,15 @@ impl FrameFlags {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Personalization {
+    Intro,
+    Developer,
+    Extras,
+}
+
 pub struct SettingsView {
+    personalization: Option<Personalization>,
     pub image: RgbaImage,
     feedback: feedback::Feedback,
     pub navigation: sidebar::Navigation,
@@ -2389,6 +2485,8 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
+    pub(crate) const PANEL_WIDTH: f64 = 516.0;
+    pub(crate) const PANEL_HEIGHT: f64 = 308.0;
     pub const WIDTH: f64 = 880.0;
     pub const HEIGHT: f64 = 710.4;
 
@@ -2401,15 +2499,26 @@ impl SettingsView {
     pub fn new(dpi: u32) -> Result<Self> {
         let scale = f64::from(dpi) / 96.0;
         let (w, h) = Self::image_size(scale)?;
-        let (background, shadow) = shell_background(w, h, scale);
+        let (background, shadow) = shell_background(w, h, scale, (Self::WIDTH, Self::HEIGHT));
         Self::from_shell(dpi, scale, (background, shadow))
     }
+    pub(crate) fn personalization(dpi: u32, page: Personalization) -> Result<Self> {
+        let scale = f64::from(dpi) / 96.0;
+        let size = (Self::PANEL_WIDTH, Self::PANEL_HEIGHT);
+        let w = u32::try_from(round_to_i32_ties_even(size.0 * scale))?;
+        let h = u32::try_from(round_to_i32_ties_even(size.1 * scale))?;
+        let mut view = Self::from_shell(dpi, scale, shell_background(w, h, scale, size))?;
+        view.personalization = Some(page);
+        Ok(view)
+    }
+
     fn from_shell(
         dpi: u32,
         scale: f64,
         (background, shadow): (RgbaImage, Vec<ShadowPixel>),
     ) -> Result<Self> {
         Ok(Self {
+            personalization: None,
             image: RgbaImage::new(background.width(), background.height()),
             feedback: feedback::Feedback::default(),
             navigation: sidebar::Navigation::new(Section::Appearance),
@@ -2450,7 +2559,6 @@ impl SettingsView {
         self.frame_flags.has(FrameFlags::ENTERED)
     }
 
-    // A new monitor needs fresh device pixels, but the clocks continue at the previous pose.
     pub fn resume_motion(&mut self, previous: &mut Self) {
         self.feedback = std::mem::take(&mut previous.feedback);
         std::mem::swap(&mut self.navigation, &mut previous.navigation);
@@ -2529,8 +2637,6 @@ impl SettingsView {
         }
     }
 
-    // The Win32 debounce timer can retry a pending query while the UI keeps
-    // repainting the current page. A failed worker falls back to a cold search.
     pub fn waiting_for_search(&mut self) -> bool {
         let Some(pending) = &self.pending_index else {
             return false;
@@ -2605,7 +2711,6 @@ impl SettingsView {
 
     pub fn advance_shadow(&mut self, seconds: f64, enabled: bool) -> bool {
         self.shadow_progress = (self.shadow_progress + seconds / 0.180).clamp(0.0, 1.0);
-        // SettingsWindow.AttachEntranceShadow uses an exponential EaseOut with exponent 6.
         let previous = byte(255.0 * self.shadow_opacity);
         self.shadow_opacity = if enabled {
             crate::motion::exponential(self.shadow_progress, 6.0)
@@ -2709,7 +2814,6 @@ impl SettingsView {
     }
 
     pub fn lyrics_focused(&self, editor: &Editor) -> bool {
-        // During a reorder the rows overlap, so the topmost hit can be a different provider.
         editor.input.keyboard_focus.is_some_and(|focus| {
             self.hits.iter().any(|(rect, action)| {
                 crate::canvas::same_rect(*rect, focus)
@@ -2908,10 +3012,8 @@ impl SettingsView {
         ) && !editor.searching()
             && !self.history_open()
         {
-            // Conditional fields and localized descriptions change the card's measured extent.
             let measured = self.max_scroll + self.viewport_height(editor);
             if (measured - self.card_height).abs() > 0.01 {
-                // Only the rounded bottom changes. Include one device pixel for antialiasing.
                 let trailing = pages::bottom_space(editor.section);
                 let bottom = self.card_height.min(measured) - trailing - pages::CARD_RADIUS;
                 self.card_height = measured;
@@ -2997,6 +3099,11 @@ impl SettingsView {
     fn draw_frame(&mut self, editor: &Editor) -> Result<()> {
         let follow_lyrics = self.lyrics_focused(editor);
         self.advance_shadow(0.0, editor.data.enable_shadow && !self.closing());
+        if self.personalization.is_some() {
+            self.draw_page(editor)?;
+            self.compose_entrance();
+            return Ok(());
+        }
         self.sync_section(editor)?;
         self.draw_page(editor)?;
         self.measure_card(editor)?;
@@ -3005,6 +3112,21 @@ impl SettingsView {
         self.draw_navigation(editor)?;
         self.draw_focus(editor, follow_lyrics);
         self.draw_dropdown(editor)?;
+        if self
+            .dropdowns
+            .text
+            .as_ref()
+            .is_some_and(|menu| menu.closing && !menu.moving)
+        {
+            self.dropdowns.text = None;
+        }
+        if let Some(menu) = &self.dropdowns.text {
+            let (accent, _) = self.current_accent(editor);
+            menu.draw(
+                crate::dialogs::canvas(&mut self.image, &mut self.font, self.scale),
+                accent,
+            )?;
+        }
         if self.closing() {
             self.compose_exit();
         } else {
@@ -3070,7 +3192,6 @@ impl SettingsView {
         self.image.copy_from_slice(&self.background);
         self.hits.clear();
         self.content_hits.1.clear();
-        // LanguageCombo publishes the draft immediately. Only the old card waits for fade-out.
         if !self.feedback.fading_out_locale()
             && self.locale.current_language() != editor.data.language
         {
@@ -3127,7 +3248,7 @@ impl SettingsView {
         let mut ui = Ui {
             feedback: &mut self.feedback,
             control_right: 805.2,
-            card_fill: [8; 3],
+            card_fill: pages::card_color(),
             qr: self.qr.as_ref(),
             canvas,
             icons,
@@ -3143,12 +3264,26 @@ impl SettingsView {
             caret_visible: self.caret_visible,
             main_thumb_state,
         };
+        if let Some(page) = self.personalization {
+            ui.top = 0.0;
+            ui.turn = self.turn.as_mut();
+            if let Some(turn) = &mut ui.turn {
+                turn.begin_frame();
+            }
+            ui.personalization(page)?;
+            if let Some(turn) = &mut ui.turn {
+                turn.paint_wave(&mut ui.canvas.target);
+            }
+            if let Some(turn) = &mut ui.turn && turn.finish_frame()? {
+                return self.draw_page(editor);
+            }
+            return Ok(());
+        }
         ui.chrome(self.turn.as_ref(), &self.header_icon)?;
         ui.turn = self.turn.as_mut();
         if !showing_history {
             self.content_hits.0 = ui.hits.len();
             self.max_scroll = ui.content(self.search_index.as_ref())?;
-            // Keep the original tab stops for keyboard navigation. Pointer hits stay clipped.
             for (rect, action) in &mut ui.hits[self.content_hits.0..] {
                 if matches!(action, Action::ScrollThumb(_)) {
                     break;
@@ -3162,8 +3297,6 @@ impl SettingsView {
         if let Some(turn) = &mut ui.turn
             && turn.finish_frame()?
         {
-            // The visible count determines the stagger. Reuse the same measured
-            // text and repaint with the exact transforms for hit testing.
             self.draw_page(editor)?;
             return Ok(());
         }
@@ -3191,13 +3324,13 @@ pub fn dialog_palette(name: &str) -> [Color; 3] {
     [accent, hover, INK]
 }
 
-fn shell_background(w: u32, h: u32, scale: f64) -> (RgbaImage, Vec<ShadowPixel>) {
+fn shell_background(w: u32, h: u32, scale: f64, size: (f64, f64)) -> (RgbaImage, Vec<ShadowPixel>) {
     let mut shadow = Vec::new();
     let background = RgbaImage::from_fn(w, h, |x, y| {
         let (color, bare) = shell(
             (f64::from(x) + 0.5) / scale,
             (f64::from(y) + 0.5) / scale,
-            scale,
+            scale, size,
         );
         if bare != color[3] {
             shadow.push(ShadowPixel {
@@ -3270,7 +3403,6 @@ pub(crate) fn qr_initialized() -> bool {
     DONATE_QR.lock().is_some()
 }
 
-/// Releases decoded Donate QR bitmaps (`~778 KiB` each) when the Settings window closes.
 pub(crate) fn trim_ephemeral_caches() {
     *DONATE_QR.lock() = None;
     *DONATE_QR_RTL.lock() = None;
@@ -3290,8 +3422,6 @@ fn donate_qr(rtl: bool) -> Result<std::sync::Arc<RgbaImage>> {
         if let Some(cached) = guard.as_ref() {
             std::sync::Arc::clone(cached)
         } else {
-            // BitmapImage.DecodePixelWidth in SettingsWindow.xaml. Both the viewport and
-            // the lower-resolution page wave sample this same decoded source.
             let decoded = std::sync::Arc::new(
                 image::load_from_memory(include_bytes!("../../../../Assets/QR.PNG"))?
                     .resize_exact(432, 450, image::imageops::FilterType::Triangle)
@@ -3321,11 +3451,11 @@ fn settings_icons() -> Result<&'static GrayImage> {
     }
     let icons = image::load_from_memory(include_bytes!("settings-icons.png"))?.into_rgba8();
     let tabs = &crate::render::main_atlas()?.icon_alpha;
-    // Both atlases are at 4x. Center the six 36 DIP navigation glyphs in 20 DIP cells.
-    let decoded = GrayImage::from_fn(26 * 80, 80, |x, y| {
+    let count = 20 + u32::try_from(crate::navigation::TAB_COUNT)?;
+    let decoded = GrayImage::from_fn(count * 80, 80, |x, y| {
         let (alpha, opacity) = if x >= 20 * 80 {
             let column = x / 80 - 20;
-            let source = column * 144 + x % 80 + 32;
+            let source = crate::render::nav_icon(column) * 144 + x % 80 + 32;
             let alpha = tabs.get_pixel(source, y + 32)[0];
             (alpha, if column == 0 { 1.0 } else { 0.45 })
         } else {
@@ -3337,9 +3467,9 @@ fn settings_icons() -> Result<&'static GrayImage> {
     Ok(SETTINGS_ICONS.get_or_init(|| decoded))
 }
 
-fn shell(x: f64, y: f64, scale: f64) -> (Rgba<u8>, u8) {
-    let dx = (x - 440.0).abs() - 398.0;
-    let dy = (y - 355.2).abs() - 313.2;
+fn shell(x: f64, y: f64, scale: f64, (w, h): (f64, f64)) -> (Rgba<u8>, u8) {
+    let dx = (x - w / 2.0).abs() - (w / 2.0 - 42.0);
+    let dy = (y - h / 2.0).abs() - (h / 2.0 - 42.0);
     let edge = if dx > 0.0 && dy > 0.0 {
         (dx * dx + dy * dy).sqrt()
     } else {
@@ -3347,20 +3477,18 @@ fn shell(x: f64, y: f64, scale: f64) -> (Rgba<u8>, u8) {
     } - 24.0;
     let alpha = (0.5 - edge * scale).clamp(0.0, 1.0);
     let shadow = 0.207 * (-0.08 * edge.max(0.0) - 0.0039 * edge.max(0.0).powi(2)).exp();
-    // WindowGlow runs along the physical diagonal of the inset shell.
-    let width = SettingsView::WIDTH - 36.0;
-    let height = SettingsView::HEIGHT - 36.0;
+    let width = w - 36.0;
+    let height = h - 36.0;
     let t = ((x - 18.0) * width + (y - 18.0) * height) / (width * width + height * height);
     let mut base = if t < 0.55 {
         9.0 - 6.0 * t / 0.55
     } else {
         3.0 * (1.0 - t) / 0.45
     };
-    if x < 209.0 && y < 624.4 {
+    if w == SettingsView::WIDTH && x < 209.0 && y < 624.4 {
         base += 4.0;
     }
     let border = (0.5 + (edge + 1.0) * scale).clamp(0.0, 1.0);
-    // Without the back layer only the #18FFFFFF rim covers the outermost DIP.
     let inside = (0.5 - (edge + 1.0) * scale).clamp(0.0, 1.0);
     let rim_alpha = byte(255.0 * inside + 24.0 * (alpha - inside));
     let value = byte((base + border * 23.0) * alpha).min(rim_alpha);
@@ -3385,8 +3513,6 @@ impl SettingsView {
     }
 }
 
-// DirectWrite clusters use UTF-16 offsets. Map each one back to the original
-// UTF-8 string even when the displayed run contains only password bullets.
 struct EntryLine<'a> {
     text: std::borrow::Cow<'a, str>,
     edges: Vec<(usize, f64)>,
@@ -3404,7 +3530,6 @@ impl<'a> EntryLine<'a> {
         masked: bool,
     ) -> (std::borrow::Cow<'a, str>, &'a str, usize) {
         use std::borrow::Cow;
-        // Bound layout work for pasted text, including long model names and excluded app lists.
         let start = value[..caret]
             .char_indices()
             .rev()
@@ -3584,8 +3709,6 @@ struct SearchLine<'a> {
 impl<'a> SearchLine<'a> {
     fn new(font: &mut Font, scale: f64, editor: &'a Editor) -> Result<Self> {
         let input = editor.search_input();
-        // Bound both sides of the caret even for a long paste. Paint and hit
-        // testing must measure exactly the same slice at the current DPI.
         let caret = if editor.input.search {
             editor.query_caret()
         } else {
@@ -3841,6 +3964,185 @@ impl Ui<'_> {
         self.canvas.target.draw_label(label, (center, y), color)
     }
 
+    fn feature_icon(&mut self, key: &str, x: f64, y: f64) -> Result<()> {
+        match key {
+            "nav.aiUsage" => {
+                let icons = crate::usage_view::provider_icons()?;
+                self.canvas
+                    .icon((icons, 0), (x - 22.0, y), (1.8, 0.0, WHITE));
+                self.canvas
+                    .icon((icons, 1), (x + 22.0, y), (1.8, 0.0, self.strong));
+            }
+            "nav.audio" => {
+                for (offset, level) in [(-14.0, -5.0), (0.0, 7.0), (14.0, -9.0)] {
+                    let cx = x + offset;
+                    self.canvas
+                        .fill([cx - 1.0, y - 16.0, 2.0, 32.0], 1.0, MUTED);
+                    self.canvas
+                        .fill([cx - 1.0, y + level, 2.0, 16.0 - level], 1.0, self.strong);
+                    self.canvas.glass_pill(
+                        [cx - 5.0, y + level - 3.0, 10.0, 6.0],
+                        3.0,
+                        (WHITE, 1.0),
+                    );
+                }
+            }
+            _ => {
+                let target = &mut self.canvas.target;
+                let mut clock = crate::clock::ClockCanvas {
+                    image: target.image,
+                    clip: target.clip,
+                    center: (
+                        (target.origin.0 + x) * target.scale,
+                        (target.origin.1 + y) * target.scale,
+                    ),
+                    scale: target.scale,
+                    opacity: target.opacity,
+                };
+                crate::clock::ClockFace::new(44.0, false)?.paint(
+                    &mut clock,
+                    &windows_sys::Win32::Foundation::SYSTEMTIME {
+                        wHour: 10,
+                        wMinute: 10,
+                        wSecond: 32,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn personalization(&mut self, page: Personalization) -> Result<()> {
+        let width = SettingsView::PANEL_WIDTH;
+        let margin = 39.0;
+        let content = width - 2.0 * margin;
+        let intro = page == Personalization::Intro;
+        let title = match page {
+            Personalization::Intro => "personalize.title",
+            Personalization::Developer => "personalize.developer",
+            Personalization::Extras => "personalize.extras",
+        };
+        let heading = self.locale.get(title);
+        let available = if intro { content } else { content - 48.0 };
+        let mut size = 20.0;
+        let mut lines = self.wrap_lines(&heading, available, size)?;
+        if lines.len() > 2 {
+            size = 16.0;
+            lines = self.wrap_lines(&heading, available, size)?;
+        }
+        if lines.len() == 2 {
+            let measured =
+                self.canvas.font.label(&heading, size)?.advance / self.canvas.target.scale;
+            let balanced = self.wrap_lines(&heading, available.min(measured * 0.56), size)?;
+            if balanced.len() == 2 {
+                lines = balanced;
+            }
+        }
+        self.reveal((30.0, 64.0), false, |ui| {
+            let y = if lines.len() > 1 { 50.0 } else { 62.0 };
+            ui.draw_colored_lines(&lines, (margin, y), (size, 24.0), TEXT)?;
+            if !intro {
+                let step = if page == Personalization::Developer {
+                    "1/2"
+                } else {
+                    "2/2"
+                };
+                let step_width = ui.canvas.font.label(step, 13.0)?.advance / ui.canvas.target.scale;
+                ui.line(step, width - margin - step_width, y, 13.0)?;
+            }
+            Ok(())
+        })?;
+        self.reveal((100.0, 120.0), false, |ui| {
+            if intro {
+                let text = ui.locale.get("personalize.privacy");
+                let lines = ui.wrap_lines(&text, content - 40.0, 13.0)?;
+                let y = 153.0 - (crate::canvas::layout_count(lines.len()) - 1.0) * 9.0;
+                for (i, line) in lines.iter().enumerate() {
+                    ui.canvas.label(
+                        line,
+                        (width / 2.0, y + crate::canvas::layout_count(i) * 18.0),
+                        (13.0, TEXT),
+                    )?;
+                }
+                return Ok(());
+            }
+            let hint = ui.locale.get("personalize.later");
+            let lines = ui.wrap_lines(&hint, content, 12.0)?;
+            let height = 88.0 - (crate::canvas::layout_count(lines.len()) - 1.0) * 16.0;
+            let features: &[&str] = if page == Personalization::Developer {
+                &["nav.aiUsage"]
+            } else {
+                &["nav.audio", "nav.timer"]
+            };
+            let stride = content / crate::canvas::layout_count(features.len());
+            for (i, &key) in features.iter().enumerate() {
+                let center = margin + (crate::canvas::layout_count(i) + 0.5) * stride;
+                let y = 88.0 + height / 2.0;
+                ui.feature_icon(key, center, y)?;
+                let label = ui.locale.get(key);
+                let available = stride - 12.0;
+                let measured = ui.canvas.font.label(&label, 14.0)?.advance / ui.canvas.target.scale;
+                let x = center - measured.min(available) / 2.0;
+                ui.canvas
+                    .menu_text(&label, (x, y + 34.0, available), (14.0, TEXT))?;
+            }
+            for (i, line) in lines.iter().enumerate() {
+                let y = 116.0 + height + crate::canvas::layout_count(i) * 16.0;
+                ui.canvas.label(line, (width / 2.0, y), (12.0, MUTED))?;
+            }
+            Ok(())
+        })?;
+        self.footer(
+            width,
+            SettingsView::PANEL_HEIGHT,
+            if intro {
+                "setup.btn.continue"
+            } else {
+                "personalize.yes"
+            },
+            (!intro).then_some("personalize.no"),
+        )
+    }
+
+    fn footer(
+        &mut self,
+        width: f64,
+        height: f64,
+        primary: &str,
+        secondary: Option<&str>,
+    ) -> Result<()> {
+        self.canvas
+            .fill([19.0, height - 86.0, width - 38.0, 1.0], 0.0, [18; 3]);
+        let minimum = if width == SettingsView::PANEL_WIDTH {
+            let content = width - 2.0 * 39.0;
+            if secondary.is_some() {
+                (content - 12.0) / 2.0
+            } else {
+                content
+            }
+        } else {
+            96.0
+        };
+        let save = self.button_width(primary, minimum, 18.0)?;
+        let y = height - 71.0;
+        if let Some(key) = secondary {
+            let apply = self.button_width(key, minimum, 18.0)?;
+            self.button(
+                [width - 51.0 - save - apply, y, apply, 36.0],
+                key,
+                Action::Save(false),
+                false,
+            )?;
+        }
+        self.button(
+            [width - 39.0 - save, y, save, 36.0],
+            primary,
+            Action::Save(true),
+            true,
+        )
+    }
+
     fn button_width(&mut self, key: &str, minimum: f64, padding: f64) -> Result<f64> {
         let label = self.locale.get(key);
         let width = self.canvas.font.label(&label, 13.0)?.advance / self.canvas.target.scale;
@@ -3848,9 +4150,32 @@ impl Ui<'_> {
     }
 
     fn button(&mut self, rect: Rect, key: &str, action: Action, primary: bool) -> Result<()> {
-        self.component(rect[1], rect[3], |ui| {
+        let slide = !matches!(
+            key,
+            "personalize.yes" | "personalize.no" | "setup.btn.continue"
+        );
+        self.reveal((rect[1], rect[3]), slide, |ui| {
             ui.draw_button(rect, key, action, primary)
         })
+    }
+
+    fn glass_button(&mut self, bounds: Rect, base: Color, rim: f64, press: f64) -> Result<()> {
+        let opacity = self.canvas.target.opacity;
+        self.canvas.target.opacity *= 1.0 - 0.1 * press;
+        self.canvas.glass_pill(bounds, bounds[3] * 0.5, (base, rim));
+        self.canvas.target.opacity = opacity;
+        self.button_lens(bounds, press)
+    }
+
+    fn button_lens(&mut self, bounds: Rect, press: f64) -> Result<()> {
+        if press <= 0.0 {
+            return Ok(());
+        }
+        let opacity = self.canvas.target.opacity;
+        self.canvas.target.opacity *= press;
+        let result = self.canvas.lens(bounds, press, |_| Ok(()));
+        self.canvas.target.opacity = opacity;
+        result
     }
 
     fn draw_button(&mut self, rect: Rect, key: &str, action: Action, primary: bool) -> Result<()> {
@@ -3863,13 +4188,10 @@ impl Ui<'_> {
             Action::Link(url) => url,
             _ => key,
         };
-        let (hover, press, focused) = self.feedback.button(id, center, primary);
-        let scale = 1.0 - press * 0.014;
-        let w = width * scale;
-        let h = height * scale;
-        let x = left + (width - w) * 0.5;
-        let y = top + (height - h) * 0.5;
-        let bounds = [x, y, w, h];
+        let (hover, press, focused, transform) = self.feedback.button(id, center, primary);
+        let scale = transform.scale;
+        let bounds = transform.rect(rect);
+        let [x, y, w, h] = bounds;
         let (base, ink) = if primary {
             (self.accent, INK)
         } else if focused {
@@ -3877,20 +4199,12 @@ impl Ui<'_> {
         } else {
             ([20; 3], TEXT)
         };
-        let opacity = self.canvas.target.opacity;
-        if primary {
-            self.canvas.target.opacity *= 1.0 - 0.1 * press;
-        }
-        self.canvas.glass_pill(bounds, h * 0.5, (base, 1.0));
-        if hover > 0.0 {
-            self.canvas.target.opacity = opacity * hover * if primary { 1.0 } else { 14.0 / 255.0 };
-            if primary {
-                self.canvas.glass_pill(bounds, h * 0.5, (self.strong, 1.0));
-            } else {
-                self.canvas.fill(bounds, h * 0.5, WHITE);
-            }
-        }
-        self.canvas.target.opacity = opacity;
+        let face = if primary {
+            crate::canvas::tint(base, self.strong, hover)
+        } else {
+            crate::canvas::tint(base, WHITE, hover * (14.0 / 255.0))
+        };
+        self.glass_button(bounds, face, 1.0, press)?;
         let ink = if key == "settings.privacy.cleared" {
             [0x50, 0xc8, 0x78]
         } else {
@@ -3920,17 +4234,15 @@ impl Ui<'_> {
         Ok(())
     }
 
-    fn draw_discord_cta(&mut self, rect: Rect, id: &str) -> f64 {
+    fn draw_discord_cta(&mut self, rect: Rect, id: &str) -> Result<crate::motion::ButtonTransform> {
         use crate::canvas::tint;
         let [left, top, width, height] = rect;
         let center = (
             left + width * 0.5,
             top + height * 0.5 + self.canvas.target.origin.1,
         );
-        let (hover, press, focused) = self.feedback.button(id, center, false);
-        let scale = 1.0 + press * 0.025;
-        let (w, h) = (width * scale, height * scale);
-        let bounds = [left + (width - w) * 0.5, top + (height - h) * 0.5, w, h];
+        let (hover, press, focused, transform) = self.feedback.button(id, center, false);
+        let bounds = transform.rect(rect);
         let hi = hover.max(f64::from(focused));
         let bg = tint(
             tint([88, 101, 242], [103, 115, 246], hi),
@@ -3938,46 +4250,43 @@ impl Ui<'_> {
             press,
         );
         let rim = if focused { 0.8 } else { 0.35 };
-        self.canvas.glass_pill(bounds, h * 0.5, (bg, rim));
-        scale
+        self.glass_button(bounds, bg, rim, press)?;
+        Ok(transform)
     }
 
-    fn draw_discord_ghost(&mut self, rect: Rect, id: &str) -> Color {
+    fn draw_discord_ghost(
+        &mut self,
+        rect: Rect,
+        id: &str,
+    ) -> Result<(Color, crate::motion::ButtonTransform)> {
         use crate::canvas::tint;
         let [left, top, width, height] = rect;
         let center = (
             left + width * 0.5,
             top + height * 0.5 + self.canvas.target.origin.1,
         );
-        let (hover, press, focused) = self.feedback.button(id, center, false);
-        let scale = 1.0 - press * 0.014;
-        let (w, h) = (width * scale, height * scale);
-        let bounds = [left + (width - w) * 0.5, top + (height - h) * 0.5, w, h];
+        let (hover, press, focused, transform) = self.feedback.button(id, center, false);
+        let bounds = transform.rect(rect);
         let hi = hover.max(f64::from(focused));
         let bg = tint(tint([21, 23, 31], [32, 35, 46], hi), [17, 19, 26], press);
         let ink = tint([184, 192, 206], WHITE, hi);
-        self.canvas
-            .glass_pill(bounds, h * 0.5, (bg, 0.7 + 0.3 * hi));
-        ink
+        self.glass_button(bounds, bg, 0.7 + 0.3 * hi, press)?;
+        Ok((ink, transform))
     }
 
     fn draw_close_button(&mut self) -> Result<()> {
         use crate::canvas::tint;
         let close = [806.0, 37.0, 34.0, 34.0];
         let center = (823.0, 54.0 + self.canvas.target.origin.1);
-        let (hover, press, focused) = self.feedback.button("settings.close", center, false);
-        let size = 34.0 * (1.0 - press * 0.014);
-        let bounds = [823.0 - size * 0.5, 54.0 - size * 0.5, size, size];
+        let (hover, press, focused, transform) =
+            self.feedback.compact_button("settings.close", center);
+        let bounds = transform.rect(close);
         let base = if focused { [62; 3] } else { [46; 3] };
-        let opacity = self.canvas.target.opacity;
-        self.canvas.glass_pill(bounds, size * 0.5, (base, 0.65));
-        if hover > 0.0 {
-            self.canvas.target.opacity = opacity * hover * (14.0 / 255.0);
-            self.canvas.fill(bounds, size * 0.5, WHITE);
-            self.canvas.target.opacity = opacity;
-        }
+        let face = tint(base, WHITE, hover * (14.0 / 255.0));
+        self.glass_button(bounds, face, 0.65, press)?;
         let ink = tint([170; 3], WHITE, hover.max(f64::from(focused)));
-        self.canvas.label("×", (823.0, 54.0), (18.0, ink))?;
+        self.canvas
+            .label("×", transform.point((823.0, 54.0)), (18.0, ink))?;
         self.hits.push((close, Action::Close));
         Ok(())
     }
@@ -4024,20 +4333,22 @@ impl Ui<'_> {
             )?;
             if has_text {
                 let clear = [169.0, 41.0, 26.0, 26.0];
-                let (c_hover, c_press, c_focus) = self
+                let (c_hover, press, c_focus, transform) = self
                     .feedback
                     .exact_compact_button("settings.clearSearch", clear);
+                let bounds = transform.rect([171.0, 43.0, 22.0, 22.0]);
                 let hi = c_hover.max(f64::from(c_focus));
                 if hi > 0.0 {
                     let opacity = self.canvas.target.opacity;
-                    let r = 11.0 * (1.0 - 0.07 * c_press);
+                    let r = transform.radius(11.0);
                     self.canvas.target.opacity = opacity * hi * (36.0 / 255.0);
-                    self.canvas
-                        .fill([182.0 - r, 54.0 - r, 2.0 * r, 2.0 * r], r, WHITE);
+                    self.canvas.fill(bounds, r, WHITE);
                     self.canvas.target.opacity = opacity;
                 }
+                self.button_lens(bounds, press)?;
                 let ink = tint(TEXT, WHITE, hi);
-                self.canvas.label("×", (182.0, 54.0), (18.0, ink))?;
+                self.canvas
+                    .label("×", transform.point((182.0, 54.0)), (18.0, ink))?;
                 self.hits.push((clear, Action::ClearSearch));
             }
         }
@@ -4050,28 +4361,9 @@ impl Ui<'_> {
         self.canvas.target.opacity = 1.0;
         self.draw_close_button()?;
         self.navigation()?;
-        self.canvas.fill([19.0, 624.4, 842.0, 1.0], 0.0, [18; 3]);
         let reset = self.button_width("settings.btn.reset", 80.0, 12.0)?;
-        let apply = self.button_width("settings.btn.apply", 96.0, 18.0)?;
-        let save = self.button_width("settings.btn.save", 96.0, 18.0)?;
-        self.button(
-            [41.0, 639.4, reset, 36.0],
-            "settings.btn.reset",
-            Action::Reset,
-            false,
-        )?;
-        self.button(
-            [829.0 - save - apply, 639.4, apply, 36.0],
-            "settings.btn.apply",
-            Action::Save(false),
-            false,
-        )?;
-        self.button(
-            [841.0 - save, 639.4, save, 36.0],
-            "settings.btn.save",
-            Action::Save(true),
-            true,
-        )?;
+        self.button([41.0, 639.4, reset, 36.0],"settings.btn.reset",Action::Reset,false)?;
+        self.footer(SettingsView::WIDTH,SettingsView::HEIGHT,"settings.btn.save",Some("settings.btn.apply"))?;
         if self.top > 100.0 {
             self.banner()?;
         }
@@ -4088,39 +4380,44 @@ impl Ui<'_> {
         self.canvas.fill([39.0, 537.4, 154.0, 1.0], 0.0, [26; 3]);
         for (i, link) in (0..4_u32).zip(LINKS) {
             let x = 65.0 + 34.0 * f64::from(i);
-            let (hover, press, focused) = self
+            let (hover, press, focused, transform) = self
                 .feedback
                 .compact_button(link, (x, 559.4 + self.canvas.target.origin.1));
             let hi = hover.max(f64::from(focused));
+            let center = transform.point((x, 559.4));
+            let rect = transform.rect([x - 15.0, 544.4, 30.0, 30.0]);
             if hi > 0.0 {
                 let opacity = self.canvas.target.opacity;
-                let r = 15.0 * (1.0 - 0.07 * press);
                 self.canvas.target.opacity = opacity * hi * (16.0 / 255.0);
-                self.canvas
-                    .fill([x - r, 559.4 - r, 2.0 * r, 2.0 * r], r, WHITE);
+                self.canvas.fill(rect, transform.radius(15.0), WHITE);
                 self.canvas.target.opacity = opacity;
             }
+            self.button_lens(rect, press)?;
             let hover_ink = if i == 3 { [126, 136, 255] } else { WHITE };
             let ink = crate::canvas::tint([140, 149, 158], hover_ink, hi);
-            self.canvas.icon(
+            self.canvas.morph_icon(
+                1.0,
                 (self.icons, 16 + i),
-                (x, 559.4),
-                (1.0 - 0.07 * press, 0.0, ink),
+                center,
+                (transform.scale, 0.0, ink),
             );
             self.hits
                 .push(([x - 17.0, 542.4, 34.0, 34.0], Action::Link(link)));
         }
         let rect = [39.0, 580.4, 154.0, 38.0];
-        let cta_scale = self.draw_discord_cta(rect, "settings.discord.sidebar");
+        let cta = self.draw_discord_cta(rect, "settings.discord.sidebar")?;
         let value = self.locale.get("settings.discordBanner.join");
-        // DiscordCtaButtonStyle reserves 16 DIP on each side and 24 for the icon and gap.
         let value = self.canvas.trimmed(&value, rect[2] - 56.0, 14.0)?;
         let width = self.canvas.font.label(&value, 14.0)?.advance / self.canvas.target.scale;
         let x = 116.0 - width / 2.0 + 12.0;
+        self.canvas.morph_icon(
+            1.0,
+            (self.icons, 19),
+            cta.point((x - 16.0, 599.4)),
+            (cta.scale, 0.0, WHITE),
+        );
         self.canvas
-            .icon((self.icons, 19), (x - 16.0, 599.4), (cta_scale, 0.0, WHITE));
-        self.canvas
-            .label(&value, (x + width / 2.0, 599.4), (14.0, WHITE))?;
+            .label(&value, cta.point((x + width / 2.0, 599.4)), (14.0, WHITE))?;
         self.hits.push((rect, Action::Discord(true)));
         Ok(())
     }
@@ -4201,9 +4498,7 @@ impl Ui<'_> {
                 Some(self.results(start, index.ok_or("missing settings search index")?)?)
             }
             Section::Appearance => Some(self.appearance(start)?),
-            Section::Skins if glass_pose.0 > 0.0 => {
-                Some(self.glass_page_animated(start, glass_pose, is_glass)?)
-            }
+            Section::Skins => Some(self.glass_page(start, glass_pose.1, is_glass)?),
             Section::Behavior => Some(self.behavior(start)?),
             Section::ControlCenter => Some(self.controls(start)?),
             Section::Donating => Some(self.donating(start)?),
@@ -4249,7 +4544,6 @@ impl Ui<'_> {
         let viewport = CONTENT_END - self.top;
         let max_scroll = (height - viewport).max(0.0);
         if max_scroll > 0.0 {
-            // The scrollbar spans the viewport plus the 14 DIP bottom padding.
             let track = viewport + 14.0 - 16.0;
             let thumb = track * viewport / height;
             let y = self.top + 8.0 + (track - thumb) * self.editor.scroll / max_scroll;

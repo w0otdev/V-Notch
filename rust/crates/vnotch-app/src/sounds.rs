@@ -13,16 +13,14 @@ mod tests {
 
     #[test]
     fn disabled_and_muted_feedback_never_opens_an_audio_device() {
-        let mut data = NotchSettings {
-            enable_interaction_sounds: false,
-            ..Default::default()
-        };
-        assert!(level(&data).is_none());
-        data.enable_interaction_sounds = true;
-        data.interaction_sound_volume = 0.0;
+        let mut data = NotchSettings::default();
+        assert!(data.interaction_sound_volume.abs() < f64::EPSILON);
         assert!(level(&data).is_none());
         data.interaction_sound_volume = 0.55;
         assert!((level(&data).unwrap() - 0.55).abs() < 0.00001);
+        data.enable_interaction_sounds = false;
+        assert!(level(&data).is_none());
+        data.enable_interaction_sounds = true;
         data.interaction_sound_volume = f64::NAN;
         assert!(level(&data).is_none());
         stop();

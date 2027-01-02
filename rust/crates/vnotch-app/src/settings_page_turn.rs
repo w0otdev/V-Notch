@@ -572,7 +572,7 @@ impl PageTurn {
             return;
         }
         // Only clip drawing. Layout and hit testing still cover the live page.
-        let height = VIEWPORT_END - top;
+        let height = wave.height;
         let band = wave.band();
         let exposed = (self.sweep() * (height + band) - 0.02 * band).clamp(0.0, height);
         let y = top + target.origin.1;
@@ -641,6 +641,9 @@ impl Ui<'_> {
 // ChangelogBlurWave captures the visible viewport once, with a 256K pixel
 // budget. Keep the soft sample small and interpolate only inside the band.
 struct Wave {
+    left: f64,
+    width: f64,
+    height: f64,
     top: f64,
     sharp: RgbaImage,
     soft: RgbaImage,
@@ -741,17 +744,24 @@ impl Wave {
             opacity: 1.0,
         };
         Self::draw_pane(view, editor, target)?;
+        Ok(Self::from_image(sharp, Self::LEFT, top, Self::WIDTH, height))
+    }
+
+    fn from_image(sharp: RgbaImage, left: f64, top: f64, width: f64, height: f64) -> Self {
         let soft = imageops::thumbnail(
             &sharp,
-            pixel((Self::WIDTH / 7.0).ceil(), 1.0),
+            pixel((width / 7.0).ceil(), 1.0),
             pixel((height / 7.0).ceil(), 1.0),
         );
-        Ok(Self {
+        Self {
+            left,
+            width,
+            height,
             top,
             sharp,
             soft,
             columns: Vec::new(),
-        })
+        }
     }
 
     // WPF draws a VisualBrush of SettingsPane at the bitmap DPI before the
@@ -769,8 +779,7 @@ impl Wave {
         let mut ui = Ui {
             feedback: &mut feedback,
             control_right: 805.2,
-            // #F0080808 composited on the wave's opaque backdrop.
-            card_fill: [9; 3],
+            card_fill: crate::settings_view::pages::card_color(),
             card_height: view.card_height,
             canvas: Canvas {
                 font: &mut font,
@@ -794,7 +803,7 @@ impl Wave {
     }
 
     fn band(&self) -> f64 {
-        let length = VIEWPORT_END - self.top;
+        let length = self.height;
         (length * 0.30).clamp(64.0, 168.0).min(length)
     }
 
@@ -802,7 +811,7 @@ impl Wave {
         if self.columns.len() != range.len() {
             self.columns = range
                 .map(|x| {
-                    let at = |samples| coordinate(x, start * scale, Self::WIDTH * scale, samples);
+                    let at = |samples| coordinate(x, start * scale, self.width * scale, samples);
                     (at(self.sharp.width()), at(self.soft.width()))
                 })
                 .collect();
@@ -811,11 +820,11 @@ impl Wave {
 
     fn paint(&mut self, target: &mut Target<'_>, forward: bool, progress: f64) {
         let scale = target.scale;
-        let origin = (Self::LEFT + target.origin.0, self.top + target.origin.1);
-        let length = VIEWPORT_END - self.top;
+        let origin = (self.left + target.origin.0, self.top + target.origin.1);
+        let length = self.height;
         // Round the clip only. DIPs map to fractional sample positions.
         let left = pixel(origin.0, scale);
-        let right = pixel(origin.0 + Self::WIDTH, scale).min(target.image.width());
+        let right = pixel(origin.0 + self.width, scale).min(target.image.width());
         let top = pixel(origin.1, scale);
         let bottom = pixel(origin.1 + length, scale).min(target.image.height());
         self.prepare_columns(origin.0, scale, left..right);
@@ -955,6 +964,45 @@ impl SettingsView {
             wave,
         ));
         Ok(())
+    }
+
+    pub(crate) fn show_question(&mut self, page: super::Personalization, blur: bool) {
+        let rapid = self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.elapsed_ms < 110.0);
+        self.turn = (!self.reduced_motion).then(|| {
+            let wave = (blur && !rapid).then(|| {
+                let left = 25.0;
+                let top = 30.0;
+                let width = Self::PANEL_WIDTH - 2.0 * left;
+                let height = Self::PANEL_HEIGHT - 2.0 * top;
+                let x = pixel(left, self.scale);
+                let y = pixel(top, self.scale);
+                let sharp = imageops::crop_imm(
+                    &self.image,
+                    x,
+                    y,
+                    pixel(left + width, self.scale) - x,
+                    pixel(top + height, self.scale) - y,
+                )
+                .to_image();
+                Wave::from_image(sharp, left, top, width, height)
+            });
+            PageTurn::new(true, 0.0, wave)
+        });
+        self.personalization = Some(page);
+        self.control_input(None, None);
+    }
+
+    pub(crate) fn question_visible(&self) -> bool {
+        self.turn.as_ref().is_none_or(|turn| {
+            turn.components
+                .iter()
+                .flatten()
+                .next_back()
+                .is_some_and(|item| item.pose(turn.elapsed_ms).opacity >= 0.5)
+        })
     }
 
     pub fn turning_page(&self) -> bool {

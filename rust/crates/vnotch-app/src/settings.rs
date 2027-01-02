@@ -1,6 +1,3 @@
-//! The native preview has its own settings file, with the application's normal
-//! migration, backup, locking and DPAPI behavior.
-
 use super::Result;
 use crossbeam_channel::{Receiver, SendError, Sender, bounded, unbounded};
 use std::collections::HashSet;
@@ -18,10 +15,28 @@ use vnotch_rust::sys::m03::{
     Win32Clock, Win32CrossProcessLock, Win32FileReplacer, Win32SecretProtector,
 };
 use vnotch_rust::sys::m04::process_startup::PreviewStartup;
+use vnotch_rust::sys::m11::runtime_dl::has_onnx_runtime;
+use vnotch_rust::{clear_cache, notice_op};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_onnx_only_disables_smart_crop() {
+        let mut data = NotchSettings {
+            enable_local_only_mode: true,
+            enable_smart_crop: true,
+            enable_subject_blur: true,
+            ..NotchSettings::default()
+        };
+        let mut expected = data.clone_clean();
+        expected.enable_smart_crop = false;
+        constrain_smart_crop(&mut data, || false);
+        assert!(data.value_equals(&expected));
+        constrain_smart_crop(&mut data, || true);
+        assert!(data.value_equals(&expected));
+    }
 
     #[test]
     fn maintenance_only_clears_requested_preview_files() -> Result<()> {
@@ -153,8 +168,9 @@ mod tests {
 
     #[test]
     fn clipboard_filters_follow_apply_cancel_save_and_restart() -> Result<()> {
-        use crate::settings_editor::{Action, Editor, Entry, Section};
+        use crate::settings_editor::{Action, Editor, Section};
         use crate::tray_capture::Monitor;
+        use crate::tray_hotkey::Shortcut;
         let root = std::env::temp_dir().join(format!("VNotch-ClipSettings-{}", std::process::id()));
         let path = root.join("settings.json");
         let (writer, data) = Preferences::open_at(&path)?;
@@ -168,8 +184,19 @@ mod tests {
         editor.data.clipboard_retention_days = 60;
         editor.data.clipboard_encrypt_history_files = true;
         editor.edit(Action::Page(Section::Behavior), 0.0);
-        editor.edit(Action::Focus(Entry::ClipboardHotkey), 0.0);
-        editor.insert_text("  Ctrl+Alt+V  ");
+        for (shortcut, key) in [
+            (Shortcut::Clipboard, 0x56),
+            (Shortcut::Microphone, 0x4d),
+            (Shortcut::Collapse, 0x26),
+            (Shortcut::Expand, 0x28),
+        ] {
+            editor.edit(Action::Record(shortcut), 0.0);
+            assert!(editor.record_hotkey(
+                &mut crate::tray_hotkey::Shortcuts::default(),
+                None,
+                (3, key)
+            ));
+        }
         assert!(prior.valid());
         let commit = |editor: &mut Editor, close: bool| -> Result<()> {
             editor.save(&writer, Action::Save(close))?;
@@ -190,8 +217,14 @@ mod tests {
         editor.data.clipboard_retention_days = 1;
         editor.data.clipboard_encrypt_history_files = false;
         editor.data.clipboard_hotkey.clear();
+        editor.data.microphone_hotkey.clear();
+        editor.data.collapse_hotkey.clear();
+        editor.data.expand_hotkey.clear();
         let reverted = editor.cancel();
         assert_eq!(reverted.clipboard_hotkey, "Ctrl+Alt+V");
+        assert_eq!(reverted.microphone_hotkey, "Ctrl+Alt+M");
+        assert_eq!(reverted.collapse_hotkey, "Ctrl+Alt+Up");
+        assert_eq!(reverted.expand_hotkey, "Ctrl+Alt+Down");
         assert!(!reverted.clipboard_capture_text);
         assert_eq!(reverted.clipboard_capture_delay, 700);
         assert_eq!(reverted.clipboard_retention_days, 60);
@@ -209,6 +242,9 @@ mod tests {
         assert_eq!(restored.clipboard_retention_days, 60);
         assert!(restored.clipboard_encrypt_history_files);
         assert_eq!(restored.clipboard_hotkey, "Alt+F9");
+        assert_eq!(restored.microphone_hotkey, "Ctrl+Alt+M");
+        assert_eq!(restored.collapse_hotkey, "Ctrl+Alt+Up");
+        assert_eq!(restored.expand_hotkey, "Ctrl+Alt+Down");
         assert!(restored.clipboard_auto_delete_sensitive);
         drop(writer);
         std::fs::remove_dir_all(root)?;
@@ -289,7 +325,6 @@ mod tests {
         data.include_prerelease_updates = !data.include_prerelease_updates;
         data.enable_local_only_mode = true;
         assert!(!pending.matches(&data));
-        // Initializing the HTTP client must not start a check before the UI validates the channel.
         let presenter = pending
             .result
             .recv_timeout(std::time::Duration::from_secs(15))??;
@@ -467,6 +502,28 @@ mod tests {
     }
 
     #[test]
+    fn personalization_is_only_pending_for_new_profiles() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("VNotch-Personalize-{}", std::process::id()));
+        let path = root.join("settings.json");
+        let (writer, data) = Preferences::open_at(&path)?;
+        assert!(data.personalization_pending);
+        writer.save_personalization(true, false)?;
+        drop(writer);
+        let (writer, saved) = Preferences::open_at(&path)?;
+        assert!(!saved.personalization_pending);
+        assert!(saved.visible_nav_tabs.contains("AiUsage"));
+        assert!(!saved.visible_nav_tabs.contains("AudioMixer"));
+        assert!(!saved.visible_nav_tabs.contains("Timer"));
+        drop(writer);
+        std::fs::write(&path, r#"{"Language":"vi","VisibleNavTabs":"Media,Timer"}"#)?;
+        let (writer, legacy) = Preferences::open_at(&path)?;
+        assert!(!legacy.personalization_pending);
+        drop(writer);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn version_recording_updates_only_the_saved_profile_once() -> Result<()> {
         let root = std::env::temp_dir().join(format!("VNotch-Version-{}", std::process::id()));
         let path = root.join("settings.json");
@@ -488,6 +545,62 @@ mod tests {
         drop(writer);
         assert_eq!(std::fs::read(&path)?, saved);
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn tray_settings_survive_cancel_and_restart_without_saving_other_edits() -> Result<()> {
+        use crate::settings_editor::{Editor, Section};
+        let root = std::env::temp_dir().join(format!("VNotch-TraySettings-{}", std::process::id()));
+        let path = root.join("settings.json");
+        let (writer, mut data) = Preferences::open_at(&path)?;
+        data.language = "vi".into();
+        data.interaction_sound_volume = 0.0;
+        data.auto_start = false;
+        let saved = writer.save(&data)?;
+        saved.recv_timeout(std::time::Duration::from_secs(5))??;
+        let mut editor = Editor::new(&data, Section::Appearance);
+        editor.data.language = "en".into();
+        assert!(!QuickSetting::InteractionSounds.enabled(&data));
+        for setting in [
+            QuickSetting::IdleAutoHide,
+            QuickSetting::InteractionSounds,
+            QuickSetting::ReduceMotion,
+        ] {
+            writer.save_quick_setting(setting, true)?;
+            editor.external_quick_setting(setting, true);
+            assert!(setting.enabled(&editor.data));
+        }
+        assert_eq!(editor.data.language, "en");
+        let cancelled = editor.cancel();
+        assert_eq!(cancelled.language, "vi");
+        assert!(cancelled.enable_idle_auto_hide && cancelled.reduce_motion);
+        assert!(QuickSetting::InteractionSounds.enabled(&cancelled));
+        drop(writer);
+        let (writer, restored) = Preferences::open_at(&path)?;
+        assert_eq!(restored.language, "vi");
+        assert!(restored.enable_idle_auto_hide && restored.reduce_motion);
+        assert!(QuickSetting::InteractionSounds.enabled(&restored));
+        let gain = NotchSettings::FALLBACK_SOUND_VOLUME;
+        assert!((restored.interaction_sound_volume - gain).abs() < f64::EPSILON);
+        assert!((cancelled.interaction_sound_volume - gain).abs() < f64::EPSILON);
+        drop(writer);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn quick_settings_keep_custom_volume_and_accept_older_profiles() -> Result<()> {
+        let mut data: NotchSettings = serde_json::from_str(r#"{"InteractionSoundVolume":0.23}"#)?;
+        assert!(!data.reduce_motion);
+        let original = data.clone_clean();
+        QuickSetting::ReduceMotion.apply(&mut data, true);
+        assert!(!data.value_equals(&original));
+        QuickSetting::InteractionSounds.apply(&mut data, false);
+        assert!(!QuickSetting::InteractionSounds.enabled(&data));
+        QuickSetting::InteractionSounds.apply(&mut data, true);
+        assert!(QuickSetting::InteractionSounds.enabled(&data));
+        assert!((data.interaction_sound_volume - 0.23).abs() < f64::EPSILON);
         Ok(())
     }
 
@@ -722,8 +835,6 @@ impl UpdateCheck {
         }
         let prerelease = data.include_prerelease_updates;
         let (tx, result) = bounded(1);
-        // Construct the HTTP runtime and read the preview cache off the UI thread.
-        // Only the owning dialog starts network access after rechecking its draft.
         thread::Builder::new()
             .name("settings-updates".into())
             .stack_size(512 * 1024)
@@ -777,7 +888,7 @@ pub struct Profile {
     pub recommended: i32,
 }
 
-type Outcome = std::result::Result<Option<Box<Profile>>, VnCoreError>;
+pub(crate) type Outcome = std::result::Result<Option<Box<Profile>>, VnCoreError>;
 pub type Saved = Receiver<Outcome>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -786,7 +897,8 @@ pub enum Transfer {
     Import,
 }
 
-type TransferOutcome = std::result::Result<Option<(Box<NotchSettings>, bool)>, VnCoreError>;
+pub(crate) type TransferOutcome =
+    std::result::Result<Option<(Box<NotchSettings>, bool)>, VnCoreError>;
 pub type Transferred = Receiver<TransferOutcome>;
 
 #[expect(
@@ -840,6 +952,12 @@ fn save_settings(
     result
 }
 
+pub(crate) fn constrain_smart_crop(data: &mut NotchSettings, available: impl FnOnce() -> bool) {
+    if data.enable_smart_crop && !available() {
+        data.enable_smart_crop = false;
+    }
+}
+
 fn transfer_settings(
     store: &mut SettingsStoreCore,
     kind: Transfer,
@@ -862,10 +980,43 @@ fn transfer_settings(
             let json = settings_transfer::read(path)
                 .map_err(|e| VnCoreError::Failure(format!("Settings import: {e:?}")))?
                 .ok_or(VnCoreError::InvalidArg("Missing settings file"))?;
-            let (imported, restart) =
+            let (mut imported, restart) =
                 import_settings_from_string(&json, Some(data), ctx.protector)?;
+            constrain_smart_crop(&mut imported, has_onnx_runtime);
             save_settings(store, &imported)?;
             Ok(Some((Box::new(imported), restart)))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSetting {
+    IdleAutoHide,
+    InteractionSounds,
+    ReduceMotion,
+}
+
+impl QuickSetting {
+    pub fn enabled(self, data: &NotchSettings) -> bool {
+        match self {
+            Self::IdleAutoHide => data.enable_idle_auto_hide,
+            Self::InteractionSounds => {
+                data.enable_interaction_sounds && data.interaction_sound_volume > 0.0
+            }
+            Self::ReduceMotion => data.reduce_motion,
+        }
+    }
+
+    pub fn apply(self, data: &mut NotchSettings, enabled: bool) {
+        match self {
+            Self::IdleAutoHide => data.enable_idle_auto_hide = enabled,
+            Self::InteractionSounds => {
+                data.enable_interaction_sounds = enabled;
+                if enabled && data.interaction_sound_volume <= 0.0 {
+                    data.interaction_sound_volume = NotchSettings::FALLBACK_SOUND_VOLUME;
+                }
+            }
+            Self::ReduceMotion => data.reduce_motion = enabled,
         }
     }
 }
@@ -906,7 +1057,28 @@ pub fn apply_inspector(data: &mut NotchSettings, position: Option<(f64, f64)>, c
     }
 }
 
+pub(crate) fn personalize(data: &mut NotchSettings, developer: bool, extras: bool) {
+    use vnotch_core::platform::nav_tabs::{SUPPORTED_NAV_TAB_KEYS, parse_unique_tokens};
+    use vnotch_core::settings::normalize::toggle_navigation_tab;
+
+    for (index, key) in SUPPORTED_NAV_TAB_KEYS.iter().enumerate() {
+        let enabled = match *key {
+            "AiUsage" => developer,
+            "Timer" | "AudioMixer" => extras,
+            _ => continue,
+        };
+        let visible = parse_unique_tokens(&data.visible_nav_tabs)
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(key));
+        if visible != enabled {
+            toggle_navigation_tab(data, index);
+        }
+    }
+    data.personalization_pending = false;
+}
+
 enum Change {
+    Personalize(bool, bool),
     Version,
     Widget(&'static str),
     Inspector(Option<(f64, f64)>, bool),
@@ -914,12 +1086,14 @@ enum Change {
     Languages(TranslationLanguages),
     Placement(Option<crate::devices::Placement>),
     Invisible(bool),
+    Quick(QuickSetting, bool),
 }
 
 impl Change {
     fn save(self, store: &mut SettingsStoreCore) -> Result<()> {
         let mut data = store.load(&context()).settings;
         match self {
+            Self::Personalize(developer, extras) => personalize(&mut data, developer, extras),
             Self::Version => data.last_run_version = env!("CARGO_PKG_VERSION").into(),
             Self::Widget(widget) => widget.clone_into(&mut data.expanded_widget),
             Self::Order(order) => order.apply(&mut data),
@@ -928,6 +1102,7 @@ impl Change {
                 crate::devices::Placement::apply(position.as_ref(), &mut data);
             }
             Self::Invisible(enabled) => data.invisible_mode = enabled,
+            Self::Quick(setting, enabled) => setting.apply(&mut data, enabled),
             Self::Inspector(position, close) => apply_inspector(&mut data, position, close),
         }
         store.save(&data, false, &context())?;
@@ -943,30 +1118,6 @@ pub enum Cleanup {
 
 type CleanupResult = std::result::Result<u32, String>;
 pub type Cleaned = Receiver<CleanupResult>;
-
-fn clear_cache(profile: &Path, operation: &str) -> Result<u32> {
-    use vnotch_rust::abi::{VnOwnedBytes, vn_free_bytes};
-    // Both locations belong to the preview, including the rotated log.
-    let request = serde_json::to_vec(&serde_json::json!({
-        "operation": operation, "path": profile, "base": profile
-    }))?;
-    let mut output = VnOwnedBytes::empty();
-    let status = vnotch_rust::vn_desktop_maintenance(
-        request.as_ptr(),
-        u32::try_from(request.len())?,
-        &raw mut output,
-    );
-    if status != 0 || output.ptr.is_null() {
-        return Err(format!("{operation} failed ({status})").into());
-    }
-    // SAFETY: The ABI owns this slice until vn_free_bytes. Decode the count before freeing it.
-    let bytes = unsafe { std::slice::from_raw_parts(output.ptr, output.len as usize) };
-    let count = serde_json::from_slice(bytes);
-    if vn_free_bytes(output.ptr, output.len) != 0 {
-        return Err("Failed to release maintenance result".into());
-    }
-    Ok(count?)
-}
 
 static EXTRA_LOG_CLEARER: std::sync::OnceLock<fn() -> Result<()>> = std::sync::OnceLock::new();
 
@@ -999,8 +1150,7 @@ pub(crate) fn clear_crash_logs_in(dir: &Path) -> Result<()> {
 
 fn cleanup(profile: &Path, kind: Cleanup, logger: Option<&RuntimeLogEngine>) -> Result<u32> {
     if kind == Cleanup::Cache {
-        return Ok(clear_cache(profile, "clearCacheDirectories")?
-            + clear_cache(profile, "clearCacheFiles")?);
+        return clear_cache(profile);
     }
     let path = profile.join("vnotch-debug.log");
     let crash = profile.join("vnotch-crash.log");
@@ -1062,10 +1212,24 @@ fn apply_preset(
         };
         session.prepare_select(&params, ctx.protector, ctx.clock)?
     };
+    let state = save_preset(store, state, id)?;
+    Ok(Some(Box::new(Profile { state, recommended })))
+}
+
+fn save_preset(
+    store: &mut SettingsStoreCore,
+    mut state: PresetSessionState,
+    id: i32,
+) -> std::result::Result<PresetSessionState, VnCoreError> {
     let applied = state
         .snapshot
-        .as_ref()
+        .as_mut()
         .ok_or(VnCoreError::InvalidArg("Missing preset backup"))?;
+    constrain_smart_crop(applied, has_onnx_runtime);
+    if id != PERF_SELECTION_BACKUP {
+        state.active_selection =
+            vnotch_core::perf::match_preset(vnotch_core::settings::to_perf_preset_state(applied));
+    }
     save_settings(store, applied)?;
     let session = store.preset_session_mut();
     if id == PERF_SELECTION_BACKUP {
@@ -1073,41 +1237,16 @@ fn apply_preset(
     } else {
         session.commit_preset_applied(applied);
     }
-    Ok(Some(Box::new(Profile { state, recommended })))
+    Ok(state)
 }
 
 fn badge_id(baseline: &str, key: &str) -> String {
     format!("new:{baseline}:{key}")
 }
 
-fn notice_op(handle: i64, key: &str, op: u8) -> Result<bool> {
-    let request = serde_json::to_vec(&serde_json::json!({ "op": op, "key": key }))?;
-    let mut result = 0;
-    let status = vnotch_rust::vn_setting_notices_action(
-        handle,
-        request.as_ptr(),
-        u32::try_from(request.len())?,
-        &raw mut result,
-    );
-    if status != 0 {
-        return Err(format!("Setting notice operation {op} failed ({status})").into());
-    }
-    Ok(result != 0)
-}
-
 fn open_notices(profile: &Path) -> Result<i64> {
     let path = profile.join("seen-tray-settings.txt");
-    let path = path.to_str().ok_or("Invalid setting notices path")?;
-    let mut handle = 0;
-    let status = vnotch_rust::vn_setting_notices_create(
-        path.as_ptr(),
-        u32::try_from(path.len())?,
-        &raw mut handle,
-    );
-    if status != 0 {
-        return Err(format!("Opening setting notices failed ({status})").into());
-    }
-    Ok(handle)
+    vnotch_rust::open_notices(path.to_str().ok_or("Invalid setting notices path")?)
 }
 
 fn setting_notice(profile: &Path, key: &str, mark: bool) -> Result<bool> {
@@ -1182,7 +1321,6 @@ pub fn load_announcements() -> Result<Announcements> {
                 force_refresh: false,
             })
             .map(|response| response.announcements);
-            // Closing Settings or switching to local-only drops the receiver.
             let _ = sender.send(result);
         })?;
     Ok(receiver)
@@ -1212,8 +1350,6 @@ pub fn profile_path() -> Result<PathBuf> {
     Ok(root.join("V-Notch/NativePreview"))
 }
 
-// The WPF store may repair or migrate a file on load. Read its bytes only,
-// then use the same bounded, credential-free import as the Settings dialog.
 fn seed_profile(wpf: &Path, native: &Path) -> Result<()> {
     use vnotch_core::security::paths::validate_delete_path;
     use vnotch_core::settings::import_settings_from_string;
@@ -1261,7 +1397,9 @@ impl Preferences {
         {
             super::media::report(format_args!("Importing WPF preferences: {error}"));
         }
-        Self::open_at(&path)
+        let (preferences, mut settings) = Self::open_at(&path)?;
+        constrain_smart_crop(&mut settings, has_onnx_runtime);
+        Ok((preferences, settings))
     }
 
     fn read_startup(settings: &mut NotchSettings) {
@@ -1526,8 +1664,16 @@ impl Preferences {
         self.change(Change::Inspector(position, close))
     }
 
+    pub fn save_personalization(&self, developer: bool, extras: bool) -> Result<()> {
+        self.change(Change::Personalize(developer, extras))
+    }
+
     pub fn save_invisible(&self, enabled: bool) -> Result<()> {
         self.change(Change::Invisible(enabled))
+    }
+
+    pub fn save_quick_setting(&self, setting: QuickSetting, enabled: bool) -> Result<()> {
+        self.change(Change::Quick(setting, enabled))
     }
 
     pub fn save_order(&self, order: ChromeOrder) {

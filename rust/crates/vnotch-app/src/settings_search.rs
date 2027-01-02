@@ -1,10 +1,10 @@
-//! Search the same localized controls as SettingsWindow.Search and edit the current draft.
 use super::{
     Action, CONTROL_FLAGS, Choice, Entry, Flag, MUTED, NotchSettings, Result, SECTIONS, Section,
     Slider, TEXT, Transfer, Ui, rows,
 };
 use crate::settings_editor::Editor;
 use crate::settings_view::CONTENT_END;
+use crate::tray_hotkey::Shortcut;
 use std::borrow::Cow;
 use std::sync::Arc;
 use vnotch_core::i18n::LocaleService;
@@ -361,7 +361,6 @@ struct Item {
     control: Control,
 }
 
-// Grouped controls share a search result but keep their own dismissal keys.
 fn badge_items(added: &[&str]) -> Vec<Item> {
     let mut items = Vec::new();
     for (section, _) in SECTIONS {
@@ -420,13 +419,14 @@ pub(in crate::settings_view) fn badge_for_action(action: Action) -> Option<&'sta
             (Control::UsageChoices(flag, _), Action::Choose(field, _)) => {
                 std::ptr::fn_addr_eq(flag.write, field)
             }
-            (Control::Select(a), Action::Dropdown(b)) => a == b,
+            (Control::Select(a), Action::Dropdown(b) | Action::Select(b, _)) => a == b,
+            (Control::Input(Entry::Hotkey(a)), Action::Record(b)) => a == b,
             (Control::Input(a), Action::Focus(b)) => a == b,
             (Control::Color(a), Action::Swatch(b, _)) => a == b,
             (Control::Canvas, Action::Canvas)
             | (Control::UltimateGpu, Action::UltimateGpu)
             | (Control::Tabs, Action::Tab(_))
-            | (Control::Skin, Action::Dropdown(Choice::Skin))
+            | (Control::Skin, Action::Dropdown(Choice::Skin) | Action::Select(Choice::Skin, _))
             | (Control::Presets, Action::Preset(_)) => true,
             _ => false,
         };
@@ -452,7 +452,7 @@ impl Item {
     )]
     fn enabled(self, data: &NotchSettings) -> bool {
         if let Control::Range(Slider::Glass(field)) = self.control {
-            return field.enabled(data);
+            return field.visible(data.liquid_glass.use_gpu_refraction) && field.enabled(data);
         }
         match self.key {
             "settings.dynamicIslandWidth" | "settings.dynamicIslandHeight" => {
@@ -515,6 +515,9 @@ impl Item {
     }
 
     fn hint(self) -> SharedText {
+        if matches!(self.control, Control::Input(Entry::Hotkey(_))) {
+            return static_text("settings.clipboardHotkey.hint");
+        }
         match self.key {
             "aiUsage.enable" => static_text("aiUsage.hint"),
             "translation.currencyEnable" => static_text("translation.currencyHint"),
@@ -611,8 +614,6 @@ impl Index {
             .spawn(move || {
                 let locale = LocaleService::new(&[]);
                 locale.set_language(&language);
-                // Only these two settings affect the initial option labels. Device
-                // discovery and visibility are reconciled against the live draft.
                 let data = NotchSettings {
                     language,
                     battery_device_id,
@@ -689,8 +690,6 @@ impl Index {
     }
 
     fn refresh_options(&mut self, editor: &Editor, locale: &LocaleService) {
-        // Keep the original WPF row order for scoring, but replace the variable
-        // portion in one suffix as devices, recommendations and custom models arrive.
         self.devices.clone_from(&editor.devices);
         self.battery.clone_from(&editor.data.battery_device_id);
         self.hardware = editor.hardware;
@@ -751,6 +750,7 @@ impl Index {
                     "nav.audio",
                     "nav.camera",
                     "nav.aiUsage",
+                    "nav.notes",
                     "settings.tab.reset",
                 ] {
                     append_translations(&mut description, locale, key);
@@ -816,7 +816,6 @@ impl Index {
         query.clone_into(&mut self.query);
         self.visibility.clear();
         self.visibility.extend(visible);
-        // Filter before scoring, so a hidden title cannot mask a visible description match.
         self.filtered_spans.clear();
         self.filtered_spans.extend_from_slice(&self.spans);
         for (span, shown) in self.filtered_spans.iter_mut().zip(&self.visibility) {
@@ -838,8 +837,6 @@ impl Index {
     }
 }
 
-// Each content string starts with its title, and is itself the suffix of the
-// combined field. Share those bytes across the three scoring spans.
 fn append_normalized(arena: &mut String, section: &str, title: &str, hint: &str) -> SearchRowSpan {
     let title = normalize(title, None);
     let hint = normalize(hint, None);
@@ -1002,14 +999,16 @@ fn controls(section: Section) -> Vec<(&'static str, Control)> {
             ("settings.enableSmartCrop", Toggle(flag!(enable_smart_crop))),
             ("settings.blurBrightness", Range(Slider::BlurBrightness)),
         ]),
-        Section::Behavior => items.extend([
-            ("settings.interactionSoundVolume", Range(Slider::Volume)),
-            ("settings.expandDelay", Range(Slider::Hover)),
-            ("settings.idleAutoHideDelay", Range(Slider::IdleDelay)),
-            ("settings.autoDismissNotify", Toggle(flag!(auto_dismiss_notifications))),
-            ("settings.notificationDuration", Range(Slider::NotificationDuration)),
-            ("settings.clipboardHotkey", Input(Entry::ClipboardHotkey)),
-        ]),
+        Section::Behavior => {
+            items.extend([
+                ("settings.interactionSoundVolume", Range(Slider::Volume)),
+                ("settings.expandDelay", Range(Slider::Hover)),
+                ("settings.idleAutoHideDelay", Range(Slider::IdleDelay)),
+                ("settings.autoDismissNotify", Toggle(flag!(auto_dismiss_notifications))),
+                ("settings.notificationDuration", Range(Slider::NotificationDuration)),
+            ]);
+            items.extend(Shortcut::ALL.map(|kind| (kind.label(), Input(Entry::Hotkey(kind)))));
+        }
         Section::ControlCenter => {
             items.extend(CONTROL_FLAGS.map(|(key, flag)| (key, Toggle(flag))));
             items.push(("settings.controlCenter.showBatteryPercentage", Toggle(flag!(show_battery_percentage))));
@@ -1143,7 +1142,6 @@ impl Ui<'_> {
             618.0
         };
         self.control_right = 229.0 + width - 25.0;
-        // SearchingCard has its own TranslateTransform. WPF fades small cards as one unit.
         if height <= 260.0 {
             self.reveal((start, height), false, |ui| {
                 ui.search_card(start, (width, height), &measured)
@@ -1168,7 +1166,6 @@ impl Ui<'_> {
             self.card_fill,
         );
         let mut y = start + 13.0;
-        // draw_page clips pointer targets after saving the full Tab order.
         for row in measured {
             let enabled = row.item.enabled(&self.editor.data)
                 && !(matches!(row.item.control, Control::Command(Action::CheckUpdates))
@@ -1214,8 +1211,10 @@ impl Ui<'_> {
         let mut measured = Vec::with_capacity(matches.len());
         let mut extent = 34.0;
         for &item in matches {
-            let key = if matches!(item.control, Control::Input(Entry::ClipboardHotkey)) {
-                Cow::Owned(self.editor.hotkey_hint().to_owned())
+            let key = if let Control::Input(Entry::Hotkey(kind)) = item.control
+                && let Some(error) = self.editor.hotkey_error(kind)
+            {
+                static_text(error)
             } else {
                 item.hint()
             };
@@ -1440,10 +1439,10 @@ impl Ui<'_> {
                 self.text(key, 254.0, y + 31.8, width - 80.0, 14.0, TEXT)?;
                 self.switch(
                     key,
-                    self.control_right - 26.0,
+                    self.control_right - 30.0,
                     y + 30.0,
                     data.enable_spotify_canvas && data.allow_online_canvas,
-                );
+                )?;
                 self.hits
                     .push(([254.0, y + 12.0, width, 36.0], Action::Canvas));
                 self.render_lines(&row.lines, (254.0, y + 62.0), 12.0, 18.0)?;

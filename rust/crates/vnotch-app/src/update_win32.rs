@@ -1,5 +1,3 @@
-//! MainWindow.UpdateNotification and Settings share one job and installer lease.
-//! The progress popup belongs to the main HWND so closing Settings is harmless.
 use super::dialogs_win32::{self, ProgressWindow};
 use super::{
     GetCapture, NotchSettings, NotchView, Preview, RELEASE, ReleaseCapture, Result, SetCapture,
@@ -11,6 +9,7 @@ use crate::settings_editor::{Editor, Section};
 use crate::update::{BadgeTransition, Effect, Presenter, Status};
 use crossbeam_channel::TryRecvError;
 use std::io;
+use std::time::Duration;
 use vnotch_core::audio::InteractionCue;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -33,14 +32,75 @@ pub(super) struct Session {
     pending: Option<UpdateCheck>,
     presenter: Option<Box<Presenter>>,
     progress: Option<ProgressWindow>,
-    pub(super) badge_transition: BadgeTransition,
+    badge_transition: BadgeTransition,
     automatic_channel: Option<bool>,
     automatic_check: bool,
     polling: bool,
     failed: bool,
 }
 
+pub(super) fn badge_delay(view: &super::MainView, unobstructed: bool) -> Option<Duration> {
+    view.update.as_ref().and_then(|badge| {
+        let shown = unobstructed
+            && !matches!(view.target(), NotchView::Compact | NotchView::Secondary)
+            && !view.settings.expanded_widget.eq_ignore_ascii_case("none");
+        (shown && !badge.reduced && !badge.installing).then_some(Duration::from_millis(33))
+    })
+}
+
 impl Session {
+    pub(super) fn sync_exit(
+        &self,
+        update: &mut Option<UpdateBadge>,
+        widget: &str,
+        (now, reduced): (f64, bool),
+    ) {
+        if self.badge_transition.finished_exit(now, reduced) {
+            *update = None;
+            return;
+        }
+        let Some(badge) = update else {
+            return;
+        };
+        if widget.eq_ignore_ascii_case("none") {
+            badge.begin_exit(now);
+        } else {
+            badge.cancel_exit();
+        }
+        if badge.exit_finished(now) {
+            *update = None;
+        }
+    }
+
+    pub(super) fn apply_overlay(&self, frame: &mut super::Frame, now: f64, reduced: bool) {
+        if let Some(pose) = &mut frame.update
+            && self.badge_transition.is_exiting()
+        {
+            let (dy, alpha) = self.badge_transition.sample(now, reduced);
+            pose.y += dy;
+            pose.alpha *= alpha;
+        }
+    }
+
+    pub(super) fn badge_animating(&self, now: f64, reduced: bool) -> bool {
+        self.badge_transition.animating(now, reduced)
+    }
+
+    fn update_settings_status(
+        &self,
+        settings: &mut Option<super::settings_win32::Dialog>,
+    ) -> Result<()> {
+        if let Some(dialog) = settings {
+            let previous = dialog.editor.update_status;
+            self.populate(&mut dialog.editor);
+            if previous != dialog.editor.update_status && dialog.editor.section == Section::Updates
+            {
+                dialog.paint(false)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_invisible(&mut self, enabled: bool) {
         if let Some(progress) = &mut self.progress {
             progress.apply_invisible(enabled);
@@ -92,8 +152,6 @@ impl Session {
                 presenter.cancel();
             }
         }
-        // A draft may revoke permission immediately. Automatic network access
-        // resumes only on Apply, Save or restoration of the original settings.
         let previous = self.automatic_channel;
         if committed || !online || !data.auto_check_updates || previous != Some(channel) {
             self.automatic_channel =
@@ -166,10 +224,114 @@ fn timer(hwnd: HWND, id: usize, period: Option<u32>) -> io::Result<()> {
 
 fn disarm_badge(badge: &mut UpdateBadge, now: f64) -> bool {
     badge.hover(false, now);
+    badge.bounce.release(now);
     std::mem::take(&mut badge.pressed)
 }
 
+pub(super) struct UpdateHost<'a> {
+    hwnd: HWND,
+    updates: &'a mut Session,
+    view: &'a mut super::MainView,
+    settings_window: &'a mut Option<super::settings_win32::Dialog>,
+    locale: &'a vnotch_core::i18n::LocaleService,
+    reduced_motion: bool,
+    probe: bool,
+}
+
 impl Preview {
+    pub(super) fn update_host(&mut self) -> UpdateHost<'_> {
+        UpdateHost {
+            hwnd: self.hwnd,
+            updates: &mut self.updates,
+            view: &mut self.view,
+            settings_window: &mut self.panels.settings_window,
+            locale: &self.surface.renderer.locale,
+            reduced_motion: self.reduced_motion,
+            probe: self.probe,
+        }
+    }
+
+    fn update_hit(&mut self, msg: &MSG, now: f64) -> Option<bool> {
+        if self
+            .view
+            .update
+            .as_ref()
+            .is_none_or(UpdateBadge::is_exiting)
+            || self.updates.badge_transition.is_exiting()
+            || self.view.controls.pressed()
+            || self.view.navigation.pressed()
+            || self.view.playback.held.is_some()
+            || self.placement.dragging()
+            || self.gestures.tracking()
+            || !matches!(
+                msg.message,
+                WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | RELEASE
+            )
+        {
+            return None;
+        }
+        Some(
+            if matches!(msg.message, RELEASE | WM_MOUSELEAVE) || self.view.running() {
+                false
+            } else {
+                let frame = self.view.frame(now);
+                frame.update.is_some_and(|pose| {
+                    pose.hit(
+                        self.surface
+                            .notch_point(msg.lParam, frame.width, self.view.island),
+                    )
+                })
+            },
+        )
+    }
+
+    pub(super) fn update_input(&mut self, msg: &MSG, now: f64) -> Result<Option<bool>> {
+        let Some(hit) = self.update_hit(msg, now) else {
+            return Ok(None);
+        };
+        let point = matches!(msg.message, WM_LBUTTONDOWN | WM_MOUSEMOVE)
+            .then(|| self.surface.page_point(&mut self.view, msg.lParam, now));
+        let Some(badge) = self.view.update.as_mut() else {
+            return Ok(None);
+        };
+        match msg.message {
+            WM_LBUTTONDOWN if hit => {
+                badge.pressed = !badge.installing;
+                if badge.pressed {
+                    badge.bounce.hold(now, 0.88, badge.reduced);
+                    if let Some(point) = point {
+                        badge.bounce.drag(point);
+                    }
+                    // SAFETY: The main HWND owns this press until release or cancellation.
+                    unsafe { SetCapture(self.hwnd) };
+                }
+                self.hover.cancel();
+                self.status_menus().dismiss_status_menus(now);
+                Ok(Some(true))
+            }
+            WM_LBUTTONUP | RELEASE if badge.pressed => {
+                self.update_host().release_update(msg, now, hit)
+            }
+            WM_MOUSEMOVE | WM_MOUSELEAVE => {
+                let mut changed = badge.hover(hit && !badge.installing, now);
+                changed |= point.is_some_and(|point| badge.bounce.drag(point));
+                if hit {
+                    super::WindowInput::track_window_leave(self.hwnd)?;
+                    self.hover.cancel();
+                    return Ok(Some(changed));
+                }
+                if changed {
+                    super::hover_timer::event(self, msg, now)?;
+                    return Ok(Some(true));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+impl UpdateHost<'_> {
     pub(super) fn configure_updates(&mut self, now: f64, committed: bool) -> Result<()> {
         if self.probe {
             return Ok(());
@@ -200,7 +362,7 @@ impl Preview {
             crate::media::report(format_args!("Start update: {error}"));
             self.updates.stop();
             if request == Request::Download {
-                let locale = &self.surface.renderer.locale;
+                let locale = self.locale;
                 dialogs_win32::message(
                     self.hwnd,
                     &locale.get("error.updateErrorTitle"),
@@ -232,9 +394,11 @@ impl Preview {
         if self.updates.status() == old
             && old.busy()
             && effect == Effect::None
-            && self.updates.progress.as_ref().is_none_or(|window| {
-                !window.needs_refresh(&self.surface.renderer.locale, self.reduced_motion)
-            })
+            && self
+                .updates
+                .progress
+                .as_ref()
+                .is_none_or(|window| !window.needs_refresh(self.locale, self.reduced_motion))
         {
             return Ok(Some(false));
         }
@@ -259,7 +423,7 @@ impl Preview {
                 &mut self.updates.progress,
                 msg,
                 presenter,
-                (&self.surface.renderer.locale, self.reduced_motion),
+                (self.locale, self.reduced_motion),
             );
             match handled {
                 Ok(false) => {}
@@ -273,18 +437,6 @@ impl Preview {
             }
         }
         Ok(None)
-    }
-
-    fn update_settings_status(&mut self) -> Result<()> {
-        if let Some(dialog) = &mut self.panels.settings_window {
-            let previous = dialog.editor.update_status;
-            self.updates.populate(&mut dialog.editor);
-            if previous != dialog.editor.update_status && dialog.editor.section == Section::Updates
-            {
-                dialog.paint(false)?;
-            }
-        }
-        Ok(())
     }
 
     fn release_badge_capture(&self) {
@@ -367,7 +519,7 @@ impl Preview {
                 &mut self.updates.progress,
                 self.hwnd,
                 presenter,
-                (&self.surface.renderer.locale, self.reduced_motion),
+                (self.locale, self.reduced_motion),
             )?;
         }
         Ok(())
@@ -383,7 +535,7 @@ impl Preview {
             timer(self.hwnd, POLL, None)?;
         }
         if warn {
-            let locale = &self.surface.renderer.locale;
+            let locale = self.locale;
             dialogs_win32::message(
                 self.hwnd,
                 &locale.get("error.updateFailedTitle"),
@@ -391,7 +543,7 @@ impl Preview {
                 MB_ICONWARNING,
             );
         }
-        self.update_settings_status()?;
+        self.updates.update_settings_status(self.settings_window)?;
         Ok(self.update_badge(now))
     }
 
@@ -399,37 +551,6 @@ impl Preview {
         if let Some(badge) = &mut self.view.update {
             badge.layout(&self.view.settings);
         }
-    }
-
-    fn update_hit(&mut self, msg: &MSG, now: f64) -> Option<bool> {
-        if self
-            .view
-            .update
-            .as_ref()
-            .is_none_or(UpdateBadge::is_exiting)
-            || self.updates.badge_transition.is_exiting()
-            || self.view.controls.pressed()
-            || self.view.navigation.pressed()
-            || self.view.playback.held.is_some()
-            || self.notch_drag.is_some()
-            || self.gestures.tracking()
-            || !matches!(
-                msg.message,
-                WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | RELEASE
-            )
-        {
-            return None;
-        }
-        Some(
-            if matches!(msg.message, RELEASE | WM_MOUSELEAVE) || self.view.running() {
-                false
-            } else {
-                let frame = self.view.frame(now);
-                frame
-                    .update
-                    .is_some_and(|pose| pose.hit(self.notch_point(msg.lParam, frame.width)))
-            },
-        )
     }
 
     pub(super) fn activate_update_badge(&mut self, now: f64) -> Result<bool> {
@@ -452,6 +573,7 @@ impl Preview {
             return Ok(Some(false));
         }
         badge.pressed = false;
+        badge.bounce.release(now);
         if captured {
             // SAFETY: We still own the capture as checked above.
             unsafe { ReleaseCapture() };
@@ -460,42 +582,6 @@ impl Preview {
             }
         }
         Ok(Some(true))
-    }
-
-    pub(super) fn update_input(&mut self, msg: &MSG, now: f64) -> Result<Option<bool>> {
-        let Some(hit) = self.update_hit(msg, now) else {
-            return Ok(None);
-        };
-        let Some(badge) = self.view.update.as_mut() else {
-            return Ok(None);
-        };
-        match msg.message {
-            WM_LBUTTONDOWN if hit => {
-                badge.pressed = !badge.installing;
-                if badge.pressed {
-                    // SAFETY: The main HWND owns this press until release or cancellation.
-                    unsafe { SetCapture(self.hwnd) };
-                }
-                self.hover_due = None;
-                self.dismiss_status_menus(now);
-                Ok(Some(true))
-            }
-            WM_LBUTTONUP | RELEASE if badge.pressed => self.release_update(msg, now, hit),
-            WM_MOUSEMOVE | WM_MOUSELEAVE => {
-                let changed = badge.hover(hit && !badge.installing, now);
-                if hit {
-                    self.track_leave()?;
-                    self.hover_due = None;
-                    return Ok(Some(changed));
-                }
-                if changed {
-                    self.hover_event(msg, now)?;
-                    return Ok(Some(true));
-                }
-                Ok(None)
-            }
-            _ => Ok(None),
-        }
     }
 }
 

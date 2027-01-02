@@ -1,12 +1,12 @@
-//! Compact Bluetooth and power presentations share one priority slot and timeline.
 use crate::motion::{Frame, MainView, SoftSpring, exponential, mix, progress};
-use vnotch_core::platform::{CompactPillSlot, NotchView};
+use vnotch_core::platform::CompactPillSlot;
 use vnotch_core::power::DEFAULT_BT_NOTIFY_DISMISS_MS;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Layout, Result};
+    use vnotch_core::platform::NotchView;
 
     fn compact() -> Result<MainView> {
         Ok(MainView::new(Layout {
@@ -259,9 +259,7 @@ pub struct Notice {
 
 impl MainView {
     pub fn accepts_device(&self, slot: CompactPillSlot, now: f64) -> bool {
-        self.target() == NotchView::Compact
-            && !self.running()
-            && !self.completing()
+        self.settled_compact()
             && self.notification.is_none()
             && (slot >= CompactPillSlot::Volume || !self.volume.active(now))
             && self
@@ -282,36 +280,47 @@ impl MainView {
         }
         let spring = SoftSpring::new()?;
         let frame = self.frame(now);
+        self.music.cancel_peek();
+        self.music.cancel_thumbnail_hover(now);
+        self.volume.dismiss();
+        self.device = Some(Notice::new(
+            (content, desired),
+            (&frame, self.device.as_ref()),
+            (now, self.battery.is_reduced()),
+            spring,
+        ));
+        Ok(true)
+    }
+}
+
+impl Notice {
+    fn new(
+        (content, desired): (Content, f64),
+        (frame, previous): (&Frame, Option<&Self>),
+        (now, reduced): (f64, bool),
+        spring: SoftSpring,
+    ) -> Self {
         let from_axes = frame
             .device
             .map_or_else(|| (1.0 + frame.compact_hover_dx, 1.0), |p| (p.sx, p.sy));
         let from = frame.width / from_axes.0;
         let update_in_place = matches!(content, Content::Charging(_))
-            && self
-                .device
-                .as_ref()
+            && previous
                 .is_some_and(|n| matches!(n.content, Content::Charging(_)) && n.owns_slot(now));
-        self.music.cancel_peek();
-        self.music.cancel_thumbnail_hover(now);
-        self.volume.dismiss();
-        self.device = Some(Notice {
+        Self {
             content,
             update_in_place,
-            reduced: self.battery.is_reduced(),
+            reduced,
             started: now,
             from,
             from_axes,
             desired,
             spring,
             holding: false,
-        });
-        Ok(true)
+        }
     }
-}
 
-impl Notice {
     pub fn set_reduced(&mut self, reduced: bool) {
-        // The current presentation stays settled if motion is re-enabled mid-hold.
         self.reduced |= reduced;
     }
 
@@ -370,7 +379,9 @@ impl Notice {
 
     fn apply_exit(frame: &mut Frame, (compact, target): (f64, f64), exit: f64) {
         let shrink = exponential(progress(exit, 400.0), 6.0);
-        frame.width = target + (compact - target) * shrink;
+        let bounds = |width| (width, frame.height, frame.radius);
+        (frame.width, _, frame.radius) =
+            crate::motion::liquid_bounds(bounds(target), bounds(compact), shrink);
         let fade = progress(exit, 250.0).powi(2);
         if exit < 250.0 {
             frame.device = Some(Pose {
@@ -403,7 +414,13 @@ impl Notice {
             let rest_x = if hovered { 1.08 } else { 1.0 };
             let pose = self.enter(age, rest_x);
             let grow = self.spring.ease_out(progress(age, duration));
-            frame.width = (self.from + (target - self.from) * grow) * pose.sx;
+            let (width, _, radius) = crate::motion::liquid_bounds(
+                (self.from, frame.height, frame.radius),
+                (target, frame.height, frame.radius),
+                grow,
+            );
+            frame.width = (width + (target - self.from) * (grow - grow.clamp(0.0, 1.0))) * pose.sx;
+            frame.radius = radius * pose.sy;
             frame.height *= pose.sy;
             frame.device = Some(pose);
             frame.idle_alpha = 0.0;

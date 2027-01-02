@@ -268,7 +268,8 @@ fn apply_migration_step(root: &mut Map<String, Value>, version: i32) {
         11 => ensure_prop(root, "EnableSpotlight", json!(true)),
         12 => migrate_v12(root),
         13 => migrate_v13(root),
-        14 => migrate_v14(root),
+        14 => append_nav_tab(root, "AiUsage"),
+        15 => append_nav_tab(root, "Notes"),
         _ => {}
     }
 }
@@ -336,10 +337,10 @@ fn migrate_v13(root: &mut Map<String, Value>) {
     ensure_prop(root, "SpotifyCanvasConsentVersion", json!(1));
 }
 
-fn migrate_v14(root: &mut Map<String, Value>) {
+fn append_nav_tab(root: &mut Map<String, Value>, tab: &str) {
     for key in ["NavTabOrder", "VisibleNavTabs"] {
         if let Some(Value::String(csv)) = root.get(key) {
-            let updated = append_csv_token_if_missing(csv, "AiUsage");
+            let updated = append_csv_token_if_missing(csv, tab);
             root.insert(key.to_owned(), json!(updated));
         }
     }
@@ -384,6 +385,18 @@ mod tests {
     use super::*;
 
     struct XorProtector;
+
+    #[test]
+    fn notes_are_appended_once_and_can_be_hidden_after_upgrade() {
+        let raw = r#"{"SettingsVersion":15,"NavTabOrder":"Timer,Media,NOTES","VisibleNavTabs":"Media,Timer"}"#;
+        let mut settings = migrate_json_str(raw, &XorProtector).unwrap().settings;
+        assert_eq!(settings.nav_tab_order, "Timer,Media,NOTES");
+        assert_eq!(settings.visible_nav_tabs, "Media,Timer,Notes");
+        settings.visible_nav_tabs = "Media,Timer".into();
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored = migrate_json_str(&saved, &XorProtector).unwrap().settings;
+        assert_eq!(restored.visible_nav_tabs, "Media,Timer");
+    }
 
     #[test]
     fn schema_upgrades_preserve_accepted_canvas_preferences() {

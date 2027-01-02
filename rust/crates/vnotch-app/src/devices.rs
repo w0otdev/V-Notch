@@ -215,7 +215,7 @@ pub struct Display {
     pub id: String,
     pub name: String,
     bounds: RECT,
-    work: RECT,
+    pub(crate) work: RECT,
     primary: bool,
 }
 
@@ -303,6 +303,13 @@ impl Display {
             x: point.x,
             y: point.y,
         })
+    }
+
+    pub(crate) fn work_size(&self) -> (f64, f64) {
+        (
+            f64::from(self.work.right) - f64::from(self.work.left),
+            f64::from(self.work.bottom) - f64::from(self.work.top),
+        )
     }
 
     pub fn notification_area(&self, anchor_y: i32, scale: f64, island: bool) -> (f64, f64) {

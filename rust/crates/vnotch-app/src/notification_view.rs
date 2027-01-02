@@ -1,4 +1,3 @@
-//! Layout, text and transient blur for the notification surface in MainWindow.xaml.
 use crate::Result;
 use crate::canvas::{Canvas, Target, WHITE, pixel_bound, rounded_sdf};
 use crate::clock::Clip;
@@ -12,7 +11,6 @@ use image::{GrayImage, RgbaImage};
 use vnotch_core::ai_usage::AiQuotaAlert;
 use vnotch_core::i18n::LocaleService;
 use vnotch_core::notify::{BannerMetrics, BannerMetricsInput, compute_banner_metrics};
-use vnotch_core::platform::NotchView;
 use vnotch_rust::sys::m05::AppNotificationEventPayload as Message;
 
 const TITLE_HEIGHT: f64 = 17.303_333;
@@ -22,6 +20,7 @@ const ICON_COLUMN: f64 = 52.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vnotch_core::platform::NotchView;
 
     #[test]
     fn sentences_keep_line_breaks_links_and_mixed_case() {
@@ -78,7 +77,7 @@ mod tests {
         let frame = view.frame(800.0);
         assert_eq!(frame.width, 320.0);
         assert!(frame.height <= 115.0);
-        let layout = &renderer.notice.as_ref().unwrap().layout;
+        let layout = &renderer.notices.notice().unwrap().layout;
         assert_eq!(layout.body, [renderer.locale.get("notification.new")]);
         Ok(())
     }
@@ -120,7 +119,7 @@ mod tests {
             assert!(view.frame(7000.0).notification.is_some());
             let frame = view.frame(7300.0);
             renderer.draw(&frame, &Default::default(), &view)?;
-            assert!(view.notification.is_none() && renderer.quota.is_none());
+            assert!(view.notification.is_none() && !renderer.notices.has_quota());
         }
         Ok(())
     }
@@ -196,7 +195,7 @@ mod tests {
         view.notification.as_mut().unwrap().dismiss(850.0, 0);
         let frame = view.frame(1150.0);
         renderer.draw(&frame, &Default::default(), &view)?;
-        assert!(view.notification.is_none() && renderer.notice.is_none());
+        assert!(view.notification.is_none() && renderer.notices.notice().is_none());
         view.navigate(NotchView::Media, 1200.0);
         assert!(!renderer.notify(&mut view, &message, 1300.0)?);
         Ok(())
@@ -570,19 +569,16 @@ impl QuotaPanel {
         })
     }
 
+    pub(super) fn pivot_y(&self) -> f64 {
+        self.top + self.height * 0.2
+    }
+
     pub(super) fn draw(&mut self, mut target: Target<'_>, pose: Pose) -> Result<()> {
-        draw_feedback(&mut target, pose, 0.0);
         let sample = |time: f64| (time * self.fps / 1000.0).floor() * 1000.0 / self.fps;
         let age = sample(pose.age);
         let exit = pose.exit_age.map(sample);
-        let left = target.origin.0 - self.width * pose.scale * 0.5 + pose.x;
-        let top = target.origin.1
-            + self.top
-            + pose.y
-            + pose.press_y
-            + self.height * 0.2 * (1.0 - pose.scale);
-        target.scale *= pose.scale;
-        target.origin = (left / pose.scale, top / pose.scale);
+        target.origin.0 += pose.x - self.width * 0.5;
+        target.origin.1 += self.top + pose.y + pose.press_y;
         let mut canvas = Canvas {
             target,
             font: &mut self.font,
@@ -629,8 +625,13 @@ impl QuotaRows<'_> {
                 } else {
                     self.spring.ease_out(time / 360.0)
                 };
-                let size = 1.75 * (0.92 + 0.08 * zoom);
-                canvas.icon((icons, *index), (14.0, row.y - 28.0), (size, 0.0, WHITE));
+                let size = 0.92 + 0.08 * zoom;
+                canvas.morph_icon(
+                    1.75,
+                    (icons, *index),
+                    (14.0, row.y - 28.0),
+                    (size, 0.0, WHITE),
+                );
                 canvas.left(
                     provider,
                     (38.0, row.y - 28.0, self.width - 38.0),
@@ -644,11 +645,31 @@ impl QuotaRows<'_> {
     }
 }
 
-fn draw_feedback(target: &mut Target<'_>, pose: Pose, top: f64) {
+pub(super) fn banner_edges(surface: &mut RgbaImage, scale: f64, clip: Clip, rect: [f64; 4]) {
+    let [left, top, right, bottom] = rect.map(|v| v * scale);
+    let mut shade = |col: u32, row: u32, coverage: f64| {
+        let pixel = surface.get_pixel_mut(col, row);
+        for value in &mut pixel.0[..3] {
+            *value = byte(f64::from(*value) * coverage.clamp(0.0, 1.0));
+        }
+    };
+    if clip.left >= clip.right || clip.top >= clip.bottom {
+        return;
+    }
+    for col in clip.left..clip.right {
+        shade(col, clip.top, f64::from(clip.top + 1) - top);
+        shade(col, clip.bottom - 1, bottom - f64::from(clip.bottom - 1));
+    }
+    for row in clip.top..clip.bottom {
+        shade(clip.left, row, f64::from(clip.left + 1) - left);
+        shade(clip.right - 1, row, right - f64::from(clip.right - 1));
+    }
+}
+
+pub(super) fn draw_feedback(target: &mut Target<'_>, pose: Pose, top: f64) {
     if pose.hover_surface <= 1e-4 && pose.light_opacity <= 1e-4 {
         return;
     }
-    // Both hover borders are siblings of the scaled, clipped banner in XAML.
     let (width, height, radius) = pose.shell;
     let saved = target.clip;
     target.clip = Clip {
@@ -661,7 +682,6 @@ fn draw_feedback(target: &mut Target<'_>, pose: Pose, top: f64) {
     target.clip = saved;
 }
 
-// Matches NotchHoverStops in MainWindow.xaml: #28FFFFFF (0), #08FFFFFF (0.65), #00FFFFFF (1).
 fn hover_light_stop(distance: f64) -> f64 {
     if distance >= 1.0 {
         0.0
@@ -750,18 +770,25 @@ pub struct Panel {
     pub(super) height: f64,
 }
 
-impl Renderer {
-    fn present_banner(view: &mut MainView, mut banner: Banner, now: f64) {
-        if let Some(previous) = &view.notification {
-            banner.inherit_hover(previous, now);
-        }
-        view.music.cancel_peek();
-        view.music.cancel_thumbnail_hover(now);
-        view.volume.dismiss();
-        view.device = None;
-        view.notification = Some(banner);
+fn present_banner(
+    (current, music): (&mut Option<Banner>, &mut crate::compact_music::Music),
+    (volume, device): (
+        &mut crate::volume::Volume,
+        &mut Option<crate::device_notice::Notice>,
+    ),
+    (mut banner, now): (Banner, f64),
+) {
+    if let Some(previous) = current.as_ref() {
+        banner.inherit_hover(previous, now);
     }
+    music.cancel_peek();
+    music.cancel_thumbnail_hover(now);
+    volume.dismiss();
+    *device = None;
+    *current = Some(banner);
+}
 
+impl Renderer {
     #[cfg(any(test, feature = "frame-compare"))]
     pub fn notify(&mut self, view: &mut MainView, message: &Message, now: f64) -> Result<bool> {
         self.notify_in_area(view, message, (now, (f64::INFINITY, f64::INFINITY)))
@@ -774,15 +801,15 @@ impl Renderer {
         (now, area): (f64, (f64, f64)),
     ) -> Result<bool> {
         let frame = view.frame(now);
-        if !view.settings.show_system_notifications
-            || view.target() != NotchView::Compact
-            || view.running()
-            || view.completing()
-        {
+        if !view.settings.show_system_notifications || !view.settled_compact() {
             return Ok(false);
         }
-        let (layout, radius, duration) =
-            self.measure_notification((&frame, view), message, area)?;
+        let (layout, radius, duration) = Layout::measure_notification(
+            (&self.locale, &view.settings),
+            (&frame, self.island, view.reduced()),
+            message,
+            area,
+        )?;
         let height = (layout.height + if duration.is_some() { 11.0 } else { 0.0 }).ceil();
         let target = (
             layout.width + 36.0,
@@ -791,16 +818,19 @@ impl Renderer {
                 .max(height + 24.0),
             radius,
         );
-        self.notice = Some(Panel::new(
+        self.notices.show_notice(Panel::new(
             layout,
             height,
             self.dpi,
             &view.settings.accent_color,
         )?);
-        self.quota = None;
         let mut banner = Banner::new(&frame, target, duration, now);
         banner.set_reduced(view.reduced());
-        Self::present_banner(view, banner, now);
+        present_banner(
+            (&mut view.notification, &mut view.music),
+            (&mut view.volume, &mut view.device),
+            (banner, now),
+        );
         Ok(true)
     }
 
@@ -820,34 +850,38 @@ impl Renderer {
         let panel = QuotaPanel::new(alerts, &self.locale, self.dpi, (fps, reduced))?;
         let height = h.max(top + panel.height + 10.0);
         let target = (width, height, if self.island { 22.0 } else { r });
-        self.quota = Some(QuotaPanel {
+        self.notices.show_quota(QuotaPanel {
             top,
             width: width - 36.0,
             ..panel
         });
-        self.notice = None;
         let mut banner = Banner::quota(&view.frame(now), target, now);
         banner.set_reduced(reduced);
-        Self::present_banner(view, banner, now);
+        present_banner(
+            (&mut view.notification, &mut view.music),
+            (&mut view.volume, &mut view.device),
+            (banner, now),
+        );
         Ok(())
     }
+}
 
+impl Layout {
     fn banner_metrics(
-        &self,
-        frame: &Frame,
-        view: &MainView,
+        (frame, island): (&Frame, bool),
+        settings: &vnotch_core::settings::NotchSettings,
+        reduced: bool,
         message: &Message,
     ) -> Result<BannerMetrics> {
-        let settings = &view.settings;
-        let (w, h, r) = Frame::initial_bounds(self.island, settings);
+        let (w, h, r) = Frame::initial_bounds(island, settings);
         Ok(compute_banner_metrics(BannerMetricsInput {
             collapsed_width: w,
             collapsed_height: h,
             expanded_width: frame.expanded_width(),
             corner_radius_collapsed: r,
             corner_radius_expanded: 24.0,
-            is_dynamic_island: self.island,
-            reduce_motion: view.reduced(),
+            is_dynamic_island: island,
+            reduce_motion: reduced,
             configured_duration_ms: settings.notification_duration,
             title_len: i32::try_from(message.normalized_title.encode_utf16().count())?,
             body_len: i32::try_from(message.normalized_body.encode_utf16().count())?,
@@ -856,13 +890,12 @@ impl Renderer {
     }
 
     fn measure_notification(
-        &self,
-        (frame, view): (&Frame, &MainView),
+        (locale, settings): (&LocaleService, &vnotch_core::settings::NotchSettings),
+        (frame, island, reduced): (&Frame, bool, bool),
         message: &Message,
         area: (f64, f64),
     ) -> Result<(Layout, f64, Option<i32>)> {
-        let settings = &view.settings;
-        let metrics = self.banner_metrics(frame, view, message)?;
+        let metrics = Self::banner_metrics((frame, island), settings, reduced, message)?;
         let limits = (
             metrics.target_width - 36.0,
             (frame.expanded_width().max(metrics.target_width).min(area.0) - 36.0).max(0.0),
@@ -875,7 +908,7 @@ impl Renderer {
         };
         let layout = Layout::measure(
             &mut font,
-            &self.locale,
+            locale,
             message,
             (limits, area.1 - vertical_inset),
         )?;
@@ -887,6 +920,22 @@ impl Renderer {
 }
 
 impl Panel {
+    pub(super) fn placement(
+        &self,
+        (center, top): (f64, f64),
+        (shell_width, shell_height): (f64, f64),
+        pose: Pose,
+    ) -> (f64, [f64; 4]) {
+        let y = top + (shell_height - self.height) * 0.5;
+        let pivot_y = y + 0.2 * self.height;
+        let (sx, sy) = crate::motion::liquid_axes(pose.scale);
+        let clip_y = pivot_y + (top + 12.0 - pivot_y) * sy + pose.y;
+        let width = shell_width * sx;
+        let left = center - width * 0.5 + pose.x;
+        let height = (shell_height - 24.0).max(0.0) * sy;
+        (y, [left, clip_y, width, height])
+    }
+
     fn new(layout: Layout, height: f64, dpi: u32, accent: &str) -> Result<Self> {
         Ok(Self {
             layout,
@@ -920,9 +969,9 @@ impl Panel {
         if let Some(logo) = &self.logo {
             draw_logo(&mut canvas.target, logo, center, (size, tilt));
         } else {
-            canvas.icon((bell_icon()?, 0), center, (1.6 * size, tilt, self.ink));
+            canvas.morph_icon(1.6, (bell_icon()?, 0), center, (size, tilt, self.ink));
         }
-        draw_text(&mut canvas, layout, pose.scale)?;
+        draw_text(&mut canvas, layout)?;
         if let Some(progress) = pose.progress {
             draw_progress(&mut canvas, layout, pose, progress);
         }
@@ -939,30 +988,24 @@ fn draw_progress(canvas: &mut Canvas<'_>, layout: &Layout, pose: Pose, progress:
     canvas.fill([2.0, top, width * progress, h], h / 2.0, [165; 3]);
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Spring zoom is in the range 0.96..=1.0"
-)]
-fn draw_text(canvas: &mut Canvas<'_>, layout: &Layout, zoom: f64) -> Result<()> {
+fn draw_text(canvas: &mut Canvas<'_>, layout: &Layout) -> Result<()> {
     let mut y = if layout.body.is_empty() {
         (layout.height - layout.title_height) / 2.0
     } else {
         0.0
     };
-    let em = zoom as f32;
     let time = (
         layout.width - layout.now_width / 2.0,
         y + layout.title_height / 2.0,
     );
-    canvas.label(&layout.now, time, (11.5 * em, [168, 168, 178]))?;
-    // SF Pro Display baseline offsets from the Ideal WPF TextBlocks, plus top padding.
-    let title = (14.5 * em, WHITE);
+    canvas.label(&layout.now, time, (11.5, [168, 168, 178]))?;
+    let title = (14.5, WHITE);
     for line in &layout.title {
         draw_line(canvas, line, y + 14.806_666_667, title)?;
         y += TITLE_HEIGHT;
     }
     y += 5.0;
-    let body = (13.0 * em, [216, 216, 222]);
+    let body = (13.0, [216, 216, 222]);
     for line in &layout.body {
         draw_line(canvas, line, y + 13.376_666_667, body)?;
         y += BODY_HEIGHT;
@@ -999,13 +1042,14 @@ fn draw_logo(
         return;
     }
     let max_dim = f64::from(logo.width().max(logo.height()));
-    let extent = 40.0 * scale * target.scale;
-    let draw_w = extent * f64::from(logo.width()) / max_dim;
-    let draw_h = extent * f64::from(logo.height()) / max_dim;
+    let (sx, sy) = crate::motion::liquid_axes(scale);
+    let extent = 40.0 * target.scale;
+    let draw_w = extent * sx * f64::from(logo.width()) / max_dim;
+    let draw_h = extent * sy * f64::from(logo.height()) / max_dim;
     let cx = (target.origin.0 + center.0) * target.scale;
     let cy = (target.origin.1 + center.1) * target.scale;
     let (sin, cos) = tilt.sin_cos();
-    let pad = extent * if tilt.abs() > 1e-6 { 0.575 } else { 0.5 };
+    let pad = (draw_w.max(draw_h)) * if tilt.abs() > 1e-6 { 0.575 } else { 0.5 };
     let start_y = pixel_bound((cy - pad).floor()).max(target.clip.top);
     let end_y = pixel_bound((cy + pad).ceil()).min(target.clip.bottom);
     let start_x = pixel_bound((cx - pad).floor()).max(target.clip.left);
@@ -1049,7 +1093,7 @@ impl Panel {
                 origin: (10.0, 10.0),
                 opacity: 1.0,
             },
-            Pose { scale: 1.0, ..pose },
+            pose,
         )?;
         self.blurred = Some(image::imageops::fast_blur(
             &buffer,
@@ -1059,7 +1103,6 @@ impl Panel {
     }
 
     pub fn draw(&mut self, mut target: Target<'_>, pose: Pose, blur_enabled: bool) -> Result<()> {
-        draw_feedback(&mut target, pose, (self.height - pose.shell.1) * 0.5);
         if pose.alpha <= 0.0 {
             return Ok(());
         }
@@ -1067,17 +1110,13 @@ impl Panel {
         if blur > 0.0 && self.blurred.is_none() {
             self.snapshot(target.scale, pose)?;
         }
-        let (cx, top) = target.origin;
-        let scale = target.scale;
-        let x = cx - self.layout.width * pose.scale / 2.0 + pose.x;
-        let y = top + pose.y + self.height * 0.2 * (1.0 - pose.scale) + pose.press_y;
-        target.origin = (x / pose.scale, y / pose.scale);
+        target.origin.0 += pose.x - self.layout.width * 0.5;
+        target.origin.1 += pose.y + pose.press_y;
         target.opacity = pose.alpha * (1.0 - blur);
-        target.scale = scale * pose.scale;
         if blur > 0.0
             && let Some(snapshot) = &self.blurred
         {
-            draw_blur(&mut target, snapshot, pose.alpha * blur, pose.scale);
+            draw_blur(&mut target, snapshot, pose.alpha * blur);
         } else if blur == 0.0 {
             self.blurred = None;
         }
@@ -1090,11 +1129,11 @@ impl Panel {
     clippy::cast_sign_loss,
     reason = "Clipped origin and finite positive DPI scale"
 )]
-fn draw_blur(target: &mut Target<'_>, snapshot: &RgbaImage, alpha: f64, zoom: f64) {
+fn draw_blur(target: &mut Target<'_>, snapshot: &RgbaImage, alpha: f64) {
     let left = (target.origin.0 - 10.0) * target.scale;
     let top = (target.origin.1 - 10.0) * target.scale;
-    let width = f64::from(snapshot.width()) * zoom;
-    let height = f64::from(snapshot.height()) * zoom;
+    let width = f64::from(snapshot.width());
+    let height = f64::from(snapshot.height());
     for row in target.clip.top..target.clip.bottom {
         let v = ((f64::from(row) + 0.5 - top) / height) as f32;
         for col in target.clip.left..target.clip.right {

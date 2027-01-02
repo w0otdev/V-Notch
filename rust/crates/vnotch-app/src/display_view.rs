@@ -1,11 +1,10 @@
-//! `MainWindow.Display` and `NightLightOptionsView` share the status menu shell.
 use crate::Result;
 use crate::canvas::{Canvas, Color, Rect, Target, WHITE, tint};
 use crate::clock::Clip;
 use crate::display::{Action, Menu};
 use crate::menu_motion::{
     Highlight, HoverMap, PanelHeight, PressState, Tween, draw_curved_rim, draw_glass_pill,
-    with_scale,
+    with_button,
 };
 use crate::motion::SoftSpring;
 use crate::power_view::{LEFT, TOP, divider, shell};
@@ -239,7 +238,6 @@ mod tests {
         let sx = view.controls.sliders[0].thumb_scale_x.value_cubic();
         let sy = view.controls.sliders[0].thumb_scale_y.value_cubic();
         assert!(sx > sy && sx < 1.18 && sy < 1.16);
-        // CubicEase(EaseOut) at t=0.5 is 1 - 0.5^3 = 0.875.
         assert!((sx - (1.0 + 0.18 * 0.875)).abs() < 1e-4);
         assert!((sy - (1.0 + 0.16 * 0.875)).abs() < 1e-4);
         view.advance(0.080);
@@ -283,8 +281,6 @@ mod tests {
     }
 }
 
-// The two ElasticReveal controls share the navigation spring, including its
-// velocity when the user reverses a transition.
 struct Reveal {
     state: NavHoverSpringState,
     expanded: bool,
@@ -343,10 +339,11 @@ impl Reveal {
         target.clip.top = target.clip.top.max(u32::try_from(round(y))?);
         target.clip.bottom = target.clip.bottom.min(u32::try_from(round(bottom))?);
         let progress = self.state.opacity.clamp(0.0, 1.0);
-        let zoom = 0.985 + 0.015 * progress;
+        let (front, back) = crate::motion::liquid_progress(progress);
+        let zoom = 0.985 + 0.015 * front;
         target.opacity *= progress;
         target.origin.0 = (target.origin.0 + WIDTH / 2.0) / zoom - WIDTH / 2.0;
-        target.origin.1 = (target.origin.1 + top + (1.0 - progress) * 7.0) / zoom - top;
+        target.origin.1 = (target.origin.1 + top + (1.0 - back) * 7.0) / zoom - top;
         target.scale *= zoom;
         Ok(())
     }
@@ -426,7 +423,6 @@ impl Schedule {
         } else {
             0.0
         };
-        // Reserve only the remaining growth, never add it to a previous reservation.
         self.envelope = if self.outer.running || self.hours.running {
             self.envelope.max(height).max(destination)
         } else {
@@ -706,9 +702,11 @@ impl Controls {
         if self.initialized {
             self.sync_tweens(menu);
             if keyboard {
+                self.press.hover(None);
                 self.hover.snap(target);
             } else {
                 self.hover.select(target, 0.180);
+                self.press.hover(target);
             }
             self.sync_hours(menu.focus, pointer, keyboard);
         } else {
@@ -829,7 +827,7 @@ pub struct View {
     medium: Font,
     fields: Vec<(Action, Rect)>,
     pointer_hover: Option<Action>,
-    pub hour_field: crate::tray::TextField,
+    pub hour_field: crate::text_field::TextField,
     flags: u8,
 }
 
@@ -861,7 +859,7 @@ impl View {
             medium: Font::clock_digits(dpi)?,
             fields: Vec::new(),
             pointer_hover: None,
-            hour_field: crate::tray::TextField::default(),
+            hour_field: crate::text_field::TextField::default(),
             flags: 0,
         })
     }
@@ -967,6 +965,10 @@ impl View {
             index.map_or(0, |i| (i + 1) % len)
         };
         menu.focus = Some(choices[next]);
+    }
+
+    pub fn drag_button(&mut self, point: (f64, f64)) -> bool {
+        self.controls.press.drag(point)
     }
 
     pub fn set_pressed(&mut self, action: Option<Action>) {
@@ -1133,7 +1135,8 @@ impl View {
         };
         self.highlight
             .select(row.map(|(y, h)| (y - TOP - 5.0, h - 2.0)), keyboard);
-        self.highlight.draw(&mut c, WIDTH, 0.0);
+        self.highlight
+            .draw(&mut c, (WIDTH, 0.0), self.controls.press.highlight());
         let &(_, accent, strong) = SWATCHES
             .iter()
             .find(|s| s.0 == accent)
@@ -1188,7 +1191,7 @@ impl View {
         style.schedule(
             &mut c.with_font(&mut self.semi),
             &layout,
-            self.schedule.thumb(),
+            (self.schedule.thumb(), self.schedule.outer.state.opacity),
         )?;
         if layout.extra > 0.0 {
             let clip = c.target.clip;
@@ -1221,15 +1224,20 @@ impl View {
             y += LINE;
         }
         divider(&mut c, WIDTH, footer - 15.0);
-        let (press_scale, press_alpha) = self.controls.press.pose(Action::Settings);
+        let (button_transform, press_alpha) = self.controls.press.visual(Action::Settings);
         c.target.opacity = press_alpha;
-        with_scale(&mut c, (WIDTH * 0.5, footer + 15.0), press_scale, |c| {
-            c.left(
-                &format!("{}…", locale.get("display.settings")),
-                (18.0, footer + 15.0, 260.0),
-                (13.0, WHITE),
-            )
-        })
+        with_button(
+            &mut c,
+            (WIDTH * 0.5, footer + 15.0),
+            button_transform,
+            |c| {
+                c.left(
+                    &format!("{}…", locale.get("display.settings")),
+                    (18.0, footer + 15.0, 260.0),
+                    (13.0, WHITE),
+                )
+            },
+        )
     }
 }
 
@@ -1330,7 +1338,7 @@ struct Style<'a> {
     accent: Color,
     strong: Color,
     keyboard: bool,
-    hour_field: &'a crate::tray::TextField,
+    hour_field: &'a crate::text_field::TextField,
 }
 
 #[expect(
@@ -1350,6 +1358,31 @@ fn border(
         radius - 1.0,
         fill,
     );
+}
+
+pub(crate) fn draw_menu_switch(
+    canvas: &mut Canvas<'_>,
+    ((x, y), button): ((f64, f64), crate::motion::ButtonTransform),
+    (accent, hover, focused): (Color, f64, bool),
+    (checked, on, thumb): (bool, f64, f64),
+) {
+    let track = [x - 18.0, y - 11.0, 36.0, 22.0];
+    let bounds = button.rect(track);
+    let [left, top, width, height] = bounds;
+    let group = [left - 1.0, top - 1.0, width + 2.0, height + 2.0];
+    canvas.group(group, |c| {
+        let edge = if focused {
+            WHITE
+        } else {
+            tint([69; 3], [154; 3], hover)
+        };
+        let fill = tint([57; 3], accent, on);
+        let knob = if checked { INK } else { [250; 3] };
+        border(c, bounds, height * 0.5, edge, fill);
+        let rect = [x - 16.0 + thumb, y - 9.0, 18.0, 18.0];
+        let rect = button.child_rect(track, crate::motion::liquid_thumb(rect, thumb / 14.0));
+        c.fill(rect, rect[2].min(rect[3]) * 0.5, knob);
+    });
 }
 
 impl Style<'_> {
@@ -1393,20 +1426,27 @@ impl Style<'_> {
             self.controls.night_on.value()
         };
         let hover_t = self.controls.hover.value(action);
-        let (press_scale, press_alpha) = self.controls.press.pose(action);
+        let (button_transform, press_alpha) = self.controls.press.visual(action);
         let enabled_alpha = self.controls.row_enabled[usize::from(action == Action::Night)].value();
         c.target.opacity = enabled_alpha * press_alpha;
         let width = (c.font.label(&detail, 11.0)?.advance / c.target.scale).min(110.0);
         let badge_fill = tint([32; 3], self.accent, on_t);
         let off_ink = tint([132; 3], WHITE, hover_t);
         let glyph_ink = tint(off_ink, INK, on_t);
-        let result = with_scale(c, (WIDTH * 0.5, y), press_scale, |c| {
-            c.group([16.0, y - 14.0, 28.0, 28.0], |c| {
-                let badge_scale = 1.0 + 0.06 * on_t;
-                let r = 12.0 * badge_scale;
-                c.fill([30.0 - r, y - r, 2.0 * r, 2.0 * r], r, badge_fill);
-                c.icon((icons, icon), (30.0, y), (badge_scale, 0.0, glyph_ink));
-            });
+        let badge_scale = button_transform.scale * (1.0 + 0.06 * on_t);
+        let (rect, center) = crate::menu_motion::row_badge(
+            button_transform,
+            (WIDTH * 0.5, 30.0, y),
+            (24.0, badge_scale),
+        );
+        c.group(
+            [rect[0] - 2.0, rect[1] - 2.0, rect[2] + 4.0, rect[3] + 4.0],
+            |c| {
+                c.fill(rect, rect[2].min(rect[3]) * 0.5, badge_fill);
+                c.morph_icon(1.0, (icons, icon), center, (badge_scale, 0.0, glyph_ink));
+            },
+        );
+        let result = with_button(c, (WIDTH * 0.5, y), button_transform, |c| {
             c.left(
                 &self.locale.get(key),
                 (52.0, y, 216.0 - width),
@@ -1418,12 +1458,22 @@ impl Style<'_> {
         result
     }
 
-    fn schedule(&self, c: &mut Canvas<'_>, layout: &Layout, thumb: f64) -> Result<()> {
+    fn schedule(
+        &self,
+        c: &mut Canvas<'_>,
+        layout: &Layout,
+        (thumb, reveal): (f64, f64),
+    ) -> Result<()> {
+        let (_, _, radius) = crate::motion::liquid_bounds(
+            (260.0, 34.0, 12.0),
+            (260.0, 34.0 + layout.extra, 12.0),
+            reveal,
+        );
         let opacity = c.target.opacity;
         border(
             c,
             [18.0, 234.64, 260.0, 34.0 + layout.extra],
-            12.0,
+            radius,
             [18; 3],
             [8; 3],
         );
@@ -1442,21 +1492,18 @@ impl Style<'_> {
         let menu = self.menu;
         let on_t = self.controls.schedule_on.value();
         let hover_t = self.controls.hover.value(Action::Schedule);
-        let (press_scale, _) = self.controls.press.pose(Action::Schedule);
+        let (button_transform, _) = self.controls.press.visual(Action::Schedule);
         c.target.opacity *= 0.4 + 0.6 * self.controls.night_enabled.value();
-        with_scale(c, (255.0, 251.64), press_scale, |c| {
-            c.group([236.0, 239.64, 38.0, 24.0], |c| {
-                let edge = if self.keyboard && menu.focus == Some(Action::Schedule) {
-                    WHITE
-                } else {
-                    tint([69; 3], [154; 3], hover_t)
-                };
-                let fill = tint([57; 3], self.accent, on_t);
-                let knob = if menu.scheduled() { INK } else { [250; 3] };
-                border(c, [237.0, 240.64, 36.0, 22.0], 11.0, edge, fill);
-                c.fill([239.0 + thumb, 242.64, 18.0, 18.0], 9.0, knob);
-            });
-        });
+        draw_menu_switch(
+            c,
+            ((255.0, 251.64), button_transform),
+            (
+                self.accent,
+                hover_t,
+                self.keyboard && menu.focus == Some(Action::Schedule),
+            ),
+            (menu.scheduled(), on_t, thumb),
+        );
     }
 
     fn segments(&self, c: &mut Canvas<'_>, layout: &Layout) -> Result<()> {
@@ -1474,18 +1521,18 @@ impl Style<'_> {
 
     fn draw_segment_plate(
         c: &mut Canvas<'_>,
-        rect: [f64; 4],
+        (rect, radius): (Rect, f64),
         (accent_bg, sel_t, hover_t): (Color, f64, f64),
         focused: bool,
     ) {
         if sel_t > 1e-4 {
-            c.fill(rect, 8.0, tint([6; 3], accent_bg, sel_t));
-            draw_curved_rim(c, rect, (8.0, 1.0), ([44; 3], sel_t));
+            c.fill(rect, radius, tint([6; 3], accent_bg, sel_t));
+            draw_curved_rim(c, rect, (radius, 1.0), ([44; 3], sel_t));
         } else if hover_t > 1e-4 {
-            c.fill(rect, 8.0, tint([6; 3], [24; 3], hover_t));
+            c.fill(rect, radius, tint([6; 3], [24; 3], hover_t));
         }
         if focused {
-            draw_curved_rim(c, rect, (8.0, 1.0), (WHITE, 170.0 / 255.0));
+            draw_curved_rim(c, rect, (radius, 1.0), (WHITE, 170.0 / 255.0));
         }
     }
 
@@ -1497,7 +1544,7 @@ impl Style<'_> {
     ) -> Result<()> {
         let opacity = c.target.opacity;
         let hover_t = self.controls.hover.value(action);
-        let (press_scale, _) = self.controls.press.pose(action);
+        let (button_transform, _) = self.controls.press.visual(action);
         let rect = [x, 275.64, 116.0, layout.segment];
         if action == Action::Solar && !self.menu.solar_available() {
             c.target.opacity *= 0.32;
@@ -1509,8 +1556,9 @@ impl Style<'_> {
         };
         let focused = self.keyboard && self.menu.focus == Some(action);
         let center = (x + 58.0, 275.64 + layout.segment * 0.5);
-        let out = with_scale(c, center, press_scale, |c| -> Result<()> {
-            Self::draw_segment_plate(c, rect, (accent_bg, sel_t, hover_t), focused);
+        let plate = (button_transform.rect(rect), button_transform.radius(8.0));
+        Self::draw_segment_plate(c, plate, (accent_bg, sel_t, hover_t), focused);
+        let out = with_button(c, center, button_transform, |c| -> Result<()> {
             let mut y = 275.64 + (layout.segment - (count(&layout.labels[i]) - 1.0) * LINE) / 2.0;
             for line in &layout.labels[i] {
                 c.label(line, (x + 58.0, y), (11.0, text_ink))?;
@@ -1526,15 +1574,17 @@ impl Style<'_> {
         let apply = self.locale.get("display.nightApply");
         let half = (c.font.label(&apply, 11.0)?.advance / c.target.scale / 2.0).min(32.0);
         let hover_t = self.controls.hover.value(Action::Apply);
-        let (press_scale, press_alpha) = self.controls.press.pose(Action::Apply);
+        let (button_transform, press_alpha) = self.controls.press.visual(Action::Apply);
         let btn_rect = [195.0, y + 75.933_333, 72.0, 27.126_667];
         let saved = c.target.opacity;
         c.target.opacity *= press_alpha;
-        let result = with_scale(c, (231.0, y + 89.496_667), press_scale, |c| {
-            draw_glass_pill(c, btn_rect, 8.0, (tint([52; 3], [74; 3], hover_t), 1.0));
-            if self.keyboard && self.menu.focus == Some(Action::Apply) {
-                draw_curved_rim(c, btn_rect, (8.0, 1.0), (WHITE, 170.0 / 255.0));
-            }
+        let bounds = button_transform.rect(btn_rect);
+        let radius = button_transform.radius(8.0);
+        draw_glass_pill(c, bounds, radius, (tint([52; 3], [74; 3], hover_t), 1.0));
+        if self.keyboard && self.menu.focus == Some(Action::Apply) {
+            draw_curved_rim(c, bounds, (radius, 1.0), (WHITE, 170.0 / 255.0));
+        }
+        let result = with_button(c, (231.0, y + 89.496_667), button_transform, |c| {
             c.left(&apply, (231.0 - half, y + 89.496_667, 64.0), (11.0, WHITE))
         });
         c.target.opacity = saved;

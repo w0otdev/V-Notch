@@ -27,6 +27,26 @@ RUNTIME_FILES = (
 
 
 class InstallerRuntimeTests(unittest.TestCase):
+    def test_cpu_runtime_is_published_separately(self):
+        staging = (ROOT / "scripts/Stage-ReleasePayload.ps1").read_text(encoding="utf-8")
+        workflow = (ROOT / ".github/workflows/llama-runtime.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Stage-MlRuntime.ps1", staging)
+        self.assertIn("Stage-MlRuntime.ps1", workflow)
+        self.assertIn("gh release upload", workflow)
+        self.assertIn("'avx2', 'noavx'", workflow)
+
+    def test_smart_crop_runtime_is_not_staged(self):
+        script = (ROOT / "scripts/Stage-MlRuntime.ps1").read_text(encoding="utf-8")
+        for name in ("onnxruntime.dll", "DirectML.dll"):
+            self.assertNotIn(f"OutputPath  = '{name}'", script)
+        self.assertIn("LLamaSharp.Backend.Cpu", script)
+
+    def test_native_installer_excludes_only_the_retired_managed_notices(self):
+        staging = (ROOT / "scripts/Stage-ReleasePayload.ps1").read_text(encoding="utf-8")
+        self.assertIn("-ExcludedPaths @('Licenses/LLamaSharp-Managed-Dependencies.txt')", staging)
+        installer = (ROOT / "V-Notch-Setup.nsi").read_text(encoding="utf-8")
+        self.assertRegex(installer, r"SetCompress auto\s+File /oname=extract-payload\.exe")
+
     def test_local_and_artifact_installer_builds_stage_and_verify_translation(self):
         script = (ROOT / "scripts/b.ps1").read_text(encoding="utf-8")
         before_stage, sep, after_stage = script.rpartition("Stage-ReleasePayload.ps1")
@@ -37,9 +57,16 @@ class InstallerRuntimeTests(unittest.TestCase):
         )
         before_signing = after_stage.split("if ($CertificateThumbprint)", 1)[0]
         self.assertIn('Join-Path $publishDir "translation/$name"', before_signing)
-        for name in RUNTIME_FILES:
+        on_demand = {"ctranslate2.dll", "libiomp5md.dll"}
+        for name in set(RUNTIME_FILES) - on_demand:
             with self.subTest(name=name):
                 self.assertIn("'" + name + "'", before_signing)
+        staging = (ROOT / "scripts/Stage-ReleasePayload.ps1").read_text(encoding="utf-8")
+        for name in on_demand:
+            with self.subTest(name=name):
+                self.assertNotIn(name, staging)
+                self.assertNotIn(name, before_signing)
+        self.assertIn("Copy-DirectoryFiles -SourceRoot $translationSource -DestinationRoot $translationDestination -AllowedExtensions @('.txt')", staging)
 
 
 @unittest.skipUnless(sys.platform == "win32" and WINDOWS_POWERSHELL and POWERSHELL_CORE,

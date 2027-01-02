@@ -1,15 +1,19 @@
-//! Win32 clipboard ownership, OLE drag-and-drop, history notifications and explicit tray actions.
+use super::clipboard_win32::{
+    HTML, MAX_RICH_UNITS, MAX_TEXT_UNITS, RTF, copy, copy_text, drop_units, files, owner_pid,
+    paste, read_block, registered, rich_string, sequence_number,
+};
+use super::keyboard_win32::{alt_down, decode_character, modifiers, read_ime_preedit};
 use super::{BLUR, NotchView, Preview, WM_MOUSELEAVE};
 use crate::canvas::Rect;
 use crate::tray::{
-    CategoryPress, CategorySlotGeom, Hit, MenuNavKey, Modifiers, Overlay, TextMove, Tray,
+    CategoryPress, CategorySlotGeom, Hit, MenuNavKey, Modifiers, Overlay, PersonalDrop, TextMove,
+    Tray,
 };
-use crate::tray_capture::{Attempt, Kind, Monitor, Policy};
+use crate::tray_capture::Monitor;
 use crate::tray_store::{Command, DropPayload, Feedback, History, HistorySettings, Payload};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::io;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
@@ -23,7 +27,6 @@ use vnotch_core::clipboard::classifier::{
 use vnotch_core::clipboard::model::DEFAULT_MAX_IMPORT_ITEMS;
 use vnotch_core::clipboard::{ClipboardCapture, ClipboardKind, EntryId};
 use vnotch_rust::events::WM_VNOTCH_WAKE;
-use vnotch_rust::sys::m04::process_startup::resolve_process_name_and_exec_utf8;
 use vnotch_rust::sys::m04::win32_misc as platform;
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, DV_E_TYMED,
@@ -37,18 +40,11 @@ use windows::Win32::System::Ole::ReleaseStgMedium;
 use windows_core::{GUID, HRESULT, IUnknown_Vtbl, Interface};
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
-};
-use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-};
+use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_UP,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -57,26 +53,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN,
 };
-use windows_sys::core::w;
 use zeroize::Zeroizing;
 
 const VK_F_KEY: usize = 0x46;
-const GCS_COMPSTR: u32 = 0x0008;
 
 const CF_TEXT_U16: u16 = 1;
 const CF_DIB_U16: u16 = 8;
 const CF_UNICODETEXT_U16: u16 = 13;
 const CF_HDROP_U16: u16 = 15;
 const CF_DIBV5_U16: u16 = 17;
-const CF_HDROP: u32 = 15;
-const CF_UNICODETEXT: u32 = 13;
-const CF_DIB: u32 = 8;
-const CF_DIBV5: u32 = 17;
-const HTML: &str = "HTML Format";
-const RTF: &str = "Rich Text Format";
 const ENTRY_DRAG_FORMAT: &str = "VNotch.ClipboardEntries";
-const MAX_RICH_UNITS: usize = 2 * 1024 * 1024;
-const MAX_TEXT_UNITS: usize = 10 * 1024 * 1024;
 const MAX_DROP_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const DROPEFFECT_NONE: u32 = 0;
 const DROPEFFECT_COPY: u32 = 1;
@@ -110,55 +96,19 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-#[link(name = "imm32")]
-unsafe extern "system" {
-    fn ImmGetContext(hwnd: HWND) -> *mut c_void;
-    fn ImmGetCompositionStringW(
-        himc: *mut c_void,
-        dwindex: u32,
-        lpbuf: *mut c_void,
-        dwbuflen: u32,
-    ) -> i32;
-    fn ImmReleaseContext(hwnd: HWND, himc: *mut c_void) -> i32;
-}
-
-fn read_ime_preedit(hwnd: HWND) -> String {
-    if hwnd.is_null() {
-        return String::new();
-    }
-    // SAFETY: Queries the thread-owned HWND's IME context synchronously and releases it.
-    unsafe {
-        let himc = ImmGetContext(hwnd);
-        if himc.is_null() {
-            return String::new();
-        }
-        let byte_len = ImmGetCompositionStringW(himc, GCS_COMPSTR, ptr::null_mut(), 0);
-        let text = if byte_len > 0 && byte_len <= 1024 {
-            let units = usize::try_from(byte_len).unwrap_or(0) / 2;
-            let mut buf = vec![0u16; units];
-            let bytes = u32::try_from(units * 2).unwrap_or(0);
-            let got = ImmGetCompositionStringW(himc, GCS_COMPSTR, buf.as_mut_ptr().cast(), bytes);
-            let count = usize::try_from(got.max(0)).unwrap_or(0) / 2;
-            String::from_utf16_lossy(&buf[..count.min(buf.len())])
-        } else {
-            String::new()
-        };
-        ImmReleaseContext(hwnd, himc);
-        text
-    }
-}
-
 enum EscapeOutcome {
     Handled(Option<Command>),
     FallThrough,
 }
 
 fn step_tray_escape(tray: &mut Tray, slots: &[CategorySlotGeom], now: f64) -> EscapeOutcome {
-    if tray.reorder.active.is_some() || tray.reorder.pressed.is_some() {
-        tray.cancel_category_reorder_animated(slots, now);
+    if tray.strip.reorder.active.is_some() || tray.strip.reorder.pressed.is_some() {
+        tray.strip
+            .reorder
+            .cancel_animated(slots, now, tray.motion_mode);
         return EscapeOutcome::Handled(None);
     }
-    if tray.cancel_lasso(now) {
+    if tray.card_input().cancel_lasso(now) {
         return EscapeOutcome::Handled(None);
     }
     if tray.close_menu_animated(now) {
@@ -169,32 +119,16 @@ fn step_tray_escape(tray: &mut Tray, slots: &[CategorySlotGeom], now: f64) -> Es
         tray.sync_overlay_motion(now);
         return EscapeOutcome::Handled(cmd);
     }
-    if !tray.query.is_empty() {
-        tray.query.clear();
-        tray.search_field.reset(now);
+    if !tray.filter.query.is_empty() {
+        tray.filter.clear(now);
         tray.sync_overlay_motion(now);
         return EscapeOutcome::Handled(Some(Command::Refresh));
     }
     if tray.search {
-        tray.clear_search_focus(now);
+        tray.set_search_focus(false, now);
         return EscapeOutcome::Handled(None);
     }
     EscapeOutcome::FallThrough
-}
-
-fn alt_down() -> bool {
-    // SAFETY: Read the Alt key state for the current input message.
-    unsafe { GetKeyState(i32::from(VK_MENU)) < 0 }
-}
-
-pub(super) fn modifiers() -> Modifiers {
-    // SAFETY: Reads only the modifier bits for the current UI message.
-    unsafe {
-        Modifiers {
-            control: GetKeyState(i32::from(VK_CONTROL)) < 0,
-            shift: GetKeyState(i32::from(VK_SHIFT)) < 0,
-        }
-    }
 }
 
 fn accept_files(hwnd: HWND, enabled: bool) {
@@ -209,504 +143,6 @@ impl Drop for DropFiles {
         // SAFETY: A WM_DROPFILES handle is consumed exactly once.
         unsafe { DragFinish(self.0) };
     }
-}
-
-fn files(handle: HDROP) -> Option<ClipboardCapture> {
-    // SAFETY: DragFinish or CloseClipboard runs only after the last query.
-    // A null output returns the buffer size before we fill the owned slice.
-    unsafe {
-        let count = DragQueryFileW(handle, u32::MAX, ptr::null_mut(), 0);
-        if !(1..=512).contains(&count) {
-            return None;
-        }
-        let mut file_paths = Vec::new();
-        for index in 0..count {
-            let len = DragQueryFileW(handle, index, ptr::null_mut(), 0);
-            if !(1..=32767).contains(&len) {
-                return None;
-            }
-            let mut value = vec![0u16; len as usize + 1];
-            if DragQueryFileW(handle, index, value.as_mut_ptr(), len + 1) != len {
-                return None;
-            }
-            let path = String::from_utf16(&value[..len as usize]).ok()?;
-            if !is_local_drop_path(&path) {
-                return None;
-            }
-            file_paths.push(path);
-        }
-        Some(ClipboardCapture {
-            file_paths,
-            separate_files: true,
-            ..Default::default()
-        })
-    }
-}
-
-struct Open;
-
-impl Open {
-    fn acquire(hwnd: HWND) -> io::Result<Self> {
-        // SAFETY: hwnd belongs to the calling thread. The guard closes it on every path.
-        if unsafe { OpenClipboard(hwnd) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self)
-    }
-}
-impl Drop for Open {
-    fn drop(&mut self) {
-        // SAFETY: Only acquire constructs this guard after a successful open.
-        unsafe { CloseClipboard() };
-    }
-}
-
-pub(super) fn paste(hwnd: HWND) -> io::Result<String> {
-    let _open = Open::acquire(hwnd)?;
-    paste_text()
-}
-
-fn registered(name: &str) -> io::Result<u32> {
-    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    // SAFETY: The UTF-16 name is NUL terminated and live for the call.
-    let id = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
-    if id == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(id)
-    }
-}
-
-fn read_block(handle: HGLOBAL, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
-    if handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: Only clipboard memory handles or blocks we own reach this helper.
-    // Copy the bounded span under the lock and retain no borrowed pointers.
-    unsafe {
-        let len = GlobalSize(handle);
-        if len == 0 || len > limit {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let source = GlobalLock(handle).cast::<u8>();
-        if source.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let bytes = Zeroizing::new(std::slice::from_raw_parts(source, len).to_vec());
-        GlobalUnlock(handle);
-        Ok(bytes)
-    }
-}
-
-fn available(format: u32) -> bool {
-    // SAFETY: Win32 checks the integer format in the open clipboard.
-    unsafe { IsClipboardFormatAvailable(format) != 0 }
-}
-
-fn read_format(format: u32, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
-    // SAFETY: The caller holds Open and requests a memory-backed format.
-    read_block(unsafe { GetClipboardData(format) }, limit)
-}
-
-fn allow_history(bytes: &[u8]) -> bool {
-    bytes
-        .first_chunk::<4>()
-        .is_some_and(|v| u32::from_le_bytes(*v) != 0)
-}
-
-fn history_allowed() -> io::Result<bool> {
-    for name in [
-        "ExcludeClipboardContentFromMonitorProcessing",
-        "Clipboard Viewer Ignore",
-    ] {
-        if available(registered(name)?) {
-            return Ok(false);
-        }
-    }
-    let id = registered("CanIncludeInClipboardHistory")?;
-    Ok(!available(id) || allow_history(&read_format(id, 256)?))
-}
-
-fn ansi_rtf(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    // RTF hex escapes preserve the original code page, including multi-byte
-    // character sets. Expanding a binary run would invalidate its byte count.
-    if !data.starts_with(br"{\rtf") || data.windows(4).any(|part| part == br"\bin") {
-        return String::new();
-    }
-    let escaped = data.iter().filter(|byte| !byte.is_ascii()).count();
-    let length = data.len() + 3 * escaped;
-    if length > MAX_RICH_UNITS {
-        return String::new();
-    }
-    let mut text = String::with_capacity(length);
-    for &byte in data {
-        if byte.is_ascii() {
-            text.push(char::from(byte));
-        } else {
-            text.push_str(r"\'");
-            text.push(char::from(HEX[usize::from(byte >> 4)]));
-            text.push(char::from(HEX[usize::from(byte & 15)]));
-        }
-    }
-    text
-}
-
-fn rich_string(name: &str, bytes: &[u8]) -> String {
-    let data = bytes.split(|b| *b == 0).next().unwrap_or_default();
-    let Ok(value) = std::str::from_utf8(data) else {
-        return if name == RTF {
-            ansi_rtf(data)
-        } else {
-            String::new()
-        };
-    };
-    if value.encode_utf16().count() <= MAX_RICH_UNITS {
-        value.to_owned()
-    } else {
-        String::new()
-    }
-}
-
-fn rich_text(name: &str) -> io::Result<String> {
-    let format = registered(name)?;
-    if !available(format) {
-        return Ok(String::new());
-    }
-    match read_format(format, MAX_RICH_UNITS * 4 + 16) {
-        Ok(bytes) => Ok(rich_string(name, &bytes)),
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => Ok(String::new()),
-        Err(err) => Err(err),
-    }
-}
-
-fn read_text_formats() -> io::Result<ClipboardCapture> {
-    let mut capture = ClipboardCapture::default();
-    if available(CF_UNICODETEXT) {
-        capture.text = paste_text()?;
-    }
-    if capture.text.encode_utf16().count() <= MAX_RICH_UNITS {
-        capture.html = rich_text(HTML)?;
-        capture.rtf = rich_text(RTF)?;
-    }
-    Ok(capture)
-}
-
-fn sequence_number() -> u32 {
-    // SAFETY: The sequence number is a snapshot and requires no buffer.
-    unsafe { GetClipboardSequenceNumber() }
-}
-
-fn owner_pid(owner: i64) -> u32 {
-    if owner == 0 {
-        return 0;
-    }
-    platform::get_window_thread_process_id(owner).1
-}
-
-fn file_paths() -> io::Result<Vec<String>> {
-    if !available(CF_HDROP) {
-        return Ok(Vec::new());
-    }
-    // SAFETY: The clipboard lends this HDROP until the Open guard is dropped.
-    let handle = unsafe { GetClipboardData(CF_HDROP) };
-    if handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    files(handle)
-        .map(|capture| capture.file_paths)
-        .ok_or_else(|| io::ErrorKind::InvalidData.into())
-}
-
-fn dib_snapshot(open: Open) -> crate::Result<Vec<u8>> {
-    let format = if available(CF_DIBV5) {
-        CF_DIBV5
-    } else {
-        CF_DIB
-    };
-    let mut bytes = read_format(format, crate::tray_image::MAX_FRAME)?;
-    drop(open);
-    Ok(crate::tray_image::from_dib(&mut bytes)?)
-}
-
-fn png_snapshot(open: Open, png: u32) -> crate::Result<Vec<u8>> {
-    use crate::tray_image::MAX_FRAME;
-    use vnotch_core::clipboard::preview::{MAX_DROP_PIXELS, reencode_to_png};
-    let bytes = read_format(png, MAX_FRAME)?;
-    drop(open);
-    Ok(reencode_to_png(&bytes, MAX_DROP_PIXELS, MAX_FRAME)?)
-}
-
-fn image_snapshot(open: Open, png: u32, sequence: u32) -> crate::Result<Vec<u8>> {
-    if !available(png) {
-        return dib_snapshot(open);
-    }
-    match png_snapshot(open, png) {
-        Ok(image) => Ok(image),
-        Err(error) => {
-            // A malformed PNG can coexist with a valid DIB. Verify the new lock
-            // still covers the same, history-eligible copy before reading it.
-            let fallback = Open::acquire(ptr::null_mut())?;
-            if sequence_number() != sequence
-                || !history_allowed()?
-                || !(available(CF_DIBV5) || available(CF_DIB))
-            {
-                return Err(error);
-            }
-            dib_snapshot(fallback)
-        }
-    }
-}
-
-fn payload_kind(policy: Option<&Policy>, paths: &[String], png: u32) -> Option<Kind> {
-    let image = available(png) || available(CF_DIBV5) || available(CF_DIB);
-    if let Some(filters) = policy {
-        filters.choose(paths, image)
-    } else if !paths.is_empty() {
-        Some(Kind::Files)
-    } else if image {
-        Some(Kind::Image)
-    } else {
-        Some(Kind::Text)
-    }
-}
-
-fn read_payload(open: Open, sequence: u32, policy: Option<&Policy>) -> crate::Result<Attempt> {
-    let paths = file_paths()?;
-    let png = registered("PNG")?;
-    let Some(kind) = payload_kind(policy, &paths, png) else {
-        return Ok(Attempt::Ignore);
-    };
-    let mut clip = if policy.map_or(kind == Kind::Text, |filters| filters.text) {
-        read_text_formats()?
-    } else {
-        ClipboardCapture::default()
-    };
-    match kind {
-        Kind::Image => clip.image_png = Some(image_snapshot(open, png, sequence)?),
-        Kind::Files => {
-            clip.file_paths = paths;
-            clip.separate_files = policy.is_none();
-        }
-        Kind::Text => {
-            if clip.text.is_empty() && clip.html.is_empty() && clip.rtf.is_empty() {
-                return Ok(Attempt::Ignore);
-            }
-        }
-    }
-    Ok(Attempt::Read(Box::new(clip)))
-}
-
-fn snapshot(open: Open, sequence: u32, policy: Option<&Policy>) -> crate::Result<Attempt> {
-    if sequence == 0 || sequence_number() != sequence || !history_allowed()? {
-        return Ok(Attempt::Ignore);
-    }
-    let owner = platform::get_clipboard_owner();
-    let pid = owner_pid(owner);
-    if let Some(filters) = policy
-        && (pid == std::process::id()
-            || !filters.enabled()
-            || (available(CF_HDROP) && !filters.files && !filters.images))
-    {
-        return Ok(Attempt::Ignore);
-    }
-    let source = if owner == 0 {
-        owner_pid(platform::get_foreground_window())
-    } else {
-        pid
-    };
-    let mut result = read_payload(open, sequence, policy)?;
-    if sequence != sequence_number() {
-        return Ok(Attempt::Ignore);
-    }
-    if let Attempt::Read(clip) = &mut result
-        && let Some((name, executable)) = resolve_process_name_and_exec_utf8(source)
-    {
-        clip.source_app = name;
-        clip.source_executable = executable;
-    }
-    Ok(result)
-}
-
-pub(crate) fn read_snapshot(sequence: u32, policy: &Policy) -> crate::Result<Attempt> {
-    if sequence != sequence_number() {
-        return Ok(Attempt::Ignore);
-    }
-    let Ok(open) = Open::acquire(ptr::null_mut()) else {
-        return Ok(Attempt::Busy);
-    };
-    snapshot(open, sequence, Some(policy))
-}
-
-pub(crate) fn read_history_clip(sequence: u32) -> crate::Result<ClipboardCapture> {
-    match snapshot(Open::acquire(ptr::null_mut())?, sequence, None)? {
-        Attempt::Read(clip) => Ok(*clip),
-        _ => Err("Clipboard changed or unavailable for history".into()),
-    }
-}
-
-fn paste_text() -> io::Result<String> {
-    // SAFETY: The system owns the block. Read at most GlobalSize bytes and
-    // copy the text before unlocking. Never retain an OS pointer.
-    unsafe {
-        let handle = GetClipboardData(CF_UNICODETEXT);
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let len = GlobalSize(handle) / 2;
-        if len == 0 || len > MAX_TEXT_UNITS + 1 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let source = GlobalLock(handle).cast::<u16>();
-        if source.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let units = std::slice::from_raw_parts(source, len);
-        let text = units
-            .iter()
-            .position(|&ch| ch == 0)
-            .and_then(|end| String::from_utf16(&units[..end]).ok());
-        GlobalUnlock(handle);
-        text.ok_or_else(|| io::ErrorKind::InvalidData.into())
-    }
-}
-
-struct Block {
-    format: u32,
-    handle: HGLOBAL,
-}
-
-impl Drop for Block {
-    fn drop(&mut self) {
-        // SAFETY: We own only allocations which haven't been accepted by Windows.
-        unsafe { GlobalFree(self.handle) };
-    }
-}
-
-impl Block {
-    fn new(format: u32, units: &[u16]) -> io::Result<Self> {
-        // SAFETY: u16 slices have no padding and the bytes are only borrowed
-        // for a copy into a separate Windows allocation.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(units.as_ptr().cast(), std::mem::size_of_val(units))
-        };
-        Self::bytes(format, bytes)
-    }
-
-    fn bytes(format: u32, bytes: &[u8]) -> io::Result<Self> {
-        if format == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: Allocate the complete initialized byte span and release
-        // our lock before handing ownership to Windows.
-        unsafe {
-            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let block = Self { format, handle };
-            let dest = GlobalLock(handle).cast::<u8>();
-            if dest.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
-            GlobalUnlock(handle);
-            Ok(block)
-        }
-    }
-}
-
-fn drop_units(paths: &[String]) -> io::Result<Vec<u16>> {
-    if paths.is_empty() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    // DROPFILES contains five little-endian DWORDs, with pFiles in bytes and fWide set.
-    let mut units = vec![20, 0, 0, 0, 0, 0, 0, 0, 1, 0];
-    for path in paths {
-        if path.contains('\0') || path.is_empty() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        units.extend(path.encode_utf16().chain([0]));
-    }
-    units.push(0);
-    Ok(units)
-}
-
-fn blocks(payload: &Payload) -> io::Result<Vec<Block>> {
-    let mut blocks = Vec::new();
-    if payload.private {
-        for (name, flag) in [
-            (w!("ExcludeClipboardContentFromMonitorProcessing"), 1),
-            (w!("CanIncludeInClipboardHistory"), 0),
-            (w!("CanUploadToCloudClipboard"), 0),
-        ] {
-            // SAFETY: These names are static NUL-terminated UTF-16 strings.
-            blocks.push(Block::new(
-                unsafe { RegisterClipboardFormatW(name) },
-                &[flag, 0],
-            )?);
-        }
-    }
-    if !payload.files.is_empty() {
-        blocks.push(Block::new(CF_HDROP, &drop_units(&payload.files)?)?);
-    }
-    if let Some(bitmap) = &payload.image {
-        blocks.push(Block::bytes(registered("PNG")?, &bitmap.png)?);
-        blocks.push(Block::bytes(CF_DIBV5, &bitmap.dib)?);
-    }
-    if payload.has_text() {
-        append_text(&mut blocks, payload)?;
-    }
-    Ok(blocks)
-}
-
-fn append_text(blocks: &mut Vec<Block>, payload: &Payload) -> io::Result<()> {
-    for (name, value) in [(HTML, &payload.html), (RTF, &payload.rtf)] {
-        if !value.is_empty() {
-            if value.contains('\0') {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let mut terminated = Zeroizing::new(value.as_bytes().to_vec());
-            terminated.push(0);
-            blocks.push(Block::bytes(registered(name)?, &terminated)?);
-        }
-    }
-    if payload.text.contains('\0') {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let units = zeroize::Zeroizing::new(payload.text.encode_utf16().chain([0]).collect::<Vec<_>>());
-    blocks.push(Block::new(CF_UNICODETEXT, &units)?);
-    Ok(())
-}
-
-pub(super) fn copy_text(hwnd: HWND, text: &str) -> io::Result<()> {
-    let mut payload = Payload::default();
-    payload.text.push_str(text);
-    copy(hwnd, &payload)
-}
-
-pub(super) fn copy(hwnd: HWND, payload: &Payload) -> io::Result<()> {
-    let data = blocks(payload)?;
-    if payload.is_empty() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let _open = Open::acquire(hwnd)?;
-    // SAFETY: Prepare every allocation before replacing the clipboard. A successful
-    // transfer relinquishes the block. Roll back an incomplete multi-format write.
-    unsafe {
-        if EmptyClipboard() == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for block in data {
-            if SetClipboardData(block.format, block.handle).is_null() {
-                let err = io::Error::last_os_error();
-                EmptyClipboard();
-                return Err(err);
-            }
-            std::mem::forget(block);
-        }
-    }
-    Ok(())
 }
 
 struct ComPtr(*mut c_void);
@@ -1353,10 +789,10 @@ unsafe extern "system" fn drop_target_enter(
         return E_POINTER_HR;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: OLE passes live `this` and borrowed `pdataobj` for the callback duration.
+        // SAFETY: The COM receiver points to the live drop target whose first field is its interface vtable.
         let target = unsafe { &*this.cast::<OleDropTarget>() };
-        // SAFETY: `from_raw_borrowed` borrows `pdataobj` without altering refcounts.
         let effect = if let Some(data) =
+            // SAFETY: OLE keeps the input data object alive for the duration of the drop target callback.
             unsafe { <IDataObject as Interface>::from_raw_borrowed(&pdataobj) }
         {
             handle_target_enter(&target.bridge, data, pt)
@@ -1494,10 +930,10 @@ unsafe extern "system" fn drop_target_drop(
         return E_POINTER_HR;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: OLE passes a live `OleDropTarget` pointer for this callback.
+        // SAFETY: The COM receiver points to the live drop target whose first field is its interface vtable.
         let target = unsafe { &*this.cast::<OleDropTarget>() };
-        // SAFETY: Borrows `pdataobj` synchronously without modifying COM refcounts.
         let effect = if let Some(data) =
+            // SAFETY: OLE keeps the input data object alive for the duration of the drop target callback.
             unsafe { <IDataObject as Interface>::from_raw_borrowed(&pdataobj) }
         {
             handle_target_drop(&target.bridge, data, pt)
@@ -2103,7 +1539,180 @@ impl Drop for OleDropSession {
     }
 }
 
+enum DropOutcome {
+    Redraw(bool),
+    Entries { category: String, ids: Vec<EntryId> },
+    Import(DropDataInput),
+}
+
 impl OleDropSession {
+    fn take_actions(&self) -> Vec<DropAction> {
+        self.bridge.borrow_mut().queue.drain(..).collect()
+    }
+
+    fn apply_action(
+        &mut self,
+        (action, hwnd): (DropAction, HWND),
+        (hover, view): (&mut super::HoverTimer, &mut super::MainView),
+        (now, reduced): (f64, bool),
+    ) -> DropOutcome {
+        match action {
+            DropAction::Enter => {
+                DropOutcome::Redraw(self.enter(hwnd, (hover, view), (now, reduced)))
+            }
+            DropAction::HoverCategory {
+                category,
+                supported,
+                scroll_x,
+            } => Self::hover_category(
+                (hwnd, hover, view),
+                (category.as_deref(), supported, scroll_x),
+                now,
+            ),
+            DropAction::Leave => {
+                view.tray.set_drop_category_hover(None, true, now);
+                view.tray.strip.set_drop_scroll(None, view.tray.width, now);
+                Self::schedule_leave(hwnd);
+                DropOutcome::Redraw(true)
+            }
+            DropAction::DropRejected(cat) => {
+                self.finish_hover(hwnd, (hover, &mut view.tray), now);
+                view.tray
+                    .message(crate::tray::category_reject_reason(&cat), now);
+                DropOutcome::Redraw(true)
+            }
+            DropAction::DropEntries { category, ids } => {
+                self.finish_hover(hwnd, (hover, &mut view.tray), now);
+                DropOutcome::Entries { category, ids }
+            }
+            DropAction::DropData(input) => {
+                self.finish_hover(hwnd, (hover, &mut view.tray), now);
+                DropOutcome::Import(input)
+            }
+        }
+    }
+
+    fn hover_category(
+        (hwnd, hover, view): (HWND, &mut super::HoverTimer, &mut super::MainView),
+        (category, supported, scroll_x): (Option<&str>, bool, Option<f64>),
+        now: f64,
+    ) -> DropOutcome {
+        Self::cancel_leave(hwnd);
+        hover.cancel();
+        view.tray
+            .strip
+            .set_drop_scroll(scroll_x, view.tray.width, now);
+        DropOutcome::Redraw(view.tray.set_drop_category_hover(category, supported, now))
+    }
+
+    fn cancel_leave(hwnd: HWND) {
+        if !hwnd.is_null() {
+            // SAFETY: Cancels timer `DROP_LEAVE_TIMER` owned by this thread's HWND.
+            unsafe { KillTimer(hwnd, DROP_LEAVE_TIMER) };
+        }
+    }
+
+    fn schedule_leave(hwnd: HWND) {
+        if !hwnd.is_null() {
+            // SAFETY: Arms a 150ms screen-geometry debounce timer (`ID = 7`) on this HWND.
+            unsafe { SetTimer(hwnd, DROP_LEAVE_TIMER, DROP_LEAVE_DELAY_MS, None) };
+        }
+    }
+
+    fn complete_leave(
+        &mut self,
+        hwnd: HWND,
+        view: &mut super::MainView,
+        (cursor_inside, now): (bool, f64),
+    ) -> bool {
+        Self::cancel_leave(hwnd);
+        if cursor_inside {
+            return false;
+        }
+        self.drag_active = false;
+        view.tray
+            .drops
+            .feedback
+            .set_hover(false, now, view.tray.motion_mode);
+        view.tray.set_drop_category_hover(None, true, now);
+        view.tray.strip.set_drop_scroll(None, view.tray.width, now);
+        let collapse = std::mem::take(&mut self.auto_expanded);
+        if collapse && view.target() != NotchView::Compact {
+            view.navigate(NotchView::Compact, now);
+        }
+        true
+    }
+
+    fn enter(
+        &mut self,
+        hwnd: HWND,
+        (hover, view): (&mut super::HoverTimer, &mut super::MainView),
+        (now, reduced): (f64, bool),
+    ) -> bool {
+        Self::cancel_leave(hwnd);
+        hover.cancel();
+        self.drag_active = true;
+        self.auto_expanded |= view.target() == NotchView::Compact;
+        view.tray.set_motion_mode(reduced);
+        view.tray
+            .drops
+            .feedback
+            .set_hover(true, now, view.tray.motion_mode);
+        if view.target() != NotchView::Secondary {
+            view.navigate(NotchView::Secondary, now);
+        }
+        true
+    }
+
+    fn finish_hover(
+        &mut self,
+        hwnd: HWND,
+        (hover, tray): (&mut super::HoverTimer, &mut Tray),
+        now: f64,
+    ) {
+        Self::cancel_leave(hwnd);
+        hover.cancel();
+        self.drag_active = false;
+        self.auto_expanded = false;
+        tray.drops.feedback.set_hover(false, now, tray.motion_mode);
+        tray.set_drop_category_hover(None, true, now);
+        tray.strip.set_drop_scroll(None, tray.width, now);
+    }
+
+    fn sync_bridge(
+        &self,
+        hwnd: HWND,
+        (view, surface): (&mut super::MainView, &super::Surface),
+        (active, now): (bool, f64),
+    ) {
+        let mut state = self.bridge.borrow_mut();
+        if !active && !state.tray_active && state.category_pills.is_empty() {
+            return;
+        }
+        let width = view.frame(now).width;
+        let needs_pills = active
+            && (self.drag_active
+                || !state.tray_active
+                || state.category_pills.is_empty()
+                || !view.tray.cards.running());
+        state.hwnd = hwnd;
+        state.geom = BridgeGeom {
+            scale: surface.scale,
+            notch_width: width,
+            island: view.island,
+        };
+        state.tray_active = active;
+        if !active {
+            state.category_pills.clear();
+        } else if needs_pills {
+            state.category_pills = surface
+                .renderer
+                .tray
+                .as_ref()
+                .map_or_else(Vec::new, crate::tray_view::TrayView::category_pills);
+        }
+    }
+
     fn register(&mut self, hwnd: HWND) {
         if self.target.is_some() || hwnd.is_null() {
             return;
@@ -2132,10 +1741,7 @@ impl OleDropSession {
     }
 
     fn revoke(&mut self) {
-        if !self.hwnd.is_null() {
-            // SAFETY: Stops any pending 150ms drag-leave debounce timer on the owning HWND.
-            unsafe { KillTimer(self.hwnd, DROP_LEAVE_TIMER) };
-        }
+        Self::cancel_leave(self.hwnd);
         if self.target.take().is_some() && !self.hwnd.is_null() {
             // SAFETY: Balances `RegisterDragDrop` before `OleUninitialize` or HWND destruction.
             unsafe { RevokeDragDrop(self.hwnd) };
@@ -2164,20 +1770,18 @@ struct PendingCardDrag {
 pub(super) struct Session {
     pub(super) active: bool,
     pub(super) history_settings: HistorySettings,
-    pub(super) shortcut: crate::tray_hotkey::Registration,
-    focused: bool,
+    keyboard: TrayKeyboard,
     history: Option<History>,
     icons: Option<crate::tray_image::IconWorker>,
     listener: Option<i64>,
     monitor: Monitor,
     exported: Option<Payload>,
-    high: Option<u16>,
     ole_drop: OleDropSession,
     card_drag_start: Option<(EntryId, (f64, f64))>,
     pending_drag: Option<PendingCardDrag>,
     cat_strip_drag: Option<(f64, f64)>,
     text_drag: u8,
-    pending_import: u8,
+    pending_import: bool,
 }
 
 impl Drop for Session {
@@ -2188,6 +1792,454 @@ impl Drop for Session {
 }
 
 impl Session {
+    fn should_abort_drag(&self, tray: &Tray, pending: &PendingCardDrag, held: bool) -> bool {
+        !held
+            || !self.keyboard.focused
+            || !matches!(tray.overlay, Overlay::None)
+            || tray
+                .selection
+                .drag_entries(&tray.data.page.cards, pending.fallback)
+                != pending.entries
+            || (tray.selection.has_personal(&tray.data.page.cards) && !tray.data.unlocked)
+    }
+
+    fn step_cat_strip_drag(
+        &mut self,
+        tray: &mut Tray,
+        (pressed, x): (bool, f64),
+        (now, width): (f64, f64),
+    ) -> bool {
+        let Some((start_x, start_off)) = self.cat_strip_drag else {
+            return false;
+        };
+        let reduced = tray.reduced_motion();
+        if !pressed {
+            self.cat_strip_drag = None;
+            tray.strip.scroll.release_overscroll(now, reduced);
+            return true;
+        }
+        let limit = (width - tray.width + 40.0).max(0.0);
+        let raw = start_off - (x - start_x);
+        let clamped = raw.clamp(0.0, limit);
+        tray.strip.scroll.offset = clamped;
+        tray.strip.scroll.set_overscroll(clamped - raw, reduced);
+        // SAFETY: Sets the horizontal resize cursor while dragging the category strip.
+        unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE)) };
+        true
+    }
+
+    fn import_files(
+        &mut self,
+        (hwnd, tray): (HWND, &mut Tray),
+        capture: Option<ClipboardCapture>,
+        now: f64,
+    ) {
+        if let Some(command) = capture.and_then(|c| tray.import(c)) {
+            self.submit((hwnd, tray), command, now);
+        } else {
+            tray.message("clipboard.saveError", now);
+        }
+    }
+
+    fn sync_images(&mut self, (hwnd, tray): (HWND, &mut Tray), scale: f64, probe: bool) {
+        if let Some(worker) = &self.history {
+            tray.sync_thumbnails(scale, &worker.thumbnails);
+        }
+        if !probe && let Some(icons) = self.icon_worker(hwnd) {
+            tray.sync_icons(&icons.jobs);
+        }
+    }
+
+    fn cancel_drag_for_escape(&mut self, tray: &mut Tray, now: f64) -> bool {
+        let had_drag = has_active_tray_drag(self, tray);
+        self.card_drag_start = None;
+        self.pending_drag = None;
+        if self.cat_strip_drag.take().is_some() {
+            let reduced = tray.reduced_motion();
+            tray.strip.scroll.release_overscroll(now, reduced);
+        }
+        self.text_drag = 0;
+        had_drag
+    }
+
+    fn begin_pointer_press(&mut self) {
+        self.keyboard.focused = true;
+        self.card_drag_start = None;
+        self.pending_drag = None;
+        self.cat_strip_drag = None;
+        self.text_drag = 0;
+    }
+
+    fn release_tray_capture(hwnd: HWND) {
+        if !hwnd.is_null() {
+            // SAFETY: Release capture only when owned by this window on its UI thread.
+            unsafe {
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+            }
+        }
+    }
+
+    fn start_card_drag(&mut self, (hwnd, tray): (HWND, &mut Tray), fallback_id: EntryId, now: f64) {
+        tray.selection.clear_held();
+        tray.card_input().end_press(now);
+        if tray.selection.has_personal(&tray.data.page.cards) && !tray.data.unlocked {
+            Self::release_tray_capture(hwnd);
+            return;
+        }
+        let entries = tray
+            .selection
+            .drag_entries(&tray.data.page.cards, fallback_id);
+        let ids = entries.iter().map(|(id, _)| *id).collect();
+        let Some(reply) = self
+            .history
+            .as_ref()
+            .and_then(|worker| worker.export_selection(ids))
+        else {
+            Self::release_tray_capture(hwnd);
+            tray.message("clipboard.error", now);
+            return;
+        };
+        self.pending_drag = Some(PendingCardDrag {
+            fallback: fallback_id,
+            entries,
+            reply,
+        });
+    }
+
+    fn tick(
+        &mut self,
+        (hwnd, tray): (HWND, &mut Tray),
+        (slots, width): (&[CategorySlotGeom], f64),
+        now: f64,
+    ) -> bool {
+        let mut changed = false;
+        if !slots.is_empty() {
+            changed |=
+                tray.strip
+                    .step_reorder_scroll(slots, (tray.width, width), (now, tray.motion_mode));
+        }
+        changed |= tray.step(now, width);
+        changed |= tray.masks.values().any(|mask| mask.due(now));
+        changed |= tray.poll_thumbnails_at(now);
+        tray.sync_viewport_cards(now);
+        if self.expired() {
+            tray.history_changed();
+        }
+        if tray.should_load_more() {
+            self.submit((hwnd, tray), Command::LoadMore, now);
+            return true;
+        }
+        if tray.search_ready() {
+            self.submit((hwnd, tray), Command::Refresh, now);
+            return true;
+        }
+        changed
+    }
+
+    fn ack_wake(&self) {
+        if let Some(icons) = &self.icons {
+            icons.ack_wake();
+        }
+        if let Some(history) = &self.history {
+            history.ack_wake();
+        }
+    }
+
+    fn dispatch_command(
+        &mut self,
+        (hwnd, tray): (HWND, &mut Tray),
+        command: Option<Command>,
+        now: f64,
+    ) -> bool {
+        let query_edit = matches!(command, Some(Command::Refresh));
+        if let Some(cmd) = tray.sync.defer_search(command) {
+            self.submit((hwnd, tray), cmd, now);
+        }
+        tray.sync_overlay_motion(now);
+        query_edit
+    }
+
+    fn begin_card_or_lasso_press(
+        &mut self,
+        tray: &mut Tray,
+        (double_click, hit): (bool, &Hit),
+        ((point, mods), now): (((f64, f64), Modifiers), f64),
+    ) {
+        if !matches!(tray.overlay, Overlay::None) {
+            return;
+        }
+        let was_selected = matches!(hit, Hit::Card(id) if tray.selection.contains(id));
+        if let Hit::Card(id) = hit
+            && was_selected
+            && !mods.control
+            && !mods.shift
+        {
+            self.card_drag_start = Some((*id, point));
+            return;
+        }
+        let start_lasso =
+            matches!(hit, Hit::Card(_)) || (*hit == Hit::Background && point.1 >= 76.0);
+        if start_lasso && !double_click {
+            tray.card_input().begin_lasso(point, mods, now);
+        }
+    }
+
+    fn drop_data(
+        &mut self,
+        (hwnd, tray): (HWND, &mut Tray),
+        (input, allow_network): (DropDataInput, bool),
+        now: f64,
+    ) -> bool {
+        if input.too_many_files {
+            tray.message("clipboard.tooManyFiles", now);
+            return true;
+        }
+        let target = input
+            .category
+            .unwrap_or_else(|| tray.strip.category.clone());
+        if !eval_drop_category_payload(&target, &input.payload.eval_input()) {
+            let reason = crate::tray::category_reject_reason(&target);
+            tray.message(reason, now);
+            return true;
+        }
+        if target == "Personal" && !tray.data.unlocked {
+            if let Some(cmd) = tray.queue_personal_drop(PersonalDrop::Payload(input.payload), now) {
+                self.submit((hwnd, tray), cmd, now);
+            }
+            return true;
+        }
+        let category = (target != "All").then_some(target);
+        if let Some(cat) = &category {
+            tray.select_category_direct(cat);
+        }
+        let command = Command::ImportDrop {
+            payload: input.payload,
+            category,
+            allow_network,
+        };
+        self.submit((hwnd, tray), command, now);
+        true
+    }
+
+    fn drop_entries(
+        &mut self,
+        (hwnd, tray): (HWND, &mut Tray),
+        (category, ids): (String, Vec<EntryId>),
+        now: f64,
+    ) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        if category == "Personal" && !tray.data.unlocked {
+            if let Some(cmd) = tray.queue_personal_drop(PersonalDrop::Items(&ids, &[]), now) {
+                self.submit((hwnd, tray), cmd, now);
+            }
+            return true;
+        }
+        tray.select_category_direct(&category);
+        self.submit((hwnd, tray), Command::AssignCategory { ids, category }, now);
+        true
+    }
+
+    fn set_active(&mut self, hwnd: HWND, active: bool) {
+        self.active = active;
+        self.keyboard.reset(active);
+        self.card_drag_start = None;
+        self.pending_drag = None;
+        if !self.ole_drop.registered() {
+            accept_files(hwnd, active);
+        }
+    }
+
+    fn post_receive_tray(
+        &mut self,
+        (hwnd, tray): (HWND, &mut Tray),
+        (changed, now): (bool, f64),
+        (category_width, allow_network): (f64, bool),
+    ) -> bool {
+        if self.pending_import && !tray.sync.pending() {
+            self.pending_import = false;
+            tray.fx
+                .chrome
+                .set_import_progress(None, now, tray.motion_mode);
+        }
+        if !self.active && changed {
+            let _ = tray.strip_private_cache();
+        }
+        let mut extra = tray.fx.scroll_categories_end(
+            &mut tray.strip.scroll,
+            (category_width, tray.width),
+            (now, tray.motion_mode),
+        );
+        if let Some(cmd) = tray.take_pending_move_personal() {
+            self.submit((hwnd, tray), cmd, now);
+            extra = true;
+        }
+        if tray
+            .drops
+            .ready_to_flush(&tray.strip.category, tray.data.unlocked)
+        {
+            for cmd in tray.take_personal_drop_flush(now, allow_network) {
+                self.submit((hwnd, tray), cmd, now);
+            }
+            extra = true;
+        }
+        extra
+    }
+
+    fn tray_menu_keydown(
+        &mut self,
+        (hwnd, tray): (HWND, &mut Tray),
+        vk: usize,
+        now: f64,
+    ) -> Option<bool> {
+        let nav = match vk {
+            x if x == usize::from(VK_UP) => MenuNavKey::Up,
+            x if x == usize::from(VK_DOWN) => MenuNavKey::Down,
+            x if x == usize::from(VK_LEFT) => MenuNavKey::Left,
+            x if x == usize::from(VK_RIGHT) => MenuNavKey::Right,
+            x if x == usize::from(VK_RETURN) => MenuNavKey::Enter,
+            _ => return None,
+        };
+        if let Some(cmd) = tray.menu_key(nav, now) {
+            self.submit((hwnd, tray), cmd, now);
+        }
+        Some(true)
+    }
+
+    fn poll_expired_history(&mut self, hwnd: HWND, tray: &mut Tray, now: f64) -> bool {
+        if !self.expired() {
+            return false;
+        }
+        tray.history_changed();
+        if tray.search_ready() {
+            self.submit((hwnd, tray), Command::Refresh, now);
+        }
+        true
+    }
+
+    pub(super) fn tray_waiting(&self, tray: &Tray) -> bool {
+        self.active
+            && (tray.sync.pending()
+                || tray.thumbs.loading()
+                || tray.icons.loading()
+                || tray.dialogs.status.is_some_and(|(_, end)| end.is_finite()))
+    }
+
+    fn drain_history_events(&mut self, tray: &mut Tray, now: f64) -> bool {
+        let Some(history) = &self.history else {
+            return false;
+        };
+        let mut updates = Vec::new();
+        history.drain_captures(&mut updates);
+        if updates.is_empty() {
+            return false;
+        }
+        let history_dirty = Self::apply_history_events(tray, updates, now);
+        if !self.active {
+            return false;
+        }
+        if history_dirty {
+            tray.history_changed();
+        }
+        true
+    }
+
+    fn apply_history_events(tray: &mut Tray, updates: Vec<Feedback>, now: f64) -> bool {
+        let mut history_dirty = false;
+        for event in updates {
+            match event {
+                Feedback::None => history_dirty = true,
+                Feedback::PartialImport(saved, failed) => {
+                    history_dirty = true;
+                    tray.dialogs
+                        .partial_import((saved, failed), now, tray.motion_mode);
+                }
+                Feedback::Message(key) => tray.message(key, now),
+                Feedback::Approval(item) => tray.enqueue_approval(item, now),
+                Feedback::Copy(_)
+                | Feedback::Reveal(..)
+                | Feedback::DropImported
+                | Feedback::Details(..)
+                | Feedback::UnlockFailed(_)
+                | Feedback::LabelCreated(_)
+                | Feedback::LabelInvalid(_)
+                | Feedback::PageAppended(_) => {}
+            }
+        }
+        history_dirty
+    }
+
+    fn prewarm(&mut self, hwnd: HWND, tray: &mut Tray, probe: bool) {
+        if probe || self.history.is_some() {
+            return;
+        }
+        let Ok(worker) = self.worker(hwnd) else {
+            return;
+        };
+        let request = tray.request(Command::Refresh);
+        if !worker.send(request) {
+            tray.sync.finish();
+        }
+    }
+
+    fn submit(&mut self, (hwnd, tray): (HWND, &mut Tray), command: Command, now: f64) {
+        if tray.sync.defer_while_pending(self.active, &command) {
+            return;
+        }
+        if matches!(command, Command::Import(..) | Command::ImportDrop { .. }) {
+            self.pending_import = true;
+            tray.fx
+                .chrome
+                .set_import_progress(Some(0.45), now, tray.motion_mode);
+        }
+        let worker = match self.worker(hwnd) {
+            Ok(worker) => worker,
+            Err(error) => {
+                crate::media::report(format_args!("Starting tray: {error}"));
+                tray.message("clipboard.error", now);
+                return;
+            }
+        };
+        let request = tray.request(command);
+        if !worker.send(request) {
+            tray.sync.finish();
+            self.pending_import = false;
+            tray.fx
+                .chrome
+                .set_import_progress(None, now, tray.motion_mode);
+            tray.message("clipboard.error", now);
+        }
+    }
+
+    fn receive_tray(&mut self, hwnd: HWND, tray: &mut Tray, now: f64) -> (bool, bool) {
+        let mut changed = false;
+        let mut copied_ok = false;
+        if let Some(worker) = &self.history {
+            for reply in worker.receive() {
+                changed = true;
+                if let Some(mut value) = tray.receive(reply, now)
+                    && self.keyboard.focused
+                {
+                    let key = if copy(hwnd, &value).is_ok() {
+                        value.text = zeroize::Zeroizing::default();
+                        self.exported = (!value.files.is_empty()).then_some(value);
+                        let ids = tray.sync.take_pending_copy_ids();
+                        tray.mark_copied(&ids, now);
+                        copied_ok = true;
+                        "clipboard.copied"
+                    } else {
+                        "clipboard.error"
+                    };
+                    tray.message(key, now);
+                }
+            }
+        }
+        (changed, copied_ok)
+    }
+
     fn stop_listening(&mut self) {
         if let Some(hwnd) = self.listener.take() {
             let _ = platform::remove_clipboard_format_listener(hwnd);
@@ -2195,10 +2247,7 @@ impl Session {
     }
 
     pub(super) fn configure(&mut self, hwnd: HWND, data: &super::NotchSettings, probe: bool) {
-        self.shortcut
-            .configure((!probe).then_some(hwnd as i64), &data.clipboard_hotkey);
         self.monitor.configure(data);
-        // WPF listens for compact feedback independently of history filters.
         if probe {
             self.stop_listening();
         } else if self.listener.is_none() {
@@ -2267,654 +2316,26 @@ impl Session {
     fn expired(&self) -> bool {
         self.history.as_ref().is_some_and(History::expired)
     }
-
-    fn decode(&mut self, value: usize) -> Option<char> {
-        decode_character(&mut self.high, value)
-    }
 }
 
-pub(super) fn decode_character(pending: &mut Option<u16>, value: usize) -> Option<char> {
-    let unit = u16::try_from(value).ok()?;
-    if (0xd800..=0xdbff).contains(&unit) {
-        *pending = Some(unit);
-        return None;
-    }
-    let high = pending.take();
-    if (0xdc00..=0xdfff).contains(&unit) {
-        return char::decode_utf16([high?, unit]).next()?.ok();
-    }
-    char::from_u32(u32::from(unit))
+struct TrayDrag<'a> {
+    hwnd: HWND,
+    clipboard: &'a mut Session,
+    tray: &'a mut Tray,
+    surface: &'a mut super::Surface,
+    double_click: bool,
 }
 
-impl Preview {
-    pub(super) fn clipboard_shortcut(
-        &mut self,
-        msg: &MSG,
-        now: f64,
-        ms: i64,
-    ) -> crate::Result<bool> {
-        if self.panels.spotlight_owns_notch
-            || !self.clipboard.shortcut.matches(msg.wParam, msg.lParam)
-            || !self.view.toggle_clipboard(now)
-        {
-            return Ok(false);
-        }
-        self.hover_due = None;
-        self.dismiss_status_menus(now);
-        self.check_visibility(ms)?;
-        Ok(true)
-    }
-
-    pub(super) fn register_ole_drop(&mut self) {
-        if self.probe {
-            return;
-        }
-        self.clipboard.ole_drop.register(self.hwnd);
-        self.sync_drop_bridge(0.0);
-        self.prewarm_clipboard();
-    }
-
-    fn prewarm_clipboard(&mut self) {
-        if self.probe || self.clipboard.history.is_some() {
-            return;
-        }
-        let Ok(worker) = self.clipboard.worker(self.hwnd) else {
-            return;
-        };
-        let request = self.view.tray.request(Command::Refresh);
-        if !worker.send(request) {
-            self.view.tray.pending = false;
-        }
-    }
-
-    pub(super) fn revoke_ole_drop(&mut self) {
-        self.clipboard.ole_drop.revoke();
-    }
-
-    pub(super) fn handle_drop_timer(&mut self, msg_id: usize, now: f64) -> bool {
-        if msg_id != DROP_LEAVE_TIMER || self.view.running() {
-            return false;
-        }
-        self.complete_drop_leave(!super::outside_shell(), now)
-    }
-
-    fn cancel_drop_leave_timer(&self) {
-        if !self.hwnd.is_null() {
-            // SAFETY: Cancels timer `DROP_LEAVE_TIMER` owned by this thread's HWND.
-            unsafe { KillTimer(self.hwnd, DROP_LEAVE_TIMER) };
-        }
-    }
-
-    fn schedule_drop_leave_timer(&self) {
-        if !self.hwnd.is_null() {
-            // SAFETY: Arms a 150ms screen-geometry debounce timer (`ID = 7`) on this HWND.
-            unsafe { SetTimer(self.hwnd, DROP_LEAVE_TIMER, DROP_LEAVE_DELAY_MS, None) };
-        }
-    }
-
-    fn complete_drop_leave(&mut self, cursor_inside: bool, now: f64) -> bool {
-        self.cancel_drop_leave_timer();
-        if cursor_inside {
-            return false;
-        }
-        self.clipboard.ole_drop.drag_active = false;
-        self.view.tray.set_drop_hover(false, now);
-        self.view.tray.set_drop_category_hover(None, true, now);
-        self.view.tray.set_drop_category_scroll(None, now);
-        let collapse = std::mem::take(&mut self.clipboard.ole_drop.auto_expanded);
-        if collapse && self.view.target() != NotchView::Compact {
-            self.view.navigate(NotchView::Compact, now);
-        }
-        true
-    }
-
-    fn sync_drop_bridge(&mut self, now: f64) {
-        let mut state = self.clipboard.ole_drop.bridge.borrow_mut();
-        if !self.clipboard.active && !state.tray_active && state.category_pills.is_empty() {
-            return;
-        }
-        let width = self.view.frame(now).width;
-        let needs_pills = self.clipboard.active
-            && (self.clipboard.ole_drop.drag_active
-                || !state.tray_active
-                || state.category_pills.is_empty()
-                || !self.view.tray.cards_scrolling());
-        state.hwnd = self.hwnd;
-        state.geom = BridgeGeom {
-            scale: self.surface.scale,
-            notch_width: width,
-            island: self.view.island,
-        };
-        state.tray_active = self.clipboard.active;
-        if !self.clipboard.active {
-            state.category_pills.clear();
-        } else if needs_pills {
-            state.category_pills = self
-                .surface
-                .renderer
-                .tray
-                .as_ref()
-                .map_or_else(Vec::new, crate::tray_view::TrayView::category_pills);
-        }
-    }
-
-    fn allow_network_artwork(&self) -> bool {
-        let s = &self.view.settings;
-        !s.enable_local_only_mode && s.enable_online_artwork_lookup
-    }
-
-    fn drain_drop_actions(&mut self, now: f64) -> bool {
-        let actions: Vec<DropAction> = self
-            .clipboard
-            .ole_drop
-            .bridge
-            .borrow_mut()
-            .queue
-            .drain(..)
-            .collect();
-        let mut changed = false;
-        for action in actions {
-            changed |= self.apply_drop_action(action, now);
-        }
-        changed
-    }
-
-    fn apply_drop_action(&mut self, action: DropAction, now: f64) -> bool {
-        match action {
-            DropAction::Enter => self.on_drop_enter(now),
-            DropAction::HoverCategory {
-                category,
-                supported,
-                scroll_x,
-            } => {
-                self.cancel_drop_leave_timer();
-                self.hover_due = None;
-                self.view.tray.set_drop_category_scroll(scroll_x, now);
-                self.view
-                    .tray
-                    .set_drop_category_hover(category.as_deref(), supported, now)
-            }
-            DropAction::Leave => {
-                self.view.tray.set_drop_category_hover(None, true, now);
-                self.view.tray.set_drop_category_scroll(None, now);
-                self.schedule_drop_leave_timer();
-                true
-            }
-            DropAction::DropRejected(cat) => {
-                self.finish_drop_hover(now);
-                self.view
-                    .tray
-                    .message(crate::tray::category_reject_reason(&cat), now);
-                true
-            }
-            DropAction::DropEntries { category, ids } => self.on_drop_entries(category, ids, now),
-            DropAction::DropData(input) => self.on_drop_data(input, now),
-        }
-    }
-
-    fn on_drop_enter(&mut self, now: f64) -> bool {
-        self.cancel_drop_leave_timer();
-        self.hover_due = None;
-        self.clipboard.ole_drop.drag_active = true;
-        self.clipboard.ole_drop.auto_expanded |= self.view.target() == NotchView::Compact;
-        self.view.tray.set_motion_mode(self.reduced_motion);
-        self.view.tray.set_drop_hover(true, now);
-        if self.view.target() != NotchView::Secondary {
-            self.view.navigate(NotchView::Secondary, now);
-        }
-        true
-    }
-
-    fn finish_drop_hover(&mut self, now: f64) {
-        self.cancel_drop_leave_timer();
-        self.hover_due = None;
-        self.clipboard.ole_drop.drag_active = false;
-        self.clipboard.ole_drop.auto_expanded = false;
-        self.view.tray.set_drop_hover(false, now);
-        self.view.tray.set_drop_category_hover(None, true, now);
-        self.view.tray.set_drop_category_scroll(None, now);
-    }
-
-    fn on_drop_entries(&mut self, category: String, ids: Vec<EntryId>, now: f64) -> bool {
-        self.finish_drop_hover(now);
-        if ids.is_empty() {
-            return true;
-        }
-        if category == "Personal" && !self.view.tray.data.unlocked {
-            if let Some(cmd) = self.view.tray.queue_personal_entries(&ids, &[], now) {
-                self.submit(cmd, now);
-            }
-            return true;
-        }
-        self.view.tray.select_category_direct(&category);
-        self.submit(Command::AssignCategory { ids, category }, now);
-        true
-    }
-
-    fn queue_locked_personal_drop(&mut self, payload: DropPayload, now: f64) {
-        let cmd = if payload.file_paths.is_empty() {
-            self.view.tray.queue_personal_payload(payload, now)
-        } else {
-            self.view
-                .tray
-                .queue_personal_entries(&[], &payload.file_paths, now)
-        };
-        if let Some(cmd) = cmd {
-            self.submit(cmd, now);
-        }
-    }
-
-    fn on_drop_data(&mut self, input: DropDataInput, now: f64) -> bool {
-        self.finish_drop_hover(now);
-        if self.view.target() != NotchView::Secondary {
-            self.view.navigate(NotchView::Secondary, now);
-            let _ = self.sync_tray(now);
-        }
-        if input.too_many_files {
-            self.view.tray.message("clipboard.tooManyFiles", now);
-            return true;
-        }
-        let target = input
-            .category
-            .unwrap_or_else(|| self.view.tray.category.clone());
-        if !eval_drop_category_payload(&target, &input.payload.eval_input()) {
-            let reason = crate::tray::category_reject_reason(&target);
-            self.view.tray.message(reason, now);
-            return true;
-        }
-        if target == "Personal" && !self.view.tray.data.unlocked {
-            self.queue_locked_personal_drop(*input.payload, now);
-            return true;
-        }
-        let category = (target != "All").then_some(target);
-        if let Some(cat) = &category {
-            self.view.tray.select_category_direct(cat);
-        }
-        let allow_network = self.allow_network_artwork();
-        let command = Command::ImportDrop {
-            payload: input.payload,
-            category,
-            allow_network,
-        };
-        self.submit(command, now);
-        true
-    }
-
-    pub(super) fn try_tray_escape(&mut self, now: f64) -> bool {
-        if !self.clipboard.active {
-            return false;
-        }
-        let had_drag = has_active_tray_drag(&self.clipboard, &self.view.tray);
-        self.clipboard.card_drag_start = None;
-        self.clipboard.pending_drag = None;
-        if self.clipboard.cat_strip_drag.take().is_some() {
-            let reduced = self.view.tray.reduced_motion();
-            self.view.tray.categories.release_overscroll(now, reduced);
-        }
-        self.clipboard.text_drag = 0;
-        let slots = self.category_slots();
-        match step_tray_escape(&mut self.view.tray, &slots, now) {
-            EscapeOutcome::Handled(cmd) => {
-                if had_drag {
-                    self.finish_aborted_drag(now);
-                }
-                if let Some(command) = cmd {
-                    self.submit(command, now);
-                }
-                self.play_tray_cue(InteractionCue::Click);
-                true
-            }
-            EscapeOutcome::FallThrough if had_drag => {
-                self.finish_aborted_drag(now);
-                true
-            }
-            EscapeOutcome::FallThrough => false,
-        }
-    }
-
-    fn play_tray_cue(&self, cue: InteractionCue) {
-        if !self.probe {
-            crate::sounds::play(&self.view.settings, cue);
-        }
-    }
-
-    fn sync_tray_chrome_state(&mut self, now: f64) {
-        if let Some(panel) = self.surface.renderer.tray.as_ref() {
-            if !panel.category_slots.is_empty() {
-                self.view
-                    .tray
-                    .sync_category_pill(&panel.category_slots, now);
-            }
-            self.view
-                .tray
-                .set_search_edge_fades(panel.search_edge_mask, now);
-        } else {
-            self.view.tray.set_search_edge_fades(0, now);
-        }
-    }
-
-    fn poll_expired_history(&mut self, now: f64) -> bool {
-        if !self.clipboard.expired() {
-            return false;
-        }
-        self.view.tray.history_changed();
-        if self.view.tray.search_ready() {
-            self.submit(Command::Refresh, now);
-        }
-        true
-    }
-
-    pub(super) fn refresh_clipboard(&mut self, now: f64) -> bool {
-        let mut changed = self.drain_drop_actions(now);
-        if let Some(icons) = &self.clipboard.icons {
-            icons.ack_wake();
-        }
-        if let Some(history) = &self.clipboard.history {
-            history.ack_wake();
-        }
-        let received = self.receive_tray(now);
-        if self.clipboard.active {
-            changed |= received;
-            changed |= self.poll_card_drag(now);
-            changed |= self.view.tray.poll_icons(now);
-            changed |= self.view.tray.poll_thumbnails_at(now);
-            changed |= self.poll_expired_history(now);
-        }
-        changed |= self.drain_history_events(now);
-        changed
-    }
-
-    fn drain_history_events(&mut self, now: f64) -> bool {
-        let Some(history) = &self.clipboard.history else {
-            return false;
-        };
-        let mut updates = Vec::new();
-        history.drain_captures(&mut updates);
-        if updates.is_empty() {
-            return false;
-        }
-        let mut history_dirty = false;
-        for event in updates {
-            match event {
-                Feedback::None => history_dirty = true,
-                Feedback::PartialImport(saved, failed) => {
-                    history_dirty = true;
-                    self.view.tray.partial_import(saved, failed, now);
-                }
-                Feedback::Message(key) => self.view.tray.message(key, now),
-                Feedback::Approval(item) => self.view.tray.enqueue_approval(item, now),
-                Feedback::Copy(_)
-                | Feedback::Reveal(..)
-                | Feedback::DropImported
-                | Feedback::Details(..)
-                | Feedback::UnlockFailed(_)
-                | Feedback::LabelCreated(_)
-                | Feedback::LabelInvalid(_)
-                | Feedback::PageAppended(_) => {}
-            }
-        }
-        if !self.clipboard.active {
-            return false;
-        }
-        if history_dirty {
-            self.view.tray.history_changed();
-        }
-        true
-    }
-
-    pub(super) fn editing(&self) -> bool {
-        self.view.timer.input().is_some()
-            || self.clipboard.focused
-            || self.panels.keyboard_focus.is_some()
-    }
-
-    pub(super) fn tray_waiting(&self) -> bool {
-        self.clipboard.active
-            && (self.view.tray.pending
-                || self.view.tray.loading_thumbnails()
-                || self.view.tray.loading_icons()
-                || self
-                    .view
-                    .tray
-                    .status
-                    .is_some_and(|(_, end)| end.is_finite()))
-    }
-
-    fn release_tray_capture(&self) {
-        if !self.hwnd.is_null() {
-            // SAFETY: Release capture only when owned by this window on its UI thread.
-            unsafe {
-                if GetCapture() == self.hwnd {
-                    ReleaseCapture();
-                }
-            }
-        }
-    }
-
+impl TrayDrag<'_> {
     fn finish_aborted_drag(&mut self, now: f64) {
-        self.view.tray.end_press(now);
-        self.release_tray_capture();
+        self.tray.card_input().end_press(now);
+        Session::release_tray_capture(self.hwnd);
     }
 
     fn cancel_active_tray_drags(&mut self, now: f64) {
-        let slots = self.category_slots();
-        clear_session_drags(&mut self.clipboard, &mut self.view.tray, &slots, now);
-        self.release_tray_capture();
-    }
-
-    fn on_tray_active_changed(&mut self, active: bool, now: f64) {
-        self.clipboard.active = active;
-        self.clipboard.focused = active;
-        self.clipboard.high = None;
-        self.clipboard.card_drag_start = None;
-        self.clipboard.pending_drag = None;
-        if !self.clipboard.ole_drop.registered() {
-            accept_files(self.hwnd, active);
-        }
-        if active {
-            self.view.prepare_tray();
-            if self.clipboard.ole_drop.drag_active {
-                self.view.tray.set_drop_hover(true, now);
-            }
-            self.submit(Command::Refresh, now);
-        } else {
-            self.cancel_drop_leave_timer();
-            self.cancel_active_tray_drags(now);
-            self.view.tray.set_hover(&Hit::Background, now);
-            self.close_private(now);
-            self.view.tray.clear_closing_menu();
-        }
-    }
-
-    pub(super) fn sync_tray(&mut self, now: f64) -> crate::Result<()> {
-        let active = self.view.target() == NotchView::Secondary;
-        self.view.tray.set_motion_mode(self.reduced_motion);
-        if self.clipboard.active != active {
-            self.on_tray_active_changed(active, now);
-        }
-        if active {
-            self.view.tray.show_approval_at(now);
-            self.view.tray.sync_viewport_cards(now);
-            self.sync_tray_chrome_state(now);
-            let is_battery_saver = self
-                .view
-                .battery
-                .reading()
-                .is_some_and(|b| b.is_battery_saver);
-            self.view
-                .tray
-                .sync_masks(now, self.reduced_motion || is_battery_saver)?;
-            if let Some(worker) = &self.clipboard.history {
-                self.view
-                    .tray
-                    .sync_thumbnails(self.surface.scale, &worker.thumbnails);
-            }
-            if !self.probe
-                && let Some(icons) = self.clipboard.icon_worker(self.hwnd)
-            {
-                self.view.tray.sync_icons(&icons.jobs);
-            }
-        }
-        self.sync_drop_bridge(now);
-        Ok(())
-    }
-
-    fn close_private(&mut self, now: f64) {
-        let needs_lock = self.view.tray.strip_private_cache();
-        let tray = &mut self.view.tray;
-        tray.dismiss_overlay_animated(now);
-        tray.search = false;
-        tray.end_press(now);
-        tray.release(&Hit::Background);
-        if needs_lock {
-            self.surface.renderer.tray = None;
-            self.submit(Command::Lock, now);
-        }
-    }
-
-    fn submit(&mut self, command: Command, now: f64) {
-        if self.view.tray.pending && self.clipboard.active && matches!(command, Command::Refresh) {
-            self.view.tray.defer_search(Some(command));
-            return;
-        }
-        if matches!(command, Command::Import(..) | Command::ImportDrop { .. }) {
-            self.clipboard.pending_import = 1;
-            self.view.tray.set_import_progress(Some(0.45), now);
-        }
-        let worker = match self.clipboard.worker(self.hwnd) {
-            Ok(worker) => worker,
-            Err(error) => {
-                crate::media::report(format_args!("Starting tray: {error}"));
-                self.view.tray.message("clipboard.error", now);
-                return;
-            }
-        };
-        let request = self.view.tray.request(command);
-        if !worker.send(request) {
-            self.view.tray.pending = false;
-            self.clipboard.pending_import = 0;
-            self.view.tray.set_import_progress(None, now);
-            self.view.tray.message("clipboard.error", now);
-        }
-    }
-
-    fn receive_tray(&mut self, now: f64) -> bool {
-        let mut changed = false;
-        let mut copied_ok = false;
-        if let Some(worker) = &self.clipboard.history {
-            for reply in worker.receive() {
-                changed = true;
-                if let Some(mut value) = self.view.tray.receive(reply, now)
-                    && self.clipboard.focused
-                {
-                    let key = if copy(self.hwnd, &value).is_ok() {
-                        value.text = zeroize::Zeroizing::default();
-                        self.clipboard.exported = (!value.files.is_empty()).then_some(value);
-                        let ids = self.view.tray.take_pending_copy_ids();
-                        self.view.tray.mark_copied(&ids, now);
-                        copied_ok = true;
-                        "clipboard.copied"
-                    } else {
-                        "clipboard.error"
-                    };
-                    self.view.tray.message(key, now);
-                }
-            }
-        }
-        if copied_ok {
-            self.play_tray_cue(InteractionCue::Confirm);
-        }
-        changed |= self.post_receive_tray(changed, now);
-        changed
-    }
-
-    fn post_receive_tray(&mut self, changed: bool, now: f64) -> bool {
-        if self.clipboard.pending_import != 0 && !self.view.tray.pending {
-            self.clipboard.pending_import = 0;
-            self.view.tray.set_import_progress(None, now);
-        }
-        if !self.clipboard.active && changed {
-            let _ = self.view.tray.strip_private_cache();
-        }
-        let mut extra = false;
-        if self.view.tray.take_scroll_categories_end() {
-            let width = self
-                .surface
-                .renderer
-                .tray
-                .as_ref()
-                .map_or(0.0, |p| p.category_width);
-            let limit = (width - self.view.tray.width + 40.0).max(0.0);
-            let reduced = self.view.tray.reduced_motion();
-            self.view.tray.categories.scroll_to(limit, now, reduced);
-            extra = true;
-        }
-        if let Some(cmd) = self.view.tray.take_pending_move_personal() {
-            self.submit(cmd, now);
-            extra = true;
-        }
-        if self.view.tray.has_pending_personal_drop() {
-            let allow_network = self.allow_network_artwork();
-            for cmd in self.view.tray.take_personal_drop_flush(now, allow_network) {
-                self.submit(cmd, now);
-            }
-            extra = true;
-        }
-        extra
-    }
-
-    pub(super) fn tray_hit(&self, point: (f64, f64)) -> Hit {
-        self.surface
-            .renderer
-            .tray
-            .as_ref()
-            .map_or(Hit::Background, |page| page.hit(point))
-    }
-
-    fn category_slots(&self) -> Vec<CategorySlotGeom> {
-        self.surface
-            .renderer
-            .tray
-            .as_ref()
-            .map_or_else(Vec::new, |page| page.category_slots.clone())
-    }
-
-    pub(super) fn tick_tray(&mut self, now: f64) -> bool {
-        let mut changed = self.receive_tray(now);
-        let slots = if self.view.tray.reorder.active.is_some() {
-            self.category_slots()
-        } else {
-            Vec::new()
-        };
-        let width = self
-            .surface
-            .renderer
-            .tray
-            .as_ref()
-            .map_or(0.0, |page| page.category_width);
-        if !slots.is_empty() {
-            changed |= self
-                .view
-                .tray
-                .step_category_reorder_scroll(&slots, width, now);
-        }
-        let tray = &mut self.view.tray;
-        changed |= tray.step(now, width);
-        changed |= tray.masks.values().any(|mask| mask.due(now));
-        changed |= tray.poll_thumbnails_at(now);
-        tray.sync_viewport_cards(now);
-        if self.clipboard.expired() {
-            tray.history_changed();
-        }
-        if tray.should_load_more() {
-            self.submit(Command::LoadMore, now);
-            return true;
-        }
-        if tray.search_ready() {
-            self.submit(Command::Refresh, now);
-            return true;
-        }
-        changed
+        let slots = self.surface.category_slots();
+        clear_session_drags(self.clipboard, self.tray, &slots, now);
+        Session::release_tray_capture(self.hwnd);
     }
 
     fn drag_threshold(&self) -> (f64, f64) {
@@ -2928,59 +2349,28 @@ impl Preview {
     }
 
     fn try_begin_category_press(&mut self, hit: &Hit, point: (f64, f64), now: f64) -> bool {
-        if !matches!(self.view.tray.overlay, Overlay::None) {
+        if !matches!(self.tray.overlay, Overlay::None) {
             return false;
         }
         let Hit::Category(name) = hit else {
             return false;
         };
-        let Some(slot) = self.category_slots().into_iter().find(|s| s.id == *name) else {
+        let Some(slot) = self
+            .surface
+            .category_slots()
+            .into_iter()
+            .find(|s| s.id == *name)
+        else {
             return false;
         };
-        self.view.tray.begin_category_press(CategoryPress {
+        self.tray.begin_category_press(CategoryPress {
             id: name.clone(),
             start: point,
             grip_x: (point.0 - 20.0 - slot.x).clamp(0.0, slot.width),
             width: slot.width,
             height: 28.0,
         });
-        self.view.tray.begin_press(hit, now);
-        true
-    }
-
-    pub(super) fn tray_press(&mut self, point: (f64, f64), now: f64) -> bool {
-        let hit = self.tray_hit(point);
-        if point.1 < 34.0
-            && hit == Hit::Background
-            && matches!(self.view.tray.overlay, Overlay::None)
-        {
-            return false;
-        }
-        self.clipboard.focused = true;
-        self.clipboard.card_drag_start = None;
-        self.clipboard.pending_drag = None;
-        self.clipboard.cat_strip_drag = None;
-        self.clipboard.text_drag = 0;
-        let mods = modifiers();
-        let capture_press = hit != Hit::Background
-            || (matches!(self.view.tray.overlay, Overlay::None) && point.1 >= 38.0);
-        if capture_press {
-            // SAFETY: Capture the press through release, including drags outside the tray.
-            unsafe { SetCapture(self.hwnd) };
-        }
-        if self.try_begin_category_press(&hit, point, now) {
-            self.play_tray_cue(InteractionCue::Select);
-            return true;
-        }
-        if self.try_begin_text_or_strip_drag((&hit, point), mods, now) {
-            return true;
-        }
-        self.begin_card_or_lasso_press(&hit, (point, mods), now);
-        let card = matches!(hit, Hit::Card(_));
-        self.dispatch_tray_press(hit, mods, now);
-        if card && (self.panels.double_click || alt_down()) {
-            self.view.tray.clear_held();
-        }
+        self.tray.card_input().begin_press(hit, now);
         true
     }
 
@@ -2990,44 +2380,35 @@ impl Preview {
         mods: Modifiers,
         now: f64,
     ) -> bool {
-        if matches!(self.view.tray.overlay, Overlay::None)
+        if matches!(self.tray.overlay, Overlay::None)
             && *hit == Hit::Background
             && (38.0..=72.0).contains(&point.1)
         {
-            self.clipboard.cat_strip_drag = Some((point.0, self.view.tray.categories.offset));
+            self.clipboard.cat_strip_drag = Some((point.0, self.tray.strip.scroll.offset));
             return true;
         }
         if matches!(hit, Hit::Search | Hit::LabelField | Hit::ResetField) {
             let target = if *hit == Hit::Search { 1 } else { 2 };
             if target == 1 {
-                self.view.tray.search = true;
+                self.tray.search = true;
             }
             self.place_text_cursor((point.0, target), mods.shift, now);
-            if self.panels.double_click {
-                if let Some((text, field, _)) = self.view.tray.active_text_field() {
-                    field.select_word(text, now);
+            if self.double_click {
+                if let Some(input) = self.tray.active_text_field() {
+                    input.field.select_word(input.text, now);
                 }
             } else {
                 self.clipboard.text_drag = target;
             }
-            self.view.tray.sync_overlay_motion(now);
+            self.tray.sync_overlay_motion(now);
             return true;
         }
         false
     }
 
-    fn active_field_text(&self, is_search: bool) -> Option<String> {
-        match (&self.view.tray.overlay, is_search) {
-            (Overlay::Label(name), false) => Some(name.clone()),
-            (Overlay::ResetPersonal(txt), false) => Some(txt.clone()),
-            (_, true) => Some(self.view.tray.query.clone()),
-            _ => None,
-        }
-    }
-
     fn place_text_cursor(&mut self, (x, target): (f64, u8), extend: bool, now: f64) {
         let is_search = target == 1;
-        let Some(text) = self.active_field_text(is_search) else {
+        let Some(input) = self.tray.text_field(is_search) else {
             return;
         };
         let (rect, em) = self
@@ -3049,519 +2430,51 @@ impl Preview {
             .renderer
             .tray
             .as_mut()
-            .map_or(text.len(), |page| {
-                page.text_byte_at(&text, (em, rel_x), scale)
+            .map_or(input.text.len(), |page| {
+                page.text_byte_at(input.text, (em, rel_x), scale)
             });
-        let field = if is_search {
-            &mut self.view.tray.search_field
-        } else {
-            &mut self.view.tray.modal_field
-        };
-        field.place(&text, (byte_pos, now), extend);
-    }
-
-    fn begin_card_or_lasso_press(
-        &mut self,
-        hit: &Hit,
-        (point, mods): ((f64, f64), Modifiers),
-        now: f64,
-    ) {
-        if !matches!(self.view.tray.overlay, Overlay::None) {
-            return;
-        }
-        let was_selected = matches!(hit, Hit::Card(id) if self.view.tray.selected.contains(id));
-        if let Hit::Card(id) = hit
-            && was_selected
-            && !mods.control
-            && !mods.shift
-        {
-            self.clipboard.card_drag_start = Some((*id, point));
-            return;
-        }
-        let start_lasso =
-            matches!(hit, Hit::Card(_)) || (*hit == Hit::Background && point.1 >= 76.0);
-        if start_lasso && !self.panels.double_click {
-            self.view.tray.begin_lasso(point, mods, now);
-        }
-    }
-
-    fn dispatch_tray_press(&mut self, hit: Hit, mods: Modifiers, now: f64) {
-        let cue = press_sound_cue(&hit);
-        self.view.tray.begin_press(&hit, now);
-        let prev_cat = self.view.tray.category.clone();
-        if let Some(command) = self.view.tray.press_at(hit, mods, now) {
-            self.submit(command, now);
-        }
-        if self.view.tray.category != prev_cat {
-            let slots = self.category_slots();
-            let width = self
-                .surface
-                .renderer
-                .tray
-                .as_ref()
-                .map_or(0.0, |p| p.category_width);
-            self.view.tray.sync_category_pill(&slots, now);
-            self.view.tray.ensure_category_visible(&slots, width, now);
-        }
-        self.view.tray.sync_overlay_motion(now);
-        if let Some(sound) = cue {
-            self.play_tray_cue(sound);
-        }
-    }
-
-    pub(super) fn tray_release(&mut self, msg: &MSG, now: f64) -> bool {
-        self.clipboard.card_drag_start = None;
-        self.clipboard.pending_drag = None;
-        self.clipboard.text_drag = 0;
-        if self.clipboard.cat_strip_drag.take().is_some() {
-            let reduced = self.view.tray.reduced_motion();
-            self.view.tray.categories.release_overscroll(now, reduced);
-            return true;
-        }
-        let lasso_ended = if msg.message == WM_LBUTTONUP {
-            self.view.tray.finish_lasso()
-        } else {
-            self.view.tray.cancel_lasso(now)
-        };
-        if lasso_ended {
-            self.view.tray.end_press(now);
-            return true;
-        }
-        let point = (msg.message == WM_LBUTTONUP).then(|| self.point(msg.lParam, now));
-        let hit = point.map_or(Hit::Background, |p| self.tray_hit(p));
-        if self.view.tray.reorder.active.is_some() {
-            return self.finish_category_reorder_release(point, now);
-        }
-        if let Some(press) = self.view.tray.reorder.pressed.take() {
-            self.view.tray.end_press(now);
-            if hit == Hit::Category(press.id.clone()) {
-                self.dispatch_tray_press(Hit::Category(press.id), modifiers(), now);
-            }
-            return true;
-        }
-        self.finish_tray_button_release(&hit, now)
-    }
-
-    fn finish_tray_button_release(&mut self, hit: &Hit, now: f64) -> bool {
-        let rebound = self.view.tray.end_press(now);
-        if matches!(hit, Hit::Card(_)) {
-            let mods = modifiers();
-            if mods.shift || mods.control || alt_down() {
-                self.view.tray.clear_held();
-            }
-        }
-        let menu_was_open = matches!(self.view.tray.overlay, Overlay::Menu(..));
-        if let Some(command) = self.view.tray.release(hit) {
-            self.submit(command, now);
-            self.view.tray.sync_overlay_motion(now);
-            return true;
-        }
-        let menu_opened = !menu_was_open && matches!(self.view.tray.overlay, Overlay::Menu(..));
-        if menu_opened {
-            self.view.tray.animate_menu_open(now);
-            self.play_tray_cue(InteractionCue::Menu);
-        } else {
-            self.view.tray.sync_overlay_motion(now);
-        }
-        rebound || menu_opened
+        input.field.place(input.text, (byte_pos, now), extend);
     }
 
     fn finish_category_reorder_release(&mut self, point: Option<(f64, f64)>, now: f64) -> bool {
-        let slots = self.category_slots();
+        let slots = self.surface.category_slots();
         if let Some(pt) = point {
-            self.view.tray.update_category_reorder(pt, &slots, now);
-            if let Some(cmd) = self.view.tray.complete_category_reorder(&slots, now) {
-                self.submit(cmd, now);
-            }
-        } else {
-            self.view.tray.cancel_category_reorder_animated(&slots, now);
-        }
-        self.view.tray.end_press(now);
-        true
-    }
-
-    fn drag_card_entries(&self, fallback_id: EntryId) -> Vec<(EntryId, ClipboardKind)> {
-        let entries = self.view.tray.selected_entries();
-        if !entries.is_empty() {
-            return entries;
-        }
-        self.view
-            .tray
-            .data
-            .page
-            .cards
-            .iter()
-            .find(|c| c.entry.id == fallback_id)
-            .map_or_else(Vec::new, |c| vec![(c.entry.id, c.entry.kind)])
-    }
-
-    fn start_card_drag(&mut self, fallback_id: EntryId, now: f64) {
-        self.view.tray.clear_held();
-        self.view.tray.end_press(now);
-        if self.view.tray.selected_has_personal() && !self.view.tray.data.unlocked {
-            self.release_tray_capture();
-            return;
-        }
-        let entries = self.drag_card_entries(fallback_id);
-        let ids = entries.iter().map(|(id, _)| *id).collect();
-        let Some(reply) = self
-            .clipboard
-            .history
-            .as_ref()
-            .and_then(|worker| worker.export_selection(ids))
-        else {
-            self.release_tray_capture();
-            self.view.tray.message("clipboard.error", now);
-            return;
-        };
-        self.clipboard.pending_drag = Some(PendingCardDrag {
-            fallback: fallback_id,
-            entries,
-            reply,
-        });
-    }
-
-    fn poll_card_drag(&mut self, now: f64) -> bool {
-        let Some(pending) = self.clipboard.pending_drag.take() else {
-            return false;
-        };
-        // SAFETY: Query the owning UI thread's capture and current mouse state before entering OLE.
-        let held = unsafe { GetCapture() == self.hwnd && GetKeyState(i32::from(VK_LBUTTON)) < 0 };
-        if !held
-            || !self.clipboard.focused
-            || !matches!(self.view.tray.overlay, Overlay::None)
-            || self.drag_card_entries(pending.fallback) != pending.entries
-            || (self.view.tray.selected_has_personal() && !self.view.tray.data.unlocked)
-        {
-            self.release_tray_capture();
-            return true;
-        }
-        match pending.reply.try_recv() {
-            Err(crossbeam_channel::TryRecvError::Empty) => {
-                self.clipboard.pending_drag = Some(pending);
-                return false;
-            }
-            Ok(Some(mut payload)) => {
-                self.release_tray_capture();
-                self.run_ole_card_drag(&mut payload, pending.entries, now);
-            }
-            _ => {
-                self.release_tray_capture();
-                self.view.tray.message("clipboard.error", now);
-            }
-        }
-        true
-    }
-
-    fn run_ole_card_drag(
-        &mut self,
-        payload: &mut Payload,
-        entries: Vec<(EntryId, ClipboardKind)>,
-        now: f64,
-    ) {
-        self.sync_drop_bridge(now);
-        self.clipboard.ole_drop.bridge.borrow_mut().dragged_entries = entries;
-        let data_obj = OleDataObject::from_payload(payload);
-        let drop_src = OleDropSource::create();
-        let mut effect = DROPEFFECT_NONE;
-        // SAFETY: Runs a modal OLE drag loop on this STA thread with live COM objects.
-        unsafe { DoDragDrop(data_obj.0, drop_src.0, DROPEFFECT_COPY, &raw mut effect) };
-        {
-            let mut state = self.clipboard.ole_drop.bridge.borrow_mut();
-            state.dragged_entries.clear();
-            state.drag.category_cache.clear();
-        }
-        let _ = self.drain_drop_actions(now);
-    }
-
-    fn paste_selection(&mut self, now: f64) -> Option<Command> {
-        let tray = &mut self.view.tray;
-        if tray.pending {
-            return None;
-        }
-        let is_search = matches!(tray.overlay, Overlay::None) && tray.search;
-        if let Some((text, field, limit)) = tray.active_text_field() {
-            if let Ok(clip) = paste(self.hwnd) {
-                if field.insert(text, &clip, (limit, now)) && is_search {
-                    return Some(Command::Refresh);
-                }
-            } else {
-                tray.message("clipboard.readError", now);
-            }
-            return None;
-        }
-        if !matches!(tray.overlay, Overlay::None) {
-            return None;
-        }
-        tray.paste(sequence_number())
-    }
-
-    fn handle_text_clipboard_char(&mut self, ch: char, now: f64) -> CharAction {
-        let is_search = matches!(self.view.tray.overlay, Overlay::None) && self.view.tray.search;
-        let hwnd = self.hwnd;
-        let Some((text, field, _)) = self.view.tray.active_text_field() else {
-            return CharAction::Pass;
-        };
-        match ch {
-            '\u{3}' => {
-                let sel = field.selected_text(text).to_owned();
-                if !sel.is_empty() {
-                    let _ = copy_text(hwnd, &sel);
-                }
-                CharAction::Consumed(None)
-            }
-            '\u{18}' => {
-                let cmd = field.cut(text, now).and_then(|cut| {
-                    let _ = copy_text(hwnd, &cut);
-                    is_search.then_some(Command::Refresh)
-                });
-                CharAction::Consumed(cmd)
-            }
-            '\u{7f}' => {
-                let changed = field.backspace(text, true, now);
-                CharAction::Consumed((changed && is_search).then_some(Command::Refresh))
-            }
-            _ => CharAction::Pass,
-        }
-    }
-
-    fn tray_key(&mut self, msg: &MSG, now: f64) -> bool {
-        let command = if msg.message == WM_KEYDOWN {
-            if self.view.tray.search || !matches!(self.view.tray.overlay, Overlay::None) {
-                return false;
-            }
-            self.view.tray.press_at(Hit::Delete, modifiers(), now)
-        } else if let Some(ch) = self.clipboard.decode(msg.wParam) {
-            if let Some((_, field, _)) = self.view.tray.active_text_field() {
-                field.preedit.clear();
-            }
-            if ch == '\u{16}' {
-                self.paste_selection(now)
-            } else {
-                match self.handle_text_clipboard_char(ch, now) {
-                    CharAction::Consumed(cmd) => cmd,
-                    CharAction::Pass => self.view.tray.character_at(ch, now),
-                }
-            }
-        } else {
-            None
-        };
-        self.finish_tray_command(command, now)
-    }
-
-    fn finish_tray_command(&mut self, command: Option<Command>, now: f64) -> bool {
-        let query_edit = matches!(command, Some(Command::Refresh));
-        if let Some(cmd) = self.view.tray.defer_search(command) {
-            self.submit(cmd, now);
-        }
-        self.view.tray.sync_overlay_motion(now);
-        if query_edit {
-            self.schedule(now);
-        }
-        !query_edit
-    }
-
-    fn tray_drop(&mut self, handle: usize, now: f64) {
-        let drop = DropFiles(handle as HDROP);
-        let capture = files(drop.0);
-        if self.clipboard.active && !self.view.running() {
-            if let Some(command) = capture.and_then(|c| self.view.tray.import(c)) {
-                self.submit(command, now);
-            } else {
-                self.view.tray.message("clipboard.saveError", now);
-            }
-        }
-    }
-
-    pub(super) fn release_clipboard(&mut self) {
-        // SAFETY: A queued notification may refer to our own replacement write.
-        if unsafe { GetClipboardOwner() } != self.hwnd {
-            self.clipboard.exported = None;
-        }
-    }
-
-    fn tray_right_click(&mut self, lparam: isize, now: f64) -> Option<bool> {
-        if has_active_tray_drag(&self.clipboard, &self.view.tray) {
-            return None;
-        }
-        if self.view.tray.close_menu_animated(now) {
-            return Some(true);
-        }
-        let point = self.point(lparam, now);
-        if !self
-            .view
-            .tray
-            .open_menu_at(&self.tray_hit(point), point, now)
-        {
-            return None;
-        }
-        self.clipboard.focused = true;
-        self.play_tray_cue(InteractionCue::Menu);
-        Some(true)
-    }
-
-    pub(super) fn tray_event(&mut self, msg: &MSG, now: f64) -> crate::Result<Option<bool>> {
-        if msg.message == WM_DROPFILES {
-            self.tray_drop(msg.wParam, now);
-            return Ok(Some(self.clipboard.active));
-        }
-        if !self.clipboard.active {
-            return Ok(None);
-        }
-        if msg.message == BLUR {
-            return Ok(Some(self.tray_blur(now)));
-        }
-        if self.view.running() {
-            return Ok(None);
-        }
-        match msg.message {
-            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                self.tray_pointer(msg, now).map(Some)
-            }
-            WM_RBUTTONUP => Ok(self.tray_right_click(msg.lParam, now)),
-            WM_IME_COMPOSITION if self.clipboard.focused => Ok(Some(self.tray_ime(false))),
-            WM_IME_ENDCOMPOSITION if self.clipboard.focused => Ok(Some(self.tray_ime(true))),
-            WM_CHAR if self.clipboard.focused => Ok(Some(self.tray_key(msg, now))),
-            WM_KEYDOWN | WM_SYSKEYDOWN if self.clipboard.focused => Ok(self.tray_keydown(msg, now)),
-            _ => Ok(None),
-        }
-    }
-
-    fn tray_ime(&mut self, ended: bool) -> bool {
-        let preedit = if ended {
-            String::new()
-        } else {
-            read_ime_preedit(self.hwnd)
-        };
-        if let Some((_, field, _)) = self.view.tray.active_text_field() {
-            field.preedit = preedit;
-            return true;
-        }
-        false
-    }
-
-    fn tray_keydown(&mut self, msg: &MSG, now: f64) -> Option<bool> {
-        let vk = msg.wParam;
-        if vk == usize::from(VK_ESCAPE) {
-            return self.try_tray_escape(now).then_some(true);
-        }
-        if matches!(self.view.tray.overlay, Overlay::Menu(..)) {
-            return self.tray_menu_keydown(vk, now);
-        }
-        let mods = modifiers();
-        if mods.control && vk == VK_F_KEY && matches!(self.view.tray.overlay, Overlay::None) {
-            self.view.tray.focus_search(now);
-            return Some(true);
-        }
-        if let Some(handled) = self.tray_text_keydown(vk, mods, now) {
-            return Some(handled);
-        }
-        self.tray_nav_or_delete_keydown(msg, mods, now)
-    }
-
-    fn tray_menu_keydown(&mut self, vk: usize, now: f64) -> Option<bool> {
-        let nav = match vk {
-            x if x == usize::from(VK_UP) => MenuNavKey::Up,
-            x if x == usize::from(VK_DOWN) => MenuNavKey::Down,
-            x if x == usize::from(VK_LEFT) => MenuNavKey::Left,
-            x if x == usize::from(VK_RIGHT) => MenuNavKey::Right,
-            x if x == usize::from(VK_RETURN) => MenuNavKey::Enter,
-            _ => return None,
-        };
-        if let Some(cmd) = self.view.tray.menu_key(nav, now) {
-            self.submit(cmd, now);
-        }
-        Some(true)
-    }
-
-    fn tray_text_keydown(&mut self, vk: usize, mods: Modifiers, now: f64) -> Option<bool> {
-        let is_search = matches!(self.view.tray.overlay, Overlay::None) && self.view.tray.search;
-        let (text, field, _) = self.view.tray.active_text_field()?;
-        let dir = match vk {
-            x if x == usize::from(VK_LEFT) => Some(TextMove::Left),
-            x if x == usize::from(VK_RIGHT) => Some(TextMove::Right),
-            x if x == usize::from(VK_HOME) => Some(TextMove::Home),
-            x if x == usize::from(VK_END) => Some(TextMove::End),
-            _ => None,
-        };
-        if let Some(move_dir) = dir {
-            field.move_cursor(text, (move_dir, mods), now);
-            return Some(true);
-        }
-        if vk == usize::from(VK_DELETE) {
-            let changed = field.delete(text, mods.control, now);
-            if changed && is_search {
-                return Some(self.finish_tray_command(Some(Command::Refresh), now));
-            }
-            return Some(true);
-        }
-        None
-    }
-
-    fn tray_nav_or_delete_keydown(&mut self, msg: &MSG, mods: Modifiers, now: f64) -> Option<bool> {
-        let vk = msg.wParam;
-        if alt_down() && (vk == usize::from(VK_LEFT) || vk == usize::from(VK_RIGHT)) {
-            let delta = if vk == usize::from(VK_LEFT) { -1 } else { 1 };
-            if let Some(cmd) = self.view.tray.reorder_active_category_by(delta) {
-                self.submit(cmd, now);
-            }
-            return Some(true);
-        }
-        if msg.message == WM_KEYDOWN {
-            let nav = match vk {
-                x if x == usize::from(VK_LEFT) => Some(TextMove::Left),
-                x if x == usize::from(VK_RIGHT) => Some(TextMove::Right),
-                x if x == usize::from(VK_HOME) => Some(TextMove::Home),
-                x if x == usize::from(VK_END) => Some(TextMove::End),
-                _ => None,
-            };
-            if let Some(dir) = nav
-                && self.view.tray.navigate_cards(dir, mods.shift, now)
+            self.tray.update_category_reorder(pt, &slots, now);
+            let tray = &mut *self.tray;
+            if let Some(cmd) =
+                tray.strip
+                    .reorder
+                    .complete((&slots, now), &mut tray.data, tray.motion_mode)
             {
-                self.play_tray_cue(InteractionCue::Select);
-                return Some(true);
+                self.clipboard.submit((self.hwnd, self.tray), cmd, now);
             }
-            if vk == usize::from(VK_SPACE) && self.view.tray.toggle_focused_card(now) {
-                self.play_tray_cue(InteractionCue::Select);
-                return Some(true);
-            }
-            if vk == usize::from(VK_DELETE) {
-                return Some(self.tray_key(msg, now));
-            }
+        } else {
+            self.tray
+                .strip
+                .reorder
+                .cancel_animated(&slots, now, self.tray.motion_mode);
         }
-        None
-    }
-
-    fn tray_blur(&mut self, now: f64) -> bool {
-        // SAFETY: Skip a stale focus-loss message after a rapid reactivation.
-        if unsafe { GetFocus() } == self.hwnd {
-            return false;
-        }
-        self.clipboard.focused = false;
-        self.clipboard.high = None;
-        self.cancel_active_tray_drags(now);
-        self.view.tray.set_hover(&Hit::Background, now);
-        self.close_private(now);
+        self.tray.card_input().end_press(now);
         true
     }
 
     fn step_category_reorder_drag(&mut self, pressed: bool, point: (f64, f64), now: f64) -> bool {
-        let slots = self.category_slots();
+        let slots = self.surface.category_slots();
         if !pressed {
-            self.view.tray.cancel_category_reorder_animated(&slots, now);
+            self.tray
+                .strip
+                .reorder
+                .cancel_animated(&slots, now, self.tray.motion_mode);
             return true;
         }
         let threshold = self.drag_threshold();
-        if self.view.tray.reorder.active.is_some()
-            || self
-                .view
-                .tray
-                .try_begin_category_reorder(point, threshold, now)
+        if self.tray.strip.reorder.active.is_some()
+            || self.tray.try_begin_category_reorder(point, threshold, now)
         {
-            self.view.tray.update_category_reorder(point, &slots, now);
+            self.tray.update_category_reorder(point, &slots, now);
             let valid = self
-                .view
                 .tray
+                .strip
                 .reorder
                 .active
                 .as_ref()
@@ -3572,35 +2485,6 @@ impl Preview {
             return true;
         }
         false
-    }
-
-    fn step_cat_strip_drag(&mut self, pressed: bool, x: f64, now: f64) -> bool {
-        let Some((start_x, start_off)) = self.clipboard.cat_strip_drag else {
-            return false;
-        };
-        let reduced = self.view.tray.reduced_motion();
-        if !pressed {
-            self.clipboard.cat_strip_drag = None;
-            self.view.tray.categories.release_overscroll(now, reduced);
-            return true;
-        }
-        let width = self
-            .surface
-            .renderer
-            .tray
-            .as_ref()
-            .map_or(0.0, |p| p.category_width);
-        let limit = (width - self.view.tray.width + 40.0).max(0.0);
-        let raw = start_off - (x - start_x);
-        let clamped = raw.clamp(0.0, limit);
-        self.view.tray.categories.offset = clamped;
-        self.view
-            .tray
-            .categories
-            .set_overscroll(clamped - raw, reduced);
-        // SAFETY: Sets the horizontal resize cursor while dragging the category strip.
-        unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE)) };
-        true
     }
 
     fn handle_tray_drag_move(&mut self, msg: &MSG, point: (f64, f64), now: f64) -> bool {
@@ -3614,27 +2498,41 @@ impl Preview {
             }
             return true;
         }
-        if self.step_cat_strip_drag(pressed, point.0, now)
-            || ((self.view.tray.reorder.pressed.is_some()
-                || self.view.tray.reorder.active.is_some())
-                && self.step_category_reorder_drag(pressed, point, now))
+        if self.clipboard.step_cat_strip_drag(
+            self.tray,
+            (pressed, point.0),
+            (
+                now,
+                self.surface
+                    .renderer
+                    .tray
+                    .as_ref()
+                    .map_or(0.0, |page| page.category_width),
+            ),
+        ) || ((self.tray.strip.reorder.pressed.is_some()
+            || self.tray.strip.reorder.active.is_some())
+            && self.step_category_reorder_drag(pressed, point, now))
         {
             if !pressed {
                 self.finish_aborted_drag(now);
             }
             return true;
         }
-        if self.view.tray.lasso_active() {
-            if pressed && self.view.tray.update_lasso(point, now) {
-                // SAFETY: Sets the crosshair cursor during active marquee lasso selection.
-                unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_CROSS)) };
-            } else if !pressed {
-                self.view.tray.finish_lasso();
-                self.finish_aborted_drag(now);
-            }
+        if self.tray.selection.lasso_active() {
+            self.move_lasso(pressed, point, now);
             return true;
         }
         self.step_card_ole_drag(pressed, point, now)
+    }
+
+    fn move_lasso(&mut self, pressed: bool, point: (f64, f64), now: f64) {
+        if pressed && self.tray.card_input().update_lasso(point, now) {
+            // SAFETY: Sets the crosshair cursor during active marquee lasso selection.
+            unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_CROSS)) };
+        } else if !pressed {
+            self.tray.selection.finish_lasso();
+            self.finish_aborted_drag(now);
+        }
     }
 
     fn step_card_ole_drag(&mut self, pressed: bool, point: (f64, f64), now: f64) -> bool {
@@ -3655,30 +2553,698 @@ impl Preview {
         let (dx, dy) = self.drag_threshold();
         if (point.0 - start.0).abs() >= dx || (point.1 - start.1).abs() >= dy {
             self.clipboard.card_drag_start = None;
-            self.start_card_drag(id, now);
+            self.clipboard
+                .start_card_drag((self.hwnd, self.tray), id, now);
             return true;
         }
         false
     }
+}
 
-    pub(super) fn wheel_point(&mut self, lparam: isize, now: f64) -> (f64, f64) {
+pub(super) struct TraySession<'a> {
+    hwnd: HWND,
+    clipboard: &'a mut Session,
+    view: &'a mut super::MainView,
+    surface: &'a mut super::Surface,
+    hover: &'a mut super::HoverTimer,
+    clock: &'a super::frame_clock::FrameClock,
+    double_click: bool,
+    reduced_motion: bool,
+    probe: bool,
+    query_time: Option<f64>,
+}
+
+impl Session {
+    pub(super) fn editing(&self, view: &super::MainView, input: &super::PageInput) -> bool {
+        view.notes.editing()
+            || view.timer.input().is_some()
+            || self.keyboard.focused
+            || input.keyboard_focus.is_some()
+    }
+
+    pub(super) fn release_clipboard(&mut self, hwnd: HWND) {
+        // SAFETY: A queued notification may refer to our own replacement write.
+        if unsafe { GetClipboardOwner() } != hwnd {
+            self.exported = None;
+        }
+    }
+}
+
+impl Preview {
+    pub(super) fn tray_session(&mut self) -> TraySession<'_> {
+        TraySession {
+            hwnd: self.hwnd,
+            clipboard: &mut self.clipboard,
+            view: &mut self.view,
+            surface: &mut self.surface,
+            hover: &mut self.hover,
+            clock: &self.clock,
+            double_click: self.page_input.double_click,
+            reduced_motion: self.reduced_motion,
+            probe: self.probe,
+            query_time: None,
+        }
+    }
+
+    pub(super) fn tray_event(&mut self, msg: &MSG, now: f64) -> crate::Result<Option<bool>> {
+        let mut tray = self.tray_session();
+        let result = tray.event(msg, now)?;
+        if let Some(now) = tray.query_time {
+            super::scheduler::schedule(self, now);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn clipboard_shortcut(&mut self, now: f64, ms: i64) -> crate::Result<bool> {
+        if self.panels.notch.in_spotlight() || !self.view.toggle_clipboard(now) {
+            return Ok(false);
+        }
+        self.hover.cancel();
+        self.status_menus().dismiss_status_menus(now);
+        self.check_visibility(ms)?;
+        Ok(true)
+    }
+}
+
+impl super::Surface {
+    pub(super) fn wheel_point(
+        &self,
+        (hwnd, view): (HWND, &mut super::MainView),
+        lparam: isize,
+        now: f64,
+    ) -> (f64, f64) {
         let [x_lo, x_hi, y_lo, y_hi, ..] = lparam.to_le_bytes();
         let mut client = POINT {
             x: i32::from(i16::from_le_bytes([x_lo, x_hi])),
             y: i32::from(i16::from_le_bytes([y_lo, y_hi])),
         };
-        if !self.hwnd.is_null() {
+        if !hwnd.is_null() {
             // SAFETY: Converts screen-relative wheel coordinates to this window's client space.
-            unsafe { ScreenToClient(self.hwnd, &raw mut client) };
+            unsafe { ScreenToClient(hwnd, &raw mut client) };
         }
-        let scale = self.surface.scale.max(0.5);
-        let width = self.view.frame(now).width;
+        let scale = self.scale.max(0.5);
+        let width = view.frame(now).width;
         let left = (f64::from(crate::render::WIDTH) - width) * 0.5;
-        let top = if self.view.island { 8.0 } else { 0.0 };
+        let top = if view.island { 8.0 } else { 0.0 };
         (
             f64::from(client.x) / scale - left,
             f64::from(client.y) / scale - top,
         )
+    }
+}
+
+impl TraySession<'_> {
+    fn tray_drag(&mut self) -> TrayDrag<'_> {
+        TrayDrag {
+            hwnd: self.hwnd,
+            clipboard: self.clipboard,
+            tray: &mut self.view.tray,
+            surface: self.surface,
+            double_click: self.double_click,
+        }
+    }
+
+    pub(super) fn register_ole_drop(&mut self) {
+        if self.probe {
+            return;
+        }
+        self.clipboard.ole_drop.register(self.hwnd);
+        self.clipboard.ole_drop.sync_bridge(
+            self.hwnd,
+            (self.view, self.surface),
+            (self.clipboard.active, 0.0),
+        );
+        self.clipboard
+            .prewarm(self.hwnd, &mut self.view.tray, self.probe);
+    }
+
+    pub(super) fn revoke_ole_drop(&mut self) {
+        self.clipboard.ole_drop.revoke();
+    }
+
+    pub(super) fn handle_drop_timer(&mut self, msg_id: usize, now: f64) -> bool {
+        if msg_id != DROP_LEAVE_TIMER || self.view.running() {
+            return false;
+        }
+        self.clipboard
+            .ole_drop
+            .complete_leave(self.hwnd, self.view, (!super::outside_shell(), now))
+    }
+
+    fn allow_network_artwork(&self) -> bool {
+        let s = &self.view.settings;
+        !s.enable_local_only_mode && s.enable_online_artwork_lookup
+    }
+
+    fn drain_drop_actions(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        for action in self.clipboard.ole_drop.take_actions() {
+            let outcome = self.clipboard.ole_drop.apply_action(
+                (action, self.hwnd),
+                (self.hover, self.view),
+                (now, self.reduced_motion),
+            );
+            changed |= match outcome {
+                DropOutcome::Redraw(redraw) => redraw,
+                DropOutcome::Entries { category, ids } => self.clipboard.drop_entries(
+                    (self.hwnd, &mut self.view.tray),
+                    (category, ids),
+                    now,
+                ),
+                DropOutcome::Import(input) => {
+                    if self.view.target() != NotchView::Secondary {
+                        self.view.navigate(NotchView::Secondary, now);
+                        let _ = self.sync_tray(now);
+                    }
+                    let allow_network = self.allow_network_artwork();
+                    self.clipboard.drop_data(
+                        (self.hwnd, &mut self.view.tray),
+                        (input, allow_network),
+                        now,
+                    )
+                }
+            };
+        }
+        changed
+    }
+
+    pub(super) fn try_tray_escape(&mut self, now: f64) -> bool {
+        if !self.clipboard.active {
+            return false;
+        }
+        let had_drag = self
+            .clipboard
+            .cancel_drag_for_escape(&mut self.view.tray, now);
+        let slots = self.surface.category_slots();
+        match step_tray_escape(&mut self.view.tray, &slots, now) {
+            EscapeOutcome::Handled(cmd) => {
+                if had_drag {
+                    self.tray_drag().finish_aborted_drag(now);
+                }
+                if let Some(command) = cmd {
+                    self.clipboard
+                        .submit((self.hwnd, &mut self.view.tray), command, now);
+                }
+                self.play_tray_cue(InteractionCue::Click);
+                true
+            }
+            EscapeOutcome::FallThrough if had_drag => {
+                self.tray_drag().finish_aborted_drag(now);
+                true
+            }
+            EscapeOutcome::FallThrough => false,
+        }
+    }
+
+    fn play_tray_cue(&self, cue: InteractionCue) {
+        if !self.probe {
+            crate::sounds::play(&self.view.settings, cue);
+        }
+    }
+
+    fn sync_tray_chrome_state(&mut self, now: f64) {
+        let tray = &mut self.view.tray;
+        let panel = self.surface.renderer.tray.as_ref();
+        if let Some(panel) = panel
+            && !panel.category_slots.is_empty()
+        {
+            tray.strip
+                .sync_pill(&panel.category_slots, now, tray.motion_mode);
+        }
+        let mask = panel.map_or(0, |panel| panel.search_edge_mask);
+        tray.fx
+            .chrome
+            .set_search_edge_fades(mask, now, tray.motion_mode);
+    }
+
+    pub(super) fn refresh_clipboard(&mut self, now: f64) -> bool {
+        let mut changed = self.drain_drop_actions(now);
+        self.clipboard.ack_wake();
+        let received = self.receive_tray(now);
+        if self.clipboard.active {
+            changed |= received;
+            changed |= self.poll_card_drag(now);
+            changed |= self.view.tray.poll_icons(now);
+            changed |= self.view.tray.poll_thumbnails_at(now);
+            changed |= self
+                .clipboard
+                .poll_expired_history(self.hwnd, &mut self.view.tray, now);
+        }
+        changed |= self
+            .clipboard
+            .drain_history_events(&mut self.view.tray, now);
+        changed
+    }
+
+    fn on_tray_active_changed(&mut self, active: bool, now: f64) {
+        self.clipboard.set_active(self.hwnd, active);
+        if active {
+            self.view.prepare_tray();
+            if self.clipboard.ole_drop.drag_active {
+                self.view
+                    .tray
+                    .drops
+                    .feedback
+                    .set_hover(true, now, self.view.tray.motion_mode);
+            }
+            self.clipboard
+                .submit((self.hwnd, &mut self.view.tray), Command::Refresh, now);
+        } else {
+            OleDropSession::cancel_leave(self.hwnd);
+            self.tray_drag().cancel_active_tray_drags(now);
+            self.view.tray.set_hover(&Hit::Background, now);
+            self.close_private(now);
+            self.view.tray.motion.menu.clear_closing();
+        }
+    }
+
+    pub(super) fn sync_tray(&mut self, now: f64) -> crate::Result<()> {
+        let active = self.view.target() == NotchView::Secondary;
+        self.view.tray.set_motion_mode(self.reduced_motion);
+        self.view.tray.motion.menu.liquid = self
+            .view
+            .settings
+            .notch_style
+            .eq_ignore_ascii_case("liquidglass");
+        if self.clipboard.active != active {
+            self.on_tray_active_changed(active, now);
+        }
+        if active {
+            self.view.tray.show_approval_at(Some(now));
+            self.view.tray.sync_viewport_cards(now);
+            self.sync_tray_chrome_state(now);
+            let is_battery_saver = self
+                .view
+                .battery
+                .reading()
+                .is_some_and(|b| b.is_battery_saver);
+            self.view
+                .tray
+                .sync_masks(now, self.reduced_motion || is_battery_saver)?;
+            self.clipboard.sync_images(
+                (self.hwnd, &mut self.view.tray),
+                self.surface.scale,
+                self.probe,
+            );
+        }
+        self.clipboard.ole_drop.sync_bridge(
+            self.hwnd,
+            (self.view, self.surface),
+            (self.clipboard.active, now),
+        );
+        Ok(())
+    }
+
+    fn close_private(&mut self, now: f64) {
+        if self.view.tray.close_private(now) {
+            self.surface.renderer.tray = None;
+            self.clipboard
+                .submit((self.hwnd, &mut self.view.tray), Command::Lock, now);
+        }
+    }
+
+    fn receive_tray(&mut self, now: f64) -> bool {
+        let (mut changed, copied_ok) =
+            self.clipboard
+                .receive_tray(self.hwnd, &mut self.view.tray, now);
+        if copied_ok {
+            self.play_tray_cue(InteractionCue::Confirm);
+        }
+        let width = self
+            .surface
+            .renderer
+            .tray
+            .as_ref()
+            .map_or(0.0, |page| page.category_width);
+        let allow_network = self.allow_network_artwork();
+        changed |= self.clipboard.post_receive_tray(
+            (self.hwnd, &mut self.view.tray),
+            (changed, now),
+            (width, allow_network),
+        );
+        changed
+    }
+
+    pub(super) fn tick_tray(&mut self, now: f64) -> bool {
+        let mut changed = self.receive_tray(now);
+        let slots = if self.view.tray.strip.reorder.active.is_some() {
+            self.surface.category_slots()
+        } else {
+            Vec::new()
+        };
+        let width = self
+            .surface
+            .renderer
+            .tray
+            .as_ref()
+            .map_or(0.0, |page| page.category_width);
+        changed |= self
+            .clipboard
+            .tick((self.hwnd, &mut self.view.tray), (&slots, width), now);
+        changed
+    }
+
+    pub(super) fn tray_press(&mut self, point: (f64, f64), now: f64) -> bool {
+        let hit = self.surface.tray_hit(point);
+        if point.1 < 34.0
+            && hit == Hit::Background
+            && matches!(self.view.tray.overlay, Overlay::None)
+        {
+            return false;
+        }
+        self.clipboard.begin_pointer_press();
+        let mods = modifiers();
+        let capture_press = hit != Hit::Background
+            || (matches!(self.view.tray.overlay, Overlay::None) && point.1 >= 38.0);
+        if capture_press {
+            // SAFETY: Capture the press through release, including drags outside the tray.
+            unsafe { SetCapture(self.hwnd) };
+        }
+        if self.tray_drag().try_begin_category_press(&hit, point, now) {
+            self.play_tray_cue(InteractionCue::Select);
+            return true;
+        }
+        if self
+            .tray_drag()
+            .try_begin_text_or_strip_drag((&hit, point), mods, now)
+        {
+            return true;
+        }
+        self.clipboard.begin_card_or_lasso_press(
+            &mut self.view.tray,
+            (self.double_click, &hit),
+            ((point, mods), now),
+        );
+        let card = matches!(hit, Hit::Card(_));
+        self.dispatch_tray_press(hit, mods, now);
+        self.view.tray.motion.buttons.drag(point);
+        if card && (self.double_click || alt_down()) {
+            self.view.tray.selection.clear_held();
+        }
+        true
+    }
+
+    fn dispatch_tray_press(&mut self, hit: Hit, mods: Modifiers, now: f64) {
+        let cue = press_sound_cue(&hit);
+        self.view.tray.card_input().begin_press(&hit, now);
+        let prev_cat = self.view.tray.strip.category.clone();
+        if let Some(command) = self.view.tray.press_at(hit, mods, now) {
+            self.clipboard
+                .submit((self.hwnd, &mut self.view.tray), command, now);
+        }
+        if self.view.tray.strip.category != prev_cat {
+            let slots = self.surface.category_slots();
+            let width = self
+                .surface
+                .renderer
+                .tray
+                .as_ref()
+                .map_or(0.0, |p| p.category_width);
+            self.view
+                .tray
+                .strip
+                .sync_pill(&slots, now, self.view.tray.motion_mode);
+            self.view.tray.strip.ensure_visible(
+                &slots,
+                (self.view.tray.width, width),
+                (now, self.view.tray.motion_mode),
+            );
+        }
+        self.view.tray.sync_overlay_motion(now);
+        if let Some(sound) = cue {
+            self.play_tray_cue(sound);
+        }
+    }
+
+    pub(super) fn tray_release(&mut self, msg: &MSG, now: f64) -> bool {
+        self.clipboard.card_drag_start = None;
+        self.clipboard.pending_drag = None;
+        self.clipboard.text_drag = 0;
+        if self.clipboard.cat_strip_drag.take().is_some() {
+            let reduced = self.view.tray.reduced_motion();
+            self.view.tray.strip.scroll.release_overscroll(now, reduced);
+            return true;
+        }
+        let lasso_ended = if msg.message == WM_LBUTTONUP {
+            self.view.tray.selection.finish_lasso()
+        } else {
+            self.view.tray.card_input().cancel_lasso(now)
+        };
+        if lasso_ended {
+            self.view.tray.card_input().end_press(now);
+            return true;
+        }
+        let point = (msg.message == WM_LBUTTONUP)
+            .then(|| self.surface.page_point(self.view, msg.lParam, now));
+        let hit = point.map_or(Hit::Background, |p| self.surface.tray_hit(p));
+        if self.view.tray.strip.reorder.active.is_some() {
+            return self.tray_drag().finish_category_reorder_release(point, now);
+        }
+        if let Some(press) = self.view.tray.strip.reorder.pressed.take() {
+            self.view.tray.card_input().end_press(now);
+            if hit == Hit::Category(press.id.clone()) {
+                self.dispatch_tray_press(Hit::Category(press.id), modifiers(), now);
+            }
+            return true;
+        }
+        self.finish_tray_button_release(&hit, now)
+    }
+
+    fn finish_tray_button_release(&mut self, hit: &Hit, now: f64) -> bool {
+        let rebound = self.view.tray.card_input().end_press(now);
+        if matches!(hit, Hit::Card(_)) {
+            let mods = modifiers();
+            if mods.shift || mods.control || alt_down() {
+                self.view.tray.selection.clear_held();
+            }
+        }
+        let menu_was_open = matches!(self.view.tray.overlay, Overlay::Menu(..));
+        if let Some(command) = self.view.tray.release(hit) {
+            self.clipboard
+                .submit((self.hwnd, &mut self.view.tray), command, now);
+            self.view.tray.sync_overlay_motion(now);
+            return true;
+        }
+        let menu_opened = !menu_was_open && matches!(self.view.tray.overlay, Overlay::Menu(..));
+        if menu_opened {
+            self.view.tray.animate_menu_open(now);
+            self.play_tray_cue(InteractionCue::Menu);
+        } else {
+            self.view.tray.sync_overlay_motion(now);
+        }
+        rebound || menu_opened
+    }
+
+    fn poll_card_drag(&mut self, now: f64) -> bool {
+        let Some(pending) = self.clipboard.pending_drag.take() else {
+            return false;
+        };
+        // SAFETY: Query the owning UI thread's capture and current mouse state before entering OLE.
+        let held = unsafe { GetCapture() == self.hwnd && GetKeyState(i32::from(VK_LBUTTON)) < 0 };
+        if self
+            .clipboard
+            .should_abort_drag(&self.view.tray, &pending, held)
+        {
+            Session::release_tray_capture(self.hwnd);
+            return true;
+        }
+        match pending.reply.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                self.clipboard.pending_drag = Some(pending);
+                return false;
+            }
+            Ok(Some(mut payload)) => {
+                Session::release_tray_capture(self.hwnd);
+                self.run_ole_card_drag(&mut payload, pending.entries, now);
+            }
+            _ => {
+                Session::release_tray_capture(self.hwnd);
+                self.view.tray.message("clipboard.error", now);
+            }
+        }
+        true
+    }
+
+    fn run_ole_card_drag(
+        &mut self,
+        payload: &mut Payload,
+        entries: Vec<(EntryId, ClipboardKind)>,
+        now: f64,
+    ) {
+        self.clipboard.ole_drop.sync_bridge(
+            self.hwnd,
+            (self.view, self.surface),
+            (self.clipboard.active, now),
+        );
+        self.clipboard.ole_drop.bridge.borrow_mut().dragged_entries = entries;
+        let data_obj = OleDataObject::from_payload(payload);
+        let drop_src = OleDropSource::create();
+        let mut effect = DROPEFFECT_NONE;
+        // SAFETY: Runs a modal OLE drag loop on this STA thread with live COM objects.
+        unsafe { DoDragDrop(data_obj.0, drop_src.0, DROPEFFECT_COPY, &raw mut effect) };
+        {
+            let mut state = self.clipboard.ole_drop.bridge.borrow_mut();
+            state.dragged_entries.clear();
+            state.drag.category_cache.clear();
+        }
+        let _ = self.drain_drop_actions(now);
+    }
+
+    fn tray_key(&mut self, msg: &MSG, now: f64) -> bool {
+        let command = if msg.message == WM_KEYDOWN {
+            if self.view.tray.search || !matches!(self.view.tray.overlay, Overlay::None) {
+                return false;
+            }
+            self.view.tray.press_at(Hit::Delete, modifiers(), now)
+        } else {
+            self.clipboard.keyboard.character_command(
+                (self.hwnd, &mut self.view.tray),
+                msg.wParam,
+                now,
+            )
+        };
+        self.finish_tray_command(command, now)
+    }
+
+    fn finish_tray_command(&mut self, command: Option<Command>, now: f64) -> bool {
+        let query_edit =
+            self.clipboard
+                .dispatch_command((self.hwnd, &mut self.view.tray), command, now);
+        if query_edit {
+            self.query_time = Some(now);
+        }
+        !query_edit
+    }
+
+    fn tray_drop(&mut self, handle: usize, now: f64) {
+        let drop = DropFiles(handle as HDROP);
+        let capture = files(drop.0);
+        if self.clipboard.active && !self.view.running() {
+            self.clipboard
+                .import_files((self.hwnd, &mut self.view.tray), capture, now);
+        }
+    }
+
+    fn tray_right_click(&mut self, lparam: isize, now: f64) -> Option<bool> {
+        if has_active_tray_drag(self.clipboard, &self.view.tray) {
+            return None;
+        }
+        if self.view.tray.close_menu_animated(now) {
+            return Some(true);
+        }
+        let point = self.surface.page_point(self.view, lparam, now);
+        if !self
+            .view
+            .tray
+            .open_menu_at(&self.surface.tray_hit(point), point, now)
+        {
+            return None;
+        }
+        self.clipboard.keyboard.focused = true;
+        self.play_tray_cue(InteractionCue::Menu);
+        Some(true)
+    }
+
+    fn event(&mut self, msg: &MSG, now: f64) -> crate::Result<Option<bool>> {
+        if msg.message == WM_DROPFILES {
+            self.tray_drop(msg.wParam, now);
+            return Ok(Some(self.clipboard.active));
+        }
+        if !self.clipboard.active {
+            return Ok(None);
+        }
+        if msg.message == BLUR {
+            return Ok(Some(self.tray_blur(now)));
+        }
+        if self.view.running() {
+            return Ok(None);
+        }
+        match msg.message {
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                self.tray_pointer(msg, now).map(Some)
+            }
+            WM_RBUTTONUP => Ok(self.tray_right_click(msg.lParam, now)),
+            WM_IME_COMPOSITION if self.clipboard.keyboard.focused => Ok(Some(
+                TrayKeyboard::tray_ime(self.hwnd, &mut self.view.tray, false),
+            )),
+            WM_IME_ENDCOMPOSITION if self.clipboard.keyboard.focused => Ok(Some(
+                TrayKeyboard::tray_ime(self.hwnd, &mut self.view.tray, true),
+            )),
+            WM_CHAR if self.clipboard.keyboard.focused => Ok(Some(self.tray_key(msg, now))),
+            WM_KEYDOWN | WM_SYSKEYDOWN if self.clipboard.keyboard.focused => {
+                Ok(self.tray_keydown(msg, now))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn tray_keydown(&mut self, msg: &MSG, now: f64) -> Option<bool> {
+        let vk = msg.wParam;
+        if vk == usize::from(VK_ESCAPE) {
+            return self.try_tray_escape(now).then_some(true);
+        }
+        if matches!(self.view.tray.overlay, Overlay::Menu(..)) {
+            return self
+                .clipboard
+                .tray_menu_keydown((self.hwnd, &mut self.view.tray), vk, now);
+        }
+        let mods = modifiers();
+        if mods.control && vk == VK_F_KEY && matches!(self.view.tray.overlay, Overlay::None) {
+            self.view.tray.set_search_focus(true, now);
+            return Some(true);
+        }
+        match TrayKeyboard::text_keydown(&mut self.view.tray, vk, mods, now) {
+            CharAction::Consumed(Some(command)) => {
+                Some(self.finish_tray_command(Some(command), now))
+            }
+            CharAction::Consumed(None) => Some(true),
+            CharAction::Pass => self.tray_nav_or_delete_keydown(msg, mods, now),
+        }
+    }
+
+    fn tray_nav_or_delete_keydown(&mut self, msg: &MSG, mods: Modifiers, now: f64) -> Option<bool> {
+        let vk = msg.wParam;
+        if alt_down() && (vk == usize::from(VK_LEFT) || vk == usize::from(VK_RIGHT)) {
+            let delta = if vk == usize::from(VK_LEFT) { -1 } else { 1 };
+            let tray = &mut self.view.tray;
+            if let Some(cmd) = tray.strip.reorder_by(&mut tray.data, &tray.overlay, delta) {
+                self.clipboard
+                    .submit((self.hwnd, &mut self.view.tray), cmd, now);
+            }
+            return Some(true);
+        }
+        if msg.message == WM_KEYDOWN {
+            if let Some(dir) = text_move(vk)
+                && self
+                    .view
+                    .tray
+                    .card_input()
+                    .navigate_cards(dir, mods.shift, now)
+            {
+                self.play_tray_cue(InteractionCue::Select);
+                return Some(true);
+            }
+            if vk == usize::from(VK_SPACE) && self.view.tray.card_input().toggle_focused_card(now) {
+                self.play_tray_cue(InteractionCue::Select);
+                return Some(true);
+            }
+            if vk == usize::from(VK_DELETE) {
+                return Some(self.tray_key(msg, now));
+            }
+        }
+        None
+    }
+
+    fn tray_blur(&mut self, now: f64) -> bool {
+        // SAFETY: Skip a stale focus-loss message after a rapid reactivation.
+        if unsafe { GetFocus() } == self.hwnd {
+            return false;
+        }
+        self.clipboard.keyboard.reset(false);
+        self.tray_drag().cancel_active_tray_drags(now);
+        self.view.tray.set_hover(&Hit::Background, now);
+        self.close_private(now);
+        true
     }
 
     fn coalesce_wheel_delta(&self, msg: &MSG) -> f64 {
@@ -3688,7 +3254,9 @@ impl Preview {
     fn tray_wheel(&mut self, msg: &MSG, now: f64) -> bool {
         let was_scrolling = self.view.tray.scrolling();
         let raw = self.coalesce_wheel_delta(msg);
-        let (_, y) = self.wheel_point(msg.lParam, now);
+        let (_, y) = self
+            .surface
+            .wheel_point((self.hwnd, self.view), msg.lParam, now);
         let step = if y < 76.0 { 150.0 } else { 120.0 };
         let signed = if msg.message == WM_MOUSEHWHEEL {
             raw
@@ -3704,8 +3272,6 @@ impl Preview {
         self.view
             .tray
             .scroll_clamped((y, signed / 120.0 * step), cat_w, now);
-        // When smooth scroll is already driven by FrameClock, let the next vsync tick
-        // paint the updated target instead of firing redundant mid-frame repaints.
         self.view.tray.reduced_motion() || !was_scrolling || !self.clock.animating()
     }
 
@@ -3713,23 +3279,132 @@ impl Preview {
         if msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL {
             return Ok(self.tray_wheel(msg, now));
         }
+        let mut pulled = false;
         let hit = if msg.message == WM_MOUSELEAVE {
             Hit::Background
         } else {
-            let point = self.point(msg.lParam, now);
-            if self.handle_tray_drag_move(msg, point, now) {
+            let point = self.surface.page_point(self.view, msg.lParam, now);
+            if self.tray_drag().handle_tray_drag_move(msg, point, now) {
                 return Ok(true);
             }
-            self.tray_hit(point)
+            pulled = self.view.tray.motion.buttons.drag(point);
+            self.surface.tray_hit(point)
         };
-        let was_background = self.view.tray.hover == Hit::Background;
+        let was_background = self.view.tray.motion.hover == Hit::Background;
         if !self.view.tray.set_hover(&hit, now) {
-            return Ok(false);
+            return Ok(pulled);
         }
         if was_background {
-            self.track_leave()?;
+            super::WindowInput::track_window_leave(self.hwnd)?;
         }
         Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct TrayKeyboard {
+    focused: bool,
+    high: Option<u16>,
+}
+
+impl TrayKeyboard {
+    fn reset(&mut self, focused: bool) {
+        self.focused = focused;
+        self.high = None;
+    }
+
+    fn decode(&mut self, value: usize) -> Option<char> {
+        decode_character(&mut self.high, value)
+    }
+
+    fn paste_selection(hwnd: HWND, tray: &mut Tray, now: f64) -> Option<Command> {
+        if tray.sync.pending() {
+            return None;
+        }
+        if let Some(input) = tray.active_text_field() {
+            if let Ok(clip) = paste(hwnd) {
+                return input.insert(&clip, now);
+            }
+            tray.message("clipboard.readError", now);
+            return None;
+        }
+        if !matches!(tray.overlay, Overlay::None) {
+            return None;
+        }
+        tray.paste(sequence_number())
+    }
+
+    fn handle_text_clipboard_char(hwnd: HWND, tray: &mut Tray, ch: char, now: f64) -> CharAction {
+        let Some(input) = tray.active_text_field() else {
+            return CharAction::Pass;
+        };
+        match ch {
+            '\u{3}' => {
+                let sel = input.field.selected_text(input.text).to_owned();
+                if !sel.is_empty() {
+                    let _ = copy_text(hwnd, &sel);
+                }
+                CharAction::Consumed(None)
+            }
+            '\u{18}' => {
+                let cmd = input.cut(now, |cut| {
+                    let _ = copy_text(hwnd, cut);
+                });
+                CharAction::Consumed(cmd)
+            }
+            '\u{7f}' => CharAction::Consumed(input.backspace_word(now)),
+            _ => CharAction::Pass,
+        }
+    }
+
+    fn text_keydown(tray: &mut Tray, vk: usize, mods: Modifiers, now: f64) -> CharAction {
+        let Some(input) = tray.active_text_field() else {
+            return CharAction::Pass;
+        };
+        if let Some(dir) = text_move(vk) {
+            input.field.move_cursor(input.text, (dir, mods), now);
+            return CharAction::Consumed(None);
+        }
+        if vk == usize::from(VK_DELETE) {
+            return CharAction::Consumed(input.delete(mods.control, now));
+        }
+        CharAction::Pass
+    }
+
+    fn tray_ime(hwnd: HWND, tray: &mut Tray, ended: bool) -> bool {
+        let preedit = if ended {
+            String::new()
+        } else {
+            read_ime_preedit(hwnd)
+        };
+        if let Some(input) = tray.active_text_field() {
+            input.field.preedit = preedit;
+            return true;
+        }
+        false
+    }
+
+    fn character_command(
+        &mut self,
+        (hwnd, tray): (HWND, &mut Tray),
+        value: usize,
+        now: f64,
+    ) -> Option<Command> {
+        if let Some(ch) = self.decode(value) {
+            if let Some(input) = tray.active_text_field() {
+                input.field.preedit.clear();
+            }
+            if ch == '\u{16}' {
+                Self::paste_selection(hwnd, tray, now)
+            } else {
+                match Self::handle_text_clipboard_char(hwnd, tray, ch, now) {
+                    CharAction::Consumed(cmd) => cmd,
+                    CharAction::Pass => tray.character_at(ch, now),
+                }
+            }
+        } else {
+            None
+        }
     }
 }
 
@@ -3738,14 +3413,24 @@ enum CharAction {
     Consumed(Option<Command>),
 }
 
+fn text_move(vk: usize) -> Option<TextMove> {
+    match vk {
+        x if x == usize::from(VK_LEFT) => Some(TextMove::Left),
+        x if x == usize::from(VK_RIGHT) => Some(TextMove::Right),
+        x if x == usize::from(VK_HOME) => Some(TextMove::Home),
+        x if x == usize::from(VK_END) => Some(TextMove::End),
+        _ => None,
+    }
+}
+
 fn has_active_tray_drag(session: &Session, tray: &Tray) -> bool {
     session.card_drag_start.is_some()
         || session.pending_drag.is_some()
         || session.cat_strip_drag.is_some()
         || session.text_drag != 0
-        || tray.reorder.active.is_some()
-        || tray.reorder.pressed.is_some()
-        || tray.lasso_active()
+        || tray.strip.reorder.active.is_some()
+        || tray.strip.reorder.pressed.is_some()
+        || tray.selection.lasso_active()
 }
 
 fn clear_session_drags(
@@ -3759,12 +3444,14 @@ fn clear_session_drags(
     session.text_drag = 0;
     if session.cat_strip_drag.take().is_some() {
         let reduced = tray.reduced_motion();
-        tray.categories.release_overscroll(now, reduced);
+        tray.strip.scroll.release_overscroll(now, reduced);
     }
-    tray.search_field.preedit.clear();
-    tray.modal_field.preedit.clear();
-    tray.cancel_lasso(now);
-    tray.cancel_category_reorder_animated(slots, now);
+    tray.filter.field.preedit.clear();
+    tray.dialogs.modal_field.preedit.clear();
+    tray.card_input().cancel_lasso(now);
+    tray.strip
+        .reorder
+        .cancel_animated(slots, now, tray.motion_mode);
 }
 
 fn press_sound_cue(hit: &Hit) -> Option<InteractionCue> {
@@ -3797,56 +3484,22 @@ mod tests {
     }
 
     #[test]
-    fn ansi_rtf_preserves_code_page_bytes_without_reencoding_html() {
-        let data = b"{\\rtf1\\ansi\\ansicpg1252 caf\xe9 \x80}\0ignored";
-        assert_eq!(
-            rich_string(RTF, data),
-            r"{\rtf1\ansi\ansicpg1252 caf\'e9 \'80}"
-        );
-        assert!(rich_string(HTML, data).is_empty());
-        assert!(rich_string(RTF, b"{\\rtf1\\bin1 \xe9}").is_empty());
-    }
-
-    #[test]
-    fn html_and_rtf_blocks_roundtrip_without_touching_the_system_clipboard() -> io::Result<()> {
-        let mut payload = Payload::default();
-        payload.html.push_str("<b>Tiếng Việt</b>");
-        payload.rtf.push_str(r"{\rtf1 hello}");
-        payload.private = true;
-        let formats = blocks(&payload)?;
-        for (name, expected) in [(HTML, &payload.html), (RTF, &payload.rtf)] {
-            let id = registered(name)?;
-            let block = formats.iter().find(|b| b.format == id).unwrap();
-            let bytes = read_block(block.handle, 1024)?;
-            assert_eq!(rich_string(name, &bytes), **expected);
-            assert_eq!(bytes.as_slice()[expected.len()], 0);
-        }
-        assert!(formats.iter().any(|b| b.format == CF_UNICODETEXT));
-        let marker = registered("CanIncludeInClipboardHistory")?;
-        let block = formats.iter().find(|b| b.format == marker).unwrap();
-        assert!(!allow_history(&read_block(block.handle, 256)?));
-        assert!(!allow_history(&[1, 0]));
-        assert!(allow_history(&[1, 0, 0, 0]));
-        Ok(())
-    }
-
-    #[test]
-    fn shell_drop_is_wide_double_terminated_and_preserves_original_paths() -> io::Result<()> {
-        let paths = [r"C:\data\sổ.txt".to_owned(), r"C:\data\🌲.md".to_owned()];
-        let units = drop_units(&paths)?;
-        assert_eq!(&units[..10], &[20, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
-        assert_eq!(
-            String::from_utf16(&units[10..]).unwrap(),
-            format!("{}\0{}\0\0", paths[0], paths[1])
-        );
-        assert!(drop_units(&["C:\\a\0b".into()]).is_err());
-        assert!(drop_units(&[]).is_err());
-        Ok(())
+    fn changing_clipboard_focus_discards_pending_surrogates() {
+        let mut keyboard = TrayKeyboard::default();
+        keyboard.reset(true);
+        assert_eq!(keyboard.decode(0xd83d), None);
+        keyboard.reset(false);
+        assert!(!keyboard.focused);
+        assert_eq!(keyboard.decode(0xde80), None);
+        assert_eq!(keyboard.decode(0xd83d), None);
+        keyboard.reset(true);
+        assert!(keyboard.focused);
+        assert_eq!(keyboard.decode(0xde80), None);
     }
 
     #[test]
     fn keyboard_input_survives_surrogate_pairs_and_incomplete_characters() {
-        let mut session = Session::default();
+        let mut session = TrayKeyboard::default();
         assert_eq!(session.decode(0xd83d), None);
         assert_eq!(session.decode(0xde80), Some('🚀'));
         assert_eq!(session.decode(0xd800), None);
@@ -3956,6 +3609,31 @@ mod tests {
     }
 
     #[test]
+    fn ole_drop_drains_a_snapshot_and_defers_new_actions() {
+        let session = OleDropSession::default();
+        session
+            .bridge
+            .borrow_mut()
+            .queue
+            .extend([DropAction::Enter, DropAction::Leave]);
+        let batch = session.take_actions();
+        session
+            .bridge
+            .borrow_mut()
+            .queue
+            .push_back(DropAction::Enter);
+        assert!(matches!(
+            batch.as_slice(),
+            [DropAction::Enter, DropAction::Leave]
+        ));
+        assert!(matches!(
+            session.take_actions().as_slice(),
+            [DropAction::Enter]
+        ));
+        assert!(session.take_actions().is_empty());
+    }
+
+    #[test]
     fn ole_drag_enter_auto_expands_and_leave_timer_collapses_when_outside() {
         let mut session = OleDropSession::default();
         let mut view = crate::motion::MainView::new(crate::Layout {
@@ -3964,18 +3642,18 @@ mod tests {
         })
         .unwrap();
         assert_eq!(view.target(), NotchView::Compact);
-        session.drag_active = true;
-        session.auto_expanded |= view.target() == NotchView::Compact;
-        view.tray.set_drop_hover(true, 0.0);
-        view.navigate(NotchView::Secondary, 0.0);
+        let mut hover = super::super::HoverTimer::default();
+        assert!(session.enter(ptr::null_mut(), (&mut hover, &mut view), (0.0, false)));
+        assert!(session.drag_active);
         assert!(session.auto_expanded && view.target() == NotchView::Secondary);
         view.tray.step(140.0, 920.0);
         assert!((view.tray.drop_feedback_pose().glow - 0.65).abs() < 1e-6);
-        let collapse = std::mem::take(&mut session.auto_expanded);
-        assert!(collapse);
-        view.tray.set_drop_hover(false, 200.0);
-        view.navigate(NotchView::Compact, 200.0);
+        assert_eq!(view.target(), NotchView::Secondary);
+        assert!(!session.complete_leave(ptr::null_mut(), &mut view, (true, 180.0)));
+        assert!(session.auto_expanded && session.drag_active);
+        assert!(session.complete_leave(ptr::null_mut(), &mut view, (false, 200.0)));
         assert_eq!(view.target(), NotchView::Compact);
+        assert!(!session.drag_active);
         assert!(!session.auto_expanded);
     }
 
@@ -3984,10 +3662,11 @@ mod tests {
         let mut tray = Tray::default();
         tray.data = crate::compare::sample_cards();
         let id = tray.data.page.cards[0].entry.id;
-        tray.focus_search(0.0);
+        tray.set_search_focus(true, 0.0);
         tray.character_at('x', 5.0);
         tray.overlay = Overlay::Menu(id, 40.0, 120.0);
-        tray.begin_lasso((30.0, 110.0), Modifiers::default(), 10.0);
+        tray.card_input()
+            .begin_lasso((30.0, 110.0), Modifiers::default(), 10.0);
         let slots = vec![CategorySlotGeom {
             id: "All".into(),
             x: 0.0,
@@ -4004,22 +3683,22 @@ mod tests {
             step_tray_escape(&mut tray, &slots, 20.0),
             EscapeOutcome::Handled(None)
         ));
-        assert!(tray.reorder.pressed.is_none() && tray.lasso_active());
+        assert!(tray.strip.reorder.pressed.is_none() && tray.selection.lasso_active());
         assert!(matches!(
             step_tray_escape(&mut tray, &slots, 30.0),
             EscapeOutcome::Handled(None)
         ));
-        assert!(!tray.lasso_active() && matches!(tray.overlay, Overlay::Menu(..)));
+        assert!(!tray.selection.lasso_active() && matches!(tray.overlay, Overlay::Menu(..)));
         assert!(matches!(
             step_tray_escape(&mut tray, &slots, 40.0),
             EscapeOutcome::Handled(None)
         ));
-        assert!(matches!(tray.overlay, Overlay::None) && tray.closing_menu().is_some());
+        assert!(matches!(tray.overlay, Overlay::None) && tray.motion.menu.closing_menu().is_some());
         assert!(matches!(
             step_tray_escape(&mut tray, &slots, 50.0),
             EscapeOutcome::Handled(Some(Command::Refresh))
         ));
-        assert!(tray.query.is_empty() && tray.search);
+        assert!(tray.filter.query.is_empty() && tray.search);
         assert!(matches!(
             step_tray_escape(&mut tray, &slots, 60.0),
             EscapeOutcome::Handled(None)
@@ -4045,8 +3724,9 @@ mod tests {
         session.card_drag_start = Some((id, (40.0, 120.0)));
         session.cat_strip_drag = Some((30.0, 0.0));
         session.text_drag = 1;
-        tray.search_field.preedit = "đ".into();
-        tray.begin_lasso((30.0, 110.0), Modifiers::default(), 10.0);
+        tray.filter.field.preedit = "đ".into();
+        tray.card_input()
+            .begin_lasso((30.0, 110.0), Modifiers::default(), 10.0);
         tray.begin_category_press(CategoryPress {
             id: "All".into(),
             start: (25.0, 54.0),
@@ -4059,11 +3739,11 @@ mod tests {
         clear_session_drags(&mut session, &mut tray, &slots, 20.0);
         tray.set_hover(&Hit::Background, 20.0);
         tray.open_menu_at(&Hit::Card(id), (40.0, 120.0), 20.0);
-        assert!(tray.close_menu_animated(25.0) && tray.closing_menu().is_some());
-        tray.clear_closing_menu();
+        assert!(tray.close_menu_animated(25.0) && tray.motion.menu.closing_menu().is_some());
+        tray.motion.menu.clear_closing();
         assert!(!has_active_tray_drag(&session, &tray));
-        assert!(tray.search_field.preedit.is_empty());
-        assert_eq!(tray.hover, Hit::Background);
-        assert!(tray.closing_menu().is_none());
+        assert!(tray.filter.field.preedit.is_empty());
+        assert_eq!(tray.motion.hover, Hit::Background);
+        assert!(tray.motion.menu.closing_menu().is_none());
     }
 }

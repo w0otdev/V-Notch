@@ -1,4 +1,3 @@
-//! ClipboardTray.xaml geometry, input regions and layered card rendering.
 use super::Result;
 use super::canvas::{Canvas, Color, Rect, Target, WHITE, layout_count, pixel_bound, tint};
 use super::motion::{Frame, progress};
@@ -6,8 +5,9 @@ use super::render::byte;
 use super::settings_editor::SWATCHES;
 use super::text::{Font, Weight};
 use super::tray::{
-    CardAnimPose, CardPose, CategoryInteractionPose, CategoryPillPose, CategorySlotGeom,
-    ClosingMenu, CopiedPose, Hit, LockPose, MenuRow, MenuSurfacePose, Overlay, TextField, Tray,
+    CardAnimPose, CardPose, CardViewport, CategoryInteractionPose, CategoryPillPose,
+    CategorySlotGeom, ChromePose, ClosingMenu, CopiedPose, Hit, LockPose, MenuRow, MenuSurfacePose,
+    ModalPose, Overlay, TextField, Tray,
 };
 use super::tray_store::Approval;
 use image::{GrayImage, RgbaImage};
@@ -23,14 +23,14 @@ use vnotch_core::imaging::blur::{box_blur_horizontal, box_blur_vertical};
 use zeroize::Zeroize;
 
 const ACCENT: Color = [215, 217, 222];
-const SURFACE: Color = [32, 32, 40];
-// SF Pro Display line boxes measured from ApprovalText and the TrayButton presenters.
+pub(crate) const GLASS_READING_SHADE: f64 = 0.67;
+pub(crate) const SURFACE: Color = [32, 32, 40];
 const APPROVAL_LINE: f64 = 16.11;
 const APPROVAL_BUTTON: f64 = 26.32;
-const DELETE: Color = [255, 69, 58];
+pub(crate) const DELETE: Color = [255, 69, 58];
 type Labels = HashMap<String, String>;
 
-fn resolve_accent(accent: &str) -> (Color, Color) {
+pub(crate) fn resolve_accent(accent: &str) -> (Color, Color) {
     let key = accent.trim();
     if key.is_empty() || key.eq_ignore_ascii_case("default") || key.eq_ignore_ascii_case("slate") {
         return (ACCENT, [228, 230, 235]);
@@ -232,10 +232,10 @@ mod tests {
             view.navigate(NotchView::Secondary, 1000.0);
             view.tray.data = crate::compare::sample_cards();
             let id = view.tray.data.page.cards[0].entry.id;
-            view.tray.selected.insert(id);
+            view.tray.selection.ids_mut().insert(id);
             for width in [420.0, 560.0, 920.0, 624.0] {
                 view.tray.width = width;
-                view.tray.categories.offset = 40.0;
+                view.tray.strip.scroll.offset = 40.0;
                 view.tray.cards.offset = 35.0;
                 let frame = view.frame(1800.0);
                 assert_eq!(frame.width, width);
@@ -252,7 +252,7 @@ mod tests {
                     assert_eq!(&panel.hit((x + w / 2.0, y + h / 2.0)), hit);
                 }
             }
-            view.tray.selected.clear();
+            view.tray.selection.ids_mut().clear();
             renderer.draw(&view.frame(1800.0), &Default::default(), &view)?;
             assert_eq!(
                 renderer.tray.as_ref().unwrap().hit((624.0 - 74.0, 14.0)),
@@ -468,6 +468,7 @@ mod tests {
         view.tray.data.page.cards[0].entry.source_app = "CustomApp".into();
         view.tray.data.page.cards[0].entry.source_executable = custom_exe.into();
         view.tray
+            .icons
             .set_source_icon(custom_exe, std::sync::Arc::new(icon));
         ui.draw(&frame, &Default::default(), &view)?;
         let hydrated_card0 = badge_pixels(&ui.surface, 67);
@@ -476,6 +477,31 @@ mod tests {
         assert!(hydrated_card0.iter().any(|p| p[0] != p[1] || p[1] != p[2]));
         assert_eq!(kept_card1, notes_card1);
         Ok(())
+    }
+
+    #[test]
+    fn cached_card_preserves_coverage_over_glass() {
+        let _overlay = crate::canvas::GlassOverlay::begin();
+        let mut image = RgbaImage::new(3, 1);
+        let mut target = dash_target(&mut image, (0., 0.), 1.);
+        target.opacity = 1.;
+        let mut card = RgbaImage::new(1, 1);
+        card.as_mut().copy_from_slice(&[240, 180, 120, 255]);
+        blit_card_surface(&mut target, &card, (0, 0));
+        blit_card_surface_alpha(&mut target, &card, (1, 0), 0.5);
+        card.as_mut().copy_from_slice(&[120, 90, 60, 128]);
+        blit_card_surface(&mut target, &card, (2, 0));
+        assert_eq!(image.get_pixel(0, 0).0, [240, 180, 120, 255]);
+        assert_eq!(image.get_pixel(1, 0).0, [120, 90, 60, 128]);
+        let mut scaled = [[0; 4]];
+        blend_scaled_row(
+            (&[[120, 90, 60, 128]], &mut scaled),
+            (1, 0, 0),
+            (0, 255),
+            (0.5, 1., 0..1),
+        );
+        assert_eq!(scaled[0], [120, 90, 60, 128]);
+        assert_eq!(image.get_pixel(2, 0).0, scaled[0]);
     }
 
     fn dash_target(image: &mut RgbaImage, origin: (f64, f64), scale: f64) -> Target<'_> {
@@ -493,6 +519,32 @@ mod tests {
             scale,
             opacity: 0.75,
         }
+    }
+
+    #[test]
+    fn glass_dialog_buttons_distinguish_cancel_primary_and_delete() -> Result<()> {
+        let mut image = RgbaImage::new(180, 120);
+        let mut font = Font::display(96, Weight::Bold)?;
+        let mut canvas = Canvas {
+            target: dash_target(&mut image, (0., 0.), 1.),
+            font: &mut font,
+        };
+        let pose = crate::tray::ControlPose {
+            transform: Default::default(),
+            hover: 0.,
+            press: 0.,
+        };
+        for (y, action) in [(0., None), (40., Some(ACCENT)), (80., Some(DELETE))] {
+            paint_dialog_button(&mut canvas, [0., y, 162., 32.], ("OK", action, true), pose)?;
+            assert_eq!(canvas.target.opacity, 0.75);
+        }
+        let cancel = image.get_pixel(24, 16);
+        let primary = image.get_pixel(24, 56);
+        let delete = image.get_pixel(24, 96);
+        assert!(cancel[3] > 0 && cancel[3] < primary[3]);
+        assert!(delete[0] > delete[1]);
+        assert_eq!(image.get_pixel(0, 0)[3], 0);
+        Ok(())
     }
 
     #[test]
@@ -641,11 +693,9 @@ mod tests {
         let mut panel = TrayView::new(120, &locale)?;
         let (w, h) = (984 * 120 / 96, 416 * 120 / 96);
         let mut img = RgbaImage::new(w, h);
-        // Prime cache during settled frame.
         let settled = view.frame(1800.0);
         panel.draw(perf_draw_target(&mut img), &view, &settled)?;
         assert_eq!(panel.card_cache.len(), 4);
-        // Hover card 1, start scroll, and trigger scroll-in entrance track on card 2.
         let card1 = view.tray.data.page.cards[1].entry.id;
         view.tray.set_hover(&Hit::Card(card1), 1810.0);
         view.tray.scroll_clamped((140.0, 60.0), 920.0, 1810.0);
@@ -722,6 +772,25 @@ mod tests {
     }
 
     #[test]
+    fn label_morph_keeps_the_add_button_after_modal_hits_replace_the_toolbar() -> Result<()> {
+        let mut tray = Tray::default();
+        let mut ui = TrayView::new(120, &vnotch_core::i18n::LocaleService::new(&[]))?;
+        let source = [616., 4., 28., 28.];
+        ui.hits.push((source, Hit::Add));
+        let _ = tray.press_at(Hit::Add, Default::default(), 10.);
+        ui.track_dialog_source(&tray);
+        assert_eq!(ui.dialog_source, Some(source));
+        ui.hits.clear();
+        let _ = tray.press_at(Hit::Cancel, Default::default(), 90.);
+        ui.track_dialog_source(&tray);
+        assert_eq!(ui.dialog_source, Some(source));
+        tray.step(400., 920.);
+        ui.track_dialog_source(&tray);
+        assert!(ui.dialog_source.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn ct1_ct2_exiting_modals_render_without_registering_hits() -> Result<()> {
         let mut view = MainView::new(Layout {
             island: false,
@@ -787,7 +856,7 @@ mod tests {
         let (mut view, img_id, file_id) = sensitive_media_view()?;
         let (jobs, queue) = crossbeam_channel::bounded(4);
         view.tray.sync_thumbnails(1.0, &jobs);
-        assert!(queue.is_empty() && view.tray.mask_fade(img_id) < 1e-6);
+        assert!(queue.is_empty() && view.tray.viewport().mask_fade(img_id) < 1e-6);
         let mut ui = Renderer::new(96, false)?;
         ui.draw(&view.frame(1800.0), &Default::default(), &view)?;
         let masked = ui.surface.clone();
@@ -796,7 +865,7 @@ mod tests {
         view.tray.sync_thumbnails(1.0, &jobs);
         let slot = queue.try_recv().unwrap().slot.upgrade().unwrap();
         let _ = slot.set(Some(striped_thumbnail()?));
-        view.tray.poll_thumbnails();
+        view.tray.poll_thumbnails_at(0.0);
         view.tray.sync_masks(1880.0, false)?;
         ui.draw(&view.frame(1880.0), &Default::default(), &view)?;
         let mid = ui.surface.clone();
@@ -825,8 +894,33 @@ mod tests {
         view.tray.sync_masks(100.0, true)?;
         assert!(!view.tray.animating_masks());
         reveal_card(&mut view.tray, id, "report.pdf", 110.0);
-        assert!((view.tray.mask_fade(id) - 1.0).abs() < 1e-6);
+        assert!((view.tray.viewport().mask_fade(id) - 1.0).abs() < 1e-6);
         assert!(!view.tray.animating_masks());
+        Ok(())
+    }
+
+    #[test]
+    fn glass_categories_keep_labels_visible_on_white() -> Result<()> {
+        let mut view = MainView::new(Layout {
+            island: false,
+            widget: true,
+        })?;
+        "liquidglass".clone_into(&mut view.settings.notch_style);
+        view.toggle(0.0);
+        view.navigate(NotchView::Secondary, 1000.0);
+        (view.tray.data, view.tray.width) = (crate::compare::sample_cards(), 624.0);
+        let _ = view.tray.select_category_direct("Links");
+        view.tray.step(1800.0, 624.0);
+        let locale = vnotch_core::i18n::LocaleService::new(&[]);
+        let mut tv = TrayView::new(96, &locale)?;
+        let mut img = RgbaImage::from_pixel(624, 268, image::Rgba([255; 4]));
+        let f0 = view.frame(1800.0);
+        let mut target = dash_target(&mut img, (0.0, 0.0), 1.0);
+        target.opacity = 1.;
+        tv.draw(target, &view, &f0)?;
+        let pin = tv.category_slots.iter().find(|s| s.id == "Pin").unwrap();
+        let x = pixel_bound(20. + pin.x + 6.);
+        assert!(img.get_pixel(x, 54)[0] <= 90);
         Ok(())
     }
 
@@ -848,12 +942,16 @@ mod tests {
         tv.draw(dash_target(&mut img, (0.0, 0.0), 1.0), &view, &f0)?;
         let slots = tv.category_slots.clone();
         let links_x = slots.iter().find(|s| s.id == "Links").unwrap().x;
-        view.tray.sync_category_pill(&slots, 1800.0);
+        view.tray
+            .strip
+            .sync_pill(&slots, 1800.0, view.tray.motion_mode);
         let _ = view.tray.select_category_direct("Pin");
-        view.tray.hover = Hit::Category("Links".into());
-        view.tray.sync_category_pill(&slots, 1900.0);
+        view.tray.motion.hover = Hit::Category("Links".into());
+        view.tray
+            .strip
+            .sync_pill(&slots, 1900.0, view.tray.motion_mode);
         view.tray.step(1945.0, 624.0);
-        let pill = view.tray.category_pill();
+        let pill = view.tray.strip.pill_pose();
         assert!(pill.x < links_x + 5.0 && pill.x + pill.width * pill.scale_x > links_x + 6.0);
         img.fill(0);
         let f1 = view.frame(1945.0);
@@ -897,7 +995,6 @@ impl NumberFormat {
         let mut end = digits.len();
         let mut group = 0;
         for width in self.grouping.iter().copied() {
-            // NLS terminates repeating groups with zero, e.g. 3;2;0 in hi-IN.
             if width == 0 {
                 while group > 0 && end > group {
                     end -= group;
@@ -931,7 +1028,6 @@ fn approval_message(template: &str, item: &Approval, numbers: &NumberFormat) -> 
         names.push_str(" +");
         names.push_str(&(paths.len() - count).to_string());
     }
-    // Match the one decimal place and ties-to-even rounding of the WPF N1 format.
     let scaled = i128::from(item.file_bytes.max(0)) * 10;
     let units = scaled / 1_048_576;
     let fraction = scaled % 1_048_576;
@@ -1264,6 +1360,7 @@ pub struct TrayView {
     regular: Font,
     assets: Option<TrayAssets>,
     hits: Vec<(Rect, Hit)>,
+    dialog_source: Option<Rect>,
     pub category_slots: Vec<CategorySlotGeom>,
     pub category_width: f64,
     pub search_rect: Rect,
@@ -1288,6 +1385,7 @@ impl TrayView {
             regular: Font::display(dpi, Weight::Regular)?,
             assets: None,
             hits: Vec::new(),
+            dialog_source: None,
             category_slots: Vec::new(),
             category_width: 0.0,
             search_rect: [0.0; 4],
@@ -1352,32 +1450,27 @@ impl TrayView {
             .collect()
     }
 
-    fn prepare_draw(&mut self) -> Result<()> {
-        self.hits.clear();
-        self.category_slots.clear();
-        self.search_edge_mask = 0;
-        if self.assets.is_none() {
-            let labels = self.pending_labels.take().unwrap_or_default();
-            self.assets = Some(TrayAssets::load(self.dpi, &self.culture, labels)?);
-        }
-        Ok(())
-    }
-
-    pub fn draw(
-        &mut self,
-        target: Target<'_>,
-        view: &crate::motion::MainView,
-        frame: &Frame,
-    ) -> Result<()> {
-        self.prepare_draw()?;
+    fn draw_panel<'a>(
+        &'a mut self,
+        target: Target<'a>,
+        view: &'a crate::motion::MainView,
+    ) -> Result<Panel<'a>> {
         let assets = self.assets.as_ref().ok_or("Missing tray assets")?;
         let (accent, _) = resolve_accent(&view.settings.accent_color);
-        let mut panel = Panel {
+        let tray = &view.tray;
+        Ok(Panel {
             canvas: Canvas {
                 target,
                 font: &mut self.font,
             },
-            tray: &view.tray,
+            tray,
+            viewport: tray.viewport(),
+            chrome: tray.fx.chrome.display_pose(
+                (tray.search, !tray.filter.query.is_empty()),
+                tray.motion_mode,
+            ),
+            modal: tray.dialogs.pose(&tray.overlay, tray.motion_mode),
+            dialog_source: self.dialog_source,
             semibold: &mut self.semibold,
             medium: &mut self.medium,
             regular: &mut self.regular,
@@ -1396,11 +1489,58 @@ impl TrayView {
             search_edge_mask: &mut self.search_edge_mask,
             accent,
             blur_effects: view.settings.enable_blur_effects,
-            liquid_glass: view
-                .settings
-                .notch_style
-                .eq_ignore_ascii_case("liquidglass"),
+            liquid_glass: Self::liquid_style(view),
+        })
+    }
+
+    fn liquid_style(view: &crate::motion::MainView) -> bool {
+        view.settings
+            .notch_style
+            .eq_ignore_ascii_case("liquidglass")
+    }
+
+    fn track_dialog_source(&mut self, tray: &Tray) {
+        let trigger = match &tray.overlay {
+            Overlay::Label(_) => Hit::Add,
+            Overlay::Confirm(_, true) => Hit::Empty,
+            Overlay::Confirm(_, false) => Hit::Delete,
+            Overlay::ResetPersonal(_) => Hit::ForgotPin,
+            _ => {
+                let modal = &tray.dialogs.modal;
+                if modal.label_exiting().is_none()
+                    && modal.confirm_exiting().is_none()
+                    && modal.reset_exiting().is_none()
+                {
+                    self.dialog_source = None;
+                }
+                return;
+            }
         };
+        if let Some((area, _)) = self.hits.iter().rev().find(|(_, hit)| *hit == trigger) {
+            self.dialog_source = Some(*area);
+        }
+    }
+
+    fn prepare_draw(&mut self) -> Result<()> {
+        self.hits.clear();
+        self.category_slots.clear();
+        self.search_edge_mask = 0;
+        if self.assets.is_none() {
+            let labels = self.pending_labels.take().unwrap_or_default();
+            self.assets = Some(TrayAssets::load(self.dpi, &self.culture, labels)?);
+        }
+        Ok(())
+    }
+
+    pub fn draw(
+        &mut self,
+        target: Target<'_>,
+        view: &crate::motion::MainView,
+        frame: &Frame,
+    ) -> Result<()> {
+        self.track_dialog_source(&view.tray);
+        self.prepare_draw()?;
+        let mut panel = self.draw_panel(target, view)?;
         self.category_width = panel.paint_page(frame, &view.settings.accent_color)?;
         Ok(())
     }
@@ -1429,6 +1569,10 @@ impl TrayCaches<'_> {
 struct Panel<'a> {
     canvas: Canvas<'a>,
     tray: &'a Tray,
+    viewport: CardViewport<'a>,
+    chrome: ChromePose,
+    modal: ModalPose,
+    dialog_source: Option<Rect>,
     semibold: &'a mut Font,
     medium: &'a mut Font,
     regular: &'a mut Font,
@@ -1961,9 +2105,7 @@ fn paint_drop_border(target: &mut Target<'_>, width: f64) {
     }
 }
 
-fn scaled_rect([x, y, width, height]: Rect, scale: f64) -> Rect {
-    scaled_rect_anchored([x, y, width, height], (scale, scale), (0.5, 0.5))
-}
+pub(crate) use crate::dialogs::scaled_rect;
 
 fn scaled_rect_anchored(
     [x, y, width, height]: Rect,
@@ -1978,6 +2120,119 @@ fn scaled_rect_anchored(
         new_w,
         new_h,
     ]
+}
+
+pub(crate) fn paint_search_field(
+    canvas: &mut Canvas<'_>,
+    field: Rect,
+    (accent, glow, glass): (Color, f64, bool),
+) {
+    let [x, y, width, height] = field;
+    let radius = height * 0.5;
+    let rim = tint([44; 3], accent, glow);
+    let fill = tint([19; 3], [30, 31, 36], glow * 0.65);
+    if glass {
+        canvas.glass_box(field, radius, (GLASS_READING_SHADE, 0.));
+        canvas.glass_outline(field, radius, rim);
+    } else {
+        canvas.group(field, |canvas| {
+            canvas.fill(field, radius, rim);
+            canvas.fill([x + 1., y + 1., width - 2., height - 2.], radius - 1., fill);
+        });
+    }
+}
+
+pub(crate) fn paint_toolbar_hover(canvas: &mut Canvas<'_>, area: Rect, hover: f64) {
+    if hover > 0.001 {
+        let opacity = canvas.target.opacity;
+        canvas.target.opacity *= hover;
+        paint_glass_pill(canvas, area, area[3] * 0.5, [30; 3]);
+        canvas.target.opacity = opacity;
+    }
+}
+
+fn paint_modal_box(
+    canvas: &mut Canvas<'_>,
+    (frame, radius): (Rect, f64),
+    rim: (Color, Color, Color),
+    glass: bool,
+) {
+    if glass {
+        canvas.glass_box(frame, radius, (GLASS_READING_SHADE, 0.));
+        canvas.glass_outline(frame, radius, rim.1);
+        return;
+    }
+    canvas.gradient(frame, radius, rim);
+    canvas.fill(
+        [
+            frame[0] + 1.0,
+            frame[1] + 1.0,
+            frame[2] - 2.0,
+            frame[3] - 2.0,
+        ],
+        radius - 1.0,
+        [27; 3],
+    );
+}
+
+pub(crate) const CONFIRM_SIZE: (f64, f64) = (384., 154.);
+
+pub(crate) fn paint_confirm_box(
+    canvas: &mut Canvas<'_>,
+    (cx, cy): (f64, f64),
+    (pulse, button): (f64, crate::motion::ButtonTransform),
+    (glass, morph): (bool, Option<crate::menu_motion::DialogFrame>),
+) -> Rect {
+    let rim = (
+        tint([110, 48, 44], DELETE, 0.55 * pulse),
+        tint([82, 38, 36], DELETE, 0.45 * pulse),
+        tint([64, 34, 34], DELETE, 0.35 * pulse),
+    );
+    let (w, h) = CONFIRM_SIZE;
+    let rect = [cx - w * 0.5, cy - h * 0.5, w, h];
+    let area = morph.map_or_else(|| button.rect(rect), |frame| frame.rect);
+    let radius = morph.map_or(button.radius(17.), |frame| frame.radius);
+    paint_modal_box(canvas, (area, radius), rim, glass);
+    rect
+}
+
+pub(crate) fn dialog_button_rects(center: f64, top: f64) -> [Rect; 2] {
+    [center - 87., center + 87.].map(|x| [x - 81., top, 162., 32.])
+}
+
+pub(crate) fn paint_dialog_button(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    (text, action, glass): (&str, Option<Color>, bool),
+    pose: crate::tray::ControlPose,
+) -> Result<()> {
+    let pill = pose.transform.rect(area);
+    let opacity = canvas.target.opacity;
+    canvas.target.opacity *= 1.0 - 0.28 * pose.press;
+    let radius = pill[3] * 0.5;
+    let ink = if !glass {
+        let base = action.unwrap_or([51; 3]);
+        let fill = tint(base, WHITE, 20.0 / 255.0 * pose.hover);
+        paint_glass_pill(canvas, pill, radius, fill);
+        WHITE
+    } else if let Some(accent) = action {
+        use vnotch_core::imaging::palette::get_contrast_ratio;
+        let (fill, ink, ..) = chip_palette(true, pose.hover, accent);
+        canvas.fill(pill, radius, fill);
+        if get_contrast_ratio(fill, WHITE) > get_contrast_ratio(fill, ink) {
+            WHITE
+        } else {
+            ink
+        }
+    } else {
+        let (fill, ink, ..) = inactive_palette(pose.hover, ACCENT, true);
+        canvas.glass_control(pill, radius, (fill, [44; 3]));
+        ink
+    };
+    let center = (area[0] + area[2] * 0.5, area[1] + area[3] * 0.5);
+    let result = canvas.label(text, pose.transform.point(center), (12.5, ink));
+    canvas.target.opacity = opacity;
+    result
 }
 
 fn paint_glass_pill(canvas: &mut Canvas<'_>, area: Rect, radius: f64, fill: Color) {
@@ -2008,11 +2263,13 @@ fn paint_menu_shell_anchored(
     anchor: (f64, f64),
 ) {
     let area = scaled_rect_anchored(rect, scale, anchor);
-    canvas.gradient(area, 12.0, ([76; 3], [46; 3], [36; 3]));
+    let strain = (scale.0 - 1.0).hypot(scale.1 - 1.0);
+    let radius = 12.0 * (1.0 + crate::motion::rubber_band(strain, 0.35));
+    canvas.gradient(area, radius, ([76; 3], [46; 3], [36; 3]));
     if area[2] > 2.0 && area[3] > 2.0 {
         canvas.fill(
             [area[0] + 1.0, area[1] + 1.0, area[2] - 2.0, area[3] - 2.0],
-            11.0,
+            radius - 1.0,
             [28, 28, 32],
         );
     }
@@ -2037,7 +2294,7 @@ fn icon_bounds(
     (x0..x1, y0..y1)
 }
 
-fn clip_subrect(target: &Target<'_>, area: Rect) -> super::clock::Clip {
+pub(crate) fn clip_subrect(target: &Target<'_>, area: Rect) -> super::clock::Clip {
     let (scale, origin, saved) = (target.scale, target.origin, target.clip);
     super::clock::Clip {
         left: saved
@@ -2131,7 +2388,25 @@ fn paint_clear_icon(target: &mut Target<'_>, center: (f64, f64), zoom: f64, ink:
     }
 }
 
-fn chip_palette(selected: bool, hover: f64, accent: Color) -> (Color, Color, Color, Color) {
+pub(crate) fn inactive_palette(
+    hover: f64,
+    accent: Color,
+    glass: bool,
+) -> (Color, Color, Color, Color) {
+    let normal = chip_palette(false, hover, accent);
+    if glass {
+        let secondary = tint(crate::canvas::HISTORY_SECONDARY, WHITE, hover);
+        (normal.0, WHITE, secondary, secondary)
+    } else {
+        normal
+    }
+}
+
+pub(crate) fn chip_palette(
+    selected: bool,
+    hover: f64,
+    accent: Color,
+) -> (Color, Color, Color, Color) {
     if selected {
         (
             tint(accent, WHITE, 0.10 * hover),
@@ -2237,7 +2512,7 @@ fn blend_scaled_row(
         let a = (sample(3) * mul + 127) / 255;
         if a != 0 {
             let inv = 255 - a;
-            for (ch, slot) in dst_px[col as usize][..3].iter_mut().enumerate() {
+            for (ch, slot) in dst_px[col as usize].iter_mut().enumerate() {
                 let s = (sample(ch) * mul + 127) / 255;
                 *slot = ((u16::from(*slot) * inv + 127) / 255 + s).min(255) as u8;
             }
@@ -2249,12 +2524,9 @@ fn scaled_surface_clip(
     target: &Target<'_>,
     center: (f64, f64),
     (bw, bh): (u32, u32),
-    card_scale: f64,
+    (sx, sy): (f64, f64),
 ) -> Option<[u32; 4]> {
-    let half = (
-        f64::from(bw) * 0.5 * card_scale,
-        f64::from(bh) * 0.5 * card_scale,
-    );
+    let half = (f64::from(bw) * 0.5 * sx, f64::from(bh) * 0.5 * sy);
     let x0 = pixel_bound((center.0 - half.0).floor()).max(target.clip.left);
     let x1 = pixel_bound((center.0 + half.0).ceil())
         .min(target.clip.right)
@@ -2289,14 +2561,16 @@ fn blit_scaled_surface(
         (target.origin.0 + x + 105.0) * scale,
         (target.origin.1 + y + 79.0) * scale,
     );
-    let Some([x0, y0, x1, y1]) = scaled_surface_clip(target, center, (bw, bh), card_scale) else {
+    let axes = crate::motion::liquid_axes(card_scale);
+    let Some([x0, y0, x1, y1]) = scaled_surface_clip(target, center, (bw, bh), axes) else {
         return;
     };
     let (dst_stride, (src_px, _)) = (target.image.width() as usize, buf.as_raw().as_chunks::<4>());
     let (dst_px, _) = target.image.as_mut().as_chunks_mut::<4>();
-    let (max_y, inv_scale) = (f64::from(bh - 1), 1.0 / card_scale);
+    let max_y = f64::from(bh - 1);
+    let (inv_x, inv_y) = (axes.0.recip(), axes.1.recip());
     for row in y0..y1 {
-        let sy = (f64::from(row) + 0.5 - center.1) * inv_scale + f64::from(bh) * 0.5 - 0.5;
+        let sy = (f64::from(row) + 0.5 - center.1) * inv_y + f64::from(bh) * 0.5 - 0.5;
         if !(-0.5..=max_y + 0.5).contains(&sy) {
             continue;
         }
@@ -2308,7 +2582,7 @@ fn blit_scaled_surface(
             (src_px, &mut dst_px[start..start + dst_stride]),
             (bw, top_u as usize, (top_u + 1).min(bh - 1) as usize),
             (wy, mul),
-            (center.0, inv_scale, x0..x1),
+            (center.0, inv_x, x0..x1),
         );
     }
 }
@@ -2448,7 +2722,7 @@ fn blit_card_surface_alpha(
             let sa = (u16::from(src[3]) * mul + 127) / 255;
             if sa != 0 {
                 let inv = 255 - sa;
-                for ch in 0..3 {
+                for ch in 0..4 {
                     let ps = (u16::from(src[ch]) * mul + 127) / 255;
                     dst[ch] = ((u16::from(dst[ch]) * inv + 127) / 255 + ps).min(255) as u8;
                 }
@@ -2475,14 +2749,13 @@ fn blit_card_surface(target: &mut Target<'_>, buf: &RgbaImage, origin: (i32, i32
         for (dst, src) in dst_row.iter_mut().zip(src_row) {
             let alpha = src[3];
             if alpha == 255 {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
+                *dst = *src;
             } else if alpha != 0 {
                 let inv = u16::from(255 - alpha);
                 dst[0] = blend_premul_channel(dst[0], src[0], inv);
                 dst[1] = blend_premul_channel(dst[1], src[1], inv);
                 dst[2] = blend_premul_channel(dst[2], src[2], inv);
+                dst[3] = blend_premul_channel(dst[3], alpha, inv);
             }
         }
     }
@@ -2524,7 +2797,7 @@ struct TrayLayers {
 
 impl TrayLayers {
     fn sample(tray: &Tray, frame: &Frame) -> Self {
-        let elapsed = tray.entrance_elapsed(frame.now - frame.tray_exit);
+        let elapsed = tray.fx.entrance_elapsed(frame.now - frame.tray_exit);
         let reduced = tray.reduced_motion();
         let layer = |delay, duration, drift, exit_delay| {
             let (opacity, dy) = match elapsed {
@@ -2542,7 +2815,6 @@ impl TrayLayers {
             search: layer(0.0, 300.0, 6.0, 40.0),
             toolbar: layer(20.0, 300.0, 6.0, 40.0),
             categories: layer(40.0, 320.0, 8.0, 20.0),
-            // Individual cards own their full-motion entrance.
             cards: layer(-1.0, 1.0, 0.0, 0.0),
             panels: layer(60.0, 360.0, 10.0, 0.0),
         }
@@ -2559,7 +2831,8 @@ impl Panel<'_> {
         self.import_progress_bar();
         self.canvas.target.opacity = opacity * (1.0 - progress(frame.tray_exit, 180.0)).powi(5);
         self.drop_border();
-        let empty = self.tray.data.page.cards.is_empty() && self.tray.departing_cards().is_empty();
+        let empty =
+            self.tray.data.page.cards.is_empty() && self.tray.fx.departing_cards().is_empty();
         let (fade, dy) = if empty { layers.panels } else { layers.cards };
         self.canvas.target.opacity = opacity * fade;
         self.cards(dy)?;
@@ -2572,7 +2845,7 @@ impl Panel<'_> {
     }
 
     fn import_progress_bar(&mut self) {
-        let pose = self.tray.chrome_pose();
+        let pose = self.chrome;
         let Some(ratio) = pose.import_progress else {
             return;
         };
@@ -2629,10 +2902,10 @@ impl Panel<'_> {
     }
 
     fn status(&mut self) -> Result<()> {
-        let Some((key, _)) = self.tray.status else {
+        let Some((key, _)) = self.tray.dialogs.status else {
             return Ok(());
         };
-        let pose = self.tray.modal_pose();
+        let pose = self.modal;
         if pose.status_opacity <= 0.001 {
             return Ok(());
         }
@@ -2642,7 +2915,7 @@ impl Panel<'_> {
         let message = self.assets.labels.get(key).map_or(key, String::as_str);
         let formatted;
         let message = if key == "clipboard.partialImport" {
-            let (saved, failed) = self.tray.partial_counts;
+            let (saved, failed) = self.tray.dialogs.partial_counts;
             formatted = message
                 .replace("{0}", &saved.to_string())
                 .replace("{1}", &saved.saturating_add(failed).to_string())
@@ -2674,7 +2947,6 @@ impl Panel<'_> {
     }
 
     fn header(&mut self, frame: &Frame, layers: &TrayLayers) -> Result<()> {
-        // The shared settings button leaves the header stack during a tab switch.
         let leaving = frame.page != vnotch_core::platform::NotchView::Secondary;
         let right = self.tray.width + if leaving { 32.0 } else { 0.0 };
         let available = (right - 332.0).clamp(36.0, 360.0);
@@ -2686,7 +2958,7 @@ impl Panel<'_> {
         let center = frame.nav_y + layers.toolbar.1 + 14.0;
         self.button(27, (right - 138.0, center), Hit::Add);
         self.button(28, (right - 106.0, center), Hit::SelectAll);
-        let tail_hit = if self.tray.selected.is_empty() {
+        let tail_hit = if self.tray.selection.is_empty() {
             Hit::Empty
         } else {
             Hit::Delete
@@ -2698,18 +2970,12 @@ impl Panel<'_> {
 
     fn search(&mut self, x: f64, y: f64, available: f64) -> Result<()> {
         let center = y + 14.0;
-        let glow = self.tray.search_pose();
-        let rim = tint([44; 3], self.accent, glow);
-        let fill = tint([19; 3], [30, 31, 36], glow * 0.65);
-        let field = [x, y, available, 28.0];
-        if self.liquid_glass {
-            self.canvas.glass_outline(field, 14., rim);
-        } else {
-            self.canvas.group(field, |canvas| {
-                canvas.fill(field, 14.0, rim);
-                canvas.fill([x + 1.0, y + 1.0, available - 2.0, 26.0], 13.0, fill);
-            });
-        }
+        let glow = self.tray.motion.search_pose(self.tray.search);
+        paint_search_field(
+            &mut self.canvas,
+            [x, y, available, 28.0],
+            (self.accent, glow, self.liquid_glass),
+        );
         self.hits.push(([x, y, available, 28.0], Hit::Search));
         self.symbol(
             16,
@@ -2723,17 +2989,17 @@ impl Panel<'_> {
     }
 
     fn search_content(&mut self, (x, y, available): (f64, f64, f64), center: f64) -> Result<()> {
-        let chrome = self.tray.chrome_pose();
+        let chrome = self.chrome;
         let rect = [x + 34.0, y, (available - 66.0).max(0.0), 28.0];
         *self.search_rect = rect;
-        if self.tray.query.is_empty() && self.tray.search_field.preedit.is_empty() {
+        if self.tray.filter.query.is_empty() && self.tray.filter.field.preedit.is_empty() {
             self.paint_search_hint(rect, center, chrome.search_hint)?;
             if self.tray.search {
-                self.draw_text_field(("", &self.tray.search_field), rect, (12.5, true))?;
+                self.draw_text_field(("", &self.tray.filter.field), rect, (12.5, true))?;
             }
         } else {
             let mask = self.draw_text_field(
-                (&self.tray.query, &self.tray.search_field),
+                (&self.tray.filter.query, &self.tray.filter.field),
                 rect,
                 (12.5, self.tray.search),
             )?;
@@ -2870,7 +3136,7 @@ impl Panel<'_> {
             );
         }
         if active {
-            let alpha = field.caret_alpha(self.tray.now(), self.tray.reduced_motion());
+            let alpha = field.caret_alpha(self.tray.last_now, self.tray.reduced_motion());
             if alpha > 0.01 {
                 let saved = self.canvas.target.opacity;
                 self.canvas.target.opacity = saved * alpha;
@@ -2891,8 +3157,9 @@ impl Panel<'_> {
     }
 
     fn clear_button(&mut self, center: (f64, f64), hit_area: Rect, fade: f64) {
-        let pose = self.tray.control_pose(&Hit::Clear);
-        let scale = 1.0 - 0.08 * pose.press;
+        let pose = self.tray.motion.control_pose(&Hit::Clear);
+        let scale = pose.transform.scale;
+        let center = pose.transform.point(center);
         let opacity = self.canvas.target.opacity;
         if pose.hover > 0.001 {
             let pill = scaled_rect([center.0 - 11.0, center.1 - 11.0, 22.0, 22.0], scale);
@@ -2907,23 +3174,28 @@ impl Panel<'_> {
             tint(self.accent, WHITE, pose.hover),
         );
         self.canvas.target.opacity = opacity;
-        if !self.tray.query.is_empty() {
+        if !self.tray.filter.query.is_empty() {
             self.hits.push((hit_area, Hit::Clear));
         }
     }
 
     fn button(&mut self, index: u32, (x, y): (f64, f64), hit: Hit) {
         let area = [x - 14.0, y - 14.0, 28.0, 28.0];
-        let pose = self.tray.control_pose(&hit);
-        let scale = 1.0 - 0.08 * pose.press;
-        if pose.hover > 0.001 {
-            let pill = scaled_rect(area, scale);
-            let opacity = self.canvas.target.opacity;
-            self.canvas.target.opacity = opacity * pose.hover;
-            paint_glass_pill(&mut self.canvas, pill, pill[3] * 0.5, [30; 3]);
-            self.canvas.target.opacity = opacity;
+        let pose = self.tray.motion.control_pose(&hit);
+        let scale = pose.transform.scale;
+        let (x, y) = pose.transform.point((x, y));
+        if self.liquid_glass {
+            self.canvas
+                .glass_box(pose.transform.rect(area), 14., (GLASS_READING_SHADE, 0.));
         }
-        let base = if index == 24 { DELETE } else { [118; 3] };
+        paint_toolbar_hover(&mut self.canvas, pose.transform.rect(area), pose.hover);
+        let base = if index == 24 {
+            DELETE
+        } else if self.liquid_glass {
+            crate::canvas::HISTORY_SECONDARY
+        } else {
+            [118; 3]
+        };
         let bright = if index == 24 { [255, 105, 97] } else { WHITE };
         let opacity = self.canvas.target.opacity;
         self.canvas.target.opacity = opacity * (1.0 - 0.25 * pose.press);
@@ -2980,7 +3252,7 @@ impl Panel<'_> {
                     .map(|l| &l.name)
             })
             .map_or_else(|| name.to_owned(), Clone::clone);
-        let number = self.tray.count_label(name);
+        let number = self.tray.data.count_label(name);
         let icon = u32::try_from(index)?;
         let count_w = if name == "Personal" {
             10.0
@@ -2993,29 +3265,37 @@ impl Panel<'_> {
 
     fn hidden_reorder_id(&self) -> Option<&str> {
         self.tray
+            .strip
             .reorder
             .active
             .as_ref()
             .map(|drag| drag.id.as_str())
-            .or_else(|| self.tray.reorder.landing.as_ref().map(|l| l.id.as_str()))
+            .or_else(|| {
+                self.tray
+                    .strip
+                    .reorder
+                    .landing
+                    .as_ref()
+                    .map(|l| l.id.as_str())
+            })
     }
 
     fn category_bar(&mut self, y: f64) -> Result<f64> {
         let clip = self.canvas.target.clip;
         self.horizontal_clip(20.0);
         let hidden = self.hidden_reorder_id().map(str::to_owned);
-        let elastic = self.tray.categories.elastic_x;
+        let elastic = self.tray.strip.scroll.elastic_x;
         let (mut items, active_slot, total_w) =
             self.collect_category_chips(&CATEGORY_ICONS, hidden.as_deref(), elastic)?;
         self.paint_category_surfaces(y, &mut items, hidden.as_deref());
-        let pill = self.tray.category_pill();
-        let pill_rect = if hidden.as_deref() == Some(self.tray.category.as_str()) {
+        let pill = self.tray.strip.pill_pose();
+        let pill_rect = if hidden.as_deref() == Some(self.tray.strip.category.as_str()) {
             None
         } else {
             self.paint_category_pill((y, elastic), pill, active_slot)
         };
         self.paint_category_foregrounds((y, pill.content_scale), items, pill_rect)?;
-        if self.tray.reorder.active.is_some() || self.tray.reorder.landing.is_some() {
+        if self.tray.strip.reorder.active.is_some() || self.tray.strip.reorder.landing.is_some() {
             self.category_reorder_overlay(y, &CATEGORY_ICONS)?;
         }
         self.paint_category_edge_fades(y);
@@ -3029,8 +3309,8 @@ impl Panel<'_> {
         hidden: Option<&str>,
         elastic: f64,
     ) -> Result<ChipLayout> {
-        let order = self.tray.category_order();
-        let start = 20.0 - self.tray.categories.offset + elastic;
+        let order = self.tray.data.category_order();
+        let start = 20.0 - self.tray.strip.scroll.offset + elastic;
         let mut x = start;
         let mut items = Vec::with_capacity(order.len());
         let mut active_slot = None;
@@ -3041,8 +3321,8 @@ impl Panel<'_> {
                 x: x - 20.0 - elastic,
                 width,
             });
-            let draw_x = x + self.tray.category_reorder_shift(&name);
-            if name == self.tray.category && hidden != Some(name.as_str()) {
+            let draw_x = x + self.tray.strip.reorder.shift_for(&name);
+            if name == self.tray.strip.category && hidden != Some(name.as_str()) {
                 active_slot = Some((draw_x, width));
             }
             items.push(ChipGeom {
@@ -3061,7 +3341,7 @@ impl Panel<'_> {
     }
 
     fn paint_category_edge_fades(&mut self, y: f64) {
-        let fade = self.tray.chrome_pose().cats_fade;
+        let fade = self.chrome.cats_fade;
         paint_edge_fade(
             &mut self.canvas.target,
             [20.0, y - 14.0, 22.0, 28.0],
@@ -3081,9 +3361,9 @@ impl Panel<'_> {
             let left = item.draw_x.max(20.0);
             let right = (item.draw_x + item.width).min(self.tray.width - 20.0);
             if left < right && hidden != Some(item.name.as_str()) {
-                let pose = self.tray.category_pose(&item.name);
+                let pose = self.tray.motion.category_pose(&item.name);
                 item.pose = Some(pose);
-                if item.name != self.tray.category {
+                if item.name != self.tray.strip.category {
                     let (bg, ..) = chip_palette(false, pose.hover, self.accent);
                     let pill = scaled_rect(
                         [item.draw_x, y - 14.0, item.width, 28.0],
@@ -3104,9 +3384,10 @@ impl Panel<'_> {
         pill: CategoryPillPose,
         active_slot: Option<(f64, f64)>,
     ) -> Option<Rect> {
-        let (raw_x, raw_w, sx, sy, pulse) = if pill.visible && !self.tray.reorder.animating() {
+        let (raw_x, raw_w, sx, sy, pulse) = if pill.visible && !self.tray.strip.reorder.animating()
+        {
             (
-                20.0 + pill.x - self.tray.categories.offset + elastic,
+                20.0 + pill.x - self.tray.strip.scroll.offset + elastic,
                 pill.width,
                 pill.scale_x,
                 pill.scale_y,
@@ -3117,11 +3398,12 @@ impl Panel<'_> {
         } else {
             return None;
         };
-        let pose = self.tray.category_pose(&self.tray.category);
+        let pose = self.tray.motion.category_pose(&self.tray.strip.category);
         let press_s = 1.0 - 0.07 * pose.press;
         let span_w = raw_w * sx;
-        let w = span_w * press_s;
-        let h = 28.0 * sy * press_s;
+        let (press_x, press_y) = crate::motion::liquid_axes(press_s);
+        let w = span_w * press_x;
+        let h = 28.0 * sy * press_y;
         let rect = [raw_x + (span_w - w) * 0.5, y - h * 0.5, w, h];
         let (fill, ..) = chip_palette(true, pose.hover, self.accent);
         let saved = self.canvas.target.opacity;
@@ -3141,12 +3423,12 @@ impl Panel<'_> {
         items: Vec<ChipGeom>,
         pill_rect: Option<Rect>,
     ) -> Result<()> {
-        let moving = self.tray.category_pill_active();
+        let moving = self.tray.strip.pill_active();
         for item in items {
             if let Some(pose) = item.pose {
                 let left = item.draw_x.max(20.0);
                 let right = (item.draw_x + item.width).min(self.tray.width - 20.0);
-                let selected = item.name == self.tray.category;
+                let selected = item.name == self.tray.strip.category;
                 let pop = if selected { content_scale } else { 1.0 };
                 let cover = if moving {
                     pill_overlap_ratio(pill_rect, item.draw_x, item.width)
@@ -3168,10 +3450,10 @@ impl Panel<'_> {
     }
 
     fn category_reorder_overlay(&mut self, y: f64, icons: &[(&str, &str)]) -> Result<()> {
-        if let Some(active) = &self.tray.reorder.active {
+        if let Some(active) = &self.tray.strip.reorder.active {
             if active.valid {
                 let marker = [
-                    20.0 + self.tray.reorder.gap_x.value,
+                    20.0 + self.tray.strip.reorder.gap_x.value,
                     y - 14.0,
                     active.width,
                     28.0,
@@ -3187,14 +3469,14 @@ impl Panel<'_> {
                     .fill([marker[0], y - 10.0, 2.0, 20.0], 1.0, [10, 132, 255]);
                 self.canvas.target.opacity = saved;
             }
-            let scale = self.tray.reorder.ghost_scale_value();
+            let scale = self.tray.strip.reorder.ghost_scale_value();
             return self.paint_reorder_ghost(
                 (&active.id, icons),
                 (20.0 + active.ghost_x, y + active.ghost_y, active.width),
                 (scale, active.ghost_opacity),
             );
         }
-        if let Some(land) = &self.tray.reorder.landing {
+        if let Some(land) = &self.tray.strip.reorder.landing {
             return self.paint_reorder_ghost(
                 (&land.id, icons),
                 (20.0 + land.x, y, land.width),
@@ -3214,7 +3496,7 @@ impl Panel<'_> {
         let saved = self.canvas.target.opacity;
         self.canvas.target.opacity = saved * ghost_opacity;
         let pill = scaled_rect([x, y - 14.0, width, 28.0], scale);
-        let (ink, sym, cnt) = if self.tray.category == id {
+        let (ink, sym, cnt) = if self.tray.strip.category == id {
             let (bg, ink, sym, cnt) = chip_palette(true, 1.0, self.accent);
             self.canvas.fill(pill, 13.0, bg);
             (ink, sym, cnt)
@@ -3252,13 +3534,13 @@ impl Panel<'_> {
         (title, count, count_half, pose): (&str, &str, f64, CategoryInteractionPose),
     ) -> Result<()> {
         let (ink, symbol, count_ink) = if cover <= 0.001 {
-            let (_, ink, sym, cnt) = chip_palette(false, pose.hover, self.accent);
+            let (_, ink, sym, cnt) = inactive_palette(pose.hover, self.accent, self.liquid_glass);
             (ink, sym, cnt)
         } else if cover >= 0.999 {
             let (_, ink, sym, cnt) = chip_palette(true, pose.hover, self.accent);
             (ink, sym, cnt)
         } else {
-            let base = chip_palette(false, pose.hover, self.accent);
+            let base = inactive_palette(pose.hover, self.accent, self.liquid_glass);
             let active = chip_palette(true, pose.hover, self.accent);
             (
                 tint(base.1, active.1, cover),
@@ -3279,10 +3561,8 @@ impl Panel<'_> {
 
     fn chip_surface(&mut self, pill: Rect, fill: Color, hover: f64) {
         if self.liquid_glass {
-            self.canvas.control_fill(pill, 13., (fill, true));
-            if hover > 0.001 {
-                self.canvas.glass_box(pill, 13., (0., 24. / 255. * hover));
-            }
+            self.canvas
+                .glass_box(pill, 13., (GLASS_READING_SHADE, 24. / 255. * hover));
             return;
         }
         if hover > 0.001 {
@@ -3317,7 +3597,7 @@ impl Panel<'_> {
     }
 
     fn drop_border(&mut self) {
-        let fade = self.tray.chrome_pose().drop_border;
+        let fade = self.chrome.drop_border;
         if fade <= 0.001 {
             return;
         }
@@ -3332,15 +3612,15 @@ impl Panel<'_> {
     }
 
     fn empty(&mut self, dy: f64) -> Result<()> {
-        let pose = self.tray.modal_pose();
-        if self.tray.lock_visible() || pose.empty_opacity <= 0.001 {
+        let pose = self.modal;
+        if self.tray.dialogs.lock_visible(&self.tray.overlay) || pose.empty_opacity <= 0.001 {
             return Ok(());
         }
         let saved = self.canvas.target.opacity;
         self.canvas.target.opacity = saved * pose.empty_opacity;
         let shift = dy + pose.empty_y;
         let center = self.tray.width / 2.0;
-        if self.tray.query.trim().is_empty() {
+        if self.tray.filter.query.trim().is_empty() {
             self.symbol(29, (center, 141.84 + shift), (19.2, [238; 3]));
             let title = self.label_text("clipboard.empty");
             self.canvas
@@ -3352,7 +3632,7 @@ impl Panel<'_> {
             std::mem::swap(self.canvas.font, self.medium);
         } else {
             let message =
-                self.assets.labels["clipboard.noResults"].replace("{0}", &self.tray.query);
+                self.assets.labels["clipboard.noResults"].replace("{0}", &self.tray.filter.query);
             let width = self.advance(&message, 14.0)?.min(380.0);
             let left = center - width * 0.5;
             self.canvas
@@ -3363,7 +3643,7 @@ impl Panel<'_> {
     }
 
     fn paint_departing_cards(&mut self, dy: f64) -> Result<()> {
-        for ghost in self.tray.departing_cards() {
+        for ghost in self.tray.fx.departing_cards() {
             let gx = ghost.x - self.tray.cards.offset;
             if gx + 210.0 <= 14.0 || gx >= self.tray.width - 14.0 {
                 continue;
@@ -3393,14 +3673,14 @@ impl Panel<'_> {
     }
 
     fn cards(&mut self, dy: f64) -> Result<()> {
-        if self.tray.data.page.cards.is_empty() && self.tray.departing_cards().is_empty() {
+        if self.tray.data.page.cards.is_empty() && self.tray.fx.departing_cards().is_empty() {
             return self.empty(dy);
         }
         let clip = self.canvas.target.clip;
         self.horizontal_clip(14.0);
         self.paint_departing_cards(dy)?;
-        for (card, x) in self.tray.visible_cards() {
-            let anim = self.tray.card_anim_pose(card.entry.id);
+        for (card, x) in self.viewport.visible_cards() {
+            let anim = self.viewport.card_anim_pose(card.entry.id);
             let draw_x = x + anim.x_offset;
             let left = draw_x.max(14.0);
             let width = (draw_x + 210.0).min(self.tray.width - 14.0) - left;
@@ -3408,7 +3688,7 @@ impl Panel<'_> {
                 self.hits
                     .push(([left, 89.0, width, 158.0], Hit::Card(card.entry.id)));
             }
-            let pose = self.tray.card_pose(card.entry.id);
+            let pose = self.viewport.card_pose(card.entry.id);
             self.card_with_anim(card, (draw_x, 89.0 + dy + anim.y), (pose, anim))?;
         }
         self.paint_cards_chrome_overlays();
@@ -3418,7 +3698,7 @@ impl Panel<'_> {
 
     fn paint_cards_chrome_overlays(&mut self) {
         if !self.liquid_glass {
-            let fade = self.tray.chrome_pose().cards_fade;
+            let fade = self.chrome.cards_fade;
             paint_edge_fade(
                 &mut self.canvas.target,
                 [14.0, 86.0, 26.0, 164.0],
@@ -3432,7 +3712,7 @@ impl Panel<'_> {
                 false,
             );
         }
-        if let Some(rect) = self.tray.lasso_rect() {
+        if let Some(rect) = self.viewport.lasso_rect() {
             let saved = self.canvas.target.opacity;
             self.canvas.target.opacity = saved * (36.0 / 255.0);
             self.canvas.fill(rect, 4.0, [209, 213, 219]);
@@ -3446,7 +3726,7 @@ impl Panel<'_> {
         let entry = &card.entry;
         !(entry.is_sensitive
             || entry.is_personal
-            || self.tray.thumbnail_fade(entry) < 0.999
+            || self.tray.thumbs.fade(entry) < 0.999
             || self
                 .tray
                 .source_icon(entry)
@@ -3575,6 +3855,10 @@ impl Panel<'_> {
                 font: self.canvas.font,
             },
             tray: self.tray,
+            viewport: self.viewport,
+            chrome: self.chrome,
+            modal: self.modal,
+            dialog_source: self.dialog_source,
             semibold: self.semibold,
             medium: self.medium,
             regular: self.regular,
@@ -3627,7 +3911,7 @@ impl Panel<'_> {
         let Some((_, cached)) = self.caches.card_cache.get(&key) else {
             return;
         };
-        if card_scale < 0.999 {
+        if (card_scale - 1.0).abs() > 0.001 {
             blit_scaled_surface(
                 &mut self.canvas.target,
                 cached,
@@ -3655,7 +3939,7 @@ impl Panel<'_> {
         (pose, card_scale, opacity): (CardPose, f64, f64),
     ) -> Result<()> {
         let buf = self.render_card_offscreen(card, pose, (0.0, 0.0))?;
-        if card_scale < 0.999 {
+        if (card_scale - 1.0).abs() > 0.001 {
             blit_scaled_surface(&mut self.canvas.target, &buf, (x, y), (card_scale, opacity));
         } else {
             let scale = self.canvas.target.scale;
@@ -3681,7 +3965,7 @@ impl Panel<'_> {
     ) -> Result<()> {
         let card_scale = (1.0 - 0.05 * pose.press) * anim.scale;
         let select_settled = pose.select <= 0.001 || pose.select >= 0.999;
-        let copied = self.tray.copied_pose(card.entry.id, self.tray.now());
+        let copied = self.viewport.copied_pose(card.entry.id, self.tray.last_now);
         if select_settled
             && copied.is_none()
             && let Some(key) = self.ensure_cached_card(card, pose.select >= 0.999)?
@@ -3694,7 +3978,7 @@ impl Panel<'_> {
             self.canvas.target.opacity = saved;
             return Ok(());
         }
-        if card_scale < 0.999 || anim.opacity < 0.999 {
+        if (card_scale - 1.0).abs() > 0.001 || anim.opacity < 0.999 {
             return self.paint_uncached_anim_card(card, (x, y), (pose, card_scale, anim.opacity));
         }
         self.paint_card_uncached(card, (x, y), pose)
@@ -3762,7 +4046,7 @@ impl Panel<'_> {
         pose: CardPose,
     ) -> Result<()> {
         let entry = &card.entry;
-        let copied = self.tray.copied_pose(entry.id, self.tray.now());
+        let copied = self.viewport.copied_pose(entry.id, self.tray.last_now);
         self.card_surface(entry, (x, y), pose)?;
         let saved = self.canvas.target.opacity;
         let content_op = copied.map_or(saved, |cp| saved * cp.content_opacity);
@@ -3801,7 +4085,7 @@ impl Panel<'_> {
         if !card.entry.is_sensitive {
             return self.file_card(card, x, y);
         }
-        let reveal = self.tray.mask_fade(card.entry.id);
+        let reveal = self.viewport.mask_fade(card.entry.id);
         if reveal <= 0.001 {
             return Ok(());
         }
@@ -3844,10 +4128,10 @@ impl Panel<'_> {
         let label = &self.assets.labels["clipboard.copied"];
         let text_w = self.advance(label, 12.0)?.min(130.0);
         let scale = pose.badge_scale;
-        let (w, h) = ((text_w + 34.0) * scale, 28.0 * scale);
-        let pill = [cx - w * 0.5, cy - h * 0.5, w, h];
+        let width = text_w + 34.0;
+        let pill = scaled_rect([cx - width * 0.5, cy - 14.0, width, 28.0], scale);
         self.canvas.target.opacity = saved * pose.badge_opacity;
-        paint_glass_pill(&mut self.canvas, pill, h * 0.5, [28, 30, 34]);
+        paint_glass_pill(&mut self.canvas, pill, pill[3] * 0.5, [28, 30, 34]);
         let check_x = cx - text_w * 0.5 - 8.0 * scale;
         let pts = [
             [check_x - 3.5 * scale, cy],
@@ -3865,8 +4149,6 @@ impl Panel<'_> {
 
     fn color_preview(&mut self, preview: &str, (x, y): (f64, f64)) -> Result<()> {
         let width = self.advance(preview, 14.0)?.min(170.0);
-        // The text backdrop is part of the same fading card as the swatch.
-        // Darken the already composited color once, including during exit.
         let opacity = self.canvas.target.opacity;
         self.canvas.target.opacity = 217.0 / 255.0;
         self.canvas
@@ -3909,16 +4191,20 @@ impl Panel<'_> {
     }
 
     fn card_action_button(&mut self, hit: Hit, (cx, cy): (f64, f64), (angle, pinned): (f64, bool)) {
-        let pose = self.tray.control_pose(&hit);
-        let scale = 1.0 + 0.15 * pose.hover - 0.12 * pose.press;
+        let pose = self.tray.motion.control_pose(&hit);
+        let scale = pose.transform.scale;
         let opacity = self.canvas.target.opacity;
         if pose.hover > 0.001 {
-            let glow = scaled_rect([cx - 9.0, cy - 9.0, 18.0, 18.0], 1.0 - 0.08 * pose.press);
+            let glow = pose.transform.rect([cx - 9.0, cy - 9.0, 18.0, 18.0]);
             self.canvas.target.opacity = opacity * pose.hover;
             paint_glass_pill(&mut self.canvas, glow, glow[3] * 0.5, [48; 3]);
         }
         self.canvas.target.opacity = opacity * (1.0 - 0.25 * pose.press);
-        self.card_action_glyph(&hit, (cx, cy), (scale, pose.hover, angle, pinned));
+        self.card_action_glyph(
+            &hit,
+            pose.transform.point((cx, cy)),
+            (scale, pose.hover, angle, pinned),
+        );
         self.canvas.target.opacity = opacity;
         let left = (cx - 10.0).max(14.0);
         let right = (cx + 10.0).min(self.tray.width - 14.0);
@@ -3982,7 +4268,7 @@ impl Panel<'_> {
         pose: CardPose,
     ) -> Result<()> {
         let reveal = if entry.is_sensitive {
-            self.tray.mask_fade(entry.id)
+            self.viewport.mask_fade(entry.id)
         } else {
             1.0
         };
@@ -4003,7 +4289,7 @@ impl Panel<'_> {
             photo: blurred.or(raw),
             solid: card_color_swatch(entry),
             direct: scratch.is_none() && thumb.is_some_and(|item| item.is_fitted(scale, w, h)),
-            photo_alpha: self.tray.thumbnail_fade(entry) * reveal,
+            photo_alpha: self.tray.thumbs.fade(entry) * reveal,
         };
         paint_media(&mut self.canvas.target, (x, y), &fill, card_style(pose));
         if let Some(buf) = &mut scratch {
@@ -4309,7 +4595,7 @@ impl Panel<'_> {
             Overlay::Menu(id, x, y) => self.menu(*id, (*x, *y)),
             Overlay::Private(_, first) => {
                 self.lock_panel(first.is_some())?;
-                if let Some((text, err)) = self.tray.reset_exiting() {
+                if let Some((text, err)) = self.tray.dialogs.modal.reset_exiting() {
                     let cloned = text.to_owned();
                     self.paint_reset_card(&cloned, err, false)?;
                 }
@@ -4331,25 +4617,25 @@ impl Panel<'_> {
     }
 
     fn paint_exiting_overlays(&mut self) -> Result<()> {
-        if self.tray.lock_visible() {
-            return self.lock_panel(self.tray.lock_exiting_confirm());
+        if self.tray.dialogs.lock_visible(&self.tray.overlay) {
+            return self.lock_panel(self.tray.dialogs.lock_exiting_confirm());
         }
-        if let Some(closing) = self.tray.closing_menu().cloned() {
+        if let Some(closing) = self.tray.motion.menu.closing_menu().cloned() {
             return self.paint_closing_menu(&closing);
         }
-        if let Some((name, err)) = self.tray.label_exiting() {
+        if let Some((name, err)) = self.tray.dialogs.modal.label_exiting() {
             let cloned = name.to_owned();
             return self.paint_label_card(&cloned, err, false);
         }
-        if let Some((count, all)) = self.tray.confirm_exiting() {
+        if let Some((count, all)) = self.tray.dialogs.modal.confirm_exiting() {
             return self.paint_confirm_card((count, all), false);
         }
-        if let Some((text, err)) = self.tray.reset_exiting() {
+        if let Some((text, err)) = self.tray.dialogs.modal.reset_exiting() {
             let cloned = text.to_owned();
             return self.paint_reset_card(&cloned, err, false);
         }
-        if let Some(exiting) = self.tray.details_exiting() {
-            let pose = self.tray.modal_pose();
+        if let Some(exiting) = self.tray.dialogs.modal.details_exiting() {
+            let pose = self.modal;
             let (cloned, img) = (exiting.text.to_string(), exiting.image.clone());
             return self.paint_details_frame(
                 (&cloned, img.as_deref()),
@@ -4357,14 +4643,17 @@ impl Panel<'_> {
                 (pose.details_opacity, pose.details_y),
             );
         }
-        if self.tray.backdrop_dim_exiting() {
-            return self.frost_backdrop(self.tray.modal_pose().dim);
+        if self.tray.dialogs.modal.backdrop_dim_exiting() {
+            return self.frost_backdrop(self.modal.dim);
         }
         Ok(())
     }
 
     fn lock_panel(&mut self, confirm_step: bool) -> Result<()> {
-        let pose = self.tray.lock_pose();
+        let pose = self
+            .tray
+            .dialogs
+            .lock_pose(&self.tray.overlay, self.tray.motion_mode);
         if pose.panel_opacity <= 0.001 && pose.exiting {
             return Ok(());
         }
@@ -4403,18 +4692,13 @@ impl Panel<'_> {
                 continue;
             }
             let offset = (f64::from(u32::try_from(idx).unwrap_or(0)) - 2.5) * 19.0;
-            let side = (10.0 * dot.scale).max(1.0);
-            self.canvas.target.opacity = saved * dot.opacity;
-            self.canvas.fill(
-                [
-                    dots_center + offset - side * 0.5,
-                    cy - side * 0.5,
-                    side,
-                    side,
-                ],
-                side * 0.5,
-                WHITE,
+            let dot_rect = scaled_rect(
+                [dots_center + offset - 5.0, cy - 5.0, 10.0, 10.0],
+                dot.scale.max(0.1),
             );
+            self.canvas.target.opacity = saved * dot.opacity;
+            self.canvas
+                .fill(dot_rect, dot_rect[2].min(dot_rect[3]) * 0.5, WHITE);
         }
         if pose.caret_opacity > 0.01 {
             let caret_x = dots_center + pose.caret_x;
@@ -4430,10 +4714,10 @@ impl Panel<'_> {
     }
 
     fn paint_unlock_button(&mut self, (cx, cy): (f64, f64), exiting: bool) {
-        let btn_pose = self.tray.control_pose(&Hit::Accept);
-        let scale = 1.0 - 0.06 * btn_pose.press;
+        let btn_pose = self.tray.motion.control_pose(&Hit::Accept);
+        let scale = btn_pose.transform.scale;
         let area = [cx - 14.0, cy - 14.0, 28.0, 28.0];
-        let pill = scaled_rect(area, scale);
+        let pill = btn_pose.transform.rect(area);
         let saved = self.canvas.target.opacity;
         self.canvas.target.opacity = saved * (1.0 - 0.22 * btn_pose.press);
         self.canvas.fill(
@@ -4441,7 +4725,11 @@ impl Panel<'_> {
             pill[3] * 0.5,
             tint(WHITE, self.accent, 0.12 * btn_pose.hover),
         );
-        self.symbol(19, (cx, cy), (12.0 * scale, [22, 22, 26]));
+        self.symbol(
+            19,
+            btn_pose.transform.point((cx, cy)),
+            (12.0 * scale, [22, 22, 26]),
+        );
         self.canvas.target.opacity = saved;
         if !exiting {
             self.hits.push((area, Hit::Accept));
@@ -4454,7 +4742,7 @@ impl Panel<'_> {
         confirm_step: bool,
         pose: LockPose,
     ) -> Result<()> {
-        if let Some((key, retry)) = self.tray.lock_hint() {
+        if let Some((key, retry)) = self.tray.dialogs.lock_hint(self.tray.last_now) {
             let raw = self.label_text(key);
             let msg = retry.map_or(raw.clone(), |secs| raw.replace("{0}", &secs.to_string()));
             let is_err = key != "clipboard.confirmStep";
@@ -4480,18 +4768,33 @@ impl Panel<'_> {
         Ok(())
     }
 
-    fn paint_modal_box(&mut self, frame: Rect, rim: (Color, Color, Color)) {
-        self.canvas.gradient(frame, 17.0, rim);
-        self.canvas.fill(
-            [
-                frame[0] + 1.0,
-                frame[1] + 1.0,
-                frame[2] - 2.0,
-                frame[3] - 2.0,
-            ],
-            16.0,
-            [27; 3],
-        );
+    fn dialog_frame(&self, target: Rect) -> Option<crate::menu_motion::DialogFrame> {
+        if !self.liquid_glass || self.tray.motion_mode == crate::tray::MotionMode::Reduced {
+            return None;
+        }
+        Some(
+            self.tray
+                .dialogs
+                .modal
+                .morph
+                .frame(self.tray.last_now, self.dialog_source?, target),
+        )
+    }
+
+    fn show_dialog_content(
+        &mut self,
+        morph: Option<crate::menu_motion::DialogFrame>,
+        saved: f64,
+    ) -> bool {
+        let Some(frame) = morph else {
+            return true;
+        };
+        self.canvas.target.opacity *= frame.content;
+        if self.canvas.target.opacity <= 0.001 {
+            self.canvas.target.opacity = saved;
+            return false;
+        }
+        true
     }
 
     fn paint_modal_error(&mut self, err: Option<&str>, (x, y): (f64, f64)) -> Result<()> {
@@ -4506,23 +4809,33 @@ impl Panel<'_> {
         self.hits.clear();
         self.hits
             .push(([0.0, 0.0, self.tray.width, 268.0], Hit::Backdrop));
-        self.paint_reset_card(text, self.tray.label_error(), true)
+        self.paint_reset_card(text, self.tray.dialogs.modal.label_error(), true)
     }
 
     fn paint_reset_card(&mut self, text: &str, err: Option<&str>, interactive: bool) -> Result<()> {
-        let pose = self.tray.modal_pose();
-        if pose.reset_opacity <= 0.001 {
+        let pose = self.modal;
+        let center = self.tray.width * 0.5 + pose.label_shake_x;
+        let morph = self.dialog_frame([center - 192., 50., 384., 168.]);
+        let opacity = morph.map_or(pose.reset_opacity, |frame| frame.opacity);
+        if opacity <= 0.001 {
             return Ok(());
         }
         self.frost_backdrop(pose.reset_opacity)?;
         let saved = self.canvas.target.opacity;
-        self.canvas.target.opacity = saved * pose.reset_opacity;
-        let (cx, dy) = (self.tray.width * 0.5 + pose.label_shake_x, pose.reset_y);
+        self.canvas.target.opacity = saved * opacity;
+        let (cx, cy) = morph.map_or((center, 134. + pose.reset_y), |frame| frame.center());
+        let dy = cy - 134.;
         let left = cx - 168.0;
-        self.paint_modal_box(
-            [cx - 192.0, 50.0 + dy, 384.0, 168.0],
+        let area = morph.map_or([cx - 192., 50. + dy, 384., 168.], |frame| frame.rect);
+        paint_modal_box(
+            &mut self.canvas,
+            (area, morph.map_or(17., |frame| frame.radius)),
             ([110, 48, 44], [82, 38, 36], [64, 34, 34]),
+            self.liquid_glass,
         );
+        if !self.show_dialog_content(morph, saved) {
+            return Ok(());
+        }
         let title = self.label_text("clipboard.resetTitle");
         let desc = self.label_text("clipboard.resetConfirm");
         self.canvas
@@ -4541,23 +4854,36 @@ impl Panel<'_> {
         self.hits.clear();
         self.hits
             .push(([0.0, 0.0, self.tray.width, 268.0], Hit::Backdrop));
-        self.paint_label_card(name, self.tray.label_error(), true)
+        self.paint_label_card(name, self.tray.dialogs.modal.label_error(), true)
     }
 
     fn paint_label_card(&mut self, name: &str, err: Option<&str>, interactive: bool) -> Result<()> {
-        let pose = self.tray.modal_pose();
+        let pose = self.modal;
         self.frost_backdrop(pose.dim)?;
-        if pose.label_opacity <= 0.001 {
+        let center = self.tray.width * 0.5 + pose.label_shake_x;
+        let morph = self.dialog_frame([center - 192., 57., 384., 154.]);
+        let opacity = morph.map_or(pose.label_opacity, |frame| frame.opacity);
+        if opacity <= 0.001 {
             return Ok(());
         }
         let saved = self.canvas.target.opacity;
-        self.canvas.target.opacity = saved * pose.label_opacity;
-        let (cx, top) = (
-            self.tray.width * 0.5 + pose.label_shake_x,
-            57.0 + pose.label_y,
+        self.canvas.target.opacity = saved * opacity;
+        let (cx, cy) = morph.map_or((center, 134. + pose.label_y), |frame| frame.center());
+        let top = cy - 77.;
+        let button = crate::motion::ButtonTransform::scaled(morph.map_or(pose.label_scale, |_| 1.));
+        let frame = morph.map_or_else(|| button.rect([cx - 192., top, 384., 154.]), |f| f.rect);
+        paint_modal_box(
+            &mut self.canvas,
+            (
+                frame,
+                morph.map_or(button.radius(17.), |frame| frame.radius),
+            ),
+            ([76; 3], [48; 3], [38; 3]),
+            self.liquid_glass,
         );
-        let frame = scaled_rect([cx - 192.0, top, 384.0, 154.0], pose.label_scale);
-        self.paint_modal_box(frame, ([76; 3], [48; 3], [38; 3]));
+        if !self.show_dialog_content(morph, saved) {
+            return Ok(());
+        }
         let title = self.label_text("clipboard.addLabel");
         self.canvas
             .left(&title, (cx - 168.0, top + 26.0, 336.0), (13.0, WHITE))?;
@@ -4584,7 +4910,7 @@ impl Panel<'_> {
         hit: Option<Hit>,
     ) -> Result<()> {
         if self.liquid_glass {
-            self.canvas.glass_outline(rect, 8., [76; 3]);
+            paint_search_field(&mut self.canvas, rect, (self.accent, 0., true));
         } else {
             self.canvas.fill(rect, 8.0, [76; 3]);
             let fill_box = [rect[0] + 1.0, rect[1] + 1.0, rect[2] - 2.0, rect[3] - 2.0];
@@ -4592,7 +4918,7 @@ impl Panel<'_> {
         }
         let inner = [rect[0] + 10.0, rect[1], rect[2] - 20.0, rect[3]];
         let show_hint =
-            text.is_empty() && (hit.is_none() || self.tray.modal_field.preedit.is_empty());
+            text.is_empty() && (hit.is_none() || self.tray.dialogs.modal_field.preedit.is_empty());
         if show_hint {
             let placeholder = self.label_text(hint_key);
             self.canvas.left(
@@ -4603,7 +4929,7 @@ impl Panel<'_> {
         }
         if let Some(target_hit) = hit {
             *self.modal_field_rect = inner;
-            self.draw_text_field((text, &self.tray.modal_field), inner, (13.0, true))?;
+            self.draw_text_field((text, &self.tray.dialogs.modal_field), inner, (13.0, true))?;
             self.hits.push((rect, target_hit));
         } else if !text.is_empty() {
             self.canvas.left(
@@ -4623,20 +4949,26 @@ impl Panel<'_> {
     }
 
     fn paint_confirm_card(&mut self, (count, all): (usize, bool), interactive: bool) -> Result<()> {
-        let (center, pose) = (self.tray.width * 0.5, self.tray.modal_pose());
+        let (center, pose) = (self.tray.width * 0.5, self.modal);
         self.frost_backdrop(pose.dim)?;
-        if pose.confirm_opacity <= 0.001 {
+        let morph = self.dialog_frame([center - 192., 57., CONFIRM_SIZE.0, CONFIRM_SIZE.1]);
+        let opacity = morph.map_or(pose.confirm_opacity, |frame| frame.opacity);
+        if opacity <= 0.001 {
             return Ok(());
         }
         let saved = self.canvas.target.opacity;
-        self.canvas.target.opacity = saved * pose.confirm_opacity;
-        let (dy, pulse) = (pose.confirm_y, pose.rim_pulse);
-        let rim = (
-            tint([110, 48, 44], DELETE, 0.55 * pulse),
-            tint([82, 38, 36], DELETE, 0.45 * pulse),
-            tint([64, 34, 34], DELETE, 0.35 * pulse),
+        self.canvas.target.opacity = saved * opacity;
+        let (center, cy) = morph.map_or((center, 134. + pose.confirm_y), |frame| frame.center());
+        let dy = cy - 134.;
+        paint_confirm_box(
+            &mut self.canvas,
+            (center, cy),
+            (pose.rim_pulse, Default::default()),
+            (self.liquid_glass, morph),
         );
-        self.paint_modal_box([center - 192.0, 57.0 + dy, 384.0, 154.0], rim);
+        if !self.show_dialog_content(morph, saved) {
+            return Ok(());
+        }
         let (key, accept) = if all {
             ("clipboard.emptyTrayConfirm", "clipboard.emptyTray")
         } else {
@@ -4657,7 +4989,8 @@ impl Panel<'_> {
         self.hits.clear();
         self.hits
             .push(([0.0, 0.0, self.tray.width, 268.0], Hit::Backdrop));
-        let (text, img, sensitive) = if let Some((_, data)) = self.tray.details_data() {
+        let (text, img, sensitive) = if let Some((_, data)) = self.tray.dialogs.modal.details_data()
+        {
             (
                 data.text.to_string(),
                 data.image.clone(),
@@ -4676,7 +5009,7 @@ impl Panel<'_> {
         } else {
             text
         };
-        let pose = self.tray.modal_pose();
+        let pose = self.modal;
         self.paint_details_frame(
             (&display, img.as_deref()),
             Some((id, sensitive, revealed)),
@@ -4737,7 +5070,7 @@ impl Panel<'_> {
     fn paint_details_text(&mut self, text: &str, body: Rect) -> Result<()> {
         let saved_clip = self.canvas.target.clip;
         self.canvas.target.clip = clip_subrect(&self.canvas.target, body);
-        let scroll = self.tray.details_scroll();
+        let scroll = self.tray.dialogs.modal.details_scroll();
         let mut y = body[1] + 10.0 - scroll;
         for paragraph in text.lines().take(60) {
             let lines =
@@ -4789,12 +5122,13 @@ impl Panel<'_> {
     }
 
     fn details_pill(&mut self, area: Rect, (label, fill): (&str, Color), hit: Hit) -> Result<()> {
-        let pose = self.tray.control_pose(&hit);
-        let pill = scaled_rect(area, 1.0 - 0.04 * pose.press);
+        let pose = self.tray.motion.control_pose(&hit);
+        let pill = pose.transform.rect(area);
         let tone = tint(fill, WHITE, 0.12 * pose.hover);
         paint_glass_pill(&mut self.canvas, pill, pill[3] * 0.5, tone);
         let center = (area[0] + area[2] * 0.5, area[1] + area[3] * 0.5);
-        self.canvas.label(label, center, (12.0, WHITE))?;
+        self.canvas
+            .label(label, pose.transform.point(center), (12.0, WHITE))?;
         self.hits.push((area, hit));
         Ok(())
     }
@@ -4825,7 +5159,7 @@ impl Panel<'_> {
     }
 
     fn approval(&mut self, message: &str, accent: &str) -> Result<()> {
-        let (width, pose) = (self.tray.width, self.tray.modal_pose());
+        let (width, pose) = (self.tray.width, self.modal);
         let saved = self.canvas.target.opacity;
         self.canvas.target.opacity = saved * pose.approve_opacity;
         let dy = pose.approve_y;
@@ -4889,11 +5223,10 @@ impl Panel<'_> {
         } else {
             "clipboard.skip"
         };
-        let pose = self.tray.control_pose(&hit);
-        let scale = 1.0 - 0.04 * pose.press;
+        let pose = self.tray.motion.control_pose(&hit);
         let fill = tint(fill, WHITE, 18.0 / 255.0 * pose.hover);
         let ink = tint(ink, WHITE, pose.hover);
-        let pill = scaled_rect(area, scale);
+        let pill = pose.transform.rect(area);
         let opacity = self.canvas.target.opacity;
         self.canvas.target.opacity = opacity * (1.0 - 0.28 * pose.press);
         paint_glass_pill(&mut self.canvas, pill, pill[3] * 0.5, fill);
@@ -4902,7 +5235,8 @@ impl Panel<'_> {
             .trimmed(&self.assets.labels[key], area[2] - 24.0, 12.0)?;
         self.canvas.label(
             &label,
-            (area[0] + area[2] * 0.5, area[1] + area[3] * 0.5),
+            pose.transform
+                .point((area[0] + area[2] * 0.5, area[1] + area[3] * 0.5)),
             (12.0, ink),
         )?;
         self.canvas.target.opacity = opacity;
@@ -4916,25 +5250,24 @@ impl Panel<'_> {
         accept: &str,
         (danger, interactive): (bool, bool),
     ) -> Result<()> {
-        for (x, key, hit) in [
-            (center - 87.0, "clipboard.cancel", Hit::Cancel),
-            (center + 87.0, accept, Hit::Accept),
+        let [cancel, confirm] = dialog_button_rects(center, top);
+        for (area, key, hit) in [
+            (cancel, "clipboard.cancel", Hit::Cancel),
+            (confirm, accept, Hit::Accept),
         ] {
-            let area = [x - 81.0, top, 162.0, 32.0];
-            let pose = self.tray.control_pose(&hit);
-            let base = if hit == Hit::Accept && danger {
-                DELETE
-            } else {
-                [51; 3]
-            };
-            let pill = scaled_rect(area, 1.0 - 0.04 * pose.press);
-            let opacity = self.canvas.target.opacity;
-            self.canvas.target.opacity = opacity * (1.0 - 0.28 * pose.press);
-            let fill = tint(base, WHITE, 20.0 / 255.0 * pose.hover);
-            paint_glass_pill(&mut self.canvas, pill, pill[3] * 0.5, fill);
+            let pose = self.tray.motion.control_pose(&hit);
             let text = self.label_text(key);
-            self.canvas.label(&text, (x, top + 16.0), (12.5, WHITE))?;
-            self.canvas.target.opacity = opacity;
+            let action = match hit {
+                Hit::Accept if danger => Some(DELETE),
+                Hit::Accept if self.liquid_glass => Some(self.accent),
+                _ => None,
+            };
+            paint_dialog_button(
+                &mut self.canvas,
+                area,
+                (&text, action, self.liquid_glass),
+                pose,
+            )?;
             if interactive {
                 self.hits.push((area, hit));
             }
@@ -4946,26 +5279,25 @@ impl Panel<'_> {
         self.hits.clear();
         self.hits
             .push(([0.0, 0.0, self.tray.width, 268.0], Hit::Backdrop));
-        let Some(card) = self.tray.data.page.cards.iter().find(|c| c.entry.id == id) else {
+        let menu = self.viewport.card_menu(id);
+        let Some(entry) = menu.entry.cloned() else {
             return Ok(());
         };
-        let entry = card.entry.clone();
-        let layout = self.tray.menu_layout_rows(&entry);
-        let content_h = layout.last().map_or(0.0, |(_, t, h)| t + h);
-        let height = 10.0 + content_h;
-        let left = x.clamp(15.0, (self.tray.width - 215.0).max(15.0));
-        let top = y.clamp(6.0, (262.0 - height).max(6.0));
-        let surface = self.tray.menu_surface();
+        let layout = menu.layout();
+        let (left, top, height) = menu.bounds((x, y), &layout);
+        let surface = self.tray.motion.menu.surface_pose();
         let opacity = self.canvas.target.opacity;
         self.canvas.target.opacity = opacity * surface.opacity;
         let (dx, dy) = (surface.x, surface.y);
+        let clip = self.canvas.target.clip;
         self.menu_shell(
             [left + dx, top + dy, 200.0, height],
             (surface.scale_x, surface.scale_y),
-            surface.anchor,
-        );
+            (surface.anchor, surface.opacity),
+        )?;
         self.menu_highlight((left + dx, top + dy, height));
         self.paint_menu_rows((&entry, &layout), (left + dx, top, dy), true)?;
+        self.canvas.target.clip = clip;
         self.paint_menu_submenu(&entry, (left, top))?;
         self.canvas.target.opacity = opacity;
         Ok(())
@@ -4976,9 +5308,9 @@ impl Panel<'_> {
         entry: &ClipboardEntry,
         (left, top): (f64, f64),
     ) -> Result<()> {
-        if let Some(sub) = self.tray.submenu_pose() {
+        if let Some(sub) = self.tray.motion.menu.submenu_pose() {
             self.paint_groups_submenu(entry, (left, top, sub), true)
-        } else if let Some(sub) = self.tray.closing_submenu_pose() {
+        } else if let Some(sub) = self.tray.motion.menu.closing_submenu_pose() {
             self.paint_groups_submenu(entry, (left, top, sub), false)
         } else {
             Ok(())
@@ -4986,22 +5318,14 @@ impl Panel<'_> {
     }
 
     fn paint_closing_menu(&mut self, closing: &ClosingMenu) -> Result<()> {
-        let Some(card) = self
-            .tray
-            .data
-            .page
-            .cards
-            .iter()
-            .find(|c| c.entry.id == closing.id)
-        else {
+        let menu = self.viewport.card_menu(closing.id);
+        let Some(entry) = menu.entry.cloned() else {
             return Ok(());
         };
-        let entry = card.entry.clone();
-        let layout = self.tray.menu_layout_rows(&entry);
-        let height = 10.0 + layout.last().map_or(0.0, |(_, t, h)| t + h);
-        let left = closing.x.clamp(15.0, (self.tray.width - 215.0).max(15.0));
-        let top = closing.y.clamp(6.0, (262.0 - height).max(6.0));
+        let layout = menu.layout();
+        let (left, top, height) = menu.bounds((closing.x, closing.y), &layout);
         let saved = self.canvas.target.opacity;
+        let clip = self.canvas.target.clip;
         self.canvas.target.opacity = saved * closing.opacity;
         self.menu_shell(
             [
@@ -5011,23 +5335,41 @@ impl Panel<'_> {
                 height,
             ],
             (closing.scale_x, closing.scale_y),
-            closing.anchor,
-        );
+            (closing.anchor, closing.opacity),
+        )?;
         self.paint_menu_rows(
             (&entry, &layout),
             (left + closing.offset_x, top, closing.offset_y),
             false,
         )?;
+        self.canvas.target.clip = clip;
         self.canvas.target.opacity = saved;
         Ok(())
     }
 
-    fn menu_shell(&mut self, rect: Rect, scale: (f64, f64), anchor: (f64, f64)) {
-        paint_menu_shell_anchored(&mut self.canvas, rect, scale, anchor);
+    fn menu_shell(
+        &mut self,
+        rect: Rect,
+        scale: (f64, f64),
+        (anchor, progress): ((f64, f64), f64),
+    ) -> Result<()> {
+        if self.liquid_glass {
+            let t = progress.clamp(0., 1.);
+            let size = (
+                crate::motion::mix(28. / rect[2], 1., t),
+                crate::motion::mix(28. / rect[3], 1., t),
+            );
+            let area = scaled_rect_anchored(rect, size, anchor);
+            crate::glass::inline_menu(&mut self.canvas.target, area, 12.)?;
+            self.canvas.target.clip = clip_subrect(&self.canvas.target, area);
+        } else {
+            paint_menu_shell_anchored(&mut self.canvas, rect, scale, anchor);
+        }
+        Ok(())
     }
 
     fn menu_highlight(&mut self, (left, top, height): (f64, f64, f64)) {
-        let Some(pill) = self.tray.menu_pill() else {
+        let Some(pill) = self.tray.motion.menu.pill() else {
             return;
         };
         let saved_clip = self.canvas.target.clip;
@@ -5035,21 +5377,20 @@ impl Panel<'_> {
             &self.canvas.target,
             [left + 4.0, top + 4.0, 192.0, height - 8.0],
         );
-        let width = 190.0 * pill.width_scale * (1.0 - 0.02 * pill.press);
+        let press = crate::motion::ButtonTransform::scaled(1.0 - 0.02 * pill.press);
+        let width = 190.0 * pill.width_scale;
         let fill = tint([218, 220, 227], [213, 139, 145], pill.danger);
         let alpha = (76.0 + 16.0 * pill.danger) / 255.0 * (1.0 - 0.25 * pill.press);
         let opacity = self.canvas.target.opacity;
         self.canvas.target.opacity = opacity * pill.opacity * alpha;
-        self.canvas.fill(
-            [
-                left + 5.0 + (190.0 - width) * 0.5,
-                top + 5.0 + pill.top,
-                width,
-                pill.height,
-            ],
-            7.0,
-            fill,
-        );
+        let bounds = [
+            left + 5.0 + (190.0 - width) * 0.5,
+            top + 5.0 + pill.top,
+            width,
+            pill.height,
+        ];
+        self.canvas
+            .fill(press.rect(bounds), press.radius(7.0), fill);
         self.canvas.target.opacity = opacity;
         self.canvas.target.clip = saved_clip;
     }
@@ -5060,7 +5401,7 @@ impl Panel<'_> {
         (left, top, drift_y): (f64, f64, f64),
         interactive: bool,
     ) -> Result<()> {
-        let pill_active = self.tray.menu_pill().is_some();
+        let pill_active = self.tray.motion.menu.pill().is_some();
         for (row, offset, height) in layout {
             let row_y = top + 5.0 + offset;
             match row {
@@ -5093,7 +5434,9 @@ impl Panel<'_> {
         (area, drift_y): (Rect, f64),
         fallback_hover: bool,
     ) -> Result<()> {
-        let hovered = *hit == self.tray.hover;
+        let pose = self.tray.motion.control_pose(hit);
+        let area = pose.transform.rect(area);
+        let hovered = *hit == self.tray.motion.hover;
         if fallback_hover && hovered {
             let fill = if *hit == Hit::Delete {
                 [96, 48, 52]
@@ -5102,11 +5445,10 @@ impl Panel<'_> {
             };
             self.canvas.control_fill(
                 [area[0], area[1] + drift_y, area[2], area[3]],
-                7.0,
+                pose.transform.radius(7.0),
                 (fill, self.liquid_glass),
             );
         }
-        let pose = self.tray.control_pose(hit);
         let ink = menu_row_ink(hit, hovered, pose.hover);
         let saved = self.canvas.target.opacity;
         self.canvas.target.opacity = saved * (1.0 - 0.30 * pose.press);
@@ -5134,7 +5476,7 @@ impl Panel<'_> {
         (menu_left, menu_top, sub): (f64, f64, MenuSurfacePose),
         interactive: bool,
     ) -> Result<()> {
-        let items = self.tray.menu_group_items(entry);
+        let items = self.tray.data.menu_group_items(entry);
         if items.is_empty() || sub.opacity <= 0.001 {
             return Ok(());
         }
@@ -5151,19 +5493,25 @@ impl Panel<'_> {
         );
         let saved = self.canvas.target.opacity;
         self.canvas.target.opacity = saved * sub.opacity;
-        self.menu_shell([x, y, sub_w, sub_h], (sub.scale_x, sub.scale_y), sub.anchor);
+        let clip = self.canvas.target.clip;
+        self.menu_shell(
+            [x, y, sub_w, sub_h],
+            (sub.scale_x, sub.scale_y),
+            (sub.anchor, sub.opacity),
+        )?;
         let pill_active = interactive && self.submenu_highlight([x, y, sub_w, sub_h]);
         for (idx, (id, name, assigned)) in items.into_iter().enumerate() {
             let ry = y + 5.0 + row_h * layout_count(idx);
             let rect = [x + 5.0, ry, sub_w - 10.0, row_h];
             self.paint_submenu_row((&id, &name, assigned), rect, (interactive, !pill_active))?;
         }
+        self.canvas.target.clip = clip;
         self.canvas.target.opacity = saved;
         Ok(())
     }
 
     fn submenu_highlight(&mut self, [left, top, width, height]: Rect) -> bool {
-        let Some(pill) = self.tray.submenu_pill() else {
+        let Some(pill) = self.tray.motion.menu.submenu_pill() else {
             return false;
         };
         let saved_clip = self.canvas.target.clip;
@@ -5172,20 +5520,19 @@ impl Panel<'_> {
             [left + 4.0, top + 4.0, width - 8.0, height - 8.0],
         );
         let inner = width - 10.0;
-        let pw = inner * pill.width_scale * (1.0 - 0.02 * pill.press);
+        let press = crate::motion::ButtonTransform::scaled(1.0 - 0.02 * pill.press);
+        let pw = inner * pill.width_scale;
         let alpha = (76.0 / 255.0) * (1.0 - 0.25 * pill.press);
         let saved = self.canvas.target.opacity;
         self.canvas.target.opacity = saved * pill.opacity * alpha;
-        self.canvas.fill(
-            [
-                left + 5.0 + (inner - pw) * 0.5,
-                top + 5.0 + pill.top,
-                pw,
-                pill.height,
-            ],
-            6.0,
-            [218, 220, 227],
-        );
+        let bounds = [
+            left + 5.0 + (inner - pw) * 0.5,
+            top + 5.0 + pill.top,
+            pw,
+            pill.height,
+        ];
+        self.canvas
+            .fill(press.rect(bounds), press.radius(6.0), [218, 220, 227]);
         self.canvas.target.opacity = saved;
         self.canvas.target.clip = saved_clip;
         true
@@ -5198,10 +5545,13 @@ impl Panel<'_> {
         (interactive, fallback_hover): (bool, bool),
     ) -> Result<()> {
         let hit = Hit::Assign(id.to_owned());
-        if interactive && fallback_hover && hit == self.tray.hover {
-            self.canvas.neutral_fill(area, 6.0, (66, self.liquid_glass));
+        let pose = self.tray.motion.control_pose(&hit);
+        let hit_rect = area;
+        let area = pose.transform.rect(area);
+        if interactive && fallback_hover && hit == self.tray.motion.hover {
+            self.canvas
+                .neutral_fill(area, pose.transform.radius(6.0), (66, self.liquid_glass));
         }
-        let pose = self.tray.control_pose(&hit);
         let saved = self.canvas.target.opacity;
         self.canvas.target.opacity = saved * (1.0 - 0.30 * pose.press);
         let display = self.group_display_name(id, name);
@@ -5221,7 +5571,7 @@ impl Panel<'_> {
         )?;
         self.canvas.target.opacity = saved;
         if interactive {
-            self.hits.push((area, hit));
+            self.hits.push((hit_rect, hit));
         }
         Ok(())
     }

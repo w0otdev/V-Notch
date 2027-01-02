@@ -31,7 +31,12 @@ function Copy-FileStrict([string]$SourcePath, [string]$DestinationPath) {
     Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force
 }
 
-function Copy-DirectoryFiles([string]$SourceRoot, [string]$DestinationRoot, [string[]]$AllowedExtensions = @()) {
+function Copy-DirectoryFiles(
+    [string]$SourceRoot,
+    [string]$DestinationRoot,
+    [string[]]$AllowedExtensions = @(),
+    [string[]]$ExcludedPaths = @()
+) {
     $normalizedRoot = $SourceRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
     $files = @(Get-ChildItem -LiteralPath $SourceRoot -Recurse -File)
     foreach ($file in $files) {
@@ -39,7 +44,15 @@ function Copy-DirectoryFiles([string]$SourceRoot, [string]$DestinationRoot, [str
             continue
         }
         $relativePath = $file.FullName.Substring($normalizedRoot.Length)
-        Copy-FileStrict -SourcePath $file.FullName -DestinationPath (Join-Path $DestinationRoot $relativePath)
+        $destination = Join-Path $DestinationRoot $relativePath
+        if ($ExcludedPaths -contains $relativePath.Replace('\', '/')) {
+            if ((Test-Path -LiteralPath $destination -PathType Leaf) -and
+                ![string]::Equals($file.FullName, (Resolve-FullPath $destination), [StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -LiteralPath $destination -Force
+            }
+            continue
+        }
+        Copy-FileStrict -SourcePath $file.FullName -DestinationPath $destination
     }
 }
 
@@ -79,8 +92,6 @@ Copy-FileStrict -SourcePath $iconPath -DestinationPath (Join-Path $OutputDirecto
 # 3. CTranslate2 native translation runtime (translation/*).
 $requiredTranslationDlls = @(
     'VNotch.Translation.dll',
-    'ctranslate2.dll',
-    'libiomp5md.dll',
     'msvcp140.dll',
     'vcruntime140.dll',
     'vcruntime140_1.dll'
@@ -112,18 +123,14 @@ if ($missingTranslationDlls.Count -gt 0) {
 
 $translationDestination = Join-Path $OutputDirectory 'translation'
 New-Item -ItemType Directory -Force -Path $translationDestination | Out-Null
-# Match V-Notch.csproj IncludeTranslationRuntime: copy *.dll and *.txt (including licenses/*.txt), omit build.signature.
-Copy-DirectoryFiles -SourceRoot $translationSource -DestinationRoot $translationDestination -AllowedExtensions @('.dll', '.txt')
+Copy-DirectoryFiles -SourceRoot $translationSource -DestinationRoot $translationDestination -AllowedExtensions @('.txt')
 foreach ($dllName in $requiredTranslationDlls) {
     $stagedDll = Join-Path $translationDestination $dllName
+    Copy-FileStrict -SourcePath (Join-Path $translationSource $dllName) -DestinationPath $stagedDll
     if (!(Test-Path -LiteralPath $stagedDll -PathType Leaf)) {
         throw "Staged translation runtime is missing required DLL: $stagedDll"
     }
 }
-
-# 4. ML native runtimes (ONNX Runtime, DirectML, LLamaSharp CPU avx2 + noavx).
-$stageMlScript = Resolve-RepoScript -RepoRoot $Root -ScriptName 'Stage-MlRuntime.ps1'
-& $stageMlScript -Root $Root -OutputDirectory $OutputDirectory -CacheDirectory $CacheDirectory
 
 # 5. Reviewed YOLOX-Nano model & provenance/license metadata.
 foreach ($modelRel in @(
@@ -148,7 +155,8 @@ if (Test-Path -LiteralPath $staleFont -PathType Leaf) {
 
 $translationAssetsSrc = Join-Path $Root 'Assets/Translation'
 if (Test-Path -LiteralPath $translationAssetsSrc -PathType Container) {
-    Copy-DirectoryFiles -SourceRoot $translationAssetsSrc -DestinationRoot (Join-Path $OutputDirectory 'Assets/Translation')
+    Copy-DirectoryFiles -SourceRoot $translationAssetsSrc -DestinationRoot (Join-Path $OutputDirectory 'Assets/Translation') `
+        -ExcludedPaths @('Licenses/LLamaSharp-Managed-Dependencies.txt')
 }
 
 $clickSfxSrc = Join-Path $Root 'Assets/SPL_CLICK_SFX.m4a'

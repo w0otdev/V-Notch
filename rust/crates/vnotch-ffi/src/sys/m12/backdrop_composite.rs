@@ -1,7 +1,7 @@
 //! Desktop wallpaper + per-window WGC/PrintWindow strip compositor (`BackdropComposite.cpp`).
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ use super::backdrop_layers::{
     LayerEnumState, MAX_WINDOWS, OverlayCheck, WindowLayer, collect_layers,
     is_unredirected_tool_overlay,
 };
+use super::gpu_glass::WindowFrameWake;
 use super::window_backdrop::{DEBUG_INFO, WindowCaptureCache};
 
 const PW_RENDERFULLCONTENT: u32 = 2;
@@ -56,18 +57,27 @@ const EX_GHOST_BITS: isize =
 
 #[derive(Default, Clone, Copy)]
 struct ComposeMetrics {
-    static_only: bool,
-    any_live_wgc: bool,
-    any_full_print: bool,
+    strip: StripTtlInput,
+    refresh_pending: bool,
 }
 
 impl ComposeMetrics {
     const fn new() -> Self {
         Self {
-            static_only: true,
-            any_live_wgc: false,
-            any_full_print: false,
+            strip: StripTtlInput {
+                static_only: true,
+                any_live_wgc: false,
+                any_full_print: false,
+            },
+            refresh_pending: false,
         }
+    }
+
+    const fn ttl_ms(self) -> i64 {
+        if self.refresh_pending {
+            return 0;
+        }
+        choose_strip_ttl_ms(self.strip)
     }
 }
 
@@ -195,9 +205,26 @@ struct AsyncRefreshResult {
     updated_ms: u64,
 }
 
+#[derive(Default)]
 struct AsyncRefresh {
-    done: AtomicBool,
+    done: Condvar,
     result: Mutex<Option<AsyncRefreshResult>>,
+}
+
+impl AsyncRefresh {
+    fn take_until(&self, deadline: Option<Instant>) -> Option<AsyncRefreshResult> {
+        let mut result = self.result.lock();
+        if let Some(end) = deadline {
+            self.done
+                .wait_while_until(&mut result, |value| value.is_none(), end);
+        }
+        result.take()
+    }
+
+    fn finish(&self, frame: AsyncRefreshResult) {
+        *self.result.lock() = Some(frame);
+        self.done.notify_one();
+    }
 }
 
 static PENDING_LEGACY_REFRESHES: AtomicUsize = AtomicUsize::new(0);
@@ -206,6 +233,7 @@ static PENDING_LEGACY_REFRESHES: AtomicUsize = AtomicUsize::new(0);
 enum PrintedOutcome {
     #[default]
     Pending,
+    Stale,
     Ok {
         full: bool,
     },
@@ -216,11 +244,28 @@ enum PrintedOutcome {
 
 impl PrintedOutcome {
     const fn is_ok(self) -> bool {
-        matches!(self, Self::Ok { .. })
+        matches!(self, Self::Ok { .. } | Self::Stale)
     }
 
     const fn is_full(self) -> bool {
-        matches!(self, Self::Ok { full: true } | Self::Failed { full: true })
+        matches!(
+            self,
+            Self::Ok { full: true } | Self::Failed { full: true } | Self::Stale
+        )
+    }
+
+    const fn interval_ms(self, interactive: bool) -> u64 {
+        if interactive && matches!(self, Self::Ok { .. }) {
+            0
+        } else if self.is_full() {
+            FULL_PRINT_INTERVAL_MS
+        } else {
+            16
+        }
+    }
+
+    const fn serve_cached(self, age: u64, pending: bool) -> bool {
+        pending || age < self.interval_ms(false)
     }
 }
 
@@ -236,6 +281,17 @@ struct PrintedLayer {
     outcome: PrintedOutcome,
     pixels: Vec<u32>,
     refresh: Option<Arc<AsyncRefresh>>,
+}
+
+impl PrintedLayer {
+    fn matches(&self, layer: &WindowLayer, hit: RECT, needs_full: bool) -> bool {
+        self.hwnd == layer.hwnd
+            && self.pid == layer.pid
+            && self.thread == layer.thread
+            && self.needs_full == needs_full
+            && rects_equal(self.window, layer.window)
+            && rects_equal(self.hit, hit)
+    }
 }
 
 struct LiveWindow {
@@ -262,7 +318,7 @@ struct Scratch {
     printed_layers: Vec<PrintedLayer>,
     live_windows: Vec<LiveWindow>,
     enum_state: Option<LayerEnumState>,
-    async_legacy_refresh: bool,
+    refresh_deadline: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -278,10 +334,23 @@ struct StripSlot {
     completed_gen: u64,
     publication: u64,
     capture_version: u64,
+    waiters: Vec<WindowFrameWake>,
     flags: u8,
 }
 
 impl StripSlot {
+    fn subscribe(&mut self, event: &WindowFrameWake) {
+        event.register(&mut self.waiters);
+    }
+
+    fn wake_readers(&mut self) {
+        for event in self.waiters.drain(..) {
+            if let Err(error) = event.notify() {
+                eprintln!("Backdrop notification failed: {error}");
+            }
+        }
+    }
+
     const VALID: u8 = 1 << 0;
     const HAS_NEXT: u8 = 1 << 1;
     const QUEUED: u8 = 1 << 2;
@@ -355,8 +424,76 @@ fn engine() -> &'static CompositorEngine {
 pub fn composite_frame(
     rect_xywh: (i32, i32, i32, i32),
     dest: &mut [u32],
+    publication: Option<&mut u64>,
+    wait_ms: i32,
+) -> Option<bool> {
+    capture_frame(rect_xywh, dest, publication, wait_ms, CaptureArea::Strip)
+}
+
+/// Captures the complete Spotlight lens including its own sampling margin.
+/// Set `reuse` only when `dest` still contains the last publication of this same rectangle.
+pub fn spotlight_frame(
+    rect_xywh: (i32, i32, i32, i32),
+    dest: &mut [u32],
+    publication: &mut u64,
+    wait_ms: i32,
+    reuse: bool,
+) -> Option<bool> {
+    capture_frame(rect_xywh, dest, Some(publication), wait_ms, CaptureArea::Spotlight { reuse })
+}
+
+/// Arms one wakeup for a queued publication, including a completion racing the caller.
+///
+/// # Errors
+/// Returns the event error if immediate notification fails.
+pub fn on_spotlight_frame(
+    (x, y, width, height): (i32, i32, i32, i32),
+    publication: u64,
+    event: &WindowFrameWake,
+) -> std::io::Result<bool> {
+    let area = RECT { left: x, top: y, right: x + width, bottom: y + height };
+    // SAFETY: the local rectangle is initialized for the duration of the query.
+    let mon = unsafe { MonitorFromRect(&raw const area, MONITOR_DEFAULTTONEAREST) } as isize;
+    let mut shared = engine().lock.lock();
+    let Some(index) = newest_covering_slot(&shared.slots, mon, area, publication) else {
+        return Ok(false);
+    };
+    let slot = &mut shared.slots[index];
+    if slot.publication > publication {
+        event.notify()?;
+    } else if slot.has(StripSlot::IN_FLIGHT) || slot.has(StripSlot::QUEUED) || slot.has(StripSlot::LIVE) {
+        slot.subscribe(event);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+enum CaptureArea {
+    Strip,
+    Spotlight { reuse: bool },
+}
+
+impl CaptureArea {
+    fn requested(self, area: RECT) -> RECT {
+        match self {
+            Self::Strip => strip_for(area),
+            Self::Spotlight { .. } => area,
+        }
+    }
+
+    fn already_read(self, previous: u64, current: u64) -> bool {
+        matches!(self, Self::Spotlight { reuse: true }) && previous == current
+    }
+}
+
+fn capture_frame(
+    rect_xywh: (i32, i32, i32, i32),
+    dest: &mut [u32],
     mut publication: Option<&mut u64>,
     wait_ms: i32,
+    capture: CaptureArea,
 ) -> Option<bool> {
     if cfg!(miri) {
         return Some(false);
@@ -367,7 +504,7 @@ pub fn composite_frame(
         right: rect_xywh.0 + rect_xywh.2,
         bottom: rect_xywh.1 + rect_xywh.3,
     };
-    let tight = strip_for(area);
+    let tight = capture.requested(area);
     // SAFETY: `MonitorFromRect` safely resolves monitor for `area`.
     let mon = unsafe { MonitorFromRect(&raw const area, MONITOR_DEFAULTTONEAREST) } as isize;
     let eng = engine();
@@ -381,6 +518,7 @@ pub fn composite_frame(
         return Some(serve_cached_slot(
             (eng, &mut shared),
             slot_idx,
+            capture,
             (mon, area, tight, minimum, wait_ms, now_ms),
             (dest, publication),
         ));
@@ -518,6 +656,7 @@ fn serve_cached_slot(
         &mut parking_lot::MutexGuard<'_, SharedState>,
     ),
     slot_idx: usize,
+    capture: CaptureArea,
     params: (isize, RECT, RECT, u64, i32, i64),
     (dest, publication): (&mut [u32], Option<&mut u64>),
 ) -> bool {
@@ -532,7 +671,12 @@ fn serve_cached_slot(
             Duration::from_millis(u64::try_from(cap_ms).unwrap_or(0)),
         );
     }
-    let pick = newest_covering_slot(&shared.slots, mon, area, minimum).unwrap_or(slot_idx);
+    let Some(pick) = newest_covering_slot(&shared.slots, mon, area, minimum) else {
+        return false;
+    };
+    if capture.already_read(minimum, shared.slots[pick].publication) {
+        return false;
+    }
     copy_slot_crop(&shared.slots[pick], area, dest);
     if let Some(pub_ref) = publication {
         *pub_ref = shared.slots[pick].publication;
@@ -575,6 +719,12 @@ fn newest_covering_slot(
 }
 
 fn select_target_slot(slots: &[StripSlot; MAX_STRIPS], mon: isize, tight: RECT) -> usize {
+    if let Some(idx) = slots.iter().position(|s| {
+        s.monitor == mon && s.has(StripSlot::QUEUED | StripSlot::HAS_NEXT)
+            && rect_contains(s.next_wanted, tight)
+    }) {
+        return idx;
+    }
     if let Some(idx) = slots
         .iter()
         .enumerate()
@@ -589,14 +739,14 @@ fn select_target_slot(slots: &[StripSlot; MAX_STRIPS], mon: isize, tight: RECT) 
     }
     if let Some(idx) = slots
         .iter()
-        .position(|s| !s.has(StripSlot::VALID | StripSlot::QUEUED | StripSlot::IN_FLIGHT))
+        .position(|s| s.flags & (StripSlot::VALID | StripSlot::QUEUED | StripSlot::IN_FLIGHT) == 0)
     {
         return idx;
     }
     slots
         .iter()
         .enumerate()
-        .min_by_key(|(_, s)| s.last_access_ms)
+        .min_by_key(|(_, s)| (s.has(StripSlot::IN_FLIGHT), s.has(StripSlot::QUEUED), s.last_access_ms))
         .map_or(0, |(i, _)| i)
 }
 
@@ -606,6 +756,9 @@ fn enqueue_slot(shared: &mut SharedState, target: (usize, isize, i64), tight: RE
     shared.global_seq += 1;
     let seq = shared.global_seq;
     let s = &mut shared.slots[idx];
+    if s.monitor != mon {
+        s.set(StripSlot::VALID | StripSlot::HAS_NEXT | StripSlot::LIVE, false);
+    }
     s.monitor = mon;
     s.last_access_ms = now_ms;
     let mut wanted = tight;
@@ -663,10 +816,7 @@ fn ensure_worker(shared: &mut SharedState) -> bool {
 
 fn worker_main(wake_raw: isize) {
     let eng = engine();
-    let mut scratch = Scratch {
-        async_legacy_refresh: true,
-        ..Default::default()
-    };
+    let mut scratch = Scratch::default();
     scratch.window_capture.set_frame_wake_event(wake_raw);
     let (mut pixels, mut next_cleanup) = (Vec::new(), 0i64);
     loop {
@@ -676,7 +826,7 @@ fn worker_main(wake_raw: isize) {
             next_cleanup = now + 500;
         }
         let cap_ver = scratch.window_capture.frame_version();
-        let Some((pick, wanted, req_gen, pub_id)) =
+        let Some((pick, monitor, wanted, req_gen, pub_id)) =
             next_work_item(&mut eng.lock.lock(), cap_ver, now)
         else {
             if !wait_for_worker_wake(eng, &scratch.window_capture, wake_raw) {
@@ -685,10 +835,11 @@ fn worker_main(wake_raw: isize) {
             continue;
         };
         let mut metrics = ComposeMetrics::new();
+        scratch.refresh_deadline = Some(Instant::now() + Duration::from_millis(10));
         let ok = compose(&mut scratch, wanted, &mut pixels, &mut metrics);
         finish_work_item(
             eng,
-            (pick, wanted, req_gen, pub_id, cap_ver),
+            (pick, monitor, wanted, req_gen, pub_id, cap_ver),
             &mut pixels,
             (ok, metrics),
         );
@@ -711,7 +862,7 @@ fn next_work_item(
     shared: &mut SharedState,
     cap_ver: u64,
     now: i64,
-) -> Option<(usize, RECT, u64, u64)> {
+) -> Option<(usize, isize, RECT, u64, u64)> {
     if shared.stopping {
         return None;
     }
@@ -746,31 +897,28 @@ fn next_work_item(
     };
     s.set(StripSlot::HAS_NEXT | StripSlot::QUEUED, false);
     s.set(StripSlot::IN_FLIGHT, true);
-    Some((pick, wanted, s.request_gen, pub_id))
+    Some((pick, s.monitor, wanted, s.request_gen, pub_id))
 }
 
 fn finish_work_item(
     eng: &CompositorEngine,
-    meta: (usize, RECT, u64, u64, u64),
+    meta: (usize, isize, RECT, u64, u64, u64),
     pixels: &mut Vec<u32>,
     outcome: (bool, ComposeMetrics),
 ) {
-    let (pick, wanted, req_gen, pub_id, cap_ver) = meta;
+    let (pick, monitor, wanted, req_gen, pub_id, cap_ver) = meta;
     let (ok, metrics) = outcome;
     let mut shared = eng.lock.lock();
     let s = &mut shared.slots[pick];
-    if ok {
+    if ok && s.monitor == monitor {
         core::mem::swap(&mut s.pixels, pixels);
         s.publication = pub_id;
         s.area = wanted;
         s.updated_ms = eng.now_steady_ms();
-        s.ttl_ms = choose_strip_ttl_ms(StripTtlInput {
-            static_only: metrics.static_only,
-            any_live_wgc: metrics.any_live_wgc,
-            any_full_print: metrics.any_full_print,
-        });
+        s.ttl_ms = metrics.ttl_ms();
         s.set(StripSlot::VALID, true);
-        s.set(StripSlot::LIVE, metrics.any_live_wgc);
+        s.set(StripSlot::LIVE, metrics.strip.any_live_wgc);
+        s.wake_readers();
     }
     s.capture_version = cap_ver;
     if req_gen > s.completed_gen {
@@ -832,10 +980,8 @@ fn compose_layer_passes(
 ) -> bool {
     let mut had_full_print = false;
     for _ in 0..=(MAX_WINDOWS * 2) {
-        let mut metrics = ComposeMetrics {
-            any_full_print: had_full_print,
-            ..ComposeMetrics::new()
-        };
+        let mut metrics = ComposeMetrics::new();
+        metrics.strip.any_full_print = had_full_print;
         state.reset(area);
         state.bad_hwnds.clone_from(&scratch.bad);
         state.overlay_checks.clone_from(&scratch.overlay_checks);
@@ -847,7 +993,7 @@ fn compose_layer_passes(
         if !render_layer_stack(scratch, screen, (state, area), &mut metrics) {
             return false;
         }
-        had_full_print |= metrics.any_full_print;
+        had_full_print |= metrics.strip.any_full_print;
         if state.layers.is_empty() || !retry_mismatched_layer(scratch, screen, area, state) {
             *out_metrics = metrics;
             out.resize(usize::try_from(width * height).unwrap_or(0), 0);
@@ -860,44 +1006,69 @@ fn compose_layer_passes(
     false
 }
 
+fn queue_visible_prints(scratch: &mut Scratch, state: &LayerEnumState, area: RECT) {
+    for entry in &mut scratch.printed_layers {
+        poll_async_refresh(entry, None);
+    }
+    if !super::window_backdrop::borderless_capture_unavailable() {
+        return;
+    }
+    for layer in &state.layers {
+        if layer.live_wallpaper {
+            continue;
+        }
+        let Some((hit, _, _)) = validate_layer_hit(layer, area) else {
+            continue;
+        };
+        if !layer_needs_full_print(layer, &scratch.full_content, hit, &state.self_rects) {
+            continue;
+        }
+        if let Some(entry) = scratch
+            .printed_layers
+            .iter_mut()
+            .find(|e| e.matches(layer, hit, true))
+            && matches!(entry.outcome, PrintedOutcome::Ok { full: true })
+            && entry.refresh.is_none()
+        {
+            spawn_async_print_refresh(entry, *layer, hit, true);
+        }
+    }
+}
+
 fn render_layer_stack(
     scratch: &mut Scratch,
     screen: HDC,
-    ctx: (&mut LayerEnumState, RECT),
+    (state, area): (&mut LayerEnumState, RECT),
     metrics: &mut ComposeMetrics,
 ) -> bool {
-    let (state, area) = ctx;
-    if !state.layers.is_empty() && rect_contains(state.layers[0].visible, area) {
-        let mut top_opaque = false;
-        let captured = composite_window_layer(
-            scratch,
-            screen,
-            (area, &mut state.layers[0]),
-            (metrics, Some(&mut top_opaque)),
-        );
-        if !captured && !may_omit_failed_layer(scratch, state.layers[0].hwnd) {
-            return false;
-        }
-        if captured && top_opaque {
-            metrics.static_only = false;
-            return true;
-        }
-    }
-    if !draw_wallpaper_base(scratch, screen, area) {
-        return false;
-    }
-    let start_idx = state
+    queue_visible_prints(scratch, state, area);
+    let source = (screen, area, state.self_rects.as_slice());
+    let mut end = state.layers.len();
+    let mut opaque_base = false;
+    if let Some(index) = state
         .layers
         .iter()
         .position(|l| rect_contains(l.visible, area))
-        .unwrap_or_else(|| state.layers.len().saturating_sub(1));
-    for i in (0..=start_idx).rev() {
-        if let Some(layer) = state.layers.get_mut(i) {
-            if composite_window_layer(scratch, screen, (area, layer), (metrics, None)) {
-                metrics.static_only = false;
-            } else if !may_omit_failed_layer(scratch, layer.hwnd) {
-                return false;
-            }
+    {
+        let base = &mut state.layers[index];
+        let captured =
+            composite_window_layer(scratch, source, base, (metrics, Some(&mut opaque_base)));
+        if !captured && !may_omit_failed_layer(scratch, base.hwnd) {
+            return false;
+        }
+        if captured && opaque_base {
+            metrics.strip.static_only = false;
+            end = index;
+        }
+    }
+    if !opaque_base && !draw_wallpaper_base(scratch, screen, area) {
+        return false;
+    }
+    for layer in state.layers[..end].iter_mut().rev() {
+        if composite_window_layer(scratch, source, layer, (metrics, None)) {
+            metrics.strip.static_only = false;
+        } else if !may_omit_failed_layer(scratch, layer.hwnd) {
+            return false;
         }
     }
     true
@@ -973,23 +1144,30 @@ fn compute_wallpaper_rect(area: RECT) -> RECT {
     }
 }
 
-fn layer_needs_full_print(layer: &WindowLayer, full_content: &[isize]) -> bool {
-    layer.live_wallpaper || full_content.contains(&layer.hwnd)
+fn layer_needs_full_print(
+    layer: &WindowLayer,
+    full_content: &[isize],
+    hit: RECT,
+    self_rects: &[RECT],
+) -> bool {
+    layer.live_wallpaper
+        || full_content.contains(&layer.hwnd)
+        || self_rects
+            .iter()
+            .any(|&rect| intersect_rect(hit, rect).is_some())
 }
 
 fn composite_window_layer(
     scratch: &mut Scratch,
-    screen: HDC,
-    target: (RECT, &mut WindowLayer),
+    (screen, area, self_rects): (HDC, RECT, &[RECT]),
+    layer: &mut WindowLayer,
     out: (&mut ComposeMetrics, Option<&mut bool>),
 ) -> bool {
-    let (area, layer) = target;
     let (metrics, out_all_opaque) = out;
     layer.from_wgc = false;
     let Some((hit, hw, hh)) = validate_layer_hit(layer, area) else {
         return false;
     };
-    let needs_full = layer_needs_full_print(layer, &scratch.full_content);
     if let Some(region) = scratch.window_capture.read_window(
         layer.hwnd,
         (
@@ -1009,6 +1187,7 @@ fn composite_window_layer(
     if previously_live || scratch.window_capture.has_window(layer.hwnd) {
         return false;
     }
+    let needs_full = layer_needs_full_print(layer, &scratch.full_content, hit, self_rects);
     composite_printed_fallback(
         (scratch, screen),
         (area, hit, needs_full),
@@ -1049,7 +1228,7 @@ fn composite_wgc_region(
     let stride = usize::try_from(region.stride).unwrap_or(0);
     let summary = inspect_layer_hit(&region.pixels[region.offset..], stride, hw, hh);
     layer.from_wgc = true;
-    metrics.any_live_wgc = true;
+    metrics.strip.any_live_wgc = true;
     track_live_capture(live_windows, layer.hwnd, true);
     if !summary.any_pixel {
         return false;
@@ -1081,12 +1260,11 @@ fn composite_printed_fallback(
     let (Ok(hw), Ok(hh)) = (usize::try_from(hit_w), usize::try_from(hit_h)) else {
         return false;
     };
-    if !scratch.window.ensure(screen, hit_w, hit_h)
-        || !copy_printed_layer(scratch, screen, (layer, hit, needs_full), metrics)
-    {
+    let Some(index) = printed_layer_index(scratch, screen, (layer, hit, needs_full), metrics)
+    else {
         return false;
-    }
-    let src = scratch.window.as_slice();
+    };
+    let src = &scratch.printed_layers[index].pixels;
     let summary = inspect_layer_hit(src, hw, hw, hh);
     if !summary.any_pixel {
         return false;
@@ -1139,30 +1317,32 @@ fn blit_or_blend_region(
     );
 }
 
-fn copy_printed_layer(
+fn printed_layer_index(
     scratch: &mut Scratch,
     screen: HDC,
     req: (&WindowLayer, RECT, bool),
     metrics: &mut ComposeMetrics,
-) -> bool {
+) -> Option<usize> {
     let (layer, hit, needs_full) = req;
     let (pid, thread) = window_pid_thread(layer.hwnd);
-    if pid == 0 || thread == 0 {
-        return false;
+    if pid == 0 || thread == 0 || (pid, thread) != (layer.pid, layer.thread) {
+        return None;
     }
     let now = now_u64();
     if let Some(pos) = scratch
         .printed_layers
         .iter()
-        .position(|e| e.hwnd == layer.hwnd)
-        && let Some(cached) = try_serve_printed_cache(
-            scratch,
-            pos,
-            (layer, hit, needs_full, pid, thread, now),
-            metrics,
-        )
+        .position(|e| e.matches(layer, hit, needs_full))
+        && let Some(cached) =
+            try_serve_printed_cache(scratch, pos, (layer, hit, needs_full, now), metrics)
     {
-        return cached;
+        return cached.then_some(pos);
+    }
+    if !scratch
+        .window
+        .ensure(screen, hit.right - hit.left, hit.bottom - hit.top)
+    {
+        return None;
     }
     let idx = acquire_printed_slot(&mut scratch.printed_layers, req, (pid, thread, now));
     let ok = perform_print_capture(scratch, screen, req, metrics);
@@ -1173,7 +1353,8 @@ fn copy_printed_layer(
         PrintedOutcome::Failed { full }
     };
     store_printed_layer_result(scratch, idx, hit, outcome);
-    ok
+    metrics.refresh_pending |= ok && needs_full && !layer.live_wallpaper;
+    ok.then_some(idx)
 }
 
 fn store_printed_layer_result(
@@ -1195,14 +1376,11 @@ fn store_printed_layer_result(
     }
 }
 
-fn poll_async_refresh(entry: &mut PrintedLayer) {
+fn poll_async_refresh(entry: &mut PrintedLayer, deadline: Option<Instant>) {
     let Some(ref refresh) = entry.refresh else {
         return;
     };
-    if !refresh.done.load(Ordering::Acquire) {
-        return;
-    }
-    if let Some(res) = refresh.result.lock().take() {
+    if let Some(res) = refresh.take_until(deadline) {
         if res.ok || !entry.outcome.is_ok() {
             entry.outcome = if res.ok {
                 PrintedOutcome::Ok { full: res.full }
@@ -1210,49 +1388,44 @@ fn poll_async_refresh(entry: &mut PrintedLayer) {
                 PrintedOutcome::Failed { full: res.full }
             };
             entry.pixels = res.pixels;
+        } else {
+            entry.outcome = PrintedOutcome::Stale;
         }
         entry.updated_ms = res.updated_ms;
+        entry.refresh = None;
     }
-    entry.refresh = None;
 }
 
 fn try_serve_printed_cache(
     scratch: &mut Scratch,
     pos: usize,
-    meta: (&WindowLayer, RECT, bool, u32, u32, u64),
+    meta: (&WindowLayer, RECT, bool, u64),
     metrics: &mut ComposeMetrics,
 ) -> Option<bool> {
-    let (layer, hit, needs_full, pid, thread, now) = meta;
+    let (layer, hit, needs_full, now) = meta;
     let entry = &mut scratch.printed_layers[pos];
     entry.used_ms = now;
-    let same_geom = entry.pid == pid
-        && entry.thread == thread
-        && rects_equal(entry.window, layer.window)
-        && rects_equal(entry.hit, hit)
-        && entry.needs_full == needs_full;
-    if !same_geom {
+    if !entry.matches(layer, hit, needs_full) {
         return None;
     }
-    poll_async_refresh(entry);
-    let interval = if entry.outcome.is_full() {
-        FULL_PRINT_INTERVAL_MS
-    } else {
-        16
-    };
-    if scratch.async_legacy_refresh
+    let interactive = needs_full && !layer.live_wallpaper;
+    let age = now.saturating_sub(entry.updated_ms);
+    if scratch.refresh_deadline.is_some()
         && entry.outcome.is_full()
         && entry.refresh.is_none()
-        && now.saturating_sub(entry.updated_ms) >= interval
+        && age >= entry.outcome.interval_ms(interactive)
     {
         spawn_async_print_refresh(entry, *layer, hit, needs_full);
     }
-    if entry.refresh.is_some() || now.saturating_sub(entry.updated_ms) < interval {
-        metrics.any_full_print |= entry.outcome.is_full();
-        if entry.outcome.is_ok() {
-            let dst = scratch.window.as_mut_slice();
-            let count = entry.pixels.len().min(dst.len());
-            dst[..count].copy_from_slice(&entry.pixels[..count]);
-        }
+    if interactive {
+        poll_async_refresh(entry, scratch.refresh_deadline);
+    }
+    if entry.outcome.serve_cached(
+        now.saturating_sub(entry.updated_ms),
+        entry.refresh.is_some(),
+    ) {
+        metrics.strip.any_full_print |= entry.outcome.is_full();
+        metrics.refresh_pending |= entry.refresh.is_some() || interactive && entry.outcome.is_ok();
         return Some(entry.outcome.is_ok());
     }
     None
@@ -1306,10 +1479,7 @@ fn spawn_async_print_refresh(
     {
         return;
     }
-    let job = Arc::new(AsyncRefresh {
-        done: AtomicBool::new(false),
-        result: Mutex::new(None),
-    });
+    let job = Arc::new(AsyncRefresh::default());
     let queued = print_worker_tx().is_some_and(|tx| {
         tx.try_send(AsyncPrintJob {
             worker_job: Arc::clone(&job),
@@ -1349,7 +1519,7 @@ fn run_async_print_worker(temp: &mut Scratch, job: &AsyncPrintJob) {
         ) {
             res = AsyncRefreshResult {
                 ok: true,
-                full: ignored.any_full_print,
+                full: ignored.strip.any_full_print,
                 pixels: temp.window.as_slice().to_vec(),
                 updated_ms: now_u64(),
             };
@@ -1359,8 +1529,7 @@ fn run_async_print_worker(temp: &mut Scratch, job: &AsyncPrintJob) {
             let _ = ReleaseDC(core::ptr::null_mut(), screen);
         }
     }
-    *job.worker_job.result.lock() = Some(res);
-    job.worker_job.done.store(true, Ordering::Release);
+    job.worker_job.finish(res);
     PENDING_LEGACY_REFRESHES.fetch_sub(1, Ordering::Relaxed);
 }
 
@@ -1371,21 +1540,19 @@ fn acquire_printed_slot(
 ) -> usize {
     let (layer, hit, needs_full) = req;
     let (pid, thread, now) = meta;
-    if let Some(pos) = cache.iter().position(|e| e.hwnd == layer.hwnd) {
-        let e = &mut cache[pos];
-        e.pid = pid;
-        e.thread = thread;
-        e.window = layer.window;
-        e.hit = hit;
-        e.needs_full = needs_full;
-        e.used_ms = now;
-        e.refresh = None;
+    if let Some(pos) = cache.iter().position(|e| e.matches(layer, hit, needs_full)) {
+        cache[pos].used_ms = now;
+        cache[pos].refresh = None;
         return pos;
     }
-    if cache.len() >= MAX_WINDOWS
-        && let Some((old, _)) = cache.iter().enumerate().min_by_key(|(_, e)| e.used_ms)
-    {
-        cache.remove(old);
+    let same_window = cache.iter().filter(|e| e.hwnd == layer.hwnd).count();
+    if same_window >= MAX_STRIPS || cache.len() >= MAX_WINDOWS {
+        let oldest = cache.iter().enumerate()
+            .filter(|(_, e)| same_window < MAX_STRIPS || e.hwnd == layer.hwnd)
+            .min_by_key(|(_, e)| (e.refresh.is_some(), e.used_ms));
+        if let Some((old, _)) = oldest {
+            cache.swap_remove(old);
+        }
     }
     cache.push(PrintedLayer {
         hwnd: layer.hwnd,
@@ -1444,7 +1611,7 @@ fn try_print_mode(
     ) {
         return false;
     }
-    metrics.any_full_print |= full;
+    metrics.strip.any_full_print |= full;
     if !invoke_print_window(dib.dc, layer.hwnd, (ox, oy), full) {
         return false;
     }
@@ -1467,6 +1634,14 @@ fn invoke_print_window(dc: HDC, hwnd: isize, offset: (i32, i32), full: bool) -> 
     }
 }
 
+fn has_printed_pixels(pixels: &[u32], stride: usize, width: usize, height: usize) -> bool {
+    (0..height).any(|row| {
+        pixels[row * stride..][..width]
+            .iter()
+            .any(|&pixel| pixel != 0)
+    })
+}
+
 fn copy_printed_dib_hit(
     scratch: &mut Scratch,
     hit_wh: (i32, i32),
@@ -1478,13 +1653,13 @@ fn copy_printed_dib_hit(
     };
     if !full {
         let stride = usize::try_from(scratch.window.width).unwrap_or(0);
-        return inspect_layer_hit(scratch.window.as_slice(), stride, hw, hh).any_pixel;
+        return has_printed_pixels(scratch.window.as_slice(), stride, hw, hh);
     }
     let sx = usize::try_from(offset.0).unwrap_or(0);
     let sy = usize::try_from(offset.1).unwrap_or(0);
     let stride = usize::try_from(scratch.full_window.width).unwrap_or(0);
     let slice = scratch.full_window.as_slice();
-    if !inspect_layer_hit(&slice[sy * stride + sx..], stride, hw, hh).any_pixel {
+    if !has_printed_pixels(&slice[sy * stride + sx..], stride, hw, hh) {
         return false;
     }
     let dst = scratch.window.as_mut_slice();
@@ -1924,6 +2099,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_publication_wakes_each_waiting_menu_once() -> std::io::Result<()> {
+        let mut slot = StripSlot::default();
+        let first = WindowFrameWake::new()?;
+        let second = WindowFrameWake::new()?;
+        slot.subscribe(&first);
+        slot.subscribe(&first);
+        slot.subscribe(&second);
+        assert_eq!(slot.waiters.len(), 2);
+        slot.wake_readers();
+        assert!(first.wait(Duration::ZERO)?);
+        assert!(second.wait(Duration::ZERO)?);
+        assert!(slot.waiters.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn separate_menu_requests_do_not_replace_in_flight_or_pending_captures() {
+        let mut shared = SharedState::default();
+        let first = RECT { left: 90, top: 50, right: 140, bottom: 90 };
+        let second = RECT { left: 800, top: 50, right: 940, bottom: 140 };
+        enqueue_slot(&mut shared, (0, 1, 0), first);
+        assert_eq!(select_target_slot(&shared.slots, 1, first), 0);
+        assert_eq!(select_target_slot(&shared.slots, 1, second), 1);
+        let job = next_work_item(&mut shared, 0, 1).unwrap();
+        assert_eq!(job.0, 0);
+        assert_eq!(select_target_slot(&shared.slots, 1, second), 1);
+        shared.slots[1].set(StripSlot::VALID, true);
+        assert_eq!(select_target_slot(&shared.slots, 2, second), 2);
+    }
+
+    #[test]
+    fn spotlight_uses_only_the_physical_source_and_skips_an_unchanged_publication() {
+        let area = RECT { left: 468, top: 480, right: 2092, bottom: 796 };
+        let capture = CaptureArea::Spotlight { reuse: true };
+        assert!(rects_equal(capture.requested(area), area));
+        assert!(capture.already_read(19, 19));
+        assert!(!capture.already_read(19, 20));
+        assert!(!CaptureArea::Spotlight { reuse: false }.already_read(19, 19));
+        assert!(!CaptureArea::Strip.already_read(19, 19));
+    }
+
+    #[test]
     fn live_capture_tracking_checks_previously_live_before_mutating_with_2s_ttl() {
         let mut live = Vec::new();
         assert!(!update_live_capture(&mut live, 101, (7, 8), (true, 1_000)));
@@ -1931,6 +2148,151 @@ mod tests {
         assert!(!update_live_capture(&mut live, 101, (7, 8), (false, 3_000)));
         assert!(!update_live_capture(&mut live, 202, (7, 8), (true, 1_000)));
         assert!(!update_live_capture(&mut live, 202, (7, 8), (false, 3_001)));
+    }
+
+    #[test]
+    fn pending_print_refresh_is_polled_before_the_next_full_capture() {
+        let mut metrics = ComposeMetrics::new();
+        metrics.strip.static_only = false;
+        metrics.strip.any_full_print = true;
+        let full_interval = metrics.ttl_ms();
+        metrics.refresh_pending = true;
+        assert!(full_interval > 0);
+        assert_eq!(metrics.ttl_ms(), 0);
+    }
+
+    #[test]
+    fn opaque_and_transparent_prints_ignore_pixels_outside_the_crop() {
+        let pixels = [0, 0, u32::MAX, 0, 0, u32::MAX];
+        assert!(!has_printed_pixels(&pixels, 3, 2, 2));
+        assert!(has_printed_pixels(&pixels[1..], 3, 2, 2));
+        assert!(has_printed_pixels(&[0, 0, 0, 0x0000_0001], 2, 2, 2));
+    }
+
+    #[test]
+    fn expired_print_deadline_preserves_the_job_and_returns_its_next_image() {
+        let job = Arc::new(AsyncRefresh::default());
+        assert!(job.take_until(Some(Instant::now())).is_none());
+        job.finish(AsyncRefreshResult {
+            ok: true,
+            full: true,
+            pixels: vec![0xff44_6688],
+            updated_ms: 42,
+        });
+        let pixels = job.take_until(None).map(|frame| frame.pixels);
+        assert_eq!(pixels, Some(vec![0xff44_6688]));
+        assert!(job.take_until(None).is_none());
+    }
+
+    #[test]
+    fn a_busy_print_queue_keeps_the_current_frame_available() {
+        let ok = PrintedOutcome::Ok { full: true };
+        assert!(ok.serve_cached(20, false));
+        assert!(!ok.serve_cached(FULL_PRINT_INTERVAL_MS, false));
+        assert!(ok.serve_cached(FULL_PRINT_INTERVAL_MS, true));
+    }
+
+    #[test]
+    fn failed_refresh_keeps_the_last_good_pixels_and_backs_off() {
+        let mut entry = PrintedLayer {
+            hwnd: 1,
+            pid: 2,
+            thread: 3,
+            window: RECT::default(),
+            hit: RECT::default(),
+            used_ms: 1,
+            updated_ms: 1,
+            needs_full: true,
+            outcome: PrintedOutcome::Ok { full: true },
+            pixels: vec![0xff01_0203],
+            refresh: Some(Arc::new(AsyncRefresh::default())),
+        };
+        entry.refresh.as_ref().unwrap().finish(AsyncRefreshResult {
+            ok: false,
+            full: true,
+            pixels: Vec::new(),
+            updated_ms: 40,
+        });
+        poll_async_refresh(&mut entry, None);
+        assert_eq!(entry.pixels, [0xff01_0203]);
+        assert!(entry.outcome.is_ok());
+        assert_eq!(entry.outcome.interval_ms(true), FULL_PRINT_INTERVAL_MS);
+        assert!(entry.refresh.is_none());
+    }
+
+    #[test]
+    fn covered_windows_refresh_on_demand_but_failures_keep_their_backoff() {
+        let ok = PrintedOutcome::Ok { full: true };
+        let failed = PrintedOutcome::Failed { full: true };
+        assert_eq!(ok.interval_ms(true), 0);
+        assert_eq!(failed.interval_ms(true), FULL_PRINT_INTERVAL_MS);
+        assert_eq!(ok.interval_ms(false), FULL_PRINT_INTERVAL_MS);
+    }
+
+    #[test]
+    fn spotlight_needs_the_composited_client_even_after_a_matching_edge_sample() {
+        let hit = RECT {
+            left: 481,
+            top: 657,
+            right: 1445,
+            bottom: 945,
+        };
+        let layer = WindowLayer {
+            hwnd: 1,
+            window: hit,
+            visible: hit,
+            from_wgc: false,
+            live_wallpaper: false,
+            pid: 2,
+            thread: 3,
+        };
+        let spotlight = RECT {
+            left: 525,
+            top: 740,
+            right: 1735,
+            bottom: 1553,
+        };
+        let mut scratch = Scratch::default();
+        scratch.verified.push(layer.hwnd);
+        let index = acquire_printed_slot(
+            &mut scratch.printed_layers,
+            (&layer, hit, true),
+            (layer.pid, layer.thread, 100),
+        );
+        let entry = &scratch.printed_layers[index];
+        assert!(entry.matches(&layer, hit, true));
+        assert!(!entry.matches(&layer, hit, false));
+        assert!(!entry.matches(&layer, spotlight, true));
+        assert!(!entry.matches(&WindowLayer { pid: 4, ..layer }, hit, true));
+        let pending = Arc::new(AsyncRefresh::default());
+        scratch.printed_layers[index].refresh = Some(Arc::clone(&pending));
+        let submenu = RECT { left: hit.left + 45, ..hit };
+        let adjacent = acquire_printed_slot(
+            &mut scratch.printed_layers,
+            (&layer, submenu, true),
+            (layer.pid, layer.thread, 101),
+        );
+        assert_ne!(index, adjacent);
+        let original = &scratch.printed_layers[index];
+        assert!(original.matches(&layer, hit, true));
+        assert!(Arc::ptr_eq(original.refresh.as_ref().unwrap(), &pending));
+        assert!(is_layer_verified(&layer, false, &scratch));
+        assert!(layer_needs_full_print(
+            &layer,
+            &scratch.full_content,
+            hit,
+            &[spotlight]
+        ));
+        let above = RECT {
+            bottom: spotlight.top,
+            ..hit
+        };
+        assert!(!layer_needs_full_print(
+            &layer,
+            &scratch.full_content,
+            above,
+            &[spotlight]
+        ));
     }
 
     #[test]
@@ -1951,13 +2313,23 @@ mod tests {
             pid: 7320,
             thread: 1,
         };
-        assert!(layer_needs_full_print(&wallpaper, &scratch.full_content));
+        assert!(layer_needs_full_print(
+            &wallpaper,
+            &scratch.full_content,
+            rect,
+            &[]
+        ));
         assert!(is_layer_verified(&wallpaper, false, &scratch));
         let normal = WindowLayer {
             live_wallpaper: false,
             ..wallpaper
         };
-        assert!(!layer_needs_full_print(&normal, &scratch.full_content));
+        assert!(!layer_needs_full_print(
+            &normal,
+            &scratch.full_content,
+            rect,
+            &[]
+        ));
         assert!(!is_layer_verified(&normal, false, &scratch));
     }
 }

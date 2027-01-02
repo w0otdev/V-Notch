@@ -1,25 +1,27 @@
-//! Explorer notification-area icon and the detached `MainWindow` tray menu.
 use super::{Preview, Surface, power_win32, unpack};
 use crate::Result;
-use crate::system_tray::{Action, HEIGHT, Menu, View};
+use crate::system_tray::{Action, HEIGHT, MIN_WIDTH, Menu, View};
 use std::{cell::Cell, io, ptr};
 use vnotch_core::audio::InteractionCue;
 use vnotch_core::platform::{NotchView, round_to_i32_ties_even as round};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetCapture, GetFocus, SetCapture, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, DefWindowProcW, DestroyIcon, DestroyWindow, GWLP_USERDATA,
-    GetCursorPos, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_HAND, IsWindow, LR_DEFAULTCOLOR,
-    LoadCursorW, MSG, PostMessageW, RegisterWindowMessageW, SetCursor, WM_APP, WM_CANCELMODE,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR,
+    GetCursorPos, GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindow,
+    LR_DEFAULTCOLOR, LoadCursorW, MSG, PostMessageW, RegisterWindowMessageW, SetCursor, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_RBUTTONUP, WM_SETCURSOR,
 };
 use windows_sys::core::w;
 
@@ -48,6 +50,23 @@ mod tests {
     }
 
     #[test]
+    fn approaching_the_right_edge_never_flips_a_menu_width() {
+        let work = RECT {
+            left: -1920,
+            right: 0,
+            top: -200,
+            bottom: 820,
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let boundary = work.right - round(236.0 * scale);
+            let origin = |x| position(POINT { x, y: 50 }, work, 236.0, scale).x;
+            for x in boundary - 2..=boundary + 2 {
+                assert!((0..=1).contains(&(origin(x + 1) - origin(x))));
+            }
+        }
+    }
+
+    #[test]
     fn each_screen_edge_keeps_the_surface_inside_the_work_area() {
         let area = RECT {
             left: -2560,
@@ -59,15 +78,28 @@ mod tests {
             let scale = f64::from(dpi) / 96.0;
             for x in [-2560, -1280, 0] {
                 for y in [-520, 80, 900] {
-                    let (pos, anchor) = position(POINT { x, y }, area, 236.0, scale);
+                    let pos = position(POINT { x, y }, area, 236.0, scale);
                     assert!(pos.x >= area.left && pos.y >= area.top);
                     assert!(pos.x + round(236.0 * scale) <= area.right);
                     assert!(pos.y + round(HEIGHT * scale) <= area.bottom);
-                    assert!((0.0..=1.0).contains(&anchor.0));
-                    assert!((0.0..=1.0).contains(&anchor.1));
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_work_areas_fit_all_rows_at_high_dpi() {
+        let work = RECT {
+            left: -800,
+            right: 0,
+            top: 20,
+            bottom: 580,
+        };
+        let scale = f64::from(fit_dpi(192, work)) / 96.0;
+        let pos = position(POINT { x: -10, y: 590 }, work, MIN_WIDTH, scale);
+        assert!(pos.y >= work.top);
+        assert!(pos.y + round(HEIGHT * scale) <= work.bottom);
+        assert!(pos.x + round(MIN_WIDTH * scale) <= work.right);
     }
 
     #[test]
@@ -95,6 +127,10 @@ mod tests {
             Some((OPEN, 42))
         );
         assert_eq!(
+            tray_callback_event(42, pack_v4(WM_RBUTTONUP, ICON_ID)),
+            Some((OPEN, 42))
+        );
+        assert_eq!(
             tray_callback_event(1, isize::try_from(WM_LBUTTONUP).unwrap()),
             Some((TOGGLE_NOTCH, 0))
         );
@@ -119,22 +155,20 @@ mod tests {
     #[test]
     fn startup_greeting_blocks_tray_open_and_toggle_until_finished() -> Result<()> {
         let settings = vnotch_core::settings::NotchSettings::default();
-        let startup = crate::greeting::Startup::new(&settings)?;
-        assert!(startup_blocks_tray(Some(&startup), 0.0));
-        assert!(!startup_blocks_tray(Some(&startup), 10_000.0));
-        assert!(!startup_blocks_tray(None, 0.0));
+        let startup = super::super::StartupState {
+            animation: Some(crate::greeting::Startup::new(&settings)?),
+            ..Default::default()
+        };
+        assert!(startup.blocked(0.0));
+        assert!(!startup.blocked(10_000.0));
+        assert!(!super::super::StartupState::default().blocked(0.0));
         Ok(())
     }
-}
-
-fn startup_blocks_tray(startup: Option<&crate::greeting::Startup>, now: f64) -> bool {
-    startup.is_some_and(|s| s.blocked(now))
 }
 
 const LOGO: &[u8] = include_bytes!("../../../../Assets/icons/logo.ico");
 
 fn icon_bits() -> Result<&'static [u8]> {
-    // The shell expects the RT_ICON payload, without the ICO directory.
     let entry = LOGO.get(14..22).ok_or("Missing icon directory entry")?;
     let count = usize::try_from(u32::from_le_bytes(entry[..4].try_into()?))?;
     let offset = usize::try_from(u32::from_le_bytes(entry[4..].try_into()?))?;
@@ -148,6 +182,22 @@ pub(super) struct Icon {
 }
 
 impl Icon {
+    fn center(&self) -> Option<POINT> {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: u32::try_from(size_of::<NOTIFYICONIDENTIFIER>()).ok()?,
+            hWnd: self.owner,
+            uID: ICON_ID,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        // SAFETY: Explorer reads the live icon identifier and writes a stack-owned RECT.
+        let status = unsafe { Shell_NotifyIconGetRect(&raw const id, &raw mut rect) };
+        (status >= 0 && rect.right > rect.left && rect.bottom > rect.top).then(|| POINT {
+            x: rect.left.midpoint(rect.right),
+            y: rect.top.midpoint(rect.bottom),
+        })
+    }
+
     fn data(&self) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW {
             cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or_default(),
@@ -198,7 +248,6 @@ impl Icon {
                 return Err("Explorer declined the V-Notch notification icon".into());
             }
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            // Older shells deliver WM_RBUTTONUP if version negotiation fails.
             Shell_NotifyIconW(NIM_SETVERSION, &raw const data);
             Ok(icon)
         }
@@ -219,7 +268,7 @@ fn tray_callback_event(w: WPARAM, l: LPARAM) -> Option<(u32, usize)> {
     let id = u32::from(u16::from_le_bytes([id_lo, id_hi]));
     if id == ICON_ID {
         match code {
-            WM_CONTEXTMENU => Some((OPEN, w)),
+            WM_CONTEXTMENU | WM_RBUTTONUP => Some((OPEN, w)),
             NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some((TOGGLE_NOTCH, 0)),
             _ => None,
         }
@@ -247,7 +296,7 @@ pub(super) fn defer(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         _ => return false,
     };
     // SAFETY: only integers cross the WndProc boundary. Open on the UI message loop.
-    unsafe { PostMessageW(hwnd, event, point, 0) };
+    unsafe { PostMessageW(hwnd, event, point, isize::from(msg == ICON_CALLBACK)) };
     true
 }
 
@@ -257,28 +306,25 @@ fn close_pose(elapsed: f64) -> (f64, f64, bool) {
     ((1.0 - eased).clamp(0.0, 1.0), 1.0, t >= 1.0)
 }
 
-fn position(point: POINT, work: RECT, width: f64, scale: f64) -> (POINT, (f64, f64)) {
+fn position(point: POINT, work: RECT, width: f64, scale: f64) -> POINT {
     let w = round(width * scale);
     let h = round(HEIGHT * scale);
-    let left = if point.x + w <= work.right {
-        point.x
-    } else {
-        point.x - w
-    };
-    let top = if point.y + h <= work.bottom {
+    let top = if point.y <= work.bottom - h {
         point.y
     } else {
         point.y - h
     };
-    let origin = POINT {
-        x: left.min(work.right - w).max(work.left),
+    POINT {
+        x: (point.x - w / 2).min(work.right - w).max(work.left),
         y: top.min(work.bottom - h).max(work.top),
-    };
-    let anchor = (
-        ((f64::from(point.x - origin.x) / scale - 10.0) / (width - 20.0)).clamp(0.0, 1.0),
-        ((f64::from(point.y - origin.y) / scale - 8.0) / (HEIGHT - 20.0)).clamp(0.0, 1.0),
-    );
-    (origin, anchor)
+    }
+}
+
+fn fit_dpi(dpi: u32, work: RECT) -> u32 {
+    let height = f64::from(work.bottom - work.top);
+    let width = f64::from(work.right - work.left);
+    let limit = (96.0 * (height / HEIGHT).min(width / MIN_WIDTH)).floor();
+    dpi.min(round(limit).max(1).cast_unsigned())
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -294,10 +340,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             SetCursor(LoadCursorW(ptr::null_mut(), cursor));
             return 1;
         }
-        if matches!(
-            msg,
-            WM_KILLFOCUS | WM_CANCELMODE | WM_DPICHANGED | WM_DISPLAYCHANGE
-        ) {
+        if msg == WM_CAPTURECHANGED {
+            PostMessageW(hwnd, super::RELEASE, 0, 0);
+        }
+        if msg == WM_KILLFOCUS {
+            PostMessageW(hwnd, super::BLUR, 0, 0);
+            return 0;
+        }
+        if matches!(msg, WM_CANCELMODE | WM_DPICHANGED | WM_DISPLAYCHANGE) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
@@ -320,6 +370,7 @@ impl MenuWindow {
         if dpi == 0 {
             return Err(io::Error::last_os_error().into());
         }
+        super::desktop_layer::place_window(window.0, HWND_TOPMOST)?;
         Ok((window, dpi))
     }
 }
@@ -336,11 +387,12 @@ impl Drop for MenuWindow {
 
 pub(super) struct Popup {
     window: MenuWindow,
+    glass: super::glass_win32::MenuGlass,
     menu: Menu,
     view: View,
     surface: Option<Surface<()>>,
     origin: POINT,
-    anchor: (f64, f64),
+    trigger: POINT,
     opened: f64,
     closing: Option<f64>,
     moving: bool,
@@ -349,29 +401,29 @@ pub(super) struct Popup {
 }
 
 impl Popup {
-    fn new(owner: &Preview, point: POINT, now: f64) -> Result<Self> {
+    fn new(
+        (main, locale): (&super::MainView, &vnotch_core::i18n::LocaleService),
+        hidden: bool,
+        point: POINT,
+        now: f64,
+    ) -> Result<Self> {
         let (window, dpi) = MenuWindow::create(point)?;
         let state = crate::system_tray::State {
-            hidden: owner.visibility.manually_hidden(),
-            invisible: owner.view.settings.invisible_mode,
+            hidden,
+            invisible: main.settings.invisible_mode,
         };
-        let view = View::new(dpi, &owner.surface.renderer.locale, &state)?;
-        let (origin, anchor) = position(
-            point,
-            power_win32::work_area(point)?,
-            view.width,
-            view.scale,
-        );
-        let mut menu = Menu::default();
-        menu.reduced = super::reduce_motion(&owner.view);
-        super::apply_visibility(window.0, owner.view.settings.invisible_mode);
+        let work = power_win32::work_area(point)?;
+        let view = View::new(fit_dpi(dpi, work), locale, &state, work.right - work.left)?;
+        let origin = position(point, work, view.width, view.scale);
+        super::apply_visibility(window.0, main.settings.invisible_mode);
         Ok(Self {
             window,
-            menu,
+            glass: Default::default(),
+            menu: Menu::default(),
             view,
             surface: None,
             origin,
-            anchor,
+            trigger: point,
             opened: now,
             closing: None,
             moving: true,
@@ -385,10 +437,11 @@ impl Popup {
     }
 
     pub(super) fn moving(&self) -> bool {
-        self.moving || self.closing.is_some()
+        self.moving || self.glass.moving() || self.closing.is_some()
     }
 
     fn begin_close(&mut self, now: f64) -> bool {
+        super::release_pointer(self.window.0, true);
         if self.menu.reduced || self.surface.is_none() {
             return false;
         }
@@ -400,18 +453,76 @@ impl Popup {
         true
     }
 
+    pub(super) fn finished_after_paint(
+        &mut self,
+        now: f64,
+        (settings, reduced, pending): (&vnotch_core::settings::NotchSettings, bool, bool),
+        live: bool,
+        hit_area: &mut Option<RECT>,
+    ) -> Result<bool> {
+        if self.open() {
+            let scale = self.view.scale;
+            let cx = f64::from(self.trigger.x) / scale;
+            let cy = f64::from(self.trigger.y) / scale;
+            self.dirty |= self.glass.sync(
+                (self.window.0, scale, now),
+                (settings, reduced, live),
+                [cx - 14., cy - 14., 28., 28.],
+                &mut None,
+            )?;
+            self.dirty |= self.menu.reduced != reduced;
+            self.menu.reduced = reduced;
+            self.dirty |= self.menu.sync_settings(settings, pending, now);
+        }
+        if !self.glass.enabled() && !self.moving() && !self.dirty {
+            return Ok(false);
+        }
+        let closing = self.closing.is_some();
+        let Some(bounds) = self.paint(now)? else {
+            return Ok(true);
+        };
+        if !closing {
+            *hit_area = Some(bounds);
+        }
+        Ok(false)
+    }
+
     fn paint(&mut self, now: f64) -> Result<Option<RECT>> {
         if let Some(started) = self.closing {
             return self.paint_closing(started, now);
         }
-        let elapsed = now - self.opened;
+        if self.glass.enabled() {
+            let redraw = self.dirty;
+            self.dirty = self.menu.moving(now);
+            self.moving = self.dirty;
+            let scale = self.view.scale;
+            let target = RECT {
+                left: self.origin.x + round(10. * scale),
+                top: self.origin.y + round(8. * scale),
+                right: self.origin.x + round((self.view.width - 10.) * scale),
+                bottom: self.origin.y + round((HEIGHT - 12.) * scale),
+            };
+            if redraw || self.moving {
+                let _overlay = crate::canvas::GlassOverlay::begin();
+                self.view.opening(&self.menu, (now, f64::MAX))?;
+            }
+            let first = self.surface.is_none();
+            let bounds = self.glass.present(
+                (self.window.0, &mut self.surface),
+                (self.view.controls(), redraw || self.moving),
+                (target, (10., 8.)),
+            )?;
+            if first {
+                power_win32::show(self.window.0);
+            }
+            return Ok(Some(bounds));
+        }
+        let elapsed = (now - self.opened).max(1.0);
         self.dirty = self.menu.moving(now);
-        self.moving = self.dirty || elapsed < if self.menu.reduced { 80.0 } else { 200.0 };
+        self.moving = self.dirty || elapsed < if self.menu.reduced { 80.0 } else { 140.0 };
         let scale = self.view.scale;
-        let image = self.view.opening(&self.menu, (now, elapsed), self.anchor)?;
-        let mut pose = power_win32::entrance();
-        pose.scale_x = 1.0;
-        pose.scale_y = 1.0;
+        let image = self.view.opening(&self.menu, (now, elapsed))?;
+        let pose = power_win32::initial_motion(true);
         let first = power_win32::upload(&mut self.surface, image, pose, scale)?;
         let surface = self
             .surface
@@ -431,32 +542,29 @@ impl Popup {
     }
 
     fn paint_closing(&mut self, started: f64, now: f64) -> Result<Option<RECT>> {
-        let (opacity, zoom, done) = close_pose(now - started);
+        if self.glass.enabled() {
+            let done = self.glass.close(
+                (self.window.0, &mut self.surface),
+                self.view.controls(),
+                now,
+            )?;
+            return Ok((!done).then(RECT::default));
+        }
+        let (opacity, _, done) = close_pose(now - started);
         if done {
             self.moving = false;
             self.dirty = false;
             return Ok(None);
         }
-        let elapsed = (started - self.opened).max(0.0);
-        let scale = self.view.scale;
-        let image = self
-            .view
-            .opening(&self.menu, (started, elapsed), self.anchor)?;
-        let dx = round(f64::from(image.width()) * (1.0 - zoom) * self.anchor.0);
-        let dy = round(f64::from(image.height()) * (1.0 - zoom) * self.anchor.1);
-        let mut pose = power_win32::initial_motion(true);
-        pose.scale_x = zoom;
-        pose.scale_y = zoom;
-        let _ = power_win32::upload(&mut self.surface, image, pose, scale)?;
         let surface = self
             .surface
             .as_ref()
             .ok_or("Missing taskbar menu surface")?;
-        let pos = POINT {
-            x: self.origin.x + dx,
-            y: self.origin.y + dy,
-        };
-        surface.show_at(self.window.0, pos, crate::render::byte(255.0 * opacity))?;
+        surface.show_at(
+            self.window.0,
+            self.origin,
+            crate::render::byte(255.0 * opacity),
+        )?;
         self.moving = true;
         self.dirty = false;
         Ok(Some(RECT::default()))
@@ -464,12 +572,14 @@ impl Popup {
 
     fn hit(&self, param: LPARAM) -> Option<Action> {
         let p = unpack(param.cast_unsigned());
-        self.view.screen_hit(p.x, p.y)
+        self.view
+            .screen_hit(p.x, p.y)
+            .filter(|&action| self.menu.enabled(action))
     }
 
     fn on_hover_move(&mut self, action: Option<Action>, now: f64) -> Result<Input> {
         if !self.tracking_leave {
-            Preview::track_window_leave(self.window.0)?;
+            super::WindowInput::track_window_leave(self.window.0)?;
             self.tracking_leave = true;
         }
         let cursor = if action.is_some() {
@@ -481,44 +591,87 @@ impl Popup {
         if self.menu.focus == action {
             return Ok(Input::Idle);
         }
-        self.menu.select(action, now);
-        self.dirty = true;
+        self.menu.hover(action, now);
+        Ok(Input::Redraw)
+    }
+
+    fn release(&mut self, action: Option<Action>, now: f64) -> Input {
+        // SAFETY: Capture belongs to this thread and is checked before releasing it.
+        if unsafe { GetCapture() } != self.window.0 {
+            self.menu.cancel_press(now);
+            return Input::Redraw;
+        }
+        super::release_pointer(self.window.0, true);
+        self.menu
+            .release(action, now)
+            .map_or(Input::Redraw, Input::Run)
+    }
+
+    fn key_input(&mut self, msg: &MSG, now: f64) -> Result<Input> {
+        if power_win32::repeat_activation(msg) {
+            return Ok(Input::Idle);
+        }
+        match u16::try_from(msg.wParam)? {
+            VK_ESCAPE => return Ok(Input::Close),
+            VK_RETURN | VK_SPACE => return Ok(self.menu.focus.map_or(Input::Idle, Input::Run)),
+            VK_HOME => self.menu.select(Some(Action::Expand), now),
+            VK_END => self.menu.select(Some(Action::Exit), now),
+            VK_UP => self.menu.navigate(true, now),
+            VK_DOWN => self.menu.navigate(false, now),
+            VK_TAB => self.menu.navigate(power_win32::shift_down(), now),
+            _ => return Ok(Input::Idle),
+        }
         Ok(Input::Redraw)
     }
 
     fn input(&mut self, msg: &MSG, now: f64) -> Result<Input> {
         let action = self.hit(msg.lParam);
+        let cursor = super::unpack(msg.lParam.cast_unsigned());
+        let point = (
+            f64::from(cursor.x) / self.view.scale,
+            f64::from(cursor.y) / self.view.scale,
+        );
         match msg.message {
             WM_CLOSE => return Ok(Input::Close),
-            WM_MOUSEMOVE => return self.on_hover_move(action, now),
+            super::BLUR => {
+                // SAFETY: Check focus on the owning UI thread after queued activation changes.
+                return Ok(if unsafe { GetFocus() } == self.window.0 {
+                    Input::Idle
+                } else {
+                    Input::Close
+                });
+            }
+            super::RELEASE => {
+                if !super::release_pointer(self.window.0, false) {
+                    return Ok(Input::Idle);
+                }
+                self.menu.cancel_press(now);
+            }
+            WM_MOUSEMOVE => {
+                let input = self.on_hover_move(action, now)?;
+                return Ok(if self.menu.drag(point) {
+                    Input::Redraw
+                } else {
+                    input
+                });
+            }
             super::WM_MOUSELEAVE => {
                 self.tracking_leave = false;
                 power_win32::set_cursor(self.window.0, power_win32::CursorKind::Arrow);
-                self.menu.select(None, now);
+                self.menu.hover(None, now);
             }
-            WM_LBUTTONDOWN => self.menu.press(action, now),
-            WM_LBUTTONUP => {
-                if let Some(clicked) = self.menu.release(action, now) {
-                    return Ok(Input::Run(clicked));
+            WM_LBUTTONDOWN => {
+                if action.is_some() {
+                    // SAFETY: The popup owns this press until release or capture loss.
+                    unsafe { SetCapture(self.window.0) };
                 }
+                self.menu.press(action, now);
+                self.menu.drag(point);
             }
-            WM_KEYDOWN => match u16::try_from(msg.wParam)? {
-                VK_ESCAPE => return Ok(Input::Close),
-                VK_RETURN | VK_SPACE => return Ok(self.menu.focus.map_or(Input::Idle, Input::Run)),
-                VK_HOME => self.menu.select(Some(Action::Expand), now),
-                VK_END => self.menu.select(Some(Action::Exit), now),
-                VK_UP => self.menu.navigate(true, now),
-                VK_DOWN => self.menu.navigate(false, now),
-                VK_TAB => {
-                    // SAFETY: use the modifier snapshot from this UI queue.
-                    let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
-                    self.menu.navigate(shift, now);
-                }
-                _ => return Ok(Input::Idle),
-            },
+            WM_LBUTTONUP => return Ok(self.release(action, now)),
+            WM_KEYDOWN => return self.key_input(msg, now),
             _ => return Ok(Input::Dispatch),
         }
-        self.dirty = true;
         Ok(Input::Redraw)
     }
 }
@@ -531,34 +684,33 @@ enum Input {
     Run(Action),
 }
 
-impl Preview {
-    pub(super) fn sync_icon(&mut self, invisible: bool) {
-        if invisible || self.probe {
-            self.panels.tray_icon = None;
-        } else if self.panels.tray_icon.is_none() {
-            match Icon::install(self.hwnd) {
-                Ok(icon) => self.panels.tray_icon = Some(icon),
+impl super::Panels {
+    pub(super) fn sync_icon(&mut self, hwnd: HWND, (invisible, probe): (bool, bool)) {
+        if invisible || probe {
+            self.tray_icon = None;
+        } else if self.tray_icon.is_none() {
+            match Icon::install(hwnd) {
+                Ok(icon) => self.tray_icon = Some(icon),
                 Err(error) => crate::media::report(format_args!("Notification area: {error}")),
             }
         }
     }
 
     pub(super) fn system_menu_open(&self) -> bool {
-        self.panels.system_menu.as_ref().is_some_and(Popup::open)
+        self.system_menu.as_ref().is_some_and(Popup::open)
     }
+}
 
+impl Preview {
     pub(super) fn close_system_menu(&mut self) {
         if let Some(menu) = self.panels.system_menu.take() {
+            if menu.open() {
+                self.clicks.popup = None;
+            }
             drop(menu);
-            self.clicks.popup = None;
             if !self.probe && !self.panels.restart_requested {
                 let now_ms = super::desktop_layer::millis_i64(self.panels.last_now);
-                self.desktop_layer
-                    .trigger_tray_menu_burst(self.hwnd, now_ms);
-                self.ensure_topmost(true, now_ms);
-                self.check_shell_layer(now_ms);
-                self.desktop_layer
-                    .sync_shell_timer(self.hwnd, !self.visibility.hidden());
+                self.z_order().restore_after_tray_menu(now_ms);
             }
         }
     }
@@ -580,47 +732,67 @@ impl Preview {
         }
     }
 
-    pub(super) fn paint_system_menu(&mut self, now: f64) -> Result<()> {
-        if let Some(menu) = self.panels.system_menu.as_mut()
-            && (menu.moving() || menu.dirty)
+    fn open_system_menu(&mut self, msg: &MSG, now: f64) -> Result<()> {
+        let point = self.system_menu_point(msg)?;
+        if let Some(popup) = &self.panels.system_menu
+            && popup.open()
+            && popup.trigger.x == point.x
+            && popup.trigger.y == point.y
         {
-            let closing = menu.closing.is_some();
-            if let Some(bounds) = menu.paint(now)? {
-                if !closing {
-                    self.clicks.popup = Some(bounds);
-                }
-            } else {
-                self.close_system_menu();
+            // SAFETY: This popup is still owned by the current UI thread.
+            if popup.surface.is_some() && unsafe { GetFocus() } != popup.window.0 {
+                power_win32::show(popup.window.0);
             }
+            return Ok(());
         }
+        self.status_menus().close_status_menus();
+        self.close_system_menu();
+        self.hover.cancel();
+        self.panels.system_menu = Some(Popup::new(
+            (&self.view, &self.surface.renderer.locale),
+            self.visibility.manually_hidden(),
+            point,
+            now,
+        )?);
         Ok(())
     }
 
-    fn open_system_menu(&mut self, packed: usize, now: f64) -> Result<()> {
-        let mut point = unpack(packed);
-        if point.x == -1 && point.y == -1 {
-            // SAFETY: the keyboard fallback obtains a POINT on the input desktop.
-            if unsafe { GetCursorPos(&raw mut point) } == 0 {
-                return Err(io::Error::last_os_error().into());
+    fn system_menu_point(&self, msg: &MSG) -> Result<POINT> {
+        let mut point = unpack(msg.wParam);
+        let keyboard = point.x == -1 && point.y == -1;
+        if msg.lParam != 0 {
+            if let Some(center) = self.panels.tray_icon.as_ref().and_then(Icon::center) {
+                return Ok(center);
+            }
+        } else {
+            let area = super::HIT_AREA.get();
+            let compact = self.view.target() == NotchView::Compact;
+            if area.right > area.left
+                && (keyboard || compact && !super::visibility::outside(area, point.x, point.y))
+            {
+                return Ok(POINT {
+                    x: area.left.midpoint(area.right),
+                    y: area.bottom - 1,
+                });
             }
         }
-        self.dismiss_status_menus(now);
-        self.close_system_menu();
-        self.hover_due = None;
-        self.panels.system_menu = Some(Popup::new(self, point, now)?);
-        Ok(())
+        // SAFETY: The fallback fills a local POINT on the current input desktop.
+        if keyboard && unsafe { GetCursorPos(&raw mut point) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(point)
     }
 
     fn toggle_from_tray(&mut self, now: f64, ms: i64) -> Result<()> {
         self.dismiss_system_menu(now);
-        self.dismiss_status_menus(now);
-        self.hover_due = None;
+        self.status_menus().dismiss_status_menus(now);
+        self.hover.cancel();
         self.hide_notch(false);
         let _ = self.wake_from_idle(ms);
         if !self.view.running() {
             self.view.toggle(now);
         }
-        self.promote_for_interaction(ms);
+        self.z_order().promote_for_interaction(ms);
         self.check_visibility(ms)?;
         Ok(())
     }
@@ -636,21 +808,22 @@ impl Preview {
                 RESTORE => {
                     self.desktop_layer.explorer_changed(self.hwnd);
                     self.panels.tray_icon = None;
-                    self.sync_icon(self.view.settings.invisible_mode);
+                    self.panels
+                        .sync_icon(self.hwnd, (self.view.settings.invisible_mode, self.probe));
                     return Ok(Some(false));
                 }
                 OPEN => {
-                    if startup_blocks_tray(self.startup.as_ref(), now) {
+                    if self.startup.blocked(now) {
                         return Ok(Some(false));
                     }
-                    if let Err(error) = self.open_system_menu(msg.wParam, now) {
+                    if let Err(error) = self.open_system_menu(msg, now) {
                         crate::media::report(format_args!("Open system menu: {error}"));
                     }
                     self.check_visibility(i64::try_from(elapsed.as_millis())?)?;
                     return Ok(Some(true));
                 }
                 TOGGLE_NOTCH => {
-                    if startup_blocks_tray(self.startup.as_ref(), now) {
+                    if self.startup.blocked(now) {
                         return Ok(Some(false));
                     }
                     self.toggle_from_tray(now, i64::try_from(elapsed.as_millis())?)?;
@@ -663,6 +836,10 @@ impl Preview {
     }
 
     fn run_popup_action(&mut self, action: Action, now: f64) -> Result<Option<bool>> {
+        self.play_cue(match action {
+            Action::Settings => InteractionCue::Menu,
+            _ => InteractionCue::Click,
+        });
         if matches!(action, Action::Exit | Action::Restart) {
             self.panels.restart_requested = action == Action::Restart;
             // SAFETY: request a normal shutdown through the owning UI thread.
@@ -688,7 +865,7 @@ impl Preview {
         };
         if menu.closing.is_some() {
             if !power_win32::is_status_input(msg.message) {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, &mut self.clipboard, msg);
             }
             return Ok(Some(false));
         }
@@ -702,25 +879,27 @@ impl Preview {
         let input = menu.input(msg, now)?;
         match input {
             Input::Dispatch => {
-                self.dispatch(msg);
+                super::WindowInput::dispatch(self.hwnd, &mut self.clipboard, msg);
                 return Ok(Some(false));
             }
             Input::Idle => return Ok(Some(false)),
-            Input::Redraw => return Ok(Some(true)),
+            Input::Redraw => {
+                menu.dirty = true;
+                return Ok(Some(true));
+            }
+            Input::Run(Action::Toggle(setting)) => {
+                menu.dirty = true;
+                self.toggle_quick_setting(setting)?;
+                self.check_visibility(ms)?;
+                return Ok(Some(true));
+            }
             Input::Run(Action::Exit | Action::Restart) => self.close_system_menu(),
             Input::Close | Input::Run(_) => self.dismiss_system_menu(now),
         }
-        if let Input::Run(action) = input {
-            if !self.probe {
-                let cue = match action {
-                    Action::Settings => InteractionCue::Menu,
-                    _ => InteractionCue::Click,
-                };
-                crate::sounds::play(&self.view.settings, cue);
-            }
-            if let Some(early) = self.run_popup_action(action, now)? {
-                return Ok(Some(early));
-            }
+        if let Input::Run(action) = input
+            && let Some(early) = self.run_popup_action(action, now)?
+        {
+            return Ok(Some(early));
         }
         self.check_visibility(ms)?;
         Ok(Some(true))
@@ -728,12 +907,15 @@ impl Preview {
 
     fn menu_action(&mut self, action: Action, now: f64) -> Result<()> {
         match action {
-            Action::Expand if !self.view.running() => {
+            Action::Expand => {
                 self.hide_notch(false);
+                let ms = super::desktop_layer::millis_i64(now);
+                self.wake_from_idle(ms);
                 if self.view.target() == NotchView::Compact {
                     self.view.expand(now);
                 }
-                self.panels.keyboard_focus = Some(super::FocusItem::NavTab(NotchView::Media));
+                self.page_input.keyboard_focus = Some(super::FocusItem::NavTab(self.view.target()));
+                self.z_order().promote_for_interaction(ms);
             }
             Action::Visibility => {
                 let hide = !self.visibility.manually_hidden();

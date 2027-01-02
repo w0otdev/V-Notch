@@ -8,9 +8,7 @@ use std::time::Duration;
 use vnotch_core::foundation::numberflow::{
     NumberFlowKind, number_flow_destination, number_flow_split,
 };
-#[cfg(test)]
-use vnotch_core::power::WeatherForecast;
-use vnotch_core::power::{WeatherActiveFlags, weather_icon};
+use vnotch_core::power::{WeatherActiveFlags, WeatherForecast, weather_icon};
 use vnotch_core::settings::NotchSettings;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 
@@ -131,9 +129,11 @@ mod tests {
         renderer.configure(&view.settings);
         let mut time = sample();
         renderer.draw(&view.frame(1000.0), &time, &view)?;
+        renderer.draw(&view.frame(1600.0), &time, &view)?;
+        assert!(!renderer.widgets_animating(1600.0));
         time.wMinute = (time.wMinute + 1) % 60;
-        renderer.draw(&view.frame(1100.0), &time, &view)?;
-        assert!(renderer.widgets_animating(1200.0));
+        renderer.draw(&view.frame(1700.0), &time, &view)?;
+        assert!(renderer.widgets_animating(1800.0));
         let mut flow = NumberFlow::default();
         flow.sync("12:00", '.', (0.0, false));
         flow.sync("12:01", '.', (100.0, false));
@@ -163,6 +163,31 @@ mod tests {
         calendar.sync_month("Jun", 490.0, false);
         assert!(calendar.animating(550.0));
         assert!(!calendar.animating(800.0));
+    }
+
+    #[test]
+    fn compact_weather_icons_have_distinct_filled_masks() -> Result<()> {
+        let atlas = weather_icons()?;
+        assert_eq!(atlas.dimensions(), (8 * 80, 80));
+        let mut masks = Vec::new();
+        for (code, day) in [
+            (0, true),
+            (0, false),
+            (2, true),
+            (3, true),
+            (45, true),
+            (61, true),
+            (71, true),
+            (95, true),
+        ] {
+            let index = weather_icon_index(code, day);
+            let mask = image::imageops::crop_imm(atlas, index * 80, 0, 80, 80).to_image();
+            assert!(mask.as_raw().iter().filter(|&&a| a == 255).count() > 1000);
+            assert!(!masks.contains(&mask));
+            masks.push(mask);
+        }
+        assert_eq!(weather_icon_index(-1, true), weather_icon_index(3, true));
+        Ok(())
     }
 
     #[test]
@@ -247,11 +272,118 @@ mod tests {
     #[test]
     fn idle_clock_aligns_to_wall_time_and_uses_local_short_date() -> Result<()> {
         let t = sample();
-        assert_eq!(time_text(&t, (false, false))?, "09:02");
-        let text = time_text(&t, (true, true))?;
-        assert!(text.starts_with("09:02:57  ") && text.len() > 10);
+        assert_eq!(time_text(&t), "09:02");
+        assert!(!short_date(&t)?.is_empty());
         assert_eq!(delay(&t, true), Duration::from_millis(265));
         assert_eq!(delay(&t, false), Duration::from_millis(2265));
+        Ok(())
+    }
+
+    fn idle_widget(renderer: &mut Renderer) -> Result<&IdleWidget> {
+        renderer
+            .widgets_mut()
+            .and_then(|w| w.idle.as_ref())
+            .ok_or_else(|| "missing idle widget".into())
+    }
+
+    #[test]
+    fn idle_seconds_carry_forward_and_the_date_rolls_only_at_midnight() -> Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        "time".clone_into(&mut view.settings.idle_widget);
+        view.settings.idle_show_seconds = true;
+        view.settings.idle_show_date = true;
+        let mut renderer = Renderer::new(96, false)?;
+        let mut time = sample();
+        time.wSecond = 59;
+        renderer.draw(&view.frame(100.0), &time, &view)?;
+        time.wSecond = 0;
+        time.wMinute += 1;
+        renderer.draw(&view.frame(1100.0), &time, &view)?;
+        let idle = idle_widget(&mut renderer)?;
+        assert!(idle.clock.flow.animating(1100.0));
+        assert!(!idle.date.flow.animating(1100.0));
+        let seconds = &idle.seconds.flow;
+        assert_eq!(seconds.text, ":00");
+        assert_eq!(seconds.slots[1].radix, 6);
+        for digit in &seconds.slots[1..] {
+            assert!((digit.to_val - digit.from_val - 1.0).abs() < 1e-6);
+        }
+        time.wSecond = 1;
+        renderer.draw(&view.frame(2100.0), &time, &view)?;
+        let idle = idle_widget(&mut renderer)?;
+        assert!(slot_is_static(&idle.seconds.flow.slots[1]));
+        view.settings.idle_show_seconds = false;
+        renderer.draw(&view.frame(2200.0), &time, &view)?;
+        let idle = idle_widget(&mut renderer)?;
+        assert!(!idle.date.flow.animating(2200.0));
+        time.wHour = 23;
+        time.wMinute = 59;
+        renderer.draw(&view.frame(3200.0), &time, &view)?;
+        time.wDay += 1;
+        time.wHour = 0;
+        time.wMinute = 0;
+        renderer.draw(&view.frame(4200.0), &time, &view)?;
+        let idle = idle_widget(&mut renderer)?;
+        assert!(idle.date.flow.animating(4200.0));
+        assert_eq!(idle.clock.flow.text, "00:00");
+        for digit in idle.clock.flow.slots.iter().filter(|s| s.digit >= 0) {
+            assert!((digit.to_val - digit.from_val - 1.0).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_weather_crossfades_conditions_and_clears_disallowed_data() -> Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: false,
+            widget: true,
+        })?;
+        "weather".clone_into(&mut view.settings.idle_widget);
+        view.settings.enable_weather = true;
+        let mut renderer = Renderer::new(96, false)?;
+        renderer.draw(&view.frame(0.0), &sample(), &view)?;
+        let empty = renderer.surface.clone();
+        view.forecast = Some(WeatherForecast {
+            city: "Huế".into(),
+            temperature: 24,
+            high: 26,
+            low: 21,
+            weather_code: 0,
+            condition: "Clear".into(),
+            localization_key: "weather.clear".into(),
+            is_day: true,
+        });
+        renderer.draw(&view.frame(100.0), &sample(), &view)?;
+        renderer.draw(&view.frame(800.0), &sample(), &view)?;
+        let sunny = renderer.surface.clone();
+        assert!(sunny != empty);
+        view.forecast.as_mut().ok_or("missing forecast")?.is_day = false;
+        renderer.draw(&view.frame(900.0), &sample(), &view)?;
+        assert!(renderer.surface == sunny && renderer.widgets_animating(900.0));
+        renderer.draw(&view.frame(970.0), &sample(), &view)?;
+        let changing = renderer.surface.clone();
+        renderer.draw(&view.frame(1500.0), &sample(), &view)?;
+        assert!(changing != sunny && changing != renderer.surface && renderer.surface != sunny);
+        "both".clone_into(&mut view.settings.idle_widget);
+        renderer.draw(&view.frame(1600.0), &sample(), &view)?;
+        assert!(renderer.widgets_animating(1600.0));
+        renderer.draw(&view.frame(2300.0), &sample(), &view)?;
+        assert!(renderer.surface != empty);
+        "weather".clone_into(&mut view.settings.idle_widget);
+        renderer.draw(&view.frame(2400.0), &SYSTEMTIME::default(), &view)?;
+        renderer.draw(&view.frame(3000.0), &SYSTEMTIME::default(), &view)?;
+        view.forecast
+            .as_mut()
+            .ok_or("missing forecast")?
+            .temperature = 23;
+        renderer.draw(&view.frame(3100.0), &sample(), &view)?;
+        assert!(idle_widget(&mut renderer)?.weather.flow.animating(3100.0));
+        view.settings.allow_online_weather = false;
+        renderer.draw(&view.frame(3120.0), &sample(), &view)?;
+        assert!(renderer.surface == empty && !renderer.widgets_animating(3120.0));
         Ok(())
     }
 
@@ -275,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn widget_fits_narrow_shell_and_hides_when_pointer_leaves() -> Result<()> {
+    fn idle_widget_reveals_and_reverses_in_a_narrow_shell() -> Result<()> {
         for dpi in [96, 120, 144] {
             let mut renderer = Renderer::new(dpi, false)?;
             let mut view = MainView::new(crate::Layout {
@@ -295,13 +427,17 @@ mod tests {
             };
             renderer.configure(&d);
             view.load_settings(&d);
-            let frame = view.frame(0.0);
-            renderer.draw(&frame, &sample(), &view)?;
+            renderer.draw(&view.frame(0.0), &SYSTEMTIME::default(), &view)?;
             let hidden = renderer.surface.clone();
             view.hovered = true;
-            renderer.draw(&frame, &sample(), &view)?;
+            renderer.draw(&view.frame(100.0), &sample(), &view)?;
+            assert!(renderer.surface == hidden && renderer.widgets_animating(100.0));
+            renderer.draw(&view.frame(160.0), &sample(), &view)?;
+            let entering = renderer.surface.clone();
+            assert!(entering != hidden);
+            renderer.draw(&view.frame(700.0), &sample(), &view)?;
             let clock = renderer.surface.clone();
-            assert!(hidden != clock);
+            assert!(entering != clock && !renderer.widgets_animating(700.0));
             view.forecast = Some(WeatherForecast {
                 city: "Huế".into(),
                 temperature: -4,
@@ -312,7 +448,9 @@ mod tests {
                 localization_key: "weather.rain".into(),
                 is_day: true,
             });
-            renderer.draw(&frame, &sample(), &view)?;
+            renderer.draw(&view.frame(800.0), &sample(), &view)?;
+            assert!(renderer.surface == clock && renderer.widgets_animating(800.0));
+            renderer.draw(&view.frame(1400.0), &sample(), &view)?;
             assert!(clock != renderer.surface);
             let center = renderer.surface.width() / 2;
             let mut ink = 0;
@@ -324,10 +462,71 @@ mod tests {
                 }
             }
             assert!(ink > 40);
+            let both = renderer.surface.clone();
             view.hovered = false;
-            renderer.draw(&frame, &sample(), &view)?;
-            assert!(hidden == renderer.surface);
+            renderer.draw(&view.frame(1500.0), &SYSTEMTIME::default(), &view)?;
+            assert!(renderer.surface == both);
+            renderer.draw(&view.frame(1570.0), &SYSTEMTIME::default(), &view)?;
+            let leaving = renderer.surface.clone();
+            assert!(leaving != both && leaving != hidden);
+            view.hovered = true;
+            renderer.draw(&view.frame(1570.0), &sample(), &view)?;
+            assert!(renderer.surface == leaving);
+            renderer.draw(&view.frame(2200.0), &sample(), &view)?;
+            assert!(renderer.surface == both);
+            view.hovered = false;
+            renderer.draw(&view.frame(2300.0), &SYSTEMTIME::default(), &view)?;
+            renderer.draw(&view.frame(2900.0), &SYSTEMTIME::default(), &view)?;
+            assert!(hidden == renderer.surface && !renderer.widgets_animating(2900.0));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_clock_options_animate_in_both_directions_and_snap_when_reduced() -> Result<()> {
+        let mut view = MainView::new(crate::Layout {
+            island: true,
+            widget: true,
+        })?;
+        let mut renderer = Renderer::new(96, true)?;
+        view.settings.enable_dynamic_island_mode = true;
+        renderer.configure(&view.settings);
+        renderer.draw(&view.frame(0.0), &SYSTEMTIME::default(), &view)?;
+        let empty = renderer.surface.clone();
+        for (index, (mode, seconds, date)) in [
+            ("time", false, false),
+            ("time", true, false),
+            ("time", true, true),
+            ("time", false, true),
+            ("time", false, false),
+            ("none", false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let now = f64::from(u32::try_from(index)? + 1) * 1000.0;
+            mode.clone_into(&mut view.settings.idle_widget);
+            view.settings.idle_show_seconds = seconds;
+            view.settings.idle_show_date = date;
+            renderer.configure(&view.settings);
+            let before = renderer.surface.clone();
+            renderer.draw(&view.frame(now), &sample(), &view)?;
+            assert!(renderer.surface == before && renderer.widgets_animating(now));
+            renderer.draw(&view.frame(now + 80.0), &sample(), &view)?;
+            let middle = renderer.surface.clone();
+            renderer.draw(&view.frame(now + 700.0), &sample(), &view)?;
+            assert!(before != middle && middle != renderer.surface);
+            assert!(!renderer.widgets_animating(now + 700.0));
+        }
+        assert!(renderer.surface == empty);
+        "time".clone_into(&mut view.settings.idle_widget);
+        renderer.draw(&view.frame(7000.0), &sample(), &view)?;
+        view.set_reduced(true);
+        renderer.draw(&view.frame(7040.0), &sample(), &view)?;
+        assert!(renderer.surface != empty && !renderer.widgets_animating(7040.0));
+        view.settings.idle_hover_only = true;
+        renderer.draw(&view.frame(7050.0), &SYSTEMTIME::default(), &view)?;
+        assert!(renderer.surface == empty && !renderer.widgets_animating(7050.0));
         Ok(())
     }
 
@@ -1534,39 +1733,34 @@ pub fn delay(t: &SYSTEMTIME, seconds: bool) -> Duration {
     })
 }
 
-fn time_text(t: &SYSTEMTIME, (seconds, date): (bool, bool)) -> Result<String> {
-    use std::fmt::Write;
+fn time_text(t: &SYSTEMTIME) -> String {
+    format!("{:02}:{:02}", t.wHour, t.wMinute)
+}
+
+fn short_date(t: &SYSTEMTIME) -> Result<String> {
     use std::ptr::null;
     use windows_sys::Win32::Globalization::{DATE_SHORTDATE, GetDateFormatEx};
-    let mut text = format!("{:02}:{:02}", t.wHour, t.wMinute);
-    if seconds {
-        write!(text, ":{:02}", t.wSecond)?;
+    let mut buf = [0u16; 128];
+    // SAFETY: Use the current user's short date pattern. The buffer length includes the terminator.
+    let n = unsafe {
+        GetDateFormatEx(
+            null(),
+            DATE_SHORTDATE,
+            t,
+            null(),
+            buf.as_mut_ptr(),
+            i32::try_from(buf.len())?,
+            null(),
+        )
+    };
+    if n == 0 {
+        crate::media::report(format_args!(
+            "short date: {}",
+            std::io::Error::last_os_error()
+        ));
+        return Ok(String::new());
     }
-    if date {
-        let mut buf = [0u16; 128];
-        // SAFETY: Use the current user's short date pattern. The buffer length includes the terminator.
-        let n = unsafe {
-            GetDateFormatEx(
-                null(),
-                DATE_SHORTDATE,
-                t,
-                null(),
-                buf.as_mut_ptr(),
-                i32::try_from(buf.len())?,
-                null(),
-            )
-        };
-        if n == 0 {
-            crate::media::report(format_args!(
-                "short date: {}",
-                std::io::Error::last_os_error()
-            ));
-        } else {
-            text.push_str("  ");
-            text.push_str(&String::from_utf16_lossy(&buf[..usize::try_from(n - 1)?]));
-        }
-    }
-    Ok(text)
+    Ok(String::from_utf16_lossy(&buf[..usize::try_from(n - 1)?]))
 }
 
 use crate::canvas::Canvas;
@@ -1585,23 +1779,260 @@ pub enum ClockSlot {
     Media(f64, f64),
 }
 
+fn weather_icons() -> Result<&'static image::GrayImage> {
+    static ICONS: std::sync::OnceLock<image::GrayImage> = std::sync::OnceLock::new();
+    if let Some(icons) = ICONS.get() {
+        return Ok(icons);
+    }
+    let icons = image::load_from_memory(include_bytes!("weather-icons.png"))?.into_luma8();
+    Ok(ICONS.get_or_init(|| icons))
+}
+
+fn weather_icon_index(code: i32, day: bool) -> u32 {
+    match weather_icon(code, day) {
+        "☀" => 0,
+        "☾" => 1,
+        "⛅" => 2,
+        "🌫" => 4,
+        "☂" => 5,
+        "❄" => 6,
+        "⛈" => 7,
+        _ => 3,
+    }
+}
+
+const IDLE_EM: f32 = 13.0;
+const IDLE_ENTER_MS: f64 = 420.0;
+const IDLE_EXIT_MS: f64 = 280.0;
+const WEATHER_GAP: f64 = 14.0;
+const ICON_GAP: f64 = 4.0;
+
 #[derive(Default)]
-struct Run {
-    text: String,
-    icon: bool,
-    flow: Option<usize>,
-    advance: f64,
-    gap: f64,
+struct IdleRun {
+    flow: NumberFlow,
+    reveal: ValueTween,
+    width: ValueTween,
+}
+
+impl IdleRun {
+    fn sync(
+        &mut self,
+        font: &mut Font,
+        text: Option<&str>,
+        (now, reduced): (f64, bool),
+    ) -> Result<()> {
+        let hidden = self.amount(now) <= 0.0;
+        let Some(text) = text else {
+            if hidden || reduced {
+                *self = Self::default();
+            } else {
+                self.reveal.set_button(0.0, now, IDLE_EXIT_MS);
+            }
+            return Ok(());
+        };
+        let duration = if reduced { 0.0 } else { IDLE_ENTER_MS };
+        self.reveal.set_button(1.0, now, duration);
+        let snap = hidden || reduced;
+        if !snap && self.flow.text == text {
+            return Ok(());
+        }
+        let width = font.label(text, IDLE_EM)?.advance / font.scale();
+        if snap {
+            self.width = ValueTween::snap(width, Curve::Button);
+        } else {
+            self.width.set_button(width, now, duration);
+        }
+        self.sync_digits(text, (now, snap));
+        Ok(())
+    }
+
+    fn sync_digits(&mut self, text: &str, (now, snap): (f64, bool)) {
+        let wrap = match text {
+            ":00" => Some(":59"),
+            "00:00" => Some("23:59"),
+            _ => None,
+        }
+        .filter(|previous| !snap && self.flow.text == *previous);
+        self.flow.sync(text, '.', (now, snap));
+        if let Some(previous) = wrap {
+            for (slot, digit) in self.flow.slots.iter_mut().zip(previous.bytes()) {
+                if digit.is_ascii_digit() {
+                    slot.radix = digit - b'0' + 1;
+                    slot.from_val = -1.0;
+                    slot.to_val = 0.0;
+                }
+            }
+        }
+    }
+
+    fn amount(&self, now: f64) -> f64 {
+        self.reveal.value(now).clamp(0.0, 1.0)
+    }
+
+    fn animating(&self, now: f64) -> bool {
+        self.reveal.animating(now) || self.flow.animating(now) || self.width.animating(now)
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "DirectWrite accepts single-precision em sizes for the compact labels"
+    )]
+    fn draw(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        (center, y, scale): (f64, f64, f64),
+        (now, color): (f64, Color),
+    ) -> Result<()> {
+        if self.flow.animating(now) && scale >= 0.1 {
+            let size = (f64::from(IDLE_EM) * scale) as f32;
+            self.flow.draw(canvas, (center, y, size, color), (now, 0))?;
+        } else {
+            let label = canvas.font.label(&self.flow.text, IDLE_EM)?;
+            canvas
+                .target
+                .draw_label_scaled(label, (center, y), (scale, color))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct IdleWidget {
+    clock: IdleRun,
+    seconds: IdleRun,
+    date: IdleRun,
+    weather: IdleRun,
+    icons: [ValueTween; 8],
+}
+
+impl IdleWidget {
+    fn runs(&self) -> [&IdleRun; 4] {
+        [&self.clock, &self.seconds, &self.date, &self.weather]
+    }
+
+    fn animating(&self, now: f64) -> bool {
+        self.runs().iter().any(|run| run.animating(now))
+            || self.icons.iter().any(|icon| icon.animating(now))
+    }
+
+    fn amount(&self, now: f64) -> f64 {
+        self.runs()
+            .iter()
+            .map(|run| run.amount(now))
+            .fold(0.0, f64::max)
+    }
+
+    fn sync_weather(
+        &mut self,
+        font: &mut Font,
+        forecast: Option<&WeatherForecast>,
+        (now, reduced): (f64, bool),
+    ) -> Result<()> {
+        let snap = reduced || self.weather.amount(now) <= 0.0;
+        let temp = forecast.map(|f| format!("{}°", f.temperature));
+        self.weather.sync(font, temp.as_deref(), (now, reduced))?;
+        let icon = forecast.map(|f| weather_icon_index(f.weather_code, f.is_day));
+        for (index, weight) in (0..).zip(&mut self.icons) {
+            if let Some(icon) = icon {
+                let target = f64::from(index == icon);
+                if snap {
+                    *weight = ValueTween::snap(target, Curve::CubicOut);
+                } else {
+                    weight.set(target, now, IDLE_EXIT_MS);
+                }
+            } else if snap {
+                *weight = ValueTween::default();
+            }
+        }
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        frame: &crate::motion::Frame,
+        color: Color,
+    ) -> Result<()> {
+        let now = frame.now;
+        let peak = self.amount(now);
+        if peak <= 0.0 {
+            return Ok(());
+        }
+        let icon_width = f64::from(IDLE_EM) + ICON_GAP;
+        let gap = WEATHER_GAP * self.clock.amount(now).min(self.weather.amount(now)) / peak;
+        let labels = self
+            .runs()
+            .iter()
+            .map(|run| run.width.value(now) * run.amount(now))
+            .sum::<f64>();
+        let width = gap + (labels + icon_width * self.weather.amount(now)) / peak;
+        if width <= 0.0 {
+            return Ok(());
+        }
+        let margins = if frame.privacy.is_some() { 48.0 } else { 16.0 };
+        let fit = ((frame.width - margins) / width).clamp(0.0, 1.0);
+        let zoom = fit * frame.idle_scale * mix(0.85, 1.0, peak);
+        let opacity = canvas.target.opacity;
+        let mut left = -width * zoom * 0.5;
+        for (run, icons) in [
+            (&mut self.clock, None),
+            (&mut self.seconds, None),
+            (&mut self.date, None),
+            (&mut self.weather, Some(&self.icons)),
+        ] {
+            let amount = run.amount(now);
+            let share = amount / peak;
+            let scale = zoom * share;
+            if scale <= 0.0 {
+                continue;
+            }
+            let y = 8.0 * (1.0 - amount) * zoom;
+            canvas.target.opacity = opacity * share;
+            if let Some(icons) = icons {
+                left += gap * zoom;
+                let center = left + f64::from(IDLE_EM) * scale * 0.5;
+                Self::draw_icons(canvas, icons, (center, y, scale), (now, color))?;
+                left += icon_width * scale;
+            }
+            let advance = run.width.value(now) * scale;
+            run.draw(canvas, (left + advance * 0.5, y, scale), (now, color))?;
+            left += advance;
+        }
+        Ok(())
+    }
+
+    fn draw_icons(
+        canvas: &mut Canvas<'_>,
+        icons: &[ValueTween],
+        (x, y, scale): (f64, f64, f64),
+        (now, color): (f64, Color),
+    ) -> Result<()> {
+        let opacity = canvas.target.opacity;
+        let atlas = weather_icons()?;
+        for (index, icon) in (0..).zip(icons) {
+            let weight = icon.value(now);
+            if weight > 0.0 {
+                canvas.target.opacity = opacity * weight;
+                canvas.morph_icon(
+                    f64::from(IDLE_EM) / 20.0 * scale,
+                    (atlas, index),
+                    (x, y),
+                    (mix(0.85, 1.0, weight), 0.0, color),
+                );
+            }
+        }
+        canvas.target.opacity = opacity;
+        Ok(())
+    }
 }
 
 pub struct Widgets {
     font: Font,
-    icons: Font,
     scale: f64,
     pub weather_loading: bool,
     pub weather_motion: WeatherMotion,
     pub hover: WidgetHover,
-    idle_flows: [NumberFlow; 2],
+    idle: Option<IdleWidget>,
     usage_flows: crate::usage_view::CompactFlows,
     clock_flows: Vec<NumberFlow>,
     temp_flow: NumberFlow,
@@ -1627,12 +2058,11 @@ impl Widgets {
     pub fn new(dpi: u32) -> Result<Self> {
         Ok(Self {
             font: Font::display(dpi, Weight::Bold)?,
-            icons: Font::icons(dpi)?,
             scale: f64::from(dpi) / 96.0,
             weather_loading: false,
             weather_motion: WeatherMotion::default(),
             hover: WidgetHover::default(),
-            idle_flows: Default::default(),
+            idle: None,
             usage_flows: Default::default(),
             clock_flows: Vec::new(),
             temp_flow: NumberFlow::default(),
@@ -1654,136 +2084,81 @@ impl Widgets {
     pub fn animating(&self, now: f64) -> bool {
         self.weather_motion.animating(now)
             || self.hover.animating(now)
-            || self.idle_flows.iter().any(|f| f.animating(now))
+            || self.idle.as_ref().is_some_and(|idle| idle.animating(now))
             || self.usage_flows.iter().any(|f| f.animating(now))
             || self.clock_flows.iter().any(|f| f.animating(now))
             || self.temp_flow.animating(now)
             || self.limits_flow.animating(now)
     }
 
-    fn push_weather_runs(
-        &mut self,
-        runs: &mut Vec<Run>,
-        content: &Content<'_>,
-        (now, show_time): (f64, bool),
-    ) {
-        let view = content.view;
-        if !weather_enabled(&view.settings, false) {
-            return;
+    pub(crate) fn prepare_idle(
+        slot: &mut Option<Self>,
+        dpi: u32,
+        (frame, time): (&crate::motion::Frame, &SYSTEMTIME),
+        view: &crate::motion::MainView,
+    ) -> Result<Option<(Color, f64)>> {
+        if frame.idle_alpha <= 0.0 || view.settings.idle_opacity <= 0.0 {
+            if let Some(widgets) = slot {
+                widgets.idle = None;
+            }
+            return Ok(None);
         }
-        let Some(f) = view.forecast.as_ref() else {
-            return;
+        let visible =
+            view.settings.idle_widget != "none" && (!view.settings.idle_hover_only || view.hovered);
+        if !visible && slot.as_ref().is_none_or(|w| w.idle.is_none()) {
+            return Ok(None);
+        }
+        let widgets = Self::get(slot, dpi)?;
+        let idle = widgets.idle.get_or_insert_with(IdleWidget::default);
+        let font = &mut widgets.font;
+        let a = view.settings.notch_appearance();
+        let timing = (frame.now, view.reduced());
+        let clock = (visible && a.show_time).then(|| time_text(time));
+        let seconds = (visible && a.show_seconds).then(|| format!(":{:02}", time.wSecond));
+        let date = (visible && a.show_date)
+            .then(|| short_date(time))
+            .transpose()?
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("  {text}"));
+        idle.clock.sync(font, clock.as_deref(), timing)?;
+        idle.seconds.sync(font, seconds.as_deref(), timing)?;
+        idle.date.sync(font, date.as_deref(), timing)?;
+        let allowed = weather_enabled(&view.settings, false);
+        let forecast = view
+            .forecast
+            .as_ref()
+            .filter(|_| visible && a.show_weather && allowed);
+        idle.sync_weather(font, forecast, (frame.now, view.reduced() || !allowed))?;
+        let amount = idle.amount(frame.now);
+        if amount <= 0.0 {
+            if clock.is_none() && forecast.is_none() {
+                widgets.idle = None;
+            }
+            return Ok(None);
+        }
+        let ink = if a.dark_ink {
+            crate::canvas::DARK_INK
+        } else {
+            WHITE
         };
-        runs.push(Run {
-            text: weather_icon(f.weather_code, f.is_day).to_owned(),
-            gap: if show_time { 14.0 } else { 0.0 },
-            icon: true,
-            flow: None,
-            advance: 0.0,
-        });
-        let text = format!("{}°", f.temperature);
-        self.idle_flows[1].sync(&text, '.', (now, view.reduced()));
-        runs.push(Run {
-            text,
-            gap: 4.0,
-            icon: false,
-            flow: Some(1),
-            advance: 0.0,
-        });
+        Ok(Some((ink, a.widget_opacity * amount)))
     }
 
     pub fn compact(
         &mut self,
-        mut target: Target<'_>,
+        target: Target<'_>,
         frame: &crate::motion::Frame,
-        content: &Content<'_>,
+        color: Color,
     ) -> Result<()> {
-        let view = content.view;
-        let a = view.settings.notch_appearance();
-        if (a.hover_only && !view.hovered) || a.widget_opacity <= 0.0 {
-            return Ok(());
-        }
-        let color = if a.dark_ink { [34, 37, 45] } else { WHITE };
-        let mut runs = Vec::with_capacity(3);
-        if a.show_time {
-            let text = time_text(content.time, (a.show_seconds, a.show_date))?;
-            self.idle_flows[0].sync(&text, '.', (frame.now, view.reduced()));
-            runs.push(Run {
-                text,
-                flow: Some(0),
-                ..Default::default()
-            });
-        }
-        if a.show_weather {
-            self.push_weather_runs(&mut runs, content, (frame.now, a.show_time));
-        }
-        target.opacity *= a.widget_opacity;
-        self.draw_runs(target, frame, (runs, color))
-    }
-
-    fn draw_run(
-        &mut self,
-        target: &mut Target<'_>,
-        run: &Run,
-        (center, size, color, now): (f64, f32, crate::canvas::Color, f64),
-    ) -> Result<()> {
-        let font = if run.icon {
-            &mut self.icons
-        } else {
-            &mut self.font
-        };
-        if let Some(index) = run.flow
-            && self.idle_flows[index].animating(now)
-        {
-            let mut canvas = Canvas {
-                target: Target {
-                    clip: target.clip,
-                    image: &mut *target.image,
-                    origin: target.origin,
-                    scale: target.scale,
-                    opacity: target.opacity,
+        if let Some(idle) = &mut self.idle {
+            idle.draw(
+                &mut Canvas {
+                    target,
+                    font: &mut self.font,
                 },
-                font,
-            };
-            self.idle_flows[index].draw(&mut canvas, (center, 0.0, size, color), (now, 0))?;
-        } else {
-            target.draw_label(font.label(&run.text, size)?, (center, 0.0), color)?;
-        }
-        Ok(())
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "The em size in DIPs is bounded by the 13 DIP title style"
-    )]
-    fn draw_runs(
-        &mut self,
-        mut target: Target<'_>,
-        frame: &crate::motion::Frame,
-        (mut runs, color): (Vec<Run>, crate::canvas::Color),
-    ) -> Result<()> {
-        let mut width = 0.0;
-        for run in &mut runs {
-            let font = if run.icon {
-                &mut self.icons
-            } else {
-                &mut self.font
-            };
-            run.advance = font.label(&run.text, 13.0)?.advance / self.scale;
-            width += run.advance + run.gap;
-        }
-        if width <= 0.0 {
-            return Ok(());
-        }
-        let margins = if frame.privacy.is_some() { 48.0 } else { 16.0 };
-        let zoom = ((frame.width - margins) / width).clamp(0.0, 1.0) * frame.idle_scale;
-        let size = (13.0 * zoom) as f32;
-        let mut left = -width / 2.0;
-        for run in &runs {
-            left += run.gap;
-            let center = (left + run.advance / 2.0) * zoom;
-            self.draw_run(&mut target, run, (center, size, color, frame.now))?;
-            left += run.advance;
+                frame,
+                color,
+            )?;
         }
         Ok(())
     }
@@ -1901,7 +2276,7 @@ impl Content<'_> {
     fn clock_label(&self, word: bool) -> Result<String> {
         use vnotch_core::foundation::controls::{WordClockInput, word_clock_format_time};
         if !word {
-            return time_text(self.time, (false, false));
+            return Ok(time_text(self.time));
         }
         Ok(word_clock_format_time(&WordClockInput {
             lang: &self.locale.current_language(),

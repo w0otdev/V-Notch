@@ -204,8 +204,8 @@ impl Glyphs {
 
     fn symbol(canvas: &mut Canvas<'_>, index: u32, scale: f64) -> crate::Result<()> {
         let atlas = battery_atlas()?;
-        canvas.icon((&atlas.mask, index), (-1.5, 0.0), (scale, 0.0, [0; 3]));
-        canvas.icon((&atlas.ink, index), (-1.5, 0.0), (scale, 0.0, WHITE));
+        canvas.morph_icon(1.0, (&atlas.mask, index), (-1.5, 0.0), (scale, 0.0, [0; 3]));
+        canvas.morph_icon(1.0, (&atlas.ink, index), (-1.5, 0.0), (scale, 0.0, WHITE));
         Ok(())
     }
 }
