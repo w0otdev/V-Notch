@@ -1243,7 +1243,7 @@ fn blit_plate_scaled_rows(
     clippy::cast_sign_loss,
     reason = "Clipped destination coordinates and bilinear weights stay within bounded dimensions"
 )]
-fn blit_plate_scaled(
+pub(crate) fn blit_plate_scaled(
     target: &mut image::RgbaImage,
     src: &image::RgbaImage,
     (left, top): (i64, i64),

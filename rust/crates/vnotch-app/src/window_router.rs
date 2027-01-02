@@ -3,6 +3,25 @@ use super::{
     event_win32, inspector, visibility,
 };
 
+fn is_network_timer(window: &Preview, msg: &MSG) -> bool {
+    msg.message == super::WM_TIMER
+        && msg.wParam == super::TIMER
+        && window
+            .status
+            .network
+            .frame_deadline()
+            .is_some_and(|(hwnd, _)| hwnd == msg.hwnd)
+}
+
+fn paint_network_frame(window: &mut Preview, now: f64) -> Result<bool> {
+    let painted = window.status_menus().paint_network_frame(now)?;
+    window
+        .status
+        .network
+        .schedule_frame(&window.clock, &window.view.settings);
+    Ok(!painted || window.status.network.moving())
+}
+
 fn status_event(window: &mut Preview, msg: &MSG, elapsed: Duration) -> Result<Option<bool>> {
     let now = elapsed.as_secs_f64() * 1000.0;
     if let Some(result) = window.system_event(msg, elapsed)? {
@@ -157,6 +176,9 @@ pub(super) fn route(window: &mut Preview, msg: &MSG, elapsed: Duration) -> Resul
     {
         window.translation_event(effect, now)?;
         return Ok(false);
+    }
+    if is_network_timer(window, msg) {
+        return paint_network_frame(window, now);
     }
     if let Some(result) = status_event(window, msg, elapsed)? {
         return Ok(result);

@@ -122,6 +122,34 @@ mod tests {
     }
 
     #[test]
+    fn adapter_hover_reuses_measurements_and_refresh_updates_both_labels() -> Result<()> {
+        let locale = LocaleService::new(&[]);
+        let mut menu = Menu::new(Page::Adapters, &crate::network::sample(), &locale, true);
+        let mut view = View::new(120)?;
+        view.draw(&menu, &locale, "default")?;
+        let width = view.width;
+        let detail = view.measurements[1].detail_width;
+        menu.focus = Some(1);
+        view.advance_menu(&menu, 1. / 120., false);
+        view.draw(&menu, &locale, "default")?;
+        assert_eq!(view.width, width);
+        assert_eq!(view.measurements[1].detail_width, detail);
+
+        menu.rows[1].detail = String::new();
+        menu.rows[1].title = "Ethernet".repeat(20);
+        view.measure(&menu)?;
+        assert_eq!(view.measurements[1].detail_width, 0.);
+        assert_eq!(view.measurements[1].title, menu.rows[1].title);
+        let mut fresh = View::new(120)?;
+        fresh.measure(&menu)?;
+        assert_eq!(view.width, fresh.width);
+        menu.rows.truncate(1);
+        view.measure(&menu)?;
+        assert_eq!(view.measurements.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn row_press_and_hover_fade_settle_to_idle() -> Result<()> {
         let sample = crate::network::sample();
         let locale = LocaleService::new(&[]);
@@ -476,7 +504,16 @@ pub(crate) fn atlas_initialized() -> bool {
     NETWORK_ICONS.get().is_some()
 }
 
+#[derive(Default)]
+struct RowMeasurement {
+    title: String,
+    title_width: f64,
+    detail: String,
+    detail_width: f64,
+}
+
 pub struct View {
+    measurements: Vec<RowMeasurement>,
     size: PanelHeight,
     highlight: Highlight,
     hover: HoverMap<usize>,
@@ -496,13 +533,14 @@ fn advance(font: &mut Font, text: &str, size: f32, scale: f64) -> Result<f64> {
     if text.is_empty() {
         return Ok(0.0);
     }
-    let short = text.chars().take(96).collect::<String>();
-    Ok(font.label(&short, size)?.advance / scale)
+    let end = text.char_indices().nth(96).map_or(text.len(), |(i, _)| i);
+    Ok(font.label(&text[..end], size)?.advance / scale)
 }
 
 impl View {
     pub fn new(dpi: u32) -> Result<Self> {
         Ok(Self {
+            measurements: Vec::new(),
             size: PanelHeight::default(),
             highlight: Highlight::settings_hover(),
             hover: HoverMap::default(),
@@ -583,17 +621,36 @@ impl View {
         }
     }
 
+    fn measure_rows(&mut self, menu: &Menu) -> Result<f64> {
+        let mut width: f64 = if menu.page == Page::Network {
+            314.0
+        } else {
+            220.0
+        };
+        self.measurements
+            .resize_with(menu.rows.len(), RowMeasurement::default);
+        for (row, measured) in menu.rows.iter().zip(&mut self.measurements) {
+            if measured.title != row.title {
+                measured.title_width =
+                    advance(&mut self.font, &row.title, 13.0, self.scale)?.min(215.0);
+                measured.title.clone_from(&row.title);
+            }
+            if measured.detail != row.detail {
+                measured.detail_width =
+                    advance(&mut self.font, &row.detail, 11.0, self.scale)?.min(185.0);
+                measured.detail.clone_from(&row.detail);
+            }
+            let padding = if row.icon == Icon::None { 56.0 } else { 102.0 };
+            width = width.max(measured.title_width + measured.detail_width + padding);
+        }
+        Ok(width)
+    }
+
     pub fn measure(&mut self, menu: &Menu) -> Result<()> {
         let main = menu.page == Page::Network;
-        let mut width: f64 = if main { 314.0 } else { 220.0 };
+        let width = self.measure_rows(menu)?;
         // WPF measures the host once, then fixes its width while snapshots hydrate.
         if !main || self.width == 0.0 {
-            for row in &menu.rows {
-                let title = advance(&mut self.font, &row.title, 13.0, self.scale)?.min(215.0);
-                let detail = advance(&mut self.font, &row.detail, 11.0, self.scale)?.min(185.0);
-                let padding = if row.icon == Icon::None { 56.0 } else { 102.0 };
-                width = width.max(title + detail + padding);
-            }
             self.width = width + if menu.max_scroll() > 0.0 { SCROLL } else { 0.0 };
         }
         let height = 12.0 + menu.header() + menu.viewport();
@@ -680,6 +737,7 @@ impl View {
             .unwrap_or(&SWATCHES[0]);
         let style = Style {
             icons: network_icons()?,
+            measurements: &self.measurements,
             width: row_width,
             accent: swatch.1,
             strong: swatch.2,
@@ -714,6 +772,7 @@ impl View {
 
 struct Style<'a> {
     icons: &'a GrayImage,
+    measurements: &'a [RowMeasurement],
     width: f64,
     accent: Color,
     strong: Color,
@@ -747,7 +806,7 @@ impl Style<'_> {
             }
             canvas.target.opacity = (0.4 + 0.6 * enabled_t) * press_alpha;
             self.badge(canvas, row, (cy, hover_t, check_t));
-            self.labels(canvas, row, (cy, check_t))
+            self.labels(canvas, row, (index, cy, check_t))
         });
         canvas.target.opacity = 1.0;
         result
@@ -783,11 +842,14 @@ impl Style<'_> {
         }
     }
 
-    fn labels(&self, canvas: &mut Canvas<'_>, row: &Row, (cy, check_t): (f64, f64)) -> Result<()> {
+    fn labels(
+        &self,
+        canvas: &mut Canvas<'_>,
+        row: &Row,
+        (index, cy, check_t): (usize, f64, f64),
+    ) -> Result<()> {
         let w = self.width;
-        let detail = advance(canvas.font, &row.detail, 11.0, canvas.target.scale)?
-            .min(185.0)
-            .min(w - 117.0);
+        let detail = self.measurements[index].detail_width.min(w - 117.0);
         canvas.menu_text(
             &row.title,
             (52.0, cy, (w - 102.0 - detail).min(215.0)),

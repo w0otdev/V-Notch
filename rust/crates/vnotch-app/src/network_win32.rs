@@ -10,6 +10,7 @@ use crate::network::{Action, Page, Snapshot};
 use crate::network_view::{Menu, View};
 use crate::network_worker::{Lookup, Update, Worker, icon};
 use crate::power_view::{LEFT, TOP};
+use std::time::{Duration, Instant};
 use vnotch_core::audio::InteractionCue;
 use vnotch_core::foundation::math::{MenuSurfaceMotionState, step_menu_surface};
 use vnotch_core::i18n::LocaleService;
@@ -169,6 +170,82 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_submenu_reuses_pixels_and_clears_exposed_edges() {
+        let ink = image::Rgba([64, 32, 16, 128]);
+        let src = image::RgbaImage::from_pixel(24, 16, ink);
+        let mut scratch = image::RgbaImage::default();
+        let mut pose = panel::initial_motion(true);
+        pose.scale_x = 0.875;
+        let _ = submenu_pixels(&src, &mut scratch, pose);
+        let storage = scratch.as_ptr();
+        pose.scale_x = 0.75;
+        pose.scale_y = 0.75;
+        let scaled = submenu_pixels(&src, &mut scratch, pose);
+        assert_eq!(scaled.as_ptr(), storage);
+        assert_eq!(*scaled.get_pixel(17, 11), ink);
+        assert_eq!(scaled.get_pixel(18, 11).0, [0; 4]);
+        assert_eq!(scaled.get_pixel(17, 12).0, [0; 4]);
+        let settled = submenu_pixels(&src, &mut scratch, panel::initial_motion(true));
+        assert!(std::ptr::eq(settled, &src));
+    }
+
+    #[test]
+    fn adapter_animation_uses_its_own_deadline_until_the_last_close_frame() -> Result<()> {
+        let locale = LocaleService::new(&[]);
+        let data = crate::network::sample();
+        let make = |page| -> Result<Panel> {
+            let mut panel = Panel::from_parts(
+                std::ptr::null_mut(),
+                View::new(96)?,
+                Menu::new(page, &data, &locale, true),
+                (panel::initial_motion(true), None, 0., true),
+            );
+            panel.last_bounds = Some(RECT::default());
+            Ok(panel)
+        };
+        let mut child = make(Page::Adapters)?;
+        child.settled = false;
+        let mut session = Session {
+            popup: Some(Popup {
+                root: make(Page::Network)?,
+                child: Some(child),
+                pending_submenu: None,
+                closing_children: Vec::new(),
+                lookup: Lookup::new(0),
+                latency: None,
+                flags: 0,
+                glass_layout: None,
+                frame_due: None,
+            }),
+            ..Session::default()
+        };
+        let mut clock = super::super::frame_clock::FrameClock::new()?;
+        let settings = super::super::NotchSettings {
+            auto_animation_fps: true,
+            notch_style: "liquidglass".into(),
+            ..Default::default()
+        };
+        clock.refresh = 120;
+        let start = clock.begin_frame();
+        session.schedule_frame(&clock, &settings);
+        assert!(session.frame_deadline().is_none());
+        assert!(session.moving());
+        session.popup.as_mut().unwrap().glass_layout = Some(NetworkLayout::default());
+        session.schedule_frame(&clock, &settings);
+        let (_, due) = session.frame_deadline().unwrap();
+        assert_eq!(due - start, clock.animation_period(&settings));
+        assert!(!session.moving());
+        session.popup.as_mut().unwrap().retire_child(20., false);
+        session.schedule_frame(&clock, &settings);
+        assert_eq!(session.frame_deadline().unwrap().1, due);
+        session.popup.as_mut().unwrap().closing_children.clear();
+        session.schedule_frame(&clock, &settings);
+        assert!(session.frame_deadline().is_none());
+        assert!(!session.moving());
+        Ok(())
+    }
+
+    #[test]
     fn retiring_multiple_submenus_keeps_concurrent_close_animations() -> Result<()> {
         let locale = LocaleService::new(&[]);
         let data = crate::network::sample();
@@ -189,6 +266,8 @@ mod tests {
         };
         let mut popup = Popup {
             root: make(Page::Network)?,
+            glass_layout: None,
+            frame_due: None,
             child: Some(make(Page::Wifi)?),
             pending_submenu: None,
             closing_children: Vec::new(),
@@ -263,6 +342,7 @@ struct RowFeedback {
 struct Panel {
     hwnd: HWND,
     surface: Option<Surface<()>>,
+    scaled: image::RgbaImage,
     view: View,
     menu: Menu,
     motion: MenuSurfaceMotionState,
@@ -399,6 +479,31 @@ fn submenu_window_pos(
     }
 }
 
+fn submenu_pixels<'a>(
+    source: &'a image::RgbaImage,
+    scaled: &'a mut image::RgbaImage,
+    pose: MenuSurfaceMotionState,
+) -> &'a image::RgbaImage {
+    let width = round(f64::from(source.width()) * pose.scale_x)
+        .max(1)
+        .cast_unsigned();
+    let height = round(f64::from(source.height()) * pose.scale_y)
+        .max(1)
+        .cast_unsigned();
+    if source.dimensions() == (width, height) {
+        return source;
+    }
+    let cols = width.max(source.width());
+    let rows = height.max(source.height());
+    if scaled.width() < cols || scaled.height() < rows {
+        *scaled = image::RgbaImage::new(cols, rows);
+    } else {
+        scaled.as_mut().fill(0);
+    }
+    crate::glass::blit_plate_scaled(scaled, source, (0, 0), (width, height));
+    scaled
+}
+
 impl Panel {
     fn from_parts(
         hwnd: HWND,
@@ -414,6 +519,7 @@ impl Panel {
         Self {
             hwnd,
             surface: None,
+            scaled: image::RgbaImage::default(),
             menu,
             view,
             motion,
@@ -660,7 +766,13 @@ impl Panel {
             (self.motion, scale),
         );
         let image = self.morph.presented(&self.view.image);
-        let _ = panel::upload(&mut self.surface, image, self.motion, scale)?;
+        let pixels = submenu_pixels(image, &mut self.scaled, self.motion);
+        panel::upload(
+            &mut self.surface,
+            pixels,
+            panel::initial_motion(true),
+            scale,
+        )?;
         let surface = self.surface.as_ref().ok_or("Missing closing submenu")?;
         surface.show_at(
             self.hwnd,
@@ -687,15 +799,34 @@ impl Panel {
         }
     }
 
+    fn upload_pixels(
+        &mut self,
+        target: (f64, f64),
+        pose: MenuSurfaceMotionState,
+        scale: f64,
+    ) -> Result<bool> {
+        let composed = self.morph.compose(&self.view.image, target, scale);
+        let source = composed.unwrap_or(&self.view.image);
+        if self.menu.page == Page::Network {
+            panel::upload(&mut self.surface, source, pose, scale)
+        } else {
+            let pixels = submenu_pixels(source, &mut self.scaled, pose);
+            panel::upload(
+                &mut self.surface,
+                pixels,
+                panel::initial_motion(true),
+                scale,
+            )
+        }
+    }
+
     fn upload_and_show(
         &mut self,
         (pos, target): (POINT, (f64, f64)),
         (pose, scale): (MenuSurfaceMotionState, f64),
         changed: bool,
     ) -> Result<()> {
-        let composed = self.morph.compose(&self.view.image, target, scale);
-        let source = composed.unwrap_or(&self.view.image);
-        let first = changed && panel::upload(&mut self.surface, source, pose, scale)?;
+        let first = changed && self.upload_pixels(target, pose, scale)?;
         self.dirty = false;
         let surface = self.surface.as_ref().ok_or("Missing network surface")?;
         surface.show_at(self.hwnd, pos, crate::render::byte(255.0 * pose.opacity))?;
@@ -921,8 +1052,16 @@ const NET_MEASURING: u8 = 1 << 1;
 const NET_COPY_LATENCY: u8 = 1 << 2;
 const NET_PUBLIC_TIMEOUT: u8 = 1 << 3;
 
+#[derive(Clone, Copy, Default)]
+struct NetworkLayout {
+    anchor: POINT,
+    work: RECT,
+}
+
 struct Popup {
     root: Panel,
+    glass_layout: Option<NetworkLayout>,
+    frame_due: Option<(Instant, Duration)>,
     pending_submenu: Option<(Page, f64)>,
     child: Option<Panel>,
     closing_children: Vec<Panel>,
@@ -932,6 +1071,26 @@ struct Popup {
 }
 
 impl Popup {
+    fn moving(&self) -> bool {
+        self.root.closing.is_some()
+            || !self.root.settled
+            || self.root.morph.moving()
+            || self.root.scroll_moving()
+            || self.child.as_ref().is_some_and(|child| {
+                child.closing.is_some() || !child.settled || child.scroll_moving()
+            })
+            || !self.closing_children.is_empty()
+    }
+
+    fn expire_feedback(&mut self, now: f64) -> bool {
+        let root = self.root.expire_feedback(now);
+        let child = self
+            .child
+            .as_mut()
+            .is_some_and(|child| child.expire_feedback(now));
+        root || child
+    }
+
     fn present_children(
         &mut self,
         (work, now): (RECT, f64),
@@ -1307,17 +1466,25 @@ impl Session {
         panel::OutgoingWindow::take(&mut popup.root.hwnd)
     }
 
+    pub(super) fn schedule_frame(
+        &mut self,
+        clock: &super::frame_clock::FrameClock,
+        settings: &super::NotchSettings,
+    ) {
+        if let Some(popup) = &mut self.popup {
+            popup.frame_due =
+                (popup.glass_layout.is_some() && popup.root.closing.is_none() && popup.moving())
+                    .then(|| clock.menu_deadline(popup.frame_due, settings));
+        }
+    }
+
+    pub(super) fn frame_deadline(&self) -> Option<(HWND, Instant)> {
+        let popup = self.popup.as_ref().filter(|p| p.root.closing.is_none())?;
+        Some((popup.root.hwnd, popup.frame_due?.0))
+    }
+
     pub(super) fn moving(&self) -> bool {
-        self.popup.as_ref().is_some_and(|p| {
-            p.root.closing.is_some()
-                || !p.root.settled
-                || p.root.morph.moving()
-                || p.root.scroll_moving()
-                || p.child
-                    .as_ref()
-                    .is_some_and(|s| s.closing.is_some() || !s.settled || s.scroll_moving())
-                || !p.closing_children.is_empty()
-        })
+        self.frame_deadline().is_none() && self.popup.as_ref().is_some_and(Popup::moving)
     }
 
     fn feedback_until(&self) -> Option<f64> {
@@ -1361,56 +1528,59 @@ impl Session {
             y: area.top + round((41.0 + frame.network_y + usage) * scale),
         }
     }
-
-    fn present_menu(
-        &mut self,
-        panel::MenuFrame {
-            frame,
-            offset,
-            now,
-            reduced,
-            center,
-            scale,
-            settings,
-            locale,
-        }: panel::MenuFrame<'_>,
-        (bounds, submenu): (&mut Option<RECT>, &mut Option<RECT>),
-    ) -> Result<()> {
-        let anchor = Self::network_anchor(frame, offset, scale);
-        let work = panel::work_area(center)?;
-        let Some(popup) = &mut self.popup else {
-            return Ok(());
-        };
-
-        let root_expired = popup.root.expire_feedback(now);
-        let child_expired = popup
-            .child
-            .as_mut()
-            .is_some_and(|child| child.expire_feedback(now));
-        if root_expired || child_expired {
-            let local = settings.enable_local_only_mode;
-            popup.refresh(&self.data, locale, local, &self.pending);
-        }
-        let switch_flags = (u8::from(settings.enable_blur_effects && !reduced) * SWITCH_BLUR)
-            | (u8::from(reduced) * SWITCH_REDUCED);
-        let layout = (anchor, work, scale);
-        popup.root.render_at(
-            (locale, &settings.accent_color),
-            layout,
-            (now, switch_flags),
-        )?;
-        popup.root.present(anchor, work, scale)?;
-        *bounds = Some(popup.root.bounds);
-        *submenu = None;
-        popup.present_children(
-            (work, now),
-            (scale, reduced),
-            ((locale, &settings.accent_color), submenu),
-        )
-    }
 }
 
 impl StatusMenus<'_> {
+    fn present_network(&mut self, layout: NetworkLayout, now: f64) -> Result<()> {
+        let network = &mut self.status.network;
+        let Some(popup) = &mut network.popup else {
+            return Ok(());
+        };
+        let settings = &self.view.settings;
+        let locale = &self.surface.renderer.locale;
+        if popup.expire_feedback(now) {
+            let local = settings.enable_local_only_mode;
+            popup.refresh(&network.data, locale, local, &network.pending);
+        }
+        let scale = self.surface.scale;
+        let reduced = self.reduced_motion;
+        let style = (locale, settings.accent_color.as_str());
+        let switch_flags = (u8::from(settings.enable_blur_effects && !reduced) * SWITCH_BLUR)
+            | (u8::from(reduced) * SWITCH_REDUCED);
+        popup.root.render_at(
+            style,
+            (layout.anchor, layout.work, scale),
+            (now, switch_flags),
+        )?;
+        popup.root.present(layout.anchor, layout.work, scale)?;
+        self.clicks.popup = Some(popup.root.bounds);
+        self.clicks.submenu = None;
+        popup.present_children(
+            (layout.work, now),
+            (scale, reduced),
+            (style, &mut self.clicks.submenu),
+        )?;
+        popup.glass_layout = (settings.notch_style.eq_ignore_ascii_case("liquidglass")
+            && (popup.child.is_some() || !popup.closing_children.is_empty()))
+        .then_some(layout);
+        Ok(())
+    }
+
+    pub(super) fn paint_network_frame(&mut self, now: f64) -> Result<bool> {
+        let Some(layout) = self
+            .status
+            .network
+            .popup
+            .as_ref()
+            .filter(|popup| popup.root.closing.is_none())
+            .and_then(|popup| popup.glass_layout)
+        else {
+            return Ok(false);
+        };
+        self.present_network(layout, now)?;
+        Ok(true)
+    }
+
     pub(super) fn sync_network(&mut self, trace_active: bool) -> Result<()> {
         if !self.view.settings.show_network_indicator {
             panel::StatusMenu::Network.close(self);
@@ -1459,6 +1629,8 @@ impl StatusMenus<'_> {
             .begin_lookup(self.hwnd, (self.probe, local));
         self.status.network.popup = Some(Popup {
             root,
+            glass_layout: None,
+            frame_due: None,
             child: None,
             pending_submenu: None,
             closing_children: Vec::new(),
@@ -1495,14 +1667,11 @@ impl StatusMenus<'_> {
         {
             self.open_network_submenu(page, now, SubmenuTrigger::Hover)?;
         }
-        let context = self.surface.menu_frame(
-            (frame, offset, now),
-            self.center,
-            (&self.view.settings, self.reduced_motion),
-        );
-        self.status
-            .network
-            .present_menu(context, (&mut self.clicks.popup, &mut self.clicks.submenu))
+        let layout = NetworkLayout {
+            anchor: Session::network_anchor(frame, offset, self.surface.scale),
+            work: panel::work_area(self.center)?,
+        };
+        self.present_network(layout, now)
     }
 
     #[expect(
@@ -1610,6 +1779,13 @@ impl StatusMenus<'_> {
             }
         }
         let Some(action) = request else {
+            if dirty && in_child && popup.glass_layout.is_some() {
+                if popup.frame_due.is_none() {
+                    self.paint_network_frame(now)?;
+                    self.needs_schedule = true;
+                }
+                return Ok(false);
+            }
             if !dirty && msg.message == WM_MOUSEWHEEL && self.status.network.moving() {
                 self.needs_schedule = true;
             }

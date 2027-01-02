@@ -164,6 +164,49 @@ mod tests {
     }
 
     #[test]
+    fn menu_deadline_survives_early_wakes_and_skips_missed_frames() -> Result<()> {
+        let mut clock = FrameClock::new()?;
+        let settings = NotchSettings {
+            auto_animation_fps: true,
+            ..Default::default()
+        };
+        clock.refresh = 144;
+        let start = clock.begin_frame();
+        let period = clock.animation_period(&settings);
+        let first = clock.menu_deadline(None, &settings);
+        assert_eq!(first, (start + period, period));
+        clock.frame_start = start + period / 2;
+        assert_eq!(clock.menu_deadline(Some(first), &settings), first);
+        clock.frame_start = start + period * 3;
+        assert_eq!(
+            clock.menu_deadline(Some(first), &settings).0,
+            start + period * 4
+        );
+        clock.refresh = 60;
+        assert_eq!(
+            clock.menu_deadline(Some(first), &settings).0,
+            clock.frame_start + frame_period(60)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn popup_frame_does_not_advance_the_main_deadline() -> Result<()> {
+        let mut clock = FrameClock::new()?;
+        let mut msg = MSG::default();
+        let now = Instant::now();
+        let popup = std::ptr::dangling_mut();
+        clock.schedule(now, Duration::from_millis(250));
+        let main = clock.due;
+        clock.input_serviced = true;
+        assert!(clock.next_with_popup(null_mut(), &mut msg, Some((popup, now)))?);
+        assert_eq!((msg.hwnd, msg.message, msg.wParam), (popup, WM_TIMER, 1));
+        assert_eq!(clock.due, main);
+        assert_eq!(frame_period(120), Duration::from_nanos(8_333_333));
+        Ok(())
+    }
+
+    #[test]
     fn oneshot_deadlines_refresh_even_when_duration_repeats() -> Result<()> {
         let mut clock = FrameClock::new()?;
         let start = Instant::now();
@@ -252,7 +295,17 @@ fn animation_fps(settings: &NotchSettings, refresh: u32) -> u32 {
 }
 
 fn period(settings: &NotchSettings, refresh: u32) -> Duration {
-    Duration::from_secs_f64(1.0 / f64::from(animation_fps(settings, refresh)))
+    frame_period(animation_fps(settings, refresh))
+}
+
+pub(super) fn frame_period(fps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / f64::from(fps.max(1)))
+}
+
+pub(super) fn next_deadline(deadline: Instant, period: Duration, now: Instant) -> Instant {
+    let lag = now.saturating_duration_since(deadline);
+    let missed = u32::try_from(lag.as_nanos() / period.as_nanos()).unwrap_or(u32::MAX);
+    deadline + period * missed.saturating_add(1)
 }
 
 pub(super) fn dialog_fps(settings: &NotchSettings, refresh: Option<u32>) -> u32 {
@@ -483,6 +536,21 @@ impl FrameClock {
         period(data, self.refresh)
     }
 
+    pub(super) fn menu_deadline(
+        &self,
+        previous: Option<(Instant, Duration)>,
+        settings: &NotchSettings,
+    ) -> (Instant, Duration) {
+        let step = self.animation_period(settings);
+        let start = self.frame_start;
+        let due = match previous {
+            Some((due, period)) if period == step && start < due => due,
+            Some((due, period)) if period == step => next_deadline(due, step, start),
+            _ => start + step,
+        };
+        (due, step)
+    }
+
     pub fn glass_interval_ms(&self, data: &NotchSettings) -> f64 {
         let config = &data.liquid_glass;
         let target = if config.target_fps > 0 {
@@ -548,17 +616,17 @@ impl FrameClock {
 
     fn advance(&mut self, now: Instant) {
         if let Some(deadline) = self.due {
-            let lag = now.saturating_duration_since(deadline);
-            let missed = u32::try_from(lag.as_nanos() / self.period.as_nanos()).unwrap_or(u32::MAX);
-            self.due = Some(deadline + self.period * missed.saturating_add(1));
+            self.due = Some(next_deadline(deadline, self.period, now));
         }
     }
 
-    fn emit_timer(&mut self, hwnd: HWND, msg: &mut MSG, now: Instant) {
+    fn emit_timer(&mut self, hwnd: HWND, target: HWND, msg: &mut MSG) {
         self.input_serviced = false;
-        self.advance(now);
+        if target == hwnd {
+            self.advance(Instant::now());
+        }
         *msg = MSG {
-            hwnd,
+            hwnd: target,
             message: WM_TIMER,
             wParam: super::TIMER,
             ..Default::default()
@@ -566,7 +634,17 @@ impl FrameClock {
     }
 
     pub fn next(&mut self, hwnd: HWND, msg: &mut MSG) -> Result<bool> {
-        let Some(deadline) = self.due else {
+        self.next_with_popup(hwnd, msg, None)
+    }
+
+    pub(super) fn next_with_popup(
+        &mut self,
+        hwnd: HWND,
+        msg: &mut MSG,
+        popup: Option<(HWND, Instant)>,
+    ) -> Result<bool> {
+        let next = self.due.map(|due| (hwnd, due)).into_iter().chain(popup);
+        let Some((target, deadline)) = next.min_by_key(|&(_, due)| due) else {
             // SAFETY: No timed work while idle, so block on the UI thread's queue.
             return match unsafe { GetMessageW(msg, null_mut(), 0, 0) } {
                 -1 => Err(io::Error::last_os_error().into()),
@@ -584,12 +662,8 @@ impl FrameClock {
                 return Ok(msg.message != WM_QUIT);
             }
             let check = if should_peek { Instant::now() } else { now };
-            if check >= deadline {
-                self.emit_timer(hwnd, msg, check);
-                return Ok(true);
-            }
-            if self.wait(deadline, check)? {
-                self.emit_timer(hwnd, msg, Instant::now());
+            if check >= deadline || self.wait(deadline, check)? {
+                self.emit_timer(hwnd, target, msg);
                 return Ok(true);
             }
         }
